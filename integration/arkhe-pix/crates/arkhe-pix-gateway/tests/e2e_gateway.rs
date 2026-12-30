@@ -20,7 +20,7 @@ use arkhe_pix_bcb_native::x509::{
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_SERVER_IO_TIMEOUT,
+    DEFAULT_MAX_SEEN_NONCES, DEFAULT_SERVER_IO_TIMEOUT,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -547,6 +547,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
         },
         native_client,
         Arc::new(native_registry),
@@ -902,6 +903,7 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
         },
         native_client,
         Arc::new(native_registry),
@@ -1194,6 +1196,7 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
         },
         Arc::clone(&native_client),
         Arc::clone(&native_registry),
@@ -1345,6 +1348,7 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
         },
         native_client,
         native_registry,

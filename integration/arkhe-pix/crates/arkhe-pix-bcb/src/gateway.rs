@@ -42,6 +42,14 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 60;
 
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
 /// Request sent to the operator-managed signing gateway for CERTPIA HSM signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -659,6 +667,10 @@ struct ParsedHttpResponse {
     body: Vec<u8>,
 }
 
+/// Faz parsing fail-closed de respostas HTTP/1.1 do gateway.
+///
+/// Contrato de erro: rejeita cabeçalhos duplicados, status-line malformada ou com versão
+/// não suportada, `Transfer-Encoding` e divergência `body.len() != content_length`.
 fn parse_http_response(raw: &[u8], max_body_bytes: usize) -> Result<ParsedHttpResponse, BcbError> {
     let header_end = raw
         .windows(4)
