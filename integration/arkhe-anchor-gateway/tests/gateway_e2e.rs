@@ -929,3 +929,309 @@ fn witness_and_rpc_reject_private_and_metadata_egress() {
         );
     }
 }
+
+#[tokio::test]
+async fn unauthenticated_requests_return_401_before_reading_large_or_invalid_body() {
+    use arkhe_anchor_gateway::{build_api_router, MAX_ANCHOR_REQUEST_BYTES};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+    use tower::ServiceExt;
+
+    struct NeverPollBody {
+        polled: Arc<AtomicBool>,
+    }
+
+    impl hyper::body::Body for NeverPollBody {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            self.polled.store(true, Ordering::SeqCst);
+            Poll::Ready(None)
+        }
+    }
+
+    let (gateway, _) = build_gateway(vec![], vec![], vec![]);
+    let auth = GatewayAuth {
+        bearer_tokens: vec!["secret-gateway-token".into()],
+        allowed_mtls_subjects: vec![],
+        trusted_proxy_ips: vec![],
+        proxy_hmac_secret: None,
+    };
+
+    // 1. Prova objetiva via `oneshot`: corpo não é sequer consultado (`poll_frame`) em requisição não autenticada.
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let app = build_api_router(Arc::clone(&gateway), auth.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::new(NeverPollBody {
+                polled: Arc::clone(&polled),
+            }))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "requisição não autenticada em {path} deve retornar 401"
+        );
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "corpo da requisição não autenticada em {path} não deve ser consumido"
+        );
+    }
+
+    // 2. Servidor HTTP real: payload acima do limite e JSON inválido sem auth retornam 401;
+    //    payload acima do limite com auth retorna 413 Payload Too Large.
+    let app = router(gateway, auth);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let oversized_body = vec![b'a'; MAX_ANCHOR_REQUEST_BYTES + 1024];
+
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        let unauth_large = client
+            .post(format!("http://{addr}{path}"))
+            .header("content-type", "application/json")
+            .body(oversized_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_large.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "payload grande sem auth em {path} deve retornar 401 antes de ler o corpo"
+        );
+
+        let unauth_invalid_json = client
+            .post(format!("http://{addr}{path}"))
+            .header("content-type", "application/json")
+            .body("{not-valid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_invalid_json.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "JSON inválido sem auth em {path} deve retornar 401 antes de desserializar"
+        );
+
+        let auth_large = client
+            .post(format!("http://{addr}{path}"))
+            .bearer_auth("secret-gateway-token")
+            .header("content-type", "application/json")
+            .body(oversized_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_large.status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            "payload acima de MAX_ANCHOR_REQUEST_BYTES com auth em {path} deve retornar 413"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gateway_boundaries() {
+    use arkhe_anchor_gateway::{HttpWitnessSigner, WitnessSignRequest};
+
+    // 1. Endpoints HTTP /v1/anchor e /v1/timestamp-and-cosign.
+    let (gateway, _) = build_gateway(vec![], vec![], vec![]);
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec!["secret-gateway-token".into()],
+            allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let digest = "aa".repeat(32);
+
+    let invalid_anchor_payloads = [
+        // Chave duplicada no topo
+        format!(
+            r#"{{"chain_id":"solana:devnet","chain_id":"solana:mainnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ=="}}"#
+        ),
+        // Chave duplicada específica da rede
+        format!(
+            r#"{{"chain_id":"solana:devnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ==","raw_tx_base64":"Ag=="}}"#
+        ),
+        // Campo desconhecido no topo para Solana
+        format!(
+            r#"{{"chain_id":"solana:devnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ==","unexpected_top_field":true}}"#
+        ),
+        // Campo desconhecido no topo para Bitcoin
+        format!(
+            r#"{{"chain_id":"bitcoin:regtest","payload_digest":"{digest}","chain":"bitcoin","tx_id":"{digest}","unexpected_top_field":123}}"#
+        ),
+        // Campo desconhecido no topo para Ethereum
+        format!(
+            r#"{{"chain_id":"eip155:31337","payload_digest":"{digest}","chain":"ethereum","tx_hash":"0x{digest}","unexpected_top_field":"x"}}"#
+        ),
+        // Campo de outra rede (vazamento entre variantes)
+        format!(
+            r#"{{"chain_id":"solana:devnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ==","min_confirmations":6}}"#
+        ),
+    ];
+
+    for payload in &invalid_anchor_payloads {
+        let resp = client
+            .post(format!("http://{addr}/v1/anchor"))
+            .bearer_auth("secret-gateway-token")
+            .header("content-type", "application/json")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "POST /v1/anchor deve rejeitar payload F0.1 inválido: {payload}"
+        );
+    }
+
+    let domain_hex = hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0");
+    let invalid_cosign_payloads = [
+        // Chave duplicada
+        format!(
+            r#"{{"checkpoint_digest_hex":"{digest}","checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}"}}"#,
+            "bb".repeat(32)
+        ),
+        // Campo desconhecido
+        format!(
+            r#"{{"checkpoint_digest_hex":"{digest}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}","extra_field":true}}"#
+        ),
+    ];
+
+    for payload in &invalid_cosign_payloads {
+        let resp = client
+            .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+            .bearer_auth("secret-gateway-token")
+            .header("content-type", "application/json")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "POST /v1/timestamp-and-cosign deve rejeitar payload F0.1 inválido: {payload}"
+        );
+    }
+
+    // 2. Resposta JSON-RPC externa com chave duplicada (`{"error":"x","result":{},"error":null}`).
+    let dup_rpc_app = Router::new().route(
+        "/",
+        post(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                r#"{"jsonrpc":"2.0","id":1,"error":"x","result":{"value":[{"slot":12345,"confirmationStatus":"finalized","err":null}]},"error":null}"#,
+            )
+        }),
+    );
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, dup_rpc_app).await;
+    });
+
+    let sol_quorum = SolanaRpcQuorum {
+        config: RpcQuorumConfig {
+            endpoints: vec![format!("http://{rpc_addr}")],
+            min_agreement: 1,
+            timeout_ms: 2_000,
+        },
+    };
+    let rpc_err = sol_quorum
+        .broadcast_and_finalize(&SolanaAnchorInput {
+            raw_tx_base64: None,
+            signature: Some("5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        rpc_err.to_string().contains("RPC_QUORUM"),
+        "resposta JSON-RPC com chave duplicada deve falhar fechado: {rpc_err}"
+    );
+    assert!(
+        !sol_quorum.config.check_quorum_readiness("getHealth").await,
+        "check_quorum_readiness deve rejeitar resposta JSON-RPC com chave duplicada"
+    );
+
+    // 3. Resposta de testemunha HTTP com chave duplicada e com campo desconhecido.
+    let witness_app = Router::new()
+        .route(
+            "/dup",
+            post(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    format!(
+                        r#"{{"public_key_hex":"{}","public_key_hex":"{}","signature_hex":"{}"}}"#,
+                        "11".repeat(32),
+                        "22".repeat(32),
+                        "33".repeat(64)
+                    ),
+                )
+            }),
+        )
+        .route(
+            "/unknown",
+            post(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    format!(
+                        r#"{{"public_key_hex":"{}","signature_hex":"{}","rogue_field":1}}"#,
+                        "11".repeat(32),
+                        "33".repeat(64)
+                    ),
+                )
+            }),
+        );
+    let witness_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_addr = witness_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(witness_listener, witness_app).await;
+    });
+
+    let sign_req = WitnessSignRequest {
+        domain_hex,
+        object_digest_hex: digest,
+    };
+
+    let dup_witness =
+        HttpWitnessSigner::new(format!("http://{witness_addr}/dup"), "tok", 2_000).unwrap();
+    let dup_err = dup_witness.cosign(&sign_req).await.unwrap_err();
+    assert!(
+        dup_err.to_string().contains("WITNESS_QUORUM"),
+        "testemunha HTTP com chave duplicada deve falhar fechado: {dup_err}"
+    );
+
+    let unknown_witness =
+        HttpWitnessSigner::new(format!("http://{witness_addr}/unknown"), "tok", 2_000).unwrap();
+    let unknown_err = unknown_witness.cosign(&sign_req).await.unwrap_err();
+    assert!(
+        unknown_err.to_string().contains("WITNESS_QUORUM"),
+        "testemunha HTTP com campo desconhecido deve falhar fechado: {unknown_err}"
+    );
+}

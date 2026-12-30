@@ -1,9 +1,12 @@
 //! Roteador HTTP autenticado (Bearer e/ou mTLS) para o gateway stateless.
 
-use crate::{AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError};
+use crate::{
+    parse_strict_json_slice, AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError,
+};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -15,6 +18,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
 
+/// Limite máximo do corpo das requisições recebidas na API do gateway (64 KiB).
+pub const MAX_ANCHOR_REQUEST_BYTES: usize = 64 * 1024;
 /// Cabeçalho HTTP com a assinatura HMAC-SHA256 (hex) emitida pelo proxy reverso confiável.
 pub const PROXY_HMAC_SIG_HEADER: &str = "x-arkhe-proxy-sig";
 /// Cabeçalho HTTP com o timestamp Unix (segundos) assinado pelo proxy reverso confiável.
@@ -268,20 +273,30 @@ impl IntoResponse for GatewayError {
     }
 }
 
-async fn handle_anchor(
+async fn require_gateway_auth_middleware(
     State(state): State<AppState>,
-    extensions: axum::http::Extensions,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<impl IntoResponse, GatewayError> {
-    let peer_ip = extensions
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    let client_identity = extensions.get::<VerifiedClientIdentity>();
-    state
+    let client_identity = req.extensions().get::<VerifiedClientIdentity>();
+    if let Err(err) = state
         .auth
-        .authenticate(peer_ip, &headers, client_identity)?;
-    let req: AnchorRequest = serde_json::from_slice(&body)
+        .authenticate(peer_ip, req.headers(), client_identity)
+    {
+        return err.into_response();
+    }
+    next.run(req).await
+}
+
+async fn handle_anchor(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, GatewayError> {
+    let req: AnchorRequest = parse_strict_json_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let attestation = state.gateway.anchor(req).await?;
     Ok(Json(attestation))
@@ -289,18 +304,9 @@ async fn handle_anchor(
 
 async fn handle_timestamp_and_cosign(
     State(state): State<AppState>,
-    extensions: axum::http::Extensions,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let peer_ip = extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip());
-    let client_identity = extensions.get::<VerifiedClientIdentity>();
-    state
-        .auth
-        .authenticate(peer_ip, &headers, client_identity)?;
-    let req: CheckpointCosignRequest = serde_json::from_slice(&body)
+    let req: CheckpointCosignRequest = parse_strict_json_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;
     Ok(Json(response))
@@ -367,6 +373,11 @@ pub fn build_api_router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Route
             "/v1/timestamp-and-cosign",
             post(handle_timestamp_and_cosign),
         )
+        .layer(DefaultBodyLimit::max(MAX_ANCHOR_REQUEST_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_gateway_auth_middleware,
+        ))
         .with_state(state)
 }
 
