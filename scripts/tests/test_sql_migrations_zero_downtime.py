@@ -619,6 +619,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_UUID_V4_DEFAULT,
                 linter.RULE_REPEATING_COLUMN_GROUP,
                 linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
+                linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1314,6 +1315,234 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertEqual(
             linter.lint_migration_text(
                 "storage/sql/migrations/20261228000101_allowed_uuidv4.sql",
+                pragma_sql,
+            ),
+            [],
+        )
+
+    def test_rejects_repeating_column_groups_and_accepts_normalized_schema(self) -> None:
+        # Módulo 04 (1NF/BCNF): grupos de colunas repetitivas numeradas devem ser bloqueados.
+        unsafe_underscore_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE catalog_items_bad (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tag_1 text,
+            tag_2 text,
+            tag_3 text
+        );
+        """
+        findings_underscore = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000102_bad_repeating_tags.sql",
+            unsafe_underscore_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings_underscore],
+            [linter.RULE_REPEATING_COLUMN_GROUP],
+        )
+
+        unsafe_compact_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE customer_profiles_bad (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            address1 text NOT NULL,
+            address2 text
+        );
+        """
+        findings_compact = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000103_bad_repeating_address.sql",
+            unsafe_compact_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings_compact],
+            [linter.RULE_REPEATING_COLUMN_GROUP],
+        )
+
+        # Positivo: tabela normalizada 1:N e coluna numerada isolada sem sequência 1/2.
+        safe_normalized_sql = """
+        -- tag_1, tag_2 em comentário não devem disparar falso positivo
+        SET lock_timeout = '5s';
+
+        CREATE TABLE catalog_items (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            label text NOT NULL DEFAULT 'tag_1, tag_2',
+            sha256 bytea NOT NULL
+        );
+
+        CREATE TABLE catalog_item_tags (
+            item_id uuid NOT NULL REFERENCES catalog_items(id),
+            tag text NOT NULL,
+            PRIMARY KEY (item_id, tag)
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000104_good_normalized_tags.sql",
+                safe_normalized_sql,
+            ),
+            [],
+        )
+
+        # Pragma explícito libera exceção documentada.
+        pragma_sql = """
+        -- zero-downtime-allow: REPEATING_COLUMN_GROUP (compatibilidade transitória com layout externo legado)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE legacy_addresses_import (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            address1 text NOT NULL,
+            address2 text
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000105_allowed_repeating_group.sql",
+                pragma_sql,
+            ),
+            [],
+        )
+
+    def test_rejects_unconstrained_polymorphic_ref_and_accepts_constrained_or_exclusive_arc(
+        self,
+    ) -> None:
+        # Módulo 08: par polimórfico <prefix>_type + <prefix>_id/_uuid sem CHECK (... IN (...)).
+        unsafe_target_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE audit_links_bad (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            target_type text NOT NULL,
+            target_id uuid NOT NULL
+        );
+        """
+        findings_target = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000106_bad_polymorphic_target.sql",
+            unsafe_target_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings_target],
+            [
+                linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
+                linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+            ],
+        )
+
+        unsafe_commentable_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE comments_bad (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            commentable_type text NOT NULL CHECK (btrim(commentable_type) <> ''),
+            commentable_id uuid NOT NULL,
+            body text NOT NULL
+        );
+        """
+        findings_commentable = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000107_bad_polymorphic_commentable.sql",
+            unsafe_commentable_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings_commentable],
+            [
+                linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
+                linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+            ],
+        )
+
+        unsafe_uuid_polymorphic_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE entity_links_bad (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            entity_type text NOT NULL,
+            entity_uuid uuid NOT NULL
+        );
+        """
+        findings_uuid = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000107b_bad_polymorphic_uuid.sql",
+            unsafe_uuid_polymorphic_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings_uuid],
+            [linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF],
+        )
+
+        # Positivo 1: padrão wormgraph com CHECK (object_type IN (...)) e opt-out de POLYMORPHIC_ASSOCIATION_FORBIDDEN.
+        safe_wormgraph_pattern_sql = """
+        -- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN (ledger imutável com discriminador fechado CHECK IN)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE work_objects_v2 (
+            tenant_id text NOT NULL,
+            object_type text NOT NULL CHECK (object_type IN ('WorkIntent', 'WorkerExecutionRecord')),
+            object_id uuid NOT NULL,
+            object_digest bytea NOT NULL CHECK (octet_length(object_digest) = 32),
+            PRIMARY KEY (tenant_id, object_type, object_id)
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000108_good_constrained_polymorphic.sql",
+                safe_wormgraph_pattern_sql,
+            ),
+            [],
+        )
+
+        # Positivo 2: padrão Exclusive Arc (FKs nullable + CHECK (num_nonnulls(...) = 1)).
+        safe_exclusive_arc_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE payment_allocations (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            order_id uuid REFERENCES orders(id),
+            invoice_id uuid REFERENCES invoices(id),
+            CHECK (num_nonnulls(order_id, invoice_id) = 1)
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000109_good_exclusive_arc.sql",
+                safe_exclusive_arc_sql,
+            ),
+            [],
+        )
+
+        # Positivo 3: metadados de proveniência (source_event_id + source_event_type) como em
+        # 20261228000012_revenue_analytics_scd2_and_mvs.sql não disparam UNCONSTRAINED_POLYMORPHIC_REF.
+        safe_provenance_sql = """
+        -- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN (metadados de proveniência Stripe em dimensão SCD2)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE dim_subscription_provenance (
+            version_id bigserial PRIMARY KEY,
+            tenant_id text NOT NULL,
+            source_event_id text,
+            source_event_type text
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000110_good_provenance_metadata.sql",
+                safe_provenance_sql,
+            ),
+            [],
+        )
+
+        # Positivo 4: pragma explícito libera exceção documentada.
+        pragma_sql = """
+        -- zero-downtime-allow: UNCONSTRAINED_POLYMORPHIC_REF (catálogo dinâmico validado por trigger)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE dynamic_attachments (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            attachable_type text NOT NULL,
+            attachable_uuid uuid NOT NULL
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000111_allowed_polymorphic.sql",
                 pragma_sql,
             ),
             [],
