@@ -640,6 +640,12 @@ pub enum CustodianQuorumError {
     QuorumLockPoisoned,
 }
 
+impl From<CustodianQuorumError> for String {
+    fn from(err: CustodianQuorumError) -> Self {
+        format!("FAIL_CLOSED_QUORUM_REJECTED:{err}")
+    }
+}
+
 /// Decodifica estritamente uma assinatura Ed25519 em hexadecimal canônico (F0.1):
 /// exige exatamente 128 bytes ASCII `[0-9a-f]` minúsculos, sem espaços ou prefixos.
 pub fn decode_strict_ed25519_sig_hex(raw: &str) -> Result<[u8; 64], &'static str> {
@@ -766,28 +772,11 @@ impl PhysicalCustodianQuorum {
         self.verified_certificates.load(Ordering::Acquire)
     }
 
-    /// Valida criptograficamente um certificado `3/5` para `expected_action` e verifica a
-    /// monotonicidade da época **sem** commitar `last_accepted_epoch` nem incrementar o contador
-    /// de certificados verificados.
-    pub fn prepare_certificate(
+    fn verify_votes_for_receipt(
         &self,
         cert: &CustodianQuorumCertificate,
         expected_action: CustodianAction,
     ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
-        if cert.action != expected_action {
-            return Err(CustodianQuorumError::ActionMismatch {
-                expected: expected_action,
-                found: cert.action,
-            });
-        }
-        let last_accepted = self.last_accepted_epoch()?;
-        if cert.epoch == 0 || cert.epoch <= last_accepted {
-            return Err(CustodianQuorumError::EpochRegression {
-                provided: cert.epoch,
-                last_accepted,
-            });
-        }
-
         let digest = canonical_custodian_vote_digest(cert.action, cert.epoch, &cert.reason);
         let mut seen_custodians = HashSet::with_capacity(cert.votes.len());
         let mut valid_custodians = Vec::with_capacity(cert.votes.len());
@@ -848,8 +837,86 @@ impl PhysicalCustodianQuorum {
         })
     }
 
+    /// Valida criptograficamente um certificado `3/5` para `expected_action` e executa `apply`
+    /// dentro de uma seção crítica atômica protegida por `last_accepted_epoch`.
+    ///
+    /// - Se a validação criptográfica, a monotonicidade da época ou `apply` falhar, a época
+    ///   **não** é avançada e `verified_certificates` permanece inalterado (fail-closed).
+    /// - Se `apply` retornar `Ok(())`, a época é confirmada atomicamente antes da liberação do
+    ///   lock, eliminando corridas entre preparação e commit de época.
+    ///
+    /// Disciplina de ordem de locks: `quorum.last_accepted_epoch` deve sempre preceder
+    /// `SafetyPlaneEngine::inner` e drivers FSoE.
+    pub fn commit_with<F, E>(
+        &self,
+        cert: &CustodianQuorumCertificate,
+        expected_action: CustodianAction,
+        apply: F,
+    ) -> Result<QuorumVerificationReceipt, E>
+    where
+        F: FnOnce(&QuorumVerificationReceipt) -> Result<(), E>,
+        E: From<CustodianQuorumError>,
+    {
+        if cert.action != expected_action {
+            return Err(CustodianQuorumError::ActionMismatch {
+                expected: expected_action,
+                found: cert.action,
+            }
+            .into());
+        }
+        let mut epoch_guard = self
+            .last_accepted_epoch
+            .lock()
+            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
+        if cert.epoch == 0 || cert.epoch <= *epoch_guard {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: cert.epoch,
+                last_accepted: *epoch_guard,
+            }
+            .into());
+        }
+        let receipt = self.verify_votes_for_receipt(cert, expected_action)?;
+        apply(&receipt)?;
+        *epoch_guard = receipt.epoch;
+        drop(epoch_guard);
+        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
+        Ok(receipt)
+    }
+
+    /// Valida criptograficamente um certificado `3/5` para `expected_action` e verifica a
+    /// monotonicidade da época **sem** commitar `last_accepted_epoch` nem incrementar o contador
+    /// de certificados verificados.
+    ///
+    /// Prefira [`Self::commit_with`] para executar a mutação de estado e o commit de época em
+    /// uma única seção crítica atômica.
+    #[deprecated(note = "use PhysicalCustodianQuorum::commit_with para commit atômico de época")]
+    pub fn prepare_certificate(
+        &self,
+        cert: &CustodianQuorumCertificate,
+        expected_action: CustodianAction,
+    ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
+        if cert.action != expected_action {
+            return Err(CustodianQuorumError::ActionMismatch {
+                expected: expected_action,
+                found: cert.action,
+            });
+        }
+        let last_accepted = self.last_accepted_epoch()?;
+        if cert.epoch == 0 || cert.epoch <= last_accepted {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: cert.epoch,
+                last_accepted,
+            });
+        }
+        self.verify_votes_for_receipt(cert, expected_action)
+    }
+
     /// Confirma atomicamente a época `epoch` previamente validada por [`Self::prepare_certificate`],
     /// rejeitando regressões concorrentes de forma fail-closed.
+    ///
+    /// Prefira [`Self::commit_with`] para executar a mutação de estado e o commit de época em
+    /// uma única seção crítica atômica.
+    #[deprecated(note = "use PhysicalCustodianQuorum::commit_with para commit atômico de época")]
     pub fn commit_epoch(&self, epoch: u64) -> Result<(), CustodianQuorumError> {
         let mut epoch_guard = self
             .last_accepted_epoch
@@ -874,9 +941,7 @@ impl PhysicalCustodianQuorum {
         cert: &CustodianQuorumCertificate,
         expected_action: CustodianAction,
     ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
-        let receipt = self.prepare_certificate(cert, expected_action)?;
-        self.commit_epoch(receipt.epoch)?;
-        Ok(receipt)
+        self.commit_with(cert, expected_action, |_| Ok(()))
     }
 }
 
@@ -943,7 +1008,8 @@ impl QuorumGuardedHardwareEStopDriver {
     }
 
     /// Limpa latches físicos (incluindo `quorum_kill` e `LEASH`) somente com certificado `3/5`
-    /// válido (`ClearHardwareLatch`) e após o driver FSoE subjacente confirmar reset.
+    /// válido (`ClearHardwareLatch`) e após o driver FSoE subjacente confirmar reset dentro da
+    /// seção crítica atômica do quórum.
     pub fn clear_latches_with_quorum(
         &self,
         cert: &CustodianQuorumCertificate,
@@ -951,17 +1017,16 @@ impl QuorumGuardedHardwareEStopDriver {
         if self.inner.is_hardware_estop_asserted() {
             return Err("hardware_estop_input_still_asserted".into());
         }
-        let receipt = self
-            .quorum
-            .prepare_certificate(cert, CustodianAction::ClearHardwareLatch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        self.inner.clear_latches()?;
         self.quorum
-            .commit_epoch(receipt.epoch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        self.quorum_kill_latched.store(false, Ordering::SeqCst);
-        self.leash_tripped.store(false, Ordering::SeqCst);
-        Ok(receipt)
+            .commit_with(cert, CustodianAction::ClearHardwareLatch, |_receipt| {
+                if self.inner.is_hardware_estop_asserted() {
+                    return Err("hardware_estop_input_still_asserted".into());
+                }
+                self.inner.clear_latches()?;
+                self.quorum_kill_latched.store(false, Ordering::SeqCst);
+                self.leash_tripped.store(false, Ordering::SeqCst);
+                Ok(())
+            })
     }
 }
 

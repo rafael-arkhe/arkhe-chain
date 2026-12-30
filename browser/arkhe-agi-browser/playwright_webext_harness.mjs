@@ -960,39 +960,45 @@ export async function startAdversarialFixtureServer() {
 
 /**
  * Resolve o runtime Playwright instalado no workspace sem depender de downloads externos.
+ * @param {object} [options]
+ * @param {string} [options.playwrightModule]
  * @returns {Promise<{ chromium: object, firefox: object }>}
  */
-async function loadPlaywrightRuntime() {
+async function loadPlaywrightRuntime(options = {}) {
   const candidates = [];
-  if (process.env.ARKHE_PLAYWRIGHT_MODULE) {
-    candidates.push(process.env.ARKHE_PLAYWRIGHT_MODULE);
+  if (typeof options.playwrightModule === "string") {
+    candidates.push(options.playwrightModule);
+  } else {
+    if (process.env.ARKHE_PLAYWRIGHT_MODULE) {
+      candidates.push(process.env.ARKHE_PLAYWRIGHT_MODULE);
+    }
+    candidates.push(
+      "@playwright/test",
+      "playwright",
+      pathToFileURL(
+        path.join(
+          REPO_ROOT,
+          "apps",
+          "arkhe-intra",
+          "node_modules",
+          "@playwright",
+          "test",
+          "index.mjs",
+        ),
+      ).href,
+      pathToFileURL(
+        path.join(
+          REPO_ROOT,
+          "apps",
+          "arkhe-govtech",
+          "node_modules",
+          "@playwright",
+          "test",
+          "index.mjs",
+        ),
+      ).href,
+    );
   }
-  candidates.push(
-    "@playwright/test",
-    "playwright",
-    pathToFileURL(
-      path.join(
-        REPO_ROOT,
-        "apps",
-        "arkhe-intra",
-        "node_modules",
-        "@playwright",
-        "test",
-        "index.mjs",
-      ),
-    ).href,
-    pathToFileURL(
-      path.join(
-        REPO_ROOT,
-        "apps",
-        "arkhe-govtech",
-        "node_modules",
-        "@playwright",
-        "test",
-        "index.mjs",
-      ),
-    ).href,
-  );
 
   for (const specifier of candidates) {
     try {
@@ -1880,7 +1886,9 @@ export async function runPlaywrightWebExtHarness(options = {}) {
     webExtModulePath: options.webExtModulePath,
   });
 
-  const { chromium, firefox } = await loadPlaywrightRuntime();
+  const { chromium, firefox } = await loadPlaywrightRuntime({
+    playwrightModule: options.playwrightModule,
+  });
   const fixtureServer = await startAdversarialFixtureServer();
 
   const browserRuns = {};

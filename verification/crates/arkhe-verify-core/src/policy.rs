@@ -268,6 +268,28 @@ pub fn evaluate(request: &Request, ctx: &Context) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Evaluates raw JSON request/context bytes fail-closed for WASM/host policy boundaries.
+/// Rejects oversized payloads, malformed JSON, and duplicate JSON object keys at any depth (`-1`),
+/// returning `1` on allow and `0` on policy rejection.
+pub fn evaluate_json_bytes(request: &[u8], context: &[u8]) -> i32 {
+    if request.len() > 1_048_576 || context.len() > 65_536 {
+        return -1;
+    }
+    let Ok(request_val) = crate::parse_json_value_no_duplicate_keys(request) else {
+        return -1;
+    };
+    let Ok(request) = serde_json::from_value::<Request>(request_val) else {
+        return -1;
+    };
+    let Ok(context_val) = crate::parse_json_value_no_duplicate_keys(context) else {
+        return -1;
+    };
+    let Ok(context) = serde_json::from_value::<Context>(context_val) else {
+        return -1;
+    };
+    i32::from(evaluate(&request, &context).is_ok())
+}
+
 /// Migration evidence is separate from runtime permissions. Reasons grant no access.
 #[derive(Debug, Clone)]
 pub struct VersionRestriction {

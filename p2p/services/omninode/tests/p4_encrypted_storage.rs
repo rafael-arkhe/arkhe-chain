@@ -1,0 +1,252 @@
+//! Testes de consumidor e negativos *fail-closed* do plano P4 no armazenamento SQLite WAL
+//! do OmniNode (`I-07` / `I-08` / `P2P-AC16` / `P2P-AC17`).
+//!
+//! Valida que o `ChunkStore` / `ChunkStorage` conectado ao codec único
+//! [`arkhe_p2p::XChaCha20Poly1305ChunkCodec`] (compatível com `omninode-client-js`):
+//! 1. Rejeita qualquer tentativa de persistir texto claro ou envelope sem AEAD válido;
+//! 2. Persiste e recupera chunks cifrados `XChaCha20-Poly1305` com durabilidade SQLite WAL;
+//! 3. Detecta e rejeita *fail-closed* corrupção de ciphertext (divergência de digest `BLAKE3-256`)
+//!    e adulteração de envelope/tag Poly1305 mesmo se o digest externo for forjado em disco.
+
+use arkhe_omninode_client::CidV1;
+use arkhe_p2p::{
+    p4_storage::{
+        EncryptedStorageEnvelope, PinStatus, AEAD_ALG_XCHACHA20_POLY1305, ENVELOPE_VERSION,
+        XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES,
+    },
+    EncryptedChunkCodec, XChaCha20Poly1305ChunkCodec,
+};
+use omninode_service::storage::{ChunkStorage, ChunkStorageError};
+use rusqlite::{params, Connection};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unique_temp_db(label: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-omninode-p4-{label}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("relógio do sistema válido")
+            .as_nanos()
+    ));
+    let db_path = dir.join("omninode_p4.db");
+    (dir, db_path)
+}
+
+/// Teste de consumidor negativo obrigatório:
+/// Se a validação de envelope AEAD ou integridade por digest `BLAKE3-256` for removida do
+/// `ChunkStore` do OmniNode, este teste falha imediatamente.
+#[tokio::test]
+async fn neg_omninode_rejects_plaintext_and_corrupted_aead_chunk() {
+    let (dir, db_path) = unique_temp_db("reject-plaintext-and-corrupted");
+    let codec: Arc<dyn EncryptedChunkCodec> = Arc::new(XChaCha20Poly1305ChunkCodec);
+    let storage = ChunkStorage::open_encrypted(&db_path, Arc::clone(&codec))
+        .expect("abrir ChunkStorage SQLite WAL em modo P4 cifrado");
+
+    let key = [0x3Cu8; XCHACHA20_KEY_BYTES];
+    let wrong_key = [0xC3u8; XCHACHA20_KEY_BYTES];
+    let plaintext = b"evidencia-confidencial-p4-omninode-nunca-em-claro";
+    let plain_cid = CidV1::from_bytes(plaintext);
+
+    // 1. Escrita direta em texto claro deve falhar fechada e não gravar nada no SQLite.
+    let err_plaintext = storage
+        .put(plain_cid.clone(), plaintext.to_vec())
+        .expect_err("ChunkStorage P4 deve rejeitar payload em texto claro");
+    assert!(
+        matches!(err_plaintext, ChunkStorageError::EncryptedChunkRejected(_)),
+        "esperado EncryptedChunkRejected para texto claro, obtido: {err_plaintext:?}"
+    );
+    assert_eq!(
+        storage.get(&plain_cid).expect("consulta após rejeição"),
+        None,
+        "nenhum byte em claro pode ser persistido após rejeição fail-closed"
+    );
+
+    // 2. Envelope forjado com algoritmo inválido ("none") ou digest idêntico ao plaintext
+    //    deve ser rejeitado antes da persistência.
+    let (ref_env, _) = codec
+        .seal_chunk_with_nonce(&key, &[0x11u8; XCHACHA20_NONCE_BYTES], plaintext)
+        .expect("obter digest BLAKE3 de referência");
+    let plain_b3 = ref_env.plaintext_blake3;
+    let forged_unencrypted_env = EncryptedStorageEnvelope {
+        version: ENVELOPE_VERSION,
+        aead_alg: "none".to_string(),
+        nonce: hex::encode([0x11u8; XCHACHA20_NONCE_BYTES]),
+        ciphertext_blake3: plain_b3.clone(),
+        plaintext_blake3: plain_b3,
+        cid: String::new(),
+        pin_status: PinStatus::Unpinned,
+        filecoin_deal_proof: None,
+    };
+    let err_unencrypted_env = storage
+        .put_encrypted(plain_cid.clone(), &forged_unencrypted_env, plaintext)
+        .expect_err("envelope sem XChaCha20-Poly1305 deve ser rejeitado");
+    assert!(matches!(
+        err_unencrypted_env,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    // 3. Chunk cifrado legítimo (`XChaCha20-Poly1305` + `BLAKE3-256`) é aceito,
+    //    sobrevive a reinício do SQLite WAL e decifra exatamente para o plaintext original.
+    let sealed_env = storage
+        .seal_and_put(plain_cid.clone(), &key, plaintext)
+        .expect("selagem e persistência P4 válidas devem suceder");
+    assert_eq!(sealed_env.aead_alg, AEAD_ALG_XCHACHA20_POLY1305);
+
+    drop(storage);
+    let reopened = ChunkStorage::open_encrypted(&db_path, Arc::clone(&codec))
+        .expect("reabrir ChunkStorage SQLite WAL em modo P4 cifrado");
+
+    let recovered = reopened
+        .open_encrypted_chunk(&plain_cid, &key)
+        .expect("leitura e decifragem P4 válidas")
+        .expect("chunk P4 deve sobreviver após reinício");
+    assert_eq!(recovered, plaintext);
+
+    // Chave incorreta deve falhar na autenticação Poly1305.
+    let err_wrong_key = reopened
+        .open_encrypted_chunk(&plain_cid, &wrong_key)
+        .expect_err("chave incorreta deve falhar na autenticação AEAD");
+    assert!(matches!(
+        err_wrong_key,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    // 4. Corrupção de 1 bit no ciphertext armazenado diretamente no SQLite:
+    //    leituras síncronas, assíncronas e `get_encrypted` devem falhar fechadas.
+    let cid_str = plain_cid.to_string_repr();
+    let original_blob: Vec<u8> = {
+        let conn = Connection::open(&db_path).expect("abrir SQLite direto para corrupção");
+        let mut blob: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM omninode_chunks WHERE cid = ?1",
+                params![&cid_str],
+                |row| row.get(0),
+            )
+            .expect("ler blob armazenado");
+        let original = blob.clone();
+        let last_idx = blob.len() - 1;
+        blob[last_idx] ^= 0x01;
+        conn.execute(
+            "UPDATE omninode_chunks SET data = ?1 WHERE cid = ?2",
+            params![&blob, &cid_str],
+        )
+        .expect("gravar blob corrompido no SQLite");
+        original
+    };
+
+    let err_corrupted_get = reopened
+        .get(&plain_cid)
+        .expect_err("get() deve rejeitar chunk com ciphertext corrompido");
+    assert!(matches!(
+        err_corrupted_get,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    let err_corrupted_async = reopened
+        .get_by_cid_str_async(cid_str.clone())
+        .await
+        .expect_err("get_by_cid_str_async() deve rejeitar chunk corrompido");
+    assert!(matches!(
+        err_corrupted_async,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    let err_corrupted_encrypted = reopened
+        .get_encrypted(&plain_cid)
+        .expect_err("get_encrypted() deve rejeitar divergência de digest BLAKE3");
+    assert!(matches!(
+        err_corrupted_encrypted,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    // 5. Mesmo se um atacante adulterar o ciphertext E recalcular `ciphertext_blake3` no
+    //    envelope armazenado em disco, `open_encrypted_chunk()` deve falhar na tag AEAD Poly1305.
+    let (mut forged_env, mut forged_ct) = codec
+        .decode_and_validate_chunk(&original_blob)
+        .expect("decodificar blob original");
+    forged_ct[0] ^= 0x80;
+    let (forged_ct_digest_env, _) = codec
+        .seal_chunk_with_nonce(&key, &[0x22u8; XCHACHA20_NONCE_BYTES], &forged_ct)
+        .expect("obter digest BLAKE3 do ciphertext adulterado");
+    forged_env.ciphertext_blake3 = forged_ct_digest_env.plaintext_blake3;
+    let forged_wire = codec
+        .encode_encrypted_chunk(&forged_env, &forged_ct)
+        .expect("re-enquadrar envelope com digest externo recalculado");
+    {
+        let conn = Connection::open(&db_path).expect("abrir SQLite para ataque de tag AEAD");
+        conn.execute(
+            "UPDATE omninode_chunks SET data = ?1 WHERE cid = ?2",
+            params![&forged_wire, &cid_str],
+        )
+        .expect("gravar envelope com tag adulterada");
+    }
+
+    let err_aead_tag = reopened
+        .open_encrypted_chunk(&plain_cid, &key)
+        .expect_err("tag AEAD Poly1305 inválida deve ser rejeitada fail-closed");
+    assert!(matches!(
+        err_aead_tag,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    // 6. Substituição direta no SQLite por texto claro também deve ser rejeitada na leitura.
+    {
+        let conn = Connection::open(&db_path).expect("abrir SQLite para injeção de plaintext");
+        conn.execute(
+            "UPDATE omninode_chunks SET data = ?1 WHERE cid = ?2",
+            params![plaintext.as_slice(), &cid_str],
+        )
+        .expect("injetar plaintext no SQLite");
+    }
+    let err_injected_plain = reopened
+        .get(&plain_cid)
+        .expect_err("leitura de plaintext injetado em disco deve ser rejeitada");
+    assert!(matches!(
+        err_injected_plain,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn omninode_p4_codec_matches_deterministic_xchacha20_omninode_client_js_vector() {
+    // Vetor determinístico compatível com `p2p/packages/omninode-client-js/src/p4-storage.ts`
+    // (XChaCha20-Poly1305 + AAD `arkhe-p4-v1|xchacha20-poly1305|<plaintext_blake3>`).
+    let codec = Arc::new(XChaCha20Poly1305ChunkCodec);
+    let storage =
+        ChunkStorage::in_memory_encrypted(codec.clone()).expect("ChunkStorage em memória P4");
+
+    let key = [0x24u8; XCHACHA20_KEY_BYTES];
+    let nonce = [0x7Bu8; XCHACHA20_NONCE_BYTES];
+    let plaintext = b"vetor-paridade-omninode-client-js-p4";
+    let cid = CidV1::from_bytes(plaintext);
+
+    let (envelope, ciphertext) = codec
+        .seal_chunk_with_nonce(&key, &nonce, plaintext)
+        .expect("selagem determinística XChaCha20-Poly1305");
+    assert_eq!(envelope.version, ENVELOPE_VERSION);
+    assert_eq!(envelope.aead_alg, AEAD_ALG_XCHACHA20_POLY1305);
+    assert_eq!(envelope.nonce, hex::encode(nonce));
+
+    storage
+        .put_encrypted(cid.clone(), &envelope, &ciphertext)
+        .expect("persistir vetor determinístico no ChunkStorage");
+
+    let (stored_env, stored_ct) = storage
+        .get_encrypted(&cid)
+        .expect("ler envelope validado")
+        .expect("chunk deve existir");
+    assert_eq!(stored_env, envelope);
+    assert_eq!(stored_ct, ciphertext);
+
+    let decrypted = storage
+        .open_encrypted_chunk(&cid, &key)
+        .expect("decifrar chunk determinístico")
+        .expect("plaintext recuperado");
+    assert_eq!(decrypted, plaintext);
+}
