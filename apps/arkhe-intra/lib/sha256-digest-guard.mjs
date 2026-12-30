@@ -1,0 +1,38 @@
+/**
+ * Contrato compartilhado de validação fail-closed para digests SHA-256 canônicos
+ * (`sha256:<64 hex lowercase>`) nos módulos de telemetria e governança do USF P7.
+ *
+ * Rejeita formatos inválidos e placeholders triviais uniformes
+ * (ex.: `sha256:0000...`, `sha256:aaaa...`, `sha256:ffff...`).
+ */
+
+/** @type {RegExp} */
+export const CANONICAL_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+/** @type {RegExp} */
+const PLACEHOLDER_SHA256_DIGEST_RE = /^sha256:([0-9a-f])\1{63}$/;
+
+/**
+ * Indica se `value` corresponde a um digest SHA-256 placeholder uniforme
+ * (64 dígitos hexadecimais minúsculos idênticos após o prefixo `sha256:`).
+ *
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isPlaceholderSha256Digest(value) {
+  if (typeof value !== 'string') return false;
+  return PLACEHOLDER_SHA256_DIGEST_RE.test(value);
+}
+
+/**
+ * Valida em modo fail-closed se `value` é um digest SHA-256 canônico
+ * (`sha256:<64 hex lowercase>`) e não é um placeholder trivial uniforme.
+ *
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isValidCanonicalSha256Digest(value) {
+  if (typeof value !== 'string') return false;
+  if (!CANONICAL_SHA256_DIGEST_RE.test(value)) return false;
+  return !isPlaceholderSha256Digest(value);
+}
