@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.operational_governance import (
+        AsmCandidateAct as AsmCandidateAct,
+    )
+    from arkhe_runtime.operational_governance import (
         AsmSlotCandidateAct as AsmSlotCandidateAct,
+    )
+    from arkhe_runtime.operational_governance import (
+        AsmTransitionKind as AsmTransitionKind,
     )
 
 from arkhe_runtime.aaca_operational_seams import (
@@ -36,6 +42,7 @@ from arkhe_runtime.aaca_operational_seams import (
     validate_containment_level,
 )
 from arkhe_runtime.autonomous_state_management import (
+    ACTION_TYPE_STATE_TRANSITION,
     AsmDecisionKind,
     AsmError,
     AsmTransitionProposal,
@@ -99,13 +106,6 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifestError,
     OpenWeightBundleSpec,
     is_executable_threshold,
-)
-from arkhe_runtime.operational_governance import (
-    ACTION_TYPE_STATE_TRANSITION,
-    AsmCandidateAct,
-)
-from arkhe_runtime.operational_governance import (
-    AsmTransitionKind as AsmTransitionKind,
 )
 from arkhe_runtime.teleology.evaluator import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP,
@@ -509,11 +509,11 @@ def build_g_fail_payload(
     }
 
 
-_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
-    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
-    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
-    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
-    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
+_ASM_DECISION_TO_TRANSITION_KIND_NAME: dict[AsmDecisionKind, str] = {
+    AsmDecisionKind.RETAIN: "ASM_RETAIN",
+    AsmDecisionKind.COMPRESS: "ASM_COMPRESS",
+    AsmDecisionKind.RETIRE: "ASM_RETIRE",
+    AsmDecisionKind.RETRO_REWEIGHT: "ASM_RETRO_REWEIGHT",
 }
 
 
@@ -523,8 +523,10 @@ def asm_proposal_to_candidate_act(
     action_scope: str = "scope:asm:working-memory:v1",
 ) -> AsmCandidateAct:
     """Converte uma `AsmTransitionProposal` no contrato canônico `AsmCandidateAct`."""
+    from arkhe_runtime.operational_governance import AsmCandidateAct, AsmTransitionKind
+
     return AsmCandidateAct(
-        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
+        transition_kind=AsmTransitionKind(_ASM_DECISION_TO_TRANSITION_KIND_NAME[proposal.decision]),
         target_keys=(proposal.slot_id,),
         rationale_digest=proposal.canonical_digest,
         action_scope=action_scope,
@@ -5547,3 +5549,17 @@ class EvmActionGateAdapter:
             reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
             metadata=receipt.to_dict(),
         )
+
+
+_LAZY_OPERATIONAL_GOVERNANCE_EXPORTS: frozenset[str] = frozenset(
+    {"AsmCandidateAct", "AsmSlotCandidateAct", "AsmTransitionKind"}
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve re-exports legados de `operational_governance` sob demanda (PEP 562)."""
+    if name in _LAZY_OPERATIONAL_GOVERNANCE_EXPORTS:
+        from arkhe_runtime import operational_governance as _operational_governance
+
+        return getattr(_operational_governance, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
