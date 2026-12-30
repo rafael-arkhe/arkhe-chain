@@ -2062,6 +2062,302 @@ export class RealityCompilerBridge {
       artifact_sha256: rirDigest.hex,
     });
   }
+
+  /**
+   * Conversor explícito `AB-M17` -> envelope Reality IR v0 (`arkhe.reality-ir`,
+   * `format_version = "0"`, `canonicalization_profile = "RIR-C14N-2"`) validável por
+   * `python/reality_compiler/rir_v0_c14n2.py::validate_reality_ir_v0`, preservando
+   * o `schema_version` canônico (`arkhe.reality_ir.v0`) emitido pela ponte.
+   */
+  toRealityIrV0Envelope(artifact, options = {}) {
+    return toRealityIrV0Envelope(artifact, options);
+  }
+}
+
+const REALITY_IR_V0_COLLECTIONS = REALITY_IR_V0_CONTRACT.collection_names;
+
+const AB_M17_NODE_TYPE_TO_RIR_V0 = Object.freeze({
+  [KnowledgeNodeType.OBSERVATION]: Object.freeze({
+    collection: "observations",
+    epistemic_state: "UNASSESSED",
+  }),
+  [KnowledgeNodeType.CANDIDATE_CLAIM]: Object.freeze({
+    collection: "hypotheses",
+    epistemic_state: "PROPOSED",
+  }),
+  [KnowledgeNodeType.HYPOTHESIS]: Object.freeze({
+    collection: "hypotheses",
+    epistemic_state: "PROPOSED",
+  }),
+  [KnowledgeNodeType.INFERENCE]: Object.freeze({
+    collection: "inferences",
+    epistemic_state: "PROPOSED",
+  }),
+  [KnowledgeNodeType.SIMULATION_RESULT]: Object.freeze({
+    collection: "predictions",
+    epistemic_state: "UNASSESSED",
+  }),
+  [KnowledgeNodeType.EVALUATION_RECORD]: Object.freeze({
+    collection: "evidence",
+    epistemic_state: "UNASSESSED",
+    evidence_truth: "NEITHER",
+  }),
+});
+
+function assertJsonFiniteValue(value, context = "artifact") {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M17",
+        `Valor numérico não-finito (NaN/Infinity) proibido em ${context} para Reality IR v0.`
+      );
+    }
+    return;
+  }
+  if (value instanceof Uint8Array) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      `Tipo binário não JSON-serializável proibido em ${context} para Reality IR v0.`
+    );
+  }
+  if (Array.isArray(value)) {
+    for (let idx = 0; idx < value.length; idx += 1) {
+      assertJsonFiniteValue(value[idx], `${context}[${idx}]`);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [key, val] of Object.entries(value)) {
+      if (val !== undefined) {
+        assertJsonFiniteValue(val, `${context}.${key}`);
+      }
+    }
+    return;
+  }
+  throw new CognitiveBridgeError(
+    RejectionCode.REJECTED_INVALID_INPUT,
+    "AB-M17",
+    `Tipo não serializável em ${context} para Reality IR v0: ${typeof value}.`
+  );
+}
+
+/**
+ * Converte um artefato `AB-M17` (`arkhe.reality_ir.v0`) em envelope
+ * Reality IR v0 (`arkhe.reality-ir`, perfil `RIR-C14N-2`) preservando os metadados de origem.
+ *
+ * @param {Record<string, unknown>} artifact
+ * @param {Record<string, unknown>} [options]
+ */
+export function toRealityIrV0Envelope(artifact, options = {}) {
+  if (!isPlainObject(artifact)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "Artefato AB-M17 deve ser um objeto válido para conversão Reality IR v0."
+    );
+  }
+  if (!isPlainObject(options)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "Opções de conversão Reality IR v0 devem ser um objeto válido."
+    );
+  }
+  if (FORBIDDEN_EPISTEMIC_SET.has(artifact.epistemic_status)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_AUTO_VERIFIED_FACT_FORBIDDEN,
+      "AB-M17",
+      "toRealityIrV0Envelope nunca promove automaticamente artefatos para VERIFIED_FACT."
+    );
+  }
+  if (artifact.can_authorize_browser_action !== false) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_BROWSER_ACTION_AUTH_FORBIDDEN,
+      "AB-M17",
+      "Artefatos convertidos para Reality IR v0 devem manter can_authorize_browser_action=false."
+    );
+  }
+  if (artifact.module_id !== "AB-M17") {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      `Artefato deve originar de AB-M17 (recebido: '${String(artifact.module_id)}').`
+    );
+  }
+  if (!VALID_NODE_TYPES.has(artifact.node_type)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_NODE_TYPE,
+      "AB-M17",
+      `Tipo de nó não suportado para conversão Reality IR v0: ${String(artifact.node_type)}.`
+    );
+  }
+
+  const expectedLegacyStatus = NODE_TYPE_TO_EPISTEMIC_STATUS[artifact.node_type];
+  if (artifact.epistemic_status !== expectedLegacyStatus) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_EPISTEMIC_COLLAPSE_FORBIDDEN,
+      "AB-M17",
+      `Status epistêmico incompatível para ${artifact.node_type}: recebido '${String(artifact.epistemic_status)}', esperado '${expectedLegacyStatus}'.`
+    );
+  }
+
+  if (!isNonEmptyString(artifact.artifact_sha256) || !SHA256_HEX_REGEX.test(artifact.artifact_sha256)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+      "AB-M17",
+      "Artefato AB-M17 exige artifact_sha256 hexadecimal SHA-256 válido."
+    );
+  }
+
+  assertJsonFiniteValue(artifact, "artifact");
+  assertJsonFiniteValue(options, "options");
+
+  const rawArtifactId = isNonEmptyString(artifact.observation_id)
+    ? artifact.observation_id.trim()
+    : isNonEmptyString(artifact.claim_id)
+      ? artifact.claim_id.trim()
+      : isNonEmptyString(artifact.artifact_id)
+        ? artifact.artifact_id.trim()
+        : null;
+
+  if (!rawArtifactId) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "Artefato AB-M17 exige observation_id, claim_id ou artifact_id não vazio."
+    );
+  }
+
+  const createdAtCandidate = options.createdAt ?? artifact.provenance?.captured_at;
+  assertValidIsoTimestamp(
+    createdAtCandidate,
+    "AB-M17",
+    "createdAt",
+    RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT
+  );
+  const createdAt = createdAtCandidate.trim();
+
+  const documentId = isNonEmptyString(options.documentId)
+    ? options.documentId.trim()
+    : `rir_${rawArtifactId}`;
+
+  const title = isNonEmptyString(options.title)
+    ? options.title.trim()
+    : isNonEmptyString(artifact.title)
+      ? artifact.title.trim()
+      : isNonEmptyString(artifact.statement)
+        ? artifact.statement.trim()
+        : `AB-M17 ${artifact.node_type} (${rawArtifactId})`;
+
+  const domain = isNonEmptyString(options.domain)
+    ? options.domain.trim()
+    : "arkhe.agi-browser.ab-m17";
+  const scope = isNonEmptyString(options.scope)
+    ? options.scope.trim()
+    : "untrusted-external-observation";
+  const producer = isNonEmptyString(options.producer)
+    ? options.producer.trim()
+    : "arkhe-agi-browser/AB-M17";
+
+  const mapping = AB_M17_NODE_TYPE_TO_RIR_V0[artifact.node_type];
+
+  const artifactDigest = {
+    algorithm: "sha256",
+    hex: artifact.artifact_sha256,
+    domain_separator: "arkhe.reality-ir.v0:ab-m17:artifact",
+  };
+
+  const inputDigests = [artifactDigest];
+  if (
+    isPlainObject(artifact.provenance) &&
+    isNonEmptyString(artifact.provenance.content_sha256) &&
+    SHA256_HEX_REGEX.test(artifact.provenance.content_sha256)
+  ) {
+    inputDigests.push({
+      algorithm: "sha256",
+      hex: artifact.provenance.content_sha256,
+      domain_separator: "arkhe.reality-ir.v0:ab-m17:content",
+    });
+  }
+  inputDigests.sort((a, b) =>
+    `${a.algorithm}|${a.domain_separator}|${a.hex}`.localeCompare(
+      `${b.algorithm}|${b.domain_separator}|${b.hex}`
+    )
+  );
+
+  const collectionPresence = {};
+  for (const colName of REALITY_IR_V0_COLLECTIONS) {
+    collectionPresence[colName] = colName === mapping.collection ? "PRESENT" : "ABSENT";
+  }
+
+  const collectionItem = {
+    id: rawArtifactId,
+    epistemic_state: mapping.epistemic_state,
+    validation_state: "NOT_VALIDATED",
+    digest: artifactDigest,
+    node_type: artifact.node_type,
+    legacy_epistemic_status: artifact.epistemic_status,
+    can_authorize_browser_action: false,
+    trust_level: artifact.trust_level ?? TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+    ...(mapping.evidence_truth !== undefined ? { evidence_truth: mapping.evidence_truth } : {}),
+    ...(isPlainObject(artifact.provenance) ? { provenance: clonePlain(artifact.provenance) } : {}),
+    ...(isNonEmptyString(artifact.derived_from_observation_id)
+      ? { derived_from_observation_id: artifact.derived_from_observation_id.trim() }
+      : {}),
+    ...(isNonEmptyString(artifact.statement) ? { statement: artifact.statement.trim() } : {}),
+    ...(isNonEmptyString(artifact.title) ? { title: artifact.title.trim() } : {}),
+    ...(artifact.metadata !== undefined ? { metadata: clonePlain(artifact.metadata) } : {}),
+    ...(artifact.payload !== undefined ? { payload: clonePlain(artifact.payload) } : {}),
+  };
+
+  const envelope = {
+    format: "arkhe.reality-ir",
+    format_version: "0",
+    canonicalization_profile: "RIR-C14N-2",
+    header: {
+      document_id: documentId,
+      title,
+      created_at: createdAt,
+      epistemic_state: mapping.epistemic_state,
+      validation_state: "NOT_VALIDATED",
+      source_digest: artifactDigest,
+    },
+    semantic_contract: {
+      domain,
+      scope,
+      strict_additional_properties: true,
+      belnap_four_valued: true,
+      require_intervention_authorization: true,
+    },
+    provenance: {
+      producer,
+      traceability_matrix_version: "RIR-TRACEABILITY-MATRIX-v0.2",
+      input_digests: inputDigests,
+    },
+    uncertainty_model: {
+      profile: "EPISTEMIC",
+      specs: [],
+    },
+    extensions: {
+      ab_m17_legacy_schema_version: isNonEmptyString(artifact.schema_version)
+        ? artifact.schema_version.trim()
+        : REALITY_IR_V0_CONTRACT.schema_version,
+      ab_m17_module_id: "AB-M17",
+      ab_m17_node_type: artifact.node_type,
+      ab_m17_epistemic_status: artifact.epistemic_status,
+      can_authorize_browser_action: false,
+      trust_level: artifact.trust_level ?? TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+    },
+    collection_presence: collectionPresence,
+    [mapping.collection]: [collectionItem],
+  };
+
+  return deepFreeze(envelope);
 }
 
 /**

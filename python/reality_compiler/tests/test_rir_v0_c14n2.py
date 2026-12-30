@@ -12,6 +12,8 @@ import ast
 import hashlib
 import json
 import math
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -495,8 +497,6 @@ def test_digest_and_json_value_fail_closed_checks() -> None:
 
 def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
     """Teste consumidor cross-runtime: Node.js (AB-M17) == Python stdlib (RIR-C14N-2) + /reality-compiler/v1."""
-    import subprocess
-
     from reality_compiler.service_cli import API_PREFIX, ApiRequest, RealityCompilerService
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -587,3 +587,59 @@ def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
     assert response.body["epistemic_category"] == "OBSERVATION"
     assert response.body["is_synthetic"] is False
     assert len(response.body["raw_digest_sha256"]) == 64
+
+
+def test_ab_m17_to_reality_ir_v0_envelope_validates_with_rir_c14n_2() -> None:
+    """Valida envelopes emitidos por `cognitive_research_bridge.mjs::toRealityIrV0Envelope()`."""
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node runtime indisponível neste ambiente")
+        return
+
+    repo_root = Path(__file__).resolve().parents[3]
+    bridge_path = repo_root / "browser" / "arkhe-agi-browser" / "cognitive_research_bridge.mjs"
+    script = f"""
+import {{ RealityCompilerBridge, KnowledgeNodeType }} from {json.dumps(bridge_path.as_uri())};
+const bridge = new RealityCompilerBridge();
+const obs = bridge.compileCapturedPageToObservation({{
+  source_url: "https://example.org/benchmark",
+  captured_at: "2026-12-29T12:10:00Z",
+  tab_identity: {{ tab_id: "tab-17", origin: "https://example.org" }},
+  content: "latencia_p99_ms=42",
+  title: "Benchmark Público",
+}});
+const claim = bridge.compileCandidateClaim(obs, {{
+  statement: "A latência p99 observada na captura foi de 42ms.",
+}});
+const evalRec = bridge.compileTypedArtifact(KnowledgeNodeType.EVALUATION_RECORD, {{
+  summary: "Registro inicial sem validação independente",
+}});
+console.log(JSON.stringify({{
+  obs_schema: obs.schema_version,
+  claim_schema: claim.schema_version,
+  envelopes: [
+    bridge.toRealityIrV0Envelope(obs),
+    bridge.toRealityIrV0Envelope(claim, {{ createdAt: "2026-12-29T12:15:00Z" }}),
+    bridge.toRealityIrV0Envelope(evalRec, {{ createdAt: "2026-12-29T12:20:00Z" }}),
+  ],
+}}));
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    emitted = json.loads(proc.stdout)
+    assert emitted["obs_schema"] == REALITY_IR_PROTO_PACKAGE
+    assert emitted["claim_schema"] == REALITY_IR_PROTO_PACKAGE
+
+    for envelope in emitted["envelopes"]:
+        report = validate_reality_ir_v0(envelope)
+        assert report.valid is True
+        assert report.format == REALITY_IR_FORMAT
+        assert report.format_version == REALITY_IR_FORMAT_VERSION
+        assert report.canonicalization_profile == RIR_C14N_2_PROFILE
+        c14n = canonicalize_rir_c14n_2(envelope)
+        assert c14n.digest == report.digest

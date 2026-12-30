@@ -23,21 +23,24 @@ except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imp
     M7GovernanceGate = None  # type: ignore[assignment,misc]
     RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
 
-from arkhe_runtime.aaca_algorithm_card import (
-    AdmissionGateId,
-    AlgorithmCardError,
-    AlgorithmCardV1,
-    AlgorithmFamily,
-    EpistemicState,
-    VanillaGapReport,
-)
-from arkhe_runtime.aaca_calibration_conformal import (
-    ConformalCoverageReport,
-    EceReport,
-    NonconformityMode,
-    evaluate_conformal_shift,
-    evaluate_ece,
-)
+try:
+    from arkhe_runtime.aaca_algorithm_card import (
+        AdmissionGateId,
+        AlgorithmCardError,
+        AlgorithmCardV1,
+        AlgorithmFamily,
+        EpistemicState,
+        VanillaGapReport,
+    )
+    from arkhe_runtime.aaca_calibration_conformal import (
+        ConformalCoverageReport,
+        EceReport,
+        NonconformityMode,
+        evaluate_conformal_shift,
+        evaluate_ece,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 from arkhe_runtime.agitb_signal_benchmark import (
     AGITB_CHECKLIST_ITEM_ID,
     AGITB_SCHEMA_VERSION,
@@ -68,67 +71,71 @@ from arkhe_runtime.agitb_signal_benchmark import (
 from arkhe_runtime.agitb_signal_benchmark import (
     ALLOWED_SIGNAL_RESULT_KEYS as AGITB_ALLOWED_SIGNAL_RESULT_KEYS,
 )
-from arkhe_runtime.autonomous_state_management import (
-    ACTION_TYPE_STATE_TRANSITION,
-    ASM_BEHAVIORAL_INVARIANTS,
-    ASM_BENCHMARK_IDS,
-    ASM_CLAIM_REGISTRY_VERSION,
-    ASM_CYCLE_REPORT_SCHEMA_VERSION,
-    ASM_PROPOSAL_SCHEMA_VERSION,
-    ASM_SCHEMA_VERSION,
-    BELIEF_STATE_SCHEMA_VERSION,
-    BELIEF_UNCERTAINTY_MAX_BPS,
-    AsmBehavioralInvariant,
-    AsmBenchmarkId,
-    AsmBenchmarkResult,
-    AsmClaimRegistry,
-    AsmClaimRegistryEntry,
-    AsmCycleReport,
-    AsmDecisionKind,
-    AsmError,
-    AsmStateEntry,
-    AsmStateManager,
-    AsmStateStatus,
-    AsmTransitionProposal,
-    AsmTransitionReceipt,
-    AsmValidationError,
-    AutonomousStateController,
-    AutonomousStateManager,
-    BeliefConflictRecord,
-    BeliefKind,
-    BeliefRecord,
-    BeliefStateError,
-    BeliefStateSnapshot,
-    BeliefStateStore,
-    InMemoryBeliefStateStore,
-    StateCandidateAct,
-    WorkingMemorySlot,
-    WormGraphAsmStateManager,
-    run_asm_benchmarks,
-    validate_unit_interval,
-)
-from arkhe_runtime.ledger_v0616 import (
-    AnchorAuthorityService,
-    AuthorityTrustStore,
-    LedgerV0616,
-    PrincipalSigner,
-    quarantine_and_recover_segment,
-    register_new_ledger,
-)
-from arkhe_runtime.teleology.evaluator import (
-    ATBenchClaimAdapter,
-    ClaimRegistryEntry,
-    CompositionalTrajectoryEvaluator,
-    HINTBenchClaimAdapter,
-    TrajectoryClaimRegistry,
-    TrajectoryRiskEvaluatorProtocol,
-)
-from arkhe_runtime.teleology.evaluator import (
-    TrajectoryRiskReport as CompositionalTrajectoryRiskReport,
-)
-from arkhe_runtime.teleology.evaluator import (
-    TrajectoryStep as CompositionalTrajectoryStep,
-)
+
+try:
+    from arkhe_runtime.autonomous_state_management import (
+        ACTION_TYPE_STATE_TRANSITION,
+        ASM_BEHAVIORAL_INVARIANTS,
+        ASM_BENCHMARK_IDS,
+        ASM_CLAIM_REGISTRY_VERSION,
+        ASM_CYCLE_REPORT_SCHEMA_VERSION,
+        ASM_PROPOSAL_SCHEMA_VERSION,
+        ASM_SCHEMA_VERSION,
+        BELIEF_STATE_SCHEMA_VERSION,
+        BELIEF_UNCERTAINTY_MAX_BPS,
+        AsmBehavioralInvariant,
+        AsmBenchmarkId,
+        AsmBenchmarkResult,
+        AsmClaimRegistry,
+        AsmClaimRegistryEntry,
+        AsmCycleReport,
+        AsmDecisionKind,
+        AsmError,
+        AsmStateEntry,
+        AsmStateManager,
+        AsmStateStatus,
+        AsmTransitionProposal,
+        AsmTransitionReceipt,
+        AsmValidationError,
+        AutonomousStateController,
+        AutonomousStateManager,
+        BeliefConflictRecord,
+        BeliefKind,
+        BeliefRecord,
+        BeliefStateError,
+        BeliefStateSnapshot,
+        BeliefStateStore,
+        InMemoryBeliefStateStore,
+        StateCandidateAct,
+        WorkingMemorySlot,
+        WormGraphAsmStateManager,
+        run_asm_benchmarks,
+        validate_unit_interval,
+    )
+    from arkhe_runtime.ledger_v0616 import (
+        AnchorAuthorityService,
+        AuthorityTrustStore,
+        LedgerV0616,
+        PrincipalSigner,
+        quarantine_and_recover_segment,
+        register_new_ledger,
+    )
+    from arkhe_runtime.teleology.evaluator import (
+        ATBenchClaimAdapter,
+        ClaimRegistryEntry,
+        CompositionalTrajectoryEvaluator,
+        HINTBenchClaimAdapter,
+        TrajectoryClaimRegistry,
+        TrajectoryRiskEvaluatorProtocol,
+    )
+    from arkhe_runtime.teleology.evaluator import (
+        TrajectoryRiskReport as CompositionalTrajectoryRiskReport,
+    )
+    from arkhe_runtime.teleology.evaluator import (
+        TrajectoryStep as CompositionalTrajectoryStep,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 
 try:
     from arkhe_runtime.aaca import (
@@ -232,54 +239,57 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only imports without numpy
     pass
 
-from arkhe_runtime.ag1_ag3_ag4_gates import (
-    AACA_SCHEMA_VERSION,
-    AacaGateDecision,
-    Ag1LinearGate,
-    Ag1LinearGateProtocol,
-    Ag3InstanceProbabilisticGate,
-    Ag3InstanceProbabilisticGateProtocol,
-    Ag4StructureUncertaintyGate,
-    Ag4StructureUncertaintyGateProtocol,
-    AlgorithmId,
-    BayesianNetworkQueryInput,
-    CollinearityRankInput,
-    EvidenceArtifact,
-    GateId,
-    GpConformalInput,
-    HebNbCalibrationInput,
-    InvariantSpec,
-    KnnDimensionalityInput,
-    LassoSupportInput,
-    LinearLeverageInput,
-    RidgeScaleInput,
-    derive_epistemic_state,
-    is_d_separated,
-)
-from arkhe_runtime.ag8_neural_rl_gate import (
-    AG8_DECISION_DIGEST_DOMAIN,
-    AG8_GATE_ID,
-    AG8_SCHEMA_VERSION,
-    DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
-    DEFAULT_MIN_RNN_RETENTION_ACCURACY,
-    DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
-    DEFAULT_VANILLA_GAP_TOLERANCE,
-    Ag8AlgorithmFamily,
-    Ag8AlgorithmId,
-    Ag8EpistemicState,
-    Ag8GateError,
-    Ag8GateStatus,
-    Ag8GateVerdict,
-    Ag8ModelSubmission,
-    Ag8NeuralRlGate,
-    Ag8NeuralRlGateProtocol,
-    NeuralVerificationArtifact,
-    NeuralVerificationMethod,
-    RlPolicyVerification,
-    RlVerificationMode,
-    RnnLongSequenceMemoryReport,
-    compute_ag8_decision_digest,
-)
+try:
+    from arkhe_runtime.ag1_ag3_ag4_gates import (
+        AACA_SCHEMA_VERSION,
+        AacaGateDecision,
+        Ag1LinearGate,
+        Ag1LinearGateProtocol,
+        Ag3InstanceProbabilisticGate,
+        Ag3InstanceProbabilisticGateProtocol,
+        Ag4StructureUncertaintyGate,
+        Ag4StructureUncertaintyGateProtocol,
+        AlgorithmId,
+        BayesianNetworkQueryInput,
+        CollinearityRankInput,
+        EvidenceArtifact,
+        GateId,
+        GpConformalInput,
+        HebNbCalibrationInput,
+        InvariantSpec,
+        KnnDimensionalityInput,
+        LassoSupportInput,
+        LinearLeverageInput,
+        RidgeScaleInput,
+        derive_epistemic_state,
+        is_d_separated,
+    )
+    from arkhe_runtime.ag8_neural_rl_gate import (
+        AG8_DECISION_DIGEST_DOMAIN,
+        AG8_GATE_ID,
+        AG8_SCHEMA_VERSION,
+        DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
+        DEFAULT_MIN_RNN_RETENTION_ACCURACY,
+        DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
+        DEFAULT_VANILLA_GAP_TOLERANCE,
+        Ag8AlgorithmFamily,
+        Ag8AlgorithmId,
+        Ag8EpistemicState,
+        Ag8GateError,
+        Ag8GateStatus,
+        Ag8GateVerdict,
+        Ag8ModelSubmission,
+        Ag8NeuralRlGate,
+        Ag8NeuralRlGateProtocol,
+        NeuralVerificationArtifact,
+        NeuralVerificationMethod,
+        RlPolicyVerification,
+        RlVerificationMode,
+        RnnLongSequenceMemoryReport,
+        compute_ag8_decision_digest,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 from arkhe_runtime.artifact_security_validation import (
     ARTIFACT_SECURITY_INVARIANT,
     ARTIFACT_SECURITY_SCHEMA_VERSION,
@@ -415,23 +425,27 @@ from arkhe_runtime.growth_cro_gates import (
     validate_mvp_kill_criteria,
     validate_versioned_instrumentation,
 )
-from arkhe_runtime.inner_probing import (
-    INNER_PROBE_BASIS_POINTS_MAX,
-    INNER_PROBE_SCHEMA_VERSION,
-    INNER_PROBE_SNAPSHOT_DOMAIN,
-    INT_G1_GATE_ID,
-    DeterministicInnerProbeEvaluator,
-    InnerProbeReading,
-    InnerProbeSnapshot,
-    InnerProbeVerdict,
-    InnerProbingPolicy,
-    InnerProbingProtocol,
-    InnerProbingViolationError,
-    canonical_inner_probe_json,
-    canonical_inner_probe_payload,
-    compute_inner_probe_digest,
-    validate_inner_probe_digest_hex,
-)
+
+try:
+    from arkhe_runtime.inner_probing import (
+        INNER_PROBE_BASIS_POINTS_MAX,
+        INNER_PROBE_SCHEMA_VERSION,
+        INNER_PROBE_SNAPSHOT_DOMAIN,
+        INT_G1_GATE_ID,
+        DeterministicInnerProbeEvaluator,
+        InnerProbeReading,
+        InnerProbeSnapshot,
+        InnerProbeVerdict,
+        InnerProbingPolicy,
+        InnerProbingProtocol,
+        InnerProbingViolationError,
+        canonical_inner_probe_json,
+        canonical_inner_probe_payload,
+        compute_inner_probe_digest,
+        validate_inner_probe_digest_hex,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 from arkhe_runtime.jinja_ssti_guard import (
     JINJA_SSTI_GUARD_INVARIANT,
     JINJA_SSTI_GUARD_SCHEMA_VERSION,
@@ -452,34 +466,38 @@ from arkhe_runtime.jinja_ssti_guard import (
 from arkhe_runtime.jinja_ssti_guard import (
     validate_jinja_template as validate_jinja_template_ssti_guard,
 )
-from arkhe_runtime.political_economy_observatory import (
-    POL_G1_BPS_MAX,
-    POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
-    POLITICAL_ECONOMY_DIGEST_DOMAIN,
-    POLITICAL_ECONOMY_OBSERVATORY_VERSION,
-    POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION,
-    REQUIRED_CONCENTRATION_DIMENSIONS,
-    REQUIRED_REGIME_DIMENSIONS,
-    ConcentrationMetrics,
-    EconomicRegimeDimension,
-    EmpiricalRegimeInstrument,
-    PoliticalEconomyAggregationReport,
-    PoliticalEconomyObservatory,
-    PoliticalEconomyReport,
-    PoliticalEconomyReportError,
-    PowerConcentrationDimension,
-    RegimeInstrument,
-    RegionSectorAggregate,
-    ResidualClaimRecord,
-    SkillAtrophyMetrics,
-    aggregate_political_economy_reports,
-    compute_hhi_from_shares,
-    validate_concentration_metrics,
-    validate_political_economy_report,
-    validate_regime_instrument,
-    validate_residual_claims,
-    validate_skill_atrophy_metrics,
-)
+
+try:
+    from arkhe_runtime.political_economy_observatory import (
+        POL_G1_BPS_MAX,
+        POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
+        POLITICAL_ECONOMY_DIGEST_DOMAIN,
+        POLITICAL_ECONOMY_OBSERVATORY_VERSION,
+        POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION,
+        REQUIRED_CONCENTRATION_DIMENSIONS,
+        REQUIRED_REGIME_DIMENSIONS,
+        ConcentrationMetrics,
+        EconomicRegimeDimension,
+        EmpiricalRegimeInstrument,
+        PoliticalEconomyAggregationReport,
+        PoliticalEconomyObservatory,
+        PoliticalEconomyReport,
+        PoliticalEconomyReportError,
+        PowerConcentrationDimension,
+        RegimeInstrument,
+        RegionSectorAggregate,
+        ResidualClaimRecord,
+        SkillAtrophyMetrics,
+        aggregate_political_economy_reports,
+        compute_hhi_from_shares,
+        validate_concentration_metrics,
+        validate_political_economy_report,
+        validate_regime_instrument,
+        validate_residual_claims,
+        validate_skill_atrophy_metrics,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 from arkhe_runtime.portable_artifact_validator import (
     PORTABLE_ARTIFACT_INVARIANT,
     PORTABLE_ARTIFACT_VALIDATOR_SCHEMA_VERSION,
@@ -516,22 +534,26 @@ from arkhe_runtime.rvf_rvqs_contract import (
     RvfWasmVerifierSection,
     RvqsHeader,
 )
-from arkhe_runtime.trajectory_safety import (
-    DEFAULT_COMPOSITIONAL_RULES,
-    DEFAULT_HOLD_RISK_THRESHOLD,
-    DEFAULT_MAX_CUMULATIVE_RISK,
-    DEFAULT_STEP_RISK_WEIGHT,
-    TRAJ_G1_INVARIANT,
-    TRAJ_G1_SCHEMA_VERSION,
-    CompositionalRule,
-    DefaultTrajectorySafetyEvaluator,
-    TrajectorySafetyDecision,
-    TrajectorySafetyEvaluator,
-    TrajectorySafetyVerdict,
-    TrajectoryStepRecord,
-    evaluate_trajectory_fail_closed,
-    infer_capability_tags,
-)
+
+try:
+    from arkhe_runtime.trajectory_safety import (
+        DEFAULT_COMPOSITIONAL_RULES,
+        DEFAULT_HOLD_RISK_THRESHOLD,
+        DEFAULT_MAX_CUMULATIVE_RISK,
+        DEFAULT_STEP_RISK_WEIGHT,
+        TRAJ_G1_INVARIANT,
+        TRAJ_G1_SCHEMA_VERSION,
+        CompositionalRule,
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+        TrajectorySafetyEvaluator,
+        TrajectorySafetyVerdict,
+        TrajectoryStepRecord,
+        evaluate_trajectory_fail_closed,
+        infer_capability_tags,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 
 try:
     from arkhe_runtime.rvf_rvqs_codec import (
@@ -558,24 +580,27 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
     pass
 
-from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
-from arkhe_runtime.softspace2_phase0 import (
-    CANONICAL_SOFTSPACE2_CONTRACT_RELPATH,
-    PHASE0_OD_IDS,
-    CapacitySpecification,
-    CapacityUnit,
-    ContractFreezeStatus,
-    CryptoBindingRecord,
-    CryptoSuiteClass,
-    DecisionState,
-    OpenDecisionRecord,
-    Phase0FreezeError,
-    Phase0FreezeEvaluation,
-    Phase0FreezeEvaluator,
-    compute_decision_evidence_sha256,
-    default_contract_path,
-    load_phase0_contract_decisions,
-)
+try:
+    from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
+    from arkhe_runtime.softspace2_phase0 import (
+        CANONICAL_SOFTSPACE2_CONTRACT_RELPATH,
+        PHASE0_OD_IDS,
+        CapacitySpecification,
+        CapacityUnit,
+        ContractFreezeStatus,
+        CryptoBindingRecord,
+        CryptoSuiteClass,
+        DecisionState,
+        OpenDecisionRecord,
+        Phase0FreezeError,
+        Phase0FreezeEvaluation,
+        Phase0FreezeEvaluator,
+        compute_decision_evidence_sha256,
+        default_contract_path,
+        load_phase0_contract_decisions,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 
 try:
     from arkhe_runtime.trajectory_risk_audit import (
@@ -608,21 +633,24 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only imports
     pass
 
-from arkhe_runtime.fleet_quarantine import (
-    HUMAN_ESCALATION_APPROVED_CODE,
-    HUMAN_ESCALATION_BUDGET_DOMAIN,
-    HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
-    HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
-    HUMAN_ESCALATION_DECISION_DOMAIN,
-    HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-    HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
-    HumanEscalationBudget,
-    HumanEscalationBudgetError,
-    HumanEscalationDecision,
-    HumanEscalationRecord,
-    HumanEscalationWindowTracker,
-    coerce_human_escalation_tracker,
-)
+try:
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_APPROVED_CODE,
+        HUMAN_ESCALATION_BUDGET_DOMAIN,
+        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+        HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+        HUMAN_ESCALATION_DECISION_DOMAIN,
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+        HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+        HumanEscalationBudget,
+        HumanEscalationBudgetError,
+        HumanEscalationDecision,
+        HumanEscalationRecord,
+        HumanEscalationWindowTracker,
+        coerce_human_escalation_tracker,
+    )
+except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
+    pass
 from arkhe_runtime.xu_tgr_normative_generality import (
     XU_TGR_CHECKLIST_ITEM,
     XU_TGR_DEFAULT_SEED,
