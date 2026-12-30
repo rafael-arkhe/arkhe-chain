@@ -986,6 +986,23 @@ impl ChunkStorage {
             .with_p4_codec(codec))
     }
 
+    /// Abre um armazenamento SQLite WAL de acordo com o [`P4StorageMode`] configurado.
+    ///
+    /// Em [`P4StorageMode::StrictAead`] (padrão), ativa [`XChaCha20Poly1305ChunkCodec`]
+    /// em modo *fail-closed*. Em [`P4StorageMode::LegacyUnencryptedOptOut`], abre o banco
+    /// sem codec obrigatório exclusivamente para janelas de migração legada.
+    pub fn open_with_mode(
+        path: impl AsRef<Path>,
+        mode: P4StorageMode,
+    ) -> Result<Self, ChunkStorageError> {
+        match mode {
+            P4StorageMode::StrictAead => {
+                Self::open_encrypted(path, Arc::new(XChaCha20Poly1305ChunkCodec))
+            }
+            P4StorageMode::LegacyUnencryptedOptOut => Self::open(path),
+        }
+    }
+
     /// Cria um armazenamento SQLite em memória com tratamento explícito de erro.
     pub fn in_memory() -> Result<Self, ChunkStorageError> {
         let store = Arc::new(SqliteChunkStore::in_memory()?);
@@ -1004,6 +1021,16 @@ impl ChunkStorage {
         Ok(Self::with_store(chunk_store)
             .with_quarantine_store(quarantine_store)
             .with_p4_codec(codec))
+    }
+
+    /// Cria um armazenamento SQLite em memória de acordo com o [`P4StorageMode`] configurado.
+    pub fn in_memory_with_mode(mode: P4StorageMode) -> Result<Self, ChunkStorageError> {
+        match mode {
+            P4StorageMode::StrictAead => {
+                Self::in_memory_encrypted(Arc::new(XChaCha20Poly1305ChunkCodec))
+            }
+            P4StorageMode::LegacyUnencryptedOptOut => Self::in_memory(),
+        }
     }
 
     /// Constrói um `ChunkStorage` sobre uma implementação customizada de [`ChunkStore`].
@@ -1029,6 +1056,20 @@ impl ChunkStorage {
     /// Retorna o [`EncryptedChunkCodec`] configurado, caso o modo P4 estrito esteja ativo.
     pub fn p4_codec(&self) -> Option<&Arc<dyn EncryptedChunkCodec>> {
         self.encrypted_codec.as_ref()
+    }
+
+    /// Retorna o [`P4StorageMode`] efetivo deste armazenamento de chunks.
+    pub fn p4_storage_mode(&self) -> P4StorageMode {
+        if self.encrypted_codec.is_some() {
+            P4StorageMode::StrictAead
+        } else {
+            P4StorageMode::LegacyUnencryptedOptOut
+        }
+    }
+
+    /// Retorna `true` quando o modo P4 AEAD estrito (`StrictAead`) está ativo.
+    pub fn is_p4_strict_aead(&self) -> bool {
+        self.p4_storage_mode().is_strict_aead()
     }
 
     /// Injeta um [`QuarantineStore`] customizado (ex.: SQLite WAL ou double fail-closed em testes).
@@ -1165,6 +1206,68 @@ impl ChunkStorage {
         cid: &str,
     ) -> Result<Option<(EncryptedStorageEnvelope, Vec<u8>)>, ChunkStorageError> {
         self.store.get_encrypted_chunk(cid, self.active_codec())
+    }
+
+    /// Valida e persiste de forma assíncrona um chunk cifrado P4 por string CID via
+    /// `spawn_blocking`, rejeitando texto claro ou digest `BLAKE3-256` divergente.
+    pub async fn put_encrypted_by_cid_str_async(
+        &self,
+        cid: impl Into<String>,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), ChunkStorageError> {
+        let cid = cid.into();
+        let store = Arc::clone(&self.store);
+        let codec: Arc<dyn EncryptedChunkCodec> = self
+            .encrypted_codec
+            .clone()
+            .unwrap_or_else(|| Arc::new(XChaCha20Poly1305ChunkCodec));
+        tokio::task::spawn_blocking(move || {
+            store.put_encrypted_chunk(&cid, &envelope, &ciphertext, codec.as_ref())
+        })
+        .await
+        .map_err(|err| {
+            ChunkStorageError::Persistence(format!(
+                "falha na tarefa bloqueante de escrita de chunk cifrado P4: {err}"
+            ))
+        })?
+    }
+
+    /// Lê e valida *fail-closed* de forma assíncrona um chunk cifrado P4 por string CID
+    /// via `spawn_blocking`, com limite de concorrência e timeout.
+    pub async fn get_encrypted_by_cid_str_async(
+        &self,
+        cid: impl Into<String>,
+    ) -> Result<Option<(EncryptedStorageEnvelope, Vec<u8>)>, ChunkStorageError> {
+        let cid = cid.into();
+        let deadline = Instant::now() + self.read_timeout;
+        let permit = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            Arc::clone(&self.read_semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ChunkStorageError::Timeout)?
+        .map_err(|_| ChunkStorageError::LockPoisoned)?;
+
+        let store = Arc::clone(&self.store);
+        let codec: Arc<dyn EncryptedChunkCodec> = self
+            .encrypted_codec
+            .clone()
+            .unwrap_or_else(|| Arc::new(XChaCha20Poly1305ChunkCodec));
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.get_encrypted_chunk(&cid, codec.as_ref())
+        });
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout(remaining, handle)
+            .await
+            .map_err(|_| ChunkStorageError::Timeout)?
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de leitura de chunk cifrado P4: {err}"
+                ))
+            })?
     }
 
     /// Lê, valida digest `BLAKE3-256`, autentica a tag `XChaCha20-Poly1305` e decifra

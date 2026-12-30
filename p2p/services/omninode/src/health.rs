@@ -36,6 +36,7 @@ pub struct OmniNodeHealthMonitor {
     listener_ready: Arc<AtomicBool>,
     accept_loop_lease: Arc<HeartbeatLease>,
     heartbeat_interval: Duration,
+    p4_strict_aead: bool,
     registry: Arc<HealthRegistry>,
 }
 
@@ -100,6 +101,7 @@ impl OmniNodeHealthMonitor {
 
         let listener_flag = Arc::clone(&listener_ready);
         let storage = server.storage.clone();
+        let p4_strict_aead = storage.is_p4_strict_aead();
         let router_server = server.clone();
 
         let mut registry = HealthRegistry::new("omninode")
@@ -161,7 +163,24 @@ impl OmniNodeHealthMonitor {
             listener_ready,
             accept_loop_lease,
             heartbeat_interval,
+            p4_strict_aead,
             registry,
+        }
+    }
+
+    /// Retorna `true` quando o armazenamento do `omninode` impõe P4 AEAD estrito.
+    pub fn p4_strict_aead(&self) -> bool {
+        self.p4_strict_aead
+    }
+
+    /// Retorna o snapshot de vivacidade (`/healthz`) incluindo o estado auditável `p4_strict_aead`.
+    pub fn health_snapshot(&self) -> OmniNodeHealthSnapshot {
+        let liveness = self.registry.liveness();
+        OmniNodeHealthSnapshot {
+            service: liveness.service,
+            status: liveness.status,
+            alive: liveness.alive,
+            p4_strict_aead: self.p4_strict_aead,
         }
     }
 
@@ -213,6 +232,21 @@ pub async fn spawn_loopback_health_server(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let app =
         arkhe_observability::instrument_router(arkhe_health::axum::router(registry), "omninode");
+    arkhe_health::axum::spawn_loopback_router(bind_addr, app).await
+}
+
+/// Inicia o servidor HTTP administrativo em loopback vinculado a um [`OmniNodeHealthMonitor`],
+/// expondo `p4_strict_aead` no JSON de `/healthz` além de `/readyz` e `/metrics`.
+/// Rejeita endereços que não sejam loopback (`InvalidInput`).
+pub async fn spawn_loopback_health_server_for_monitor(
+    bind_addr: SocketAddr,
+    monitor: &OmniNodeHealthMonitor,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let monitor_for_healthz = monitor.clone();
+    let health_router = arkhe_health::axum::router_with_liveness(monitor.registry(), move || {
+        monitor_for_healthz.health_snapshot()
+    });
+    let app = arkhe_observability::instrument_router(health_router, "omninode");
     arkhe_health::axum::spawn_loopback_router(bind_addr, app).await
 }
 
@@ -365,5 +399,67 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn pos_healthz_reports_p4_encryption_enforcement() {
+        use crate::storage::P4StorageMode;
+
+        // 1. Modo P4 estrito (padrão): /healthz deve reportar p4_strict_aead = true.
+        let strict_storage =
+            ChunkStorage::in_memory_with_mode(P4StorageMode::StrictAead).expect("strict storage");
+        let strict_server = OmniNodeServer::new(
+            strict_storage,
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            libp2p_identity::Keypair::generate_ed25519(),
+            Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+        );
+        let strict_monitor = OmniNodeHealthMonitor::new(&strict_server);
+        assert!(strict_monitor.p4_strict_aead());
+        assert!(strict_monitor.health_snapshot().p4_strict_aead);
+
+        let (strict_addr, strict_handle) = spawn_loopback_health_server_for_monitor(
+            "127.0.0.1:0".parse().unwrap(),
+            &strict_monitor,
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = get_probe(strict_addr, "/healthz").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["alive"], true);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "omninode");
+        assert_eq!(body["p4_strict_aead"], true);
+        strict_handle.abort();
+
+        // 2. Opt-out explícito (--allow-unencrypted-chunks): /healthz deve reportar p4_strict_aead = false.
+        let legacy_storage =
+            ChunkStorage::in_memory_with_mode(P4StorageMode::LegacyUnencryptedOptOut)
+                .expect("legacy opt-out storage");
+        let legacy_server = OmniNodeServer::new(
+            legacy_storage,
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            libp2p_identity::Keypair::generate_ed25519(),
+            Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+        );
+        let legacy_monitor = OmniNodeHealthMonitor::new(&legacy_server);
+        assert!(!legacy_monitor.p4_strict_aead());
+        assert!(!legacy_monitor.health_snapshot().p4_strict_aead);
+
+        let (legacy_addr, legacy_handle) = spawn_loopback_health_server_for_monitor(
+            "127.0.0.1:0".parse().unwrap(),
+            &legacy_monitor,
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = get_probe(legacy_addr, "/healthz").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["alive"], true);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "omninode");
+        assert_eq!(body["p4_strict_aead"], false);
+        legacy_handle.abort();
     }
 }

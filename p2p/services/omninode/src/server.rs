@@ -1374,12 +1374,57 @@ impl OmniNodeServer {
                     },
                 }
             }
-            OmniNodeRequest::PutEncryptedChunk { .. }
-            | OmniNodeRequest::GetEncryptedChunk { .. } => OmniNodeResponse::Error {
-                message:
-                    "FAIL_CLOSED: manipulador P4 de chunks cifrados ainda não ativado neste commit de interface"
-                        .to_string(),
-            },
+            OmniNodeRequest::PutEncryptedChunk {
+                cid,
+                envelope,
+                ciphertext,
+            } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em PutEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                let ciphertext_blake3 = envelope.ciphertext_blake3.clone();
+                match self
+                    .storage
+                    .put_encrypted_by_cid_str_async(cid.clone(), envelope, ciphertext)
+                    .await
+                {
+                    Ok(()) => OmniNodeResponse::EncryptedChunkStored {
+                        cid,
+                        ciphertext_blake3,
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            OmniNodeRequest::GetEncryptedChunk { cid } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em GetEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                match self
+                    .storage
+                    .get_encrypted_by_cid_str_async(cid.clone())
+                    .await
+                {
+                    Ok(Some((envelope, ciphertext))) => OmniNodeResponse::EncryptedChunk {
+                        cid,
+                        envelope,
+                        ciphertext,
+                    },
+                    Ok(None) => OmniNodeResponse::Error {
+                        message: format!("chunk cifrado P4 não encontrado para cid '{cid}'"),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
         }
     }
 
