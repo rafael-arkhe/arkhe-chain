@@ -3070,14 +3070,15 @@ async fn admin_reconcile_uncertain(
 
     // Enqueue reconciliation evidence envelope into durable SQLite mirror outbox.
     let now = (state.clock)();
-    let env = EvidenceEnvelope {
-        record_hash: resolution_digest,
+    let mut env = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
         kind: "governed-dispatch-reconciliation".into(),
         subject: operation,
         payload_digest: resolution_digest,
         policy_digest: None,
         causal_parents: vec![operation],
     };
+    env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
     let env_json = serde_json::to_string(&env).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,

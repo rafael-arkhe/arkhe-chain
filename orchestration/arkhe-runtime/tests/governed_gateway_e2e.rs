@@ -267,11 +267,15 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
         build_policy_bundle(vec![WorkIntentType::DraftDocument, WorkIntentType::Publish]);
     let target_hex = "aa".repeat(32);
 
-    // Caso A: GovernedGatewayState SEM Warden configurado -> falha fechado (503 WARDEN_UNAVAILABLE, 0 efeitos).
+    // Caso A: GovernedGatewayState com socket Warden inacessível -> falha fechado (503 WARDEN_UNAVAILABLE, 0 efeitos).
     let effect_calls_no_warden = Arc::new(AtomicUsize::new(0));
     let calls_a = Arc::clone(&effect_calls_no_warden);
     let store_a =
         SqliteActivationStore::open(&dir.path().join("act-a.sqlite"), BUSY_TIMEOUT_MS).unwrap();
+    let unreachable_warden = Arc::new(UnixSocketWardenClient::new(
+        dir.path().join("missing-warden.sock"),
+        Duration::from_secs(1),
+    ));
     let state_no_warden = Arc::new(
         GovernedGatewayState::new(
             store_a,
@@ -288,9 +292,10 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
                 calls_a.fetch_add(1, Ordering::SeqCst);
                 Ok(b"SHOULD-NOT-RUN".to_vec())
             }),
+            worm.clone(),
+            unreachable_warden,
         )
-        .with_evidence_mirror(worm.clone())
-        .with_evidence_reader(worm.clone()),
+        .with_evidence_mirror(worm.clone()),
     );
     let app_no_warden = router(Arc::clone(&state_no_warden));
     let (act_status, _) = post_json(
@@ -349,10 +354,10 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
                 calls_b.fetch_add(1, Ordering::SeqCst);
                 Ok(format!("EFFECT:{}", String::from_utf8_lossy(input)).into_bytes())
             }),
+            worm.clone(),
+            warden_client.clone(),
         )
-        .with_warden(warden_client.clone())
-        .with_evidence_mirror(worm.clone())
-        .with_evidence_reader(worm.clone()),
+        .with_evidence_mirror(worm.clone()),
     );
     let app = router(Arc::clone(&state));
     let (act_status, _) = post_json(

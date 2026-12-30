@@ -652,6 +652,75 @@ async fn test_governed_gateway_concurrent_checkpoints_wal_readers_and_graceful_s
         dyn Fn(&arkhe_core::work::WorkIntent, &[u8]) -> Result<Vec<u8>, String> + Send + Sync,
     > = Arc::new(|_, input| Ok(input.to_vec()));
 
+    struct AllowAllTestWarden;
+
+    #[async_trait::async_trait]
+    impl arkhe_warden::WardenClient for AllowAllTestWarden {
+        async fn check_grant(
+            &self,
+            request: &arkhe_warden::CheckGrantRequest,
+        ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+            Ok(arkhe_warden::GrantCheckDecision::Allow {
+                epoch: 1,
+                checked_at_unix: request.now_unix,
+            })
+        }
+
+        async fn revoke_grant(
+            &self,
+            _grant_id: &str,
+            _principal: &str,
+            _reason: &str,
+        ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn engage_halt(
+            &self,
+            _reason: &str,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn reset_with_signed_order(
+            &self,
+            _signed_order: &arkhe_warden::SignedWardenOrder,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn record_outcome(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _outcome: arkhe_warden::KillHookOutcome,
+            _detail: &str,
+        ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bound(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _age_ms: u64,
+        ) -> Result<(), arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+    }
+
     let state = Arc::new(GovernedGatewayState::new(
         store,
         GOV_TOKEN,
@@ -664,6 +733,8 @@ async fn test_governed_gateway_concurrent_checkpoints_wal_readers_and_graceful_s
         SigningKey::from_bytes(&[43; 32]),
         clock,
         effect,
+        Arc::new(arkhe_wormgraph::WormGraph::new()),
+        Arc::new(AllowAllTestWarden),
     ));
 
     let app = governed_router(Arc::clone(&state));
@@ -811,6 +882,75 @@ fn make_governed_state_and_bundle(
     let effect: Arc<
         dyn Fn(&arkhe_core::work::WorkIntent, &[u8]) -> Result<Vec<u8>, String> + Send + Sync,
     > = Arc::new(|_intent, _input| Ok(b"ok".to_vec()));
+    struct AllowAllTestWarden;
+
+    #[async_trait::async_trait]
+    impl arkhe_warden::WardenClient for AllowAllTestWarden {
+        async fn check_grant(
+            &self,
+            request: &arkhe_warden::CheckGrantRequest,
+        ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+            Ok(arkhe_warden::GrantCheckDecision::Allow {
+                epoch: 1,
+                checked_at_unix: request.now_unix,
+            })
+        }
+
+        async fn revoke_grant(
+            &self,
+            _grant_id: &str,
+            _principal: &str,
+            _reason: &str,
+        ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn engage_halt(
+            &self,
+            _reason: &str,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn reset_with_signed_order(
+            &self,
+            _signed_order: &arkhe_warden::SignedWardenOrder,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn record_outcome(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _outcome: arkhe_warden::KillHookOutcome,
+            _detail: &str,
+        ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn check_zombie_bound(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _age_ms: u64,
+        ) -> Result<(), arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+
+        async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+        }
+    }
+
     let state = Arc::new(GovernedGatewayState::new(
         store,
         GOV_TOKEN,
@@ -823,6 +963,8 @@ fn make_governed_state_and_bundle(
         checkpoint_signer,
         clock,
         effect,
+        Arc::new(arkhe_wormgraph::WormGraph::new()),
+        Arc::new(AllowAllTestWarden),
     ));
 
     let doc = ActivePolicyDocument {

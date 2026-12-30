@@ -9,6 +9,7 @@
 //! - Allowed actions execute with signed receipts verifiable offline in `rbb::mmr`.
 //! - Expired active policy and invalid activation signature both fail closed at the gateway.
 
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
 use arkhe_core::work::WorkIntentType;
 use arkhe_core::Digest32;
 use arkhe_governance::activation::{candidate_digest, Proposal, TargetKind, PROPOSAL_SCHEMA};
@@ -24,6 +25,12 @@ use arkhe_runtime::governed_gateway::{
     router, ActivatePolicyRequest, GovernedExecuteRequest, GovernedExecuteResponse,
     GovernedGatewayState, MmrCounts,
 };
+use arkhe_warden::{
+    CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+    RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
+};
+use arkhe_wormgraph::WormGraph;
+use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
@@ -142,6 +149,102 @@ fn count_external_effects(dest_log: &Path) -> usize {
     }
 }
 
+struct AllowAllTestWarden;
+
+#[async_trait]
+impl WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        Ok(GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &SignedWardenOrder,
+    ) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+}
+
+struct SeededCausalReader {
+    allowed: Digest32,
+}
+
+#[async_trait]
+impl EvidenceReader for SeededCausalReader {
+    async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+        if record_hash == self.allowed {
+            Ok(Some(EvidenceEnvelope {
+                record_hash,
+                kind: "test-causal-parent".into(),
+                subject: Digest32([0x11; 32]),
+                payload_digest: record_hash,
+                policy_digest: None,
+                causal_parents: vec![],
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn seeded_causal_parent() -> Digest32 {
+    Digest32::blake3(b"TEST:HTTP:CAUSAL:PARENT:v1\0", b"seeded-parent-evidence")
+}
+
+fn seeded_causal_refs() -> Vec<String> {
+    vec![format!("blake3:{}", seeded_causal_parent().to_hex())]
+}
+
 fn build_gateway(
     dir: &Path,
     clock_now: Arc<AtomicI64>,
@@ -151,6 +254,10 @@ fn build_gateway(
     let store = SqliteActivationStore::open(&db_path, BUSY_TIMEOUT_MS).unwrap();
 
     let dest_for_effect = dest_log.clone();
+    let evidence_reader: Arc<dyn EvidenceReader> = Arc::new(SeededCausalReader {
+        allowed: seeded_causal_parent(),
+    });
+    let warden: Arc<dyn WardenClient> = Arc::new(AllowAllTestWarden);
     let state = Arc::new(GovernedGatewayState::new(
         store,
         TOKEN,
@@ -174,6 +281,8 @@ fn build_gateway(
             f.sync_all().map_err(|e| e.to_string())?;
             Ok(output)
         }),
+        evidence_reader,
+        warden,
     ));
     let app = router(Arc::clone(&state));
     (state, app, dest_log)
@@ -263,7 +372,7 @@ async fn http_review_required_blocks_without_approval() {
         request_key: "req-review-1".into(),
         claimed_created_at: NOW,
         action_input_hex: hex::encode(b"sensitive-draft-A"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
     let (status, body) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &exec_req).await;
@@ -327,7 +436,7 @@ async fn http_exact_approval_allows_once() {
         request_key: "req-action-A".into(),
         claimed_created_at: NOW,
         action_input_hex: hex::encode(b"payload-A"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
     let (status_pending, val_pending) =
@@ -362,7 +471,7 @@ async fn http_exact_approval_allows_once() {
         request_key: "req-action-B".into(),
         claimed_created_at: NOW,
         action_input_hex: hex::encode(b"payload-B-different"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: Some(approval_a.clone()),
     };
     let (status_b, val_b) = post_json(
@@ -454,7 +563,7 @@ async fn http_allowed_action_executes_and_verifies() {
         request_key: "req-direct-1".into(),
         claimed_created_at: NOW,
         action_input_hex: hex::encode(b"direct-allowed-doc"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
 
@@ -512,7 +621,7 @@ async fn http_expired_policy_blocks_at_gateway() {
         request_key: "req-expired-http".into(),
         claimed_created_at: EXPIRES_AT,
         action_input_hex: hex::encode(b"after-expiry"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
     let (status, val) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &req).await;
@@ -597,7 +706,7 @@ async fn http_invalid_signature_blocks_at_gateway() {
         request_key: "req-sim-blocked".into(),
         claimed_created_at: NOW,
         action_input_hex: hex::encode(b"sim-under-bad-v2"),
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
     let (s3, val3) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &sim_req).await;
@@ -706,6 +815,9 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
         (bundle, candidate_bytes)
     };
 
+    let test_reader = || -> Arc<dyn EvidenceReader> { Arc::new(WormGraph::new()) };
+    let test_warden = || -> Arc<dyn WardenClient> { Arc::new(AllowAllTestWarden) };
+
     // 0. Modo produção sem snapshot_ttl_seconds > 0 falha fechado na montagem.
     let dir_no_ttl = TestTempDir::new("v2-no-ttl");
     let cfg_no_ttl = write_mount(dir_no_ttl.path(), &base_anchors());
@@ -713,6 +825,8 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
         build_mounted_router_with_options(
             &cfg_no_ttl,
             None,
+            test_reader(),
+            test_warden(),
             TrustStoreLoadOptions::production(now)
         )
         .is_err(),
@@ -730,11 +844,19 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
     let mount_stale = write_mount(dir_stale.path(), &stale_cfg);
     assert!(
-        build_mounted_router_with_options(&mount_stale, None, prod_opts).is_err(),
+        build_mounted_router_with_options(
+            &mount_stale,
+            None,
+            test_reader(),
+            test_warden(),
+            prod_opts
+        )
+        .is_err(),
         "gateway em modo produção deve rejeitar revocation_epoch = 1 < min_revocation_epoch = 2"
     );
-    let (_state_stale, app_stale) = build_mounted_router(&mount_stale, None)
-        .expect("compat mount carrega TrustStore com metadados propagados");
+    let (_state_stale, app_stale) =
+        build_mounted_router(&mount_stale, None, test_reader(), test_warden())
+            .expect("compat mount carrega TrustStore com metadados propagados");
     let (bundle_a, cand_a) = build_live_bundle(0x11);
     let (status_a, body_a) = post_json(
         &app_stale,
@@ -764,11 +886,19 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
     let mount_expired = write_mount(dir_expired.path(), &expired_cfg);
     assert!(
-        build_mounted_router_with_options(&mount_expired, None, prod_opts).is_err(),
+        build_mounted_router_with_options(
+            &mount_expired,
+            None,
+            test_reader(),
+            test_warden(),
+            prod_opts
+        )
+        .is_err(),
         "gateway em modo produção deve rejeitar snapshot expirado além do TTL"
     );
-    let (_state_expired, app_expired) = build_mounted_router(&mount_expired, None)
-        .expect("compat mount carrega TrustStore expirado para validação na ativação");
+    let (_state_expired, app_expired) =
+        build_mounted_router(&mount_expired, None, test_reader(), test_warden())
+            .expect("compat mount carrega TrustStore expirado para validação na ativação");
     let (bundle_b, cand_b) = build_live_bundle(0x12);
     let (status_b, body_b) = post_json(
         &app_expired,
@@ -797,9 +927,14 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
         ..base_anchors()
     };
     let mount_fresh = write_mount(dir_fresh.path(), &fresh_cfg);
-    let (_state_fresh, app_fresh) =
-        build_mounted_router_with_options(&mount_fresh, None, prod_opts)
-            .expect("gateway em modo produção deve aceitar snapshot fresco na época >= 2");
+    let (_state_fresh, app_fresh) = build_mounted_router_with_options(
+        &mount_fresh,
+        None,
+        test_reader(),
+        test_warden(),
+        prod_opts,
+    )
+    .expect("gateway em modo produção deve aceitar snapshot fresco na época >= 2");
     let (bundle_c, cand_c) = build_live_bundle(0x13);
     let (status_c, body_c) = post_json(
         &app_fresh,
@@ -858,7 +993,7 @@ async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
         action_input_hex: hex::encode(b"poisoned-mmr-payload"),
         request_key: "req-mmr-poison-001".into(),
         claimed_created_at: NOW,
-        context_refs_hex: vec![],
+        context_refs_hex: seeded_causal_refs(),
         approval: None,
     };
     let (exec_status, exec_body) =
@@ -936,9 +1071,7 @@ async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
 
 #[tokio::test]
 async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_envelope() {
-    use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
     use arkhe_runtime::governed_gateway::receipt_to_evidence_envelope;
-    use async_trait::async_trait;
     use std::sync::Mutex;
 
     struct RecordingCommitter {
@@ -954,13 +1087,45 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
         }
     }
 
+    #[async_trait]
+    impl EvidenceReader for RecordingCommitter {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            Ok(self
+                .envelopes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|env| env.record_hash == record_hash)
+                .cloned())
+        }
+    }
+
     let dir = TestTempDir::new("causal-parents-fail-closed");
     let clock = Arc::new(AtomicI64::new(NOW));
     let db_path = dir.path().join("gateway_activation.sqlite");
     let dest_log = dir.path().join("external_effects.jsonl");
     let store = SqliteActivationStore::open(&db_path, BUSY_TIMEOUT_MS).unwrap();
+    let parent_a = Digest32::blake3(b"TEST:CAUSAL:PARENT:A\0", b"approval-or-evidence-a");
+    let parent_b = Digest32::blake3(b"TEST:CAUSAL:PARENT:B\0", b"approval-or-evidence-b");
     let mirror = Arc::new(RecordingCommitter {
-        envelopes: Mutex::new(Vec::new()),
+        envelopes: Mutex::new(vec![
+            EvidenceEnvelope {
+                record_hash: parent_a,
+                kind: "test-causal-parent".into(),
+                subject: Digest32([0x0A; 32]),
+                payload_digest: parent_a,
+                policy_digest: None,
+                causal_parents: vec![],
+            },
+            EvidenceEnvelope {
+                record_hash: parent_b,
+                kind: "test-causal-parent".into(),
+                subject: Digest32([0x0B; 32]),
+                payload_digest: parent_b,
+                policy_digest: None,
+                causal_parents: vec![],
+            },
+        ]),
     });
 
     let dest_for_effect = dest_log.clone();
@@ -988,6 +1153,8 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
                 f.sync_all().map_err(|e| e.to_string())?;
                 Ok(output)
             }),
+            Arc::clone(&mirror) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
         )
         .with_evidence_mirror(Arc::clone(&mirror) as Arc<dyn EvidenceCommitter>),
     );
@@ -1038,12 +1205,12 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
         StatusCode::FORBIDDEN,
         "efeito externo sem context_refs_hex deve ser rejeitado com 403: body={body_missing}"
     );
-    let resp_missing: GovernedExecuteResponse = serde_json::from_value(body_missing).unwrap();
-    assert_eq!(resp_missing.decision, "DENIED");
-    let missing_reason = resp_missing.reason.as_deref().unwrap_or("");
+    assert_eq!(body_missing["decision"], "DENIED");
+    assert_eq!(body_missing["code"], "MISSING_CAUSAL_PROOF");
+    let missing_reason = body_missing["reason"].as_str().unwrap_or("");
     assert!(
-        missing_reason.contains("FAIL_CLOSED") && missing_reason.contains("context_refs_hex"),
-        "motivo da rejeição deve citar FAIL_CLOSED e context_refs_hex, obtido: {missing_reason}"
+        missing_reason.contains("FAIL_CLOSED") && missing_reason.contains("context_refs"),
+        "motivo da rejeição deve citar FAIL_CLOSED e context_refs, obtido: {missing_reason}"
     );
     assert_eq!(
         count_external_effects(&dest_log),
@@ -1053,8 +1220,6 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
 
     // 2. Requisição COM context_refs_hex (incluindo duplicata) DEVE propagar causal_parents
     //    em ordem determinística para o EvidenceEnvelope persistido no ledger de evidências.
-    let parent_a = Digest32::blake3(b"TEST:CAUSAL:PARENT:A\0", b"approval-or-evidence-a");
-    let parent_b = Digest32::blake3(b"TEST:CAUSAL:PARENT:B\0", b"approval-or-evidence-b");
     let req_with_parents = GovernedExecuteRequest {
         policy_id: POLICY_ID.into(),
         intent_type: WorkIntentType::Publish,
@@ -1093,6 +1258,232 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
     let direct_env =
         receipt_to_evidence_envelope(&resp_with.receipt, vec![parent_a, parent_b, parent_a]);
     assert_eq!(direct_env.causal_parents, vec![parent_a, parent_b]);
+
+    state.shutdown().await;
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[tokio::test]
+async fn governed_execute_rejects_forged_context_ref_in_mounted_production_router() {
+    use arkhe_runtime::{
+        governed_executor::{
+            AllowlistedCapabilitiesConfig, AllowlistedCapabilityEntry, CapabilityTarget,
+        },
+        governed_gateway::{
+            build_mounted_router_with_options, GovernedMountConfig, GovernedSigningKeysConfig,
+            GovernedTrustStoreConfig, KillSwitchToggleRequest, TrustAnchorEntry,
+        },
+        policy::TrustStoreLoadOptions,
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let dir = TestTempDir::new("prod-router-forged-causal");
+    let trust_path = dir.path().join("trust_store.json");
+    let keys_path = dir.path().join("signing_keys.json");
+    let caps_path = dir.path().join("capabilities.json");
+
+    let trust_cfg = GovernedTrustStoreConfig {
+        policy_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: hex::encode(policy_signer().verifying_key().to_bytes()),
+        }],
+        operator_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: hex::encode(policy_signer().verifying_key().to_bytes()),
+        }],
+        reviewer_trust: vec![],
+        contester_trust: vec![],
+        corrector_trust: vec![],
+        resolver_trust: vec![],
+        revocation_epoch: Some(2),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 5),
+    };
+    std::fs::write(&trust_path, serde_json::to_vec_pretty(&trust_cfg).unwrap()).unwrap();
+
+    let keys_cfg = GovernedSigningKeysConfig {
+        receipt_key_id: RECEIPT_KEY_ID.into(),
+        receipt_signing_key_hex: hex::encode(receipt_signer().to_bytes()),
+        checkpoint_key_id: CHECKPOINT_KEY_ID.into(),
+        checkpoint_signing_key_hex: hex::encode(checkpoint_signer().to_bytes()),
+    };
+    std::fs::write(&keys_path, serde_json::to_vec_pretty(&keys_cfg).unwrap()).unwrap();
+
+    let caps_cfg = AllowlistedCapabilitiesConfig {
+        capabilities: vec![AllowlistedCapabilityEntry {
+            intent_type: WorkIntentType::DraftDocument,
+            target: CapabilityTarget::LocalEcho,
+        }],
+    };
+    std::fs::write(&caps_path, serde_json::to_vec_pretty(&caps_cfg).unwrap()).unwrap();
+
+    let mount_cfg = GovernedMountConfig {
+        activation_db_path: dir.path().join("activation.sqlite"),
+        dispatch_db_path: dir.path().join("dispatch.sqlite"),
+        trust_store_path: trust_path,
+        signing_keys_path: keys_path,
+        capabilities_path: Some(caps_path),
+        token: TOKEN.into(),
+        actor: ACTOR.into(),
+        operator_token: TOKEN.into(),
+        operator_id: "operator:prod-test".into(),
+    };
+
+    let worm = Arc::new(WormGraph::new());
+    let (state, app) = build_mounted_router_with_options(
+        &mount_cfg,
+        Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+        Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+        Arc::new(AllowAllTestWarden),
+        TrustStoreLoadOptions::production(now),
+    )
+    .expect("router de produção montado com EvidenceReader e Warden explícitos");
+
+    // Desarma kill switch e ativa política válida.
+    let (ks_status, ks_body) = post_json(
+        &app,
+        "/v1/governed/admin/kill-switch/disengage",
+        Some(TOKEN),
+        &KillSwitchToggleRequest {
+            reason: "prod-router-forged-causal-test".into(),
+        },
+    )
+    .await;
+    assert_eq!(ks_status, StatusCode::OK, "kill-switch body={ks_body}");
+
+    let doc = ActivePolicyDocument {
+        schema: ACTIVE_POLICY_SCHEMA.into(),
+        allowed_intents: vec![WorkIntentType::DraftDocument],
+        review_required_intents: vec![],
+    };
+    let cand = doc.to_bytes().unwrap();
+    let proposal = Proposal {
+        schema: PROPOSAL_SCHEMA.into(),
+        proposal_id: "09".repeat(16),
+        agent_id: AGENT_ID.into(),
+        previous_candidate_digest: None,
+        target_kind: TargetKind::Policy,
+        candidate_digest: candidate_digest(&cand),
+        context_digest: format!("blake3:{}", "ab".repeat(32)),
+        scope: "engineering".into(),
+    };
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: POLICY_ID.into(),
+            statements: serde_json::to_value(&proposal).unwrap(),
+        },
+        1,
+        1,
+        "arkhe-founder",
+        POLICY_KEY_ID,
+        now - 60,
+        now + 3_600,
+        &policy_signer(),
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle,
+            candidate_bytes_hex: hex::encode(&cand),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "activation body={act_body}");
+
+    // 1. Pai causal forjado (ausente do EvidenceReader/WormGraph) DEVE ser rejeitado fail-closed.
+    let forged_parent = Digest32::blake3(b"TEST:FORGED:CAUSAL:PARENT\0", b"never-committed");
+    let (forged_status, forged_body) = post_json(
+        &app,
+        "/v1/governed/execute",
+        Some(TOKEN),
+        &GovernedExecuteRequest {
+            policy_id: POLICY_ID.into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target_hex: target_hex(),
+            request_key: "req-forged-parent-prod".into(),
+            claimed_created_at: now,
+            action_input_hex: hex::encode(b"forged-causal-ref-payload"),
+            context_refs_hex: vec![format!("blake3:{}", forged_parent.to_hex())],
+            approval: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        forged_status,
+        StatusCode::FORBIDDEN,
+        "context_ref forjado em router de produção montado deve retornar 403: body={forged_body}"
+    );
+    assert_eq!(forged_body["decision"], "DENIED");
+    assert_eq!(forged_body["code"], "MISSING_CAUSAL_PROOF");
+    let forged_reason = forged_body["reason"].as_str().unwrap_or("");
+    assert!(
+        forged_reason.contains("FAIL_CLOSED") && forged_reason.contains(&forged_parent.to_hex()),
+        "reason deve citar FAIL_CLOSED e o digest forjado, obtido: {forged_reason}"
+    );
+    assert_eq!(
+        state.mmr_counts().executed_receipts,
+        0,
+        "nenhuma execução pode ocorrer com context_ref forjado"
+    );
+
+    // 2. Após registrar evidência causal válida no WormGraph compartilhado, a execução prossegue.
+    let valid_payload = Digest32::blake3(b"TEST:VALID:CAUSAL:PARENT\0", b"committed-evidence");
+    let mut valid_env = EvidenceEnvelope {
+        record_hash: Digest32([0u8; 32]),
+        kind: "analysis-evidence".into(),
+        subject: Digest32([0x22; 32]),
+        payload_digest: valid_payload,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    valid_env.record_hash = WormGraph::compute_record_hash(&valid_env);
+    let valid_parent = worm
+        .append_verified(valid_env)
+        .await
+        .expect("commit evidência causal válida");
+
+    let (ok_status, ok_body) = post_json(
+        &app,
+        "/v1/governed/execute",
+        Some(TOKEN),
+        &GovernedExecuteRequest {
+            policy_id: POLICY_ID.into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target_hex: target_hex(),
+            request_key: "req-valid-parent-prod".into(),
+            claimed_created_at: now,
+            action_input_hex: hex::encode(b"valid-causal-ref-payload"),
+            context_refs_hex: vec![format!("blake3:{}", valid_parent.to_hex())],
+            approval: None,
+        },
+    )
+    .await;
+    assert_ne!(
+        ok_body["code"].as_str(),
+        Some("MISSING_CAUSAL_PROOF"),
+        "context_ref válido no WormGraph deve passar pela verificação causal: body={ok_body}"
+    );
+    assert_ne!(
+        ok_body["code"].as_str(),
+        Some("WARDEN_UNAVAILABLE"),
+        "Warden explícito não deve rejeitar como indisponível: body={ok_body}"
+    );
+    assert_ne!(
+        ok_body["code"].as_str(),
+        Some("WARDEN_DENIED"),
+        "Warden explícito não deve negar: body={ok_body}"
+    );
+    assert_eq!(
+        ok_body["receipt"]["schema"].as_str(),
+        Some("arkhe.kernel.execution-receipt/1"),
+        "context_ref válido no WormGraph deve avançar até o recibo de execução do kernel: status={ok_status}, body={ok_body}"
+    );
 
     state.shutdown().await;
 }
