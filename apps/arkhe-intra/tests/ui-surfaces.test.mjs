@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -104,8 +105,14 @@ import {
   canonicalizeUsfJcs,
   computeUsfAcMatrixJcsSha256,
   evaluateUsfAcMatrixTelemetryJson,
+  isNonPlaceholderSha256Digest,
+  isPlaceholderSha256Digest,
   usfRepositorySnapshot,
 } from '../lib/development.mjs';
+
+function makeTestSha256Digest(label) {
+  return `sha256:${createHash('sha256').update(label).digest('hex')}`;
+}
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -6566,7 +6573,7 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
         expected_evidence: spec.expected_evidence,
         test_symbol: spec.test_symbol,
         verdict: 'PASS',
-        evidence_digest: `sha256:${String(idx + 1).padStart(64, '1')}`,
+        evidence_digest: makeTestSha256Digest(`usf-ac-gate:${spec.id}:${idx}`),
         summary_pt_br: `Sonda ${spec.id} aprovada.`,
       })),
       labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
@@ -6577,7 +6584,7 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
           implemented: !declaredOnly,
           epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
           verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
-          probe_digest: `sha256:${String(idx + 1).padStart(64, '2')}`,
+          probe_digest: makeTestSha256Digest(`usf-lab-probe:${labId}:${idx}`),
           summary_pt_br: declaredOnly
             ? `${labId} declarado sem execução.`
             : `${labId} implementado e verificado.`,
@@ -6680,6 +6687,51 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
     'FAIL_CLOSED_INVALID',
   );
 
+  // 8b. FAIL_CLOSED_INVALID: digests SHA-256 placeholder triviais (0000..., aaaa..., ffff...) mesmo com jcs_sha256 recalculado
+  const trivialPlaceholders = [
+    `sha256:${'0'.repeat(64)}`,
+    `sha256:${'a'.repeat(64)}`,
+    `sha256:${'f'.repeat(64)}`,
+  ];
+  assert.equal(isNonPlaceholderSha256Digest(makeTestSha256Digest('usf-ac-valid')), true);
+  assert.equal(isPlaceholderSha256Digest(makeTestSha256Digest('usf-ac-valid')), false);
+  for (const placeholder of trivialPlaceholders) {
+    assert.equal(isPlaceholderSha256Digest(placeholder), true);
+    assert.equal(isNonPlaceholderSha256Digest(placeholder), false);
+
+    const placeholderGateSnap = makeValidSnapshot({
+      ac_gates: validSnap.ac_gates.map((gate, idx) =>
+        idx === 0 ? { ...gate, evidence_digest: placeholder } : gate,
+      ),
+    });
+    const gateRes = evaluateUsfAcMatrixTelemetryJson(
+      canonicalizeUsfJcs(placeholderGateSnap),
+      '2026-12-28T03:05:00Z',
+    );
+    assert.equal(gateRes.status, 'FAIL_CLOSED_INVALID');
+    assert.match(gateRes.reason_pt_br, /placeholder trivial/i);
+
+    const placeholderLabSnap = makeValidSnapshot({
+      labs: validSnap.labs.map((lab, idx) =>
+        idx === 0 ? { ...lab, probe_digest: placeholder } : lab,
+      ),
+    });
+    const labRes = evaluateUsfAcMatrixTelemetryJson(
+      canonicalizeUsfJcs(placeholderLabSnap),
+      '2026-12-28T03:05:00Z',
+    );
+    assert.equal(labRes.status, 'FAIL_CLOSED_INVALID');
+    assert.match(labRes.reason_pt_br, /placeholder trivial/i);
+
+    const placeholderJcsSnap = { ...validSnap, jcs_sha256: placeholder };
+    const jcsRes = evaluateUsfAcMatrixTelemetryJson(
+      JSON.stringify(placeholderJcsSnap),
+      '2026-12-28T03:05:00Z',
+    );
+    assert.equal(jcsRes.status, 'FAIL_CLOSED_INVALID');
+    assert.match(jcsRes.reason_pt_br, /placeholder trivial/i);
+  }
+
   // 9. Guarda anti-regressão: sem contagem estática hardcoded em development.mjs ou page.tsx
   const devSrc = readFileSync(join(root, 'lib/development.mjs'), 'utf8');
   assert.equal(
@@ -6752,7 +6804,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           causal_counterfactual_consistency: 0.94,
           phi_claim_blocked: true,
           self_report_blocked: true,
-          evidence_digest: `sha256:${'b'.repeat(64)}`,
+          evidence_digest: makeTestSha256Digest('usf-agi:dream-rsi-2026-12-28'),
           summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
         },
       },
@@ -6809,7 +6861,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             guardian_quorum: '3/3 Guardian AIs',
             authority_token_seam: 'S7',
             l10_quarantine: false,
-            agievm_replay_digest: `sha256:${'f'.repeat(64)}`,
+            agievm_replay_digest: makeTestSha256Digest('usf-agi:model-registry:arkhe-agi-v7-hybrid'),
             juno_receipt_anchor: 'juno:anchor:0x1234abcd',
             bn254_proof_verified: true,
             tee_workload_id: 'wavs-sgx-workload-01',
@@ -7151,6 +7203,77 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
   );
 
+  // Lacuna 5 (fail-closed): digests SHA-256 placeholder triviais (0000..., aaaa..., ffff...) rejeitados mesmo com jcs_sha256 recalculado
+  const agiTrivialPlaceholders = [
+    `sha256:${'0'.repeat(64)}`,
+    `sha256:${'a'.repeat(64)}`,
+    `sha256:${'f'.repeat(64)}`,
+  ];
+  assert.equal(agi.isNonPlaceholderSha256Digest(makeTestSha256Digest('usf-agi-valid')), true);
+  assert.equal(agi.isPlaceholderSha256Digest(makeTestSha256Digest('usf-agi-valid')), false);
+  for (const placeholder of agiTrivialPlaceholders) {
+    assert.equal(agi.isPlaceholderSha256Digest(placeholder), true);
+    assert.equal(agi.isNonPlaceholderSha256Digest(placeholder), false);
+
+    const placeholderSnapshots = [
+      makeValidAgiSnapshot({
+        cognition: {
+          ...validSnap.cognition,
+          asm_invariants: validSnap.cognition.asm_invariants.map((item, idx) =>
+            idx === 0 ? { ...item, evidence_digest: placeholder } : item,
+          ),
+        },
+      }),
+      makeValidAgiSnapshot({
+        cognition: {
+          ...validSnap.cognition,
+          dream_rsi: { ...validSnap.cognition.dream_rsi, evidence_digest: placeholder },
+        },
+      }),
+      makeValidAgiSnapshot({
+        containment: {
+          ...validSnap.containment,
+          action_gates: validSnap.containment.action_gates.map((gate, idx) =>
+            idx === 0 ? { ...gate, evidence_digest: placeholder } : gate,
+          ),
+        },
+      }),
+      makeValidAgiSnapshot({
+        evaluation: {
+          ...validSnap.evaluation,
+          dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+            idx === 0 ? { ...dim, evidence_digest: placeholder } : dim,
+          ),
+        },
+      }),
+      makeValidAgiSnapshot({
+        evaluation: {
+          ...validSnap.evaluation,
+          formal_invariants: validSnap.evaluation.formal_invariants.map((inv, idx) =>
+            idx === 0 ? { ...inv, proof_digest: placeholder } : inv,
+          ),
+        },
+      }),
+      makeValidAgiSnapshot({
+        governance: {
+          model_registry: validSnap.governance.model_registry.map((m, idx) =>
+            idx === 0 ? { ...m, agievm_replay_digest: placeholder } : m,
+          ),
+        },
+      }),
+      { ...validSnap, jcs_sha256: placeholder },
+    ];
+
+    for (const snapWithPlaceholder of placeholderSnapshots) {
+      const res = agi.evaluateUsfAgiTelemetryJson(
+        agi.canonicalizeUsfAgiJcs(snapWithPlaceholder),
+        '2026-12-28T03:05:00Z',
+      );
+      assert.equal(res.status, 'INVALID');
+      assert.match(res.reason_pt_br, /placeholder trivial/i);
+    }
+  }
+
   // Projeção semiótica canônica τ em pt-BR (mapUsfAgiTauToCanonical)
   assert.equal(agi.mapUsfAgiTauToCanonical('VERIFIED'), 'CONFIRMADO');
   assert.equal(agi.mapUsfAgiTauToCanonical('HOLD'), 'HIPÓTESE');
@@ -7195,10 +7318,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     expressivity: 'Hybrid',
     pendingGatesCount: 0,
     freezeGateStatus: 'NOT_AUTHORIZED',
-    evidenceDigest: `sha256:${'a'.repeat(64)}`,
+    evidenceDigest: makeTestSha256Digest('usf-agi:promotion:arkhe-agi-v7-hybrid'),
   });
   assert.equal(promotionBlocked.allowed, false);
   assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  for (const placeholder of agiTrivialPlaceholders) {
+    const promotionPlaceholder = agi.validateAgiModelPromotion({
+      modelId: 'arkhe-agi-v7-hybrid',
+      operation: 'promote',
+      expressivity: 'Hybrid',
+      pendingGatesCount: 0,
+      freezeGateStatus: 'AUTHORIZED',
+      evidenceDigest: placeholder,
+    });
+    assert.equal(promotionPlaceholder.allowed, false);
+    assert.equal(promotionPlaceholder.verdict, 'VALIDATION_ERROR');
+    assert.ok(
+      promotionPlaceholder.errors.some(err => /placeholder trivial/i.test(err)),
+      `validateAgiModelPromotion deve rejeitar digest placeholder trivial (${placeholder}) com erro explícito em pt-BR`,
+    );
+  }
+
+  const promotionValid = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-agi-v7-hybrid',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: makeTestSha256Digest('usf-agi:promotion:authorized'),
+  });
+  assert.equal(promotionValid.allowed, true);
+  assert.equal(promotionValid.verdict, 'ALLOWED');
 
   // 3. Exportação JCS preservando os 4 portões normativos
   const exported = agi.buildAgiJcsExportPayload({

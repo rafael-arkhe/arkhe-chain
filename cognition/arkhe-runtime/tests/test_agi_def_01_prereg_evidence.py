@@ -534,3 +534,106 @@ def test_agi_def_01_require_hex_rejects_whitespace_and_uppercase(
 
     with pytest.raises(AgiDef01ContractError):
         _require_hex(bad_hex, expected_len, "digest")
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_agi_def_01_to_canonical_dict_and_f2_profile_reject_non_finite_and_bool(
+    bad_value: float | bool,
+) -> None:
+    """to_canonical_dict() e build_agi_def_01_f2_profile falham fechado com NaN, ±Inf ou bool antes de quantize_e6."""
+    from arkhe_runtime.agi_def_01_harness import (
+        AgiDef01ComputeBudget,
+        AgiDef01ContractError,
+        AgiDef01DimensionOutcome,
+        AgiDef01EpisodeRecord,
+        build_agi_def_01_f2_profile,
+    )
+
+    valid_budget = AgiDef01ComputeBudget(
+        max_budget_ratio=1.25,
+        candidate_operations=100,
+        baseline_operations=100,
+        candidate_estimated_flops=10_000,
+        baseline_estimated_flops=10_000,
+        candidate_inference_ms=12.5,
+        baseline_inference_ms=12.0,
+        operations_ratio=1.0,
+        flops_ratio=1.0,
+        wall_time_ratio=1.04,
+        budget_ratio=1.04,
+        within_budget=True,
+        telemetry_complete=True,
+    )
+    for field_name in (
+        "max_budget_ratio",
+        "candidate_inference_ms",
+        "baseline_inference_ms",
+        "operations_ratio",
+        "flops_ratio",
+        "wall_time_ratio",
+        "budget_ratio",
+    ):
+        corrupted_budget = replace(valid_budget, **{field_name: bad_value})  # type: ignore[arg-type]
+        with pytest.raises(AgiDef01ContractError):
+            corrupted_budget.to_canonical_dict()
+
+    valid_episode = AgiDef01EpisodeRecord(
+        seed=101,
+        dimension=AgiDef01Dimension.OOD_GENERALIZATION,
+        condition="candidate",
+        score=0.72,
+        in_distribution_score=0.85,
+        operations_count=100,
+        estimated_flops=10_000,
+        inference_ms=5.2,
+        state_digest="a" * 64,
+        metadata={"lesion_applied": False},
+    )
+    for field_name in ("score", "in_distribution_score", "inference_ms"):
+        corrupted_episode = replace(valid_episode, **{field_name: bad_value})  # type: ignore[arg-type]
+        with pytest.raises(AgiDef01ContractError):
+            corrupted_episode.to_canonical_dict()
+
+    valid_outcome = AgiDef01DimensionOutcome(
+        dimension=AgiDef01Dimension.OOD_GENERALIZATION,
+        passed=True,
+        candidate_mean=0.75,
+        baseline_mean=0.45,
+        gain=0.30,
+        p_value=0.01,
+        wins=18,
+        losses=2,
+        episode_count=20,
+        threshold_applied=0.50,
+    )
+    for field_name in (
+        "candidate_mean",
+        "baseline_mean",
+        "gain",
+        "p_value",
+        "threshold_applied",
+    ):
+        corrupted_outcome = replace(valid_outcome, **{field_name: bad_value})  # type: ignore[arg-type]
+        with pytest.raises(AgiDef01ContractError):
+            corrupted_outcome.to_canonical_dict()
+
+    transfer_outcome = replace(valid_outcome, dimension=AgiDef01Dimension.CROSS_TASK_TRANSFER)
+    retention_outcome = replace(valid_outcome, dimension=AgiDef01Dimension.POST_RESTART_RETENTION)
+
+    with pytest.raises(AgiDef01ContractError):
+        build_agi_def_01_f2_profile(
+            ood_outcome=valid_outcome,
+            transfer_outcome=transfer_outcome,
+            post_restart_outcome=retention_outcome,
+            compute_budget=valid_budget,
+            ood_id_mean=bad_value,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(AgiDef01ContractError):
+        build_agi_def_01_f2_profile(
+            ood_outcome=replace(valid_outcome, candidate_mean=bad_value),  # type: ignore[arg-type]
+            transfer_outcome=transfer_outcome,
+            post_restart_outcome=retention_outcome,
+            compute_budget=valid_budget,
+            ood_id_mean=0.85,
+        )

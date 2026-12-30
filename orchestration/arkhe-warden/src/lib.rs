@@ -13,14 +13,19 @@ pub mod store;
 pub use client::UnixSocketWardenClient;
 pub use protocol::{
     canonical_grant_id, decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
-    GrantCheckDecision, GrantDenyReason, KillHookOutcome, OutcomeOrigin, OutcomeReportRecord,
-    ResetLatchOrder, RevokedGrantRecord, WardenClient, WardenCommand, WardenError, WardenHaltState,
-    WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService,
-    ZombieBoundConfig, ZombieBoundMonitor, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,
+    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
+    OutcomeOrigin, OutcomeReportRecord, ResetLatchOrder, RevokedGrantRecord, SignedWardenOrder,
+    ValidatedWardenOrder, WardenClient, WardenCommand, WardenError, WardenHaltState,
+    WardenOrderKind, WardenOrderPayload, WardenOrderValidator, WardenPeerCredentials,
+    WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService, ZombieBoundConfig,
+    ZombieBoundMonitor, CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED,
+    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
-    CODE_PEER_CRED_UNAVAILABLE, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_PEER_CRED_UNAVAILABLE, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE,
+    CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS, WARDEN_ORDER_DOMAIN,
 };
 pub use server::{
     current_effective_uid, serve_unix_socket, verify_process_isolation, WardenEngine,

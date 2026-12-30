@@ -14,6 +14,7 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
+use arkhe_p2p::p4_storage::EncryptedStorageEnvelope;
 use arkhe_p2p_guard::{
     BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
     PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
@@ -36,7 +37,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio_tungstenite::tungstenite::{
     handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse},
     http::StatusCode,
-    Message as WsMessage,
+    protocol::WebSocketConfig,
+    Error as WsError, Message as WsMessage,
 };
 
 use crate::health::OmniNodeHealthMonitor;
@@ -131,6 +133,18 @@ pub struct RelayHandshakeErrorMessage {
     pub message: String,
 }
 
+/// Frame assinado em Ed25519 enviado pelo Browser Node após a autenticação da sessão.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelaySignedFrameMessage {
+    pub frame_type: String,
+    pub did: String,
+    pub session_id: String,
+    pub sent_at: String,
+    pub payload_base64: String,
+    pub signature_hex: String,
+}
+
 /// Envelope de mensagens enviadas pelo Browser Node ao `omninode`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -138,19 +152,7 @@ pub enum BrowserHandshakeInbound {
     Hello(RelayHelloMessage),
     Authenticate(RelayAuthenticateMessage),
     #[serde(rename = "signed-frame")]
-    SignedFrame {
-        #[serde(rename = "frameType")]
-        frame_type: String,
-        did: String,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        #[serde(rename = "sentAt")]
-        sent_at: String,
-        #[serde(rename = "payloadBase64")]
-        payload_base64: String,
-        #[serde(rename = "signatureHex")]
-        signature_hex: String,
-    },
+    SignedFrame(RelaySignedFrameMessage),
 }
 
 /// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeChallenge`].
@@ -436,6 +438,14 @@ pub enum OmniNodeRequest {
         #[serde(default)]
         now_unix: Option<u64>,
     },
+    /// Valida e persiste um chunk cifrado P4 (`EncryptedStorageEnvelope` + `ciphertext`) no armazenamento local (`I-07` / `I-08`).
+    PutEncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
+    },
+    /// Recupera e valida *fail-closed* um chunk cifrado P4 persistido pelo seu `cid` (`I-07` / `I-08`).
+    GetEncryptedChunk { cid: String },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -471,6 +481,15 @@ pub enum OmniNodeResponse {
     },
     JobStopped {
         record: JobRecord,
+    },
+    EncryptedChunkStored {
+        cid: String,
+        ciphertext_blake3: String,
+    },
+    EncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
     },
     Error {
         message: String,
@@ -739,6 +758,9 @@ impl OmniNodeServer {
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let server = self.clone();
+        let max_connections = (self.guard_policy.max_established_incoming as usize)
+            .clamp(1, MAX_BROWSER_WS_CONNECTIONS);
+        let connection_semaphore = Arc::new(Semaphore::new(max_connections));
 
         let handle = tokio::spawn(async move {
             loop {
@@ -750,8 +772,18 @@ impl OmniNodeServer {
                         let Ok((stream, _peer_addr)) = accepted else {
                             break;
                         };
+                        let Ok(permit) = Arc::clone(&connection_semaphore).try_acquire_owned() else {
+                            tracing::warn!(
+                                service = "omninode",
+                                max_connections,
+                                "Limite de conexões WebSocket concorrentes do handshake browser atingido; fechando conexão (fail-closed)"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let srv = server.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_browser_handshake_connection(srv, stream).await;
                         });
                     }
@@ -951,6 +983,8 @@ impl OmniNodeServer {
             OmniNodeRequest::RequestJobHalt { .. } => "request_job_halt",
             OmniNodeRequest::AckJobHalt { .. } => "ack_job_halt",
             OmniNodeRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
+            OmniNodeRequest::PutEncryptedChunk { .. } => "put_encrypted_chunk",
+            OmniNodeRequest::GetEncryptedChunk { .. } => "get_encrypted_chunk",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -1354,6 +1388,57 @@ impl OmniNodeServer {
                     },
                 }
             }
+            OmniNodeRequest::PutEncryptedChunk {
+                cid,
+                envelope,
+                ciphertext,
+            } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em PutEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                let ciphertext_blake3 = envelope.ciphertext_blake3.clone();
+                match self
+                    .storage
+                    .put_encrypted_by_cid_str_async(cid.clone(), envelope, ciphertext)
+                    .await
+                {
+                    Ok(()) => OmniNodeResponse::EncryptedChunkStored {
+                        cid,
+                        ciphertext_blake3,
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            OmniNodeRequest::GetEncryptedChunk { cid } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em GetEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                match self
+                    .storage
+                    .get_encrypted_by_cid_str_async(cid.clone())
+                    .await
+                {
+                    Ok(Some((envelope, ciphertext))) => OmniNodeResponse::EncryptedChunk {
+                        cid,
+                        envelope,
+                        ciphertext,
+                    },
+                    Ok(None) => OmniNodeResponse::Error {
+                        message: format!("chunk cifrado P4 não encontrado para cid '{cid}'"),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
         }
     }
 
@@ -1434,6 +1519,9 @@ impl OmniNodeServer {
 }
 
 const MAX_BROWSER_WS_FRAME_BYTES: usize = 64 * 1024;
+/// Limite máximo padrão de conexões WebSocket concorrentes aceitas no handshake browser.
+pub const MAX_BROWSER_WS_CONNECTIONS: usize = 64;
+const BROWSER_WS_IDLE_TIMEOUT_SECS: u64 = 60;
 const BROWSER_CHALLENGE_TTL_SECS: i64 = 30;
 const ED25519_DID_KEY_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
 
@@ -1521,8 +1609,24 @@ async fn handle_browser_handshake_connection(
     server: OmniNodeServer,
     stream: tokio::net::TcpStream,
 ) {
+    handle_browser_handshake_connection_with_idle_timeout(
+        server,
+        stream,
+        std::time::Duration::from_secs(BROWSER_WS_IDLE_TIMEOUT_SECS),
+    )
+    .await;
+}
+
+async fn handle_browser_handshake_connection_with_idle_timeout(
+    server: OmniNodeServer,
+    stream: tokio::net::TcpStream,
+    idle_timeout: std::time::Duration,
+) {
     let mut captured_host: Option<String> = None;
-    let ws_stream = match tokio_tungstenite::accept_hdr_async(
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_BROWSER_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_BROWSER_WS_FRAME_BYTES));
+    let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         |req: &WsRequest, response: WsResponse| -> Result<WsResponse, ErrorResponse> {
             let path = req.uri().path().trim_end_matches('/');
@@ -1538,6 +1642,7 @@ async fn handle_browser_handshake_connection(
             }
             Ok(response)
         },
+        Some(ws_config),
     )
     .await
     {
@@ -1562,7 +1667,7 @@ async fn handle_browser_handshake_connection(
     // 1. Aguardar mensagem inicial `hello`.
     let hello = match tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next()).await {
         Ok(Some(Ok(WsMessage::Text(text)))) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-            match serde_json::from_str::<BrowserHandshakeInbound>(text.as_str()) {
+            match arkhe_core::from_strict_json_slice::<BrowserHandshakeInbound>(text.as_bytes()) {
                 Ok(BrowserHandshakeInbound::Hello(hello)) => hello,
                 _ => {
                     send_ws_error(
@@ -1574,6 +1679,15 @@ async fn handle_browser_handshake_connection(
                     return;
                 }
             }
+        }
+        Ok(Some(Err(WsError::Capacity(_)))) => {
+            send_ws_error(
+                &mut ws_tx,
+                "FRAME_TOO_LARGE",
+                "Frame WebSocket excede o limite máximo permitido de 64 KiB (fail-closed).",
+            )
+            .await;
+            return;
         }
         _ => {
             send_ws_error(
@@ -1669,7 +1783,7 @@ async fn handle_browser_handshake_connection(
     // 3. Aguardar `authenticate` e verificar assinatura Ed25519 do cliente.
     let auth = match tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next()).await {
         Ok(Some(Ok(WsMessage::Text(text)))) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-            match serde_json::from_str::<BrowserHandshakeInbound>(text.as_str()) {
+            match arkhe_core::from_strict_json_slice::<BrowserHandshakeInbound>(text.as_bytes()) {
                 Ok(BrowserHandshakeInbound::Authenticate(auth)) => auth,
                 _ => {
                     send_ws_error(
@@ -1681,6 +1795,15 @@ async fn handle_browser_handshake_connection(
                     return;
                 }
             }
+        }
+        Ok(Some(Err(WsError::Capacity(_)))) => {
+            send_ws_error(
+                &mut ws_tx,
+                "FRAME_TOO_LARGE",
+                "Frame WebSocket excede o limite máximo permitido de 64 KiB (fail-closed).",
+            )
+            .await;
+            return;
         }
         _ => {
             send_ws_error(
@@ -1791,58 +1914,108 @@ async fn handle_browser_handshake_connection(
         return;
     }
 
-    // Mantém a sessão autenticada aberta até o cliente encerrar ou enviar frames assinados.
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
+    // Mantém a sessão autenticada aberta até o cliente encerrar, atingir inatividade ou enviar frame inválido.
+    loop {
+        let next_msg = match tokio::time::timeout(idle_timeout, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(WsError::Capacity(_)))) => {
+                send_ws_error(
+                    &mut ws_tx,
+                    "FRAME_TOO_LARGE",
+                    "Frame WebSocket excede o limite máximo permitido de 64 KiB (fail-closed).",
+                )
+                .await;
+                break;
+            }
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => {
+                send_ws_error(
+                    &mut ws_tx,
+                    "SESSION_IDLE_TIMEOUT",
+                    "Sessão WebSocket encerrada por inatividade (fail-closed).",
+                )
+                .await;
+                break;
+            }
+        };
+
+        match next_msg {
             WsMessage::Close(_) => break,
             WsMessage::Ping(payload) => {
                 if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
                     break;
                 }
             }
+            WsMessage::Pong(_) => {}
             WsMessage::Text(text) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-                if let Ok(BrowserHandshakeInbound::SignedFrame {
+                let Ok(BrowserHandshakeInbound::SignedFrame(RelaySignedFrameMessage {
                     frame_type,
                     did,
                     session_id: frame_session_id,
                     sent_at,
                     payload_base64,
                     signature_hex,
-                }) = serde_json::from_str::<BrowserHandshakeInbound>(text.as_str())
-                {
-                    if did != hello.did || frame_session_id != session_id {
-                        send_ws_error(
-                            &mut ws_tx,
-                            "INVALID_FRAME",
-                            "Frame assinado com DID ou sessionId divergente.",
-                        )
-                        .await;
-                        break;
-                    }
-                    let frame_transcript = format!(
-                        "arkhe-p2p-browser-frame-v1\nframeType={frame_type}\ndid={did}\nsessionId={frame_session_id}\nsentAt={sent_at}\npayloadBase64={payload_base64}"
-                    );
-                    let valid = hex::decode(&signature_hex)
-                        .ok()
-                        .and_then(|b| <[u8; 64]>::try_from(b).ok())
-                        .map(|arr| Ed25519Signature::from_bytes(&arr))
-                        .is_some_and(|sig| {
-                            client_verifying_key
-                                .verify_strict(frame_transcript.as_bytes(), &sig)
-                                .is_ok()
-                        });
-                    if !valid {
-                        send_ws_error(
-                            &mut ws_tx,
-                            "INVALID_FRAME_SIGNATURE",
-                            "Assinatura Ed25519 de frame inválida (fail-closed).",
-                        )
-                        .await;
-                        break;
-                    }
+                })) =
+                    arkhe_core::from_strict_json_slice::<BrowserHandshakeInbound>(text.as_bytes())
+                else {
+                    send_ws_error(
+                        &mut ws_tx,
+                        "INVALID_FRAME",
+                        "Frame textual inválido, com chaves duplicadas ou campos desconhecidos (fail-closed).",
+                    )
+                    .await;
+                    break;
+                };
+
+                if did != hello.did || frame_session_id != session_id {
+                    send_ws_error(
+                        &mut ws_tx,
+                        "INVALID_FRAME",
+                        "Frame assinado com DID ou sessionId divergente.",
+                    )
+                    .await;
+                    break;
+                }
+                let frame_transcript = format!(
+                    "arkhe-p2p-browser-frame-v1\nframeType={frame_type}\ndid={did}\nsessionId={frame_session_id}\nsentAt={sent_at}\npayloadBase64={payload_base64}"
+                );
+                let valid = hex::decode(&signature_hex)
+                    .ok()
+                    .and_then(|b| <[u8; 64]>::try_from(b).ok())
+                    .map(|arr| Ed25519Signature::from_bytes(&arr))
+                    .is_some_and(|sig| {
+                        client_verifying_key
+                            .verify_strict(frame_transcript.as_bytes(), &sig)
+                            .is_ok()
+                    });
+                if !valid {
+                    send_ws_error(
+                        &mut ws_tx,
+                        "INVALID_FRAME_SIGNATURE",
+                        "Assinatura Ed25519 de frame inválida (fail-closed).",
+                    )
+                    .await;
+                    break;
                 }
             }
-            _ => {}
+            WsMessage::Text(_) => {
+                send_ws_error(
+                    &mut ws_tx,
+                    "FRAME_TOO_LARGE",
+                    "Frame WebSocket excede o limite máximo permitido de 64 KiB (fail-closed).",
+                )
+                .await;
+                break;
+            }
+            WsMessage::Binary(_) | WsMessage::Frame(_) => {
+                send_ws_error(
+                    &mut ws_tx,
+                    "UNSUPPORTED_FRAME",
+                    "Frame binário ou não suportado rejeitado na sessão autenticada (fail-closed).",
+                )
+                .await;
+                break;
+            }
         }
     }
 }
@@ -3709,6 +3882,464 @@ mod tests {
             .expect("assinatura do recibo do omninode deve verificar");
 
         let _ = ws_stream.close(None).await;
+        let _ = shutdown_tx.send(());
+        let _ = ws_handle.await;
+    }
+
+    type TestWsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn make_test_browser_client_identity() -> (libp2p_identity::ed25519::Keypair, String, String) {
+        let client_kp = Keypair::generate_ed25519()
+            .try_into_ed25519()
+            .expect("client ed25519");
+        let client_pub = client_kp.public().to_bytes();
+        let mut prefixed = Vec::with_capacity(34);
+        prefixed.extend_from_slice(&ED25519_DID_KEY_MULTICODEC_PREFIX);
+        prefixed.extend_from_slice(&client_pub);
+        let client_did = format!("did:key:z{}", bs58::encode(prefixed).into_string());
+        (client_kp, client_did, hex::encode(client_pub))
+    }
+
+    async fn connect_and_authenticate_browser_ws(
+        ws_url: &str,
+    ) -> (
+        TestWsStream,
+        libp2p_identity::ed25519::Keypair,
+        String,
+        RelayHandshakeReceipt,
+    ) {
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .expect("connect to /p2p/browser-handshake");
+        let (client_kp, client_did, client_pub_hex) = make_test_browser_client_identity();
+
+        let hello_json = serde_json::json!({
+            "type": "hello",
+            "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+            "clientRole": "browser-light-client",
+            "did": client_did,
+            "publicKeyHex": client_pub_hex,
+            "relayUrl": ws_url,
+        });
+        ws_stream
+            .send(WsMessage::Text(hello_json.to_string().into()))
+            .await
+            .expect("send hello");
+
+        let challenge_text = match ws_stream
+            .next()
+            .await
+            .expect("challenge frame")
+            .expect("ok")
+        {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text challenge, recebido {other:?}"),
+        };
+        let challenge: RelayHandshakeChallenge =
+            serde_json::from_str(challenge_text.as_str()).expect("parse challenge");
+
+        let hs_transcript = build_browser_handshake_transcript(
+            ws_url,
+            &challenge.relay_id,
+            &client_did,
+            &challenge.nonce,
+            &challenge.issued_at,
+            &challenge.expires_at,
+        );
+        let client_sig_hex = hex::encode(client_kp.sign(&hs_transcript));
+        let auth_json = serde_json::json!({
+            "type": "authenticate",
+            "did": client_did,
+            "nonce": challenge.nonce,
+            "signatureHex": client_sig_hex,
+        });
+        ws_stream
+            .send(WsMessage::Text(auth_json.to_string().into()))
+            .await
+            .expect("send authenticate");
+
+        let receipt_text = match ws_stream.next().await.expect("receipt frame").expect("ok") {
+            WsMessage::Text(t) => t,
+            other => panic!("esperado Text receipt, recebido {other:?}"),
+        };
+        let receipt: RelayHandshakeReceipt =
+            serde_json::from_str(receipt_text.as_str()).expect("parse receipt");
+
+        (ws_stream, client_kp, client_did, receipt)
+    }
+
+    async fn assert_ws_error_and_closed(ws_stream: &mut TestWsStream, expected_code: &str) {
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("timeout aguardando resposta de erro fail-closed");
+        let text = match first {
+            Some(Ok(WsMessage::Text(t))) => t,
+            other => panic!("esperado frame Text de erro {expected_code}, recebido {other:?}"),
+        };
+        let err: RelayHandshakeErrorMessage =
+            arkhe_core::from_strict_json_slice(text.as_bytes()).expect("parse error envelope");
+        assert_eq!(err.kind, "error");
+        assert_eq!(err.code, expected_code);
+
+        // Após o erro, o servidor deve encerrar a conexão (Close ou EOF).
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("timeout aguardando encerramento após erro");
+        assert!(
+            matches!(next, None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))),
+            "conexão deveria ser encerrada após {expected_code}, recebido {next:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_handshake_ws_rejects_oversized_frame_at_tungstenite_layer() {
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+            Keypair::generate_ed25519(),
+            Arc::new(PeerAllowlist::new(vec![])),
+        );
+        let (ws_addr, shutdown_tx, ws_handle) = server
+            .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+            .await
+            .expect("spawn browser ws server");
+        let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+        // 1. Frame > 64 KiB na fase hello deve ser rejeitado no nível tungstenite (WsError::Capacity -> FRAME_TOO_LARGE).
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect");
+        let oversized = "a".repeat(MAX_BROWSER_WS_FRAME_BYTES + 1);
+        let _ = ws_stream.send(WsMessage::Text(oversized.into())).await;
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("timeout aguardando rejeição de frame > 64 KiB");
+        match first {
+            Some(Ok(WsMessage::Text(t))) => {
+                let err: RelayHandshakeErrorMessage =
+                    arkhe_core::from_strict_json_slice(t.as_bytes()).expect("error json");
+                assert_eq!(err.code, "FRAME_TOO_LARGE");
+            }
+            Some(Ok(WsMessage::Close(Some(frame)))) => {
+                assert_eq!(
+                    frame.code,
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size
+                );
+            }
+            Some(Ok(WsMessage::Close(None))) | Some(Err(_)) | None => {}
+            other => panic!("frame > 64 KiB não foi rejeitado fail-closed: {other:?}"),
+        }
+
+        // 2. Frame > 64 KiB após autenticação também deve ser rejeitado no nível tungstenite.
+        let (mut authed_ws, _kp, _did, _receipt) =
+            connect_and_authenticate_browser_ws(&ws_url).await;
+        let oversized_post_auth = "b".repeat(MAX_BROWSER_WS_FRAME_BYTES + 1024);
+        let _ = authed_ws
+            .send(WsMessage::Text(oversized_post_auth.into()))
+            .await;
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), authed_ws.next())
+            .await
+            .expect("timeout aguardando rejeição pós-autenticação de frame > 64 KiB");
+        match second {
+            Some(Ok(WsMessage::Text(t))) => {
+                let err: RelayHandshakeErrorMessage =
+                    arkhe_core::from_strict_json_slice(t.as_bytes()).expect("error json");
+                assert_eq!(err.code, "FRAME_TOO_LARGE");
+            }
+            Some(Ok(WsMessage::Close(Some(frame)))) => {
+                assert_eq!(
+                    frame.code,
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size
+                );
+            }
+            Some(Ok(WsMessage::Close(None))) | Some(Err(_)) | None => {}
+            other => {
+                panic!("frame > 64 KiB pós-autenticação não foi rejeitado fail-closed: {other:?}")
+            }
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = ws_handle.await;
+    }
+
+    #[tokio::test]
+    async fn browser_handshake_ws_rejects_duplicate_json_keys_and_unknown_signed_frame_fields() {
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+            Keypair::generate_ed25519(),
+            Arc::new(PeerAllowlist::new(vec![])),
+        );
+        let (ws_addr, shutdown_tx, ws_handle) = server
+            .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+            .await
+            .expect("spawn browser ws server");
+        let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+        // 1. Chaves duplicadas em `hello` devem ser rejeitadas com INVALID_HELLO.
+        {
+            let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .expect("connect");
+            let (_kp, client_did, client_pub_hex) = make_test_browser_client_identity();
+            let dup_hello = format!(
+                r#"{{"type":"hello","protocolVersion":"{BROWSER_HANDSHAKE_PROTOCOL_VERSION}","clientRole":"browser-light-client","did":"{client_did}","did":"{client_did}","publicKeyHex":"{client_pub_hex}","relayUrl":"{ws_url}"}}"#
+            );
+            ws_stream
+                .send(WsMessage::Text(dup_hello.into()))
+                .await
+                .expect("send dup hello");
+            assert_ws_error_and_closed(&mut ws_stream, "INVALID_HELLO").await;
+        }
+
+        // 2. Chaves duplicadas em `authenticate` devem ser rejeitadas com INVALID_AUTHENTICATE.
+        {
+            let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .expect("connect");
+            let (client_kp, client_did, client_pub_hex) = make_test_browser_client_identity();
+            let hello_json = serde_json::json!({
+                "type": "hello",
+                "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+                "clientRole": "browser-light-client",
+                "did": client_did,
+                "publicKeyHex": client_pub_hex,
+                "relayUrl": ws_url,
+            });
+            ws_stream
+                .send(WsMessage::Text(hello_json.to_string().into()))
+                .await
+                .expect("send hello");
+            let challenge_text = match ws_stream.next().await.expect("challenge").expect("ok") {
+                WsMessage::Text(t) => t,
+                other => panic!("esperado challenge, recebido {other:?}"),
+            };
+            let challenge: RelayHandshakeChallenge =
+                serde_json::from_str(challenge_text.as_str()).expect("parse challenge");
+            let hs_transcript = build_browser_handshake_transcript(
+                &ws_url,
+                &challenge.relay_id,
+                &client_did,
+                &challenge.nonce,
+                &challenge.issued_at,
+                &challenge.expires_at,
+            );
+            let client_sig_hex = hex::encode(client_kp.sign(&hs_transcript));
+            let dup_auth = format!(
+                r#"{{"type":"authenticate","did":"{client_did}","nonce":"{}","nonce":"{}","signatureHex":"{client_sig_hex}"}}"#,
+                challenge.nonce, challenge.nonce
+            );
+            ws_stream
+                .send(WsMessage::Text(dup_auth.into()))
+                .await
+                .expect("send dup auth");
+            assert_ws_error_and_closed(&mut ws_stream, "INVALID_AUTHENTICATE").await;
+        }
+
+        // 3. Chaves duplicadas em `signed-frame` devem ser rejeitadas com INVALID_FRAME.
+        {
+            let (mut ws_stream, client_kp, client_did, receipt) =
+                connect_and_authenticate_browser_ws(&ws_url).await;
+            let sent_at = "2026-12-29T19:00:00.000Z";
+            let payload_b64 = "aGVsbG8=";
+            let transcript = format!(
+                "arkhe-p2p-browser-frame-v1\nframeType=ping\ndid={client_did}\nsessionId={}\nsentAt={sent_at}\npayloadBase64={payload_b64}",
+                receipt.session_id
+            );
+            let sig_hex = hex::encode(client_kp.sign(transcript.as_bytes()));
+            let dup_frame = format!(
+                r#"{{"type":"signed-frame","frameType":"ping","frameType":"ping","did":"{client_did}","sessionId":"{}","sentAt":"{sent_at}","payloadBase64":"{payload_b64}","signatureHex":"{sig_hex}"}}"#,
+                receipt.session_id
+            );
+            ws_stream
+                .send(WsMessage::Text(dup_frame.into()))
+                .await
+                .expect("send dup signed-frame");
+            assert_ws_error_and_closed(&mut ws_stream, "INVALID_FRAME").await;
+        }
+
+        // 4. Campos desconhecidos em `signed-frame` devem ser rejeitados com INVALID_FRAME (deny_unknown_fields).
+        {
+            let (mut ws_stream, client_kp, client_did, receipt) =
+                connect_and_authenticate_browser_ws(&ws_url).await;
+            let sent_at = "2026-12-29T19:00:00.000Z";
+            let payload_b64 = "aGVsbG8=";
+            let transcript = format!(
+                "arkhe-p2p-browser-frame-v1\nframeType=ping\ndid={client_did}\nsessionId={}\nsentAt={sent_at}\npayloadBase64={payload_b64}",
+                receipt.session_id
+            );
+            let sig_hex = hex::encode(client_kp.sign(transcript.as_bytes()));
+            let unknown_field_frame = serde_json::json!({
+                "type": "signed-frame",
+                "frameType": "ping",
+                "did": client_did,
+                "sessionId": receipt.session_id,
+                "sentAt": sent_at,
+                "payloadBase64": payload_b64,
+                "signatureHex": sig_hex,
+                "injectedExtra": "should-fail-closed",
+            });
+            ws_stream
+                .send(WsMessage::Text(unknown_field_frame.to_string().into()))
+                .await
+                .expect("send unknown field signed-frame");
+            assert_ws_error_and_closed(&mut ws_stream, "INVALID_FRAME").await;
+        }
+
+        // 5. `signed-frame` válido e bem assinado é aceito sem derrubar a sessão.
+        {
+            let (mut ws_stream, client_kp, client_did, receipt) =
+                connect_and_authenticate_browser_ws(&ws_url).await;
+            let sent_at = "2026-12-29T19:00:00.000Z";
+            let payload_b64 = "aGVsbG8=";
+            let transcript = format!(
+                "arkhe-p2p-browser-frame-v1\nframeType=ping\ndid={client_did}\nsessionId={}\nsentAt={sent_at}\npayloadBase64={payload_b64}",
+                receipt.session_id
+            );
+            let sig_hex = hex::encode(client_kp.sign(transcript.as_bytes()));
+            let valid_frame = BrowserHandshakeInbound::SignedFrame(RelaySignedFrameMessage {
+                frame_type: "ping".to_string(),
+                did: client_did,
+                session_id: receipt.session_id,
+                sent_at: sent_at.to_string(),
+                payload_base64: payload_b64.to_string(),
+                signature_hex: sig_hex,
+            });
+            ws_stream
+                .send(WsMessage::Text(
+                    serde_json::to_string(&valid_frame)
+                        .expect("serialize signed frame")
+                        .into(),
+                ))
+                .await
+                .expect("send valid signed-frame");
+            ws_stream
+                .send(WsMessage::Ping(b"alive".to_vec().into()))
+                .await
+                .expect("send ping");
+            let pong = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+                .await
+                .expect("timeout pong")
+                .expect("pong frame")
+                .expect("ok");
+            assert_eq!(pong, WsMessage::Pong(b"alive".to_vec().into()));
+            let _ = ws_stream.close(None).await;
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = ws_handle.await;
+    }
+
+    #[tokio::test]
+    async fn browser_handshake_ws_closes_fail_closed_on_post_auth_binary_invalid_text_and_idle_timeout(
+    ) {
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+            Keypair::generate_ed25519(),
+            Arc::new(PeerAllowlist::new(vec![])),
+        );
+        let (ws_addr, shutdown_tx, ws_handle) = server
+            .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+            .await
+            .expect("spawn browser ws server");
+        let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+        // 1. Frame Binary pós-autenticação deve encerrar fail-closed com UNSUPPORTED_FRAME.
+        {
+            let (mut ws_stream, _kp, _did, _receipt) =
+                connect_and_authenticate_browser_ws(&ws_url).await;
+            ws_stream
+                .send(WsMessage::Binary(vec![0xde, 0xad, 0xbe, 0xef].into()))
+                .await
+                .expect("send binary");
+            assert_ws_error_and_closed(&mut ws_stream, "UNSUPPORTED_FRAME").await;
+        }
+
+        // 2. Texto JSON inválido pós-autenticação deve encerrar fail-closed com INVALID_FRAME.
+        {
+            let (mut ws_stream, _kp, _did, _receipt) =
+                connect_and_authenticate_browser_ws(&ws_url).await;
+            ws_stream
+                .send(WsMessage::Text("{not-valid-json".into()))
+                .await
+                .expect("send malformed text");
+            assert_ws_error_and_closed(&mut ws_stream, "INVALID_FRAME").await;
+        }
+
+        // 3. Timeout de inatividade pós-autenticação deve encerrar fail-closed com SESSION_IDLE_TIMEOUT.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let idle_addr = listener.local_addr().expect("local addr");
+            let srv = server.clone();
+            let idle_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                handle_browser_handshake_connection_with_idle_timeout(
+                    srv,
+                    stream,
+                    std::time::Duration::from_millis(100),
+                )
+                .await;
+            });
+            let idle_url = format!("ws://{idle_addr}{BROWSER_HANDSHAKE_PATH}");
+            let (mut ws_stream, _kp, _did, _receipt) =
+                connect_and_authenticate_browser_ws(&idle_url).await;
+            assert_ws_error_and_closed(&mut ws_stream, "SESSION_IDLE_TIMEOUT").await;
+            idle_task.await.expect("idle task finished");
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = ws_handle.await;
+    }
+
+    #[tokio::test]
+    async fn browser_handshake_ws_enforces_connection_concurrency_semaphore() {
+        let guard_policy = P2pGuardPolicy {
+            max_established_incoming: 2,
+            ..P2pGuardPolicy::default()
+        };
+        let server = OmniNodeServer::with_libp2p(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+            Keypair::generate_ed25519(),
+            SemanticInferenceRouter::new(),
+            OmniNodeConfig::default(),
+            Arc::new(PeerAllowlist::new(vec![])),
+            guard_policy,
+        );
+        let (ws_addr, shutdown_tx, ws_handle) = server
+            .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+            .await
+            .expect("spawn browser ws server");
+        let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+        // Ocupa ambos os permits (limite = 2).
+        let (mut conn1, _kp1, _did1, _r1) = connect_and_authenticate_browser_ws(&ws_url).await;
+        let (mut conn2, _kp2, _did2, _r2) = connect_and_authenticate_browser_ws(&ws_url).await;
+
+        // 3ª conexão concorrente deve ser descartada fail-closed enquanto o semáforo estiver esgotado.
+        let third_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .expect("timeout ao tentar 3ª conexão");
+        assert!(
+            third_result.is_err(),
+            "3ª conexão WebSocket deveria ser rejeitada fail-closed pelo semáforo (limite = 2)"
+        );
+
+        // Encerra uma conexão ativa e confirma liberação do permit.
+        let _ = conn1.close(None).await;
+        drop(conn1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let (mut conn3, _kp3, _did3, _r3) = connect_and_authenticate_browser_ws(&ws_url).await;
+        let _ = conn2.close(None).await;
+        let _ = conn3.close(None).await;
+
         let _ = shutdown_tx.send(());
         let _ = ws_handle.await;
     }

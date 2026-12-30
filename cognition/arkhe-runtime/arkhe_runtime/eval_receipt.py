@@ -17,17 +17,31 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
+    _CRYPTOGRAPHY_AVAILABLE = True
+    _CRYPTOGRAPHY_IMPORT_ERROR: ImportError | None = None
+except ImportError as _crypto_import_exc:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
+    Encoding = None  # type: ignore[assignment,misc]
+    NoEncryption = None  # type: ignore[assignment,misc]
+    PrivateFormat = None  # type: ignore[assignment,misc]
+    PublicFormat = None  # type: ignore[assignment,misc]
+    _CRYPTOGRAPHY_AVAILABLE = False
+    _CRYPTOGRAPHY_IMPORT_ERROR = _crypto_import_exc
 
 from arkhe_runtime.f01_jcs_core import is_strict_hex
 
@@ -61,6 +75,40 @@ class EvaluationReceiptError(ValueError):
     def __init__(self, message: str, *, reason: str = "invalid_receipt") -> None:
         super().__init__(message)
         self.reason = reason
+
+
+class CryptographyUnavailableError(RuntimeError):
+    """Erro fail-closed quando o pacote `cryptography` (Ed25519) não está disponível."""
+
+    def __init__(
+        self,
+        message: str = (
+            "FAIL_CLOSED: dependência criptográfica `cryptography` ausente; "
+            "operações Ed25519 não podem ser executadas sem backend criptográfico real."
+        ),
+        *,
+        reason: str = "cryptography_unavailable",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _require_cryptography(operation: str) -> None:
+    """Garante fail-closed que o backend Ed25519 (`cryptography`) está instalado."""
+    if (
+        not _CRYPTOGRAPHY_AVAILABLE
+        or InvalidSignature is None
+        or Ed25519PrivateKey is None
+        or Ed25519PublicKey is None
+        or Encoding is None
+        or NoEncryption is None
+        or PrivateFormat is None
+        or PublicFormat is None
+    ):
+        raise CryptographyUnavailableError(
+            f"FAIL_CLOSED: operação Ed25519 '{operation}' exige o pacote `cryptography` instalado.",
+            reason="cryptography_unavailable",
+        ) from _CRYPTOGRAPHY_IMPORT_ERROR
 
 
 @dataclass(frozen=True)
@@ -497,6 +545,7 @@ def _loads_evaluator_key_file_strict(raw_text: str, *, key_file_path: Path) -> A
 
 def generate_evaluator_keypair() -> tuple[str, str]:
     """Gera par de chaves Ed25519 (private_hex, public_hex) para o avaliador isolado."""
+    _require_cryptography("generate_evaluator_keypair")
     priv = Ed25519PrivateKey.generate()
     priv_raw = priv.private_bytes(
         encoding=Encoding.Raw,
@@ -512,6 +561,7 @@ def generate_evaluator_keypair() -> tuple[str, str]:
 
 def pubkey_hex_from_private_hex(private_key_hex: str) -> str:
     """Deriva a chave pública Ed25519 (64 hex) a partir da chave privada (64 hex)."""
+    _require_cryptography("pubkey_hex_from_private_hex")
     if not _is_hex_len(private_key_hex.strip().lower(), 64):
         raise EvaluationReceiptError(
             "Chave privada Ed25519 deve ter 64 dígitos hexadecimais.",
@@ -566,6 +616,7 @@ class EvaluatorKeyRegistry:
                 reason="invalid_evaluator_pubkey",
             )
         # Valida que os bytes correspondem a um ponto Ed25519 válido.
+        _require_cryptography("EvaluatorKeyRegistry._normalize_pubkey")
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
         except Exception as exc:
@@ -990,6 +1041,7 @@ def sign_evaluation_receipt(
     issued_at: int | None = None,
 ) -> EvaluationReceipt:
     """Assina um `EvaluationReceipt` canônico usando a chave Ed25519 exclusiva do avaliador."""
+    _require_cryptography("sign_evaluation_receipt")
     if not _is_hex_len(private_key_hex.strip().lower(), 64):
         raise EvaluationReceiptError(
             "Chave privada Ed25519 do avaliador inválida.",
@@ -1038,6 +1090,7 @@ def verify_evaluation_receipt(
     expected_parent_digest: str | None = None,
 ) -> EvaluationReceipt:
     """Verifica assinatura Ed25519, chave fixada/não revogada e vínculo de digests."""
+    _require_cryptography("verify_evaluation_receipt")
     if not isinstance(key_registry, EvaluatorKeyRegistry):
         raise EvaluationReceiptError(
             "EvaluatorKeyRegistry é obrigatório para verificação fail-closed.",

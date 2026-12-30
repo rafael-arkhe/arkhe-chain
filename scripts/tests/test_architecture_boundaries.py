@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -553,6 +554,57 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
         self.assertIn("expired boundary waiver", proc.stdout + proc.stderr)
+
+    def test_arkhe_state_uses_arkhe_sql_pool_without_waiver_or_arkhe_sql(self):
+        """Garante que arkhe-state consome arkhe-sql-pool sem waiver e sem depender de arkhe-sql."""
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        waiver_ids = [w.get("id") for w in arch.get("boundary_waivers", [])]
+        self.assertNotIn(
+            "waiver-arkhe-state-sql-pool-env-guard",
+            waiver_ids,
+            "waiver-arkhe-state-sql-pool-env-guard must not remain in config/architecture.json",
+        )
+
+        cargo_toml = tomllib.loads(
+            (ROOT / "state/arkhe-state/Cargo.toml").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            "arkhe-sql-pool",
+            cargo_toml.get("dependencies", {}),
+            "state/arkhe-state/Cargo.toml must declare dependency on arkhe-sql-pool",
+        )
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            self.assertNotIn(
+                "arkhe-sql",
+                cargo_toml.get(section, {}),
+                f"state/arkhe-state/Cargo.toml [{section}] must not depend on arkhe-sql",
+            )
+
+        src_dir = ROOT / "state/arkhe-state/src"
+        rs_files = sorted(src_dir.rglob("*.rs"))
+        self.assertTrue(rs_files, f"No Rust source files found under {src_dir}")
+
+        pool_refs = 0
+        forbidden_refs: list[str] = []
+        for rs_file in rs_files:
+            rel = rs_file.relative_to(ROOT).as_posix()
+            text = rs_file.read_text(encoding="utf-8")
+            pool_refs += len(re.findall(r"\barkhe_sql_pool\s*::", text))
+            for match in re.finditer(r"\barkhe_sql\s*::|\bextern\s+crate\s+arkhe_sql\b", text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                forbidden_refs.append(f"{rel}:{line_no}: {match.group(0)}")
+
+        self.assertGreater(
+            pool_refs,
+            0,
+            "Expected state/arkhe-state/src to reference arkhe_sql_pool::",
+        )
+        self.assertEqual(
+            forbidden_refs,
+            [],
+            "state/arkhe-state/src must not reference arkhe_sql:: or extern crate arkhe_sql: "
+            + "; ".join(forbidden_refs),
+        )
 
     def test_container_rust_toolchain_parity_passes_and_rejects_drift(self):
         import importlib.util

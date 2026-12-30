@@ -363,6 +363,34 @@ const USF_AC_MATRIX_POLICY_AUTHORITY_REF = 'USF-FND-003';
 const USF_AC_MATRIX_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED';
 const USF_AC_MATRIX_MAX_AGE_LIMIT_SECONDS = 86_400;
 const USF_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const USF_PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
+
+/**
+ * Identifica digests SHA-256 placeholder triviais compostos por 64 dígitos
+ * hexadecimais idênticos (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`, ex.: `0000...`,
+ * `aaaa...`, `ffff...`), em paridade com `isPlaceholderSha256Hex()`.
+ *
+ * Em `evaluateUsfAcMatrixTelemetryJson`, qualquer digest placeholder trivial
+ * deve ser rejeitado em modo fail-closed com `status: 'FAIL_CLOSED_INVALID'`
+ * e motivo explícito em `pt-BR`.
+ */
+export function isPlaceholderSha256Digest(value) {
+  return typeof value === 'string' && USF_PLACEHOLDER_SHA256_DIGEST_RE.test(value.trim());
+}
+
+/**
+ * Valida que o valor é um digest SHA-256 canônico (`sha256:<64 hex lowercase>`)
+ * e não é um digest placeholder trivial (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`).
+ *
+ * Rejeições produzem `status: 'FAIL_CLOSED_INVALID'` com motivo em `pt-BR`.
+ */
+export function isNonPlaceholderSha256Digest(value) {
+  return (
+    typeof value === 'string' &&
+    USF_SHA256_DIGEST_RE.test(value) &&
+    !USF_PLACEHOLDER_SHA256_DIGEST_RE.test(value)
+  );
+}
 const USF_UTC_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
@@ -734,8 +762,10 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     if (!USF_VALID_EVIDENCE_VERDICTS.has(entry.verdict)) {
       return `ac_gates[${i}].verdict inválido para '${spec.id}'.`;
     }
-    if (typeof entry.evidence_digest !== 'string' || !USF_SHA256_DIGEST_RE.test(entry.evidence_digest)) {
-      return `ac_gates[${i}].evidence_digest inválido para '${spec.id}'.`;
+    if (!isNonPlaceholderSha256Digest(entry.evidence_digest)) {
+      return isPlaceholderSha256Digest(entry.evidence_digest)
+        ? `ac_gates[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido para '${spec.id}'.`
+        : `ac_gates[${i}].evidence_digest inválido para '${spec.id}'.`;
     }
     if (typeof entry.summary_pt_br !== 'string' || !entry.summary_pt_br.trim()) {
       return `ac_gates[${i}].summary_pt_br não pode ser vazio para '${spec.id}'.`;
@@ -759,8 +789,10 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     if (!USF_VALID_EVIDENCE_VERDICTS.has(lab.verdict)) {
       return `labs[${i}].verdict inválido para '${expectedId}'.`;
     }
-    if (typeof lab.probe_digest !== 'string' || !USF_SHA256_DIGEST_RE.test(lab.probe_digest)) {
-      return `labs[${i}].probe_digest inválido para '${expectedId}'.`;
+    if (!isNonPlaceholderSha256Digest(lab.probe_digest)) {
+      return isPlaceholderSha256Digest(lab.probe_digest)
+        ? `labs[${i}].probe_digest rejeitado: digest SHA-256 placeholder trivial proibido para '${expectedId}'.`
+        : `labs[${i}].probe_digest inválido para '${expectedId}'.`;
     }
     if (typeof lab.summary_pt_br !== 'string' || !lab.summary_pt_br.trim()) {
       return `labs[${i}].summary_pt_br não pode ser vazio para '${expectedId}'.`;
@@ -778,8 +810,10 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     return 'snapshot declarou VERIFIED enquanto há critério AC-01..AC-16 fora de PASS.';
   }
 
-  if (typeof snapshot.jcs_sha256 !== 'string' || !USF_SHA256_DIGEST_RE.test(snapshot.jcs_sha256)) {
-    return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
+  if (!isNonPlaceholderSha256Digest(snapshot.jcs_sha256)) {
+    return isPlaceholderSha256Digest(snapshot.jcs_sha256)
+      ? 'jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
   }
   const expectedDigest = computeUsfAcMatrixJcsSha256(snapshot);
   if (snapshot.jcs_sha256 !== expectedDigest) {
