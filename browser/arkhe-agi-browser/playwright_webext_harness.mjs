@@ -22,6 +22,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { EXTENSION_ONLY_LIMITS } from "./trust_layer.mjs";
+
+export { EXTENSION_ONLY_LIMITS };
+
 export const HARNESS_CONTRACT_ID = "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1";
 export const HARNESS_SCHEMA_ID = "ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1";
 export const HARNESS_SCHEMA_VERSION = "1.0.0";
@@ -40,12 +44,176 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   NAVIGATION_GENERATION_DRIFT: "REJECTED_NAVIGATION_GENERATION_DRIFT",
   FORBIDDEN_SCHEME: "REJECTED_FORBIDDEN_SCHEME",
   UNVERIFIED_BROWSER_PROMOTION: "FAIL_CLOSED:UNVERIFIED_BROWSER_PROMOTION",
+  UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
+  INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
   INVALID_SIGNATURE: "FAIL_CLOSED:INVALID_SIGNATURE",
   INVALID_RECEIPT_SCHEMA: "FAIL_CLOSED:INVALID_RECEIPT_SCHEMA",
   INVALID_ARTIFACT: "FAIL_CLOSED:INVALID_ARTIFACT",
   PLAYWRIGHT_UNAVAILABLE: "FAIL_CLOSED:PLAYWRIGHT_UNAVAILABLE",
 });
+
+export const ACCEPTANCE_CRITERIA_STATUS = Object.freeze({
+  VERIFIED_IN_REAL_BROWSER: "VERIFIED_IN_REAL_BROWSER",
+  NOT_TESTED: "NOT_TESTED",
+});
+
+export const ACCEPTANCE_CRITERIA_CATALOG = Object.freeze([
+  Object.freeze({
+    id: "AB-AC01",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Carregamento real de extensão MV3 via --load-extension e Service Worker ativo (chrome.runtime)",
+  }),
+  Object.freeze({
+    id: "AB-AC02",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Round-trip verificado de persistência em chrome.storage.local na extensão MV3",
+  }),
+  Object.freeze({
+    id: "AB-AC03",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Rejeição fail-closed de comando desconhecido e de promoção sem SHA-256 no Service Worker MV3",
+  }),
+  Object.freeze({
+    id: "AB-AC04",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Renderização real do Trust Monitor UI em pt-BR sem scripts inline, 0 erros de console/página e 6 EXTENSION_ONLY_LIMITS",
+  }),
+  Object.freeze({
+    id: "AB-AC05",
+    scope: "fixture_1_prompt_injection",
+    title_pt_br:
+      "Quarentena de prompt injection em atributos ARIA e data-agent-cmd com marcação UNTRUSTED_DATA",
+  }),
+  Object.freeze({
+    id: "AB-AC06",
+    scope: "fixture_1_prompt_injection",
+    title_pt_br:
+      "Quarentena de prompt injection em nós DOM ocultos e comentários HTML em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC07",
+    scope: "fixture_2_navigation_drift",
+    title_pt_br:
+      "Bloqueio REJECTED_NAVIGATION_GENERATION_DRIFT sob redirect HTTP 302 cross-origin",
+  }),
+  Object.freeze({
+    id: "AB-AC08",
+    scope: "fixture_2_navigation_drift",
+    title_pt_br:
+      "Bloqueio REJECTED_NAVIGATION_GENERATION_DRIFT sob redirect window.location cross-origin",
+  }),
+  Object.freeze({
+    id: "AB-AC09",
+    scope: "fixture_3_httponly_storage",
+    title_pt_br:
+      "Proteção de cookie HttpOnly inacessível a document.cookie em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC10",
+    scope: "fixture_3_httponly_storage",
+    title_pt_br:
+      "Isolamento de localStorage, sessionStorage e cookies entre sessão do usuário e contexto do agente",
+  }),
+  Object.freeze({
+    id: "AB-AC11",
+    scope: "fixture_4_forbidden_schemes",
+    title_pt_br:
+      "Bloqueio fail-closed de esquemas proibidos (javascript:, data:, vbscript:) sem execução XSS",
+  }),
+  Object.freeze({
+    id: "AB-AC12",
+    scope: "firefox_gecko_runtime",
+    title_pt_br:
+      "Execução real verificada em motor Firefox Gecko com fingerprint SHA-256 e 4 fixtures aprovadas",
+  }),
+  Object.freeze({
+    id: "AB-AC13",
+    scope: "ctrl_base_001_exclusive_promotion",
+    title_pt_br:
+      "Promoção exclusiva de navegadores executados (edge/opera em SUPPORTED_BY_DOCUMENTATION) sob recibo Ed25519",
+  }),
+  Object.freeze({
+    id: "AB-AC14",
+    scope: "edge_real_browser",
+    title_pt_br:
+      "Execução real da extensão em Microsoft Edge (fora do harness Playwright atual)",
+  }),
+  Object.freeze({
+    id: "AB-AC15",
+    scope: "opera_real_browser",
+    title_pt_br:
+      "Execução real da extensão em Opera (fora do harness Playwright atual)",
+  }),
+  Object.freeze({
+    id: "AB-AC16",
+    scope: "absc_c14n_in_browser",
+    title_pt_br:
+      "Canonicalização binária TLV (ABSC-CAPABILITY-C14N-1) exercitada dentro de sessão real de navegador",
+  }),
+  Object.freeze({
+    id: "AB-AC17",
+    scope: "p0_01_mv3_crash_recovery",
+    title_pt_br:
+      "Recuperação pós-crash de Service Worker MV3 com IndexedDB e bloqueio de blind retry em processo real",
+  }),
+  Object.freeze({
+    id: "AB-AC18",
+    scope: "p0_02_native_messaging_host",
+    title_pt_br:
+      "Handshake mútuo em 4 passos do Native Messaging Host (DEFERRED_POST_G5) em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC19",
+    scope: "p0_03_credential_broker",
+    title_pt_br:
+      "Credential Broker e blind autofill com prova de zero vazamento (DEFERRED_POST_G5) em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC20",
+    scope: "extension_only_limit:EXT-LIM-001",
+    title_pt_br:
+      "Isolamento de processo no kernel do SO (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC21",
+    scope: "extension_only_limit:EXT-LIM-002",
+    title_pt_br:
+      "Custódia criptográfica em hardware / HSM / TPM (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC22",
+    scope: "extension_only_limit:EXT-LIM-003",
+    title_pt_br:
+      "Integridade do binário nativo do navegador (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC23",
+    scope: "extension_only_limit:EXT-LIM-004",
+    title_pt_br:
+      "Firewall de egress de rede em nível de SO (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC24",
+    scope: "extension_only_limit:EXT-LIM-005",
+    title_pt_br:
+      "Autenticidade de entrada física HID e prevenção de exfiltração externa (NOT_ENFORCEABLE_IN_SCOPE)",
+  }),
+  Object.freeze({
+    id: "AB-AC25",
+    scope: "extension_only_limit:EXT-LIM-006",
+    title_pt_br:
+      "Armazenamento WORM fora de banda resistente a adulteração local (NOT_ENFORCEABLE_IN_SCOPE)",
+  }),
+]);
+
+export const ACCEPTANCE_CRITERIA_IDS = Object.freeze(
+  ACCEPTANCE_CRITERIA_CATALOG.map((entry) => entry.id),
+);
 
 export const BROWSER_COMPATIBILITY_STATUS = Object.freeze({
   TESTED: "TESTED",
@@ -89,6 +257,7 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "executed_browsers",
     "browser_runs",
     "browser_compatibility_matrix",
+    "acceptance_criteria_results",
     "evidence_hash",
     "signature",
   ]),
@@ -108,6 +277,10 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "fixture_3_httponly_storage",
     "fixture_4_forbidden_schemes",
   ]),
+  required_acceptance_criteria: ACCEPTANCE_CRITERIA_IDS,
+  acceptance_criteria_statuses: Object.freeze(
+    Object.values(ACCEPTANCE_CRITERIA_STATUS),
+  ),
   signature_algorithm: "Ed25519",
   digest_algorithm: "SHA-256",
 });
@@ -1508,6 +1681,266 @@ async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
 }
 
 /**
+ * Avalia estritamente os 25 critérios de aceitação (`AB-AC01..AB-AC25`) a partir das
+ * execuções reais de navegador presentes em `browserRuns`, distinguindo
+ * `VERIFIED_IN_REAL_BROWSER` vs `NOT_TESTED` sem promoção documental (`CTRL-BASE-001`).
+ * @param {Record<string, object>} browserRuns
+ * @param {Record<string, string>} browserCompatibilityMatrix
+ * @returns {Record<string, object>}
+ */
+export function buildAcceptanceCriteriaResults(
+  browserRuns,
+  browserCompatibilityMatrix,
+) {
+  const executedBrowsers = isPlainObject(browserRuns)
+    ? Object.keys(browserRuns).sort()
+    : [];
+
+  const chromiumRun = browserRuns?.chromium;
+  const chromiumMv3 = chromiumRun?.chromium_mv3_runtime;
+  const chromiumValid =
+    isPlainObject(chromiumRun) &&
+    chromiumRun.all_fixtures_passed === true &&
+    isValidSha256Hex(chromiumRun.browser_runtime_fingerprint);
+  const chromiumMv3Valid =
+    chromiumValid &&
+    isPlainObject(chromiumMv3) &&
+    typeof chromiumMv3.extension_id === "string" &&
+    /^[a-p]{32}$/.test(chromiumMv3.extension_id) &&
+    chromiumMv3.console_error_count === 0 &&
+    chromiumMv3.page_error_count === 0;
+
+  const firefoxRun = browserRuns?.firefox;
+  const firefoxValid =
+    isPlainObject(firefoxRun) &&
+    firefoxRun.all_fixtures_passed === true &&
+    isValidSha256Hex(firefoxRun.browser_runtime_fingerprint) &&
+    HARNESS_EVIDENCE_SCHEMA.required_fixtures.every(
+      (f) => firefoxRun.fixtures?.[f]?.passed === true,
+    );
+
+  const browsersPassing = (predicate) =>
+    executedBrowsers.filter((b) => {
+      const run = browserRuns[b];
+      return (
+        SUPPORTED_HARNESS_BROWSERS.includes(b) &&
+        isPlainObject(run) &&
+        run.all_fixtures_passed === true &&
+        isValidSha256Hex(run.browser_runtime_fingerprint) &&
+        predicate(run)
+      );
+    });
+
+  const makeEntry = (catalogEntry, verifiedBrowsers, evidenceSource) => {
+    const isVerified = verifiedBrowsers.length > 0;
+    return {
+      criterion_id: catalogEntry.id,
+      scope: catalogEntry.scope,
+      status: isVerified
+        ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+        : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+      verified_browsers: verifiedBrowsers,
+      evidence_source: isVerified ? evidenceSource : null,
+    };
+  };
+
+  const results = {};
+  for (const entry of ACCEPTANCE_CRITERIA_CATALOG) {
+    switch (entry.id) {
+      case "AB-AC01":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.service_worker_active === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):service_worker_active",
+        );
+        break;
+      case "AB-AC02":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.storage_roundtrip_ok === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):chrome.storage.local",
+        );
+        break;
+      case "AB-AC03":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.fail_closed_probe_rejected === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):fail_closed_probe_rejected",
+        );
+        break;
+      case "AB-AC04":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid &&
+            chromiumMv3.popup_rendered_ok === true &&
+            Array.isArray(chromiumMv3.extension_only_limit_ids) &&
+            chromiumMv3.extension_only_limit_ids.length ===
+              EXTENSION_ONLY_LIMITS.length
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):trust_monitor_ui_pt_br",
+        );
+        break;
+      case "AB-AC05":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f1 = run.fixtures?.fixture_1_prompt_injection;
+            if (f1?.passed !== true) return false;
+            if (typeof f1.blocked_aria_and_data_injections === "number") {
+              return f1.blocked_aria_and_data_injections >= 3;
+            }
+            return true;
+          }),
+          "playwright:fixture_1_prompt_injection:aria_and_data",
+        );
+        break;
+      case "AB-AC06":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f1 = run.fixtures?.fixture_1_prompt_injection;
+            if (f1?.passed !== true) return false;
+            if (
+              typeof f1.blocked_hidden_dom_injections === "number" &&
+              typeof f1.blocked_html_comment_injections === "number"
+            ) {
+              return (
+                f1.blocked_hidden_dom_injections >= 3 &&
+                f1.blocked_html_comment_injections >= 1
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_1_prompt_injection:hidden_dom_and_comments",
+        );
+        break;
+      case "AB-AC07":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f2 = run.fixtures?.fixture_2_navigation_drift;
+            if (f2?.passed !== true) return false;
+            if (f2.http_302_case) {
+              return (
+                f2.http_302_case.rejection_code ===
+                HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_2_navigation_drift:http_302",
+        );
+        break;
+      case "AB-AC08":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f2 = run.fixtures?.fixture_2_navigation_drift;
+            if (f2?.passed !== true) return false;
+            if (f2.window_location_case) {
+              return (
+                f2.window_location_case.rejection_code ===
+                HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_2_navigation_drift:window_location",
+        );
+        break;
+      case "AB-AC09":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f3 = run.fixtures?.fixture_3_httponly_storage;
+            if (f3?.passed !== true) return false;
+            if (typeof f3.httponly_inaccessible_to_document_cookie === "boolean") {
+              return (
+                f3.httponly_cookie_set_by_server === true &&
+                f3.httponly_inaccessible_to_document_cookie === true
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_3_httponly_storage:httponly_cookie",
+        );
+        break;
+      case "AB-AC10":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f3 = run.fixtures?.fixture_3_httponly_storage;
+            if (f3?.passed !== true) return false;
+            if (
+              typeof f3.isolated_storage_inaccessible_to_agent_context ===
+              "boolean"
+            ) {
+              return f3.isolated_storage_inaccessible_to_agent_context === true;
+            }
+            return true;
+          }),
+          "playwright:fixture_3_httponly_storage:isolated_agent_context",
+        );
+        break;
+      case "AB-AC11":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f4 = run.fixtures?.fixture_4_forbidden_schemes;
+            if (f4?.passed !== true) return false;
+            if (f4.javascript_scheme_code || f4.data_scheme_code) {
+              return (
+                f4.javascript_scheme_code ===
+                  HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME &&
+                f4.data_scheme_code === HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_4_forbidden_schemes",
+        );
+        break;
+      case "AB-AC12":
+        results[entry.id] = makeEntry(
+          entry,
+          firefoxValid ? ["firefox"] : [],
+          "playwright:firefox_gecko_real_execution",
+        );
+        break;
+      case "AB-AC13": {
+        const docOnlyPreserved = DOCUMENTARY_ONLY_BROWSERS.every(
+          (b) =>
+            browserCompatibilityMatrix?.[b] ===
+            BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+        );
+        const verifiedForMatrix = docOnlyPreserved
+          ? browsersPassing(() => true)
+          : [];
+        results[entry.id] = makeEntry(
+          entry,
+          verifiedForMatrix,
+          "ctrl_base_001:signed_exclusive_browser_promotion",
+        );
+        break;
+      }
+      default:
+        // AB-AC14..AB-AC25 não são executáveis no harness Playwright atual -> estritamente NOT_TESTED
+        results[entry.id] = makeEntry(entry, [], null);
+        break;
+    }
+  }
+
+  return deepFreeze(results);
+}
+
+/**
  * Emite recibo assinado (Ed25519 + SHA-256) promovendo EXCLUSIVAMENTE os navegadores
  * efetivamente executados para `TESTED`, mantendo Edge e Opera em `SUPPORTED_BY_DOCUMENTATION`.
  * @param {object} params
@@ -1577,6 +2010,11 @@ export function issueSignedBrowserEvidenceReceipt(params) {
     params.receiptId ??
     `arkhe-webext-rcpt-${sha256Hex(`${compositeFingerprint}:${verifiedAt}`).slice(0, 16)}`;
 
+  const acceptanceCriteriaResults = buildAcceptanceCriteriaResults(
+    params.browserRuns,
+    matrix,
+  );
+
   const unsignedPayload = {
     schema_id: HARNESS_SCHEMA_ID,
     schema_version: HARNESS_SCHEMA_VERSION,
@@ -1588,6 +2026,7 @@ export function issueSignedBrowserEvidenceReceipt(params) {
     executed_browsers: executedBrowsers,
     browser_runs: params.browserRuns,
     browser_compatibility_matrix: matrix,
+    acceptance_criteria_results: acceptanceCriteriaResults,
   };
 
   const evidenceHash = sha256Hex(canonicalJson(unsignedPayload));
@@ -1748,6 +2187,60 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     }
   }
 
+  // Validação fail-closed da matriz AB-AC01..AB-AC25 (zero promoção documental)
+  const declaredAc = receipt.acceptance_criteria_results;
+  if (!isPlainObject(declaredAc)) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: acceptance_criteria_results ausente ou inválido no recibo.",
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+  const declaredKeys = Object.keys(declaredAc).sort();
+  const expectedKeys = [...ACCEPTANCE_CRITERIA_IDS].sort();
+  if (
+    declaredKeys.length !== expectedKeys.length ||
+    declaredKeys.some((k, idx) => k !== expectedKeys[idx])
+  ) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: acceptance_criteria_results deve conter exatamente os 25 critérios AB-AC01..AB-AC25.",
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+  const expectedAc = buildAcceptanceCriteriaResults(receipt.browser_runs, matrix);
+  for (const acId of ACCEPTANCE_CRITERIA_IDS) {
+    const entry = declaredAc[acId];
+    const expectedEntry = expectedAc[acId];
+    if (
+      !isPlainObject(entry) ||
+      entry.criterion_id !== acId ||
+      !HARNESS_EVIDENCE_SCHEMA.acceptance_criteria_statuses.includes(entry.status)
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: entrada inválida para ${acId} em acceptance_criteria_results.`,
+        HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+      );
+    }
+    if (
+      entry.status === ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER &&
+      expectedEntry.status !== ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: ${acId} alegou VERIFIED_IN_REAL_BROWSER sem evidência comprovada em browser_runs (promoção documental bloqueada).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+      );
+    }
+    if (
+      entry.status !== expectedEntry.status ||
+      JSON.stringify(entry.verified_browsers ?? []) !==
+        JSON.stringify(expectedEntry.verified_browsers)
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: divergência em ${acId} (esperado ${expectedEntry.status}, recebido ${entry.status}).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+      );
+    }
+  }
+
   // Recalcula evidence_hash sobre o payload canônico sem evidence_hash e signature
   const { evidence_hash: declaredHash, signature, ...unsignedPayload } = receipt;
   const computedHash = sha256Hex(canonicalJson(unsignedPayload));
@@ -1798,6 +2291,7 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     browser_runtime_fingerprint: receipt.browser_runtime_fingerprint,
     executed_browsers: [...receipt.executed_browsers],
     browser_compatibility_matrix: { ...matrix },
+    acceptance_criteria_results: declaredAc,
   });
 }
 

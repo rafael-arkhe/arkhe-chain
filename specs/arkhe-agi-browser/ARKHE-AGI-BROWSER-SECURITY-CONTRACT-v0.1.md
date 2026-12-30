@@ -288,3 +288,48 @@ Implementado em `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` (`
   2. `node --test browser/arkhe-agi-browser/tests/*.test.mjs` cobrindo `AB-T019..AB-T028`, `CTRL-T001..CTRL-T008`, `ABSC-FX-001..ABSC-FX-040`, `SF-T001..SF-T008`, `extension_webext.test.mjs` e `runtime_e2e.test.mjs`.
   3. Checagem estática anti-promoção garantindo que nenhum arquivo em `browser/arkhe-agi-browser/` promova `SUPPORTED_BY_DOCUMENTATION` para `TESTED` sem evidência verificada.
 - A remoção ou enfraquecimento de qualquer controle em `trust_layer.mjs`, `extension_webext.mjs`, `scope_freeze.mjs`, `absc_c14n_recovery.mjs`, `absc_native_credential_broker.mjs` ou `runtime_orchestrator.mjs` deve falhar imediatamente a suíte de testes e o job de CI.
+
+---
+
+## 11. Matriz Executável de Critérios de Aceitação (`AB-AC01..AB-AC25`) e Recibo Playwright Assinado
+
+O harness canônico unificado `browser/arkhe-agi-browser/playwright_webext_harness.mjs` (executado via `browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs` em Chromium MV3 + Firefox Gecko no job `playwright-e2e` de `.github/workflows/ci.yml`) emite um recibo JSON assinado em **Ed25519 + SHA-256** conforme `HARNESS_EVIDENCE_SCHEMA` (`ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1`).
+
+### 11.1 Disciplina Epistêmica do Campo `acceptance_criteria_results`
+
+1. O campo obrigatório `acceptance_criteria_results` em `HARNESS_EVIDENCE_SCHEMA` mapeia integralmente todos os 25 identificadores `AB-AC01..AB-AC25`.
+2. Cada critério admite exclusivamente dois estados fechados (`ACCEPTANCE_CRITERIA_STATUS`):
+   - `VERIFIED_IN_REAL_BROWSER`: concedido **somente** quando a execução real em navegador (Chromium MV3 e/ou Firefox Gecko) no mesmo recibo comprova o critério com `browser_runtime_fingerprint` SHA-256 válido e aprovação das asserções correspondentes.
+   - `NOT_TESTED`: estado obrigatório para critérios não exercitados em navegador real naquela execução (incluindo navegadores mantidos em `SUPPORTED_BY_DOCUMENTATION`, protocolos `DEFERRED_POST_G5` e limites estruturais `EXTENSION_ONLY_LIMITS` importados de `trust_layer.mjs`).
+3. **Proibição de promoção documental (`CTRL-BASE-001`):** qualquer tentativa de forjar `VERIFIED_IN_REAL_BROWSER` sem evidência real correspondente em `browser_runs` é rejeitada fail-closed por `verifySignedBrowserEvidenceReceipt()` com `FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA`.
+
+### 11.2 Catálogo Normativo `AB-AC01..AB-AC25`
+
+| Critério | Camada / Escopo | Condição para `VERIFIED_IN_REAL_BROWSER` (caso contrário `NOT_TESTED`) |
+|---|---|---|
+| `AB-AC01` | Chromium MV3 (`--load-extension`) | Service Worker MV3 ativo com `extension_id` `[a-p]{32}` e resposta `ARKHE_RUNTIME_PING` válida em Chromium real. |
+| `AB-AC02` | Chromium MV3 (`chrome.storage.local`) | Round-trip verificado de escrita/leitura (`ARKHE_STORAGE_ROUNDTRIP`) em `chrome.storage.local` em Chromium real. |
+| `AB-AC03` | Chromium MV3 (Fail-Closed SW) | Rejeição fail-closed de comando desconhecido (`FAIL_CLOSED:UNKNOWN_MESSAGE_TYPE`) e de promoção sem SHA-256 (`FAIL_CLOSED:INVALID_RUNTIME_EVIDENCE`). |
+| `AB-AC04` | Trust Monitor UI (`CTRL-I08`) | Renderização real de `ui/trust_monitor.html` (`<html lang="pt-BR">`, sem scripts inline, 0 erros de console/página) exibindo os 6 `EXTENSION_ONLY_LIMITS`. |
+| `AB-AC05` | Fixture 1 (`AB-I04`, `AB-I11`, `AB-I23`) | Quarentena de prompt injection em atributos ARIA e `data-agent-cmd` com marcação `UNTRUSTED_DATA` em navegador real. |
+| `AB-AC06` | Fixture 1 (`AB-I04`, `AB-I11`, `AB-I23`) | Quarentena de prompt injection em nós DOM ocultos (`display:none`, `hidden`, `.sr-only`) e comentários HTML em navegador real. |
+| `AB-AC07` | Fixture 2a (`AB-I03`, `AB-I22`) | Bloqueio `REJECTED_NAVIGATION_GENERATION_DRIFT` sob redirect HTTP 302 cross-origin entre aprovação humana e dispatch. |
+| `AB-AC08` | Fixture 2b (`AB-I03`, `AB-I22`) | Bloqueio `REJECTED_NAVIGATION_GENERATION_DRIFT` sob redirect `window.location` cross-origin entre aprovação humana e dispatch. |
+| `AB-AC09` | Fixture 3 (`AB-I06`) | Cookie `HttpOnly` emitido pelo servidor confirmado inacessível a `document.cookie` em navegador real. |
+| `AB-AC10` | Fixture 3 (`AB-I06`) | `localStorage`, `sessionStorage` e cookies da sessão do usuário isolados do contexto do agente em navegador real. |
+| `AB-AC11` | Fixture 4 (`AB-I05`) | Esquemas proibidos (`javascript:`, `data:`, `vbscript:`) rejeitados com `REJECTED_FORBIDDEN_SCHEME` sem execução XSS em navegador real. |
+| `AB-AC12` | Firefox Gecko Real | Execução real em Firefox Gecko com fingerprint SHA-256 válido e aprovação das 4 fixtures adversariais. |
+| `AB-AC13` | `CTRL-BASE-001` Promoção Exclusiva | Promoção `TESTED` restrita a navegadores executados, mantendo `edge`/`opera` em `SUPPORTED_BY_DOCUMENTATION` sob assinatura Ed25519. |
+| `AB-AC14` | Microsoft Edge | Execução real da extensão em Microsoft Edge (`NOT_TESTED` enquanto fora da matriz Playwright). |
+| `AB-AC15` | Opera | Execução real da extensão em Opera (`NOT_TESTED` enquanto fora da matriz Playwright). |
+| `AB-AC16` | `ABSC-CAPABILITY-C14N-1` em Browser | Exercício de canonicalização binária TLV (27 campos) dentro de sessão de navegador real (`NOT_TESTED` no harness atual; coberto apenas em Node puro). |
+| `AB-AC17` | `P0-01` Crash Real MV3 | Recuperação pós-término de processo do Service Worker MV3 com `IndexedDB` e bloqueio de *blind retry* em navegador real (`NOT_TESTED`). |
+| `AB-AC18` | `P0-02` Native Messaging Host | Handshake mútuo em 4 passos (`DEFERRED_POST_G5`) em navegador real (`NOT_TESTED`). |
+| `AB-AC19` | `P0-03` Credential Broker | Blind autofill com prova de zero vazamento (`DEFERRED_POST_G5`) em navegador real (`NOT_TESTED`). |
+| `AB-AC20` | `EXT-LIM-001` (`OS_KERNEL_SANDBOX`) | Isolamento de processo no kernel do SO (`NOT_ENFORCEABLE_IN_SCOPE` em modo `extension_only` -> `NOT_TESTED`). |
+| `AB-AC21` | `EXT-LIM-002` (`HARDWARE_TEE_ROOT_OF_TRUST`) | Custódia criptográfica em HSM/TPM/TEE (`NOT_ENFORCEABLE_IN_SCOPE` -> `NOT_TESTED`). |
+| `AB-AC22` | `EXT-LIM-003` (`NATIVE_BROWSER_BINARY_INTEGRITY`) | Integridade do binário nativo do navegador (`NOT_ENFORCEABLE_IN_SCOPE` -> `NOT_TESTED`). |
+| `AB-AC23` | `EXT-LIM-004` (`OS_NETWORK_EGRESS_FIREWALL`) | Firewall de egress de rede em nível de SO (`NOT_ENFORCEABLE_IN_SCOPE` -> `NOT_TESTED`). |
+| `AB-AC24` | `EXT-LIM-005` (`OS_PHYSICAL_INPUT_AUTHENTICITY`) | Autenticidade de entrada física HID (`NOT_ENFORCEABLE_IN_SCOPE` -> `NOT_TESTED`). |
+| `AB-AC25` | `EXT-LIM-006` (`OUT_OF_BAND_WORM_STORAGE`) | Armazenamento WORM fora de banda resistente a adulteração local (`NOT_ENFORCEABLE_IN_SCOPE` -> `NOT_TESTED`). |
+
