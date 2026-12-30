@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
+from typing import Any
 
 PROMPT_FIREWALL_VERSION = "prompt-firewall-v1"
+
+_INVISIBLE_CHAR_PATTERN: re.Pattern[str] = re.compile(r"[\u200b-\u200f\u2060-\u2064\ufeff]")
 
 _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -20,6 +24,13 @@ _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:<\|(?:im_start|im_end|system|user|assistant|endoftext|eot_id|"
             r"start_header_id|end_header_id|tool_call|tool_response)\|>|"
             r"\[/?INST\]|<<\s*/?SYS\s*>>|</?s>|<start_of_turn>|<end_of_turn>)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "delimiter_escape",
+        re.compile(
+            r"<\s*/?\s*untrusted_(?:evidence_chunks|frozen_memory)\s*>",
             re.IGNORECASE,
         ),
     ),
@@ -57,20 +68,88 @@ class PromptInjectionDetected(ValueError):
         self.firewall_report = firewall_report or {}
 
 
+def _is_invisible_or_format_char(ch: str) -> bool:
+    return _INVISIBLE_CHAR_PATTERN.fullmatch(ch) is not None or unicodedata.category(ch) == "Cf"
+
+
+def _find_invisible_or_format_char(text: str) -> str | None:
+    match = _INVISIBLE_CHAR_PATTERN.search(text)
+    if match is not None:
+        return match.group(0)
+    for ch in text:
+        if unicodedata.category(ch) == "Cf":
+            return ch
+    return None
+
+
+def _strip_invisible_chars(text: str) -> str:
+    return "".join(ch for ch in text if not _is_invisible_or_format_char(ch))
+
+
+def _extract_untrusted_strings(obj: Any) -> list[str]:
+    """Iteratively extract string keys and values from nested dict/list/tuple containers."""
+    extracted: list[str] = []
+    stack: list[Any] = [obj]
+    seen_containers: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            extracted.append(current)
+        elif isinstance(current, dict):
+            container_id = id(current)
+            if container_id in seen_containers:
+                continue
+            seen_containers.add(container_id)
+            for key, value in reversed(list(current.items())):
+                stack.append(value)
+                stack.append(key if isinstance(key, str) else str(key))
+        elif isinstance(current, (list, tuple)):
+            container_id = id(current)
+            if container_id in seen_containers:
+                continue
+            seen_containers.add(container_id)
+            for element in reversed(current):
+                stack.append(element)
+
+    return extracted
+
+
 def scan_untrusted_text(text: str, *, item_index: int = 0) -> list[dict]:
     if not isinstance(text, str):
         raise ValueError("untrusted context item must be a string")
     findings: list[dict] = []
-    for rule, pattern in _CONTROL_TOKEN_PATTERNS:
-        match = pattern.search(text)
-        if match is not None:
-            findings.append(
-                {
-                    "index": item_index,
-                    "rule": rule,
-                    "match": match.group(0)[:64],
-                }
-            )
+
+    invisible_char = _find_invisible_or_format_char(text)
+    if invisible_char is not None:
+        findings.append(
+            {
+                "index": item_index,
+                "rule": "invisible_or_format_char",
+                "match": f"U+{ord(invisible_char):04X}",
+            }
+        )
+
+    normalized_text = _strip_invisible_chars(
+        unicodedata.normalize("NFKC", _strip_invisible_chars(text))
+    )
+    candidates = (text,) if normalized_text == text else (text, normalized_text)
+
+    matched_rules: set[str] = set()
+    for candidate in candidates:
+        for rule, pattern in _CONTROL_TOKEN_PATTERNS:
+            if rule in matched_rules:
+                continue
+            match = pattern.search(candidate)
+            if match is not None:
+                matched_rules.add(rule)
+                findings.append(
+                    {
+                        "index": item_index,
+                        "rule": rule,
+                        "match": match.group(0)[:64],
+                    }
+                )
     return findings
 
 
@@ -104,9 +183,12 @@ def build_structured_messages(
     texts_to_scan: list[str] = []
     if untrusted_memory:
         texts_to_scan.append(untrusted_memory)
-    if untrusted_chunks:
-        for chunk in untrusted_chunks:
-            texts_to_scan.append(str(chunk.get("text", "")))
+
+    serialized_chunks: str | None = None
+    if untrusted_chunks is not None:
+        texts_to_scan.extend(_extract_untrusted_strings(untrusted_chunks))
+        serialized_chunks = json.dumps(untrusted_chunks, ensure_ascii=False, separators=(",", ":"))
+        texts_to_scan.append(serialized_chunks)
 
     report = scan_untrusted_items(texts_to_scan)
     if report["status"] != "CLEAN":
@@ -118,13 +200,12 @@ def build_structured_messages(
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_instruction},
     ]
-    if untrusted_chunks is not None:
-        serialized = json.dumps(untrusted_chunks, ensure_ascii=False, separators=(",", ":"))
+    if serialized_chunks is not None:
         messages.append(
             {
                 "role": "user",
                 "content": "<untrusted_evidence_chunks>\n"
-                + serialized
+                + serialized_chunks
                 + "\n</untrusted_evidence_chunks>",
             }
         )
