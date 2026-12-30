@@ -2,11 +2,11 @@
 
 Registro normativo da cadeia de protocolos Arkhe-OS. Nenhum protocolo registrado constitui autorização de implementação: autorização é sempre ato do operador soberano (AGI.go: *"O agente pode propor uma ação. Não pode transformar sua própria proposta em autorização."*).
 
-## Estado atual (v0.4, 2026-12-30)
+## Estado atual (v0.5, 2026-12-30)
 
-- **Ledger**: WormGraph append-only com cadeia de hashes SHA-256, verificação fail-closed a cada append — 14 eventos, head `sha256:c03c955e…` (snapshot em `wormgraph-snapshot.jsonl`).
-- **Catálogo corrente**: `ARKHE-OS-UCF-PROTOCOL-CATALOG-v0.4.md` (v0.1–v0.3 permanecem imutáveis como registro histórico).
-- **Último protocolo registrado**: nº 10 — `ARKHE-WINDOWS11-INTEGRATION-CONTRACT-v0.2` (trace `950ebeb3`), motor de decisão de referência **52/52 PASS** ao nível-especificação; `IMPLEMENTATION=NOT_AUTHORIZED` mantido; E2 BLOCKED / E3 NOT SUPPORTED.
+- **Ledger**: WormGraph append-only com cadeia de hashes SHA-256, verificação fail-closed a cada append — 15 eventos, head `sha256:a8a22d37…` (inclui o registro operacional do upgrade da plataforma) (snapshot em `wormgraph-snapshot.jsonl`).
+- **Catálogo corrente**: `ARKHE-OS-UCF-PROTOCOL-CATALOG-v0.5.md` (v0.1–v0.4 permanecem imutáveis como registro histórico).
+- **Último protocolo registrado**: nº 10 — `ARKHE-WINDOWS11-INTEGRATION-CONTRACT-v0.2` (trace `950ebeb3`), motor de decisão de referência **52/52 PASS** ao nível-especificação; `IMPLEMENTATION=NOT_AUTHORIZED` mantido; E2 BLOCKED / E3 NOT SUPPORTED. **Upgrade operacional executado** (14 majors + 52 minors; Prisma 7; revalidação 159/159 + 18/18 + 13/13 + 12/12; AGI_VALIDATED preservado; todas as rotas 200) — ver `upgrade-950ebeb3.json`.
 
 ## Protocolos registrados (síntese)
 
