@@ -5,8 +5,9 @@ use arkhe_heartbeat_bridge::leash_beacon::{
     verify_zombie_bound, InMemoryWardenW2Latch, InMemoryWardenW4Sink, LeashBeaconFrame,
     LeashChildBeaconFrame, LeashChildMacKey, LeashError, LeashLivenessGate, OutcomeKind,
     PhysicalChannelFault, PhysicalCustodianShare, PhysicalKillDecision, PhysicalKillError,
-    PhysicalKillQuorum, WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES,
-    LEASH_CHILD_BEACON_BYTES,
+    PhysicalKillQuorum, WardenW2LatchRecord, WardenW2LatchSink, ZombieBoundParams,
+    LEASH_BEACON_FRAME_BYTES, LEASH_CHILD_BEACON_BYTES, LEASH_CHILD_MAC_DOMAIN, LEASH_CHILD_TAG,
+    MAX_TRACKED_QUORUM_EPOCHS,
 };
 use arkhe_safety_protocol::MonotonicTimestampNs;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -548,4 +549,308 @@ fn r_i37_zombie_bound_fails_closed_on_excess_zero_window_and_overflow() {
         overflow_params.verify_zombie_bound(0),
         Err(LeashError::InvalidZombieBoundParams(_))
     ));
+}
+
+/// `T-R-16` adversarial: observador passivo que conhece apenas `worker_id_hash`, `parent_pubkey`,
+/// `epoch` e `seq` não consegue forjar um child beacon de 17B sem o `LeashChildMacKey` secreto;
+/// além disso, `entry.last_epoch > u32::MAX` é rejeitado explicitamente com `ChildEpochOverflow`.
+#[test]
+fn t_r_16_forged_child_beacon_with_only_public_key_is_rejected() {
+    let beacon_key = SigningKey::from_bytes(&[0x77; 32]);
+    let shared_secret = LeashChildMacKey::new([0x5A; 32]);
+    let wrong_secret = LeashChildMacKey::new([0xA5; 32]);
+    let mut gate = LeashLivenessGate::new(beacon_key.verifying_key(), shared_secret.clone(), 5_000);
+
+    let worker = worker_hash("worker-secret-mac");
+    let parent_pubkey = beacon_key.verifying_key().to_bytes();
+    let t0 = MonotonicTimestampNs::from_millis(100_000);
+
+    let parent_frame = LeashBeaconFrame::sign(&beacon_key, 5, t0, 5_000, worker, [0x41; 8])
+        .expect("assinar frame pai");
+    gate.ingest_beacon_bytes(&parent_frame.encode(), t0)
+        .expect("ingerir frame pai");
+
+    // 1. Tentativa de forjamento usando BLAKE3 não-chaveado com dados 100% públicos.
+    let mut unkeyed = blake3::Hasher::new();
+    unkeyed.update(LEASH_CHILD_MAC_DOMAIN);
+    unkeyed.update(&worker);
+    unkeyed.update(&parent_pubkey);
+    unkeyed.update(&5u32.to_le_bytes());
+    unkeyed.update(&1u32.to_le_bytes());
+    let mut forged_mac = [0u8; 8];
+    forged_mac.copy_from_slice(&unkeyed.finalize().as_bytes()[..8]);
+    let forged_unkeyed = LeashChildBeaconFrame {
+        tag: LEASH_CHILD_TAG,
+        epoch: 5,
+        seq: 1,
+        auth_mac: forged_mac,
+    };
+    assert_eq!(forged_unkeyed.encode().len(), LEASH_CHILD_BEACON_BYTES);
+
+    let unkeyed_err = gate
+        .ingest_child_beacon_bytes(
+            worker,
+            &forged_unkeyed.encode(),
+            MonotonicTimestampNs::from_millis(101_000),
+        )
+        .expect_err("T-R-16: child beacon forjado apenas com chave pública deve ser rejeitado");
+    assert!(
+        matches!(unkeyed_err, LeashError::InvalidSignature(_)),
+        "esperado InvalidSignature para forjamento sem chave secreta, obtido: {unkeyed_err:?}"
+    );
+    assert!(
+        !gate.is_worker_alive(worker, MonotonicTimestampNs::from_millis(101_000)),
+        "worker deve ser revogado após tentativa de forjamento de child beacon"
+    );
+
+    // 2. Tentativa com chave simétrica divergente também é rejeitada.
+    let t_rearm = MonotonicTimestampNs::from_millis(102_000);
+    let parent_frame_2 = LeashBeaconFrame::sign(&beacon_key, 6, t_rearm, 5_000, worker, [0x42; 8])
+        .expect("assinar frame pai época 6");
+    gate.ingest_beacon_bytes(&parent_frame_2.encode(), t_rearm)
+        .expect("ingerir frame pai época 6");
+
+    let forged_wrong_key = LeashChildBeaconFrame::build(worker, parent_pubkey, &wrong_secret, 6, 1);
+    let wrong_key_err = gate
+        .ingest_child_beacon_bytes(
+            worker,
+            &forged_wrong_key.encode(),
+            MonotonicTimestampNs::from_millis(103_000),
+        )
+        .expect_err("T-R-16: child beacon com chave simétrica incorreta deve ser rejeitado");
+    assert!(matches!(wrong_key_err, LeashError::InvalidSignature(_)));
+
+    // 3. Child beacon legítimo com a chave compartilhada é aceito preservando envelope de 17B.
+    let t_legit = MonotonicTimestampNs::from_millis(104_000);
+    let parent_frame_3 = LeashBeaconFrame::sign(&beacon_key, 7, t_legit, 5_000, worker, [0x43; 8])
+        .expect("assinar frame pai época 7");
+    gate.ingest_beacon_bytes(&parent_frame_3.encode(), t_legit)
+        .expect("ingerir frame pai época 7");
+
+    let legit_child = LeashChildBeaconFrame::build(worker, parent_pubkey, &shared_secret, 7, 1);
+    assert_eq!(legit_child.encode().len(), LEASH_CHILD_BEACON_BYTES);
+    gate.ingest_child_beacon_bytes(
+        worker,
+        &legit_child.encode(),
+        MonotonicTimestampNs::from_millis(105_000),
+    )
+    .expect("child beacon autenticado com chave compartilhada deve ser aceito");
+
+    // 4. Época pai acima de u32::MAX falha explicitamente com ChildEpochOverflow (sem mascarar bits).
+    let overflow_epoch = u64::from(u32::MAX) + 1;
+    let t_overflow = MonotonicTimestampNs::from_millis(106_000);
+    let parent_overflow = LeashBeaconFrame::sign(
+        &beacon_key,
+        overflow_epoch,
+        t_overflow,
+        5_000,
+        worker,
+        [0x44; 8],
+    )
+    .expect("assinar frame pai com época > u32::MAX");
+    gate.ingest_beacon_bytes(&parent_overflow.encode(), t_overflow)
+        .expect("ingerir frame pai com época > u32::MAX");
+
+    let child_after_overflow =
+        LeashChildBeaconFrame::build(worker, parent_pubkey, &shared_secret, 1, 1);
+    let overflow_err = gate
+        .ingest_child_beacon_bytes(
+            worker,
+            &child_after_overflow.encode(),
+            MonotonicTimestampNs::from_millis(107_000),
+        )
+        .expect_err("T-R-16: epoch > u32::MAX deve falhar com ChildEpochOverflow");
+    assert_eq!(
+        overflow_err,
+        LeashError::ChildEpochOverflow {
+            epoch: overflow_epoch,
+        }
+    );
+}
+
+/// `T-R-07` adversarial: 1 único custódio enviando um share com época superior (DoS de bump de
+/// época) não pode apagar os shares pendentes de outros custódios na época original; o teto
+/// `MAX_TRACKED_QUORUM_EPOCHS` também falha fechado sem limpar épocas ativas.
+#[test]
+fn t_r_07_single_custodian_epoch_bump_cannot_wipe_other_custodians_quorum() {
+    let (keys, registry) = make_custodian_keys();
+    let w2 = Arc::new(InMemoryWardenW2Latch::new());
+    let w4 = Arc::new(InMemoryWardenW4Sink::new());
+    let mut quorum =
+        PhysicalKillQuorum::new(registry, w2.clone(), w4.clone()).expect("quórum 5 custódios");
+
+    let t0 = MonotonicTimestampNs::from_millis(200_000);
+    // Custódios 1 e 2 submetem shares válidos para a época 10.
+    let s1 = PhysicalCustodianShare::sign(&keys[0].0, &keys[0].1, 10, [0xD1; 16], "kill-ep10", t0)
+        .expect("share 1");
+    let s2 = PhysicalCustodianShare::sign(&keys[1].0, &keys[1].1, 10, [0xD2; 16], "kill-ep10", t0)
+        .expect("share 2");
+    assert_eq!(
+        quorum.submit_share(s1, t0).expect("1/5 ep10"),
+        PhysicalKillDecision::SubQuorumPending {
+            epoch: 10,
+            valid_distinct_shares: 1,
+            required: 3,
+        }
+    );
+    assert_eq!(
+        quorum.submit_share(s2, t0).expect("2/5 ep10"),
+        PhysicalKillDecision::SubQuorumPending {
+            epoch: 10,
+            valid_distinct_shares: 2,
+            required: 3,
+        }
+    );
+
+    // Custódio 5 (atacante único) tenta DoS enviando share para época muito maior (999)
+    // e múltiplas épocas extras até atingir o teto MAX_TRACKED_QUORUM_EPOCHS.
+    for offset in 0..(MAX_TRACKED_QUORUM_EPOCHS - 1) {
+        let bogus_epoch = 999 + offset as u64;
+        let mut nonce = [0xE0; 16];
+        nonce[0] = (offset + 1) as u8;
+        let bogus_share = PhysicalCustodianShare::sign(
+            &keys[4].0,
+            &keys[4].1,
+            bogus_epoch,
+            nonce,
+            "dos-bump",
+            t0,
+        )
+        .expect("share atacante válido");
+        let dec = quorum
+            .submit_share(bogus_share, t0)
+            .expect("época extra dentro do teto");
+        assert_eq!(
+            dec,
+            PhysicalKillDecision::SubQuorumPending {
+                epoch: bogus_epoch,
+                valid_distinct_shares: 1,
+                required: 3,
+            }
+        );
+    }
+
+    // Próxima época nova além do teto MAX_TRACKED_QUORUM_EPOCHS deve falhar fechado sem apagar ep10.
+    let overflow_share = PhysicalCustodianShare::sign(
+        &keys[4].0,
+        &keys[4].1,
+        5_000,
+        [0xEF; 16],
+        "dos-overflow",
+        t0,
+    )
+    .expect("share excedente");
+    let cap_err = quorum
+        .submit_share(overflow_share, t0)
+        .expect_err("exceder MAX_TRACKED_QUORUM_EPOCHS deve falhar fechado");
+    assert!(matches!(cap_err, PhysicalKillError::InvalidShare(_)));
+    assert!(!quorum.is_latched());
+
+    // Custódio 3 submete share na época 10 original -> deve fechar quórum 3/5 imediatamente!
+    let s3 = PhysicalCustodianShare::sign(
+        &keys[2].0,
+        &keys[2].1,
+        10,
+        [0xD3; 16],
+        "kill-ep10",
+        MonotonicTimestampNs::from_millis(200_050),
+    )
+    .expect("share 3");
+    let decision = quorum
+        .submit_share(s3, MonotonicTimestampNs::from_millis(200_050))
+        .expect("T-R-07: shares da época 10 não podem ter sido apagados pelo bump de 1 custódio");
+    match decision {
+        PhysicalKillDecision::QuorumReachedLatched {
+            latch_record,
+            outcome_report,
+        } => {
+            assert_eq!(latch_record.epoch, 10);
+            assert_eq!(latch_record.custodian_ids.len(), 3);
+            assert_eq!(
+                outcome_report.outcome_kind,
+                OutcomeKind::PhysicalKillQuorumEngaged
+            );
+        }
+        other => panic!("esperado QuorumReachedLatched para época 10, obtido: {other:?}"),
+    }
+    assert!(quorum.is_latched());
+    assert!(w2.is_latched());
+    assert_eq!(w4.reports().len(), 1);
+}
+
+/// `T-R-09` adversarial: `PhysicalCustodianShare::verify` rejeita hex não-canônico F0.1
+/// (maiúsculas, espaços ou comprimento divergente) e `InMemoryWardenW2Latch` com mutex
+/// envenenado falha fechado sem `panic!`, mantendo `is_latched() == true`.
+#[test]
+fn t_r_09_share_rejects_non_canonical_hex_and_poisoned_latch_fails_closed() {
+    let (keys, _registry) = make_custodian_keys();
+    let t0 = MonotonicTimestampNs::from_millis(300_000);
+    let valid_share =
+        PhysicalCustodianShare::sign(&keys[0].0, &keys[0].1, 3, [0xF1; 16], "kill-f01", t0)
+            .expect("share válido");
+    let vk = keys[0].1.verifying_key();
+    valid_share
+        .verify(&vk)
+        .expect("share canônico em hex minúsculo de 128 chars deve ser aceito");
+
+    // 1. Hex em maiúsculas deve ser rejeitado (F0.1).
+    let mut upper_share = valid_share.clone();
+    upper_share.signature_hex = upper_share.signature_hex.to_ascii_uppercase();
+    assert!(
+        matches!(
+            upper_share.verify(&vk),
+            Err(PhysicalKillError::InvalidShareSignature(_))
+        ),
+        "T-R-09: signature_hex com letras maiúsculas deve ser rejeitado"
+    );
+
+    // 2. Hex com whitespace ao redor (sem `.trim()` permissivo) deve ser rejeitado.
+    let mut padded_share = valid_share.clone();
+    padded_share.signature_hex = format!(" {} ", valid_share.signature_hex);
+    assert!(
+        matches!(
+            padded_share.verify(&vk),
+            Err(PhysicalKillError::InvalidShareSignature(_))
+        ),
+        "T-R-09: signature_hex com espaços deve ser rejeitado"
+    );
+
+    // 3. Hex truncado (< 128 chars) deve ser rejeitado.
+    let mut short_share = valid_share;
+    short_share.signature_hex.truncate(126);
+    assert!(
+        matches!(
+            short_share.verify(&vk),
+            Err(PhysicalKillError::InvalidShareSignature(_))
+        ),
+        "T-R-09: signature_hex com tamanho diferente de 128 deve ser rejeitado"
+    );
+
+    // 4. Mutex envenenado em InMemoryWardenW2Latch falha fechado sem panic e mantém latch ativo.
+    let w2 = InMemoryWardenW2Latch::new();
+    w2.poison_record_for_test();
+    let rec = WardenW2LatchRecord {
+        warden: "W2".to_string(),
+        invariant_code: "R-I09".to_string(),
+        epoch: 3,
+        reason: "teste mutex envenenado".to_string(),
+        custodian_ids: vec![keys[0].0.clone()],
+        latched_at_ns: t0,
+        digest_hex: "00".repeat(32),
+    };
+    let latch_err = w2
+        .engage_persistent_latch(rec)
+        .expect_err("T-R-09: mutex envenenado deve retornar Err(WardenW2SinkFault) sem panic");
+    assert!(
+        matches!(latch_err, PhysicalKillError::WardenW2SinkFault(_)),
+        "esperado WardenW2SinkFault para mutex envenenado, obtido: {latch_err:?}"
+    );
+    assert!(
+        w2.is_latched(),
+        "T-R-09: mesmo com mutex envenenado, o latch atômico fail-closed deve permanecer true"
+    );
+    assert!(
+        w2.latch_record().is_none(),
+        "T-R-09: latch_record não deve dar panic em mutex envenenado"
+    );
 }

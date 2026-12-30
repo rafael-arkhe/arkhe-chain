@@ -467,8 +467,7 @@ impl LeashChildBeaconFrame {
         epoch: u32,
         seq: u32,
     ) -> [u8; 8] {
-        let _ = child_mac_key;
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new_keyed(child_mac_key.as_bytes());
         hasher.update(LEASH_CHILD_MAC_DOMAIN);
         hasher.update(&worker_id_hash);
         hasher.update(&parent_pubkey);
@@ -672,6 +671,22 @@ impl InMemoryWardenW2Latch {
             persist_path: Some(path),
         })
     }
+
+    /// Envenena o mutex interno de registro exclusivamente para testes adversariais fail-closed.
+    #[doc(hidden)]
+    pub fn poison_record_for_test(&self) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = self
+                        .record
+                        .lock()
+                        .expect("adquirir mutex para envenenamento de teste");
+                    panic!("envenenamento intencional de teste do latch Warden W2");
+                })
+                .join();
+        });
+    }
 }
 
 impl WardenW2LatchSink for InMemoryWardenW2Latch {
@@ -681,7 +696,11 @@ impl WardenW2LatchSink for InMemoryWardenW2Latch {
     ) -> Result<(), PhysicalKillError> {
         // Latch fail-closed em memória primeiro; nunca regride de `true` para `false`.
         self.latched.store(true, Ordering::Release);
-        let mut guard = self.record.lock().unwrap();
+        let mut guard = self.record.lock().map_err(|_| {
+            PhysicalKillError::WardenW2SinkFault(
+                "mutex interno do latch Warden W2 envenenado (estado fail-closed mantido)".into(),
+            )
+        })?;
         if guard.is_some() {
             return Ok(());
         }
@@ -733,7 +752,7 @@ impl WardenW2LatchSink for InMemoryWardenW2Latch {
     }
 
     fn latch_record(&self) -> Option<WardenW2LatchRecord> {
-        self.record.lock().unwrap().clone()
+        self.record.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -827,13 +846,23 @@ impl InMemoryWardenW4Sink {
 
     #[must_use]
     pub fn reports(&self) -> Vec<OutcomeReport> {
-        self.reports.lock().unwrap().clone()
+        self.reports
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
 impl WardenW4OutcomeSink for InMemoryWardenW4Sink {
     fn emit_outcome_report(&self, report: OutcomeReport) -> Result<(), PhysicalKillError> {
-        self.reports.lock().unwrap().push(report);
+        self.reports
+            .lock()
+            .map_err(|_| {
+                PhysicalKillError::WardenW4SinkFault(
+                    "mutex interno do sink Warden W4 envenenado".into(),
+                )
+            })?
+            .push(report);
         Ok(())
     }
 }
@@ -1034,7 +1063,15 @@ impl LeashLivenessGate {
             });
         }
 
-        let expected_epoch = (entry.last_epoch & u64::from(u32::MAX)) as u32;
+        let expected_epoch = match u32::try_from(entry.last_epoch) {
+            Ok(epoch_u32) => epoch_u32,
+            Err(_) => {
+                entry.revoked = true;
+                return Err(LeashError::ChildEpochOverflow {
+                    epoch: entry.last_epoch,
+                });
+            }
+        };
         if child.epoch != expected_epoch || child.seq <= entry.last_child_seq {
             entry.revoked = true;
             return Err(LeashError::NonMonotonicEpoch {
@@ -1202,7 +1239,18 @@ impl PhysicalCustodianShare {
                 "chave pública do share diverge do custódio registrado".into(),
             ));
         }
-        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|_| {
+        if self.signature_hex.len() != 128
+            || !self
+                .signature_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(PhysicalKillError::InvalidShareSignature(
+                "assinatura hex deve conter exatamente 128 caracteres hexadecimais minúsculos sem espaços"
+                    .into(),
+            ));
+        }
+        let sig_bytes = hex::decode(&self.signature_hex).map_err(|_| {
             PhysicalKillError::InvalidShareSignature("assinatura hex inválida".into())
         })?;
         let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
@@ -1255,8 +1303,8 @@ pub struct PhysicalKillQuorum {
     custodians: BTreeMap<String, VerifyingKey>,
     warden_w2: Arc<dyn WardenW2LatchSink>,
     warden_w4: Arc<dyn WardenW4OutcomeSink>,
-    active_epoch: Option<u64>,
-    pending_shares: BTreeMap<String, PhysicalCustodianShare>,
+    min_accepted_epoch: u64,
+    pending_shares_by_epoch: BTreeMap<u64, BTreeMap<String, PhysicalCustodianShare>>,
     seen_nonces: HashSet<[u8; 16]>,
     latched: bool,
 }
@@ -1292,8 +1340,8 @@ impl PhysicalKillQuorum {
             custodians,
             warden_w2,
             warden_w4,
-            active_epoch: None,
-            pending_shares: BTreeMap::new(),
+            min_accepted_epoch: 1,
+            pending_shares_by_epoch: BTreeMap::new(),
             seen_nonces: HashSet::new(),
             latched,
         })
@@ -1318,35 +1366,33 @@ impl PhysicalKillQuorum {
             });
         }
 
-        if let Some(current_epoch) = self.active_epoch {
-            if share.epoch < current_epoch {
-                return Err(PhysicalKillError::StaleEpoch {
-                    active_epoch: current_epoch,
-                    received_epoch: share.epoch,
-                });
-            }
-            if share.epoch > current_epoch {
-                self.active_epoch = Some(share.epoch);
-                self.pending_shares.clear();
-            }
-        } else {
-            self.active_epoch = Some(share.epoch);
+        if share.epoch < self.min_accepted_epoch {
+            return Err(PhysicalKillError::StaleEpoch {
+                active_epoch: self.min_accepted_epoch,
+                received_epoch: share.epoch,
+            });
         }
 
-        if self.pending_shares.contains_key(&share.custodian_id) {
-            return Err(PhysicalKillError::DuplicateCustodian {
-                custodian_id: share.custodian_id,
-                epoch: share.epoch,
-            });
+        if let Some(existing_epoch_shares) = self.pending_shares_by_epoch.get(&share.epoch) {
+            if existing_epoch_shares.contains_key(&share.custodian_id) {
+                return Err(PhysicalKillError::DuplicateCustodian {
+                    custodian_id: share.custodian_id,
+                    epoch: share.epoch,
+                });
+            }
+        } else if self.pending_shares_by_epoch.len() >= MAX_TRACKED_QUORUM_EPOCHS {
+            return Err(PhysicalKillError::InvalidShare(format!(
+                "limite máximo de {MAX_TRACKED_QUORUM_EPOCHS} épocas ativas no quórum excedido"
+            )));
         }
 
         let epoch = share.epoch;
         let reason = share.reason.clone();
         self.seen_nonces.insert(share.nonce);
-        self.pending_shares
-            .insert(share.custodian_id.clone(), share);
+        let epoch_shares = self.pending_shares_by_epoch.entry(epoch).or_default();
+        epoch_shares.insert(share.custodian_id.clone(), share);
 
-        let distinct_count = self.pending_shares.len();
+        let distinct_count = epoch_shares.len();
         if distinct_count < PHYSICAL_KILL_QUORUM_THRESHOLD {
             return Ok(PhysicalKillDecision::SubQuorumPending {
                 epoch,
@@ -1355,7 +1401,7 @@ impl PhysicalKillQuorum {
             });
         }
 
-        let custodian_ids: Vec<String> = self.pending_shares.keys().cloned().collect();
+        let custodian_ids: Vec<String> = epoch_shares.keys().cloned().collect();
         let latch_record = WardenW2LatchRecord::build(
             "R-I07..R-I09",
             epoch,
@@ -1375,6 +1421,11 @@ impl PhysicalKillQuorum {
             reason,
         );
 
+        // Avança `min_accepted_epoch` somente quando uma época atinge quórum 3/5.
+        self.min_accepted_epoch = self.min_accepted_epoch.max(epoch.saturating_add(1));
+        self.pending_shares_by_epoch
+            .retain(|&tracked_epoch, _| tracked_epoch >= self.min_accepted_epoch);
+
         // Falha fechada: trava localmente antes de propagar aos sinks W2/W4.
         self.latched = true;
         self.warden_w2
@@ -1393,7 +1444,7 @@ impl PhysicalKillQuorum {
             return Ok(());
         }
         Err(PhysicalKillError::SubQuorum {
-            present: self.pending_shares.len(),
+            present: self.pending_distinct_shares(),
             required: PHYSICAL_KILL_QUORUM_THRESHOLD,
         })
     }
@@ -1405,7 +1456,12 @@ impl PhysicalKillQuorum {
         fault: PhysicalChannelFault,
         now: MonotonicTimestampNs,
     ) -> Result<(WardenW2LatchRecord, OutcomeReport), PhysicalKillError> {
-        let epoch = self.active_epoch.unwrap_or(0);
+        let epoch = self
+            .pending_shares_by_epoch
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(self.min_accepted_epoch.saturating_sub(1));
         let reason = fault.describe();
         let latch_record =
             WardenW2LatchRecord::build("R-I09", epoch, reason.clone(), Vec::new(), now);
@@ -1414,7 +1470,7 @@ impl PhysicalKillQuorum {
             OutcomeKind::PhysicalChannelFaultLatched,
             epoch,
             Vec::new(),
-            self.pending_shares.len() as u8,
+            self.pending_distinct_shares() as u8,
             PHYSICAL_KILL_QUORUM_THRESHOLD as u8,
             true,
             now,
@@ -1455,19 +1511,20 @@ impl PhysicalKillQuorum {
         self.latched || self.warden_w2.is_latched()
     }
 
-    /// Retorna a contagem atual de shares distintos válidos pendentes.
+    /// Retorna a maior contagem atual de shares distintos válidos pendentes em uma única época.
     #[must_use]
     pub fn pending_distinct_shares(&self) -> usize {
-        self.pending_shares.len()
+        self.pending_shares_by_epoch
+            .values()
+            .map(BTreeMap::len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Expira formalmente épocas anteriores a `min_epoch`, descartando shares pendentes obsoletos.
     pub fn expire_epochs_before(&mut self, min_epoch: u64) {
-        if let Some(active) = self.active_epoch {
-            if active < min_epoch {
-                self.active_epoch = Some(min_epoch);
-                self.pending_shares.clear();
-            }
-        }
+        self.min_accepted_epoch = self.min_accepted_epoch.max(min_epoch);
+        self.pending_shares_by_epoch
+            .retain(|&tracked_epoch, _| tracked_epoch >= self.min_accepted_epoch);
     }
 }
