@@ -15,7 +15,9 @@ use arkhe_verify_core::anchor_attestation::{
     AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy,
     AnchorWitnessSignature, ANCHOR_ATTESTATION_DOMAIN, ANCHOR_ATTESTATION_VERSION,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -56,6 +58,14 @@ pub enum GatewayError {
     AttestationVerify(String),
 }
 
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
 /// Parâmetros específicos da rede alvo para ancoragem via gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "chain", rename_all = "lowercase", deny_unknown_fields)]
@@ -66,13 +76,164 @@ pub enum AnchorChainRequest {
 }
 
 /// Requisição autenticada submetida ao endpoint `POST /v1/anchor`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AnchorRequest {
     pub chain_id: String,
     /// Resumo hexadecimal de 32 bytes do payload ancorado (ex.: `state_root`, `OP_RETURN`, ou dataset root).
     pub payload_digest: String,
     #[serde(flatten)]
     pub target: AnchorChainRequest,
+}
+
+impl<'de> Deserialize<'de> for AnchorRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AnchorRequestVisitor;
+
+        impl<'de> Visitor<'de> for AnchorRequestVisitor {
+            type Value = AnchorRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("objeto JSON AnchorRequest sem campos desconhecidos")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut chain_id: Option<String> = None;
+                let mut payload_digest: Option<String> = None;
+                let mut chain: Option<String> = None;
+                let mut rest = serde_json::Map::new();
+
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    match key.as_str() {
+                        "chain_id" => {
+                            if chain_id.is_some() {
+                                return Err(de::Error::duplicate_field("chain_id"));
+                            }
+                            chain_id = Some(
+                                serde_json::from_value::<String>(value)
+                                    .map_err(de::Error::custom)?,
+                            );
+                        }
+                        "payload_digest" => {
+                            if payload_digest.is_some() {
+                                return Err(de::Error::duplicate_field("payload_digest"));
+                            }
+                            payload_digest = Some(
+                                serde_json::from_value::<String>(value)
+                                    .map_err(de::Error::custom)?,
+                            );
+                        }
+                        "chain" => {
+                            if chain.is_some() {
+                                return Err(de::Error::duplicate_field("chain"));
+                            }
+                            chain = Some(
+                                serde_json::from_value::<String>(value)
+                                    .map_err(de::Error::custom)?,
+                            );
+                        }
+                        _ => {
+                            if rest.contains_key(&key) {
+                                return Err(de::Error::custom(format!(
+                                    "chave JSON duplicada: {key}"
+                                )));
+                            }
+                            rest.insert(key, value);
+                        }
+                    }
+                }
+
+                let chain_id = chain_id.ok_or_else(|| de::Error::missing_field("chain_id"))?;
+                let payload_digest =
+                    payload_digest.ok_or_else(|| de::Error::missing_field("payload_digest"))?;
+                let chain = chain.ok_or_else(|| de::Error::missing_field("chain"))?;
+
+                const BITCOIN_FIELDS: &[&str] = &[
+                    "chain_id",
+                    "payload_digest",
+                    "chain",
+                    "raw_tx_hex",
+                    "tx_id",
+                    "min_confirmations",
+                ];
+                const ETHEREUM_FIELDS: &[&str] = &[
+                    "chain_id",
+                    "payload_digest",
+                    "chain",
+                    "raw_tx_hex",
+                    "tx_hash",
+                    "contract_address",
+                    "storage_slot",
+                ];
+                const SOLANA_FIELDS: &[&str] = &[
+                    "chain_id",
+                    "payload_digest",
+                    "chain",
+                    "raw_tx_base64",
+                    "signature",
+                ];
+
+                let target = match chain.as_str() {
+                    "bitcoin" => {
+                        for key in rest.keys() {
+                            if !matches!(key.as_str(), "raw_tx_hex" | "tx_id" | "min_confirmations")
+                            {
+                                return Err(de::Error::unknown_field(key, BITCOIN_FIELDS));
+                            }
+                        }
+                        let input: BitcoinAnchorInput =
+                            serde_json::from_value(serde_json::Value::Object(rest))
+                                .map_err(de::Error::custom)?;
+                        AnchorChainRequest::Bitcoin(input)
+                    }
+                    "ethereum" => {
+                        for key in rest.keys() {
+                            if !matches!(
+                                key.as_str(),
+                                "raw_tx_hex" | "tx_hash" | "contract_address" | "storage_slot"
+                            ) {
+                                return Err(de::Error::unknown_field(key, ETHEREUM_FIELDS));
+                            }
+                        }
+                        let input: EthereumAnchorInput =
+                            serde_json::from_value(serde_json::Value::Object(rest))
+                                .map_err(de::Error::custom)?;
+                        AnchorChainRequest::Ethereum(input)
+                    }
+                    "solana" => {
+                        for key in rest.keys() {
+                            if !matches!(key.as_str(), "raw_tx_base64" | "signature") {
+                                return Err(de::Error::unknown_field(key, SOLANA_FIELDS));
+                            }
+                        }
+                        let input: SolanaAnchorInput =
+                            serde_json::from_value(serde_json::Value::Object(rest))
+                                .map_err(de::Error::custom)?;
+                        AnchorChainRequest::Solana(input)
+                    }
+                    other => {
+                        return Err(de::Error::unknown_variant(
+                            other,
+                            &["bitcoin", "ethereum", "solana"],
+                        ));
+                    }
+                };
+
+                Ok(AnchorRequest {
+                    chain_id,
+                    payload_digest,
+                    target,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(AnchorRequestVisitor)
+    }
 }
 
 /// Requisição autenticada submetida ao endpoint `POST /v1/timestamp-and-cosign`

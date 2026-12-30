@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import os
@@ -306,6 +307,207 @@ class TestOciosoRunner(unittest.TestCase):
                     with self.assertRaises(ocioso.OciosoError) as ctx:
                         ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
                 self.assertIn(expected_msg, str(ctx.exception))
+
+    def test_validate_base_url_rejects_malformed_control_whitespace_and_userinfo(self) -> None:
+        invalid_urls: tuple[object, ...] = (
+            None,
+            123,
+            "",
+            "   ",
+            "https://",
+            "https:///api",
+            "https://ocioso.genesisinnovation.io\r\nX-Injected: 1",
+            "https://ocioso.genesisinnovation.io/api\n",
+            "https://ocioso.genesisinnovation.io/api\x00",
+            "https://ocioso.genesisinnovation.io/api\x7f",
+            "https://ocioso.genesisinnovation.io/a b",
+            " https://ocioso.genesisinnovation.io",
+            "https://ocioso.genesisinnovation.io ",
+            "https://user:pass@ocioso.genesisinnovation.io",
+            "https://user@ocioso.genesisinnovation.io",
+            "https://@ocioso.genesisinnovation.io",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1\r\n",
+            "http://",
+        )
+        for bad_url in invalid_urls:
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ocioso.OciosoError):
+                    ocioso.validate_base_url(bad_url)  # type: ignore[arg-type]
+
+        self.assertEqual(
+            ocioso.validate_base_url("https://ocioso.genesisinnovation.io/"),
+            "https://ocioso.genesisinnovation.io",
+        )
+        self.assertEqual(
+            ocioso.validate_base_url("http://localhost:8000/"),
+            "http://localhost:8000",
+        )
+
+    def test_write_manifest_rejects_path_traversal_and_invalid_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as parent:
+            parent_path = Path(parent)
+            secret = parent_path / "secret.txt"
+            secret.write_text("segredo\n", encoding="utf-8")
+            out = parent_path / "out"
+            out.mkdir()
+            escape_link = out / "escape.txt"
+            escape_link.symlink_to(secret)
+
+            invalid_names: tuple[object, ...] = (
+                "../secret.txt",
+                "sub/../../secret.txt",
+                str(secret),
+                "/etc/passwd",
+                "quote.json\x00.txt",
+                "",
+                ".",
+                "..",
+                "escape.txt",
+                123,
+                None,
+            )
+            for bad_name in invalid_names:
+                with self.subTest(filename=bad_name):
+                    with self.assertRaises(ocioso.OciosoError):
+                        ocioso.write_manifest(out, [bad_name])  # type: ignore[list-item]
+
+    def test_submit_rejects_non_true_saldo_ok_fail_closed(self) -> None:
+        invalid_saldo_values: tuple[object, ...] = ("false", 0, None, "true", 1, [])
+        for bad_saldo in invalid_saldo_values:
+            with self.subTest(saldo_ok=bad_saldo):
+                calls: list[tuple[str, str]] = []
+
+                def fake_http(
+                    method: str,
+                    url: str,
+                    *,
+                    api_key=None,
+                    body=None,
+                    timeout=30,
+                    _saldo=bad_saldo,
+                ):
+                    calls.append((method, url))
+                    return {
+                        "preco_h_cent": 112,
+                        "preco_gb_cent": 50,
+                        "tempo_maximo_cent": 10,
+                        "total_maximo_cent": 61,
+                        "saldo_ok": _saldo,
+                    }
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    args = ocioso.build_parser().parse_args(
+                        [
+                            "submit",
+                            "--comando",
+                            "nvidia-smi",
+                            "--output-dir",
+                            tmp,
+                            "--confirm-price",
+                        ]
+                    )
+                    with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                        with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                            with self.assertRaises(ocioso.OciosoError):
+                                ocioso.cmd_submit(args)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0][1].endswith("/api/tarefas/orcamento"))
+
+    def test_rejects_invalid_task_id_in_submit_and_status(self) -> None:
+        invalid_task_ids: tuple[str, ...] = (
+            "../admin/secret?x=1",
+            "..",
+            ".",
+            "t/1",
+            "t?x=1",
+            "t#frag",
+            "t 1",
+            "t-1\n",
+            "t-1\r\n",
+            "",
+            "a" * 129,
+        )
+        for bad_id in invalid_task_ids:
+            with self.subTest(cmd="status", task_id=bad_id):
+                with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                    with mock.patch.object(ocioso, "http_json") as mock_http:
+                        args = ocioso.build_parser().parse_args(["status", "--task-id", bad_id])
+                        with self.assertRaises(ocioso.OciosoError):
+                            ocioso.cmd_status(args)
+                        mock_http.assert_not_called()
+
+        for bad_id in ("../admin/secret?x=1", "..", "t/1", "t?x=1", "t#frag", "t 1", "t\n"):
+            with self.subTest(cmd="submit", task_id=bad_id):
+                calls: list[tuple[str, str]] = []
+
+                def fake_http(
+                    method: str,
+                    url: str,
+                    *,
+                    api_key=None,
+                    body=None,
+                    timeout=30,
+                    _bad_id=bad_id,
+                ):
+                    calls.append((method, url))
+                    if url.endswith("/api/tarefas/orcamento"):
+                        return {"preco_h_cent": 39, "preco_gb_cent": 50, "total_max_cent": 120}
+                    if method == "POST" and url.endswith("/api/tarefas"):
+                        return {"id": _bad_id, "estado": "fila"}
+                    raise AssertionError(
+                        f"GET nao deveria ser chamado para task_id invalido: {url}"
+                    )
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    args = ocioso.build_parser().parse_args(
+                        [
+                            "submit",
+                            "--comando",
+                            "nvidia-smi",
+                            "--output-dir",
+                            tmp,
+                            "--confirm-price",
+                            "--poll",
+                            "--poll-interval-seconds",
+                            "0.1",
+                        ]
+                    )
+                    with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                        with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                            with self.assertRaises(ocioso.OciosoError):
+                                ocioso.cmd_submit(args)
+                self.assertEqual([m for m, _ in calls], ["POST", "POST"])
+
+    def test_build_task_payload_rejects_bool_and_blank_fields(self) -> None:
+        base_kwargs = {
+            "modo": "gpu",
+            "modelo": "RTX 3090",
+            "vram_gb": 24,
+            "imagem": "nvidia/cuda:12.4.1-runtime-ubuntu22.04",
+            "comando": "nvidia-smi",
+            "limite_min": 10,
+            "aparelho_id": None,
+        }
+        invalid_overrides: tuple[dict[str, object], ...] = (
+            {"limite_min": True},
+            {"limite_min": False},
+            {"limite_min": "10"},
+            {"vram_gb": True},
+            {"vram_gb": False},
+            {"vram_gb": "24"},
+            {"imagem": ""},
+            {"imagem": "   \t\n"},
+            {"imagem": None},
+            {"comando": ""},
+            {"comando": "   \t\n"},
+            {"comando": None},
+        )
+        for override in invalid_overrides:
+            with self.subTest(override=override):
+                ns = argparse.Namespace(**{**base_kwargs, **override})
+                with self.assertRaises(ocioso.OciosoError):
+                    ocioso.build_task_payload(ns)
 
     def test_validate_base_url_rejects_malformed_and_credentials_fail_closed(self) -> None:
         """Vetor 1 fail-closed: rejeita URL sem host, credenciais, query/fragmento, porta invalida e controle."""

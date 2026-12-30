@@ -106,9 +106,16 @@ def _require_non_empty_str(
 def validate_base_url(url: str) -> str:
     if not isinstance(url, str) or not url.strip():
         raise OciosoError(f"base URL invalida: {url!r}")
-    if url != url.strip() or not url.isprintable() or any(ch.isspace() for ch in url):
+    if (
+        url != url.strip()
+        or not url.isprintable()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url)
+    ):
         raise OciosoError(f"base URL contem espacos ou caracteres de controle invalidos: {url!r}")
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as exc:
+        raise OciosoError(f"base URL malformada: {url!r}") from exc
     if parsed.username is not None or parsed.password is not None:
         raise OciosoError(
             f"base URL nao pode conter credenciais embutidas: {redact_secrets(url)!r}"
@@ -131,7 +138,7 @@ def validate_base_url(url: str) -> str:
 
 
 def validate_task_id(task_id: Any) -> str:
-    if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id) or ".." in task_id:
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id) or ".." in task_id:
         raise OciosoError(
             f"task_id invalido (esperado identificador seguro sem path traversal): {task_id!r}"
         )
@@ -237,7 +244,8 @@ def write_manifest(output_dir: Path, filenames: list[str]) -> Path:
     lines = [
         f"# MANIFEST.sha256 — ocioso_runner ({datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')})"
     ]
-    for name in sorted(set(filenames)):
+    resolved_entries: dict[str, Path] = {}
+    for name in filenames:
         try:
             rel_name, target = resolve_confined_path(
                 name,
@@ -249,7 +257,9 @@ def write_manifest(output_dir: Path, filenames: list[str]) -> Path:
             raise OciosoError(str(exc)) from exc
         if not target.is_file():
             raise OciosoError(f"arquivo ausente ou invalido para MANIFEST.sha256: {rel_name!r}")
-        lines.append(f"{sha256_file(target)}  {rel_name}")
+        resolved_entries[rel_name] = target
+    for rel_name in sorted(resolved_entries):
+        lines.append(f"{sha256_file(resolved_entries[rel_name])}  {rel_name}")
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return manifest
 
@@ -368,9 +378,9 @@ class OciosoTaskRequest:
         modo = getattr(args, "modo", None) or ("gpu" if modelo else "ci")
         return cls(
             modo=modo,
-            imagem=args.imagem,
-            comando=args.comando,
-            limite_min=args.limite_min,
+            imagem=getattr(args, "imagem", None),  # type: ignore[arg-type]
+            comando=getattr(args, "comando", None),  # type: ignore[arg-type]
+            limite_min=getattr(args, "limite_min", None),  # type: ignore[arg-type]
             modelo=modelo,
             vram_gb=vram_gb,
             aparelho_id=aparelho_id,
@@ -440,9 +450,12 @@ class OciosoQuoteCheck:
         preco_gb_cent = _require_strict_int(
             quote.get("preco_gb_cent"), field_name="orcamento.preco_gb_cent", minimum=0
         )
-        raw_saldo_ok = quote.get("saldo_ok")
-        if raw_saldo_ok is not None and not isinstance(raw_saldo_ok, bool):
-            raise OciosoError("orcamento.saldo_ok deve ser booleano")
+        if "saldo_ok" in quote:
+            raw_saldo_ok = quote["saldo_ok"]
+            if not isinstance(raw_saldo_ok, bool):
+                raise OciosoError("orcamento.saldo_ok deve ser booleano")
+        else:
+            raw_saldo_ok = None
         return cls(
             preco_h_cent=preco_h_cent,
             preco_gb_cent=preco_gb_cent,
@@ -636,8 +649,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     base_url = validate_base_url(args.base_url)
-    api_key = require_api_key()
     task_id = validate_task_id(args.task_id)
+    api_key = require_api_key()
     task = http_json("GET", f"{base_url}/api/tarefas/{task_id}", api_key=api_key)
     if args.output_dir:
         save_task_bundle(Path(args.output_dir), task)

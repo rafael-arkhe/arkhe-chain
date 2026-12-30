@@ -101,6 +101,7 @@ import {
   CredentialBroker,
   CredentialBrokerError,
   INSTRUCTION_HIERARCHY_LEVELS,
+  PLATFORM_ASSURANCE_LEVELS,
   PlatformCapabilityError,
   PlatformCapabilityRegistry,
   SecretLeakageError,
@@ -482,6 +483,18 @@ export class ArkheAgiBrowserRuntime {
         clock,
       });
     this.controlRegistry = options.controlRegistry ?? new ControlRegistry({ clock });
+    if (
+      options.platformCapabilityRegistry !== undefined &&
+      options.platformCapabilityRegistry !== null &&
+      !(options.platformCapabilityRegistry instanceof PlatformCapabilityRegistry)
+    ) {
+      throw new PlatformCapabilityError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
+        "platformCapabilityRegistry deve ser uma instância válida de PlatformCapabilityRegistry.",
+      );
+    }
+    this.platformCapabilityRegistry =
+      options.platformCapabilityRegistry ?? new PlatformCapabilityRegistry({ clock });
 
     if (options.absc_strict !== undefined && typeof options.absc_strict !== "boolean") {
       throw new TrustLayerError(
@@ -1804,6 +1817,14 @@ export class ArkheAgiBrowserRuntime {
   }
 
   /**
+   * Lista todas as capacidades de plataforma registradas (`ABSC-I21..I24`).
+   * @returns {readonly Readonly<Record<string, unknown>>[]}
+   */
+  listPlatformCapabilities() {
+    return this.platformCapabilityRegistry.list();
+  }
+
+  /**
    * Constrói a visão integrada do Trust Monitor (`CTRL-I08` + `ABSC-I21..I24`) conectando
    * `controlRegistry` e `platformCapabilityRegistry` via `buildIntegratedTrustMonitorView()`.
    * @param {{ mode?: string, includeHtml?: boolean }} [options]
@@ -1853,13 +1874,37 @@ export class ArkheAgiBrowserRuntime {
 
   /**
    * Constrói snapshot auditável do Trust Monitor (`CTRL-I08`) com os 4 contadores
-   * estritamente separados e validação fail-closed dos limites `CTRL-EXT-LIMIT-01..06`.
+   * estritamente separados, validação fail-closed dos limites `CTRL-EXT-LIMIT-01..06`
+   * e exposição segregada das capacidades de plataforma (`PlatformCapabilityRegistry`, `ABSC-I21..I24`).
    * @param {{ mode?: string, overrideRecords?: object[] }} [options]
    * @returns {Readonly<Record<string, unknown>>}
    */
   getTrustMonitorSnapshot(options = {}) {
     const mode = options.mode ?? EXECUTION_MODE.EXTENSION_ONLY;
     assertPreG5ExtensionOnlyScope({ execution_mode: mode });
+
+    const attachPlatformCapabilities = (baseSnapshot) => {
+      const platformCapabilities = this.platformCapabilityRegistry.list();
+      const platformCapabilityCounts = Object.freeze({
+        [PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.TESTED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.TESTED,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED,
+        ).length,
+      });
+      return deepFreeze({
+        ...baseSnapshot,
+        platform_capabilities: platformCapabilities,
+        platform_capability_counts: platformCapabilityCounts,
+      });
+    };
 
     if (Array.isArray(options.overrideRecords)) {
       assertExtensionScopeTruth(options.overrideRecords, { mode });
@@ -1868,10 +1913,12 @@ export class ArkheAgiBrowserRuntime {
         counts: overrideSnapshot.counts,
         limits: overrideSnapshot.extension_only_limits,
       });
-      return overrideSnapshot;
+      return attachPlatformCapabilities(overrideSnapshot);
     }
 
-    return this.buildTrustMonitorView({ mode, includeHtml: false }).snapshot;
+    return attachPlatformCapabilities(
+      this.buildTrustMonitorView({ mode, includeHtml: false }).snapshot,
+    );
   }
 
   /**
@@ -1916,6 +1963,7 @@ export class ArkheAgiBrowserRuntime {
       contained_global: this.containmentManager.isContained("GLOBAL"),
       absc_strict: this.abscStrict,
       absc_unified: true,
+      platform_capabilities_count: this.platformCapabilityRegistry.list().length,
     });
   }
 }

@@ -22,6 +22,7 @@ on:
       - "scripts/intake_release_evidence.py"
       - "scripts/tests/test_gate0_report_verify.py"
       - "scripts/tests/test_check_gate0_report.py"
+      - "scripts/tests/test_check_release_gates.py"
       - "scripts/tests/test_release_*.py"
       - "scripts/tests/test_verify_release_evidence.py"
       - "scripts/tests/test_intake_release_evidence.py"
@@ -31,8 +32,10 @@ on:
       - ".github/workflows/onprem-staging-rehearsal.yml"
       - ".github/workflows/podman-containment-verify.yml"
       - ".github/workflows/release-train-gate.yml"
+      - ".github/workflows/reusable-windows-build-and-sign.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
       - ".github/workflows/salesforce-crm-bridge-release.yml"
+      - ".github/workflows/salesforce-promote.yml"
       - ".github/workflows/windows-msi.yml"
       - ".github/workflows/windows-release.yml"
   push:
@@ -59,6 +62,7 @@ on:
       - "scripts/intake_release_evidence.py"
       - "scripts/tests/test_gate0_report_verify.py"
       - "scripts/tests/test_check_gate0_report.py"
+      - "scripts/tests/test_check_release_gates.py"
       - "scripts/tests/test_release_*.py"
       - "scripts/tests/test_verify_release_evidence.py"
       - "scripts/tests/test_intake_release_evidence.py"
@@ -68,8 +72,10 @@ on:
       - ".github/workflows/onprem-staging-rehearsal.yml"
       - ".github/workflows/podman-containment-verify.yml"
       - ".github/workflows/release-train-gate.yml"
+      - ".github/workflows/reusable-windows-build-and-sign.yml"
       - ".github/workflows/salesforce-crm-bridge.yml"
       - ".github/workflows/salesforce-crm-bridge-release.yml"
+      - ".github/workflows/salesforce-promote.yml"
       - ".github/workflows/windows-msi.yml"
       - ".github/workflows/windows-release.yml"
   workflow_dispatch:
@@ -119,6 +125,7 @@ jobs:
       - name: Run consolidated Gate 0 and release gate governance unit tests
         run: |
           python -m unittest discover -s scripts/tests -p "test_*gate0*.py" -v
+          python -m unittest discover -s scripts/tests -p "test_check_release_gates.py" -v
           python -m unittest discover -s scripts/tests -p "test_release_gates.py" -v
           python -m unittest discover -s scripts/tests -p "test_verify_release_evidence.py" -v
           python -m unittest discover -s scripts/tests -p "test_intake_release_evidence.py" -v
