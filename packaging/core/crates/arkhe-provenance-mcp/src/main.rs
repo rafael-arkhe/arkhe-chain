@@ -1,8 +1,8 @@
 mod cli_verify;
 
 use arkhe_provenance_mcp::{
-    connect_if_configured, runtime_client_from_env, serve_stdio_async, try_router_with, AppState,
-    TenantRosters,
+    connect_if_configured, parse_strict_json_slice, runtime_client_from_env, serve_stdio_async,
+    try_router_with, AppState, TenantRosters,
 };
 use clap::{Parser, Subcommand};
 use cli_verify::{run_verify, run_verify_zkagent, VerifyArgs, VerifyZkAgentArgs};
@@ -38,7 +38,7 @@ fn load_pricing_boot_config(
             MAX_PRICING_BOOT_CONFIG_BYTES
         );
     }
-    serde_json::from_slice(&raw).map_err(|err| {
+    parse_strict_json_slice(&raw).map_err(|err| {
         anyhow::anyhow!(
             "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
             path.display()
@@ -818,6 +818,70 @@ mod tests {
         assert!(
             msg.contains("excede o limite"),
             "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn pricing_boot_config_rejects_duplicate_json_keys() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-pricing-boot-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        // `current_plan_entitlements` é um BTreeMap; sem F0.1, `serde_json::from_slice`
+        // aceitaria silenciosamente a última chave `"pro"`.
+        let dup_payload =
+            r#"{"current_plan_entitlements":{"pro":["verify"],"pro":["verify","admin"]}}"#;
+        std::fs::write(&path, dup_payload).expect("gravar pricing boot config com chave duplicada");
+
+        let err = load_pricing_boot_config(&path)
+            .expect_err("ARKHE_PRICING_BOOT_CONFIG com chaves JSON duplicadas deve falhar (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("F0.1") && msg.contains("duplicadas"),
+            "erro deve indicar rejeição F0.1 por chaves duplicadas, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_workload_identity_rejects_duplicate_keys_inline_and_file() {
+        let wi = sample_workload_identity();
+        let valid_json = serde_json::to_string(&wi).expect("serializar WorkloadIdentity");
+        let dup_json = valid_json.replacen(
+            "{",
+            r#"{"workload_id":"spiffe://arkhe.local/ns/cli/sa/attacker","#,
+            1,
+        );
+
+        let inline_err = parse_workload_identity(Some(dup_json.clone()))
+            .expect_err("parse_workload_identity inline deve rejeitar chave duplicada (F0.1)");
+        let inline_msg = inline_err.to_string();
+        assert!(
+            inline_msg.contains("F0.1") && inline_msg.contains("duplicadas"),
+            "erro inline deve indicar rejeição F0.1 por chaves duplicadas, obteve: {inline_msg}"
+        );
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-cli-wi-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, &dup_json).expect("gravar WorkloadIdentity com chave duplicada");
+
+        let file_err = parse_workload_identity(Some(path.to_string_lossy().into_owned()))
+            .expect_err("parse_workload_identity via arquivo deve rejeitar chave duplicada (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        let file_msg = file_err.to_string();
+        assert!(
+            file_msg.contains("F0.1") && file_msg.contains("duplicada"),
+            "erro via arquivo deve indicar rejeição F0.1 por chave duplicada, obteve: {file_msg}"
         );
     }
 
