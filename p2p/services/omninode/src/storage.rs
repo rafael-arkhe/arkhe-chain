@@ -1318,6 +1318,22 @@ impl ChunkStorage {
     }
 }
 
+/// Inicializa o [`ChunkStorage`] do daemon `omninode` em modo P4 estrito com
+/// [`XChaCha20Poly1305ChunkCodec`] (`I-07`, `I-08`, `P2P-AC15`, `P2P-AC16`).
+///
+/// - Se `storage_path` for `Some(path)`, abre o armazenamento SQLite WAL cifrado.
+/// - Se `storage_path` for `None` e `allow_volatile` for `true`, abre o armazenamento
+///   SQLite em memória cifrado.
+/// - Caso contrário, falha de forma fechada (*fail-closed*).
+pub fn build_daemon_chunk_storage(
+    _storage_path: Option<&Path>,
+    _allow_volatile: bool,
+) -> Result<ChunkStorage, ChunkStorageError> {
+    Err(ChunkStorageError::Persistence(
+        "FAIL_CLOSED: bootstrap P4 do daemon omninode ainda não conectado".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
