@@ -273,6 +273,20 @@ def write_strict_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(payload, encoding="utf-8")
 
 
+def _resolve_benchmark_path(rel: Any) -> Path:
+    """Resolve e confina caminho relativo de benchmark dentro de REPO_ROOT (fail-closed)."""
+    if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+        raise ValidationError(f"caminho de benchmark invalido no manifesto: {rel!r}")
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValidationError(f"caminho de benchmark fora do repositorio nao permitido: {rel!r}")
+    repo_root_resolved = REPO_ROOT.resolve()
+    target = (REPO_ROOT / rel_path).resolve()
+    if not target.is_relative_to(repo_root_resolved) or target == repo_root_resolved:
+        raise ValidationError(f"caminho de benchmark escapa de REPO_ROOT: {rel!r}")
+    return target
+
+
 def load_strict_manifest(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ValidationError(f"manifesto nao encontrado: {path}")
@@ -290,6 +304,9 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
         raise ValidationError(f"schema nao suportado: {data['schema']!r}")
     if data["authority"] is not False:
         raise ValidationError("manifesto deve declarar authority=false")
+    run_profile = data["run_profile"]
+    if not isinstance(run_profile, str) or not run_profile.strip() or not run_profile.isprintable():
+        raise ValidationError("run_profile deve ser string nao vazia sem caracteres de controle")
     expected_sha = data["expected_weights_sha256"]
     if (
         not isinstance(expected_sha, str)
@@ -312,6 +329,30 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
             raise ValidationError(f"budget.{key} deve ser inteiro positivo")
     if budget["output_cap"] > budget["max_tokens"]:
         raise ValidationError("budget.output_cap nao pode exceder budget.max_tokens")
+    if "max_tool_calls" in budget:
+        max_tool_calls = budget["max_tool_calls"]
+        if (
+            not isinstance(max_tool_calls, int)
+            or isinstance(max_tool_calls, bool)
+            or max_tool_calls < 0
+        ):
+            raise ValidationError("budget.max_tool_calls deve ser inteiro nao negativo")
+    seed = data["seed"]
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValidationError("seed deve ser inteiro nao negativo")
+    temperature = data["temperature"]
+    if (
+        not isinstance(temperature, (int, float))
+        or isinstance(temperature, bool)
+        or not math.isfinite(float(temperature))
+        or not (0.0 <= float(temperature) <= 2.0)
+    ):
+        raise ValidationError("temperature deve ser numero finito no intervalo [0.0, 2.0]")
+    benchmarks = data["benchmarks"]
+    if not isinstance(benchmarks, list) or not benchmarks:
+        raise ValidationError("benchmarks deve ser uma lista nao vazia de caminhos relativos")
+    for rel in benchmarks:
+        _resolve_benchmark_path(rel)
     ep = data["epistemic_limits"]
     if not isinstance(ep, dict):
         raise ValidationError("epistemic_limits deve ser um objeto JSON")
@@ -320,6 +361,14 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
         raise ValidationError(f"campos desconhecidos em epistemic_limits: {unknown_ep}")
     if ep.get("agi_established") is not False:
         raise ValidationError("epistemic_limits.agi_established deve ser false neste runner")
+    if ep.get("capability_demonstrated") is not False:
+        raise ValidationError(
+            "epistemic_limits.capability_demonstrated deve ser false neste runner"
+        )
+    if ep.get("requires_independent_external_review") is not True:
+        raise ValidationError(
+            "epistemic_limits.requires_independent_external_review deve ser true neste runner"
+        )
     return data
 
 
@@ -1275,9 +1324,12 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
 
 
 def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    benchmarks = manifest.get("benchmarks")
+    if not isinstance(benchmarks, list) or not benchmarks:
+        raise ValidationError("benchmarks deve ser uma lista nao vazia de caminhos relativos")
     results: list[dict[str, Any]] = []
-    for rel in manifest["benchmarks"]:
-        target = REPO_ROOT / rel
+    for rel in benchmarks:
+        target = _resolve_benchmark_path(rel)
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
         line_count = sum(
