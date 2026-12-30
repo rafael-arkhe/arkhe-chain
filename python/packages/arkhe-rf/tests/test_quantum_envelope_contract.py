@@ -166,3 +166,146 @@ def test_schema_rejects_extra_properties_and_provider_regime_mismatch() -> None:
     )
     with pytest.raises(jsonschema.ValidationError):
         validator.validate(mismatch)
+
+
+# ------------------------- adaptadores Python (Commit 2) ------------------
+
+
+def test_python_validator_rejects_authority_true_placeholder_and_duplicate_keys() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        build_quantum_execution_envelope,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    with pytest.raises(QuantumEnvelopeError):
+        build_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_sampler",
+            sdk_version="qiskit==2.0.0",
+            circuit_ir_format="openqasm3",
+            circuit_hash=hashlib.sha256(b"OPENQASM 3.0;").hexdigest(),
+            seed=1,
+            shots=128,
+            authority_eligible=True,
+        )
+
+    placeholder = _valid_envelope()
+    placeholder["circuit_hash"] = "0" * 64
+    placeholder["provenance_signature"]["payload_sha256"] = _canonical_provenance_sha256(placeholder)
+    placeholder["provenance_signature"]["signature_hex"] = placeholder["provenance_signature"][
+        "payload_sha256"
+    ]
+    with pytest.raises(QuantumEnvelopeError):
+        validate_quantum_execution_envelope(placeholder)
+
+    smuggled = '{"execution_regime":"local_aer_ideal","authority_eligible":false,"authority_eligible":true}'
+    with pytest.raises(QuantumEnvelopeError):
+        parse_quantum_envelope_json(smuggled)
+
+
+def test_ibm_and_azure_qpu_stubs_fail_closed_without_credentials_and_validate_wrapped_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from arkhe_rf.quantum_envelope import (
+        AzureQuantumAdapter,
+        IbmQuantumRuntimeAdapter,
+        QuantumEnvelopeError,
+        QuantumProviderUnavailableError,
+        validate_quantum_execution_envelope,
+    )
+
+    monkeypatch.delenv("IBM_QUANTUM_TOKEN", raising=False)
+    monkeypatch.delenv("AZURE_QUANTUM_RESOURCE_ID", raising=False)
+    monkeypatch.delenv("AZURE_QUANTUM_LOCATION", raising=False)
+
+    ibm = IbmQuantumRuntimeAdapter(backend_name="ibm_fez")
+    assert not ibm.credentials_configured
+    with pytest.raises(QuantumProviderUnavailableError):
+        ibm.run(circuit=None, shots=1024)
+
+    ibm_env = ibm.wrap_qpu_result(
+        ir_source="OPENQASM 3.0; qubit[2] q; h q[0]; cx q[0], q[1];",
+        sdk_version="qiskit-ibm-runtime==0.34.0",
+        shots=2048,
+        calibration_timestamp="2026-12-29T00:00:00Z",
+        payload={"job_id": "c-ibm-001"},
+    )
+    validate_quantum_execution_envelope(ibm_env)
+    assert ibm_env["execution_regime"] == "ibm_quantum_qpu"
+    assert ibm_env["authority_eligible"] is False
+
+    azure = AzureQuantumAdapter(backend_name="ionq.qpu.aria-1")
+    assert not azure.credentials_configured
+    with pytest.raises(QuantumProviderUnavailableError):
+        azure.run(circuit=None, shots=1024)
+
+    azure_env = azure.wrap_qpu_result(
+        ir_source="; ModuleID = 'qir_test'\ndefine void @main() { ret void }",
+        circuit_ir_format="qir",
+        sdk_version="azure-quantum==2.2.0",
+        shots=1024,
+        calibration_timestamp="2026-12-29T00:00:00Z",
+        payload={"job_id": "az-001"},
+    )
+    validate_quantum_execution_envelope(azure_env)
+    assert azure_env["execution_regime"] == "azure_quantum_qpu"
+    assert azure_env["circuit_ir_format"] == "qir"
+    assert azure_env["authority_eligible"] is False
+
+    with pytest.raises(QuantumEnvelopeError):
+        azure.wrap_qpu_result(
+            ir_source="; ModuleID = 'qir_test'",
+            circuit_ir_format="qir",
+            sdk_version="azure-quantum==2.2.0",
+            shots=1024,
+            calibration_timestamp="",
+        )
+
+
+def test_qiskit_and_aer_adapters_emit_validated_envelopes() -> None:
+    qiskit = pytest.importorskip("qiskit")
+    from arkhe_rf.qpe_estimator import run_qpe
+    from arkhe_rf.quantum_envelope import (
+        AerSimulatorAdapter,
+        StatevectorSamplerAdapter,
+        validate_quantum_execution_envelope,
+    )
+    from arkhe_rf.quantum_pipeline import VQClassifier
+
+    qc = qiskit.QuantumCircuit(1, 1)
+    qc.h(0)
+    qc.measure(0, 0)
+
+    counts, sv_env = StatevectorSamplerAdapter().run(qc, shots=256, seed=7)
+    assert sum(counts.values()) == 256
+    validate_quantum_execution_envelope(sv_env)
+    assert sv_env["execution_regime"] == "local_aer_ideal"
+    assert sv_env["authority_eligible"] is False
+
+    qpe_res = run_qpe(0.25, n_est=4, shots=512, seed=0)
+    assert qpe_res["execution_regime"] == "local_aer_ideal"
+    assert qpe_res["authority_eligible"] is False
+    validate_quantum_execution_envelope(qpe_res["quantum_execution_envelope"])
+
+    vqc = VQClassifier(n_qubits=2, reps=1, seed=3)
+    vqc_report = vqc.report()
+    assert vqc_report["execution_regime"] == "local_aer_ideal"
+    assert vqc_report["authority_eligible"] is False
+    validate_quantum_execution_envelope(vqc_report["quantum_execution_envelope"])
+
+    qiskit_aer_noise = pytest.importorskip("qiskit_aer.noise")
+    noise_model = qiskit_aer_noise.NoiseModel()
+    noise_model.add_all_qubit_quantum_error(qiskit_aer_noise.depolarizing_error(0.02, 1), ["h"])
+    noisy_adapter = AerSimulatorAdapter(
+        noise_model=noise_model,
+        calibration_timestamp="2026-12-29T00:00:00Z",
+    )
+    noisy_counts, noisy_env = noisy_adapter.run(qc, shots=256, seed=7)
+    assert sum(noisy_counts.values()) == 256
+    validate_quantum_execution_envelope(noisy_env)
+    assert noisy_env["execution_regime"] == "local_aer_noisy"
+    assert noisy_env["noise_model_applied"] is True
+    assert noisy_env["authority_eligible"] is False

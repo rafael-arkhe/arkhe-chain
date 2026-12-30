@@ -63,6 +63,20 @@ from .etl_pipeline import (
 )
 from .features import compute_spectrum, extract_features, feature_vector_size
 from .gps_sync import GPSSync, pps_next_second
+from .quantum_envelope import (
+    QUANTUM_ENVELOPE_SCHEMA_VERSION,
+    AerSimulatorAdapter,
+    AzureQuantumAdapter,
+    IbmQuantumRuntimeAdapter,
+    QuantumEnvelopeError,
+    QuantumProviderUnavailableError,
+    StatevectorSamplerAdapter,
+    build_quantum_execution_envelope,
+    compute_circuit_ir_hash,
+    compute_provenance_payload_sha256,
+    parse_quantum_envelope_json,
+    validate_quantum_execution_envelope,
+)
 
 try:  # PyTorch é opcional (extra "ml").
     from .autoencoder import (
@@ -92,7 +106,9 @@ except ImportError:  # pragma: no cover
     QISKIT_OK = False
 
 __all__ = [
+    "AerSimulatorAdapter",
     "AntSDRCapture",
+    "AzureQuantumAdapter",
     "ColumnContract",
     "ColumnDType",
     "DPDMReference",
@@ -109,16 +125,24 @@ __all__ = [
     "FeaturePipelineStage",
     "FeatureValidationStage",
     "GPSSync",
+    "IbmQuantumRuntimeAdapter",
     "IonosphericSaturationMonitor",
     "ParquetFeatureManifest",
+    "QUANTUM_ENVELOPE_SCHEMA_VERSION",
     "QualityInvariant",
+    "QuantumEnvelopeError",
+    "QuantumProviderUnavailableError",
     "SpectralFeatureExtractStage",
+    "StatevectorSamplerAdapter",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
     "build_default_rf_etl_pipeline",
+    "build_quantum_execution_envelope",
     "canonical_json_bytes",
     "compute_canonical_sha256",
+    "compute_circuit_ir_hash",
     "compute_file_sha256",
+    "compute_provenance_payload_sha256",
     "compute_spectrum",
     "config",
     "doppler",
@@ -127,9 +151,11 @@ __all__ = [
     "extract_features",
     "feature_vector_size",
     "features",
+    "parse_quantum_envelope_json",
     "pps_next_second",
     "schumann_feature_vector_size",
     "validate_doppler_claim",
+    "validate_quantum_execution_envelope",
     "verify_feature_manifest",
 ]
 if TORCH_OK:  # pragma: no cover

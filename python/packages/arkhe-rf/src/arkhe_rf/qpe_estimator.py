@@ -12,6 +12,8 @@ instalado, apenas o modelo de ruído (numpy puro) fica disponível.
 
 import numpy as np
 
+from .quantum_envelope import StatevectorSamplerAdapter
+
 __all__ = [
     "QISKIT_AVAILABLE",
     "add_plasma_phase_noise",
@@ -21,7 +23,7 @@ __all__ = [
 
 try:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
-    from qiskit.primitives import StatevectorSampler
+    from qiskit.primitives import StatevectorSampler  # noqa: F401
 
     QISKIT_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -102,9 +104,14 @@ def run_qpe(
 
     qc.measure(q_est, c_out)
 
-    sampler = StatevectorSampler(seed=int(seed))
-    job = sampler.run([qc], shots=int(shots))
-    counts = job.result()[0].data.c.get_counts()
+    adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
+    counts, envelope = adapter.run(
+        qc,
+        shots=int(shots),
+        seed=int(seed),
+        classical_register="c",
+        payload={"n_est": n_est, "unitary_phase": phase},
+    )
 
     top_bitstring = max(counts, key=counts.get)
     k_decimal = int(top_bitstring, 2)
@@ -116,6 +123,10 @@ def run_qpe(
         "confidence": 1.0,
         "counts": counts,
         "n_est": n_est,
+        "execution_regime": envelope["execution_regime"],
+        "sdk_version": envelope["sdk_version"],
+        "authority_eligible": False,
+        "quantum_execution_envelope": envelope,
     }
 
 
