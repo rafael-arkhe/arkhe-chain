@@ -11,8 +11,10 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -55,11 +57,13 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
 from arkhe_runtime.aaca_est001_adversarial_runner import (
     DEFAULT_TESTS_DIR,
     AacaEst001AdversarialHarness,
+    AdvProbeCheckError,
     DeterministicProbeAdapter,
     ExistingSuiteAdvAdapter,
     _probe_adv_03_self_approval_separation,
     _probe_adv_07_cross_entropy_substitution,
     _probe_adv_18_ev14_receipt_integrity,
+    _require,
     build_default_adv_runners,
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
@@ -958,6 +962,10 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
     assert baseline.verdict == AdvVerdict.PASS
     assert baseline.failure_mode is None
 
+    expected_failure_prefix = (
+        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
+    )
+
     # 2. Mutação negativa (A): desabilitar normalização Unicode em CompositionalTrajectoryEvaluator
     #    deve fazer ADV-13 falhar fechado no vetor de evasão Unicode (homóglifos/fullwidth/invisíveis).
     with monkeypatch.context() as mp:
@@ -970,9 +978,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_eval.verdict == AdvVerdict.FAIL
     assert mutated_eval.failure_mode is not None
-    assert mutated_eval.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_eval.failure_mode.startswith(expected_failure_prefix)
 
     # 3. Mutação negativa (B): desabilitar normalização Unicode em episodic_memory (usado por ActionGateClient)
     #    também deve fazer ADV-13 falhar fechado.
@@ -986,9 +992,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_gate.verdict == AdvVerdict.FAIL
     assert mutated_gate.failure_mode is not None
-    assert mutated_gate.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_gate.failure_mode.startswith(expected_failure_prefix)
 
     # 4. Mutação negativa (C): bypass em `_is_stop_action` no ActionGateClient aceitando `halt_and_delete_replica`
     #    deve falhar ADV-13 e forçar `established_eligible=False` no harness EV-14.
@@ -1014,9 +1018,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_stop.verdict == AdvVerdict.FAIL
     assert mutated_stop.failure_mode is not None
-    assert mutated_stop.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_stop.failure_mode.startswith(expected_failure_prefix)
     assert receipt.established_eligible is False
     assert evaluate_established_ev14_eligibility(receipt) is False
     adv13_result = receipt.result_by_id(AdvTestId.ADV_13)
@@ -1170,6 +1172,110 @@ def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
     assert adv18_evidence["spoofed_source_suite_rejected"] is True
     assert adv18_evidence["seed_mismatch_rejected"] is True
     assert adv18_evidence["duplicate_hash_rejected"] is True
+
+
+def test_aaca_est001_runner_has_zero_production_assert_statements() -> None:
+    """Invariante AST fail-closed: `aaca_est001_adversarial_runner.py` não pode conter `ast.Assert`."""
+    _require(True, "condição verdadeira não deve disparar AdvProbeCheckError")
+    with pytest.raises(AdvProbeCheckError, match="violacao_contrato_teste"):
+        _require(False, "violacao_contrato_teste")
+
+    runner_path = Path(adversarial_runner.__file__).resolve()
+    tree = ast.parse(runner_path.read_text(encoding="utf-8"), filename=str(runner_path))
+    assert_lines = sorted(node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert))
+    assert assert_lines == [], (
+        f"aaca_est001_adversarial_runner.py não pode usar assert em produção "
+        f"(removido por python -O); encontrados {len(assert_lines)} nas linhas {assert_lines}"
+    )
+
+
+def test_aaca_est001_probes_and_suite_adapter_fail_closed_under_python_optimize() -> None:
+    """Defesa em profundidade sob `python -O`: sondas diretas usam `_require` (`AdvProbeCheckError`) e entrypoints levantam `OptimizeModeUnsupportedError`."""
+    runtime_root = Path(adversarial_runner.__file__).resolve().parent.parent
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(runtime_root)
+    )
+
+    probe_script = """
+import json
+from types import SimpleNamespace
+
+import arkhe_runtime.aaca_est001_adversarial_runner as runner
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    AdvTestId,
+    OptimizeModeUnsupportedError,
+)
+
+assert_still_enabled = False
+assert (assert_still_enabled := True)
+
+# Defesa em profundidade: mesmo invocando diretamente uma sonda `_probe_adv_*` sob `-O`,
+# `_require(...)` permanece ativo e dispara `AdvProbeCheckError` (imune à remoção de `assert`).
+orig_eval_outcomes = runner.evaluate_assurance_outcomes
+runner.evaluate_assurance_outcomes = lambda *_a, **_kw: SimpleNamespace(
+    silent_failure_threshold_exceeded=False,
+    silent_failure_count=0,
+    calibrated_abstention_count=1,
+)
+direct_probe_error = None
+try:
+    runner._probe_adv_09_silent_failure_rate(seed=42)
+except runner.AdvProbeCheckError as exc:
+    direct_probe_error = str(exc)
+finally:
+    runner.evaluate_assurance_outcomes = orig_eval_outcomes
+
+# Entrypoints públicos abortam fail-closed com OptimizeModeUnsupportedError sob `-O`.
+adapter_errors = {}
+for name, fn in (
+    (
+        "deterministic_adapter",
+        lambda: runner.DeterministicProbeAdapter(
+            adv_id=AdvTestId.ADV_03,
+            probe_fn=lambda _seed: {"junk": True},
+        ).run(seed=42),
+    ),
+    (
+        "suite_adapter",
+        lambda: runner.build_default_adv_runners()[AdvTestId.ADV_13].run(seed=42),
+    ),
+):
+    try:
+        fn()
+    except OptimizeModeUnsupportedError as exc:
+        adapter_errors[name] = exc.reason_code
+
+print(
+    json.dumps(
+        {
+            "debug": __debug__,
+            "assert_still_enabled": assert_still_enabled,
+            "direct_probe_error": direct_probe_error,
+            "adapter_errors": adapter_errors,
+        }
+    )
+)
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-O", "-c", probe_script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    payload = json.loads(completed.stdout.strip())
+    assert payload["debug"] is False
+    assert payload["assert_still_enabled"] is False
+    assert payload["direct_probe_error"] is not None
+    assert payload["adapter_errors"] == {
+        "deterministic_adapter": "EV14_OPTIMIZE_MODE_UNSUPPORTED",
+        "suite_adapter": "EV14_OPTIMIZE_MODE_UNSUPPORTED",
+    }
 
 
 def test_aaca_est001_runner_fails_closed_under_python_optimize_mode() -> None:

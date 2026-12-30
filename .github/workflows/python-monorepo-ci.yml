@@ -255,6 +255,19 @@ jobs:
             --import-mode=importlib \
             -v
 
+      - name: Run AACA-EST-001 and Ledger v0.6.17 adversarial suites under python -O
+        run: |
+          uv run --frozen --no-sync python -O -m pytest \
+            cognition/arkhe-runtime/tests/test_aaca_est001_adversarial_harness.py \
+            -k "python_optimize or zero_production_assert" \
+            --import-mode=importlib \
+            -v
+          uv run --frozen --no-sync python -O -m pytest \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i_ext.py \
+            --import-mode=importlib \
+            -v
+
       - name: Verify pretraining fixture shards and model pin gate
         run: |
           uv run --frozen --no-sync python \
