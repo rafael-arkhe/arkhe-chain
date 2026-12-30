@@ -1121,6 +1121,47 @@ export function renderTrustMonitorHtml(snapshot) {
     return renderStateSectionHtml(state, items, badge);
   }).join("\n");
 
+  const platformCapabilities = Array.isArray(snapshot.platform_capabilities)
+    ? snapshot.platform_capabilities
+    : [];
+  const platformCapabilitiesHtml =
+    platformCapabilities.length > 0
+      ? `<section class="arkhe-section" data-section="platform-capabilities" aria-labelledby="heading-platform-capabilities">
+    <header class="arkhe-section-header">
+      <h2 id="heading-platform-capabilities">Capacidades de Plataforma (ABSC-I21..I24)</h2>
+      <span class="arkhe-badge" data-badge-section="platform-capabilities">Registradas: ${platformCapabilities.length}</span>
+    </header>
+    <ul class="arkhe-control-list">
+      ${platformCapabilities
+        .map((cap) => {
+          const safeCapId = escapeHtml(cap.capability_id ?? "");
+          const safeAssurance = escapeHtml(cap.assurance_level ?? "");
+          const safeBrowser = escapeHtml(
+            `${cap.browser_name ?? ""} ${cap.browser_version ?? ""} (MV${cap.manifest_version ?? ""})`.trim(),
+          );
+          const limitationsText = Array.isArray(cap.limitations)
+            ? cap.limitations.map((item) => String(item)).join("; ")
+            : String(cap.limitations ?? "");
+          const artifactHash = cap.verification_artifact?.artifact_sha256;
+          const artifactMethod = cap.verification_artifact?.verification_method;
+          const artifactLine = artifactHash
+            ? `<div class="arkhe-meta"><strong>SHA-256:</strong> <code>${escapeHtml(artifactHash)}</code> · <strong>Método:</strong> <code>${escapeHtml(artifactMethod ?? "")}</code></div>`
+            : "";
+          return `<li class="arkhe-control-item" data-capability-id="${safeCapId}" data-assurance-level="${safeAssurance}">
+              <div class="arkhe-control-header">
+                <code class="arkhe-control-id">${safeCapId}</code>
+                <span class="arkhe-control-title">${safeBrowser}</span>
+                <span class="arkhe-audit-tag">${safeAssurance}</span>
+              </div>
+              ${limitationsText ? `<p class="arkhe-control-desc">${escapeHtml(limitationsText)}</p>` : ""}
+              ${artifactLine}
+            </li>`;
+        })
+        .join("\n")}
+    </ul>
+  </section>`
+      : "";
+
   const safeContract = escapeHtml(snapshot.contract_id ?? CONTRACT_ID);
   const safeMode = escapeHtml(
     snapshot.execution_mode ?? EXECUTION_MODE.EXTENSION_ONLY,
@@ -1270,6 +1311,7 @@ export function renderTrustMonitorHtml(snapshot) {
       ${badgesSummaryHtml}
     </section>
     ${sectionsHtml}
+    ${platformCapabilitiesHtml}
     <footer class="arkhe-footer">
       Integridade do Snapshot (SHA-256): <code>${safeHash}</code>
     </footer>

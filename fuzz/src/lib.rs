@@ -62,7 +62,9 @@ pub fn fuzz_ffi_rt_frame_shm(data: &[u8]) {
         let shm = RtFrameShm::new_in_memory();
         if let Ok(ticket) = shm.enqueue_lock_free(kind, &payload) {
             let mut drained: Vec<RtFrameRecord> = Vec::with_capacity(1);
-            let consumed = shm.drain_ready_into(&mut drained, 1);
+            let consumed = shm
+                .try_drain_ready_into(&mut drained, 1)
+                .expect("quadro recém-enfileirado deve drenar sem corrupção");
             assert_eq!(consumed, 1);
             assert_eq!(drained.len(), 1);
             assert_eq!(drained[0].ticket, ticket);

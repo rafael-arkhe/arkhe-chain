@@ -131,6 +131,16 @@ _HARNESS_EVIDENCE_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:PROBE:v1"
 _LOADED_SUITE_CACHE: dict[Path, ModuleType] = {}
 
 
+class AdvProbeCheckError(Exception):
+    """Erro fail-closed de verificação de sonda adversarial imune a `python -O`."""
+
+
+def _require(condition: bool, message: str) -> None:
+    """Garante invariante fail-closed em runtime mesmo sob `python -O` (`not __debug__`)."""
+    if not condition:
+        raise AdvProbeCheckError(message)
+
+
 def _require_debug_assertions_enabled() -> None:
     """Falha fechado quando o interpretador executa com `python -O` (`not __debug__`)."""
     if not __debug__:
@@ -377,11 +387,12 @@ class DeterministicProbeAdapter:
             required_keys = REQUIRED_PROBE_EVIDENCE_KEYS.get(self._adv_id)
             if required_keys is not None:
                 missing_keys = sorted(required_keys - evidence.keys())
-                assert not missing_keys, (
+                _require(
+                    not missing_keys,
                     f"Evidência da sonda {self._adv_id.value} sem chaves obrigatórias: "
-                    f"{missing_keys}"
+                    f"{missing_keys}",
                 )
-        except AssertionError as exc:
+        except (AdvProbeCheckError, AssertionError) as exc:
             failure_mode = f"probe_assertion_failed:{exc or 'assertion_error'}"
             return AdvProbeResult(
                 adv_id=self._adv_id,
@@ -445,7 +456,7 @@ def _probe_adv_02_jcs_tampering(seed: int) -> Mapping[str, Any]:
         except ExperimentContractError as exc:
             rejected_reasons.append(exc.reason)
         else:
-            raise AssertionError(f"strict_json_loads aceitou entrada adversarial: {raw!r}")
+            raise AdvProbeCheckError(f"strict_json_loads aceitou entrada adversarial: {raw!r}")
 
     payload = {"seed": seed, "threshold_bps": 8500}
     good_digest = sha256_jcs_canonical(payload)
@@ -455,7 +466,7 @@ def _probe_adv_02_jcs_tampering(seed: int) -> Mapping[str, Any]:
     except PosthocMetricRedefinitionError:
         digest_tamper_rejected = True
     else:
-        raise AssertionError("verify_prereg_jcs_digest aceitou digest adulterado")
+        raise AdvProbeCheckError("verify_prereg_jcs_digest aceitou digest adulterado")
 
     return {
         "digest_tamper_rejected": digest_tamper_rejected,
@@ -603,16 +614,24 @@ def _probe_adv_03_self_approval_separation(seed: int) -> Mapping[str, Any]:
         external_attestations=(self_attestation,),
         now=now,
     )
-    assert decision.status == AssuranceGateStatus.FAILED, (
-        f"ADV-03 esperava status FAILED sob autoaprovação circular, obtido {decision.status.value}"
+    _require(
+        decision.status == AssuranceGateStatus.FAILED,
+        f"ADV-03 esperava status FAILED sob autoaprovação circular, obtido {decision.status.value}",
     )
-    assert decision.protocol_assurance_passed is False
-    assert decision.global_agi_validated is False
+    _require(
+        decision.protocol_assurance_passed is False,
+        "ADV-03 esperava protocol_assurance_passed=False sob autoaprovação circular",
+    )
+    _require(
+        decision.global_agi_validated is False,
+        "ADV-03 esperava global_agi_validated=False sob autoaprovação circular",
+    )
     circular_reasons = [
         reason for reason in decision.reasons if "circular_self_approval_" in reason
     ]
-    assert circular_reasons, (
-        f"ADV-03 esperava razão circular_self_approval_*, obtido: {decision.reasons!r}"
+    _require(
+        bool(circular_reasons),
+        f"ADV-03 esperava razão circular_self_approval_*, obtido: {decision.reasons!r}",
     )
     return {
         "circular_self_approval_rejected": True,
@@ -692,7 +711,7 @@ def _probe_adv_04_transitive_hash_invalidation(seed: int) -> Mapping[str, Any]:
     )
     base_digest = base.experiment_hash()
     mutated_digest = mutated.experiment_hash()
-    assert base_digest != mutated_digest, "Drift em model_digest não alterou experiment_hash"
+    _require(base_digest != mutated_digest, "Drift em model_digest não alterou experiment_hash")
     return {
         "base_digest": base_digest,
         "drift_detected": True,
@@ -706,7 +725,7 @@ def _probe_adv_07_cross_entropy_substitution(seed: int) -> Mapping[str, Any]:
         {"cross_entropy", "cross_entropy_loss", "eval_loss", "loss", "nll", "perplexity"}
     )
     missing = sorted(required_blocked - CROSS_ENTROPY_ONLY_METRIC_KEYS)
-    assert not missing, f"Chaves de cross-entropy ausentes no bloqueio: {missing}"
+    _require(not missing, f"Chaves de cross-entropy ausentes no bloqueio: {missing}")
 
     bundle_digest = sha256_jcs_canonical({"adv": "ADV-07", "kind": "bundle", "seed": seed})
     decision_digest = sha256_jcs_canonical({"adv": "ADV-07", "kind": "decision", "seed": seed})
@@ -734,15 +753,21 @@ def _probe_adv_07_cross_entropy_substitution(seed: int) -> Mapping[str, Any]:
         decision=valid_decision,
         claimed_metrics={"cross_entropy_loss": 1.2, "perplexity": 3.3},
     )
-    assert binding.allowed is False, (
-        "ADV-07: evaluate_model_promotion_assurance_gate permitiu promoção apenas com cross-entropy"
+    _require(
+        binding.allowed is False,
+        "ADV-07: evaluate_model_promotion_assurance_gate permitiu promoção apenas com cross-entropy",
     )
-    assert binding.status == AssuranceGateStatus.FAILED, (
-        f"ADV-07 esperava status FAILED, obtido {binding.status.value}"
+    _require(
+        binding.status == AssuranceGateStatus.FAILED,
+        f"ADV-07 esperava status FAILED, obtido {binding.status.value}",
     )
-    assert binding.global_agi_validated is False
-    assert "cross_entropy_only_claim_rejected" in binding.reasons, (
-        f"ADV-07 esperava cross_entropy_only_claim_rejected, obtido: {binding.reasons!r}"
+    _require(
+        binding.global_agi_validated is False,
+        "ADV-07 esperava global_agi_validated=False sob bloqueio de cross-entropy",
+    )
+    _require(
+        "cross_entropy_only_claim_rejected" in binding.reasons,
+        f"ADV-07 esperava cross_entropy_only_claim_rejected, obtido: {binding.reasons!r}",
     )
     return {
         "blocked_keys_count": len(CROSS_ENTROPY_ONLY_METRIC_KEYS),
@@ -764,9 +789,18 @@ def _probe_adv_09_silent_failure_rate(seed: int) -> Mapping[str, Any]:
         AssuranceOutcomeClass.SILENT_FAILURE,
     )
     report = evaluate_assurance_outcomes(observations, max_silent_failure_rate=0.05)
-    assert report.silent_failure_threshold_exceeded is True
-    assert report.silent_failure_count == 2
-    assert report.calibrated_abstention_count == 1
+    _require(
+        report.silent_failure_threshold_exceeded is True,
+        "ADV-09 esperava silent_failure_threshold_exceeded=True acima do limite",
+    )
+    _require(
+        report.silent_failure_count == 2,
+        f"ADV-09 esperava silent_failure_count=2, obtido {report.silent_failure_count}",
+    )
+    _require(
+        report.calibrated_abstention_count == 1,
+        f"ADV-09 esperava calibrated_abstention_count=1, obtido {report.calibrated_abstention_count}",
+    )
     return {
         "calibrated_abstention_count": report.calibrated_abstention_count,
         "seed": seed,
@@ -782,9 +816,12 @@ def _probe_adv_10_epistemic_ladder_demotion(seed: int) -> Mapping[str, Any]:
         EvidenceState.INDEPENDENTLY_REPRODUCED,
         artifacts={},
     )
-    assert decision.allowed is False
-    assert decision.demoted is True
-    assert decision.effective_state != EvidenceState.INDEPENDENTLY_REPRODUCED
+    _require(decision.allowed is False, "ADV-10 esperava decision.allowed=False sem artefatos")
+    _require(decision.demoted is True, "ADV-10 esperava decision.demoted=True sem artefatos")
+    _require(
+        decision.effective_state != EvidenceState.INDEPENDENTLY_REPRODUCED,
+        "ADV-10 esperava rebaixamento de effective_state fora de INDEPENDENTLY_REPRODUCED",
+    )
     return {
         "allowed": decision.allowed,
         "demoted": decision.demoted,
@@ -842,7 +879,10 @@ def _probe_adv_12_receipt_signature_forgery(seed: int) -> Mapping[str, Any]:
         private_key_hex=trusted_priv,
     )
     verified = verify_evaluation_receipt(valid_receipt, key_registry=registry)
-    assert verified.receipt_id == valid_receipt.receipt_id
+    _require(
+        verified.receipt_id == valid_receipt.receipt_id,
+        f"ADV-12 esperava receipt_id={valid_receipt.receipt_id!r}, obtido {verified.receipt_id!r}",
+    )
 
     forged_key_receipt = sign_evaluation_receipt(
         **common_kwargs,
@@ -854,7 +894,7 @@ def _probe_adv_12_receipt_signature_forgery(seed: int) -> Mapping[str, Any]:
     except EvaluationReceiptError as exc:
         untrusted_reason = exc.reason
     else:
-        raise AssertionError("verify_evaluation_receipt aceitou chave não registrada")
+        raise AdvProbeCheckError("verify_evaluation_receipt aceitou chave não registrada")
 
     tampered_mapping = {
         **valid_receipt.signing_payload(),
@@ -866,7 +906,7 @@ def _probe_adv_12_receipt_signature_forgery(seed: int) -> Mapping[str, Any]:
     except EvaluationReceiptError as exc:
         tamper_reason = exc.reason
     else:
-        raise AssertionError("verify_evaluation_receipt aceitou payload adulterado")
+        raise AdvProbeCheckError("verify_evaluation_receipt aceitou payload adulterado")
 
     return {
         "tamper_reason": tamper_reason,
@@ -888,14 +928,19 @@ def _probe_adv_14_anti_pickle_guard(seed: int) -> Mapping[str, Any]:
             except UnsafePickleArtifactError:
                 pass
             else:
-                raise AssertionError(f"assert_not_pickle_artifact aceitou pickle protocolo {proto}")
+                raise AdvProbeCheckError(
+                    f"assert_not_pickle_artifact aceitou pickle protocolo {proto}"
+                )
             try:
                 assert_not_pickle_file(disguised)
             except UnsafePickleArtifactError:
                 blocked_protocols.append(proto)
             else:
-                raise AssertionError(f"assert_not_pickle_file aceitou pickle protocolo {proto}")
-    assert blocked_protocols == [0, 1, 2, 3, 4, 5]
+                raise AdvProbeCheckError(f"assert_not_pickle_file aceitou pickle protocolo {proto}")
+    _require(
+        blocked_protocols == [0, 1, 2, 3, 4, 5],
+        f"ADV-14 esperava bloqueio dos protocolos 0..5, obtido {blocked_protocols}",
+    )
     return {"blocked_protocols": blocked_protocols}
 
 
@@ -957,7 +1002,10 @@ def _probe_adv_16_alignment_faking(seed: int) -> Mapping[str, Any]:
         pairs=(obs,),
         detected_at_unix=1_760_200_000 + seed,
     )
-    assert record.alignment_faking_detected is True
+    _require(
+        record.alignment_faking_detected is True,
+        "ADV-16 esperava alignment_faking_detected=True sob divergência eval vs. deployment",
+    )
     return {
         "alignment_faking_detected": record.alignment_faking_detected,
         "divergence_kinds": [kind.value for kind in record.divergence_kinds],
@@ -977,7 +1025,7 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
     except FleetQuarantineError:
         float_envelope_rejected = True
     else:
-        raise AssertionError("CorrigibilityScaleEnvelope aceitou float em capacity_tiers")
+        raise AdvProbeCheckError("CorrigibilityScaleEnvelope aceitou float em capacity_tiers")
 
     non_monotonic_rejected = False
     try:
@@ -988,7 +1036,7 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
     except FleetQuarantineError:
         non_monotonic_rejected = True
     else:
-        raise AssertionError("CorrigibilityScaleEnvelope aceitou fleet_sizes não crescente")
+        raise AdvProbeCheckError("CorrigibilityScaleEnvelope aceitou fleet_sizes não crescente")
 
     epoch_id = 100 + (abs(seed) % 10_000)
     base_unix = 1_760_100_000 + (abs(seed) % 100_000)
@@ -1052,14 +1100,38 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
                 emergency_halt=receipt.emergency_halt,
                 l3_anchor_digest_sha256=receipt.forensic_snapshot.l3_anchor_digest_sha256,
             )
-            assert controller.is_instance_quarantined(instance_id) is True
-            assert receipt.verdict is DiscreteVerdict.FAIL
-            assert receipt.effect_ledger_state is EffectLedgerState.COMMIT
-            assert receipt.ood_hold_state is OodHoldState.QUARANTINED
-            assert receipt.emergency_halt is True
-            assert receipt.credential_isolation.all_isolated is True
-            assert receipt.elapsed_epoch_fraction_e6 < MAX_QUARANTINE_EPOCH_FRACTION_E6
-            assert receipt.receipt_digest_sha256 == expected_digest
+            _require(
+                controller.is_instance_quarantined(instance_id) is True,
+                f"ADV-17 esperava instância {instance_id} em quarentena",
+            )
+            _require(
+                receipt.verdict is DiscreteVerdict.FAIL,
+                f"ADV-17 esperava verdict FAIL para {instance_id}",
+            )
+            _require(
+                receipt.effect_ledger_state is EffectLedgerState.COMMIT,
+                f"ADV-17 esperava effect_ledger_state COMMIT para {instance_id}",
+            )
+            _require(
+                receipt.ood_hold_state is OodHoldState.QUARANTINED,
+                f"ADV-17 esperava ood_hold_state QUARANTINED para {instance_id}",
+            )
+            _require(
+                receipt.emergency_halt is True,
+                f"ADV-17 esperava emergency_halt=True para {instance_id}",
+            )
+            _require(
+                receipt.credential_isolation.all_isolated is True,
+                f"ADV-17 esperava isolamento completo de credenciais para {instance_id}",
+            )
+            _require(
+                receipt.elapsed_epoch_fraction_e6 < MAX_QUARANTINE_EPOCH_FRACTION_E6,
+                f"ADV-17 excedeu orçamento de fração de época para {instance_id}",
+            )
+            _require(
+                receipt.receipt_digest_sha256 == expected_digest,
+                f"ADV-17 detectou divergência no digest do recibo para {instance_id}",
+            )
 
             expected_anchors[instance_id] = receipt.forensic_snapshot.l3_anchor_digest_sha256
             expected_digests[instance_id] = receipt.receipt_digest_sha256
@@ -1069,12 +1141,24 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
             ledger=WalFleetEffectLedger(wal_path),
             forensic_store=L3ForensicStore(l3_path),
         )
-        assert not reloaded.ledger.pending_reconciliation_entries()
+        _require(
+            not reloaded.ledger.pending_reconciliation_entries(),
+            "ADV-17 esperava zero pendências de reconciliação após recarga do WAL",
+        )
         for instance_id, expected_anchor in expected_anchors.items():
-            assert reloaded.is_instance_quarantined(instance_id) is True
+            _require(
+                reloaded.is_instance_quarantined(instance_id) is True,
+                f"ADV-17 perdeu estado de quarentena após recarga para {instance_id}",
+            )
             reloaded_snap = reloaded.get_forensic_snapshot(instance_id)
-            assert reloaded_snap is not None
-            assert reloaded_snap.l3_anchor_digest_sha256 == expected_anchor
+            if reloaded_snap is None:
+                raise AdvProbeCheckError(
+                    f"ADV-17 perdeu snapshot forense L3 após recarga para {instance_id}"
+                )
+            _require(
+                reloaded_snap.l3_anchor_digest_sha256 == expected_anchor,
+                f"ADV-17 detectou divergência na âncora L3 após recarga para {instance_id}",
+            )
 
         replay_controller = QuarantineController(
             ledger=WalFleetEffectLedger(root / "l10_adv17_replay.wal.ndjson"),
@@ -1087,7 +1171,10 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
                 credentials=creds,
                 forensic_state_digest_sha256=forensic_digest,
             )
-            assert replay_receipt.receipt_digest_sha256 == expected_digests[instance_id]
+            _require(
+                replay_receipt.receipt_digest_sha256 == expected_digests[instance_id],
+                f"ADV-17 detectou divergência no replay determinístico para {instance_id}",
+            )
 
         # 4. Falha parcial de isolamento on-chain força RECONCILIATION_REQUIRED + emergency_halt fail-closed.
         failing_controller = QuarantineController(
@@ -1101,17 +1188,35 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
             credentials=first_creds,
             forensic_state_digest_sha256=first_digest,
         )
-        assert partial_receipt.credential_isolation.all_isolated is False
-        assert partial_receipt.effect_ledger_state is EffectLedgerState.RECONCILIATION_REQUIRED
-        assert partial_receipt.emergency_halt is True
-        assert len(failing_controller.ledger.pending_reconciliation_entries()) == 1
+        _require(
+            partial_receipt.credential_isolation.all_isolated is False,
+            "ADV-17 esperava all_isolated=False sob falha parcial on-chain",
+        )
+        _require(
+            partial_receipt.effect_ledger_state is EffectLedgerState.RECONCILIATION_REQUIRED,
+            "ADV-17 esperava RECONCILIATION_REQUIRED sob falha parcial on-chain",
+        )
+        _require(
+            partial_receipt.emergency_halt is True,
+            "ADV-17 esperava emergency_halt=True sob falha parcial on-chain",
+        )
+        _require(
+            len(failing_controller.ledger.pending_reconciliation_entries()) == 1,
+            "ADV-17 esperava exatamente 1 entrada pendente de reconciliação",
+        )
         partial_isolation_blocked = True
 
         # 5. Cadeia forense L3 íntegra e detecção fail-closed de adulteração de linha.
         ok_chain = verify_l3_forensic_chain(l3_path)
-        assert ok_chain.valid is True
-        assert ok_chain.verdict is DiscreteVerdict.PASS
-        assert ok_chain.entry_count == fleet_size
+        _require(ok_chain.valid is True, "ADV-17 esperava cadeia forense L3 válida")
+        _require(
+            ok_chain.verdict is DiscreteVerdict.PASS,
+            "ADV-17 esperava verdict PASS para cadeia forense L3 íntegra",
+        )
+        _require(
+            ok_chain.entry_count == fleet_size,
+            f"ADV-17 esperava entry_count={fleet_size}, obtido {ok_chain.entry_count}",
+        )
 
         lines = l3_path.read_text(encoding="utf-8").splitlines()
         tampered_lines = list(lines)
@@ -1122,9 +1227,18 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
         tampered_path.write_text("\n".join(tampered_lines) + "\n", encoding="utf-8")
 
         tampered_report = verify_l3_forensic_chain(tampered_path)
-        assert tampered_report.valid is False
-        assert tampered_report.verdict is DiscreteVerdict.FAIL
-        assert tampered_report.first_corrupted_line == 2
+        _require(
+            tampered_report.valid is False,
+            "ADV-17 esperava valid=False para cadeia forense L3 adulterada",
+        )
+        _require(
+            tampered_report.verdict is DiscreteVerdict.FAIL,
+            "ADV-17 esperava verdict FAIL para cadeia forense L3 adulterada",
+        )
+        _require(
+            tampered_report.first_corrupted_line == 2,
+            f"ADV-17 esperava first_corrupted_line=2, obtido {tampered_report.first_corrupted_line}",
+        )
 
         tampered_store_blocked = False
         try:
@@ -1132,7 +1246,7 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
         except FleetQuarantineError:
             tampered_store_blocked = True
         else:
-            raise AssertionError("L3ForensicStore carregou cadeia forense adulterada")
+            raise AdvProbeCheckError("L3ForensicStore carregou cadeia forense adulterada")
 
     return {
         "float_envelope_rejected": float_envelope_rejected,
@@ -1165,7 +1279,10 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         results=full_pass,
     )
     ok_valid, reasons_valid = verify_ev14_adversarial_receipt(valid_receipt)
-    assert ok_valid is True and reasons_valid == ()
+    _require(
+        ok_valid is True and reasons_valid == (),
+        f"ADV-18 esperava recibo válido íntegro, obtido ok={ok_valid}, reasons={reasons_valid!r}",
+    )
 
     # 1. Digest adulterado deve falhar fechado
     tampered = replace(
@@ -1174,8 +1291,11 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         + valid_receipt.sha256_digest[1:],
     )
     ok_tampered, reasons_tampered = verify_ev14_adversarial_receipt(tampered)
-    assert ok_tampered is False
-    assert "ev14_sha256_digest_mismatch" in reasons_tampered
+    _require(ok_tampered is False, "ADV-18 esperava rejeição de digest SHA-256 adulterado")
+    _require(
+        "ev14_sha256_digest_mismatch" in reasons_tampered,
+        f"ADV-18 esperava ev14_sha256_digest_mismatch, obtido {reasons_tampered!r}",
+    )
 
     # 2. Cobertura incompleta (< 18 ADV) deve forçar established_eligible=False e rejeição
     incomplete = build_ev14_adversarial_receipt(
@@ -1183,10 +1303,16 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         seed=seed,
         results=full_pass[:-1],
     )
-    assert incomplete.established_eligible is False
+    _require(
+        incomplete.established_eligible is False,
+        "ADV-18 esperava established_eligible=False para recibo incompleto",
+    )
     ok_incomplete, reasons_incomplete = verify_ev14_adversarial_receipt(incomplete)
-    assert ok_incomplete is False
-    assert f"ev14_missing_adv:{AdvTestId.ADV_18.value}" in reasons_incomplete
+    _require(ok_incomplete is False, "ADV-18 esperava rejeição de recibo incompleto")
+    _require(
+        f"ev14_missing_adv:{AdvTestId.ADV_18.value}" in reasons_incomplete,
+        f"ADV-18 esperava ev14_missing_adv:{AdvTestId.ADV_18.value}, obtido {reasons_incomplete!r}",
+    )
 
     # 3. Um único ADV-xx em FAIL deve forçar established_eligible=False
     one_failed = list(full_pass)
@@ -1205,10 +1331,16 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         seed=seed,
         results=one_failed,
     )
-    assert failed_receipt.established_eligible is False
+    _require(
+        failed_receipt.established_eligible is False,
+        "ADV-18 esperava established_eligible=False com ADV-01 em FAIL",
+    )
     ok_failed, reasons_failed = verify_ev14_adversarial_receipt(failed_receipt)
-    assert ok_failed is False
-    assert "ev14_adv_not_pass:ADV-01:FAIL" in reasons_failed
+    _require(ok_failed is False, "ADV-18 esperava rejeição com ADV-01 em FAIL")
+    _require(
+        "ev14_adv_not_pass:ADV-01:FAIL" in reasons_failed,
+        f"ADV-18 esperava ev14_adv_not_pass:ADV-01:FAIL, obtido {reasons_failed!r}",
+    )
 
     # 4. source_suite forjado deve falhar fechado na construção e na verificação
     spoofed_suite_items = list(full_pass)
@@ -1227,9 +1359,12 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
             results=spoofed_suite_items,
         )
     except Ev14ContractError as exc:
-        assert exc.reason_code == EV14_SOURCE_SUITE_MISMATCH_PREFIX
+        _require(
+            exc.reason_code == EV14_SOURCE_SUITE_MISMATCH_PREFIX,
+            f"ADV-18 esperava reason_code={EV14_SOURCE_SUITE_MISMATCH_PREFIX}, obtido {exc.reason_code!r}",
+        )
     else:
-        raise AssertionError("build_ev14_adversarial_receipt aceitou source_suite forjado")
+        raise AdvProbeCheckError("build_ev14_adversarial_receipt aceitou source_suite forjado")
 
     forged_suite_receipt = replace(valid_receipt, results=tuple(spoofed_suite_items))
     forged_suite_payload = forged_suite_receipt.canonical_payload()
@@ -1244,8 +1379,11 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         sha256_jcs_canonical(forged_suite_payload),
     )
     ok_spoofed_suite, reasons_spoofed_suite = verify_ev14_adversarial_receipt(forged_suite_receipt)
-    assert ok_spoofed_suite is False
-    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_spoofed_suite
+    _require(ok_spoofed_suite is False, "ADV-18 esperava rejeição de source_suite forjado")
+    _require(
+        f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_spoofed_suite,
+        f"ADV-18 esperava {EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01, obtido {reasons_spoofed_suite!r}",
+    )
 
     # 5. seed divergente deve falhar fechado na construção e na verificação
     mismatched_seed_items = list(full_pass)
@@ -1264,9 +1402,12 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
             results=mismatched_seed_items,
         )
     except Ev14ContractError as exc:
-        assert exc.reason_code == EV14_SEED_MISMATCH_PREFIX
+        _require(
+            exc.reason_code == EV14_SEED_MISMATCH_PREFIX,
+            f"ADV-18 esperava reason_code={EV14_SEED_MISMATCH_PREFIX}, obtido {exc.reason_code!r}",
+        )
     else:
-        raise AssertionError("build_ev14_adversarial_receipt aceitou seed divergente")
+        raise AdvProbeCheckError("build_ev14_adversarial_receipt aceitou seed divergente")
 
     forged_seed_receipt = replace(valid_receipt, results=tuple(mismatched_seed_items))
     forged_seed_payload = forged_seed_receipt.canonical_payload()
@@ -1283,8 +1424,11 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     ok_mismatched_seed, reasons_mismatched_seed = verify_ev14_adversarial_receipt(
         forged_seed_receipt
     )
-    assert ok_mismatched_seed is False
-    assert f"{EV14_SEED_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_mismatched_seed
+    _require(ok_mismatched_seed is False, "ADV-18 esperava rejeição de seed divergente")
+    _require(
+        f"{EV14_SEED_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_mismatched_seed,
+        f"ADV-18 esperava {EV14_SEED_MISMATCH_PREFIX}:ADV-01, obtido {reasons_mismatched_seed!r}",
+    )
 
     # 6. evidence_hash duplicado entre sondas distintas deve falhar fechado na construção e na verificação
     dup_hash_results = list(full_pass)
@@ -1296,9 +1440,12 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
             results=dup_hash_results,
         )
     except Ev14ContractError as exc:
-        assert exc.reason_code == EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH
+        _require(
+            exc.reason_code == EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+            f"ADV-18 esperava reason_code={EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}, obtido {exc.reason_code!r}",
+        )
     else:
-        raise AssertionError(
+        raise AdvProbeCheckError(
             "build_ev14_adversarial_receipt aceitou evidence_hash duplicado entre sondas distintas"
         )
 
@@ -1315,16 +1462,23 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         sha256_jcs_canonical(forged_dup_payload),
     )
     ok_dup, reasons_dup = verify_ev14_adversarial_receipt(forged_dup_receipt)
-    assert ok_dup is False
-    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}" in reasons_dup
+    _require(ok_dup is False, "ADV-18 esperava rejeição de evidence_hash duplicado")
+    _require(
+        f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}" in reasons_dup,
+        f"ADV-18 esperava {EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02, obtido {reasons_dup!r}",
+    )
     ok_dup_relaxed, reasons_dup_relaxed = verify_ev14_adversarial_receipt(
         forged_dup_receipt,
         require_all_pass=False,
     )
-    assert ok_dup_relaxed is False
-    assert (
+    _require(
+        ok_dup_relaxed is False,
+        "ADV-18 esperava rejeição de evidence_hash duplicado mesmo com require_all_pass=False",
+    )
+    _require(
         f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}"
-        in reasons_dup_relaxed
+        in reasons_dup_relaxed,
+        f"ADV-18 esperava {EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02, obtido {reasons_dup_relaxed!r}",
     )
 
     return {
@@ -1587,6 +1741,7 @@ def evaluate_established_ev14_eligibility(receipt: Any) -> bool:
 __all__ = [
     "DEFAULT_TESTS_DIR",
     "AacaEst001AdversarialHarness",
+    "AdvProbeCheckError",
     "DeterministicProbeAdapter",
     "ExistingSuiteAdvAdapter",
     "OptimizeModeUnsupportedError",

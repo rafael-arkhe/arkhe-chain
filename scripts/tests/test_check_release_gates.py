@@ -618,5 +618,125 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
             self.assertIn("FAIL_CLOSED", nan_errors[0])
 
 
+def _parse_workflow_trigger_paths(workflow_text: str, trigger_name: str) -> list[str]:
+    """Extrai a lista `on.<trigger_name>.paths` de um workflow GitHub Actions usando apenas stdlib."""
+    in_on = False
+    in_trigger = False
+    trigger_indent = -1
+    in_paths = False
+    paths_indent = -1
+    paths: list[str] = []
+
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            if stripped == "on:":
+                in_on = True
+                in_trigger = False
+                in_paths = False
+                continue
+            if in_on:
+                break
+            continue
+
+        if not in_on:
+            continue
+
+        if in_paths:
+            if indent <= paths_indent:
+                in_paths = False
+            elif stripped.startswith("- "):
+                item = stripped[2:].split("#", 1)[0].strip()
+                if len(item) >= 2 and item[0] == item[-1] and item[0] in ("'", '"'):
+                    item = item[1:-1]
+                paths.append(item)
+                continue
+
+        if in_trigger and indent <= trigger_indent:
+            in_trigger = False
+
+        if not in_trigger and stripped == f"{trigger_name}:":
+            in_trigger = True
+            trigger_indent = indent
+            in_paths = False
+            continue
+
+        if in_trigger and stripped == "paths:":
+            in_paths = True
+            paths_indent = indent
+
+    return paths
+
+
+class ReleaseGateWorkflowTriggerTests(unittest.TestCase):
+    """Garante cobertura fail-closed de RELEASE_WORKFLOW_RELS nos gatilhos de CI."""
+
+    def test_gate0_workflow_paths_cover_release_workflows_and_runs_check_release_gates(
+        self,
+    ) -> None:
+        workflow_path = ROOT / rg.GATE0_WORKFLOW_REL
+        self.assertTrue(
+            workflow_path.is_file(),
+            msg=f"Workflow de verificação de portões ausente: {rg.GATE0_WORKFLOW_REL}",
+        )
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        required_paths = (
+            *rg.RELEASE_WORKFLOW_RELS,
+            rg.MANIFEST_REL,
+            rg.STATUS_MD_REL,
+            rg.WINDOWS_REUSABLE_WORKFLOW_REL,
+            rg.SALESFORCE_PROMOTE_WORKFLOW_REL,
+            rg.RELEASE_TRAIN_WORKFLOW_REL,
+            "scripts/tests/test_check_release_gates.py",
+        )
+
+        for trigger_name in ("pull_request", "push"):
+            configured_paths = _parse_workflow_trigger_paths(workflow_text, trigger_name)
+            self.assertTrue(
+                configured_paths,
+                msg=(
+                    f"{rg.GATE0_WORKFLOW_REL} deve declarar `on.{trigger_name}.paths` "
+                    "cobrindo os workflows de release."
+                ),
+            )
+            for rel_path in required_paths:
+                with self.subTest(trigger=trigger_name, path=rel_path):
+                    self.assertIn(
+                        rel_path,
+                        configured_paths,
+                        msg=(
+                            f"{rg.GATE0_WORKFLOW_REL} (`on.{trigger_name}.paths`) deve incluir "
+                            f"`{rel_path}` para garantir execução pré-merge de "
+                            "`scripts/check_release_gates.py --check`."
+                        ),
+                    )
+
+        self.assertIn(
+            "scripts/check_release_gates.py --check",
+            workflow_text,
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve executar `scripts/check_release_gates.py --check`."
+            ),
+        )
+        self.assertIn(
+            "test_check_release_gates.py",
+            workflow_text.split("jobs:", 1)[-1],
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve executar a suíte `test_check_release_gates.py` "
+                "na etapa de testes unitários."
+            ),
+        )
+        self.assertNotIn(
+            "continue-on-error: true",
+            workflow_text,
+            msg=f"{rg.GATE0_WORKFLOW_REL} deve permanecer fail-closed (sem continue-on-error: true).",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -115,7 +115,7 @@ class ExecutionMode(Enum):
 
 
 class EpistemicCategory(Enum):
-    """Categoria epistêmica de saída de execução (RC-I11)."""
+    """Categoria epistêmica de saída de execução (RC-I01/RC-I02/RC-I11)."""
 
     PREDICTION = "PREDICTION"
     OBSERVATION = "OBSERVATION"

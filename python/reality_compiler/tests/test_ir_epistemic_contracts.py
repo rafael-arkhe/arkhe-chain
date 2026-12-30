@@ -1,6 +1,6 @@
 """Testes de consumidor e integração do núcleo Reality IR, Proveniência & Anti-Epistemic Laundering.
 
-Cobre os casos normativos ``RC-T001`` a ``RC-T006`` (positivos e negativos fail-closed)
+Cobre os casos normativos ``RC-T001``, ``RC-T002``, ``RC-T004``, ``RC-T005``, ``RC-T013`` e ``RC-T016`` (positivos e negativos fail-closed)
 dos subsistemas ``RC-M01``, ``RC-M02``, ``RC-M03``, ``RC-M04`` e ``RC-M06``.
 """
 
@@ -229,15 +229,23 @@ def test_rc_t002_synthetic_data_cannot_be_labeled_observation(
 
 
 # ---------------------------------------------------------------------------
-# RC-T003: ObservationGateway preserva imutabilidade e detecta adulteração
+# RC-T004 (RC-I04): Proveniência completa e imutabilidade no ObservationGateway
 # ---------------------------------------------------------------------------
 
 
-def test_rc_t003_observation_gateway_preserves_raw_immutability() -> None:
-    """Integridade de digest SHA-256 RFC 8785 e detecção fail-closed de adulteração pós-ingestão."""
+def test_rc_t004_provenance_completeness_and_observation_immutability() -> None:
+    """Rejeita proveniência ausente (source_id vazio) e detecta adulteração pós-ingestão fail-closed."""
     gateway = ObservationGateway()
     original_payload = {"z_temp": 300.0, "a_sensor": "pt100", "readings": [1, 2, 3]}
     observed_at = datetime(2026, 12, 29, 12, 30, 0, tzinfo=UTC)
+
+    # Negativo (fail-closed): proveniência (source_id) ausente ou em branco é rejeitada
+    with pytest.raises(ObservationIntegrityError, match="source_id"):
+        gateway.ingest(
+            source_id="   ",
+            payload=original_payload,
+            observed_at_utc=observed_at,
+        )
 
     record = gateway.ingest(
         source_id="lab-bench-01",
@@ -286,11 +294,11 @@ def test_rc_t003_observation_gateway_preserves_raw_immutability() -> None:
 
 
 # ---------------------------------------------------------------------------
-# RC-T004: Análise dimensional SI e propagação analítica de incerteza
+# RC-T005 (RC-I05): Preservação de incerteza e análise dimensional SI
 # ---------------------------------------------------------------------------
 
 
-def test_rc_t004_dimensional_analysis_and_uncertainty_propagation() -> None:
+def test_rc_t005_uncertainty_preservation_and_dimensional_analysis() -> None:
     """Soma de metro + segundo falha com DimensionalMismatchError; produto/razão/potência propagam dimensão e sigma."""
     engine = MeasurementEngine()
     cal = CalibrationMetadata(
@@ -367,11 +375,11 @@ def test_rc_t004_dimensional_analysis_and_uncertainty_propagation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# RC-T005: Isolamento de extensões ontológicas e validação SHACL-like
+# RC-T013 (RC-I13): Isolamento de extensões ontológicas e validação SHACL-like
 # ---------------------------------------------------------------------------
 
 
-def test_rc_t005_ontology_extension_isolation_and_shacl_validation() -> None:
+def test_rc_t013_domain_isolation_ontology_extension_and_shacl_validation() -> None:
     """Extensão não ativa, vazamento de símbolos entre extensões ou violação SHACL falham fail-closed."""
     registry = OntologyRegistry(load_defaults=True)
     validator = ShaclShapeValidator(registry)
@@ -458,11 +466,11 @@ def test_rc_t005_ontology_extension_isolation_and_shacl_validation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# RC-T006: Reality IR canônico (RFC 8785 JCS), PROV-DM e RO-Crate 1.3
+# RC-T016 (RC-I16): Metadados de reprodutibilidade — Reality IR JCS, PROV-DM e RO-Crate 1.3
 # ---------------------------------------------------------------------------
 
 
-def test_rc_t006_reality_ir_canonical_jcs_prov_dm_and_ro_crate_13() -> None:
+def test_rc_t016_reproducibility_metadata_jcs_prov_dm_and_ro_crate_13() -> None:
     """Canonicalização JCS determinística independente de ordem, exportação PROV-DM e manifesto RO-Crate 1.3."""
     gateway = ObservationGateway()
     parser = EpistemicParser()

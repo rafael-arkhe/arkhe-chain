@@ -1,14 +1,44 @@
 """Testes do QPE com ruído de frequência de plasma (DPDM)."""
 
+from typing import get_args
+
 import pytest
 
 from arkhe_rf import QISKIT_OK
 from arkhe_rf.qpe_estimator import (  # noqa: E402
+    SIMULATION_AUTHORITY,
+    ExecutionRegime,
     QPEResult,
     add_plasma_phase_noise,
     run_qpe,
     run_qpe_with_plasma_noise,
 )
+
+# ------------------------- contrato de interface --------------------------
+
+
+def test_qpe_contract_exposes_execution_regimes_and_result_keys():
+    assert get_args(ExecutionRegime) == ("ideal_statevector", "noisy_simulator", "qpu_hardware")
+    required_keys = QPEResult.__required_keys__
+    for key in (
+        "phi_estimated",
+        "k_decimal",
+        "confidence",
+        "counts",
+        "n_est",
+        "shots",
+        "seed",
+        "simulation_mode",
+        "execution_envelope",
+        "execution_regime",
+        "backend",
+        "authority",
+        "sdk_version",
+        "authority_eligible",
+        "quantum_execution_envelope",
+    ):
+        assert key in required_keys
+
 
 # ------------------------- modelo de ruído (numpy puro) -------------------
 
@@ -57,25 +87,134 @@ def test_plasma_noise_degrades_qpe_output():
     assert "plasma_noise" in noisy
     assert noisy["density_perturb"] == 10.0
     assert noisy["phi_estimated"] != pytest.approx(clean["phi_estimated"], abs=1e-12)
+    assert clean["simulation_mode"] == "ideal_statevector"
+    assert noisy["simulation_mode"] == "ideal_statevector"
+    assert clean["execution_regime"] == "local_aer_ideal"
+    assert noisy["execution_regime"] == "local_aer_ideal"
+    assert noisy["authority"] == SIMULATION_AUTHORITY
+    assert noisy["authority_eligible"] is False
 
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
-def test_qpe_non_dyadic_confidence_matches_empirical_shots():
-    r_030 = run_qpe(0.30, n_est=5, shots=1024, seed=42)
-    counts_030 = r_030["counts"]
-    expected_030 = max(counts_030.values()) / sum(counts_030.values())
-    assert len(counts_030) > 1
-    assert r_030["confidence"] == pytest.approx(expected_030, abs=1e-12)
-    assert r_030["confidence"] < 1.0
-    assert r_030["confidence"] == pytest.approx(0.5635, abs=0.05)
+@pytest.mark.parametrize(
+    ("phase", "expected_approx"),
+    [
+        (0.30, 0.5635),
+        (10.5 / 32, 0.418),
+    ],
+)
+def test_qpe_non_dyadic_confidence_matches_empirical_shots(phase: float, expected_approx: float):
+    r = run_qpe(phase, n_est=5, shots=1024, seed=42)
+    counts = r["counts"]
+    total_shots = sum(counts.values())
+    expected_conf = max(counts.values()) / total_shots
+    assert total_shots == 1024
+    assert len(counts) > 1
+    assert r["confidence"] == pytest.approx(expected_conf, abs=1e-12)
+    assert 0.0 < r["confidence"] < 0.9
+    assert r["confidence"] == pytest.approx(expected_approx, abs=0.05)
+    assert r["simulation_mode"] == "ideal_statevector"
+    assert r["execution_regime"] == "local_aer_ideal"
+    assert r["noise_model"] == "none"
+    assert r["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert r["authority"] == SIMULATION_AUTHORITY
+    assert r["authority_eligible"] is False
+    assert r["shots"] == 1024
+    assert r["seed"] == 42
 
-    r_half = run_qpe(10.5 / 32, n_est=5, shots=1024, seed=42)
-    counts_half = r_half["counts"]
-    expected_half = max(counts_half.values()) / sum(counts_half.values())
-    assert len(counts_half) > 1
-    assert r_half["confidence"] == pytest.approx(expected_half, abs=1e-12)
-    assert r_half["confidence"] < 1.0
-    assert r_half["confidence"] == pytest.approx(0.418, abs=0.05)
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_qpe_noisy_simulator_degrades_confidence_vs_ideal():
+    ideal = run_qpe_with_plasma_noise(
+        0.25,
+        n_est=5,
+        shots=2048,
+        density_perturb=0.0,
+        seed=42,
+        simulation_mode="ideal_statevector",
+    )
+    noisy_a = run_qpe_with_plasma_noise(
+        0.25,
+        n_est=5,
+        shots=2048,
+        density_perturb=0.0,
+        seed=42,
+        simulation_mode="noisy_simulator",
+    )
+    noisy_b = run_qpe_with_plasma_noise(
+        0.25,
+        n_est=5,
+        shots=2048,
+        density_perturb=0.0,
+        seed=42,
+        simulation_mode="noisy_simulator",
+    )
+
+    assert ideal["simulation_mode"] == "ideal_statevector"
+    assert ideal["execution_regime"] == "local_aer_ideal"
+    assert noisy_a["simulation_mode"] == "noisy_simulator"
+    assert noisy_a["execution_regime"] == "local_aer_noisy"
+    assert noisy_a["backend"] == "qiskit_aer.AerSimulator"
+    assert noisy_a["authority"] == SIMULATION_AUTHORITY
+    assert noisy_a["authority_eligible"] is False
+    assert noisy_a["quantum_execution_envelope"]["noise_model_applied"] is True
+    assert "noise_model" in noisy_a
+    assert noisy_a["confidence"] < ideal["confidence"]
+    assert noisy_a["counts"] == noisy_b["counts"]
+    assert noisy_a["confidence"] == pytest.approx(noisy_b["confidence"], abs=1e-12)
+
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_qpe_noisy_simulator_monotonic_confidence_drop():
+    levels = [
+        (0.001, 0.005, 0.01),
+        (0.01, 0.03, 0.05),
+        (0.05, 0.10, 0.15),
+    ]
+    confidences = [
+        run_qpe_with_plasma_noise(
+            0.25,
+            n_est=5,
+            shots=2048,
+            density_perturb=0.0,
+            seed=7,
+            simulation_mode="noisy_simulator",
+            depolarizing_1q=p1,
+            depolarizing_2q=p2,
+            readout_error=ro,
+        )["confidence"]
+        for p1, p2, ro in levels
+    ]
+    assert confidences[0] > confidences[1] > confidences[2]
+
+    with_plasma = run_qpe_with_plasma_noise(
+        0.25,
+        n_est=5,
+        shots=2048,
+        density_perturb=10.0,
+        seed=7,
+        simulation_mode="noisy_simulator",
+        depolarizing_1q=levels[0][0],
+        depolarizing_2q=levels[0][1],
+        readout_error=levels[0][2],
+    )
+    assert with_plasma["confidence"] < confidences[0]
+    assert with_plasma["simulation_mode"] == "noisy_simulator"
+    assert with_plasma["execution_regime"] == "local_aer_noisy"
+    assert with_plasma["density_perturb"] == 10.0
+    assert "plasma_noise" in with_plasma
+
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
+    with pytest.raises(NotImplementedError, match="qpu_hardware"):
+        run_qpe(0.25, n_est=4, shots=64, simulation_mode="qpu_hardware")
+
+    with pytest.raises(ValueError, match="simulation_mode inválido"):
+        run_qpe(0.25, n_est=4, shots=64, simulation_mode="invalid_mode")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="readout_error"):
+        run_qpe(0.25, n_est=4, shots=64, simulation_mode="noisy_simulator", readout_error=0.8)
 
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")

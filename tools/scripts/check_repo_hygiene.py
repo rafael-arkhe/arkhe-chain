@@ -33,7 +33,7 @@ import configparser
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -102,6 +102,68 @@ _UNSAFE_DESERIALIZATION_FAST_TOKENS: tuple[str, ...] = (
     "dill",
 )
 
+CANONICAL_LANGUAGE_INVENTORY: dict[str, tuple[str, frozenset[str]]] = {
+    "LANG-001": ("Rust", frozenset({".rs"})),
+    "LANG-002": ("Python", frozenset({".py", ".pyi"})),
+    "LANG-003": (
+        "TypeScript/JavaScript",
+        frozenset({".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"}),
+    ),
+    "LANG-004": ("Solidity", frozenset({".sol"})),
+    "LANG-005": ("Go", frozenset({".go"})),
+    "LANG-006": ("C/C++/CUDA/Arduino", frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".ino"})),
+    "LANG-007": ("Lean 4", frozenset({".lean"})),
+    "LANG-008": ("TLA+", frozenset({".tla"})),
+    "LANG-009": ("Shell/PowerShell/Batch", frozenset({".sh", ".ps1", ".bat"})),
+    "LANG-010": ("SQL", frozenset({".sql"})),
+    "LANG-011": ("C#", frozenset({".cs"})),
+    "LANG-012": ("Nix/IaC/Policy", frozenset({".nix", ".tf", ".hcl", ".rego"})),
+    "LANG-013": ("Web/Protobuf", frozenset({".html", ".css", ".proto"})),
+    "LANG-014": (
+        "Hardware/Quantum/Formal-DSL",
+        frozenset(
+            {".qasm", ".v", ".sv", ".vhd", ".cairo", ".pl", ".pro", ".prolog", ".scad", ".tcl"}
+        ),
+    ),
+    "LANG-015": (
+        "Integration/Domain-DSL",
+        frozenset({".cls", ".trigger", ".php", ".gd", ".shader", ".rhai", ".gradle", ".kts"}),
+    ),
+}
+
+CANONICAL_LANGUAGE_EXTENSIONS: frozenset[str] = frozenset(
+    ext for _, exts in CANONICAL_LANGUAGE_INVENTORY.values() for ext in exts
+)
+
+MONITORED_OUT_OF_INVENTORY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".ada",
+        ".clj",
+        ".cob",
+        ".cr",
+        ".dart",
+        ".erl",
+        ".ex",
+        ".exs",
+        ".f90",
+        ".fs",
+        ".groovy",
+        ".hs",
+        ".java",
+        ".jl",
+        ".kt",
+        ".lua",
+        ".ml",
+        ".nim",
+        ".pas",
+        ".rb",
+        ".scala",
+        ".swift",
+        ".vb",
+        ".zig",
+    }
+)
+
 
 def list_tracked_files(root: Path) -> list[str]:
     """Return sorted repository-relative paths of all git-tracked files."""
@@ -116,14 +178,15 @@ def list_tracked_files(root: Path) -> list[str]:
 
 def load_allowlist(
     allowlist_path: Path | None,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-    """Load (zero_byte, forbidden_dir, forbidden_artifact, unsafe_pickle) allowlists."""
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Load (zero_byte, forbidden_dir, forbidden_artifact, unsafe_pickle, lang_inventory) allowlists."""
     zero_byte: set[str] = set()
     forbidden_dir: set[str] = set()
     forbidden_artifact: set[str] = set()
     unsafe_pickle: set[str] = set()
+    lang_inventory: set[str] = set()
     if allowlist_path is None or not allowlist_path.is_file():
-        return frozenset(), frozenset(), frozenset(), frozenset()
+        return frozenset(), frozenset(), frozenset(), frozenset(), frozenset()
 
     for raw_line in allowlist_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -137,6 +200,8 @@ def load_allowlist(
             forbidden_artifact.add(line.removeprefix("forbidden-artifact:").strip())
         elif line.startswith("unsafe-pickle:"):
             unsafe_pickle.add(line.removeprefix("unsafe-pickle:").strip())
+        elif line.startswith("lang-inventory:"):
+            lang_inventory.add(line.removeprefix("lang-inventory:").strip())
         else:
             zero_byte.add(line)
 
@@ -145,7 +210,133 @@ def load_allowlist(
         frozenset(forbidden_dir),
         frozenset(forbidden_artifact),
         frozenset(unsafe_pickle),
+        frozenset(lang_inventory),
     )
+
+
+def _sibling_posix_path(rel: str, sibling_name: str) -> str:
+    parent = PurePosixPath(rel).parent
+    return sibling_name if str(parent) == "." else str(parent / sibling_name)
+
+
+def go_mod_has_external_requires(go_mod_path: Path) -> bool:
+    """Return True if a go.mod file declares at least one external require entry."""
+    try:
+        lines = go_mod_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return True
+
+    in_require_block = False
+    for raw_line in lines:
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_require_block:
+            if line == ")":
+                in_require_block = False
+                continue
+            if line.endswith(")"):
+                in_require_block = False
+                line = line[:-1].strip()
+                if not line:
+                    continue
+            return True
+        if line == "require (" or (line.startswith("require") and "(" in line):
+            after_paren = line.split("(", 1)[1].strip()
+            if ")" in after_paren:
+                inner = after_paren.split(")", 1)[0].strip()
+                if inner:
+                    return True
+            else:
+                in_require_block = True
+                if after_paren:
+                    return True
+        elif line.startswith(("require ", "require\t")):
+            rest = line[len("require") :].strip()
+            if rest:
+                return True
+    return False
+
+
+def _is_stdlib_only_go_sum(root: Path, rel: str, tracked_set: frozenset[str]) -> bool:
+    """Return True if ``rel`` is a tracked ``go.sum`` adjacent to a stdlib-only ``go.mod``."""
+    if PurePosixPath(rel).name != "go.sum":
+        return False
+    sibling_mod = _sibling_posix_path(rel, "go.mod")
+    if sibling_mod not in tracked_set:
+        return False
+    go_mod_path = root / sibling_mod
+    if not go_mod_path.is_file():
+        return False
+    return not go_mod_has_external_requires(go_mod_path)
+
+
+def find_missing_go_sums(root: Path, files: list[str]) -> list[tuple[str, str]]:
+    """Return ``(go_mod_rel, reason)`` for every tracked ``go.mod`` lacking a valid sibling ``go.sum``."""
+    tracked_set = frozenset(files)
+    violations: list[tuple[str, str]] = []
+    for rel in files:
+        if PurePosixPath(rel).name != "go.mod":
+            continue
+        sibling_sum = _sibling_posix_path(rel, "go.sum")
+        if sibling_sum not in tracked_set:
+            violations.append(
+                (rel, f"FAIL_CLOSED: go.mod sem go.sum adjacente rastreado ({sibling_sum})")
+            )
+            continue
+        go_sum_path = root / sibling_sum
+        if not go_sum_path.is_file():
+            violations.append(
+                (rel, f"FAIL_CLOSED: go.sum adjacente ausente em disco ({sibling_sum})")
+            )
+            continue
+        go_mod_path = root / rel
+        if go_mod_has_external_requires(go_mod_path):
+            try:
+                content = go_sum_path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                content = ""
+            if not content:
+                violations.append(
+                    (
+                        rel,
+                        f"FAIL_CLOSED: go.sum vazio para go.mod com dependências externas ({sibling_sum})",
+                    )
+                )
+    return violations
+
+
+def find_polyglot_inventory_drift(
+    files: list[str],
+    allowlist: frozenset[str] = frozenset(),
+) -> list[tuple[str, str]]:
+    """Return ``(rel_path, reason)`` for tracked files outside LANG-001..015 or stale allowlist entries."""
+    tracked_set = frozenset(files)
+    violations: list[tuple[str, str]] = []
+    for rel in files:
+        ext = PurePosixPath(rel).suffix.lower()
+        if (
+            ext in MONITORED_OUT_OF_INVENTORY_EXTENSIONS
+            and ext not in CANONICAL_LANGUAGE_EXTENSIONS
+            and rel not in allowlist
+        ):
+            violations.append(
+                (
+                    rel,
+                    f"FAIL_CLOSED: extensão {ext!r} fora do inventário canônico LANG-001..015 "
+                    f"(reconcilie em {DEFAULT_ALLOWLIST_FILE} com `lang-inventory:{rel}` ou remova o desvio)",
+                )
+            )
+    for entry in sorted(allowlist):
+        if entry not in tracked_set:
+            violations.append(
+                (
+                    entry,
+                    "FAIL_CLOSED: entrada `lang-inventory:` obsoleta em "
+                    f"{DEFAULT_ALLOWLIST_FILE} (arquivo não rastreado)",
+                )
+            )
+    return violations
 
 
 def find_zero_byte_files(
@@ -156,6 +347,7 @@ def find_zero_byte_files(
     """Return (offending_paths, allowlisted_paths) among tracked regular files."""
     offending: list[str] = []
     allowlisted: list[str] = []
+    tracked_set = frozenset(files)
 
     for rel in files:
         full = root / rel
@@ -166,7 +358,11 @@ def find_zero_byte_files(
         except OSError:
             continue
         if size == 0:
-            if Path(rel).name == "__init__.py" or rel in allowlist:
+            if (
+                Path(rel).name == "__init__.py"
+                or rel in allowlist
+                or _is_stdlib_only_go_sum(root, rel, tracked_set)
+            ):
                 allowlisted.append(rel)
             else:
                 offending.append(rel)
@@ -393,18 +589,28 @@ def check_repo(
     list[tuple[str, str]],
     list[str],
     list[tuple[str, int, str]],
+    list[tuple[str, str]],
+    list[tuple[str, str]],
     int,
     int,
 ]:
     """Run all hygiene checks and return violations plus scan counts."""
     files = list_tracked_files(root)
-    zero_allow, dir_allow, artifact_allow, unsafe_pickle_allow = load_allowlist(allowlist_file)
+    (
+        zero_allow,
+        dir_allow,
+        artifact_allow,
+        unsafe_pickle_allow,
+        lang_inventory_allow,
+    ) = load_allowlist(allowlist_file)
     zero_offending, zero_allowlisted = find_zero_byte_files(root, files, zero_allow)
     dir_offending = find_forbidden_dir_files(files, FORBIDDEN_TOP_LEVEL_DIRS, dir_allow)
     artifact_offending = find_forbidden_artifact_files(files, artifact_allow)
     invalid_submodules = find_invalid_gitmodules(root)
     orphaned_root_rust = find_orphaned_root_rust_files(root, files)
     unsafe_pickle_calls = find_unsafe_pickle_calls(root, files, unsafe_pickle_allow)
+    missing_go_sums = find_missing_go_sums(root, files)
+    polyglot_inventory_drift = find_polyglot_inventory_drift(files, lang_inventory_allow)
     return (
         zero_offending,
         dir_offending,
@@ -412,6 +618,8 @@ def check_repo(
         invalid_submodules,
         orphaned_root_rust,
         unsafe_pickle_calls,
+        missing_go_sums,
+        polyglot_inventory_drift,
         len(files),
         len(zero_allowlisted),
     )
@@ -448,6 +656,8 @@ def main(argv: list[str] | None = None) -> int:
         invalid_submodules,
         orphaned_root_rust,
         unsafe_pickle_calls,
+        missing_go_sums,
+        polyglot_inventory_drift,
         total_files,
         total_allowlisted,
     ) = check_repo(root, allowlist_path)
@@ -459,6 +669,8 @@ def main(argv: list[str] | None = None) -> int:
         and not invalid_submodules
         and not orphaned_root_rust
         and not unsafe_pickle_calls
+        and not missing_go_sums
+        and not polyglot_inventory_drift
     ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
@@ -532,6 +744,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {rel}:{lineno}: {rule}")
         if len(unsafe_pickle_calls) > 20:
             print(f"  ... and {len(unsafe_pickle_calls) - 20} more.")
+
+    if missing_go_sums:
+        print(
+            f"repo hygiene FAILED: found {len(missing_go_sums)} go.mod file(s) without valid go.sum:"
+        )
+        for rel, reason in missing_go_sums[:20]:
+            print(f"::error file={rel}::{reason}")
+            print(f"  - {rel}: {reason}")
+        if len(missing_go_sums) > 20:
+            print(f"  ... and {len(missing_go_sums) - 20} more.")
+
+    if polyglot_inventory_drift:
+        print(
+            f"repo hygiene FAILED: found {len(polyglot_inventory_drift)} polyglot inventory "
+            "drift violation(s) outside LANG-001..015:"
+        )
+        for rel, reason in polyglot_inventory_drift[:20]:
+            print(f"::error file={rel}::{reason}")
+            print(f"  - {rel}: {reason}")
+        if len(polyglot_inventory_drift) > 20:
+            print(f"  ... and {len(polyglot_inventory_drift) - 20} more.")
 
     return 1
 

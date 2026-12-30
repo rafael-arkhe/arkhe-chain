@@ -63,6 +63,7 @@ from .etl_pipeline import (
 )
 from .features import compute_spectrum, extract_features, feature_vector_size
 from .gps_sync import GPSSync, pps_next_second
+from .qpe_estimator import ExecutionRegime, QPEResult
 from .quantum_envelope import (
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     AerSimulatorAdapter,
@@ -122,6 +123,7 @@ __all__ = [
     "ELTContractError",
     "ELT_MANIFEST_SCHEMA_VERSION",
     "ETL_MANIFEST_SCHEMA_VERSION",
+    "ExecutionRegime",
     "FeatureDatasetManifest",
     "FeaturePipelineResult",
     "FeaturePipelineStage",
@@ -130,6 +132,7 @@ __all__ = [
     "IbmQuantumRuntimeAdapter",
     "IonosphericSaturationMonitor",
     "ParquetFeatureManifest",
+    "QPEResult",
     "QUANTUM_ENVELOPE_SCHEMA_VERSION",
     "QualityInvariant",
     "QuantumEnvelopeError",
