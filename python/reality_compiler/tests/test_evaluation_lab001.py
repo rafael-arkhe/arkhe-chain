@@ -1,6 +1,7 @@
-"""Testes de consumidor e integração para RC-M11, RC-M12, RC-I12..RC-I16, RC-AC21 e RC-LAB-001.
+"""Testes de consumidor e integração para RC-M11, RC-M12, RC-I03, RC-I08..RC-I10, RC-I12, RC-I15, RC-AC21 e RC-LAB-001.
 
-Cobre explicitamente os contratos RC-T012..RC-T016 com casos positivos e negativos fail-closed.
+Cobre explicitamente os contratos canônicos RC-T003, RC-T008, RC-T009, RC-T010, RC-T012 e RC-T015
+com casos positivos e negativos fail-closed.
 """
 
 from __future__ import annotations
@@ -38,6 +39,13 @@ from reality_compiler.evaluation_revision import (  # noqa: E402
     UnfalsifiableConsciousnessClaimError,
     run_rc_lab_001,
 )
+from reality_compiler.service_cli import (  # noqa: E402
+    EvidenceBundleInput,
+    ExternalReviewEvidence,
+    _validate_external_review_evidence,
+    evaluate_readiness,
+    export_gate_evidence,
+)
 
 
 def _sample_holdout_records() -> tuple[ObservationRecord, ...]:
@@ -48,12 +56,12 @@ def _sample_holdout_records() -> tuple[ObservationRecord, ...]:
     )
 
 
-def test_rc_t012_sealed_holdout_blocks_training_leakage_and_reuse() -> None:
-    """RC-T012: bloqueia leitura em fase de descoberta e reuso sem rotação de token."""
+def test_rc_t008_holdout_isolation_blocks_training_leakage_and_reuse() -> None:
+    """RC-T008 (RC-I08): bloqueia leitura em fase de descoberta e reuso sem rotação de token."""
     vault = SealedHoldoutVault(
         _sample_holdout_records(),
         audit_token="audit-token-1",
-        vault_id="vault-t012",
+        vault_id="vault-t008",
     )
 
     assert vault.phase == EvaluationPhase.TRAINING_OR_DISCOVERY
@@ -97,13 +105,72 @@ def test_rc_t012_sealed_holdout_blocks_training_leakage_and_reuse() -> None:
         vault.open_for_evaluation("audit-token-2")
 
 
-def test_rc_t013_negative_evidence_ledger_is_append_only_and_tamper_evident() -> None:
-    """RC-T013: cadeia SHA-256 preserva falsificações e adulteração dispara NegativeEvidenceTamperError."""
+def test_rc_t009_independent_verification_rejects_circular_review() -> None:
+    """RC-T009 (RC-I09): rejeita verificação circular (reviewer_id == generator_id) e assinatura/digest inválidos."""
+    valid_digest = hashlib.sha256(b"rc-t009-independent-artifact").hexdigest()
+
+    # Negativo 1 (fail-closed): verificação circular onde revisor == gerador é rejeitada
+    circular_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="agent-generator-01",
+        generator_id="agent-generator-01",
+        artifact_digest=valid_digest,
+        signature="ed25519:circular-sig",
+    )
+    ok_circ, reason_circ, digest_circ = _validate_external_review_evidence(circular_review)
+    assert ok_circ is False
+    assert digest_circ is None
+    assert reason_circ is not None and "circular" in reason_circ.lower() and "RC-I09" in reason_circ
+
+    bundle_circular = EvidenceBundleInput(external_independent_review=circular_review)
+    report_circular = evaluate_readiness(evidence=bundle_circular)
+    assert report_circular.verdict.value == "FREEZE_NOT_AUTHORIZED"
+    assert any("RC-I09" in reason for reason in report_circular.blocking_reasons)
+    exported_circular = export_gate_evidence(evidence=bundle_circular)
+    assert exported_circular["external_independent_review"]["status"] == "BLOCKED"
+
+    # Negativo 2 (fail-closed): revisão sem assinatura ou com digest inválido é rejeitada
+    unsigned_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="external-auditor-02",
+        generator_id="agent-generator-01",
+        artifact_digest=valid_digest,
+        signature="   ",
+    )
+    ok_unsigned, _, _ = _validate_external_review_evidence(unsigned_review)
+    assert ok_unsigned is False
+
+    bad_digest_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="external-auditor-02",
+        generator_id="agent-generator-01",
+        artifact_digest="not-a-sha256",
+        signature="ed25519:valid-sig",
+    )
+    ok_bad_digest, _, _ = _validate_external_review_evidence(bad_digest_review)
+    assert ok_bad_digest is False
+
+    # Positivo: revisor independente distinto do gerador, com digest SHA-256 e assinatura válidos
+    independent_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="external-auditor-02",
+        generator_id="agent-generator-01",
+        artifact_digest=valid_digest,
+        signature="ed25519:independent-verified-sig",
+    )
+    ok_ind, reason_ind, digest_ind = _validate_external_review_evidence(independent_review)
+    assert ok_ind is True
+    assert reason_ind is None
+    assert digest_ind == valid_digest
+
+
+def test_rc_t010_negative_evidence_preservation_append_only_and_tamper_evident() -> None:
+    """RC-T010 (RC-I10): cadeia SHA-256 preserva falsificações e adulteração dispara NegativeEvidenceTamperError."""
     ledger = NegativeEvidenceLedger()
     assert ledger.head_hash == GENESIS_HASH
     assert ledger.verify_integrity() == GENESIS_HASH
 
-    commitment_hash = hashlib.sha256(b"sealed-holdout-t013").hexdigest()
+    commitment_hash = hashlib.sha256(b"sealed-holdout-t010").hexdigest()
     e0 = ledger.append_falsification(
         hypothesis_id="hyp-linear-v1",
         theory_version=1,
@@ -150,8 +217,8 @@ def test_rc_t013_negative_evidence_ledger_is_append_only_and_tamper_evident() ->
         ledger.verify_integrity()
 
 
-def test_rc_t014_theory_revision_rd01_to_rd04_and_rc_lab_001_e2e() -> None:
-    """RC-T014: run_rc_lab_001 completa RD-01..RD-04, falsifica linear e valida quadrática de forma reproduzível."""
+def test_rc_t012_historical_reconstruction_theory_revision_rd01_to_rd04_and_rc_lab_001() -> None:
+    """RC-T012 (RC-I12): run_rc_lab_001 completa RD-01..RD-04, falsifica linear e valida quadrática de forma reproduzível."""
     report_a = run_rc_lab_001(seed=42)
     report_b = run_rc_lab_001(seed=42)
 
@@ -217,8 +284,8 @@ def test_rc_t014_theory_revision_rd01_to_rd04_and_rc_lab_001_e2e() -> None:
     assert len(engine.history) == 1
 
 
-def test_rc_t015_formal_software_proof_cannot_claim_empirical_validity() -> None:
-    """RC-T015: prova formal de software (Lean/WASM) nunca promove validade empírica (RC-I15/RC-AC21)."""
+def test_rc_t003_validation_separation_formal_proof_cannot_claim_empirical_validity() -> None:
+    """RC-T003 (RC-I03/RC-I15/RC-AC21): prova formal de software (Lean/WASM) nunca promove validade empírica."""
     ledger = NegativeEvidenceLedger()
     engine = TheoryRevisionEngine(ledger)
 
@@ -276,8 +343,8 @@ def test_rc_t015_formal_software_proof_cannot_claim_empirical_validity() -> None
     assert record.negative_evidence_hash is not None
 
 
-def test_rc_t016_consciousness_extension_enforces_falsifiable_tau_discipline() -> None:
-    """RC-T016: rejeita alegação fenomenal/Phi sem ablação e admite indicador funcional pré-registrado."""
+def test_rc_t015_scope_bounded_claims_consciousness_extension_tau_discipline() -> None:
+    """RC-T015 (RC-I15/RC-AC23): rejeita alegação fenomenal/Phi sem ablação e admite indicador funcional pré-registrado."""
     extension = ConsciousnessResearchExtension()
     prereg_sha = hashlib.sha256(b"ablation-protocol-v1").hexdigest()
 

@@ -1,7 +1,7 @@
 """Contratos e motor de avaliação independente, revisão de teorias e RC-LAB-001.
 
 Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
-Escopo: Onda 1 — PR 3/3 (`RC-M11`, `RC-M12`, `RC-I12..RC-I16`, `RC-AC21`, `RC-LAB-001`).
+Escopo: Onda 1 — PR 3/3 (`RC-M11`, `RC-M12`, `RC-I03`, `RC-I08`, `RC-I10`, `RC-I12`, `RC-I15`, `RC-AC21`, `RC-AC23`, `RC-LAB-001`).
 Módulo autocontido usando exclusivamente a biblioteca padrão do Python 3.11+.
 """
 
@@ -93,19 +93,19 @@ class RealityCompilerEvaluationError(Exception):
 
 
 class HoldoutLeakageError(RealityCompilerEvaluationError):
-    """Violação de isolamento ou exaustão/reuso indevido do conjunto de holdout (RC-I12)."""
+    """Violação de isolamento ou exaustão/reuso indevido do conjunto de holdout (RC-I08)."""
 
 
 class NegativeEvidenceTamperError(RealityCompilerEvaluationError):
-    """Violação de imutabilidade ou adulteração da cadeia hash no ledger negativo (RC-I13)."""
+    """Violação de imutabilidade ou adulteração da cadeia hash no ledger negativo (RC-I10)."""
 
 
 class EmpiricalConflationError(RealityCompilerEvaluationError):
-    """Tentativa inválida de promover validade empírica via prova formal de software (RC-I15/RC-AC21)."""
+    """Tentativa inválida de promover validade empírica via prova formal de software (RC-I03/RC-I15/RC-AC21)."""
 
 
 class UnfalsifiableConsciousnessClaimError(RealityCompilerEvaluationError):
-    """Alegação sobre consciência rejeitada por violar a disciplina epistêmica tau (RC-I16)."""
+    """Alegação sobre consciência rejeitada por violar a disciplina epistêmica tau (RC-I15/RC-AC23)."""
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +265,7 @@ class AblationProtocol:
 
 @dataclass(frozen=True)
 class ConsciousnessClaim:
-    """Alegação submetida à extensão de pesquisa em consciência (RC-I16)."""
+    """Alegação submetida à extensão de pesquisa em consciência (RC-I15/RC-AC23)."""
 
     claim_id: str
     statement: str
@@ -305,13 +305,13 @@ class RcLab001Report:
 
 
 # ---------------------------------------------------------------------------
-# Protocolos públicos (`RC-M11`, `RC-M12`, `RC-I16`)
+# Protocolos públicos (`RC-M11`, `RC-M12`, `RC-I08`, `RC-I10`, `RC-I12`, `RC-I15`)
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
 class HoldoutVaultProtocol(Protocol):
-    """Interface pública de cofre de holdout selado (RC-M11 / RC-I12)."""
+    """Interface pública de cofre de holdout selado (RC-M11 / RC-I08)."""
 
     @property
     def phase(self) -> EvaluationPhase: ...
@@ -335,7 +335,7 @@ class HoldoutVaultProtocol(Protocol):
 
 @runtime_checkable
 class NegativeEvidenceLedgerProtocol(Protocol):
-    """Interface pública de ledger append-only de evidências negativas (RC-M11 / RC-I13)."""
+    """Interface pública de ledger append-only de evidências negativas (RC-M11 / RC-I10)."""
 
     @property
     def entries(self) -> tuple[NegativeEvidenceEntry, ...]: ...
@@ -393,7 +393,7 @@ class TheoryRevisionEngineProtocol(Protocol):
 
 @runtime_checkable
 class ConsciousnessExtensionProtocol(Protocol):
-    """Interface pública da extensão de pesquisa em consciência sob disciplina tau (RC-I16)."""
+    """Interface pública da extensão de pesquisa em consciência sob disciplina tau (RC-I15/RC-AC23)."""
 
     def evaluate_claim(self, claim: ConsciousnessClaim) -> ConsciousnessAdmissibilityVerdict: ...
 
@@ -526,7 +526,7 @@ def _fit_quadratic_ols(records: Sequence[ObservationRecord]) -> tuple[float, flo
 
 
 # ---------------------------------------------------------------------------
-# Implementações concretas (`RC-M11`, `RC-M12`, `RC-I16`, `RC-LAB-001`)
+# Implementações concretas (`RC-M11`, `RC-M12`, `RC-I08`, `RC-I10`, `RC-I12`, `RC-I15`, `RC-LAB-001`)
 # ---------------------------------------------------------------------------
 
 
@@ -610,7 +610,7 @@ class SealedHoldoutVault:
         new_hash = _token_sha256(new_audit_token)
         if new_hash in self._consumed_token_hashes or new_hash == self._active_token_hash:
             raise HoldoutLeakageError(
-                "FAIL_CLOSED: rotação de token rejeitada por reutilização de token anterior (RC-I12)."
+                "FAIL_CLOSED: rotação de token rejeitada por reutilização de token anterior (RC-I08)."
             )
         self._active_token_hash = new_hash
         return new_hash
@@ -621,18 +621,18 @@ class SealedHoldoutVault:
         if self._phase != EvaluationPhase.INDEPENDENT_EVALUATION:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: leitura do holdout bloqueada na fase "
-                f"{self._phase.value} (permitida apenas em INDEPENDENT_EVALUATION, RC-I12)."
+                f"{self._phase.value} (permitida apenas em INDEPENDENT_EVALUATION, RC-I08)."
             )
 
         candidate_hash = _token_sha256(audit_token)
         if candidate_hash in self._consumed_token_hashes:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: token de auditoria já consumido; reavaliação múltipla sem "
-                "rotação de token bloqueada contra exaustão do holdout (RC-I12)."
+                "rotação de token bloqueada contra exaustão do holdout (RC-I08)."
             )
         if candidate_hash != self._active_token_hash:
             raise HoldoutLeakageError(
-                "FAIL_CLOSED: token de auditoria inválido para abertura do holdout selado (RC-I12)."
+                "FAIL_CLOSED: token de auditoria inválido para abertura do holdout selado (RC-I08)."
             )
 
         current_commitment = _canonical_sha256(
@@ -724,12 +724,12 @@ class NegativeEvidenceLedger:
             if entry.sequence != idx:
                 raise NegativeEvidenceTamperError(
                     "FAIL_CLOSED: violação de sequência no ledger negativo "
-                    f"(esperado={idx}, encontrado={entry.sequence}, RC-I13)."
+                    f"(esperado={idx}, encontrado={entry.sequence}, RC-I10)."
                 )
             if entry.prev_hash != expected_prev:
                 raise NegativeEvidenceTamperError(
                     "FAIL_CLOSED: quebra de encadeamento prev_hash no ledger negativo "
-                    f"na entrada {idx} (RC-I13)."
+                    f"na entrada {idx} (RC-I10)."
                 )
             expected_hash = _compute_negative_entry_hash(
                 sequence=entry.sequence,
@@ -743,25 +743,25 @@ class NegativeEvidenceLedger:
             if entry.entry_hash != expected_hash:
                 raise NegativeEvidenceTamperError(
                     "FAIL_CLOSED: adulteração de entry_hash detectada no ledger negativo "
-                    f"na entrada {idx} (RC-I13)."
+                    f"na entrada {idx} (RC-I10)."
                 )
             expected_prev = entry.entry_hash
         return expected_prev
 
     def delete(self, sequence: int) -> NoReturn:
         raise NegativeEvidenceTamperError(
-            f"FAIL_CLOSED: exclusão da entrada {sequence} proibida em ledger append-only (RC-I13)."
+            f"FAIL_CLOSED: exclusão da entrada {sequence} proibida em ledger append-only (RC-I10)."
         )
 
     def overwrite(self, sequence: int, entry: NegativeEvidenceEntry) -> NoReturn:
         raise NegativeEvidenceTamperError(
             f"FAIL_CLOSED: sobrescrita da entrada {sequence} ({entry.hypothesis_id}) "
-            "proibida em ledger append-only (RC-I13)."
+            "proibida em ledger append-only (RC-I10)."
         )
 
     def clear(self) -> NoReturn:
         raise NegativeEvidenceTamperError(
-            "FAIL_CLOSED: limpeza do ledger negativo proibida em estrutura append-only (RC-I13)."
+            "FAIL_CLOSED: limpeza do ledger negativo proibida em estrutura append-only (RC-I10)."
         )
 
     def __delitem__(self, index: int) -> NoReturn:
@@ -787,7 +787,7 @@ class TheoryRevisionEngine:
             "FAIL_CLOSED: prova formal de software "
             f"({hypothesis.software_formal_proof.value}) para '{hypothesis.hypothesis_id}' "
             "nunca pode promover validade empírica para VERIFIED_IN_SCOPE sem evidência "
-            "empírica independente em holdout selado (RC-I15/RC-AC21)."
+            "empírica independente em holdout selado (RC-I03/RC-I15/RC-AC21)."
         )
 
     def evaluate_and_revise(
@@ -808,12 +808,12 @@ class TheoryRevisionEngine:
                 "Limiar de falsificação deve ser maior ou igual ao limiar de verificação."
             )
 
-        # RC-I15 / RC-AC21: separação estrita entre prova formal de software e validade empírica.
+        # RC-I03 / RC-I15 / RC-AC21: separação estrita entre prova formal de software e validade empírica.
         if metrics is None:
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: ausência de métricas empíricas independentes de holdout; "
                 f"status formal de software ({hypothesis.software_formal_proof.value}) "
-                "não substitui validação empírica (RC-I15/RC-AC21)."
+                "não substitui validação empírica (RC-I03/RC-I15/RC-AC21)."
             )
         if (
             metrics.sample_count <= 0
@@ -822,7 +822,7 @@ class TheoryRevisionEngine:
         ):
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: métricas empíricas sem ancoragem válida em holdout selado "
-                "e token de auditoria (RC-I15/RC-AC21)."
+                "e token de auditoria (RC-I03/RC-I15/RC-AC21)."
             )
 
         if not math.isfinite(metrics.rmse) or metrics.rmse > falsification_rmse_threshold:
@@ -839,7 +839,7 @@ class TheoryRevisionEngine:
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: promoção forçada para VERIFIED_IN_SCOPE bloqueada; "
                 f"evidência independente classificou '{hypothesis.hypothesis_id}' como "
-                f"{status.value} (RMSE={metrics.rmse:.6f}, RC-I15/RC-AC21)."
+                f"{status.value} (RMSE={metrics.rmse:.6f}, RC-I03/RC-I15/RC-AC21)."
             )
 
         negative_evidence_hash: str | None = None
@@ -992,7 +992,7 @@ class ConsciousnessResearchExtension:
     def evaluate_claim(self, claim: ConsciousnessClaim) -> ConsciousnessAdmissibilityVerdict:
         if not claim.claim_id.strip() or not claim.statement.strip():
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: alegação vazia ou sem identificador é inadmissível sob disciplina tau (RC-I16)."
+                "FAIL_CLOSED: alegação vazia ou sem identificador é inadmissível sob disciplina tau (RC-I15/RC-AC23)."
             )
 
         if claim.category in (
@@ -1002,7 +1002,7 @@ class ConsciousnessResearchExtension:
             raise UnfalsifiableConsciousnessClaimError(
                 "FAIL_CLOSED: categoria "
                 f"{claim.category.value} rejeitada; a disciplina tau admite apenas "
-                "previsões funcionais/comportamentais falsificáveis (RC-I16)."
+                "previsões funcionais/comportamentais falsificáveis (RC-I15/RC-AC23)."
             )
 
         for field_name, field_value in (
@@ -1013,44 +1013,44 @@ class ConsciousnessResearchExtension:
             if markers:
                 raise UnfalsifiableConsciousnessClaimError(
                     "FAIL_CLOSED: alegação fenomenal não falsificável detectada "
-                    f"em '{field_name}' ({', '.join(markers)}) sob disciplina epistêmica tau (RC-T015/RC-AC23)."
+                    f"em '{field_name}' ({', '.join(markers)}) sob disciplina epistêmica tau (RC-I15/RC-T015/RC-AC23)."
                 )
 
         if not claim.tau_observable:
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: alegação marcada como não observável em tau (tau_observable=False, RC-I16)."
+                "FAIL_CLOSED: alegação marcada como não observável em tau (tau_observable=False, RC-I15/RC-AC23)."
             )
 
         if not claim.functional_prediction.strip():
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: alegação funcional exige previsão comportamental explícita e testável (RC-I16)."
+                "FAIL_CLOSED: alegação funcional exige previsão comportamental explícita e testável (RC-I15/RC-AC23)."
             )
 
         protocol = claim.ablation_protocol
         if protocol is None:
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: protocolo de ablação pré-registrado ausente (RC-I16)."
+                "FAIL_CLOSED: protocolo de ablação pré-registrado ausente (RC-I15/RC-AC23)."
             )
 
         if not protocol.protocol_id.strip():
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: protocolo de ablação sem identificador protocol_id (RC-I16)."
+                "FAIL_CLOSED: protocolo de ablação sem identificador protocol_id (RC-I15/RC-AC23)."
             )
         if not _is_valid_sha256_hex(protocol.preregistration_sha256):
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: preregistration_sha256 inválido no protocolo de ablação (RC-I16)."
+                "FAIL_CLOSED: preregistration_sha256 inválido no protocolo de ablação (RC-I15/RC-AC23)."
             )
         if not protocol.null_hypothesis.strip():
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: protocolo de ablação sem hipótese nula falsificável (RC-I16)."
+                "FAIL_CLOSED: protocolo de ablação sem hipótese nula falsificável (RC-I15/RC-AC23)."
             )
         if not protocol.operational_metric.strip() or not protocol.perturbation_target.strip():
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: protocolo de ablação exige métrica operacional e alvo de perturbação (RC-I16)."
+                "FAIL_CLOSED: protocolo de ablação exige métrica operacional e alvo de perturbação (RC-I15/RC-AC23)."
             )
         if not math.isfinite(protocol.min_effect_size) or protocol.min_effect_size <= 0.0:
             raise UnfalsifiableConsciousnessClaimError(
-                "FAIL_CLOSED: min_effect_size do protocolo de ablação deve ser finito e > 0 (RC-I16)."
+                "FAIL_CLOSED: min_effect_size do protocolo de ablação deve ser finito e > 0 (RC-I15/RC-AC23)."
             )
 
         return ConsciousnessAdmissibilityVerdict(

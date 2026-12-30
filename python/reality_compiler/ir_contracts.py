@@ -777,7 +777,7 @@ def sha256_jcs_digest(value: Any) -> str:
 
 @dataclass(frozen=True)
 class RawObservationRecord:
-    """Registro bruto e imutável ingerido pelo ObservationGateway (RC-M01, RC-I03)."""
+    """Registro bruto e imutável ingerido pelo ObservationGateway (RC-M01, RC-I04)."""
 
     observation_id: str
     source_id: str
@@ -789,7 +789,7 @@ class RawObservationRecord:
 
 @dataclass(frozen=True)
 class DimensionVector:
-    """Vetor das 7 dimensões base do SI (RC-M02, RC-I04).
+    """Vetor das 7 dimensões base do SI (RC-M02, RC-I05).
 
     Expoentes exatos em ``Fraction`` para:
     massa (kg), comprimento (m), tempo (s), corrente (A),
@@ -1522,7 +1522,7 @@ class RealityIRGraphProtocol(Protocol):
 
 
 class ObservationGateway:
-    """Gateway imutável de ingestão de observações brutas (RC-M01, RC-I03)."""
+    """Gateway imutável de ingestão de observações brutas (RC-M01, RC-I04)."""
 
     def __init__(self) -> None:
         self._records: dict[str, RawObservationRecord] = {}
@@ -1623,7 +1623,7 @@ class ObservationGateway:
 
 
 class MeasurementEngine:
-    """Motor de análise dimensional SI e propagação de incerteza em primeira ordem (RC-M02, RC-I04)."""
+    """Motor de análise dimensional SI e propagação de incerteza em primeira ordem (RC-M02, RC-I05)."""
 
     def add(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity:
         """Soma duas grandezas verificando igualdade dimensional."""
@@ -1947,7 +1947,7 @@ def _default_extension_catalog() -> tuple[
 
 
 class OntologyRegistry:
-    """Registro de extensões ontológicas isoladas e seus shapes SHACL-like (RC-M04, RC-I05)."""
+    """Registro de extensões ontológicas isoladas e seus shapes SHACL-like (RC-M04, RC-I13)."""
 
     def __init__(self, *, load_defaults: bool = True) -> None:
         self._symbols_by_extension: dict[RealityExtension, set[str]] = {}
@@ -2034,7 +2034,7 @@ def _matches_expected_type(value: Any, expected_type: str) -> bool:
 
 
 class ShaclShapeValidator:
-    """Validador estrutural SHACL-like com isolamento estrito de extensões (RC-M04, RC-I05)."""
+    """Validador estrutural SHACL-like com isolamento estrito de extensões (RC-M04, RC-I13)."""
 
     def __init__(self, registry: OntologyRegistry) -> None:
         self._registry = registry
@@ -2161,7 +2161,7 @@ class ShaclShapeValidator:
 
 @dataclass(frozen=True)
 class RealityIRGraph:
-    """Grafo tipado Reality IR com canonicalização RFC 8785 JCS, PROV-DM e RO-Crate 1.3 (RC-M06, RC-I06)."""
+    """Grafo tipado Reality IR com canonicalização RFC 8785 JCS, PROV-DM e RO-Crate 1.3 (RC-M06, RC-I04, RC-I16)."""
 
     graph_id: str
     active_extensions: frozenset[RealityExtension]

@@ -1576,33 +1576,33 @@ class Wave1DynamicBackend:
 
         if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'hypothesis_id' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'hypothesis_id' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(statement, str) or not statement.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'statement' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'statement' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(predicted_observable, str) or not predicted_observable.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'predicted_observable' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'predicted_observable' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(criteria, list) or len(criteria) == 0:
             raise EpistemicRejectionError(
                 f"FAIL_CLOSED: hipótese '{hypothesis_id}' rejeitada por ausência de "
-                "falsification_criteria não vazio (RC-I08).",
+                "falsification_criteria não vazio (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
-                details={"hypothesis_id": hypothesis_id, "invariant": "RC-I08"},
+                details={"hypothesis_id": hypothesis_id, "invariant": "RC-I07"},
             )
         normalized_criteria: list[str] = []
         for item in criteria:
             if not isinstance(item, str) or not item.strip():
                 raise EpistemicRejectionError(
-                    f"FAIL_CLOSED: critério de falsificação vazio em '{hypothesis_id}' (RC-I08).",
+                    f"FAIL_CLOSED: critério de falsificação vazio em '{hypothesis_id}' (RC-I07).",
                     error_code="NON_FALSIFIABLE_HYPOTHESIS",
-                    details={"hypothesis_id": hypothesis_id, "invariant": "RC-I08"},
+                    details={"hypothesis_id": hypothesis_id, "invariant": "RC-I07"},
                 )
             normalized_criteria.append(item.strip())
 
@@ -2402,7 +2402,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_hyp = subparsers.add_parser(
         "validate-hypothesis",
-        help="Valida critérios explícitos de falsificabilidade (RC-I08).",
+        help="Valida critérios explícitos de falsificabilidade (RC-I07).",
     )
     p_hyp.add_argument(
         "--payload",

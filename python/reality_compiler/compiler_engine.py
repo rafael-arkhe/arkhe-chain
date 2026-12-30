@@ -2,11 +2,11 @@
 
 Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
 Módulos cobertos:
-- RC-M05 (RC-I08): HypothesisGenerator & HypothesisSpec
-- RC-M07 (RC-I07): CausalGraph, CausalQueryKind & CausalAnalyzer
-- RC-M08 (RC-I09): SymbolicModelDiscovery & PySRAdapter
-- RC-M09 (RC-I10): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
-- RC-M10 (RC-I11, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
+- RC-M05 (RC-I07): HypothesisGenerator & HypothesisSpec
+- RC-M07 (RC-I03, RC-I15, RC-AC07): CausalGraph, CausalQueryKind & CausalAnalyzer
+- RC-M08 (RC-I06, RC-I07, RC-I14): SymbolicModelDiscovery & PySRAdapter
+- RC-M09 (RC-I06, RC-I14, RC-I16): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
+- RC-M10 (RC-I11, RC-I16, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
 """
 
 from __future__ import annotations
@@ -37,19 +37,19 @@ class RealityCompilerError(Exception):
 
 
 class NonFalsifiableHypothesisError(RealityCompilerError):
-    """Lançada quando uma hipótese não declara critérios explícitos de falsificação (RC-I08)."""
+    """Lançada quando uma hipótese não declara critérios explícitos de falsificação (RC-I07)."""
 
 
 class CausalCycleError(RealityCompilerError):
-    """Lançada quando um grafo causal contém ciclos ou auto-laços (RC-I07)."""
+    """Lançada quando um grafo causal contém ciclos ou auto-laços (RC-M07/RC-AC07)."""
 
 
 class CausalConflationError(RealityCompilerError):
-    """Lançada ao tratar P(Y|X) sob confundidor aberto como P(Y|do(X)) (RC-I07)."""
+    """Lançada ao tratar P(Y|X) sob confundidor aberto como P(Y|do(X)) (RC-M07/RC-AC07)."""
 
 
 class CompilationVerificationError(RealityCompilerError):
-    """Lançada quando um modelo falha na verificação estrutural ou VVUQ (RC-I10)."""
+    """Lançada quando um modelo falha na verificação estrutural ou VVUQ (RC-I06/RC-I14)."""
 
     def __init__(
         self,
@@ -71,7 +71,7 @@ class UnauthorizedPhysicalExecutionError(RealityCompilerError):
 
 
 class CausalQueryKind(Enum):
-    """Separação epistêmica entre consulta observacional e intervencionista (RC-I07)."""
+    """Separação epistêmica entre consulta observacional e intervencionista (RC-M07/RC-I01)."""
 
     OBSERVATIONAL = "OBSERVATIONAL"
     INTERVENTIONAL = "INTERVENTIONAL"
@@ -88,7 +88,7 @@ class CompilationTarget(Enum):
 
 
 class VVUQStatus(Enum):
-    """Estado de verificação, validação e quantificação de incerteza (RC-I10)."""
+    """Estado de verificação, validação e quantificação de incerteza (RC-I06/RC-I14)."""
 
     VERIFIED_IN_SCOPE = "VERIFIED_IN_SCOPE"
     FAILED = "FAILED"
@@ -103,7 +103,7 @@ class ExecutionMode(Enum):
 
 
 class EpistemicCategory(Enum):
-    """Categoria epistêmica de saída de execução (RC-I11)."""
+    """Categoria epistêmica de saída de execução (RC-I01/RC-I02/RC-I11)."""
 
     PREDICTION = "PREDICTION"
     OBSERVATION = "OBSERVATION"
@@ -298,13 +298,13 @@ class HypothesisSpec:
         if not self.falsification_criteria:
             raise NonFalsifiableHypothesisError(
                 f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
-                "falsification_criteria explícito e não vazio é obrigatório (RC-I08)."
+                "falsification_criteria explícito e não vazio é obrigatório (RC-I07)."
             )
         for criterion in self.falsification_criteria:
             if not isinstance(criterion, str) or not criterion.strip():
                 raise NonFalsifiableHypothesisError(
                     f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
-                    "critério de falsificação vazio não é permitido (RC-I08)."
+                    "critério de falsificação vazio não é permitido (RC-I07)."
                 )
         for var_name, low, high in self.domain_bounds:
             if not var_name.strip() or not math.isfinite(low) or not math.isfinite(high):
@@ -365,7 +365,7 @@ class CausalGraph:
 
         if visited != len(self.nodes):
             raise CausalCycleError(
-                "Ciclo detectado no grafo causal: apenas DAGs acíclicos são aceitos (RC-I07)."
+                "Ciclo detectado no grafo causal: apenas DAGs acíclicos são aceitos (RC-M07/RC-AC07)."
             )
 
     def parents(self, node: str) -> frozenset[str]:
@@ -634,7 +634,7 @@ class ExecutionEngineProtocol(Protocol):
 
 
 # =============================================================================
-# RC-M05: Hypothesis Generator (RC-I08)
+# RC-M05: Hypothesis Generator (RC-I07)
 # =============================================================================
 
 
@@ -651,7 +651,7 @@ class HypothesisGenerator:
             not c.strip() for c in spec.falsification_criteria
         ):
             raise NonFalsifiableHypothesisError(
-                f"Hipótese '{spec.hypothesis_id}' sem falsification_criteria válido (RC-I08)."
+                f"Hipótese '{spec.hypothesis_id}' sem falsification_criteria válido (RC-I07)."
             )
         if spec.hypothesis_id in self._hypotheses:
             raise NonFalsifiableHypothesisError(
@@ -749,7 +749,7 @@ class HypothesisGenerator:
 
 
 # =============================================================================
-# RC-M07: Semantic & Causal Analyzer (RC-I07)
+# RC-M07: Semantic & Causal Analyzer (RC-I03, RC-I15, RC-AC07)
 # =============================================================================
 
 
@@ -961,7 +961,7 @@ class CausalAnalyzer:
 
 
 # =============================================================================
-# RC-M08: Model Discovery & Optimization (RC-I09)
+# RC-M08: Model Discovery & Optimization (RC-I06, RC-I07, RC-I14)
 # =============================================================================
 
 
@@ -1268,7 +1268,7 @@ class SymbolicModelDiscovery:
 
 
 # =============================================================================
-# RC-M09: Verified Compilation Engine (RC-I10)
+# RC-M09: Verified Compilation Engine (RC-I06, RC-I14, RC-I16)
 # =============================================================================
 
 

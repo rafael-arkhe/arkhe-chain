@@ -1,11 +1,11 @@
-"""Testes de consumidor e integração do Reality Compiler (RC-T007..RC-T011).
+"""Testes de consumidor e integração do Reality Compiler (RC-T006, RC-T007, RC-T011, RC-T014..RC-T016).
 
 Cobre os contratos fail-closed de:
-- RC-M05 (RC-I08): HypothesisGenerator & HypothesisSpec
-- RC-M07 (RC-I07): CausalGraph, CausalQueryKind & CausalAnalyzer
-- RC-M08 (RC-I09): SymbolicModelDiscovery & PySRAdapter
-- RC-M09 (RC-I10): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
-- RC-M10 (RC-I11, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
+- RC-M05 (RC-I07): HypothesisGenerator & HypothesisSpec
+- RC-M07 (RC-I03, RC-I15, RC-AC07): CausalGraph, CausalQueryKind & CausalAnalyzer
+- RC-M08 (RC-I06, RC-I07, RC-I14): SymbolicModelDiscovery & PySRAdapter
+- RC-M09 (RC-I06, RC-I14, RC-I16): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
+- RC-M10 (RC-I11, RC-I16, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
 """
 
 from __future__ import annotations
@@ -41,11 +41,11 @@ from python.reality_compiler.compiler_engine import (
 )
 
 # =============================================================================
-# RC-T007: Causal Analyzer — Separação P(Y|X) vs P(Y|do(X)) e Critério Backdoor
+# RC-M07 (RC-AC07): Causal Analyzer — Separação P(Y|X) vs P(Y|do(X)) e Critério Backdoor
 # =============================================================================
 
 
-def test_rc_t007_causal_analyzer_separates_observational_and_interventional() -> None:
+def test_rc_m07_causal_analyzer_separates_observational_and_interventional() -> None:
     """Confundidor aberto bloqueia P(Y|do(X)), mas aceita com ajuste backdoor válido."""
     # Grafo com confundidor clássico Z -> X, Z -> Y e efeito causal X -> Y
     graph = CausalGraph(
@@ -87,7 +87,7 @@ def test_rc_t007_causal_analyzer_separates_observational_and_interventional() ->
     assert analyzer.find_minimal_backdoor_sets(graph, "X", "Y") == (frozenset({"Z"}),)
 
 
-def test_rc_t007_causal_graph_rejects_cycles_and_post_treatment_adjustment() -> None:
+def test_rc_m07_causal_graph_rejects_cycles_and_post_treatment_adjustment() -> None:
     """Rejeita ciclos em DAG e bloqueia ajuste por descendentes de X ou colisores."""
     with pytest.raises(CausalCycleError):
         CausalGraph(
@@ -114,11 +114,11 @@ def test_rc_t007_causal_graph_rejects_cycles_and_post_treatment_adjustment() -> 
 
 
 # =============================================================================
-# RC-T008: Hypothesis Generator — Exigência Fail-Closed de Falsificabilidade
+# RC-T007 (RC-I07): Hypothesis Competition — Falsificabilidade e Hipóteses Concorrentes
 # =============================================================================
 
 
-def test_rc_t008_hypothesis_generator_requires_falsification_criteria() -> None:
+def test_rc_t007_hypothesis_competition_requires_falsification_criteria() -> None:
     """Rejeita hipótese sem critério de falsificação e registra hipóteses concorrentes."""
     generator = HypothesisGenerator()
 
@@ -178,11 +178,11 @@ def test_rc_t008_hypothesis_generator_requires_falsification_criteria() -> None:
 
 
 # =============================================================================
-# RC-T009: Symbolic Model Discovery — Fronteira de Pareto e Adaptador PySR
+# RC-T007 (RC-I07): Symbolic Model Discovery — Fronteira de Pareto e Concorrência
 # =============================================================================
 
 
-def test_rc_t009_symbolic_discovery_pareto_frontier() -> None:
+def test_rc_t007_hypothesis_competition_symbolic_discovery_pareto_frontier() -> None:
     """Recupera lei simbólica exata y = 2.0 * x**2 + 1.0 na fronteira de Pareto."""
     dataset = [(float(x), 2.0 * (float(x) ** 2) + 1.0) for x in (-3, -2, -1, 0, 1, 2, 3, 4)]
     adapter = PySRAdapter(prefer_pysr=False)
@@ -218,11 +218,11 @@ def test_rc_t009_symbolic_discovery_pareto_frontier() -> None:
 
 
 # =============================================================================
-# RC-T010: Verified Compiler — Recibos, VVUQ e Targets Estruturalmente Válidos
+# RC-T006 (RC-I06): Verified Compiler — Preservação Semântica, VVUQ e Targets
 # =============================================================================
 
 
-def test_rc_t010_verified_compiler_receipts_vvuq_and_targets() -> None:
+def test_rc_t006_semantic_preservation_verified_compiler_vvuq_and_targets() -> None:
     """Gera artefatos válidos FMI 3.0.2, SED-ML, Modelica, OpenQASM 3 e QIR com VVUQ."""
     compiler = VerifiedCompiler()
     spec = ModelSpec(
@@ -422,3 +422,182 @@ def test_rc_t011_execution_engine_separates_simulation_and_fail_closed_physical_
     assert physical.authorization_token_id == "tok-valid-01"
     assert physical.outputs == ((2.0, 8.98),)
     assert "sem arbitrar verdade científica" in physical.action_gate_role
+
+
+# =============================================================================
+# RC-T014 (RC-I14): Explicit Approximation — Aproximação Não Declarada Bloqueada
+# =============================================================================
+
+
+def test_rc_t014_explicit_approximation_blocks_undeclared_approximation() -> None:
+    """RC-T014: aproximaçāo numérica não declarada falha fail-closed; aproximação declarada é caracterizada."""
+    compiler = VerifiedCompiler()
+    # Amostras exatas de y = 2*x^2 + 1; modelo aproximado introduz desvio sistemático de +0.05
+    reference_samples = ((-2.0, 9.0), (0.0, 1.0), (2.0, 9.0), (3.0, 19.0))
+
+    # Negativo 1 (fail-closed): aproximação sem declarar erro/banda de incerteza é bloqueada
+    undeclared_approx_spec = ModelSpec(
+        model_id="mdl-approx-undeclared",
+        name="UndeclaredApprox",
+        expression="2.0 * x**2 + 1.05",
+        domain_min=-5.0,
+        domain_max=5.0,
+        reference_samples=reference_samples,
+        max_verification_error=1e-4,
+        min_validation_coverage=1.0,
+        uncertainty_band=0.0,
+    )
+    with pytest.raises(CompilationVerificationError) as exc_info:
+        compiler.compile(undeclared_approx_spec, CompilationTarget.FMI_3_0_2)
+    assert exc_info.value.vvuq_report is not None
+    assert exc_info.value.vvuq_report.status is VVUQStatus.FAILED
+    assert exc_info.value.vvuq_report.verification_error == pytest.approx(0.05, abs=1e-9)
+
+    # Negativo 2 (fail-closed): banda de incerteza negativa ou não finita é rejeitada
+    invalid_band_spec = ModelSpec(
+        model_id="mdl-approx-neg-band",
+        name="InvalidBandApprox",
+        expression="2.0 * x**2 + 1.05",
+        domain_min=-5.0,
+        domain_max=5.0,
+        uncertainty_band=-0.01,
+    )
+    with pytest.raises(CompilationVerificationError, match="uncertainty_band"):
+        compiler.compile(invalid_band_spec, CompilationTarget.MODELICA)
+
+    # Positivo: aproximação explicitamente declarada com tolerância e banda caracterizadas é aceita
+    declared_approx_spec = ModelSpec(
+        model_id="mdl-approx-declared",
+        name="DeclaredApprox",
+        expression="2.0 * x**2 + 1.05",
+        domain_min=-5.0,
+        domain_max=5.0,
+        reference_samples=reference_samples,
+        max_verification_error=0.1,
+        min_validation_coverage=1.0,
+        uncertainty_band=0.06,
+    )
+    compiled = compiler.compile(declared_approx_spec, CompilationTarget.FMI_3_0_2)
+    assert compiled.receipt.vvuq_report.status is VVUQStatus.VERIFIED_IN_SCOPE
+    assert compiled.receipt.vvuq_report.verification_error == pytest.approx(0.05, abs=1e-9)
+    assert compiled.receipt.vvuq_report.uncertainty_band == pytest.approx(0.06, abs=1e-12)
+
+
+# =============================================================================
+# RC-T015 (RC-I15): Scope-Bounded Claims — Afirmação Fora do Escopo Rejeitada
+# =============================================================================
+
+
+def test_rc_t015_scope_bounded_claims_rejects_out_of_scope_compilation() -> None:
+    """RC-T015: amostras fora do domínio declarado ou limites inválidos falham fail-closed."""
+    compiler = VerifiedCompiler()
+
+    # Negativo 1 (fail-closed): amostras de referência fora do domínio [0.0, 2.0] são rejeitadas
+    out_of_scope_spec = ModelSpec(
+        model_id="mdl-out-of-scope",
+        name="OutOfScopeModel",
+        expression="2.0 * x**2 + 1.0",
+        domain_min=0.0,
+        domain_max=2.0,
+        reference_samples=((5.0, 51.0), (10.0, 201.0)),
+        max_verification_error=1e-3,
+        min_validation_coverage=0.8,
+    )
+    with pytest.raises(CompilationVerificationError, match="fora de escopo") as exc_info:
+        compiler.compile(out_of_scope_spec, CompilationTarget.FMI_3_0_2)
+    assert exc_info.value.vvuq_report is not None
+    assert exc_info.value.vvuq_report.status is VVUQStatus.FAILED
+    assert exc_info.value.vvuq_report.validation_coverage == pytest.approx(0.0, abs=1e-12)
+
+    # Negativo 2 (fail-closed): domínio vazio/invertido é rejeitado
+    inverted_domain_spec = ModelSpec(
+        model_id="mdl-bad-domain",
+        name="InvertedDomainModel",
+        expression="x + 1.0",
+        domain_min=5.0,
+        domain_max=1.0,
+    )
+    with pytest.raises(CompilationVerificationError, match="domain_min"):
+        compiler.compile(inverted_domain_spec, CompilationTarget.MODELICA)
+
+    # Positivo: amostras dentro do escopo [0.0, 2.0] validam e registram os limites no relatório
+    in_scope_spec = ModelSpec(
+        model_id="mdl-in-scope",
+        name="InScopeModel",
+        expression="2.0 * x**2 + 1.0",
+        domain_min=0.0,
+        domain_max=2.0,
+        reference_samples=((0.0, 1.0), (1.0, 3.0), (2.0, 9.0)),
+        max_verification_error=1e-3,
+        min_validation_coverage=1.0,
+    )
+    compiled = compiler.compile(in_scope_spec, CompilationTarget.FMI_3_0_2)
+    assert compiled.receipt.vvuq_report.status is VVUQStatus.VERIFIED_IN_SCOPE
+    assert "[0.0, 2.0]" in compiled.receipt.vvuq_report.details
+
+
+# =============================================================================
+# RC-T016 (RC-I16): Reproducibility Metadata — Metadados de Execução Obrigatórios
+# =============================================================================
+
+
+def test_rc_t016_reproducibility_metadata_rejects_missing_execution_metadata() -> None:
+    """RC-T016: compilação/execução sem metadados obrigatórios falha fail-closed; execução válida emite recibo completo."""
+    compiler = VerifiedCompiler()
+    engine = ExecutionEngine(signing_secret="rc-t016-secret")
+
+    # Negativo 1 (fail-closed): model_id vazio bloqueia emissão de recibo de compilação
+    missing_id_spec = ModelSpec(
+        model_id="   ",
+        name="MissingIdModel",
+        expression="x + 1.0",
+    )
+    with pytest.raises(CompilationVerificationError, match="model_id"):
+        compiler.compile(missing_id_spec, CompilationTarget.FMI_3_0_2)
+
+    valid_spec = ModelSpec(
+        model_id="mdl-repro-016",
+        name="ReproducibleModel",
+        expression="2.0 * x + 1.0",
+        domain_min=0.0,
+        domain_max=10.0,
+    )
+
+    # Negativo 2 (fail-closed): execução sem entradas ou com valor não finito é rejeitada
+    with pytest.raises(ValueError, match="inputs"):
+        engine.execute(valid_spec, [], ExecutionMode.CLASSICAL_SIMULATION)
+    with pytest.raises(ValueError, match="não finitos"):
+        engine.execute(valid_spec, [float("nan")], ExecutionMode.CLASSICAL_SIMULATION)
+
+    # Negativo 3 (fail-closed): metadados de autorização física incompletos (approved_by vazio) são rejeitados
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    valid_ts = (fixed_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    incomplete_auth = ActionGateAuthorization(
+        token_id="tok-repro-01",
+        scope="lab:repro:01",
+        expires_at_utc=valid_ts,
+        signature_sha256="a" * 64,
+        approved_by="   ",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError, match="approved_by"):
+        engine.execute(
+            valid_spec,
+            [1.0],
+            ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+            authorization=incomplete_auth,
+            required_scope="lab:repro:01",
+            now_utc=fixed_now,
+        )
+
+    # Positivo: compilação e execução válidas emitem metadados completos e determinísticos
+    artifact_a = compiler.compile(valid_spec, CompilationTarget.MODELICA)
+    artifact_b = compiler.compile(valid_spec, CompilationTarget.MODELICA)
+    assert len(artifact_a.receipt.source_digest_sha256) == 64
+    assert len(artifact_a.receipt.artifact_digest_sha256) == 64
+    assert artifact_a.receipt.source_digest_sha256 == artifact_b.receipt.source_digest_sha256
+    assert artifact_a.receipt.artifact_digest_sha256 == artifact_b.receipt.artifact_digest_sha256
+    assert artifact_a.receipt.compiled_at_utc.endswith("Z")
+
+    sim_result = engine.execute(valid_spec, [1.0, 2.0], ExecutionMode.CLASSICAL_SIMULATION)
+    assert sim_result.execution_id.startswith("sim-")
+    assert sim_result.executed_at_utc.endswith("Z")
