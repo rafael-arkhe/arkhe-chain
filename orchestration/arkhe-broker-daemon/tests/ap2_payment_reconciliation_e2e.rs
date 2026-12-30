@@ -22,6 +22,11 @@ use arkhe_broker_daemon::{
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_state::Kind as StateKind;
+use arkhe_warden::{
+    AuthorityRole, CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeOrigin,
+    OutcomeReportRecord, RevokedGrantRecord, WardenClient, WardenError, WardenHaltState,
+};
+use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
@@ -34,6 +39,65 @@ use std::{
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct AllowAllTestWarden;
+
+#[async_trait]
+impl WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        Ok(GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset_with_authority(
+        &self,
+        _authority_role: AuthorityRole,
+        _reason: &str,
+    ) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _origin: OutcomeOrigin,
+        _detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+}
 
 struct NoopDriver;
 impl PreemptionDriver for NoopDriver {
@@ -359,7 +423,8 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
         unified.clone(),
         Arc::new(NoopDriver),
         kms_signer.clone(),
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
 
     // 1. Normal AP2 payment execution via BrokerDaemon produces KMS-signed broker & payment receipts.
     let op_ok = Digest32::blake3(b"op", b"ap2-pay-1");

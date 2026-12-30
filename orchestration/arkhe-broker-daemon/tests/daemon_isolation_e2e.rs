@@ -19,6 +19,10 @@ use arkhe_state::{
     atomic::Step, persist_checkpoint, resume_uncertain, CheckpointStatus, FencedCheckpoint,
     Kind as StateKind,
 };
+use arkhe_warden::{
+    AuthorityRole, CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeOrigin,
+    OutcomeReportRecord, RevokedGrantRecord, WardenClient, WardenError, WardenHaltState,
+};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde_json::json;
@@ -33,6 +37,65 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+
+struct AllowAllTestWarden;
+
+#[async_trait]
+impl WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        Ok(GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset_with_authority(
+        &self,
+        _authority_role: AuthorityRole,
+        _reason: &str,
+    ) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _origin: OutcomeOrigin,
+        _detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -245,7 +308,8 @@ async fn daemon_enforces_uid_isolation_gate_barrier_and_signs_receipt() {
         exec.clone(),
         driver.clone(),
         Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
     let outcome = daemon.process_one(now).await.unwrap();
     match outcome {
         ProcessOutcome::Succeeded {
@@ -397,14 +461,17 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
         Digest32([2u8; 32]),
     );
 
-    let daemon = Arc::new(BrokerDaemon::new(
-        cfg.clone(),
-        store.clone(),
-        ks.clone(),
-        exec.clone(),
-        driver.clone(),
-        Arc::new(InMemoryBrokerSigner::new(broker_signer)),
-    ));
+    let daemon = Arc::new(
+        BrokerDaemon::new(
+            cfg.clone(),
+            store.clone(),
+            ks.clone(),
+            exec.clone(),
+            driver.clone(),
+            Arc::new(InMemoryBrokerSigner::new(broker_signer)),
+        )
+        .with_warden(Arc::new(AllowAllTestWarden)),
+    );
 
     let daemon_task = {
         let d = daemon.clone();
@@ -1402,7 +1469,8 @@ async fn process_once_fails_closed_when_finish_loses_fencing_lease() {
         exec.clone(),
         driver.clone(),
         Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
     let err_ok = daemon
         .process_one(now)
         .await
@@ -1435,7 +1503,8 @@ async fn process_once_fails_closed_when_finish_loses_fencing_lease() {
         Arc::new(FailingExecutor),
         driver.clone(),
         Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
     let err_uncertain = failing_daemon
         .process_one(now)
         .await

@@ -816,3 +816,104 @@ async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40
     server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn broker_fails_closed_when_warden_absent_or_denied() {
+    let dir = temp_dir("absent-or-denied");
+    let now = 1_700_000_000_i64;
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[41u8; 32]);
+    let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
+        &[42u8; 32],
+    )));
+
+    // 1. Warden ausente (warden_socket = None e sem `.with_warden(...)`) -> falha fechado (0 efeitos).
+    let mut cfg_absent =
+        build_broker_config(&dir, &qual_signer, uid, now, dir.join("unused.sock"), 2_000);
+    cfg_absent.warden_socket = None;
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&cfg_absent.kill_switch_db_path, InitialKillSwitchMode::Open)
+            .unwrap(),
+    );
+    let executor = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let daemon_absent = BrokerDaemon::new(
+        cfg_absent,
+        store.clone(),
+        ks.clone(),
+        executor.clone(),
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer.clone(),
+    );
+
+    enqueue_job(&store, 50, "agent-prod", "publish", "prod-api");
+    let out_absent = daemon_absent.process_one(now).await.unwrap();
+    assert!(
+        matches!(out_absent, ProcessOutcome::BlockedByWarden { ref reason, .. } if reason.contains("FAIL_CLOSED") && reason.contains("not configured")),
+        "broker deve falhar fechado quando Warden está ausente: {out_absent:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    // 2. Warden real via IPC Unix negando W1 (W2 revoke_grant e W3 engage_halt) -> falha fechado (0 efeitos).
+    let warden_db = dir.join("warden-absent-or-denied.sqlite");
+    let warden_sock = dir.join("warden-absent-or-denied.sock");
+    let policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let warden_client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    let cfg_ipc = build_broker_config(&dir, &qual_signer, uid, now, warden_sock.clone(), 2_000);
+    let daemon_ipc = BrokerDaemon::new(
+        cfg_ipc,
+        store.clone(),
+        ks,
+        executor.clone(),
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer,
+    );
+
+    // 2a. W2: revoga concessão `publish` -> broker bloqueia com 0 efeitos.
+    let grant_id = canonical_grant_id("agent-prod", "publish", "prod-api");
+    warden_client
+        .revoke_grant(&grant_id, "agent-prod", "revogacao-w2-e2e")
+        .await
+        .unwrap();
+    enqueue_job(&store, 51, "agent-prod", "publish", "prod-api");
+    let out_revoked = daemon_ipc.process_one(now).await.unwrap();
+    assert!(
+        matches!(out_revoked, ProcessOutcome::BlockedByWarden { ref reason, .. } if reason.contains("GrantRevoked")),
+        "broker deve falhar fechado quando Warden nega W1 (GrantRevoked): {out_revoked:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    // 2b. W3: halt global -> bloqueia até concessão não revogada (`read`).
+    warden_client.engage_halt("halt-w3-e2e").await.unwrap();
+    enqueue_job(&store, 52, "agent-prod", "read", "prod-api");
+    let out_halted = daemon_ipc.process_one(now).await.unwrap();
+    assert!(
+        matches!(out_halted, ProcessOutcome::BlockedByWarden { ref reason, .. } if reason.contains("WardenHalted")),
+        "broker deve falhar fechado quando Warden está em halt: {out_halted:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    // 3. Após reset W4 por operador autorizado, concessão não revogada (`read`) executa normalmente.
+    warden_client.reset("reset-w4-e2e").await.unwrap();
+    enqueue_job(&store, 53, "agent-prod", "read", "prod-api");
+    let out_allowed = daemon_ipc.process_one(now).await.unwrap();
+    assert!(
+        matches!(out_allowed, ProcessOutcome::Succeeded { .. }),
+        "concessão válida deve executar após W1 Allow: {out_allowed:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

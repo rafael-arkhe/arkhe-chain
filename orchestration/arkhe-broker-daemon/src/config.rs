@@ -120,8 +120,9 @@ pub struct BrokerDaemonConfig {
     /// Host kernel isolation policy (Linux Landlock LSM or Firecracker microVM).
     #[serde(default)]
     pub host_isolation: Option<HostIsolationPolicy>,
-    /// Optional Unix domain socket path for the isolated `arkhe-warden` daemon (`W1–W4`).
-    /// When configured, every broker dispatch checks `W1` (`check_grant`) fail-closed over IPC.
+    /// Unix domain socket path for the isolated `arkhe-warden` daemon (`W1–W4`).
+    /// Every broker dispatch checks `W1` (`check_grant`) fail-closed over IPC; when absent
+    /// (and no `WardenClient` is attached via `BrokerDaemon::with_warden`), dispatch fails closed.
     #[serde(default)]
     pub warden_socket: Option<PathBuf>,
     /// IPC timeout in milliseconds for `arkhe-warden` calls (defaults to 1000ms).
