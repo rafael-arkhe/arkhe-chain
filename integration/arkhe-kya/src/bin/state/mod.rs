@@ -54,9 +54,8 @@ impl Guard {
         if bytes.len() > 1024 * 1024 {
             return Err("STATE_TOO_LARGE".into());
         }
-        let disk_value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes)
+        let disk: Disk = arkhe_kya_experimental::canonical::parse_strict_json_slice(&bytes)
             .map_err(|_| "STATE_INVALID")?;
-        let disk: Disk = serde_json::from_value(disk_value).map_err(|_| "STATE_INVALID")?;
         if disk.profile != PROFILE || disk.rows.len() > 4096 {
             return Err("STATE_INVALID".into());
         }

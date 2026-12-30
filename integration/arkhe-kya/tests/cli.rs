@@ -197,6 +197,12 @@ fn missing_corrupt_or_locked_state_fails_closed_without_implicit_reset() {
     )
     .unwrap();
     check("STATE_INVALID");
+    fs::write(
+        dir.join("state"),
+        "\u{FEFF}{\"profile\":\"arkhe-kya-local-hwm@1\",\"rows\":[]}",
+    )
+    .unwrap();
+    check("STATE_INVALID");
     let dup_policy = serde_json::to_string(&VerifierPolicy::default())
         .unwrap()
         .replacen(
