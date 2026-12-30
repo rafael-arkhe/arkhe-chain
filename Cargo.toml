@@ -227,7 +227,7 @@ arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
-async-nats = "0.40"
+async-nats = "0.53"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
