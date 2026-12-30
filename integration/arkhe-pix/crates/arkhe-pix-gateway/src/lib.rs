@@ -43,6 +43,12 @@ pub const DEFAULT_ATTESTATION_TTL_SECS: u64 = 900;
 /// Teto padrão de nonces ativos mantidos em memória na janela de anti-replay.
 pub const DEFAULT_MAX_SEEN_NONCES: usize = 65_536;
 
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    parse_strict_json_body(bytes)
+}
+
 #[derive(Debug, Error)]
 pub enum GatewayServerError {
     #[error("invalid gateway server configuration: {0}")]

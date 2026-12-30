@@ -263,11 +263,16 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
     ] {
         std::env::remove_var(key);
     }
-    assert!(build_router_from_env(TOKEN, ACTOR, None).unwrap().is_none());
+    let env_worm: Arc<dyn EvidenceReader> = Arc::new(WormGraph::new());
+    assert!(
+        build_router_from_env(TOKEN, ACTOR, None, Arc::clone(&env_worm))
+            .unwrap()
+            .is_none()
+    );
 
     // Partial configuration must fail closed.
     std::env::set_var("ARKHE_GOVERNED_ACTIVATION_DB", "/tmp/only-one.sqlite");
-    assert!(build_router_from_env(TOKEN, ACTOR, None).is_err());
+    assert!(build_router_from_env(TOKEN, ACTOR, None, env_worm).is_err());
     std::env::remove_var("ARKHE_GOVERNED_ACTIVATION_DB");
 
     // Full configuration mounts halted gateway with PgWormGraph mirror.
@@ -280,7 +285,7 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
     };
     let cfg = write_mount_files(dir.path(), &caps);
     let worm = Arc::new(WormGraph::new());
-    let (state, app) = build_mounted_router(&cfg, Some(worm.clone())).unwrap();
+    let (state, app) = build_mounted_router(&cfg, Some(worm.clone()), worm.clone()).unwrap();
 
     // 1. Starts fail-closed (kill switch engaged).
     assert!(state.is_kill_switch_engaged().unwrap());

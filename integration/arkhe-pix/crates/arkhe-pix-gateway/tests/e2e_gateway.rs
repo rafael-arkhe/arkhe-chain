@@ -1621,3 +1621,167 @@ fn gateway_rejects_duplicate_headers_trailing_bytes_duplicate_json_keys_and_nonc
 
     gw_thread.join().unwrap();
 }
+
+struct DuplexStream {
+    input: std::io::Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl DuplexStream {
+    fn new(input: Vec<u8>) -> Self {
+        Self {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        }
+    }
+
+    fn response_status_and_body(&self) -> (u16, String) {
+        let raw = String::from_utf8_lossy(&self.output);
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must contain header terminator");
+        let status_line = head.lines().next().expect("HTTP status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse()
+            .expect("numeric HTTP status code");
+        (status, body.to_owned())
+    }
+}
+
+impl Read for DuplexStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl Write for DuplexStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn gateway_handle_stream_rejects_malformed_request_line_and_evicts_expired_nonces() {
+    use arkhe_pix_bcb::{
+        compute_request_digest, HEADER_CLIENT_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE,
+        HEADER_TIMESTAMP,
+    };
+    use ed25519_dalek::Signer as EdSigner;
+
+    let now = 1_760_000_000u64;
+    let node_sk = EdSigningKey::from_bytes(&[0x51; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[0x52; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "hardened-node",
+        node_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let native_client = Arc::new(NativeBcbClient::new("https://psp.internal"));
+    let native_registry = Arc::new(NativeCertificateRegistry::default());
+
+    let gateway = PixGatewayServer::new(
+        PixGatewayConfig {
+            gateway_key_id: "gw-hardened".into(),
+            gateway_signing_key: gw_sk.clone(),
+            broker_key_id: "gw-hardened".into(),
+            broker_signing_key: gw_sk,
+            client_keys,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: 2,
+        },
+        native_client,
+        native_registry,
+    )
+    .unwrap();
+
+    let sign_req = |path: &str, ts: u64, nonce: &str, body: &[u8]| -> String {
+        let digest = compute_request_digest("POST", path, "hardened-node", ts, nonce, body);
+        let sig = node_sk.sign(&digest);
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    };
+
+    // 1. Tokens extras na request-line após a versão HTTP devem retornar HTTP 400.
+    let valid_body = br#"{"environment":"pix"}"#;
+    let sig_extra = sign_req("/v1/attestations", now, "nonce-extra-tok", valid_body);
+    let extra_token_wire = format!(
+        "POST /v1/attestations HTTP/1.1 EXTRA\r\n\
+         Host: pix-gateway.internal\r\n\
+         Content-Length: {len}\r\n\
+         {HEADER_CLIENT_KEY_ID}: hardened-node\r\n\
+         {HEADER_TIMESTAMP}: {now}\r\n\
+         {HEADER_NONCE}: nonce-extra-tok\r\n\
+         {HEADER_SIGNATURE}: {sig_extra}\r\n\
+         \r\n",
+        len = valid_body.len(),
+    );
+    let mut extra_tok_bytes = extra_token_wire.into_bytes();
+    extra_tok_bytes.extend_from_slice(valid_body);
+    let mut stream = DuplexStream::new(extra_tok_bytes);
+    gateway.handle_stream(&mut stream, now).unwrap();
+    let (status, resp_body) = stream.response_status_and_body();
+    assert_eq!(
+        status, 400,
+        "extra request-line token must fail closed: {resp_body}"
+    );
+
+    // 2. Capacidade máxima de seen_nonces (max_seen_nonces = 2) e evicção após janela de replay.
+    let build_valid_req = |ts: u64, nonce: &str| -> Vec<u8> {
+        let sig = sign_req("/v1/attestations", ts, nonce, valid_body);
+        let head = format!(
+            "POST /v1/attestations HTTP/1.1\r\n\
+             Host: pix-gateway.internal\r\n\
+             Content-Length: {len}\r\n\
+             {HEADER_CLIENT_KEY_ID}: hardened-node\r\n\
+             {HEADER_TIMESTAMP}: {ts}\r\n\
+             {HEADER_NONCE}: {nonce}\r\n\
+             {HEADER_SIGNATURE}: {sig}\r\n\
+             \r\n",
+            len = valid_body.len(),
+        );
+        let mut raw = head.into_bytes();
+        raw.extend_from_slice(valid_body);
+        raw
+    };
+
+    for nonce in ["nonce-cap-1", "nonce-cap-2"] {
+        let mut stream = DuplexStream::new(build_valid_req(now, nonce));
+        gateway.handle_stream(&mut stream, now).unwrap();
+        let (status, resp_body) = stream.response_status_and_body();
+        assert_eq!(status, 200, "nonce within cap must succeed: {resp_body}");
+    }
+
+    // 3º nonce distinto dentro da mesma janela com tabela cheia -> HTTP 429 fail-closed.
+    let mut stream = DuplexStream::new(build_valid_req(now, "nonce-cap-3"));
+    gateway.handle_stream(&mut stream, now).unwrap();
+    let (status, resp_body) = stream.response_status_and_body();
+    assert_eq!(
+        status, 429,
+        "distinct nonce above max_seen_nonces must fail closed with 429: {resp_body}"
+    );
+
+    // Após avançar o relógio além da janela de replay (2 * max_clock_skew_secs = 120s),
+    // nonces expirados são removidos por retain e novo nonce volta a ser aceito (HTTP 200).
+    let after_window = now + (DEFAULT_MAX_CLOCK_SKEW_SECS * 2) + 10;
+    let mut stream = DuplexStream::new(build_valid_req(after_window, "nonce-cap-3"));
+    gateway.handle_stream(&mut stream, after_window).unwrap();
+    let (status, resp_body) = stream.response_status_and_body();
+    assert_eq!(
+        status, 200,
+        "nonce after replay-window eviction must succeed: {resp_body}"
+    );
+}

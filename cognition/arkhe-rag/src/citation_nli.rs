@@ -13,6 +13,7 @@ use super::{
     build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
     has_negation_mismatch_from_analyzed, validate_unicode_inputs, AnalyzedText, CitationError,
     CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
+    UnitThreshold,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -695,7 +696,7 @@ pub struct NliEntailmentVerifier {
     prefilter: OverlapVerifier,
     graph: OnnxGraph,
     model_digest: String,
-    pub min_entailment_score: f64,
+    min_entailment_score: UnitThreshold,
 }
 
 impl NliEntailmentVerifier {
@@ -730,7 +731,7 @@ impl NliEntailmentVerifier {
             prefilter: OverlapVerifier::default(),
             graph,
             model_digest: actual,
-            min_entailment_score: 0.60,
+            min_entailment_score: UnitThreshold::from_valid_const(0.60),
         })
     }
 
@@ -743,6 +744,17 @@ impl NliEntailmentVerifier {
 
     pub fn model_digest(&self) -> &str {
         &self.model_digest
+    }
+
+    /// Retorna uma instância com limiar mínimo de entailment validado em `[0.0, 1.0]`.
+    pub fn with_min_entailment(mut self, min_entailment_score: f64) -> Result<Self, CitationError> {
+        self.min_entailment_score = UnitThreshold::try_new(min_entailment_score)?;
+        Ok(self)
+    }
+
+    /// Retorna o limiar mínimo de entailment validado.
+    pub const fn min_entailment_score(&self) -> UnitThreshold {
+        self.min_entailment_score
     }
 
     pub(super) fn score_pair_analyzed(
@@ -777,21 +789,6 @@ impl NliEntailmentVerifier {
 
 impl CitationVerifier for NliEntailmentVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
-        if !self.min_entailment_score.is_finite()
-            || !(0.0..=1.0).contains(&self.min_entailment_score)
-        {
-            let (claim, chunk) = claims
-                .first()
-                .map(|c| (c.text.to_string(), c.evidence_id.to_string()))
-                .unwrap_or_default();
-            return Err(CitationError::SemanticContradiction {
-                claim,
-                chunk,
-                verdict: NliLabel::Contradiction,
-                entailment_score: 0.0,
-                contradiction_score: 1.0,
-            });
-        }
         if claims.is_empty() {
             return Err(CitationError::InsufficientSupport {
                 claim: String::new(),
@@ -838,10 +835,8 @@ impl CitationVerifier for NliEntailmentVerifier {
                 })?;
 
             if score.label != NliLabel::Entailment
-                || !matches!(
-                    score.entailment.partial_cmp(&self.min_entailment_score),
-                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-                )
+                || !score.entailment.is_finite()
+                || score.entailment < self.min_entailment_score.get()
             {
                 return Err(CitationError::SemanticContradiction {
                     claim: claim.text.to_string(),

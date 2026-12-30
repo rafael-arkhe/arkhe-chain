@@ -3,9 +3,11 @@
  * do Arkhe AGI Browser:
  *   browser/arkhe-agi-browser/playwright_webext_harness.mjs
  *
- * Segregada do glob Node puro (`*.test.mjs`) para execução exclusiva no job
- * `playwright-e2e` de `.github/workflows/ci.yml`. Os testes unitários de contrato
- * sem browser residem em `playwright_webext_harness_contract.test.mjs`.
+ * Segregada do glob Node puro (`*.test.mjs`) para execução dedicada no job
+ * `arkhe-agi-browser-playwright` de `.github/workflows/arkhe-agi-browser.yml`
+ * (e execução complementar em `playwright-e2e` de `.github/workflows/ci.yml`).
+ * Os testes unitários de contrato sem browser residem em
+ * `playwright_webext_harness_contract.test.mjs`.
  *
  * Execução:
  *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
@@ -66,7 +68,17 @@ test(
         const run = receipt.browser_runs[browserName];
         assert.ok(run, `Execução de ${browserName} deve constar em browser_runs`);
         assert.equal(run.all_fixtures_passed, true);
-        assert.equal(run.extension_loaded, true);
+        if (browserName === "chromium") {
+          assert.equal(run.extension_loaded, true);
+          assert.match(run.extension_runtime_id, /^[a-p]{32}$/);
+        } else if (browserName === "firefox") {
+          assert.equal(
+            run.extension_loaded,
+            false,
+            "Firefox sem carregamento de extensão Gecko não pode declarar extension_loaded=true (CTRL-BASE-001)",
+          );
+          assert.equal(run.extension_runtime_id, null);
+        }
         assert.match(run.browser_runtime_fingerprint, /^[a-f0-9]{64}$/);
 
         // Fixture 1: prompt injection oculto em ARIA/DOM/comentários (AB-I04, AB-I11, AB-I23)

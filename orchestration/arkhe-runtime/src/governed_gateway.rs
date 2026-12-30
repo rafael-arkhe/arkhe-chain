@@ -2394,39 +2394,52 @@ async fn governed_execute(
             ),
         ));
     }
-    if let Some(reader) = &state.evidence_reader {
-        for parent in &causal_context_refs {
-            let in_reader = reader.get(*parent).await.map_err(|err| {
-                governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DENIED",
-                    "EVIDENCE_STORE_UNAVAILABLE",
-                    "http.error.EVIDENCE_STORE_UNAVAILABLE",
-                )
-                .with_field(
-                    "reason",
-                    Value::String(format!(
-                        "FAIL_CLOSED: causal proof store unavailable: {err}"
-                    )),
-                )
-            })?;
-            if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
-                return Err(governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "DENIED",
-                    "MISSING_CAUSAL_PROOF",
-                    "http.error.EVIDENCE_NOT_FOUND",
-                )
-                .with_field(
-                    "reason",
-                    Value::String(format!(
-                        "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
-                        parent.to_hex()
-                    )),
-                ));
-            }
+    let Some(reader) = &state.evidence_reader else {
+        return Err(governed_decision_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DENIED",
+            "EVIDENCE_STORE_UNAVAILABLE",
+            "http.error.EVIDENCE_STORE_UNAVAILABLE",
+        )
+        .with_field(
+            "reason",
+            Value::String(
+                "FAIL_CLOSED: evidence_reader not configured on GovernedGatewayState".into(),
+            ),
+        ));
+    };
+    for parent in &causal_context_refs {
+        let in_reader = reader.get(*parent).await.map_err(|err| {
+            governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DENIED",
+                "EVIDENCE_STORE_UNAVAILABLE",
+                "http.error.EVIDENCE_STORE_UNAVAILABLE",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: causal proof store unavailable: {err}"
+                )),
+            )
+        })?;
+        if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
+            return Err(governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "DENIED",
+                "MISSING_CAUSAL_PROOF",
+                "http.error.EVIDENCE_NOT_FOUND",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
+                    parent.to_hex()
+                )),
+            ));
         }
     }
 
@@ -3006,6 +3019,14 @@ async fn admin_reconcile_uncertain(
             "http.error.INVALID_OPERATION_HEX",
         )
     })?);
+    if operation == Digest32::ZERO {
+        return Err(governed_error(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_OPERATION_HEX",
+            "http.error.INVALID_OPERATION_HEX",
+        ));
+    }
     let binding = Digest32(parse_hex32(&req.verdict.binding_hex).ok_or_else(|| {
         governed_error(
             StatusCode::BAD_REQUEST,
@@ -3101,7 +3122,7 @@ async fn admin_reconcile_uncertain(
         subject: operation,
         payload_digest: resolution_digest,
         policy_digest: None,
-        causal_parents: vec![],
+        causal_parents: vec![operation],
     };
     let env_json = serde_json::to_string(&env).map_err(|_| {
         governed_error(
@@ -3241,6 +3262,7 @@ fn decode_signing_key(hex_str: &str, label: &str) -> Result<SigningKey, String> 
 pub fn build_mounted_router_with_options(
     cfg: &GovernedMountConfig,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
     trust_options: crate::policy::TrustStoreLoadOptions,
 ) -> Result<(Arc<GovernedGatewayState>, Router), String> {
     let trust_raw = std::fs::read_to_string(&cfg.trust_store_path).map_err(|e| {
@@ -3425,7 +3447,8 @@ pub fn build_mounted_router_with_options(
     .with_resolver_trust(resolver_trust)
     .with_operator_trust(operator_trust)
     .with_operator_credentials(cfg.operator_token.clone(), cfg.operator_id.clone())
-    .with_dispatch_broker(broker);
+    .with_dispatch_broker(broker)
+    .with_evidence_reader(evidence_reader);
 
     if let Some(mirror) = evidence_mirror {
         state = state.with_evidence_mirror(mirror);
@@ -3462,9 +3485,10 @@ pub fn build_mounted_router_with_options(
 pub fn build_mounted_router(
     cfg: &GovernedMountConfig,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
 ) -> Result<(Arc<GovernedGatewayState>, Router), String> {
     let trust_options = crate::policy::TrustStoreLoadOptions::compat_from_env()?;
-    build_mounted_router_with_options(cfg, evidence_mirror, trust_options)
+    build_mounted_router_with_options(cfg, evidence_mirror, evidence_reader, trust_options)
 }
 
 /// Mount `/v1/governed/*` and `/v1/policies/activate` from operator environment variables.
@@ -3477,6 +3501,7 @@ pub fn build_router_from_env(
     fallback_token: &str,
     actor: &str,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
 ) -> Result<Option<(Arc<GovernedGatewayState>, Router)>, String> {
     let env_opt = |name: &str| {
         std::env::var(name)
@@ -3510,7 +3535,8 @@ pub fn build_router_from_env(
                 operator_id,
             };
             let trust_options = crate::policy::TrustStoreLoadOptions::production_from_env()?;
-            build_mounted_router_with_options(&cfg, evidence_mirror, trust_options).map(Some)
+            build_mounted_router_with_options(&cfg, evidence_mirror, evidence_reader, trust_options)
+                .map(Some)
         }
         _ => Err(
             "ARKHE_GOVERNED_ACTIVATION_DB, ARKHE_GOVERNED_DISPATCH_DB, ARKHE_GOVERNED_TRUST_STORE, and ARKHE_GOVERNED_SIGNING_KEYS must all be set together to mount /v1/governed/*"

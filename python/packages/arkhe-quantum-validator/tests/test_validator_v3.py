@@ -2,10 +2,32 @@
 
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
+
+import jsonschema
 import pytest
+import qiskit
 from qiskit.quantum_info import Statevector
 
+from arkhe_quantum_validator.statevector_oracle import (
+    StatevectorOracleError,
+    compute_oracle_provenance_payload_sha256,
+    validate_oracle_envelope,
+)
 from arkhe_quantum_validator.validator_v3 import QuantumResilienceValidatorV3
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCHEMA_PATH = REPO_ROOT / "schemas" / "quantum-execution-envelope.schema.json"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _load_schema_validator() -> jsonschema.Draft202012Validator:
+    assert SCHEMA_PATH.is_file(), f"Schema ausente em {SCHEMA_PATH}"
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
 
 
 def _vector_from_bitstring(bitstring: str) -> list[float]:
@@ -65,9 +87,22 @@ def test_qiskit_decomposition_arbitrary_target() -> None:
 def test_validate_custom_latent_vector_and_determinism() -> None:
     validator = QuantumResilienceValidatorV3(use_ancilla=False)
     latent_vector = [1, 0, 1, 0, 1, 0]
+    fixed_ts = "2026-12-30T00:00:00Z"
 
-    first = validator.validate(latent_vector=latent_vector, shots=2048, iters=6, seed=42)
-    second = validator.validate(latent_vector=latent_vector, shots=2048, iters=6, seed=42)
+    first = validator.validate(
+        latent_vector=latent_vector,
+        shots=2048,
+        iters=6,
+        seed=42,
+        signed_at=fixed_ts,
+    )
+    second = validator.validate(
+        latent_vector=latent_vector,
+        shots=2048,
+        iters=6,
+        seed=42,
+        signed_at=fixed_ts,
+    )
 
     assert first["marked_state"] == "101010"
     assert first["fidelity"] > 0.9
@@ -77,9 +112,15 @@ def test_validate_custom_latent_vector_and_determinism() -> None:
 
 def test_validate_ancilla_default_target_succeeds() -> None:
     validator = QuantumResilienceValidatorV3(use_ancilla=True)
+    fixed_ts = "2026-12-30T00:00:00Z"
 
-    first = validator.validate(shots=2048, seed=42)
-    second = validator.validate(latent_vector=[0, 1, 1, 0, 0, 1], shots=2048, seed=42)
+    first = validator.validate(shots=2048, seed=42, signed_at=fixed_ts)
+    second = validator.validate(
+        latent_vector=[0, 1, 1, 0, 0, 1],
+        shots=2048,
+        seed=42,
+        signed_at=fixed_ts,
+    )
 
     assert first["marked_state"] == "011001"
     assert first["decomposition"] == "ancilla"
@@ -142,3 +183,46 @@ def test_validate_rejects_invalid_inputs_fail_closed() -> None:
         validator.validate(target="011001", shots=0)
     with pytest.raises(ValueError):
         validator.validate(target="011001", iters=0)
+
+
+def test_validator_emits_schema_valid_ideal_envelope() -> None:
+    """Teste consumidor: validator_v3 substitui campo solto de backend por envelope local_aer_ideal válido."""
+    schema_validator = _load_schema_validator()
+
+    for use_ancilla in (False, True):
+        validator = QuantumResilienceValidatorV3(use_ancilla=use_ancilla)
+        result = validator.validate(target="101010", shots=1024, iters=6, seed=42)
+
+        assert "backend" not in result
+        envelope = result["execution_envelope"]
+        schema_validator.validate(envelope)
+        validate_oracle_envelope(envelope)
+
+        assert envelope["schema_version"] == "1.0.0"
+        assert envelope["execution_regime"] == "local_aer_ideal"
+        assert envelope["provider"] == "qiskit_statevector_sampler"
+        assert envelope["backend_name"] == "basic_simulator"
+        assert envelope["sdk_version"] == f"qiskit=={qiskit.__version__}"
+        assert envelope["circuit_ir_format"] == "openqasm3"
+        assert _SHA256_HEX_RE.fullmatch(envelope["circuit_hash"])
+        assert result["circuit_hash"] == envelope["circuit_hash"]
+        assert envelope["seed"] == 42
+        assert envelope["shots"] == 1024
+        assert envelope["calibration_timestamp"] is None
+        assert envelope["noise_model_applied"] is False
+        assert envelope["authority_eligible"] is False
+
+        sig = envelope["provenance_signature"]
+        expected_digest = compute_oracle_provenance_payload_sha256(envelope)
+        assert sig["algorithm"] == "sha256-envelope-digest-v1"
+        assert sig["payload_sha256"] == expected_digest
+        assert sig["signature_hex"] == expected_digest
+        assert sig["signer_id"] == "arkhe-quantum-validator-v3"
+
+        assert envelope["payload"]["marked_state"] == "101010"
+        assert envelope["payload"]["decomposition"] == ("ancilla" if use_ancilla else "qiskit")
+
+    with pytest.raises(StatevectorOracleError, match="seed"):
+        QuantumResilienceValidatorV3(use_ancilla=False).validate(
+            target="1010", shots=256, iters=3, seed=None
+        )

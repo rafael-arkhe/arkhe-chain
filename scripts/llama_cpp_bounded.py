@@ -15,7 +15,7 @@ from pathlib import Path
 
 from generality_pilot import digest
 from ollama_arm_a import SAMPLING_SEED, SAMPLING_TEMPERATURE
-from tool_broker import BudgetExceeded, natural
+from tool_broker import BudgetExceeded, natural, strict_printable_str
 
 ALLOWED_TEE_PLATFORMS = ("amd-sev-snp", "intel-tdx")
 
@@ -31,17 +31,10 @@ def validate_tee_profile(tee_profile):
     pcr = tee_profile.get("measurement_pcr", "")
     if not isinstance(pcr, str) or len(pcr) != 64 or any(c not in "0123456789abcdef" for c in pcr):
         raise ValueError("tee_profile.measurement_pcr must be 64-char lowercase hex")
-    tcb_version = tee_profile.get("tcb_version", f"{platform}-1.0")
-    if (
-        not isinstance(tcb_version, str)
-        or not tcb_version.strip()
-        or tcb_version != tcb_version.strip()
-        or not tcb_version.isprintable()
-        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in tcb_version)
-    ):
-        raise ValueError(
-            "tee_profile.tcb_version must be a nonempty printable string without control characters"
-        )
+    tcb_version = strict_printable_str(
+        tee_profile.get("tcb_version", f"{platform}-1.0"),
+        "tee_profile.tcb_version",
+    )
     return {
         "platform": platform,
         "measurement_pcr": pcr,
@@ -77,7 +70,11 @@ def resolve_compute_profile(config, device_placement):
 def pinned_file(config):
     path = Path(config["model_path"]).resolve(strict=True)
     expected = config["model_digest"]
-    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+    if (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or any(c not in "0123456789abcdef" for c in expected)
+    ):
         raise ValueError("GGUF model_digest must be lowercase SHA256")
     with path.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -178,6 +175,7 @@ def generate(
     messages=None,
 ):
     compute = resolve_compute_profile(config, device_placement)
+    strict_printable_str(config["model"], "model")
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 65536:
         raise ValueError("prompt must be nonempty and at most 64 KiB")
     natural(output_cap, "output_cap")

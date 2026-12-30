@@ -141,6 +141,14 @@ pub trait StrictHttpCodec {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HttparseStrictCodec;
 
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
 /// Request sent to the operator-managed signing gateway for CERTPIA HSM signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -480,7 +488,7 @@ impl GatewayHttpClient {
             });
         }
 
-        serde_json::from_slice(&parsed.body).map_err(|err| {
+        parse_strict_json_slice(&parsed.body).map_err(|err| {
             BcbError::InvalidGatewayResponse(format!("failed to parse gateway JSON body: {err}"))
         })
     }

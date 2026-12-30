@@ -1005,6 +1005,120 @@ pub fn build_canonical_acal_observation_envelope(
     envelope
 }
 
+/// Tipo de envelope de entrada de trabalho registrando selo epistêmico `τ` (não auto-autorizante)
+/// e `adapter_manifest_id` vinculados ao `WorkIntent`.
+pub const KIND_WORK_INPUT: &str = "work-input";
+
+/// Domínio BLAKE3 canônico para o digest de proveniência de entrada de `POST /v1/work`.
+pub const WORK_INPUT_PROVENANCE_DOMAIN: &[u8] = b"AKG:WORK:INPUT:PROVENANCE:v1\0";
+
+/// Calcula o digest determinístico BLAKE3 dos metadados epistêmicos de entrada
+/// (`tau_epistemic_label` e `adapter_manifest_id`) vinculados ao `WorkIntent`.
+#[must_use]
+pub fn compute_work_input_provenance_digest(
+    intent_digest: Digest32,
+    tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    adapter_manifest_id: Option<&str>,
+) -> Digest32 {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&intent_digest.0);
+    match tau_epistemic_label {
+        Some(label) => {
+            let s = label.as_str();
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    match adapter_manifest_id {
+        Some(manifest_id) => {
+            buf.push(1);
+            buf.extend_from_slice(&(manifest_id.len() as u64).to_le_bytes());
+            buf.extend_from_slice(manifest_id.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    Digest32::blake3(WORK_INPUT_PROVENANCE_DOMAIN, &buf)
+}
+
+/// Constrói o `EvidenceEnvelope` canônico de entrada (`KIND_WORK_INPUT`) registrando
+/// `tau_epistemic_label` (não auto-autorizante) e `adapter_manifest_id` com `record_hash`
+/// derivado exclusivamente por [`WormGraph::compute_record_hash`].
+#[must_use]
+pub fn build_canonical_work_input_envelope(
+    intent_digest: Digest32,
+    tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    adapter_manifest_id: Option<&str>,
+    policy_digest: Digest32,
+) -> EvidenceEnvelope {
+    let payload_digest = compute_work_input_provenance_digest(
+        intent_digest,
+        tau_epistemic_label,
+        adapter_manifest_id,
+    );
+    WormGraph::build_canonical_envelope(
+        KIND_WORK_INPUT,
+        intent_digest,
+        payload_digest,
+        Some(policy_digest),
+        Vec::new(),
+    )
+}
+
+async fn persist_work_input_envelope_if_present<S: EvidenceCommitter + ?Sized>(
+    store: &S,
+    intent_digest: Digest32,
+    tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    adapter_manifest_id: Option<&str>,
+    policy_digest: Digest32,
+    locale: Locale,
+) -> Result<Option<Digest32>, ApiError> {
+    if tau_epistemic_label.is_none() && adapter_manifest_id.is_none() {
+        return Ok(None);
+    }
+    let envelope = build_canonical_work_input_envelope(
+        intent_digest,
+        tau_epistemic_label,
+        adapter_manifest_id,
+        policy_digest,
+    );
+    let record_hash = store.append_verified(envelope).await.map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "EVIDENCE_COMMIT_FAILED",
+            "http.error.EVIDENCE_COMMIT_FAILED",
+        )
+    })?;
+    Ok(Some(record_hash))
+}
+
+fn attach_work_input_metadata(
+    response: &mut Value,
+    input_evidence_hash: Option<Digest32>,
+    tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    adapter_manifest_id: Option<&str>,
+) {
+    if let Some(obj) = response.as_object_mut() {
+        if let Some(hash) = input_evidence_hash {
+            obj.insert("input_evidence_hash".into(), Value::String(hash.to_hex()));
+        }
+        if let Some(label) = tau_epistemic_label {
+            obj.insert(
+                "tau_epistemic_label".into(),
+                Value::String(label.as_str().to_string()),
+            );
+        }
+        if let Some(manifest_id) = adapter_manifest_id {
+            obj.insert(
+                "adapter_manifest_id".into(),
+                Value::String(manifest_id.to_string()),
+            );
+        }
+    }
+}
+
 /// Resultado da persistência canônica dos envelopes cognitivos/ACAL e do commit
 /// da autorização de trabalho com `acal_record_hash` encadeado em `causal_parents`.
 #[derive(Debug, Clone)]
@@ -1357,6 +1471,10 @@ pub struct ProposedWork {
     pub closed_mandate_hex: Option<String>,
     #[serde(default)]
     pub authenticated_nonce_hex: Option<String>,
+    #[serde(default)]
+    pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    #[serde(default)]
+    pub adapter_manifest_id: Option<String>,
 }
 
 fn to_lean_telemetry_bundle(
@@ -1728,7 +1846,7 @@ async fn commit_proposed_work_inner(
     headers: &HeaderMap,
     auth: &AuthenticatedActor,
     locale: Locale,
-    work: ProposedWork,
+    mut work: ProposedWork,
 ) -> Result<Value, ApiError> {
     if work.intent.requested_by != auth.actor {
         return Err(HttpApiError::new(
@@ -1739,8 +1857,38 @@ async fn commit_proposed_work_inner(
         ));
     }
 
+    if let Some(manifest_id) = work.adapter_manifest_id.as_deref() {
+        if let Err(err) = arkhe_runtime_client::validate_adapter_manifest_id(manifest_id) {
+            return Err(HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "INVALID_ADAPTER_MANIFEST_ID",
+                "http.error.INVALID_MODULE_ID",
+            )
+            .with_field("reason", Value::String(err.to_string())));
+        }
+    }
+
+    let tau_epistemic_label = work.tau_epistemic_label;
+    let adapter_manifest_id = work.adapter_manifest_id.clone();
+
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
+        let input_evidence_hash = persist_work_input_envelope_if_present(
+            &*s.store,
+            work.intent.digest(),
+            tau_epistemic_label,
+            adapter_manifest_id.as_deref(),
+            s.policy.policy_digest,
+            locale,
+        )
+        .await?;
+        if let (Some(input_hash), Some(record)) = (input_evidence_hash, work.worker_record.as_mut())
+        {
+            if !record.evidence_refs.contains(&input_hash) {
+                record.evidence_refs.push(input_hash);
+            }
+        }
         let async_target = s
             .dispatch
             .as_ref()
@@ -1898,6 +2046,12 @@ async fn commit_proposed_work_inner(
                 );
             }
         }
+        attach_work_input_metadata(
+            &mut response,
+            input_evidence_hash,
+            tau_epistemic_label,
+            adapter_manifest_id.as_deref(),
+        );
         return Ok(response);
     }
 
@@ -2003,13 +2157,32 @@ async fn commit_proposed_work_inner(
                 .with_field("epistemic_receipt_committed", Value::Bool(false))
             })?;
 
+        let input_evidence_hash = persist_work_input_envelope_if_present(
+            &*s.store,
+            work.intent.digest(),
+            tau_epistemic_label,
+            adapter_manifest_id.as_deref(),
+            s.policy.policy_digest,
+            locale,
+        )
+        .await?;
+        let override_worker_record = if let Some(input_hash) = input_evidence_hash {
+            let mut record = work.worker_record.unwrap_or_else(|| eval.record.clone());
+            if !record.evidence_refs.contains(&input_hash) {
+                record.evidence_refs.push(input_hash);
+            }
+            Some(record)
+        } else {
+            work.worker_record
+        };
+
         let committed = persist_cognitive_acal_and_commit_work(
             &s.runtime,
             &*s.store,
             &work.intent,
             &s.policy,
             &eval,
-            work.worker_record,
+            override_worker_record,
             Some(&verified_metrics),
         )
         .await
@@ -2050,10 +2223,16 @@ async fn commit_proposed_work_inner(
                 obj.insert("acal_summary".into(), summary_val.clone());
             }
         }
+        attach_work_input_metadata(
+            &mut response,
+            input_evidence_hash,
+            tau_epistemic_label,
+            adapter_manifest_id.as_deref(),
+        );
         return Ok(response);
     }
 
-    let worker_record = work.worker_record.ok_or_else(|| {
+    let mut worker_record = work.worker_record.ok_or_else(|| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
             locale,
@@ -2061,6 +2240,21 @@ async fn commit_proposed_work_inner(
             "http.error.MISSING_WORKER_OR_TELEMETRY",
         )
     })?;
+
+    let input_evidence_hash = persist_work_input_envelope_if_present(
+        &*s.store,
+        work.intent.digest(),
+        tau_epistemic_label,
+        adapter_manifest_id.as_deref(),
+        s.policy.policy_digest,
+        locale,
+    )
+    .await?;
+    if let Some(input_hash) = input_evidence_hash {
+        if !worker_record.evidence_refs.contains(&input_hash) {
+            worker_record.evidence_refs.push(input_hash);
+        }
+    }
 
     let receipt = s
         .runtime
@@ -2080,11 +2274,18 @@ async fn commit_proposed_work_inner(
                 "http.error.EVIDENCE_COMMIT_FAILED",
             ),
         })?;
-    Ok(json!({
+    let mut response = json!({
         "record_hash": receipt.to_hex(),
         "intent_digest": work.intent.digest().to_hex(),
         "worker_digest": worker_record.digest().to_hex()
-    }))
+    });
+    attach_work_input_metadata(
+        &mut response,
+        input_evidence_hash,
+        tau_epistemic_label,
+        adapter_manifest_id.as_deref(),
+    );
+    Ok(response)
 }
 
 async fn acal_snapshot_handler(
@@ -2228,6 +2429,8 @@ pub fn build_proposed_work_from_simple(
         payload: None,
         closed_mandate_hex: None,
         authenticated_nonce_hex: None,
+        tau_epistemic_label: None,
+        adapter_manifest_id: None,
     })
 }
 
@@ -5434,5 +5637,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn work_route_rejects_self_authorizing_tau_and_invalid_adapter_manifest_id() {
+        let mut state = crate::server::probe_tests::build_test_live_state(None, None);
+        let delegation_key = b"test-work-tau-manifest-delegation-key".to_vec();
+        {
+            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            s.allow_static_dev_token = false;
+            s.delegation_key = Some(delegation_key.clone());
+        }
+        let app = build_router(state);
+        let now = current_unix_secs(Locale::PtBr).unwrap();
+
+        let sign_submit = |jti: &str| {
+            let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+                tenant_id: "mcp-tenant-01".into(),
+                iss: "arkhe-ai-mcp".into(),
+                aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+                scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+                iat: now - 5,
+                exp: now + 60,
+                jti: jti.into(),
+            };
+            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap()
+        };
+
+        let base_work = arkhe_runtime_client::ProposedWork::from_prompt(
+            "mcp-tenant-01",
+            "avaliar proposta",
+            "text_generation",
+            None,
+            now,
+        );
+        let mut forged_tau_payload = serde_json::to_value(&base_work).unwrap();
+        forged_tau_payload["tau_epistemic_label"] = Value::String("CONFIRMADO".into());
+        let forged_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_submit("jti-tau-1")),
+                    )
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
+                    .body(Body::from(forged_tau_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            forged_resp.status().is_client_error(),
+            "rótulo τ auto-autorizante `CONFIRMADO` deve falhar fechado em POST /v1/work, status={}",
+            forged_resp.status()
+        );
+
+        let mut bad_manifest_payload = serde_json::to_value(&base_work).unwrap();
+        bad_manifest_payload["tau_epistemic_label"] = Value::String("HIPÓTESE".into());
+        bad_manifest_payload["adapter_manifest_id"] = Value::String("../escape".into());
+        let bad_manifest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_submit("jti-tau-2")),
+                    )
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
+                    .body(Body::from(bad_manifest_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_manifest_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_body: Value =
+            serde_json::from_slice(&to_bytes(bad_manifest_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(bad_body["code"], "INVALID_ADAPTER_MANIFEST_ID");
+    }
+
+    #[tokio::test]
+    async fn work_input_envelope_persists_tau_label_and_adapter_manifest_id_and_chains_causal_parent(
+    ) {
+        let wormgraph = WormGraph::new();
+        let policy_digest = Digest32::blake3(b"TEST:POLICY\0", b"work-input-policy-v1");
+        let now = current_unix_secs(Locale::PtBr).unwrap();
+
+        let mut proposed = arkhe_runtime_client::ProposedWork::from_prompt(
+            "mcp-actor",
+            "auditar manifesto de boot",
+            "text_generation",
+            None,
+            now,
+        )
+        .with_tau_epistemic_label(arkhe_runtime_client::TauEpistemicLabel::Hipotese)
+        .with_adapter_manifest_id("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
+        .unwrap();
+        proposed.intent.intent_type = WorkIntentType::DraftDocument;
+        let mut worker_record = proposed.worker_record.clone().unwrap();
+        worker_record.input_digest = proposed.intent.digest();
+
+        // Verifica que ProposedWork do servidor aceita o JSON do SDK incluindo tau_epistemic_label e adapter_manifest_id.
+        let wire_json = serde_json::to_value(&proposed).unwrap();
+        let decoded: ProposedWork = serde_json::from_value(wire_json).expect(
+            "ProposedWork do servidor deve aceitar tau_epistemic_label e adapter_manifest_id",
+        );
+        assert_eq!(
+            decoded.tau_epistemic_label,
+            Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese)
+        );
+        assert_eq!(
+            decoded.adapter_manifest_id.as_deref(),
+            Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
+        );
+
+        let input_hash = persist_work_input_envelope_if_present(
+            &wormgraph,
+            decoded.intent.digest(),
+            decoded.tau_epistemic_label,
+            decoded.adapter_manifest_id.as_deref(),
+            policy_digest,
+            Locale::PtBr,
+        )
+        .await
+        .expect("persistência do envelope de entrada")
+        .expect("envelope KIND_WORK_INPUT deve ser persistido");
+
+        let persisted_input = wormgraph
+            .get(input_hash)
+            .await
+            .unwrap()
+            .expect("envelope KIND_WORK_INPUT deve estar recuperável no WormGraph");
+        assert_eq!(persisted_input.kind, KIND_WORK_INPUT);
+        assert_eq!(persisted_input.subject, decoded.intent.digest());
+        assert_eq!(
+            persisted_input.payload_digest,
+            compute_work_input_provenance_digest(
+                decoded.intent.digest(),
+                Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese),
+                Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"),
+            )
+        );
+        assert_eq!(
+            persisted_input.record_hash,
+            WormGraph::compute_record_hash(&persisted_input)
+        );
+
+        worker_record.evidence_refs.push(input_hash);
+        let auth_envelope = WormGraph::build_canonical_envelope(
+            KIND_WORK_AUTHORIZATION,
+            decoded.intent.digest(),
+            worker_record.digest(),
+            Some(policy_digest),
+            worker_record.evidence_refs.clone(),
+        );
+        let auth_hash = wormgraph
+            .commit_work(&decoded.intent, &worker_record, auth_envelope)
+            .await
+            .expect("commit_work deve persistir work-authorization");
+        let auth_env = wormgraph
+            .get(auth_hash)
+            .await
+            .unwrap()
+            .expect("envelope work-authorization deve existir");
+        assert_eq!(auth_env.kind, KIND_WORK_AUTHORIZATION);
+        assert!(
+            auth_env.causal_parents.contains(&input_hash),
+            "work-authorization deve encadear o envelope KIND_WORK_INPUT em causal_parents"
+        );
+
+        let mut response = json!({
+            "record_hash": auth_hash.to_hex(),
+            "intent_digest": decoded.intent.digest().to_hex(),
+            "worker_digest": worker_record.digest().to_hex(),
+        });
+        attach_work_input_metadata(
+            &mut response,
+            Some(input_hash),
+            decoded.tau_epistemic_label,
+            decoded.adapter_manifest_id.as_deref(),
+        );
+        assert_eq!(response["input_evidence_hash"], input_hash.to_hex());
+        assert_eq!(response["tau_epistemic_label"], "HIPÓTESE");
+        assert_eq!(
+            response["adapter_manifest_id"],
+            "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"
+        );
     }
 }
