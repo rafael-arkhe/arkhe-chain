@@ -75,6 +75,11 @@ from arkhe_runtime.mlops_tracking import (  # noqa: E402
     compute_dvc_manifest_sha256,
     evaluate_drift_envelope,
 )
+from arkhe_runtime.presto_leakage_gate import (  # noqa: E402
+    PrestoAuditReceipt,
+    PrestoLeakageGateError,
+    audit_presto_sdlc_payload,
+)
 
 CLI_CONTRACT_VERSION = "arkhe.mlops.record-eval-cli.v1"
 DEFAULT_EXPERIMENT_NAME = "arkhe-post-eval"
@@ -98,6 +103,10 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "max_ece",
         "min_conformal_coverage_under_shift",
         "require_algorithm_card_digest",
+        "require_presto_leakage_audit",
+        "sdlc_predictive_model",
+        "max_presto_recoverable_r2",
+        "required_circular_ablation_features",
         "schema_version",
     }
 )
@@ -272,6 +281,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Caminho opcional de JSON de CalibrationShiftEvidence auditado "
             "para ECE e cobertura conformal sob shift."
+        ),
+    )
+    parser.add_argument(
+        "--presto-audit-json",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho opcional de JSON de auditoria PRESTO (same-row diff_k/pct_change_k "
+            "e ablação obrigatória de features circulares SDLC)."
         ),
     )
     parser.add_argument(
@@ -762,6 +780,21 @@ def _load_and_audit_calibration_evidence(
     return evidence_digest, ece_result.computed_ece, conformal_report.empirical_coverage
 
 
+def _load_and_audit_presto_payload(
+    presto_audit_path: Path,
+    *,
+    envelope: DriftEnvelope,
+) -> tuple[str, PrestoAuditReceipt]:
+    """Carrega e audita payload PRESTO SDLC (same-row + ablação circular) em modo fail-closed."""
+    raw = _read_json_object(presto_audit_path, label="presto_audit")
+    verdict = audit_presto_sdlc_payload(
+        raw,
+        required_circular_features=envelope.required_circular_ablation_features,
+        max_recoverable_r2=envelope.max_presto_recoverable_r2,
+    )
+    return verdict.compute_receipt_digest(), verdict
+
+
 def load_drift_envelope(envelope_path: Path) -> DriftEnvelope:
     """Carrega e valida um `DriftEnvelope` JSON em modo fail-closed."""
     raw = _read_json_object(envelope_path, label="envelope")
@@ -772,6 +805,10 @@ def load_drift_envelope(envelope_path: Path) -> DriftEnvelope:
             reason="unknown_envelope_fields",
         )
     kwargs = dict(raw)
+    if isinstance(kwargs.get("required_circular_ablation_features"), list):
+        kwargs["required_circular_ablation_features"] = tuple(
+            kwargs["required_circular_ablation_features"]
+        )
     kwargs.setdefault("schema_version", DRIFT_ENVELOPE_SCHEMA_VERSION)
     envelope = DriftEnvelope(**kwargs)
     envelope.to_canonical_dict()
@@ -789,6 +826,7 @@ def build_eval_run_record_from_receipt(
     dvc_config_path: Path | None = None,
     algorithm_card_digest: str | None = None,
     calibration_shift_evidence_digest: str | None = None,
+    presto_audit_receipt_digest: str | None = None,
     extra_artifact_digests: Mapping[str, str] | None = None,
 ) -> EvalRunRecord:
     """Converte `EvaluationReceipt` verificado em `EvalRunRecord` canônico."""
@@ -868,6 +906,7 @@ def build_eval_run_record_from_receipt(
         recorded_at=receipt.issued_at,
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
+        presto_audit_receipt_digest=presto_audit_receipt_digest,
         artifact_digests=artifact_digests,
         tags=tags,
     )
@@ -891,6 +930,7 @@ def ingest_eval_receipt(
     verdict_out_path: Path | None = None,
     algorithm_card_json_path: Path | None = None,
     calibration_evidence_json_path: Path | None = None,
+    presto_audit_json_path: Path | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
     checked_at: int | None = None,
@@ -943,6 +983,23 @@ def ingest_eval_receipt(
         extra_metrics["ece"] = audited_ece
         extra_metrics["conformal_coverage_under_shift"] = audited_conformal_coverage
 
+    presto_audit_receipt_digest: str | None = None
+    presto_verdict: PrestoAuditReceipt | None = None
+    if presto_audit_json_path is not None:
+        presto_audit_receipt_digest, presto_verdict = _load_and_audit_presto_payload(
+            presto_audit_json_path,
+            envelope=envelope,
+        )
+        # Métricas auditadas sobrescrevem qualquer auto-relato fornecido via CLI/wrapper.
+        extra_metrics["presto_same_row_leakage_count"] = float(
+            len(presto_verdict.same_row_findings)
+        )
+        extra_metrics["presto_circular_ablation_verified"] = (
+            1.0 if presto_verdict.circular_ablation_verified else 0.0
+        )
+        extra_metrics["presto_max_recoverable_r2"] = float(presto_verdict.max_recoverable_r2)
+        extra_artifact_digests["presto_audit_receipt_sha256"] = presto_audit_receipt_digest
+
     resolved_commit_sha = _resolve_commit_sha(commit_sha, wrapper_meta)
     resolved_model_id = (
         model_id
@@ -965,6 +1022,7 @@ def ingest_eval_receipt(
         dvc_config_path=dvc_config_path,
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
+        presto_audit_receipt_digest=presto_audit_receipt_digest,
         extra_artifact_digests=extra_artifact_digests,
     )
 
@@ -980,11 +1038,13 @@ def ingest_eval_receipt(
         record,
         envelope,
         checked_at=effective_checked_at,
+        presto_verdict=presto_verdict,
     )
     persisted_verdict = tracker.evaluate_drift(
         record,
         envelope,
         checked_at=effective_checked_at,
+        presto_verdict=presto_verdict,
     )
     if persisted_verdict.compute_verdict_digest() != direct_verdict.compute_verdict_digest():
         raise MlopsTrackingError(
@@ -1022,6 +1082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verdict_out_path=args.verdict_out,
             algorithm_card_json_path=args.algorithm_card_json,
             calibration_evidence_json_path=args.calibration_evidence_json,
+            presto_audit_json_path=args.presto_audit_json,
             tracking_uri=args.tracking_uri,
             require_mlflow=args.require_mlflow,
         )
@@ -1032,6 +1093,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ExperimentContractError,
         MlopsConfigError,
         MlopsTrackingError,
+        PrestoLeakageGateError,
     ) as exc:
         sys.stderr.write(f"FAIL_CLOSED: {exc}\n")
         return EXIT_CONTRACT_ERROR
