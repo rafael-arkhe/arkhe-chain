@@ -1222,8 +1222,8 @@ pub struct GovernedGatewayState {
     pub effect: Arc<EffectFn>,
     async_effect: Arc<AsyncEffectFn>,
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
-    pub evidence_reader: Option<Arc<dyn EvidenceReader>>,
-    warden: Option<Arc<dyn WardenClient>>,
+    pub evidence_reader: Arc<dyn EvidenceReader>,
+    warden: Arc<dyn WardenClient>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
 }
@@ -1242,6 +1242,8 @@ impl GovernedGatewayState {
         checkpoint_signer: SigningKey,
         clock: Arc<ClockFn>,
         effect: Arc<EffectFn>,
+        evidence_reader: Arc<dyn EvidenceReader>,
+        warden: Arc<dyn WardenClient>,
     ) -> Self {
         Self::new_with_queue_capacity(
             store,
@@ -1255,6 +1257,8 @@ impl GovernedGatewayState {
             checkpoint_signer,
             clock,
             effect,
+            evidence_reader,
+            warden,
             DEFAULT_WRITER_QUEUE_CAPACITY,
         )
     }
@@ -1272,6 +1276,8 @@ impl GovernedGatewayState {
         checkpoint_signer: SigningKey,
         clock: Arc<ClockFn>,
         effect: Arc<EffectFn>,
+        evidence_reader: Arc<dyn EvidenceReader>,
+        warden: Arc<dyn WardenClient>,
         writer_queue_capacity: usize,
     ) -> Self {
         let token = token.into();
@@ -1312,8 +1318,8 @@ impl GovernedGatewayState {
             effect,
             async_effect,
             evidence_mirror: None,
-            evidence_reader: None,
-            warden: None,
+            evidence_reader,
+            warden,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
@@ -1379,23 +1385,9 @@ impl GovernedGatewayState {
         self
     }
 
-    /// Attach an [`EvidenceReader`] to verify that declared causal parents (`context_refs`)
-    /// exist in the evidence store before executing external effects.
-    pub fn with_evidence_reader(mut self, reader: Arc<dyn EvidenceReader>) -> Self {
-        self.evidence_reader = Some(reader);
-        self
-    }
-
-    /// Attach an isolated out-of-process [`WardenClient`] for fail-closed `W1` (`check_grant`)
-    /// enforcement before executing external effects.
-    pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
-        self.warden = Some(warden);
-        self
-    }
-
-    /// Returns a reference to the configured [`WardenClient`], if any.
-    pub fn warden(&self) -> Option<&Arc<dyn WardenClient>> {
-        self.warden.as_ref()
+    /// Returns a reference to the configured [`WardenClient`].
+    pub fn warden(&self) -> &Arc<dyn WardenClient> {
+        &self.warden
     }
 
     /// Attach a fail-closed [`MountedCapabilityBroker`] opened via `authenticated_dispatch::open`
@@ -2322,21 +2314,6 @@ async fn governed_execute(
 
     // Fail-closed Warden W1 check (`check_grant`) before Phase 1 (`PrepareExecution`),
     // dispatch reservation, or executing `(state.async_effect)`.
-    let Some(warden) = state.warden() else {
-        return Err(governed_decision_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DENIED",
-            "WARDEN_UNAVAILABLE",
-            "http.error.DISPATCH_BROKER_UNAVAILABLE",
-        )
-        .with_field(
-            "reason",
-            Value::String(
-                "FAIL_CLOSED: arkhe-warden client not configured on GovernedGatewayState".into(),
-            ),
-        ));
-    };
     let warden_action = format!("{:?}", intent.intent_type);
     let warden_req = CheckGrantRequest {
         grant_id: canonical_grant_id(&intent.requested_by, &warden_action, &req.policy_id),
@@ -2345,7 +2322,7 @@ async fn governed_execute(
         scope: req.policy_id.clone(),
         now_unix: now,
     };
-    match warden.check_grant(&warden_req).await {
+    match state.warden().check_grant(&warden_req).await {
         Ok(GrantCheckDecision::Allow { .. }) => {}
         Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
             return Err(governed_decision_error(
@@ -2394,39 +2371,37 @@ async fn governed_execute(
             ),
         ));
     }
-    if let Some(reader) = &state.evidence_reader {
-        for parent in &causal_context_refs {
-            let in_reader = reader.get(*parent).await.map_err(|err| {
-                governed_decision_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DENIED",
-                    "EVIDENCE_STORE_UNAVAILABLE",
-                    "http.error.EVIDENCE_STORE_UNAVAILABLE",
-                )
-                .with_field(
-                    "reason",
-                    Value::String(format!(
-                        "FAIL_CLOSED: causal proof store unavailable: {err}"
-                    )),
-                )
-            })?;
-            if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
-                return Err(governed_decision_error(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "DENIED",
-                    "MISSING_CAUSAL_PROOF",
-                    "http.error.EVIDENCE_NOT_FOUND",
-                )
-                .with_field(
-                    "reason",
-                    Value::String(format!(
-                        "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
-                        parent.to_hex()
-                    )),
-                ));
-            }
+    for parent in &causal_context_refs {
+        let in_reader = state.evidence_reader.get(*parent).await.map_err(|err| {
+            governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DENIED",
+                "EVIDENCE_STORE_UNAVAILABLE",
+                "http.error.EVIDENCE_STORE_UNAVAILABLE",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: causal proof store unavailable: {err}"
+                )),
+            )
+        })?;
+        if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
+            return Err(governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "DENIED",
+                "MISSING_CAUSAL_PROOF",
+                "http.error.EVIDENCE_NOT_FOUND",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
+                    parent.to_hex()
+                )),
+            ));
         }
     }
 
@@ -3101,7 +3076,7 @@ async fn admin_reconcile_uncertain(
         subject: operation,
         payload_digest: resolution_digest,
         policy_digest: None,
-        causal_parents: vec![],
+        causal_parents: vec![operation],
     };
     let env_json = serde_json::to_string(&env).map_err(|_| {
         governed_error(
@@ -3241,6 +3216,8 @@ fn decode_signing_key(hex_str: &str, label: &str) -> Result<SigningKey, String> 
 pub fn build_mounted_router_with_options(
     cfg: &GovernedMountConfig,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
+    warden: Arc<dyn WardenClient>,
     trust_options: crate::policy::TrustStoreLoadOptions,
 ) -> Result<(Arc<GovernedGatewayState>, Router), String> {
     let trust_raw = std::fs::read_to_string(&cfg.trust_store_path).map_err(|e| {
@@ -3418,6 +3395,8 @@ pub fn build_mounted_router_with_options(
         checkpoint_signer,
         clock,
         effect,
+        evidence_reader,
+        warden,
     )
     .with_async_effect(async_effect)
     .with_contester_trust(contester_trust)
@@ -3429,23 +3408,6 @@ pub fn build_mounted_router_with_options(
 
     if let Some(mirror) = evidence_mirror {
         state = state.with_evidence_mirror(mirror);
-    }
-
-    if let Some(warden_socket) = std::env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-    {
-        let timeout_ms = std::env::var(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
-        state = state.with_warden(Arc::new(UnixSocketWardenClient::new(
-            warden_socket,
-            Duration::from_millis(timeout_ms),
-        )));
     }
 
     let state = Arc::new(state);
@@ -3462,21 +3424,25 @@ pub fn build_mounted_router_with_options(
 pub fn build_mounted_router(
     cfg: &GovernedMountConfig,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
+    warden: Arc<dyn WardenClient>,
 ) -> Result<(Arc<GovernedGatewayState>, Router), String> {
     let trust_options = crate::policy::TrustStoreLoadOptions::compat_from_env()?;
-    build_mounted_router_with_options(cfg, evidence_mirror, trust_options)
+    build_mounted_router_with_options(cfg, evidence_mirror, evidence_reader, warden, trust_options)
 }
 
 /// Mount `/v1/governed/*` and `/v1/policies/activate` from operator environment variables.
 ///
 /// Returns `Ok(None)` when none of the four required variables (`ARKHE_GOVERNED_ACTIVATION_DB`,
 /// `ARKHE_GOVERNED_DISPATCH_DB`, `ARKHE_GOVERNED_TRUST_STORE`, `ARKHE_GOVERNED_SIGNING_KEYS`)
-/// are set, and fails closed if only a subset is configured or validation fails.
+/// are set, and fails closed if only a subset is configured, `ARKHE_WARDEN_SOCKET` is absent,
+/// or validation fails.
 #[cfg(feature = "sqlite-dispatch")]
 pub fn build_router_from_env(
     fallback_token: &str,
     actor: &str,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    evidence_reader: Arc<dyn EvidenceReader>,
 ) -> Result<Option<(Arc<GovernedGatewayState>, Router)>, String> {
     let env_opt = |name: &str| {
         std::env::var(name)
@@ -3492,6 +3458,22 @@ pub fn build_router_from_env(
     match (activation_db, dispatch_db, trust_store, signing_keys) {
         (None, None, None, None) => Ok(None),
         (Some(act), Some(disp), Some(trust), Some(keys)) => {
+            let warden_socket = env_opt(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    format!(
+                        "FAIL_CLOSED: {} must be set to mount /v1/governed/*",
+                        arkhe_kernel::warden_client::WARDEN_SOCKET_ENV
+                    )
+                })?;
+            let timeout_ms = env_opt(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
+            let warden: Arc<dyn WardenClient> = Arc::new(UnixSocketWardenClient::new(
+                warden_socket,
+                Duration::from_millis(timeout_ms),
+            ));
             let token = env_opt("ARKHE_GOVERNED_TOKEN")
                 .unwrap_or_else(|| fallback_token.to_string());
             let operator_token = env_opt("ARKHE_GOVERNED_OPERATOR_TOKEN")
@@ -3510,7 +3492,14 @@ pub fn build_router_from_env(
                 operator_id,
             };
             let trust_options = crate::policy::TrustStoreLoadOptions::production_from_env()?;
-            build_mounted_router_with_options(&cfg, evidence_mirror, trust_options).map(Some)
+            build_mounted_router_with_options(
+                &cfg,
+                evidence_mirror,
+                evidence_reader,
+                warden,
+                trust_options,
+            )
+            .map(Some)
         }
         _ => Err(
             "ARKHE_GOVERNED_ACTIVATION_DB, ARKHE_GOVERNED_DISPATCH_DB, ARKHE_GOVERNED_TRUST_STORE, and ARKHE_GOVERNED_SIGNING_KEYS must all be set together to mount /v1/governed/*"
