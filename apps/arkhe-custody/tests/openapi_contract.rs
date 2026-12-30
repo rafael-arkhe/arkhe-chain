@@ -528,7 +528,7 @@ async fn custody_rejects_unauthenticated_malformed_json_with_401_and_enforces_f0
     }));
 
     // 1. Requisições não autenticadas com JSON malformado (ou sem Content-Type) devem retornar 401 RFC 9457,
-    //    nunca 400/415/422 por extração de JSON antes de `state.authorize(&headers)`.
+    //    nunca 400/415/422 por extração de JSON antes da autenticação Bearer em middleware.
     for (uri, auth_header, content_type, body) in [
         (
             "/v1/custody/commit",
@@ -587,6 +587,14 @@ async fn custody_rejects_unauthenticated_malformed_json_with_401_and_enforces_f0
             "unauthorized",
         );
     }
+
+    // /healthz continua acessível sem Bearer
+    let health_resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
 
     // 2. Requisições autenticadas com violações F-01 (chaves duplicadas, campos desconhecidos, JSON malformado)
     //    em POST /v1/custody/commit devem retornar 400 Bad Request RFC 9457.
