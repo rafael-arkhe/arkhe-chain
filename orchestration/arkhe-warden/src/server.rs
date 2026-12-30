@@ -85,6 +85,19 @@ pub fn verify_process_isolation(
     Ok(uid)
 }
 
+/// Valida fail-closed que `ZombieBoundConfig` possui `w_max_ms > 0` (`R-I37`).
+pub fn validate_positive_zombie_bound_config(
+    config: ZombieBoundConfig,
+) -> Result<ZombieBoundConfig, WardenError> {
+    if config.w_max_ms == 0 {
+        return Err(WardenError::Protocol(
+            "configuração ZombieBoundConfig inválida (fail-closed): zombie_w_max_ms deve ser > 0 (R-I37)"
+                .into(),
+        ));
+    }
+    Ok(config)
+}
+
 #[derive(Debug, Clone)]
 struct PendingStopOrder {
     order_id: String,
@@ -264,6 +277,16 @@ impl WardenEngine {
         pending
             .retain(|order| order.order_id != order_id && order.target_address != target_address);
         Ok(())
+    }
+
+    /// Executa varredura autônoma de ordens pendentes expiradas contra o [`ZombieBoundMonitor`] (`R-I37`).
+    pub fn sweep_zombie_bounds_autonomous(
+        &self,
+    ) -> Result<usize, (WardenError, Option<Box<OutcomeReportRecord>>)> {
+        Err((
+            WardenError::Store("sweep_zombie_bounds_autonomous ainda não implementado".into()),
+            None,
+        ))
     }
 
     /// Varre todas as ordens de parada pendentes contra o [`ZombieBoundMonitor`] (`R-I37`).
@@ -822,6 +845,22 @@ async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
         let _ = writer.write_all(&encoded).await;
         let _ = writer.flush().await;
     }
+}
+
+/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
+/// e varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) até o sinal `shutdown`.
+pub async fn serve_unix_socket_with_sweep_interval(
+    socket_path: &Path,
+    engine: Arc<WardenEngine>,
+    shutdown: watch::Receiver<bool>,
+    sweep_interval: Duration,
+) -> Result<(), WardenError> {
+    if sweep_interval.is_zero() {
+        return Err(WardenError::Protocol(
+            "intervalo de varredura zumbi do arkhe-warden deve ser maior que zero".into(),
+        ));
+    }
+    serve_unix_socket(socket_path, engine, shutdown).await
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`

@@ -28,6 +28,16 @@ pub enum InitialWardenMode {
     Open,
 }
 
+/// Ordem de parada/revogação pendente persistida no SQLite WAL para varredura
+/// autônoma do `ZombieBoundMonitor` (`R-I37`, `R-I39`) através de reinícios.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOrderRecord {
+    pub order_id: String,
+    pub target_address: String,
+    pub created_at_ms: u64,
+    pub synthesized_unknown: Option<OutcomeReportRecord>,
+}
+
 fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
@@ -692,6 +702,68 @@ impl SqliteWardenStore {
                 |row| row.get(0),
             )
             .map_err(|e| WardenError::Store(format!("falha ao consultar revoked_grants: {e}")))
+    }
+
+    /// Registra de forma idempotente uma ordem pendente no SQLite WAL (`R-I37`).
+    pub fn register_pending_order(
+        &mut self,
+        _order_id: &str,
+        _target_address: &str,
+        _created_at_ms: u64,
+    ) -> Result<(), WardenError> {
+        Err(WardenError::Store(
+            "register_pending_order ainda não implementado".into(),
+        ))
+    }
+
+    /// Remove ordens pendentes correspondentes a `order_id` ou `target_address`.
+    pub fn clear_pending_order(
+        &mut self,
+        _order_id: &str,
+        _target_address: &str,
+    ) -> Result<usize, WardenError> {
+        Err(WardenError::Store(
+            "clear_pending_order ainda não implementado".into(),
+        ))
+    }
+
+    /// Remove ordens pendentes de halt global ou já sintetizadas como `Unknown` após reset (`W4`).
+    pub fn clear_halt_and_synthesized_pending_orders(&mut self) -> Result<usize, WardenError> {
+        Err(WardenError::Store(
+            "clear_halt_and_synthesized_pending_orders ainda não implementado".into(),
+        ))
+    }
+
+    /// Conta quantas ordens de parada/revogação pendentes existem no SQLite WAL.
+    pub fn count_pending_orders(&self) -> Result<usize, WardenError> {
+        Err(WardenError::Store(
+            "count_pending_orders ainda não implementado".into(),
+        ))
+    }
+
+    /// Lista ordens pendentes cuja idade (`now_ms - created_at_ms`) excede `bound_ms` (`R-I37`).
+    pub fn list_expired_pending_orders(
+        &self,
+        _now_ms: u64,
+        _bound_ms: u64,
+    ) -> Result<Vec<PendingOrderRecord>, WardenError> {
+        Err(WardenError::Store(
+            "list_expired_pending_orders ainda não implementado".into(),
+        ))
+    }
+
+    /// Sintetiza e persiste atomicamente `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden`
+    /// uma única vez para `order_id` (`R-I37`, `R-I39`).
+    pub fn mark_pending_order_unknown(
+        &mut self,
+        _order_id: &str,
+        _detail: &str,
+        _actor: &str,
+        _now_unix: i64,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Store(
+            "mark_pending_order_unknown ainda não implementado".into(),
+        ))
     }
 }
 
