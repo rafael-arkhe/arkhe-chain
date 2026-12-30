@@ -120,9 +120,24 @@ class BrokerService(ThreadingHTTPServer):
         return int(self.server_address[1])
 
 
+def _require_finite_float(value: object, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid boolean numeric parameter: {name}")
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid numeric parameter: {name}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite numeric parameter: {name}")
+    return parsed
+
+
 def _parse_advisory_query(query: str, defaults: dict) -> tuple[dict, str | None]:
     params = parse_qs(query, keep_blank_values=False)
-    telemetry = {key: float(defaults.get(key, 0.0)) for key in _TELEMETRY_KEYS}
+    telemetry = {
+        key: _require_finite_float(defaults.get(key, 0.0), f"default telemetry parameter: {key}")
+        for key in _TELEMETRY_KEYS
+    }
     for key in _TELEMETRY_KEYS:
         if key in params:
             raw_val = params[key][0]
@@ -148,10 +163,11 @@ def _build_ranked_actions(plan: dict, *, canonical_v2: bool = False) -> list[dic
             if not action or action in seen:
                 continue
             seen.add(action)
+            value = _require_finite_float(cand.get("value", 0.0), f"candidate value: {action}")
             ranked.append(
                 {
                     "action": action,
-                    "value": float(cand.get("value", 0.0)),
+                    "value": value,
                     "ethics": str(cand.get("ethics", "ALLOW")),
                     "rollout_depth": int(cand.get("rollout_depth", plan.get("horizon", 1))),
                 }
@@ -241,7 +257,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_error(405)
 
     def _send(self, payload: dict, status: int = 200) -> None:
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, allow_nan=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

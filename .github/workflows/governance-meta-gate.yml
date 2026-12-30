@@ -84,6 +84,7 @@ jobs:
             scripts/check_nist_ai_rmf_matrix.py \
             scripts/check_l2_manifest_audit.py \
             scripts/verify_federated_sovereignty_contract.py \
+            scripts/rust_db_t_aggregator.py \
             tools/scripts/check_repo_hygiene.py; do
             python3 "$script" --help > /dev/null
           done
@@ -109,7 +110,11 @@ jobs:
             scripts/tests/test_evidence_harnesses.py \
             scripts/tests/test_orin_trt_vision_worker.py \
             scripts/tests/test_verify_federated_sovereignty_contract.py \
+            scripts/tests/test_aaca_asi_db_arch_canonical_spec.py \
+            scripts/tests/test_rust_db_t_aggregator.py \
             ops/multicloud/tests/test_admission_policy.py -v
+      - name: Verify AACA-ASI-DB-ARCH Rust DB-T mapping manifest (--validate-only)
+        run: python3 scripts/rust_db_t_aggregator.py --validate-only
       - name: Run static structure and hardened HTTP egress audit
         run: python3 scripts/static_audit.py
       - name: Audit L2 model manifests (expressivity_class & permutation composition)

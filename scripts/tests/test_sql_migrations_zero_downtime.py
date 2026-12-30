@@ -444,9 +444,17 @@ $$ LANGUAGE plpgsql;
             self.assertIn("MISSING_LOCK_TIMEOUT", fail_res.stderr)
             self.assertIn("NON_CONCURRENT_INDEX", fail_res.stderr)
 
+    def test_ci_workflow_enables_check_rust_uuid_v4(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(
+            wf,
+            r"python3?\s+scripts/check_sql_migrations_zero_downtime\.py\b[^\n]*--check-rust-uuid-v4",
+            "multicloud-validate.yml deve invocar scripts/check_sql_migrations_zero_downtime.py com --check-rust-uuid-v4",
+        )
+
     def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("scripts/check_sql_migrations_zero_downtime.py", wf)
+        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
 
         # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
@@ -495,6 +503,15 @@ $$ LANGUAGE plpgsql;
                 f"{mig_dir}/**",
                 pr_paths,
                 f"multicloud-validate.yml on.pull_request.paths omite '{mig_dir}/**'",
+            )
+        for rust_dir in linter.DEFAULT_RUST_PERSISTENCE_DIRS:
+            covered = any(
+                p == f"{rust_dir}/**" or (p.endswith("/**") and rust_dir.startswith(p[:-2]))
+                for p in pr_paths
+            )
+            self.assertTrue(
+                covered,
+                f"multicloud-validate.yml on.pull_request.paths omite cobertura para '{rust_dir}'",
             )
 
     def test_rejects_duplicate_index_definition(self) -> None:
@@ -600,6 +617,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_FINANCIAL_FLOAT_TYPE,
                 linter.RULE_MV_MISSING_UNIQUE_INDEX,
                 linter.RULE_UUID_V4_DEFAULT,
+                linter.RULE_REPEATING_COLUMN_GROUP,
+                linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1852,6 +1871,18 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         )
 
     def test_cli_check_rust_uuid_v4_enforces_persistence_modules(self) -> None:
+        self.assertEqual(
+            linter.DEFAULT_RUST_PERSISTENCE_DIRS,
+            (
+                "apps/arkhe-ask/src",
+                "apps/arkhe-custody/src",
+                "storage/sql/crates/arkhe-sql/src",
+                "orchestration/arkhe-broker-daemon/src",
+                "orchestration/arkhe-runtime/src",
+                "integration/arkhe-bugbounty/src",
+                "integration/arkhe-ritual/src",
+            ),
+        )
         # 1. Repositório real deve passar limpo com --check-rust-uuid-v4 após migração para UUIDv7.
         repo_proc = subprocess.run(
             [
@@ -1874,6 +1905,17 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         repo_payload = json.loads(repo_proc.stdout)
         self.assertEqual(repo_payload["status"], "ok")
         self.assertEqual(repo_payload["violations"], [])
+        for expected_file in (
+            "orchestration/arkhe-broker-daemon/src/queue.rs",
+            "orchestration/arkhe-runtime/src/preview/dispatch.rs",
+            "integration/arkhe-bugbounty/src/postgres.rs",
+            "integration/arkhe-ritual/src/store.rs",
+        ):
+            self.assertIn(
+                expected_file,
+                repo_payload["checked_files"],
+                f"gate --check-rust-uuid-v4 deve auditar {expected_file}",
+            )
 
         # 2. Diretório temporário com uso não justificado de Uuid::new_v4() deve falhar fechado.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2179,6 +2221,185 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertEqual(
             linter.lint_migration_text(
                 "20261228000061_do_safe_batch_and_new_table.sql", safe_do_sql
+            ),
+            [],
+        )
+
+    def test_rejects_repeating_column_group_and_allows_normalized_or_opt_out(self) -> None:
+        unsafe_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE bad_1nf_contacts (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tenant_id text NOT NULL,
+            tag1 text,
+            tag2 text,
+            phone_1 text,
+            phone_2 text,
+            phone_3 text,
+            approver_1_id uuid,
+            approver_2_id uuid
+        );
+
+        DO $$
+        BEGIN
+            CREATE TABLE bad_1nf_in_do (
+                id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+                slot_0 text,
+                slot_1 text
+            );
+        END $$;
+        """
+        findings = linter.lint_migration_text(
+            "storage/sql/migrations/20261229000100_bad_1nf.sql",
+            unsafe_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings],
+            [
+                linter.RULE_REPEATING_COLUMN_GROUP,
+                linter.RULE_REPEATING_COLUMN_GROUP,
+                linter.RULE_REPEATING_COLUMN_GROUP,
+                linter.RULE_REPEATING_COLUMN_GROUP,
+            ],
+        )
+        joined_messages = "\n".join(f.message for f in findings)
+        self.assertIn("`tag1`, `tag2`", joined_messages)
+        self.assertIn("`phone_1`, `phone_2`, `phone_3`", joined_messages)
+        self.assertIn("`approver_1_id`, `approver_2_id`", joined_messages)
+        self.assertIn("`slot_0`, `slot_1`", joined_messages)
+
+        # Sem falsos positivos em colunas técnicas não sequenciais ou tabelas normalizadas 1:N.
+        safe_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE normalized_contacts (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tenant_id text NOT NULL,
+            digest_sha256 bytea NOT NULL,
+            digest_sha512 bytea,
+            source_ipv4 inet,
+            source_ipv6 inet,
+            schema_v1 text
+        );
+
+        CREATE TABLE normalized_contact_tags (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            contact_id uuid NOT NULL REFERENCES normalized_contacts(id) ON DELETE CASCADE,
+            tag text NOT NULL
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261229000101_good_1nf.sql",
+                safe_sql,
+            ),
+            [],
+        )
+
+        # Opt-out explícito libera o grupo repetitivo quando justificado.
+        opt_out_sql = """
+        -- zero-downtime-allow: REPEATING_COLUMN_GROUP (layout fixo de 2 linhas de endereço postal exigido por integração fiscal)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE fiscal_addresses (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            address_line_1 text NOT NULL,
+            address_line_2 text
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261229000102_opt_out_1nf.sql",
+                opt_out_sql,
+            ),
+            [],
+        )
+
+    def test_forbids_polymorphic_association_even_with_check_and_accepts_exclusive_arc(
+        self,
+    ) -> None:
+        # 1. Par polimórfico <prefix>_type + <prefix>_id deve ser rejeitado MESMO com CHECK (... IN (...)).
+        unsafe_with_check_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE audit_comments (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tenant_id text NOT NULL,
+            target_type text NOT NULL CHECK (target_type IN ('invoice', 'receipt')),
+            target_id uuid NOT NULL,
+            body text NOT NULL
+        );
+
+        DO $$
+        BEGIN
+            EXECUTE 'CREATE TABLE nested_links (
+                id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+                entity_type text NOT NULL CHECK (entity_type IN (''order'', ''payout'')),
+                entity_id uuid NOT NULL
+            )';
+        END $$;
+        """
+        findings = linter.lint_migration_text(
+            "storage/sql/migrations/20261229000110_bad_polymorphic.sql",
+            unsafe_with_check_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings],
+            [
+                linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
+                linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
+            ],
+        )
+        self.assertIn("`target_type` + `target_id`", findings[0].message)
+        self.assertIn("Exclusive Arc", findings[0].message)
+        self.assertIn("num_nonnulls", findings[0].message)
+        self.assertIn("`entity_type` + `entity_id`", findings[1].message)
+
+        # 2. Exclusive Arc (FKs nullable distintas + CHECK (num_nonnulls(...) = 1)) e colunas isoladas passam.
+        exclusive_arc_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE audit_comments_exclusive_arc (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tenant_id text NOT NULL,
+            invoice_id uuid REFERENCES invoices(id) ON DELETE CASCADE,
+            receipt_id uuid REFERENCES receipts(id) ON DELETE CASCADE,
+            body text NOT NULL,
+            CHECK (num_nonnulls(invoice_id, receipt_id) = 1)
+        );
+
+        CREATE TABLE non_polymorphic_events (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            tenant_id text NOT NULL,
+            evidence_type text NOT NULL,
+            type text NOT NULL
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261229000111_good_exclusive_arc.sql",
+                exclusive_arc_sql,
+            ),
+            [],
+        )
+
+        # 3. Opt-out explícito via `-- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN` libera tabela de ledger/auditoria.
+        opt_out_sql = """
+        -- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN (ledger imutável endereçado por digest heterogêneo sem FK por tabela)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE immutable_ledger_refs (
+            tenant_id text NOT NULL,
+            object_type text NOT NULL CHECK (object_type IN ('WorkIntent', 'WorkerExecutionRecord')),
+            object_id bytea NOT NULL CHECK (octet_length(object_id) = 32),
+            PRIMARY KEY (tenant_id, object_type, object_id)
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261229000112_opt_out_polymorphic.sql",
+                opt_out_sql,
             ),
             [],
         )

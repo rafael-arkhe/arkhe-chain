@@ -10,7 +10,17 @@ const BASE58_MAP = new Map<string, number>(
 const ED25519_MULTICODEC_PREFIX = new Uint8Array([0xed, 0x01]);
 const ED25519_PUBLIC_KEY_LENGTH = 32;
 
+/**
+ * Prefixo canônico de PeerId libp2p Ed25519 (Identity multihash 0x00, len 0x24 = 36 bytes,
+ * protobuf PublicKey { Type = Ed25519 (0x08 0x01), Data = 32 bytes (0x12 0x20) }).
+ */
+const LIBP2P_ED25519_PEER_ID_PREFIX = new Uint8Array([
+  0x00, 0x24, 0x08, 0x01, 0x12, 0x20,
+]);
+
+const CHALLENGE_DOMAIN_SEPARATOR = "arkhe-p2p-browser-challenge-v1";
 const HANDSHAKE_DOMAIN_SEPARATOR = "arkhe-p2p-browser-handshake-v1";
+const RECEIPT_DOMAIN_SEPARATOR = "arkhe-p2p-browser-receipt-v1";
 const FRAME_DOMAIN_SEPARATOR = "arkhe-p2p-browser-frame-v1";
 
 /**
@@ -148,6 +158,68 @@ export function decodeEd25519DidKey(did: string): Uint8Array {
   return decoded.slice(ED25519_MULTICODEC_PREFIX.length);
 }
 
+/**
+ * Codifica uma chave pública Ed25519 bruta (32 bytes) no formato canônico `PeerId` libp2p (`12D3KooW...`).
+ */
+export function encodeEd25519PeerId(publicKeyRaw: Uint8Array): string {
+  if (publicKeyRaw.length !== ED25519_PUBLIC_KEY_LENGTH) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      `Chave pública Ed25519 para PeerId deve ter exatamente ${ED25519_PUBLIC_KEY_LENGTH} bytes.`
+    );
+  }
+  const encoded = new Uint8Array(
+    LIBP2P_ED25519_PEER_ID_PREFIX.length + ED25519_PUBLIC_KEY_LENGTH
+  );
+  encoded.set(LIBP2P_ED25519_PEER_ID_PREFIX, 0);
+  encoded.set(publicKeyRaw, LIBP2P_ED25519_PEER_ID_PREFIX.length);
+  return encodeBase58Btc(encoded);
+}
+
+/**
+ * Decodifica um `PeerId` libp2p Ed25519 (`12D3KooW...`) para os 32 bytes brutos da chave pública.
+ * Rejeita fail-closed PeerIDs placeholder ou com multihash/protobuf inválido.
+ */
+export function decodeEd25519PeerId(peerId: string): Uint8Array {
+  if (
+    typeof peerId !== "string" ||
+    peerId.trim().length === 0 ||
+    /ArkheRelayDomainBP2|placeholder/i.test(peerId)
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      `PeerId de relay inválido ou placeholder proibido: '${String(peerId)}'.`
+    );
+  }
+  let decoded: Uint8Array;
+  try {
+    decoded = decodeBase58Btc(peerId);
+  } catch (error) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      `PeerId de relay não é Base58BTC válido: '${peerId}'.`,
+      { cause: error }
+    );
+  }
+  const expectedLen =
+    LIBP2P_ED25519_PEER_ID_PREFIX.length + ED25519_PUBLIC_KEY_LENGTH;
+  if (decoded.length !== expectedLen) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      `PeerId Ed25519 inválido (esperados ${expectedLen} bytes, recebidos ${decoded.length}).`
+    );
+  }
+  for (let i = 0; i < LIBP2P_ED25519_PEER_ID_PREFIX.length; i += 1) {
+    if (decoded[i] !== LIBP2P_ED25519_PEER_ID_PREFIX[i]) {
+      throw new FailClosedBrowserP2PError(
+        "HANDSHAKE_CHALLENGE_INVALID",
+        "Prefixo multihash/protobuf Ed25519 inválido no PeerId do relay."
+      );
+    }
+  }
+  return decoded.slice(LIBP2P_ED25519_PEER_ID_PREFIX.length);
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (const byte of bytes) {
@@ -184,6 +256,34 @@ export function bytesToBase64(bytes: Uint8Array): string {
   );
 }
 
+export interface ChallengeTranscriptInput {
+  readonly relayPeerId: string;
+  readonly relayPublicKeyHex: string;
+  readonly clientDid: string;
+  readonly nonce: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+}
+
+/**
+ * Serializa de forma determinística o transcript assinado pela chave Ed25519 do relay
+ * ao emitir `RelayHandshakeChallenge`.
+ */
+export function buildChallengeTranscript(
+  input: ChallengeTranscriptInput
+): Uint8Array {
+  const canonical = [
+    CHALLENGE_DOMAIN_SEPARATOR,
+    `relayPeerId=${input.relayPeerId}`,
+    `relayPublicKeyHex=${input.relayPublicKeyHex}`,
+    `clientDid=${input.clientDid}`,
+    `nonce=${input.nonce}`,
+    `issuedAt=${input.issuedAt}`,
+    `expiresAt=${input.expiresAt}`,
+  ].join("\n");
+  return new TextEncoder().encode(canonical);
+}
+
 export interface HandshakeTranscriptInput {
   readonly relayUrl: string;
   readonly relayId: string;
@@ -208,6 +308,38 @@ export function buildHandshakeTranscript(
     `nonce=${input.nonce}`,
     `issuedAt=${input.issuedAt}`,
     `expiresAt=${input.expiresAt}`,
+  ].join("\n");
+  return new TextEncoder().encode(canonical);
+}
+
+export interface ReceiptTranscriptInput {
+  readonly relayPeerId: string;
+  readonly sessionId: string;
+  readonly clientDid: string;
+  readonly nonce: string;
+  readonly activeTransport: string;
+  readonly verifiedPeerIds: readonly string[];
+  readonly verifiedPeerCount: number;
+  readonly serverTime: string;
+}
+
+/**
+ * Serializa de forma determinística o transcript assinado pela chave Ed25519 do relay
+ * ao emitir `RelayHandshakeReceipt`.
+ */
+export function buildReceiptTranscript(
+  input: ReceiptTranscriptInput
+): Uint8Array {
+  const canonical = [
+    RECEIPT_DOMAIN_SEPARATOR,
+    `relayPeerId=${input.relayPeerId}`,
+    `sessionId=${input.sessionId}`,
+    `clientDid=${input.clientDid}`,
+    `nonce=${input.nonce}`,
+    `activeTransport=${input.activeTransport}`,
+    `verifiedPeerIds=${input.verifiedPeerIds.join(",")}`,
+    `verifiedPeerCount=${input.verifiedPeerCount}`,
+    `serverTime=${input.serverTime}`,
   ].join("\n");
   return new TextEncoder().encode(canonical);
 }

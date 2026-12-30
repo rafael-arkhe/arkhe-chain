@@ -472,6 +472,12 @@ class TestStaticAudit(unittest.TestCase):
                 "pub fn central(url: &str) {\n    let _ = PgConnectOptions::from_str(url);\n}\n",
                 encoding="utf-8",
             )
+            arkhe_sql_pool_file = tmp_root / "storage/sql/crates/arkhe-sql-pool/src/lib.rs"
+            arkhe_sql_pool_file.parent.mkdir(parents=True, exist_ok=True)
+            arkhe_sql_pool_file.write_text(
+                "pub fn central_pool(url: &str) {\n    let _ = PgConnectOptions::from_str(url);\n}\n",
+                encoding="utf-8",
+            )
             integration_test = tmp_root / "state/demo-state/tests/postgres_resume.rs"
             integration_test.parent.mkdir(parents=True, exist_ok=True)
             integration_test.write_text(

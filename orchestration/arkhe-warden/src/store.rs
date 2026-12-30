@@ -10,7 +10,7 @@
 //!   preservando integralmente todas as linhas de `revoked_grants`.
 
 use crate::protocol::{
-    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, KillHookOutcomeV42,
+    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
     OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenError, WardenHaltState,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -522,7 +522,7 @@ impl SqliteWardenStore {
         &mut self,
         order_id: &str,
         target_address: &str,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: &str,
         actor: &str,
@@ -543,7 +543,7 @@ impl SqliteWardenStore {
             return Err(WardenError::EmptyField { field: "actor" });
         }
         // Invariante R-I39: `Unknown` é exclusivo do `Warden`.
-        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcomeV42::Unknown {
+        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcome::Unknown {
             return Err(WardenError::WorkerCannotReportUnknown);
         }
 
@@ -653,7 +653,7 @@ impl SqliteWardenStore {
                 row.map_err(|e| {
                     WardenError::Store(format!("falha ao ler linha de kill_hook_outcomes: {e}"))
                 })?;
-            let outcome = KillHookOutcomeV42::parse_str(&outcome_str).ok_or_else(|| {
+            let outcome = KillHookOutcome::parse_str(&outcome_str).ok_or_else(|| {
                 WardenError::Store(format!(
                     "outcome corrompido em kill_hook_outcomes: '{outcome_str}'"
                 ))

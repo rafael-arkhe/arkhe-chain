@@ -691,7 +691,6 @@ try:
     )
 except ImportError:  # pragma: no cover - allows stdlib-only imports
     pass
-
 __all__ = [
     "A3LogisticRegression",
     "A3LogisticRegressionProtocol",

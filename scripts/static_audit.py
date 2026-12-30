@@ -55,6 +55,10 @@ _REQWEST_IMPORT_RE = re.compile(r"\breqwest\b")
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 ARKHE_SQL_SRC_PREFIX = "storage/sql/crates/arkhe-sql/src/"
+ARKHE_SQL_SRC_PREFIXES: tuple[str, ...] = (
+    ARKHE_SQL_SRC_PREFIX,
+    "storage/sql/crates/arkhe-sql-pool/src/",
+)
 
 # Allowlist congelada de helpers legítimos fora de `arkhe-sql` que já invocam
 # explicitamente `arkhe_sql::pool::validate_database_url_environment(...)` antes de
@@ -195,7 +199,7 @@ def audit_direct_pg_connections(
         if rs_path.name.endswith("_test.rs"):
             continue
         rel_posix = rs_path.relative_to(root).as_posix()
-        if rel_posix.startswith(ARKHE_SQL_SRC_PREFIX) or rel_posix in allowlist:
+        if rel_posix.startswith(ARKHE_SQL_SRC_PREFIXES) or rel_posix in allowlist:
             continue
         source = _read_text_or_empty(rs_path)
         if "PgPool" not in source and "PgConnectOptions" not in source:

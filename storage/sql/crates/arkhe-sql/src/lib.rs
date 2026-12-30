@@ -3,7 +3,7 @@ pub mod error;
 pub mod idempotency;
 pub mod mmr;
 pub mod models;
-pub mod pool;
+pub use arkhe_sql_pool as pool;
 pub mod projections;
 pub mod repositories;
 pub mod rls;

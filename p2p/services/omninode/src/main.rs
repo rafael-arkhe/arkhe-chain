@@ -637,6 +637,52 @@ async fn main() {
         }
     };
 
+    let browser_ws_addr: Option<SocketAddr> = std::env::var("OMNINODE_BROWSER_WS_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|v| {
+            v.parse()
+                .expect("OMNINODE_BROWSER_WS_ADDR deve ser um SocketAddr válido")
+        });
+
+    let browser_ws_task = if let Some(ws_addr) = browser_ws_addr {
+        match server.spawn_browser_handshake_ws_server(ws_addr).await {
+            Ok((bound_ws_addr, shutdown_tx, handle)) => {
+                tracing::info!(
+                    service = "omninode",
+                    browser_ws_addr = %bound_ws_addr,
+                    peer_id = %server.peer_id(),
+                    path = omninode_service::server::BROWSER_HANDSHAKE_PATH,
+                    "Servidor WebSocket de handshake Ed25519 do Browser Node ativo"
+                );
+                println!(
+                    "OMNINODE_BROWSER_WS_READY={} PEER_ID={}",
+                    bound_ws_addr,
+                    server.peer_id()
+                );
+                Some((shutdown_tx, handle))
+            }
+            Err(err) => {
+                if let Some((cancel_tx, handle)) = reloader_task {
+                    let _ = cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                }
+                health_task.abort();
+                tracing::error!(
+                    service = "omninode",
+                    browser_ws_addr = %ws_addr,
+                    error = %err,
+                    "Erro ao iniciar servidor WebSocket de handshake do Browser Node"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     tracing::info!(
         service = "omninode",
         peer_id = %server.peer_id(),
@@ -661,6 +707,10 @@ async fn main() {
         );
         0
     };
+    if let Some((ws_shutdown_tx, ws_handle)) = browser_ws_task {
+        let _ = ws_shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_handle).await;
+    }
     if let Some((cancel_tx, handle)) = reloader_task {
         let _ = cancel_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

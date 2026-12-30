@@ -8,6 +8,7 @@
 --      proibição de exclusão histórica em `dim_tenant_subscription_scd2` (`BEFORE DELETE`).
 --   4. Privilégio mínimo: `REVOKE ALL ... FROM PUBLIC` e concessão restrita a `arkhe_cloud_billing_app`.
 -- zero-downtime-allow: NON_CONCURRENT_INDEX (índices criados apenas em tabelas e materialized views recém-criadas na mesma migração transacional, sem tráfego pré-existente)
+-- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN (colunas source_event_id/source_event_type e event_id/event_type registram metadados de eventos externos Stripe em ledger analítico SCD2/fato, sem associação polimórfica entre tabelas internas)
 
 SET LOCAL lock_timeout = '5s';
 

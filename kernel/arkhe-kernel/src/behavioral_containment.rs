@@ -214,6 +214,106 @@ impl ContainmentLevel {
     }
 }
 
+/// Projeção canônica do estado operacional de execução na tríade RED-ARKHE v4.2 (`R-I41`),
+/// separando explicitamente a banda de execução da resposta discreta de contenção `L0–L5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ExecutionBand {
+    /// Operação dentro do envelope nominal (`ExecutionState::Nominal`).
+    Nominal = 0,
+    /// Operação fora do nominal mas ainda sob contenção graduada/supervisionada (`L1–L3`:
+    /// `Caution`, `Restricted`, `HitlRequired`).
+    OffNominal = 1,
+    /// Operação não-nominal fora do envelope seguro (`L4–L5`: `GracefulTermination`,
+    /// `AbsorbingHalt`), bloqueando despacho autônomo em modo fail-closed.
+    NonNominal = 2,
+}
+
+impl ExecutionBand {
+    /// Retorna o valor numérico ordinal (`0..=2`) da banda canônica de execução (`R-I41`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Retorna o identificador textual canônico (`"NOMINAL"`, `"OFF_NOMINAL"`, `"NON_NOMINAL"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "NOMINAL",
+            Self::OffNominal => "OFF_NOMINAL",
+            Self::NonNominal => "NON_NOMINAL",
+        }
+    }
+
+    /// Compõe múltiplas bandas de execução exclusivamente via `max()` (`R-I41`).
+    pub fn compose_max<I>(bands: I) -> Self
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        bands.into_iter().fold(Self::Nominal, std::cmp::max)
+    }
+}
+
+/// Status formal de um invariante na matriz canônica RED-ARKHE v4.2 (`R-I01..R-I43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RedArkheInvariantStatus {
+    /// Invariante ativo com enforcement executável e teste negativo dedicado.
+    Enforced,
+    /// Slot numericamente reservado e reconciliado formalmente na matriz `R-I01..R-I43`
+    /// (fail-closed: nunca promovido silenciosamente para `Enforced` sem especificação).
+    ReservedReconciled,
+}
+
+/// Entrada canônica da matriz de cobertura RED-ARKHE v4.2 (`R-I01..R-I43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RedArkheInvariantEntry {
+    /// Identificador canônico do invariante (ex.: `"R-I32"`).
+    pub id: &'static str,
+    /// Pilar ou fronteira associada na especificação RED-ARKHE v4.2.
+    pub pillar: &'static str,
+    /// Status formal reconciliado do invariante.
+    pub status: RedArkheInvariantStatus,
+    /// Justificativa auditável da reserva/reconciliação na matriz `R-I01..R-I43`.
+    pub reconciliation_note: &'static str,
+}
+
+/// Total canônico de slots da matriz RED-ARKHE v4.2 (`R-I01..R-I43`).
+pub const RED_ARKHE_V42_MATRIX_TOTAL: usize = 43;
+
+/// Registro formal de reconciliação dos 2 slots reservados (`R-I32..R-I33`) entre
+/// o fechamento de P12 v4.0 (`R-I31`) e o início de P9 v4.2 (`R-I34`), eliminando
+/// lacunas não declaradas na matriz `R-I01..R-I43` sem fabricar enforcement fictício.
+pub const RED_ARKHE_V42_RESERVED_INVARIANTS: [RedArkheInvariantEntry; 2] = [
+    RedArkheInvariantEntry {
+        id: "R-I32",
+        pillar: "RESERVED_V42_BOUNDARY",
+        status: RedArkheInvariantStatus::ReservedReconciled,
+        reconciliation_note: "Slot reservado entre P12 v4.0 (R-I31) e P9 v4.2 (R-I34); reconciliado em modo fail-closed sem promoção silenciosa.",
+    },
+    RedArkheInvariantEntry {
+        id: "R-I33",
+        pillar: "RESERVED_V42_BOUNDARY",
+        status: RedArkheInvariantStatus::ReservedReconciled,
+        reconciliation_note: "Slot reservado entre P12 v4.0 (R-I31) e P9 v4.2 (R-I34); reconciliado em modo fail-closed sem promoção silenciosa.",
+    },
+];
+
+/// Consulta fail-closed do status canônico de um invariante na matriz RED-ARKHE v4.2 (`R-I01..R-I43`).
+///
+/// - `R-I01..R-I31` e `R-I34..R-I43` => `Some(RedArkheInvariantStatus::Enforced)`.
+/// - `R-I32` e `R-I33` => `Some(RedArkheInvariantStatus::ReservedReconciled)`.
+/// - Qualquer outro identificador (fora de faixa, malformado ou com espaços) => `None`.
+pub fn red_arkhe_v42_invariant_status(id: &str) -> Option<RedArkheInvariantStatus> {
+    let suffix = id.strip_prefix("R-I")?;
+    if suffix.len() != 2 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: u8 = suffix.parse().ok()?;
+    match number {
+        1..=31 | 34..=43 => Some(RedArkheInvariantStatus::Enforced),
+        32 | 33 => Some(RedArkheInvariantStatus::ReservedReconciled),
+        _ => None,
+    }
+}
+
 /// Estado operacional de execução ortogonal à resposta de enforcement (`R-I41`).
 ///
 /// Ordenado monotonicamente de [`ExecutionState::Nominal`] até [`ExecutionState::AbsorbingHalt`],
@@ -295,6 +395,17 @@ impl ExecutionState {
     /// Indica se o estado exige aprovação humana (`HitlRequired` ou superior).
     pub const fn requires_hitl(self) -> bool {
         (self as u8) >= (Self::HitlRequired as u8)
+    }
+
+    /// Projeta deterministicamente o estado de execução na tríade canônica
+    /// `Nominal / OffNominal / NonNominal` (`R-I41`), separando explicitamente o estado
+    /// operacional de execução da resposta discreta `L0–L5`.
+    pub const fn execution_band(&self) -> ExecutionBand {
+        match self {
+            Self::Nominal => ExecutionBand::Nominal,
+            Self::Caution | Self::Restricted | Self::HitlRequired => ExecutionBand::OffNominal,
+            Self::GracefulTermination | Self::AbsorbingHalt => ExecutionBand::NonNominal,
+        }
     }
 }
 
@@ -1617,6 +1728,11 @@ impl BehavioralContainmentMachine {
     /// Retorna o estado operacional de execução atual (`R-I41`).
     pub const fn execution_state(&self) -> ExecutionState {
         ExecutionState::from_level_and_caution(self.current_level, self.caution_active)
+    }
+
+    /// Retorna a projeção canônica `Nominal / OffNominal / NonNominal` do estado atual (`R-I41`).
+    pub const fn execution_band(&self) -> ExecutionBand {
+        self.execution_state().execution_band()
     }
 
     /// Retorna a resposta de enforcement atual (`R-I41`).

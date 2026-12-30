@@ -18,6 +18,9 @@ use std::{
 /// Limite máximo de bytes aceito para o documento JSON de descoberta OIDC do Keycloak (`64 KiB`).
 pub const MAX_OIDC_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
 
+/// Limite máximo de bytes aceito para o documento JSON de JWKS do Keycloak (`128 KiB`).
+pub const MAX_JWKS_BODY_BYTES: usize = 128 * 1024;
+
 fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     arkhe_telemetry::apply_w3c_trace_headers(
         req,
@@ -88,24 +91,40 @@ impl KeycloakAuth {
             crate::custody_client::read_bounded_body(discovery_resp, MAX_OIDC_DISCOVERY_BODY_BYTES)
                 .await
                 .map_err(|e| format!("resposta de descoberta OIDC do Keycloak rejeitada: {e}"))?;
-        let discovery_json: serde_json::Value = serde_json::from_slice(&discovery_bytes)
-            .map_err(|e| format!("JSON inválido na descoberta OIDC do Keycloak: {e}"))?;
-        if let Some(jwks_uri) = discovery_json.get("jwks_uri").and_then(|v| v.as_str()) {
-            crate::validate_outbound_url(jwks_uri, allow_loopback)
-                .map_err(|e| format!("jwks_uri do Keycloak rejeitada: {e}"))?;
-            let jwks_resp = apply_w3c_trace_headers(egress.get(jwks_uri))
-                .send()
-                .await
-                .map_err(|e| format!("falha ao validar jwks_uri do Keycloak: {e}"))?;
-            if jwks_resp.status().is_redirection() {
-                return Err("Keycloak jwks_uri redirecionou (bloqueado por Policy::none)".into());
-            }
-            if !jwks_resp.status().is_success() {
-                return Err(format!(
-                    "Keycloak jwks_uri retornou status {}",
-                    jwks_resp.status()
-                ));
-            }
+        let discovery_json =
+            arkhe_verify_core::parse_json_value_no_duplicate_keys(&discovery_bytes)
+                .map_err(|e| format!("JSON inválido na descoberta OIDC do Keycloak: {e}"))?;
+        let jwks_uri = discovery_json
+            .get("jwks_uri")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "descoberta OIDC do Keycloak sem jwks_uri válida".to_string())?;
+        crate::validate_outbound_url(jwks_uri, allow_loopback)
+            .map_err(|e| format!("jwks_uri do Keycloak rejeitada: {e}"))?;
+        let jwks_resp = apply_w3c_trace_headers(egress.get(jwks_uri))
+            .send()
+            .await
+            .map_err(|e| format!("falha ao validar jwks_uri do Keycloak: {e}"))?;
+        if jwks_resp.status().is_redirection() {
+            return Err("Keycloak jwks_uri redirecionou (bloqueado por Policy::none)".into());
+        }
+        if !jwks_resp.status().is_success() {
+            return Err(format!(
+                "Keycloak jwks_uri retornou status {}",
+                jwks_resp.status()
+            ));
+        }
+        let jwks_bytes = crate::custody_client::read_bounded_body(jwks_resp, MAX_JWKS_BODY_BYTES)
+            .await
+            .map_err(|e| format!("resposta JWKS do Keycloak rejeitada: {e}"))?;
+        let jwks_json = arkhe_verify_core::parse_json_value_no_duplicate_keys(&jwks_bytes)
+            .map_err(|e| format!("JSON inválido na resposta JWKS do Keycloak: {e}"))?;
+        let has_non_empty_keys = jwks_json
+            .get("keys")
+            .and_then(|v| v.as_array())
+            .is_some_and(|keys| !keys.is_empty());
+        if !has_non_empty_keys {
+            return Err("resposta JWKS do Keycloak sem array 'keys' não vazio".into());
         }
 
         let instance = Arc::new(KeycloakAuthInstance::new(
@@ -444,5 +463,441 @@ mod tests {
             Some(expected_tracestate),
             "descoberta OIDC deve propagar header W3C tracestate"
         );
+    }
+
+    async fn spawn_mock_oidc_server(
+        discovery_body: Vec<u8>,
+        jwks_body: Vec<u8>,
+        jwks_chunked: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OIDC server");
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let discovery = discovery_body.clone();
+                let jwks = jwks_body.clone();
+                tokio::spawn(async move {
+                    let (request_line, _) = read_http_head(&mut stream).await;
+                    if request_line.starts_with("GET /keys ") {
+                        if jwks_chunked {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                for chunk in jwks.chunks(16 * 1024) {
+                                    let chunk_head = format!("{:x}\r\n", chunk.len());
+                                    if stream.write_all(chunk_head.as_bytes()).await.is_err()
+                                        || stream.write_all(chunk).await.is_err()
+                                        || stream.write_all(b"\r\n").await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n").await;
+                            }
+                        } else {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                jwks.len()
+                            );
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                let _ = stream.write_all(&jwks).await;
+                            }
+                        }
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            discovery.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(&discovery).await;
+                        }
+                    }
+                });
+            }
+        });
+        (server_url, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_duplicate_keys_in_oidc_discovery() {
+        let jwks = include_str!("../tests/fixtures/jwks.json")
+            .as_bytes()
+            .to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OIDC duplicate keys");
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let dup_discovery = format!(
+            r#"{{"issuer":"{server_url}/realms/test","jwks_uri":"{server_url}/keys","jwks_uri":"{server_url}/keys"}}"#
+        )
+        .into_bytes();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let discovery = dup_discovery.clone();
+                let jwks_body = jwks.clone();
+                tokio::spawn(async move {
+                    let (request_line, _) = read_http_head(&mut stream).await;
+                    let body = if request_line.starts_with("GET /keys ") {
+                        &jwks_body
+                    } else {
+                        &discovery
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let err = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+            .await
+            .err()
+            .expect("openid-configuration com chaves duplicadas deve ser rejeitado");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "erro deve sinalizar chave JSON duplicada na descoberta OIDC, obtido: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_duplicate_jwks_uri_keys() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OIDC duplicate keys");
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let duplicate_discovery = format!(
+            r#"{{"issuer":"{server_url}/realms/test","authorization_endpoint":"{server_url}/auth","jwks_uri":"http://169.254.169.254/keys","jwks_uri":"{server_url}/keys","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}}"#
+        )
+        .into_bytes();
+        let jwks_body = include_str!("../tests/fixtures/jwks.json")
+            .as_bytes()
+            .to_vec();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let discovery = duplicate_discovery.clone();
+                let jwks = jwks_body.clone();
+                tokio::spawn(async move {
+                    let (request_line, _) = read_http_head(&mut stream).await;
+                    let body = if request_line.starts_with("GET /keys ") {
+                        &jwks
+                    } else {
+                        &discovery
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let err = match KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+            .await
+        {
+            Ok(_) => panic!(
+                "KeycloakAuth::connect_with_policy deve rejeitar chaves jwks_uri duplicadas no documento OIDC"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("duplicate JSON object key") && err.contains("jwks_uri"),
+            "KeycloakAuth::connect_with_policy deve falhar fechado em chave jwks_uri duplicada (F0.1), obtido: {err}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_oidc_discovery_without_valid_jwks_uri() {
+        let jwks = include_str!("../tests/fixtures/jwks.json")
+            .as_bytes()
+            .to_vec();
+        let cases = [
+            ("ausente", r#"{"issuer":"http://127.0.0.1/realms/test"}"#),
+            (
+                "vazia",
+                r#"{"issuer":"http://127.0.0.1/realms/test","jwks_uri":"   "}"#,
+            ),
+            (
+                "tipo-invalido",
+                r#"{"issuer":"http://127.0.0.1/realms/test","jwks_uri":123}"#,
+            ),
+        ];
+
+        for (label, discovery_json) in cases {
+            let (server_url, server) =
+                spawn_mock_oidc_server(discovery_json.as_bytes().to_vec(), jwks.clone(), false)
+                    .await;
+            let err = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("openid-configuration sem jwks_uri válida ({label}) deve ser rejeitado")
+                });
+            assert!(
+                err.contains("sem jwks_uri válida"),
+                "erro ({label}) deve rejeitar ausência de jwks_uri válida, obtido: {err}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_missing_or_empty_jwks_uri() {
+        for (label, jwks_uri_value) in [
+            ("missing", None),
+            ("empty", Some(serde_json::Value::String(String::new()))),
+            (
+                "whitespace",
+                Some(serde_json::Value::String("   ".to_string())),
+            ),
+            ("null", Some(serde_json::Value::Null)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OIDC missing jwks_uri");
+            let server_url = format!("http://{}", listener.local_addr().unwrap());
+
+            let mut metadata = serde_json::json!({
+                "issuer": format!("{server_url}/realms/test"),
+                "authorization_endpoint": format!("{server_url}/auth"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"]
+            });
+            if let Some(value) = jwks_uri_value {
+                metadata
+                    .as_object_mut()
+                    .expect("metadata JSON deve ser objeto")
+                    .insert("jwks_uri".to_string(), value);
+            }
+            let discovery_body = metadata.to_string().into_bytes();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let discovery = discovery_body.clone();
+                    tokio::spawn(async move {
+                        let _ = read_http_head(&mut stream).await;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            discovery.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(&discovery).await;
+                        }
+                    });
+                }
+            });
+
+            let err =
+                match KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                    .await
+                {
+                    Ok(_) => panic!(
+                        "KeycloakAuth::connect_with_policy ({label}) deve rejeitar descoberta OIDC sem jwks_uri válida"
+                    ),
+                    Err(err) => err,
+                };
+            assert!(
+                err.contains("descoberta OIDC do Keycloak sem jwks_uri válida"),
+                "KeycloakAuth::connect_with_policy ({label}) deve falhar fechado quando jwks_uri está ausente ou vazia, obtido: {err}"
+            );
+
+            server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_duplicate_keys_in_jwks_body() {
+        let cases = [
+            (
+                "top-level",
+                r#"{"keys":[{"kty":"RSA","kid":"k1"}],"keys":[{"kty":"RSA","kid":"k2"}]}"#,
+            ),
+            (
+                "nested-jwk",
+                r#"{"keys":[{"kty":"RSA","kid":"k1","kid":"k2","n":"abc","e":"AQAB"}]}"#,
+            ),
+        ];
+
+        for (label, jwks_json) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OIDC duplicate JWKS");
+            let server_url = format!("http://{}", listener.local_addr().unwrap());
+            let discovery = valid_oidc_metadata(&server_url).into_bytes();
+            let jwks = jwks_json.as_bytes().to_vec();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let discovery = discovery.clone();
+                    let jwks = jwks.clone();
+                    tokio::spawn(async move {
+                        let (request_line, _) = read_http_head(&mut stream).await;
+                        let body = if request_line.starts_with("GET /keys ") {
+                            &jwks
+                        } else {
+                            &discovery
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            });
+
+            let err = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("JWKS com chaves duplicadas ({label}) deve ser rejeitado")
+                });
+            assert!(
+                err.contains("duplicate JSON object key"),
+                "erro ({label}) deve sinalizar chave JSON duplicada no JWKS, obtido: {err}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_jwks_without_non_empty_keys_array() {
+        let cases = [
+            ("vazio", r#"{"keys":[]}"#),
+            ("ausente", r#"{}"#),
+            ("nao-array", r#"{"keys":{}}"#),
+        ];
+
+        for (label, jwks_json) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OIDC invalid JWKS keys");
+            let server_url = format!("http://{}", listener.local_addr().unwrap());
+            let discovery = valid_oidc_metadata(&server_url).into_bytes();
+            let jwks = jwks_json.as_bytes().to_vec();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let discovery = discovery.clone();
+                    let jwks = jwks.clone();
+                    tokio::spawn(async move {
+                        let (request_line, _) = read_http_head(&mut stream).await;
+                        let body = if request_line.starts_with("GET /keys ") {
+                            &jwks
+                        } else {
+                            &discovery
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            });
+
+            let err = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("JWKS sem array 'keys' não vazio ({label}) deve ser rejeitado")
+                });
+            assert!(
+                err.contains("sem array 'keys' não vazio"),
+                "erro ({label}) deve rejeitar JWKS sem array 'keys' não vazio, obtido: {err}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_oversized_jwks_body() {
+        let valid_jwks = include_str!("../tests/fixtures/jwks.json");
+        let pad_len = (MAX_JWKS_BODY_BYTES + 1).saturating_sub(valid_jwks.len());
+        let oversized_jwks = format!("{}{valid_jwks}", " ".repeat(pad_len)).into_bytes();
+        assert_eq!(oversized_jwks.len(), MAX_JWKS_BODY_BYTES + 1);
+
+        for (label, chunked) in [("content-length", false), ("chunked-stream", true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OIDC oversized JWKS");
+            let server_url = format!("http://{}", listener.local_addr().unwrap());
+            let discovery = valid_oidc_metadata(&server_url).into_bytes();
+            let jwks = oversized_jwks.clone();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let discovery = discovery.clone();
+                    let jwks = jwks.clone();
+                    tokio::spawn(async move {
+                        let (request_line, _) = read_http_head(&mut stream).await;
+                        if request_line.starts_with("GET /keys ") {
+                            if chunked {
+                                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                                if stream.write_all(head.as_bytes()).await.is_ok() {
+                                    for chunk in jwks.chunks(16 * 1024) {
+                                        let chunk_head = format!("{:x}\r\n", chunk.len());
+                                        if stream.write_all(chunk_head.as_bytes()).await.is_err()
+                                            || stream.write_all(chunk).await.is_err()
+                                            || stream.write_all(b"\r\n").await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                                }
+                            } else {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    jwks.len()
+                                );
+                                if stream.write_all(head.as_bytes()).await.is_ok() {
+                                    let _ = stream.write_all(&jwks).await;
+                                }
+                            }
+                        } else {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                discovery.len()
+                            );
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                let _ = stream.write_all(&discovery).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let err = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "KeycloakAuth::connect_with_policy ({label}) deve rejeitar corpo JWKS acima de MAX_JWKS_BODY_BYTES"
+                    )
+                });
+            assert!(
+                err.contains("exceeds maximum allowed size"),
+                "KeycloakAuth::connect_with_policy ({label}) deve falhar fechado por excesso de tamanho no JWKS, obtido: {err}"
+            );
+            server.abort();
+        }
     }
 }
