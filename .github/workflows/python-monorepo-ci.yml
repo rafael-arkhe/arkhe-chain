@@ -49,6 +49,7 @@ jobs:
             scripts/sync_agi_params.py
             browser/arkhe-agi-browser/cognitive_research_bridge.mjs
             python/reality_compiler/fixtures/browser_bridge_rir_v0_c14n2.fixture.json
+            schemas/tem-entanglement-tomography-v0.1.schema.json
             .github/workflows/python-monorepo-ci.yml
       - name: Detect Stage 2 GPU/CUDA/DeepInfer affected paths
         id: detect_stage2_cuda
@@ -204,6 +205,33 @@ jobs:
               raise SystemExit("export-evidence incompleto (tests/acceptance_criteria)")
           print("ok: CLI service_cli readiness --json (--strict fail-closed) e export-evidence validados.")
           PY
+
+  tem-entanglement-tomography-verifier:
+    name: TEM Entanglement Tomography Verifier (NumPy eigvalsh & RealityIR.Quantum)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Run TEM 4x4 PPT tomography verifier pytest suite (python -O fail-closed)
+        env:
+          PYTHONPATH: python/arkhe-validators/src:python
+        run: |
+          uv run --no-project --with pytest==9.2.0 --with "numpy>=1.26" --with "jsonschema>=4.23,<5" \
+            python -O -m pytest python/arkhe-validators/tests/test_tem_entanglement_tomography.py -v
 
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
