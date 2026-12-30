@@ -39,6 +39,8 @@ use thiserror::Error;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_ATTESTATION_TTL_SECS: u64 = 900;
+/// Teto padrão de nonces ativos mantidos em memória na janela de anti-replay.
+pub const DEFAULT_MAX_SEEN_NONCES: usize = 65_536;
 
 #[derive(Debug, Error)]
 pub enum GatewayServerError {
@@ -61,7 +63,12 @@ pub struct PixGatewayConfig {
     pub max_clock_skew_secs: u64,
     pub io_timeout: Duration,
     pub attestation_ttl_secs: u64,
+    /// Teto máximo de nonces ativos mantidos em `seen_nonces` dentro da janela de replay.
+    pub max_seen_nonces: usize,
 }
+
+/// Alias canônico de configuração do servidor de gateway Pix.
+pub type GatewayServerConfig = PixGatewayConfig;
 
 impl PixGatewayConfig {
     pub fn validate(&self) -> Result<(), GatewayServerError> {
@@ -78,6 +85,11 @@ impl PixGatewayConfig {
         if self.attestation_ttl_secs == 0 {
             return Err(GatewayServerError::InvalidConfig(
                 "attestation_ttl_secs must be non-zero",
+            ));
+        }
+        if self.max_seen_nonces == 0 {
+            return Err(GatewayServerError::InvalidConfig(
+                "max_seen_nonces must be non-zero",
             ));
         }
         Ok(())

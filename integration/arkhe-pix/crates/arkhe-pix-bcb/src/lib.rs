@@ -25,10 +25,12 @@ pub use gateway::{
     GatewayAttestationsRequest, GatewayAttestationsResponse, GatewayClientAuth,
     GatewayClientConfig, GatewayCobLookupRequest, GatewayCobRequest, GatewayEndpoint,
     GatewayHttpClient, GatewayIcpBrasilVerifyRequest, GatewayIcpBrasilVerifyResponse,
-    GatewayPutCobRequest, GatewaySettlementRequest, PixGatewayClient, SignMessageRequest,
-    SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID,
-    HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    GatewayPutCobRequest, GatewaySettlementRequest, HttparseStrictCodec, PixGatewayClient,
+    SignMessageRequest, SignedMessageResponse, StrictHttpCodec, StrictHttpError, StrictHttpLimits,
+    StrictHttpRequest, StrictHttpResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_HTTP_HEADERS, DEFAULT_MAX_HTTP_HEADER_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID, HEADER_GATEWAY_KEY_ID, HEADER_NONCE,
+    HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 pub use pix::{
     validate_e2eid, validate_txid, PixDevolucao, PixDevolucaoHorario, PixDevolucaoStatus,

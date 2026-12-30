@@ -27,6 +27,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
 const REQUEST_AUTH_DOMAIN: &[u8] = b"arkhe-pix-bcb:gateway-req:v1\0";
 const RESPONSE_AUTH_DOMAIN: &[u8] = b"arkhe-pix-bcb:gateway-resp:v1\0";
@@ -41,6 +42,104 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 60;
+/// Tamanho máximo padrão do bloco de cabeçalhos HTTP/1.1 aceito pelo gateway.
+pub const DEFAULT_MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Número máximo padrão de cabeçalhos HTTP/1.1 aceitos por mensagem.
+pub const DEFAULT_MAX_HTTP_HEADERS: usize = 64;
+
+/// Limites estruturais aplicados pela camada HTTP/1.1 estrita do gateway Pix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictHttpLimits {
+    /// Limite máximo em bytes para a linha inicial e cabeçalhos HTTP/1.1.
+    pub max_header_bytes: usize,
+    /// Número máximo de cabeçalhos HTTP/1.1 permitidos na mensagem.
+    pub max_headers: usize,
+    /// Limite máximo em bytes para o corpo HTTP/1.1 declarado em `Content-Length`.
+    pub max_body_bytes: usize,
+}
+
+impl StrictHttpLimits {
+    /// Cria limites estritos com o teto padrão de cabeçalhos e o limite informado de corpo.
+    pub const fn new(max_body_bytes: usize) -> Self {
+        Self {
+            max_header_bytes: DEFAULT_MAX_HTTP_HEADER_BYTES,
+            max_headers: DEFAULT_MAX_HTTP_HEADERS,
+            max_body_bytes,
+        }
+    }
+}
+
+/// Requisição HTTP/1.1 validada pela camada estrita do gateway Pix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Resposta HTTP/1.1 validada pela camada estrita do cliente de gateway Pix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictHttpResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Erros fail-closed emitidos pela camada HTTP/1.1 estrita.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum StrictHttpError {
+    #[error("unexpected EOF while reading HTTP/1.1 message")]
+    UnexpectedEof,
+    #[error("incomplete HTTP/1.1 headers")]
+    IncompleteHeaders,
+    #[error("HTTP/1.1 headers exceeded maximum size")]
+    HeadersTooLarge,
+    #[error("HTTP/1.1 message exceeded maximum header count")]
+    TooManyHeaders,
+    #[error("malformed HTTP/1.1 message: {0}")]
+    MalformedHttp(String),
+    #[error("unsupported HTTP version (expected HTTP/1.1)")]
+    UnsupportedHttpVersion,
+    #[error("duplicate HTTP/1.1 header: {0}")]
+    DuplicateHeader(String),
+    #[error("Transfer-Encoding is not supported")]
+    UnsupportedTransferEncoding,
+    #[error("missing Content-Length header")]
+    MissingContentLength,
+    #[error("invalid Content-Length header")]
+    InvalidContentLength,
+    #[error("HTTP/1.1 body exceeds maximum allowed size")]
+    BodyTooLarge,
+    #[error("HTTP/1.1 body length does not match Content-Length")]
+    ContentLengthMismatch,
+    #[error("unexpected trailing bytes after HTTP/1.1 body")]
+    TrailingBytes,
+    #[error("HTTP/1.1 I/O error: {0}")]
+    Io(String),
+}
+
+/// Contrato da camada HTTP/1.1 estrita para leitura de requisições e respostas
+/// sem alterar o protocolo wire Ed25519 definido neste módulo.
+pub trait StrictHttpCodec {
+    /// Lê e valida uma requisição HTTP/1.1 estrita a partir de `stream`.
+    fn read_request<S: Read>(
+        &self,
+        stream: &mut S,
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpRequest, StrictHttpError>;
+
+    /// Analisa e valida uma resposta HTTP/1.1 estrita a partir de `raw`.
+    fn parse_response(
+        &self,
+        raw: &[u8],
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpResponse, StrictHttpError>;
+}
+
+/// Implementação estrita de [`StrictHttpCodec`] baseada em `httparse`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttparseStrictCodec;
 
 /// Request sent to the operator-managed signing gateway for CERTPIA HSM signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
