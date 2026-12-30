@@ -1274,6 +1274,7 @@ jobs:
               "test_autoencoder",
               "test_quantum_pipeline",
               "test_elt_duckdb_consumer",
+              "test_qpe_estimator",
           )
           executed_by_module = {mod: 0 for mod in required_modules}
           skipped_cases = []

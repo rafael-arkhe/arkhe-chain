@@ -44,12 +44,15 @@ class QPEResult(TypedDict):
 
 
 try:
+    import qiskit
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
     from qiskit.primitives import StatevectorSampler
 
     QISKIT_AVAILABLE = True
+    QISKIT_VERSION = str(qiskit.__version__)
 except ImportError:  # pragma: no cover
     QISKIT_AVAILABLE = False
+    QISKIT_VERSION = ""
 
 
 def add_plasma_phase_noise(
@@ -95,13 +98,18 @@ def run_qpe(
     QPE de um unitário diagonal U = diag(1, e^{2πiφ}) por phase kickback.
 
     Returns:
-        `phi_estimated` ∈ [0, 1), `k_decimal` (inteiro no registrador),
-        `confidence`, `counts` (topo) e `n_est`.
+        `QPEResult` com `phi_estimated` ∈ [0, 1), `k_decimal` (inteiro no
+        registrador), `confidence` (fração empírica `top_count / total_shots`),
+        `counts`, `n_est` e metadados obrigatórios de proveniência
+        (`execution_regime`, `noise_model`, `backend`, `sdk_version`, `seed`,
+        `authority_eligible=False`).
     """
     if not QISKIT_AVAILABLE:
         raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
 
     n_est = int(n_est)
+    shots = int(shots)
+    seed = int(seed)
     phase = float(unitary_phase) % 1.0
 
     q_est = QuantumRegister(n_est, "q_est")
@@ -126,20 +134,32 @@ def run_qpe(
 
     qc.measure(q_est, c_out)
 
-    sampler = StatevectorSampler(seed=int(seed))
-    job = sampler.run([qc], shots=int(shots))
+    sampler = StatevectorSampler(seed=seed)
+    job = sampler.run([qc], shots=shots)
     counts = job.result()[0].data.c.get_counts()
 
-    top_bitstring = max(counts, key=counts.get)
+    total_shots = int(sum(counts.values()))
+    if total_shots <= 0:
+        raise ValueError("total_shots deve ser > 0")
+
+    top_bitstring = max(counts, key=lambda bitstring: counts[bitstring])
+    top_count = int(counts[top_bitstring])
     k_decimal = int(top_bitstring, 2)
     phi_estimated = k_decimal / (2**n_est)
+    confidence = float(top_count / total_shots)
 
     return {
         "phi_estimated": float(phi_estimated),
         "k_decimal": int(k_decimal),
-        "confidence": 1.0,
+        "confidence": confidence,
         "counts": counts,
         "n_est": n_est,
+        "execution_regime": "ideal_statevector",
+        "noise_model": "none",
+        "backend": "qiskit.primitives.StatevectorSampler",
+        "sdk_version": QISKIT_VERSION,
+        "seed": seed,
+        "authority_eligible": False,
     }
 
 
@@ -164,6 +184,7 @@ def run_qpe_with_plasma_noise(
         result["phi_estimated"] = noise["phi_noisy"]
         result["k_decimal"] = noise["k_noisy"]
         result["confidence"] *= noise["confidence"]
+        result["noise_model"] = "classical_postprocess"
         result["plasma_noise"] = noise["phase_noise"]
         result["density_perturb"] = float(density_perturb)
 
