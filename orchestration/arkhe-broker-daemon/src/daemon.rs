@@ -95,6 +95,17 @@ pub trait BrokerEffectExecutor: Send + Sync {
     ) -> Result<Vec<u8>, String>;
 }
 
+/// Contrato de varredura periódica de limites zumbi (`R-I37`) acionado pelo
+/// `arkhe-broker-daemon` contra o `arkhe-warden` via IPC.
+#[async_trait]
+pub trait WardenZombieSweeper: Send + Sync {
+    /// Executa uma varredura de limites zumbi no `arkhe-warden` via `check_zombie_bounds`.
+    async fn sweep_zombie_bounds_once(&self) -> Result<usize, arkhe_warden::WardenError>;
+
+    /// Intervalo efetivo entre rodadas periódicas de varredura.
+    fn zombie_sweep_interval(&self) -> std::time::Duration;
+}
+
 /// Outcome of a single [`BrokerDaemon::process_one`] invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessOutcome {

@@ -162,6 +162,7 @@ fn build_broker_config(
         host_isolation: None,
         warden_socket: Some(warden_socket),
         warden_timeout_ms,
+        warden_zombie_sweep_interval_ms: 1_000,
         allow_insecure_no_warden_for_tests: false,
     }
 }
