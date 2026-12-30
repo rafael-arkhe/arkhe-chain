@@ -77,6 +77,10 @@ class UnauthorizedPhysicalExecutionError(RealityCompilerError):
     """Lançada quando execução física carece de ActionGateAuthorization válido (RC-I11/RC-AC20)."""
 
 
+class PixelOnlyMechanismAmbiguityError(RealityCompilerError):
+    """Lançada quando preditor puramente em pixels ou sem intervenção contrafactual tenta atribuição mecanística (RC-M08/RC-I07)."""
+
+
 # =============================================================================
 # Enumerações Canônicas
 # =============================================================================
@@ -480,6 +484,150 @@ class DiscoveryResult:
     best_model: CandidateModel
 
 
+MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE = "MECHANISTIC_DIFFERENTIABLE"
+MODEL_CLASS_PIXEL_ONLY_PREDICTOR = "PIXEL_ONLY_PREDICTOR"
+REQUIRED_DIFFERENTIABLE_PARAMETERS: frozenset[str] = frozenset(
+    {"mass", "stiffness", "size", "connectivity"}
+)
+ALLOWED_MECHANISM_ATTRIBUTIONS: frozenset[str] = frozenset({"GROWTH", "MOTILITY", "MIXED"})
+
+
+@dataclass(frozen=True)
+class DifferentiablePhysicsModelSpec:
+    """Especificação de modelo físico diferenciável para materiais biológicos não fixos (RC-M08)."""
+
+    model_id: str
+    model_class: str
+    specimen_type: str
+    differentiable_parameters: tuple[tuple[str, float], ...]
+    growth_rate_m_s: float = 0.0
+    motility_velocity_m_s: float = 0.0
+    stiffness_coupling: float = 1.0
+    connectivity_coupling: float = 1.0
+    parameter_uncertainties: tuple[tuple[str, float], ...] = ()
+    falsification_criteria: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_id, str) or not self.model_id.strip():
+            raise ValueError("model_id deve ser uma string não vazia.")
+        if not isinstance(self.model_class, str) or not self.model_class.strip():
+            raise ValueError("model_class deve ser uma string não vazia.")
+        if not isinstance(self.specimen_type, str) or not self.specimen_type.strip():
+            raise ValueError("specimen_type deve ser uma string não vazia.")
+        for fname, fval in (
+            ("growth_rate_m_s", self.growth_rate_m_s),
+            ("motility_velocity_m_s", self.motility_velocity_m_s),
+            ("stiffness_coupling", self.stiffness_coupling),
+            ("connectivity_coupling", self.connectivity_coupling),
+        ):
+            if isinstance(fval, bool) or not isinstance(fval, (int, float)):
+                raise ValueError(f"{fname} deve ser numérico.")
+            if not math.isfinite(float(fval)):
+                raise ValueError(f"{fname} deve ser finito.")
+        if float(self.growth_rate_m_s) < 0.0:
+            raise ValueError("growth_rate_m_s deve ser >= 0.")
+        if float(self.motility_velocity_m_s) < 0.0:
+            raise ValueError("motility_velocity_m_s deve ser >= 0.")
+        if float(self.stiffness_coupling) <= 0.0:
+            raise ValueError("stiffness_coupling deve ser > 0.")
+        if float(self.connectivity_coupling) <= 0.0:
+            raise ValueError("connectivity_coupling deve ser > 0.")
+        for pname, pval in self.differentiable_parameters:
+            if not isinstance(pname, str) or not pname.strip():
+                raise ValueError("Nome de parâmetro diferenciável deve ser string não vazia.")
+            if isinstance(pval, bool) or not isinstance(pval, (int, float)):
+                raise ValueError(f"Parâmetro diferenciável '{pname}' deve ser numérico.")
+            if not math.isfinite(float(pval)):
+                raise ValueError(f"Parâmetro diferenciável '{pname}' deve ser finito.")
+        for uname, uval in self.parameter_uncertainties:
+            if not isinstance(uname, str) or not uname.strip():
+                raise ValueError("Nome de incerteza de parâmetro deve ser string não vazia.")
+            if isinstance(uval, bool) or not isinstance(uval, (int, float)):
+                raise ValueError(f"Incerteza de '{uname}' deve ser numérica.")
+            if not math.isfinite(float(uval)) or float(uval) < 0.0:
+                raise ValueError(f"Incerteza de '{uname}' deve ser finita e >= 0.")
+
+    def parameter_map(self) -> dict[str, float]:
+        """Retorna mapa determinístico de parâmetros diferenciáveis."""
+        return {name: float(val) for name, val in self.differentiable_parameters}
+
+    def uncertainty_map(self) -> dict[str, float]:
+        """Retorna mapa determinístico de incertezas dos parâmetros."""
+        return {name: float(val) for name, val in self.parameter_uncertainties}
+
+
+@dataclass(frozen=True)
+class CounterfactualInterventionProbe:
+    """Sonda de intervenção contrafactual explícita (ex.: do(size=size_t0)) (RC-M08)."""
+
+    probe_id: str
+    intervention_variable: str
+    frozen_value: float
+    duration_s: float
+    steps: int = 10
+    dominant_threshold_ratio: float = 0.75
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.probe_id, str) or not self.probe_id.strip():
+            raise ValueError("probe_id deve ser uma string não vazia.")
+        if (
+            not isinstance(self.intervention_variable, str)
+            or not self.intervention_variable.strip()
+        ):
+            raise ValueError("intervention_variable deve ser uma string não vazia.")
+        if isinstance(self.frozen_value, bool) or not isinstance(self.frozen_value, (int, float)):
+            raise ValueError("frozen_value deve ser numérico.")
+        if not math.isfinite(float(self.frozen_value)) or float(self.frozen_value) <= 0.0:
+            raise ValueError("frozen_value deve ser finito e > 0.")
+        if isinstance(self.duration_s, bool) or not isinstance(self.duration_s, (int, float)):
+            raise ValueError("duration_s deve ser numérico.")
+        if not math.isfinite(float(self.duration_s)) or float(self.duration_s) <= 0.0:
+            raise ValueError("duration_s deve ser finito e > 0.")
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise ValueError("steps deve ser inteiro >= 1.")
+        if isinstance(self.dominant_threshold_ratio, bool) or not isinstance(
+            self.dominant_threshold_ratio, (int, float)
+        ):
+            raise ValueError("dominant_threshold_ratio deve ser numérico.")
+        ratio = float(self.dominant_threshold_ratio)
+        if not math.isfinite(ratio) or ratio <= 0.5 or ratio > 1.0:
+            raise ValueError("dominant_threshold_ratio deve estar no intervalo (0.5, 1.0].")
+
+
+@dataclass(frozen=True)
+class CounterfactualMechanismAttribution:
+    """Resultado auditável de atribuição contrafactual de mecanismo físico (RC-M08)."""
+
+    model_id: str
+    model_class: str
+    specimen_type: str
+    intervention_expression: str
+    free_trajectory_positions_m: tuple[float, ...]
+    frozen_size_trajectory_positions_m: tuple[float, ...]
+    total_displacement_m: float
+    motility_displacement_m: float
+    growth_displacement_m: float
+    growth_fraction: float
+    motility_fraction: float
+    attributed_mechanism: str
+    parameter_sensitivities: tuple[tuple[str, float], ...]
+    attribution_uncertainty_m: float
+    receipt_sha256: str
+
+    def to_biological_payload(self) -> dict[str, object]:
+        """Serializa atribuição para payload compatível com o shape SHACL biológico fechado."""
+        return {
+            "model_id": self.model_id,
+            "model_class": self.model_class,
+            "attributed_mechanism": self.attributed_mechanism,
+            "growth_displacement_m": float(self.growth_displacement_m),
+            "motility_displacement_m": float(self.motility_displacement_m),
+            "total_displacement_m": float(self.total_displacement_m),
+            "attribution_uncertainty_m": float(self.attribution_uncertainty_m),
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Especificação de modelo para compilação verificada e execução (RC-M09/RC-M10)."""
@@ -647,6 +795,31 @@ class ModelDiscoveryProtocol(Protocol):
     """Interface pública de descoberta simbólica multiobjetivo (RC-M08)."""
 
     def discover(self, dataset: Sequence[tuple[float, float]]) -> DiscoveryResult: ...
+
+
+@runtime_checkable
+class DifferentiablePhysicsDiscoveryProtocol(Protocol):
+    """Interface pública de descoberta física diferenciável e atribuição contrafactual (RC-M08)."""
+
+    def freeze_size_intervention(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution: ...
+
+    def attribute_mechanism(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution: ...
+
+    def promote_causal_hypothesis(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+        *,
+        hypothesis_generator: HypothesisGenerator | None = None,
+    ) -> tuple[HypothesisSpec, CounterfactualMechanismAttribution]: ...
 
 
 @runtime_checkable
