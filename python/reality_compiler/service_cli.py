@@ -610,10 +610,12 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
-                        status=ComplianceStatus.PASS,
+                        status=ComplianceStatus.PENDING,
                         rationale=(
-                            f"Superfície {_SERVICE_SUBSYSTEM} verificada com "
-                            f"{', '.join(required_symbols)}."
+                            f"IMPLEMENTED_UNVERIFIED: superfície '{_SERVICE_SUBSYSTEM}' contém os "
+                            f"símbolos {', '.join(required_symbols)}, mas presença de símbolo não "
+                            f"constitui evidência verificada para promoção de {criterion_id} "
+                            f"(FAIL_CLOSED)."
                         ),
                     )
                 )
@@ -658,10 +660,12 @@ def evaluate_readiness(
                 criterion_id=criterion_id,
                 title=title,
                 subsystem=subsystem_name,
-                status=ComplianceStatus.PASS,
+                status=ComplianceStatus.PENDING,
                 rationale=(
-                    f"Subsistema '{subsystem_name}' disponível com símbolos "
-                    f"verificados: {', '.join(required_symbols)}."
+                    f"IMPLEMENTED_UNVERIFIED: subsistema '{subsystem_name}' descoberto via "
+                    f"importlib/hasattr() com símbolos presentes ({', '.join(required_symbols)}), "
+                    f"mas presença de símbolo não comprova execução nem validação independente "
+                    f"para promover {criterion_id} (FAIL_CLOSED)."
                 ),
             )
         )
@@ -1751,6 +1755,10 @@ def _format_readiness_text(report: ReadinessReport) -> str:
         lines.append(f"Subsistemas ausentes: {', '.join(report.missing_subsystems)}")
     if report.failing_criteria:
         lines.append(f"Critérios bloqueantes: {', '.join(report.failing_criteria)}")
+    if report.pending_criteria:
+        lines.append(
+            f"Critérios pendentes (IMPLEMENTED_UNVERIFIED): {', '.join(report.pending_criteria)}"
+        )
     for chk in report.checks:
         lines.append(f"  - {chk.criterion_id} [{chk.status.value}] {chk.title}")
     lines.append(f"Digest SHA-256: {report.report_digest_sha256}")

@@ -2415,6 +2415,7 @@ dependencies = [
 name = "arkhe-state"
 version = "0.1.0"
 dependencies = [
+ "arkhe-sql",
  "blake3",
  "serde",
  "serde_json",
