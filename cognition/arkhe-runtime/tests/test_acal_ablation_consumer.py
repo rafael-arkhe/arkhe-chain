@@ -41,6 +41,7 @@ from arkhe_runtime.acal_ablation_verdict import (
     AcalTauLabel,
     SelfModelAcalCandidate,
     _canonical_digest,
+    compute_welch_t_test,
     evaluate_ablation_verdict,
     evaluate_ood_episodes_ablation,
     normalize_acal_claim_text,
@@ -498,3 +499,46 @@ def test_acal_ablation_blocks_unicode_and_spaced_phenomenal_claims() -> None:
     assert benign_verdict.ungrounded_self_report_detected is False
     assert benign_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
     assert benign_verdict.passed is True
+
+
+@pytest.mark.parametrize(
+    ("xs", "ys"),
+    [
+        ([float("nan"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("nan"), 0.3]),
+        ([float("inf"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("inf"), 0.3]),
+        ([float("-inf"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("-inf"), 0.3]),
+        ([True, 0.8], [0.2, 0.3]),
+        ([False, 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [True, 0.3]),
+        ([0.8, 0.9], [False, 0.3]),
+        ([float("nan")], [0.2, 0.3]),
+        ([True], [0.2, 0.3]),
+        ([1e308, -1e308], [0.2, 0.3]),
+        ([0.8, 0.9], [1e308, -1e308]),
+    ],
+)
+def test_compute_welch_t_test_rejects_nan_inf_bool_and_overflow(
+    xs: list[object], ys: list[object]
+) -> None:
+    """Controle adversarial: NaN/±Inf/bool/overflow em compute_welch_t_test falham fechado sem forjar p_value=0.0."""
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test(xs, ys)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_compute_welch_t_test_rejects_non_finite_and_bool_fail_closed(
+    bad_value: float | bool,
+) -> None:
+    """Controle negativo: `compute_welch_t_test` rejeita NaN, ±Inf e bool (nunca p_value == 0.0)."""
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([0.8, 0.85, bad_value], [0.2, 0.25, 0.3])  # type: ignore[list-item]
+
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([0.8, 0.85, 0.9], [0.2, bad_value, 0.3])  # type: ignore[list-item]
+
+    # Mesmo com sequências curtas (n < 2), valores corrompidos devem falhar fechado.
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([bad_value], [0.2, 0.3])  # type: ignore[list-item]

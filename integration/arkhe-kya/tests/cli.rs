@@ -191,6 +191,32 @@ fn missing_corrupt_or_locked_state_fails_closed_without_implicit_reset() {
     fs::write(dir.join("state"), "corrupted").unwrap();
     check("STATE_INVALID");
     assert_eq!(fs::read_to_string(dir.join("state")).unwrap(), "corrupted");
+    fs::write(
+        dir.join("state"),
+        r#"{"profile":"arkhe-kya-local-hwm@1","profile":"arkhe-kya-local-hwm@1","rows":[]}"#,
+    )
+    .unwrap();
+    check("STATE_INVALID");
+    fs::write(
+        dir.join("state"),
+        "\u{FEFF}{\"profile\":\"arkhe-kya-local-hwm@1\",\"rows\":[]}",
+    )
+    .unwrap();
+    check("STATE_INVALID");
+    let dup_policy = serde_json::to_string(&VerifierPolicy::default())
+        .unwrap()
+        .replacen(
+            "\"require_tee\":false",
+            "\"require_tee\":true,\"require_tee\":false",
+            1,
+        );
+    fs::write(dir.join("policy"), dup_policy).unwrap();
+    check("POLICY_INVALID");
+    fs::write(
+        dir.join("policy"),
+        serde_json::to_vec(&VerifierPolicy::default()).unwrap(),
+    )
+    .unwrap();
     let init = Command::new(env!("CARGO_BIN_EXE_arkhe-kya"))
         .arg("state-init")
         .arg(dir.join("state"))

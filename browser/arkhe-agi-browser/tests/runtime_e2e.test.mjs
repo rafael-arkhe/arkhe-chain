@@ -22,7 +22,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  AbscRuntimeTransitionAdapter,
   ArkheAgiBrowserRuntime,
   IndependentEvaluationHarness,
   PIPELINE_STAGES,
@@ -1063,11 +1062,12 @@ test("E2E-13 (absc_strict fail-closed na inicialização): exige AbscCapabilityG
     (err) => err instanceof AbscCapabilityError && err.code === ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
   );
 
-  // Runtime padrão já acopla Mv3RecoveryCoordinator nativamente sem ativar o adaptador estrito
+  // Runtime padrão já opera na trilha unificada ABSC TLV-27 + Mv3RecoveryCoordinator
   const defaultRuntime = createRuntime();
   assert.equal(defaultRuntime.abscStrict, false);
   assert.equal(defaultRuntime.getMetrics().absc_strict, false);
-  assert.equal(defaultRuntime.getMetrics().absc_adapter_active, false);
+  assert.equal(defaultRuntime.getMetrics().absc_unified, true);
+  assert.ok(defaultRuntime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
   const rec = defaultRuntime.reconcileAfterCrash();
   assert.deepEqual(rec.unconfirmed, []);
   assert.deepEqual(rec.cancelled_before_dispatch, []);
@@ -1076,10 +1076,13 @@ test("E2E-13 (absc_strict fail-closed na inicialização): exige AbscCapabilityG
 test("E2E-14 (absc_strict: true fluxo feliz): valida Capability ABSC-CAPABILITY-C14N-1 (27 campos TLV Ed25519), persiste INTENT_DURABLE no IndexedDB e mantém EffectLedger íntegro", async () => {
   const { runtime, journal } = createAbscStrictRuntime();
 
-  assert.ok(runtime.abscTransitionAdapter instanceof AbscRuntimeTransitionAdapter);
+  assert.ok(runtime.abscCapabilityGate instanceof AbscCapabilityGate);
+  assert.ok(runtime.mv3RecoveryCoordinator instanceof Mv3RecoveryCoordinator);
+  assert.ok(runtime.credentialBroker instanceof CredentialBroker);
+  assert.ok(runtime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
   assert.equal(runtime.abscStrict, true);
   assert.equal(runtime.getMetrics().absc_strict, true);
-  assert.equal(runtime.getMetrics().absc_adapter_active, true);
+  assert.equal(runtime.getMetrics().absc_unified, true);
 
   runtime.policyEngine.registerRule({
     id: "rule_absc_strict_approve",
@@ -1681,7 +1684,7 @@ test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC): PlatformCapabilityRegistr
   // Extrai linhas da tabela normativa da seção 4 (| `ABSC-Ixx` | módulo | mecanismo | categoria |)
   const specRows = new Map();
   for (const line of specContent.split(/\r?\n/)) {
-    const match = line.match(/^\|\s*`(ABSC-I\d{2})`\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*`([^`]+)`\s*\|/);
+    const match = line.match(/^\|\s*`(ABSC-I\d{2})`\s*\|\s*([^|]+)\|\s*((?:\\.|[^|])+)\|\s*`([^`]+)`\s*\|/);
     if (match) {
       specRows.set(match[1], {
         module_col: match[2].trim(),
@@ -1719,4 +1722,92 @@ test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC): PlatformCapabilityRegistr
     assert.ok(matrixRow.module_path.includes("extension_webext.mjs"));
     assert.ok(matrixRow.module_path.includes("absc_c14n_recovery.mjs"));
   }
+});
+
+test("E2E-19 (Consumidor ABSC-I21..I24 + Matriz ABSC-I01..I34): runtime acopla PlatformCapabilityRegistry ao Trust Monitor via buildTrustMonitorView(), bloqueia promoção documental e reconcilia matriz TLV-27/P0-01", () => {
+  const runtime = createRuntime();
+
+  assert.ok(runtime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
+
+  const registered = runtime.platformCapabilityRegistry.register({
+    capability_id: "webext.mv3.scripting.executeScript",
+    browser_name: "chromium",
+    browser_version: "132.0",
+    manifest_version: 3,
+    supported: true,
+    assurance_level: PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
+    limitations: ["Requer evidência de execução em navegador real."],
+    verification_artifact: null,
+  });
+  assert.equal(registered.assurance_level, PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION);
+
+  // ABSC-I22/I23: promoção documental ou via mock deve falhar fechado
+  assert.throws(
+    () =>
+      runtime.platformCapabilityRegistry.promote("webext.mv3.scripting.executeScript", {
+        target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+        verification_artifact: {
+          artifact_sha256: sha256Hex("doc-only-claim"),
+          verification_method: "documentation",
+          negative_test_passed: true,
+          runtime_fingerprint: "chromium-132-linux",
+        },
+      }),
+    (err) =>
+      err instanceof PlatformCapabilityError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_EPISTEMIC_PROMOTION_VIOLATION,
+  );
+
+  // ABSC-I24: buildTrustMonitorView() conecta ControlRegistry + PlatformCapabilityRegistry via buildIntegratedTrustMonitorView()
+  const viewBefore = runtime.buildTrustMonitorView();
+  assert.equal(viewBefore.extension_only_limits_verified, true);
+  assert.equal(viewBefore.locked_limit_count, 6);
+  assert.equal(viewBefore.platform_capabilities.length, 1);
+  assert.equal(
+    viewBefore.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION],
+    1,
+  );
+  assert.equal(viewBefore.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.TESTED], 0);
+  assert.ok(viewBefore.html.includes('<html lang="pt-BR">'));
+
+  // Promoção válida com SHA-256 e teste negativo em runtime reflete no Trust Monitor
+  runtime.platformCapabilityRegistry.promote("webext.mv3.scripting.executeScript", {
+    target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+    verification_artifact: {
+      artifact_sha256: sha256Hex("chromium-132-real-e2e-negative-pass"),
+      verification_method: "runtime_adversarial_test",
+      negative_test_passed: true,
+      runtime_fingerprint: "chromium-132.0-linux-x64",
+    },
+  });
+
+  const viewAfter = runtime.buildTrustMonitorView({ includeHtml: false });
+  assert.equal(viewAfter.html, null);
+  assert.equal(
+    viewAfter.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION],
+    0,
+  );
+  assert.equal(viewAfter.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.TESTED], 1);
+
+  // Matriz ABSC-I01..I34 reconciliada: ABSC-I03 com 27 campos TLV e ABSC-I27..I30 sem colisão WebExt vs P0-01
+  const matrix = buildAbscComplianceMatrix();
+  assert.equal(matrix.total_invariants, 34);
+  const byId = new Map(matrix.invariants.map((item) => [item.invariant_id, item]));
+  assert.equal(byId.size, 34);
+
+  const i03 = byId.get("ABSC-I03");
+  assert.ok(i03.enforced_by.includes("27 campos TLV"));
+  assert.ok(i03.enforced_by.includes("ABSC-CAPABILITY-C14N-1"));
+  assert.equal(i03.enforced_by.includes("17 campos"), false);
+
+  for (const id of ["ABSC-I27", "ABSC-I28", "ABSC-I29", "ABSC-I30"]) {
+    const item = byId.get(id);
+    assert.ok(item.module_path.includes("extension_webext.mjs"));
+    assert.ok(item.module_path.includes("absc_c14n_recovery.mjs"));
+    assert.ok(item.enforced_by.includes("WebExt:"));
+  }
+  assert.ok(byId.get("ABSC-I27").enforced_by.includes("linearizeAndDispatch"));
+  assert.ok(byId.get("ABSC-I28").enforced_by.includes("verifyHumanConsentBinding"));
+  assert.ok(byId.get("ABSC-I29").enforced_by.includes("INTENT_DURABLE"));
+  assert.ok(byId.get("ABSC-I30").enforced_by.includes("UNCONFIRMED"));
 });

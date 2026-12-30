@@ -1,17 +1,20 @@
 use arkhe_warden::{
     current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
     AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
-    KillHookOutcome, OutcomeOrigin, SqliteWardenStore, UnixSocketWardenClient, WardenClient,
-    WardenCommand, WardenEngine, WardenError, WardenPeerCredentials, WardenPeerPolicy,
-    WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
+    KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SqliteWardenStore, UnixSocketWardenClient,
+    WardenClient, WardenCommand, WardenEngine, WardenError, WardenPeerCredentials,
+    WardenPeerPolicy, WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID,
-    CODE_WORKER_CANNOT_REPORT_UNKNOWN, MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED,
+    MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
 };
+use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -271,12 +274,50 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         Err(WardenError::ProcessIsolation(_))
     ));
 
-    // Configura o UID atual apenas como Client (não Operator) para testar bloqueio de W4 (reset).
-    let client_only_policy = WardenPeerPolicy::new(vec![uid], vec![uid.saturating_add(1)], None)
-        .expect("política válida");
+    // Política com interseção entre operator_uids e reset_authority_uids falha fechado (R-I40).
+    let overlap_uid = uid.saturating_add(5);
+    assert!(matches!(
+        WardenPeerPolicy::new(vec![uid], vec![overlap_uid], vec![overlap_uid], None),
+        Err(WardenError::OverlappingPeerRoleUids { uid: u }) if u == overlap_uid
+    ));
+
+    // Configura autoridades Ed25519 confiáveis e ZombieBoundMonitor no motor.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let operator_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let safety_officer_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "op-issuer".to_string(),
+        (operator_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    trusted_authorities.insert(
+        "safety-officer-issuer".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+
+    // Configura o UID atual apenas como Client (não Operator nem ResetAuthority) para testar bloqueio de W4 (reset).
+    let operator_uid = uid.saturating_add(1);
+    let reset_authority_uid = uid.saturating_add(2);
+    let client_only_policy = WardenPeerPolicy::new(
+        vec![uid],
+        vec![operator_uid],
+        vec![reset_authority_uid],
+        None,
+    )
+    .expect("política válida");
     let engine = Arc::new(
         WardenEngine::open_with_mode(&db_path, client_only_policy, InitialWardenMode::Open)
-            .unwrap(),
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone())
+            .with_zombie_bound_monitor(ZombieBoundMonitor::new(ZombieBoundConfig::new(
+                400, 100, 50,
+            ))),
     );
 
     let (tx, rx) = watch::channel(false);
@@ -305,14 +346,25 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
     assert!(halted.halted);
     assert!(halted.updated_by.starts_with(&format!("os-uid:{uid}:pid:")));
 
-    // W4 (reset) NEGADO para Client (exige papel Operator via SO_PEERCRED).
+    // W4 (reset) NEGADO para Client (exige papel ResetAuthority via SO_PEERCRED como defesa em profundidade).
+    let officer_order = ResetLatchOrder {
+        order_id: "ord-ipc-reset-client-denied".into(),
+        issuer: "safety-officer-issuer".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "tentativa_broker_comprometido".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
     let reset_err = client
-        .reset("tentativa_broker_comprometido")
+        .reset_with_signed_order(&officer_order)
         .await
         .unwrap_err();
     assert!(
         matches!(reset_err, WardenError::OperatorRoleRequired { uid: u } if u == uid),
-        "W4 deve rejeitar UID sem papel Operator: {reset_err:?}"
+        "W4 deve rejeitar UID Client: {reset_err:?}"
     );
 
     // Hardening de protocolo: campo desconhecido e comando inexistente 'unrevoke' falham fechado.
@@ -361,8 +413,17 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         gid: uid.saturating_add(99),
         pid: Some(12345),
     };
-    let policy2 = WardenPeerPolicy::new(vec![uid], vec![uid.saturating_add(1)], None).unwrap();
-    let engine2 = WardenEngine::open_with_mode(&db_path, policy2, InitialWardenMode::Open).unwrap();
+    let policy2 = WardenPeerPolicy::new(
+        vec![uid],
+        vec![operator_uid],
+        vec![reset_authority_uid],
+        None,
+    )
+    .unwrap();
+    let engine2 = WardenEngine::open_with_mode(&db_path, policy2, InitialWardenMode::Open)
+        .unwrap()
+        .with_trusted_authorities(trusted_authorities)
+        .with_zombie_bound_monitor(ZombieBoundMonitor::new(ZombieBoundConfig::new(15, 5, 5)));
     let resp_unauth = engine2
         .handle_line(
             foreign_peer,
@@ -381,8 +442,7 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         .handle_line(
             client_peer,
             &serde_json::to_string(&WardenCommand::Reset {
-                reason: "spoof".into(),
-                authority_role: None,
+                signed_order: officer_order,
             })
             .unwrap(),
         )
@@ -396,26 +456,25 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         Err(WardenError::UnauthorizedPeerUid { .. })
     ));
 
-    // Garante que RecordOutcome rejeita Worker + Unknown (R-I39) e aceita Warden + Unknown via IPC.
+    // R-I39: Client reporta outcome válido sempre como OutcomeOrigin::Worker (derivado no servidor),
+    // e falha fechado ao tentar reportar Unknown ou forjar origin = Warden.
     let rec_ok = client
         .record_outcome(
             "ord-ipc-v42",
             "tool:payments.transfer",
-            KillHookOutcome::Unknown,
-            OutcomeOrigin::Warden,
-            "timeout_zombie_ipc",
+            KillHookOutcome::Committed,
+            "worker_committed_ipc",
         )
         .await
         .unwrap();
-    assert_eq!(rec_ok.outcome, KillHookOutcome::Unknown);
-    assert_eq!(rec_ok.origin, OutcomeOrigin::Warden);
+    assert_eq!(rec_ok.outcome, KillHookOutcome::Committed);
+    assert_eq!(rec_ok.origin, OutcomeOrigin::Worker);
 
     let rec_worker_err = client
         .record_outcome(
             "ord-ipc-v42",
             "tool:payments.transfer",
             KillHookOutcome::Unknown,
-            OutcomeOrigin::Worker,
             "worker_forjando_unknown",
         )
         .await
@@ -425,24 +484,129 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         WardenError::WorkerCannotReportUnknown
     ));
 
-    // Garante que Reset com AuthorityRole::Operator é rejeitado mesmo para UID autorizado (R-I40).
+    // Garante que ZombieBoundMonitor via IPC registra Unknown com origin=Warden no estouro (R-I37).
+    client
+        .check_zombie_bound("ord-ipc-zombie", "tool:payments.transfer", 550)
+        .await
+        .unwrap();
+    let zombie_resp = client
+        .send_command(&WardenCommand::CheckZombieBound {
+            order_id: "ord-ipc-zombie".into(),
+            target_address: "tool:payments.transfer".into(),
+            age_ms: 551,
+        })
+        .await
+        .unwrap();
+    assert!(!zombie_resp.ok);
+    assert_eq!(zombie_resp.code, CODE_ZOMBIE_BOUND_EXCEEDED);
+    let zombie_rec = zombie_resp
+        .outcome_report
+        .expect("estouro zumbi deve retornar OutcomeReportRecord do Warden");
+    assert_eq!(zombie_rec.outcome, KillHookOutcome::Unknown);
+    assert_eq!(zombie_rec.origin, OutcomeOrigin::Warden);
+
+    // R-I40: peer Operator via SO_PEERCRED não pode resetar mesmo portando ordem assinada por SafetyOfficer.
     let op_peer = WardenPeerCredentials {
-        uid: uid.saturating_add(1),
-        gid: uid.saturating_add(1),
+        uid: operator_uid,
+        gid: operator_uid,
         pid: Some(12345),
     };
-    let resp_non_op = engine2
+    let officer_order_for_op = ResetLatchOrder {
+        order_id: "ord-ipc-reset-op-peer-spoof".into(),
+        issuer: "safety-officer-issuer".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "operator_peer_spoofing_reset".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    let resp_op_spoof = engine2
         .handle_line(
             op_peer,
             &serde_json::to_string(&WardenCommand::Reset {
-                reason: "operator_denied".into(),
-                authority_role: Some(AuthorityRole::Operator),
+                signed_order: officer_order_for_op,
             })
             .unwrap(),
         )
         .await;
-    assert!(!resp_non_op.ok);
-    assert_eq!(resp_non_op.code, CODE_NON_OPERATOR_AUTHORITY_REQUIRED);
+    assert!(!resp_op_spoof.ok);
+    assert_eq!(resp_op_spoof.code, CODE_NON_OPERATOR_AUTHORITY_REQUIRED);
+
+    // R-I40: peer ResetAuthority autenticado via SO_PEERCRED falha com chave Operator e tem sucesso com SafetyOfficer.
+    let reset_auth_peer = WardenPeerCredentials {
+        uid: reset_authority_uid,
+        gid: reset_authority_uid,
+        pid: Some(12346),
+    };
+    let op_signed_order = ResetLatchOrder {
+        order_id: "ord-ipc-reset-op-key".into(),
+        issuer: "op-issuer".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::Operator,
+        reason: "operator_denied".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&operator_sk)
+    .unwrap();
+    let resp_reset_op_role = engine2
+        .handle_line(
+            reset_auth_peer,
+            &serde_json::to_string(&WardenCommand::Reset {
+                signed_order: op_signed_order,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(!resp_reset_op_role.ok);
+    assert_eq!(
+        resp_reset_op_role.code,
+        CODE_NON_OPERATOR_AUTHORITY_REQUIRED
+    );
+
+    let valid_officer_order = ResetLatchOrder {
+        order_id: "ord-ipc-reset-officer-ok".into(),
+        issuer: "safety-officer-issuer".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "safety_officer_authenticated_via_peercred_and_ed25519".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    let resp_reset_ok = engine2
+        .handle_line(
+            reset_auth_peer,
+            &serde_json::to_string(&WardenCommand::Reset {
+                signed_order: valid_officer_order,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        resp_reset_ok.ok,
+        "ResetAuthority deve limpar latch: {resp_reset_ok:?}"
+    );
+    assert!(!resp_reset_ok.state.unwrap().halted);
+
+    let resp_spoof_origin = engine2
+        .handle_line(
+            client_peer,
+            &serde_json::to_string(&WardenCommand::RecordOutcome {
+                order_id: "ord-ipc-2".into(),
+                target_address: "tool:x".into(),
+                outcome: KillHookOutcome::Unknown,
+                origin: Some(OutcomeOrigin::Warden),
+                detail: "forged".into(),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(!resp_spoof_origin.ok);
+    assert_eq!(resp_spoof_origin.code, CODE_UNTRUSTED_OUTCOME_ORIGIN);
 
     let resp_worker_unknown = engine2
         .handle_line(
@@ -451,7 +615,7 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
                 order_id: "ord-ipc-2".into(),
                 target_address: "tool:x".into(),
                 outcome: KillHookOutcome::Unknown,
-                origin: OutcomeOrigin::Worker,
+                origin: Some(OutcomeOrigin::Worker),
                 detail: "forged".into(),
             })
             .unwrap(),
@@ -459,6 +623,26 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         .await;
     assert!(!resp_worker_unknown.ok);
     assert_eq!(resp_worker_unknown.code, CODE_WORKER_CANNOT_REPORT_UNKNOWN);
+
+    // R-I37: ZombieBoundMonitor sintetiza Unknown com origin Warden após expiração.
+    engine2
+        .engage_halt(client_peer, "halt_sem_resposta_worker".into())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let resp_zombie = engine2
+        .handle_line(
+            client_peer,
+            &serde_json::to_string(&WardenCommand::CheckZombieBounds {}).unwrap(),
+        )
+        .await;
+    assert!(!resp_zombie.ok);
+    assert_eq!(resp_zombie.code, CODE_ZOMBIE_BOUND_EXCEEDED);
+    let synthesized = resp_zombie
+        .outcome_report
+        .expect("WardenEngine deve sintetizar OutcomeReportRecord ao exceder prazo zumbi");
+    assert_eq!(synthesized.outcome, KillHookOutcome::Unknown);
+    assert_eq!(synthesized.origin, OutcomeOrigin::Warden);
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();

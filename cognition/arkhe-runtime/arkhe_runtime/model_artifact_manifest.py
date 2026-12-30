@@ -29,11 +29,16 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+except ImportError:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
 
 from arkhe_runtime.anti_pickle_guard import (
     UnsafePickleArtifactError,
@@ -65,6 +70,7 @@ from arkhe_runtime.artifact_security_validation import (
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
+    _require_cryptography,
     pubkey_hex_from_private_hex,
 )
 from arkhe_runtime.experiment_contract import (
@@ -1530,6 +1536,7 @@ def sign_model_artifact_manifest(
     effective_signed_at = int(time.time()) if signed_at is None else signed_at
     _require_strict_pos_int(effective_signed_at, "signed_at")
 
+    _require_cryptography("sign_model_artifact_manifest")
     message, manifest_digest = _signing_message(manifest)
     priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(clean_priv))
     pub_hex = pubkey_hex_from_private_hex(clean_priv)
@@ -1694,6 +1701,7 @@ def verify_model_artifact_manifest(
                 reason="untrusted_signer_key",
             )
 
+    _require_cryptography("verify_model_artifact_manifest")
     try:
         pub_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer_pub))
         pub_key.verify(bytes.fromhex(prov_dict["signature_hex"]), message)

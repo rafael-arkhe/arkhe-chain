@@ -3099,14 +3099,26 @@ export function buildIntegratedTrustMonitorView(controlRegistry, options = {}) {
     );
   }
 
+  const platformCapabilityRegistry = options.platformCapabilityRegistry ?? null;
+  if (
+    platformCapabilityRegistry !== null &&
+    !(platformCapabilityRegistry instanceof PlatformCapabilityRegistry)
+  ) {
+    throw new PlatformCapabilityError(
+      BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
+      "platformCapabilityRegistry deve ser uma instância válida de PlatformCapabilityRegistry.",
+    );
+  }
+
   const mode = options.mode ?? EXECUTION_MODE.EXTENSION_ONLY;
   const registryRecords = controlRegistry.list();
   const extLimIds = new Set(EXTENSION_ONLY_LIMITS.map((item) => item.control_id));
+  const canonicalExtLimitIds = new Set(EXTENSION_ONLY_LIMIT_IDS);
 
   // Verifica que todos os 6 limites pré-registrados no ControlRegistry permanecem travados.
   let verifiedRegistryLocks = 0;
   for (const rec of registryRecords) {
-    if (extLimIds.has(rec.control_id)) {
+    if (extLimIds.has(rec.control_id) || canonicalExtLimitIds.has(rec.control_id)) {
       if (
         rec.control_state !== CONTROL_STATES.NOT_ENFORCEABLE_IN_SCOPE ||
         rec.audit_state !== AUDIT_STATES.EXTERNAL_DEPENDENCY
@@ -3117,7 +3129,9 @@ export function buildIntegratedTrustMonitorView(controlRegistry, options = {}) {
           { control_id: rec.control_id },
         );
       }
-      verifiedRegistryLocks += 1;
+      if (extLimIds.has(rec.control_id)) {
+        verifiedRegistryLocks += 1;
+      }
     }
   }
 
@@ -3130,7 +3144,7 @@ export function buildIntegratedTrustMonitorView(controlRegistry, options = {}) {
 
   const monitorRecords = [];
   for (const rec of registryRecords) {
-    if (extLimIds.has(rec.control_id)) {
+    if (extLimIds.has(rec.control_id) || canonicalExtLimitIds.has(rec.control_id)) {
       // Mapeados via limites canônicos CTRL-EXT-LIMIT-01..06 abaixo para evitar duplicação na contagem.
       continue;
     }
@@ -3164,11 +3178,38 @@ export function buildIntegratedTrustMonitorView(controlRegistry, options = {}) {
   });
   const html = options.includeHtml !== false ? renderTrustMonitorHtml(snapshot) : null;
 
+  // Integra PlatformCapabilityRegistry (ABSC-I21..I24) preservando separação epistêmica estrita
+  const platformCapabilities = platformCapabilityRegistry ? platformCapabilityRegistry.list() : [];
+  const platformCapabilityCounts = {
+    [PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED]: 0,
+    [PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION]: 0,
+    [PLATFORM_ASSURANCE_LEVELS.TESTED]: 0,
+    [PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED]: 0,
+  };
+  for (const cap of platformCapabilities) {
+    if (
+      cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.TESTED ||
+      cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED
+    ) {
+      if (!cap.supported) {
+        throw new PlatformCapabilityError(
+          BROKER_REJECTION_CODES.REJECTED_EPISTEMIC_PROMOTION_VIOLATION,
+          `Capacidade não suportada "${cap.capability_id}" não pode declarar nível "${cap.assurance_level}".`,
+          { capability_id: cap.capability_id },
+        );
+      }
+      validateVerificationArtifact(cap.verification_artifact, cap.capability_id);
+    }
+    platformCapabilityCounts[cap.assurance_level] += 1;
+  }
+
   return deepFreeze({
     snapshot,
     html,
     extension_only_limits_verified: true,
     locked_limit_count: EXTENSION_ONLY_LIMIT_IDS.length,
+    platform_capabilities: platformCapabilities,
+    platform_capability_counts: platformCapabilityCounts,
   });
 }
 
@@ -3193,7 +3234,7 @@ export function buildAbscComplianceMatrix() {
   const entries = [
     ["ABSC-I01", "browser/arkhe-agi-browser/trust_layer.mjs", "canonicalizeJcs + parseStrictJsonObject", "crypto_c14n"],
     ["ABSC-I02", "browser/arkhe-agi-browser/trust_layer.mjs", "PrincipalIdentity + AgentIdentity", "identity"],
-    ["ABSC-I03", "browser/arkhe-agi-browser/trust_layer.mjs / browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "CapabilityRegistry + ABSC-CAPABILITY-C14N-1 (27 campos TLV + timingSafeEqual)", "capability"],
+    ["ABSC-I03", "browser/arkhe-agi-browser/trust_layer.mjs + browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "CapabilityRegistry + AbscCapabilityGate (ABSC-CAPABILITY-C14N-1: 27 campos TLV + timingSafeEqual)", "capability"],
     ["ABSC-I04", "browser/arkhe-agi-browser/trust_layer.mjs", "CapabilityRegistry (TTL + max_uses + anti-replay)", "capability"],
     ["ABSC-I05", "browser/arkhe-agi-browser/trust_layer.mjs", "CapabilityRegistry (revogação imediata)", "capability"],
     ["ABSC-I06", "browser/arkhe-agi-browser/trust_layer.mjs", "ScopeValidator (binding 8 campos)", "scope_binding"],
@@ -3211,16 +3252,16 @@ export function buildAbscComplianceMatrix() {
     ["ABSC-I18", "browser/arkhe-agi-browser/browser_platform.mjs", "NavigationEngine (normalização estrita de URL/origem)", "platform"],
     ["ABSC-I19", "browser/arkhe-agi-browser/browser_platform.mjs", "StorageAdapter (isolamento de credenciais/cookies)", "platform"],
     ["ABSC-I20", "browser/arkhe-agi-browser/cognitive_research_bridge.mjs", "CognitiveGateway (PROPOSAL_ONLY sem execução direta)", "cognitive"],
-    ["ABSC-I21", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "PlatformCapabilityRegistry (schema 8 campos)", "epistemic_ctrl"],
-    ["ABSC-I22", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "PlatformCapabilityRegistry (SUPPORTED_BY_DOCUMENTATION != TESTED)", "epistemic_ctrl"],
-    ["ABSC-I23", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "PlatformCapabilityRegistry + ControlRegistry (SHA-256 + teste negativo)", "epistemic_ctrl"],
-    ["ABSC-I24", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "buildIntegratedTrustMonitorView (6 limites extension-only + CTRL-I08)", "epistemic_ctrl"],
+    ["ABSC-I21", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs + browser/arkhe-agi-browser/runtime_orchestrator.mjs", "PlatformCapabilityRegistry acoplado em ArkheAgiBrowserRuntime (schema 8 campos)", "epistemic_ctrl"],
+    ["ABSC-I22", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs + browser/arkhe-agi-browser/runtime_orchestrator.mjs", "PlatformCapabilityRegistry (SUPPORTED_BY_DOCUMENTATION != TESTED)", "epistemic_ctrl"],
+    ["ABSC-I23", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs + browser/arkhe-agi-browser/runtime_orchestrator.mjs", "PlatformCapabilityRegistry + ControlRegistry (SHA-256 + teste negativo)", "epistemic_ctrl"],
+    ["ABSC-I24", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs + browser/arkhe-agi-browser/runtime_orchestrator.mjs", "ArkheAgiBrowserRuntime.buildTrustMonitorView -> buildIntegratedTrustMonitorView (6 limites extension-only + CTRL-I08 + PlatformCapabilityRegistry)", "epistemic_ctrl"],
     ["ABSC-I25", "browser/arkhe-agi-browser/cognitive_research_bridge.mjs", "KnowledgeGraph (nunca auto-promove VERIFIED_FACT)", "cognitive"],
     ["ABSC-I26", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "createBrowserSourceRecord + verifyBrowserSourceRecord", "provenance"],
-    ["ABSC-I27", "browser/arkhe-agi-browser/extension_webext.mjs / browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "buildChromeMv3Manifest + buildFirefoxWebExtManifest (permissões mínimas) + AbscActionStateMachine (ponto de linearização atômico pré-despacho)", "webext"],
-    ["ABSC-I28", "browser/arkhe-agi-browser/extension_webext.mjs / browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "validateExtensionManifest (bloqueio de permissões amplas/CSP insegura) + verifyHumanConsentBinding (vínculo criptográfico approval_ref)", "webext"],
-    ["ABSC-I29", "browser/arkhe-agi-browser/extension_webext.mjs / browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "assertExtensionScopeTruth (CTRL-EXT-LIMIT-01..06) + IndexedDbEffectJournalAdapter (persistência durável INTENT_DURABLE P0-01)", "webext"],
-    ["ABSC-I30", "browser/arkhe-agi-browser/extension_webext.mjs / browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "buildTrustMonitorSnapshot + renderTrustMonitorHtml (CTRL-I08) + Mv3RecoveryCoordinator (proibição de blind retry em UNCONFIRMED P0-01)", "webext"],
+    ["ABSC-I27", "browser/arkhe-agi-browser/extension_webext.mjs + browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "WebExt: buildChromeMv3Manifest + buildFirefoxWebExtManifest (permissões mínimas) | Linearização: AbscActionStateMachine.linearizeAndDispatch", "webext_linearization"],
+    ["ABSC-I28", "browser/arkhe-agi-browser/extension_webext.mjs + browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "WebExt: validateExtensionManifest (bloqueio de permissões amplas/CSP insegura) | Consentimento: verifyHumanConsentBinding (approval_ref)", "webext_consent"],
+    ["ABSC-I29", "browser/arkhe-agi-browser/extension_webext.mjs + browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "WebExt: assertExtensionScopeTruth (CTRL-EXT-LIMIT-01..06) | P0-01: IndexedDbEffectJournalAdapter + Mv3RecoveryCoordinator (INTENT_DURABLE)", "webext_p0_01_recovery"],
+    ["ABSC-I30", "browser/arkhe-agi-browser/extension_webext.mjs + browser/arkhe-agi-browser/absc_c14n_recovery.mjs", "WebExt: buildTrustMonitorSnapshot + renderTrustMonitorHtml (CTRL-I08) | P0-01: Mv3RecoveryCoordinator.attemptBlindRetry (bloqueio de blind retry em UNCONFIRMED)", "webext_p0_01_recovery"],
     ["ABSC-I31", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "NativeMessagingHost (handshake mútuo 4 passos + allowlist 7 ops)", "native_host"],
     ["ABSC-I32", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "CredentialBroker + assertNoSecretLeakage (sigilo estrito)", "credential_broker"],
     ["ABSC-I33", "browser/arkhe-agi-browser/absc_native_credential_broker.mjs", "CredentialBroker (Page-Origin Binding + TabIdentity + nav_gen)", "credential_broker"],
