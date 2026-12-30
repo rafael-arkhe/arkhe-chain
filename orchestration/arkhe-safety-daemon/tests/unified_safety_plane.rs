@@ -1889,3 +1889,693 @@ fn leash_and_quorum_reject_non_strict_hex_signatures() {
         .expect("quórum 3/5 deve aceitar assinatura hex minúscula canônica de 128 chars");
     assert_eq!(receipt.epoch, 1);
 }
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// `OperatorReset` via IPC (e no árbitro) NÃO pode limpar latches de hardware nem restaurar
+/// `Nominal` enquanto o beacon `LEASH` configurado estiver expirado ou revogado sem re-arme
+/// prévio por quórum físico `3/5`.
+#[test]
+fn operator_reset_rejects_when_leash_revoked_or_expired_without_quorum_rearm() {
+    use arkhe_safety_daemon::{
+        hardware::{
+            sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+            PhysicalCustodianQuorum, PHYSICAL_CUSTODIAN_COUNT,
+        },
+        watchdog::{
+            sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, DEFAULT_LEASH_BEACON_ID,
+        },
+    };
+
+    let dir = unique_temp_dir("arkhe-unified-op-reset-leash");
+    let uid = current_uid();
+    let operator_uid = uid.saturating_add(1);
+    let leash_key = SigningKey::from_bytes(&[0xa1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xa2u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let hw_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![operator_uid],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(hw_driver.clone())
+    .with_leash_beacon(leash_cfg);
+
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        200_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+
+    // 1. Expiração do LEASH -> DeEnergized + STO latched.
+    clock.advance_ms(250);
+    let _ = engine.tick_watchdog();
+    let (state_de, _) = engine.tick_watchdog();
+    assert_eq!(state_de, EStopState::DeEnergized);
+    assert_eq!(engine.leash_state(), LeashBeaconState::Expired);
+    assert!(hw_driver.is_sto_latched());
+
+    // OperatorReset sem re-arme do LEASH expirado deve falhar fechado preservando STO e DeEnergized.
+    let reset_expired = engine.handle_command(
+        operator_uid,
+        None,
+        SafetyIpcCommand::OperatorReset {
+            reason: "tentativa_com_leash_expirado".into(),
+        },
+    );
+    assert!(
+        !reset_expired.ok,
+        "OperatorReset deve rejeitar quando LEASH está expirado: {reset_expired:?}"
+    );
+    assert_eq!(engine.safety_state(), EStopState::DeEnergized);
+    assert!(
+        hw_driver.is_sto_latched(),
+        "OperatorReset rejeitado por LEASH expirado não pode limpar latch STO no PLC"
+    );
+
+    // 2. Revogação explícita do LEASH -> OperatorReset também deve falhar fechado.
+    let revoke_frame = sign_leash_beacon(DEFAULT_LEASH_BEACON_ID, 1, 2, 0, true, &leash_key);
+    assert_eq!(
+        engine
+            .record_leash_beacon(&revoke_frame)
+            .expect("revogação LEASH assinada"),
+        LeashBeaconState::Revoked
+    );
+    let reset_revoked = engine.handle_command(
+        operator_uid,
+        None,
+        SafetyIpcCommand::OperatorReset {
+            reason: "tentativa_com_leash_revogado".into(),
+        },
+    );
+    assert!(
+        !reset_revoked.ok,
+        "OperatorReset deve rejeitar quando LEASH está revogado: {reset_revoked:?}"
+    );
+    assert_eq!(engine.safety_state(), EStopState::DeEnergized);
+    assert!(
+        hw_driver.is_sto_latched(),
+        "OperatorReset rejeitado por LEASH revogado não pode limpar latch STO no PLC"
+    );
+
+    // 3. Após re-arme legítimo do LEASH via quórum físico 3/5, OperatorReset volta a ser aceito.
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x61; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5");
+    let renew_cert = CustodianQuorumCertificate {
+        action: CustodianAction::RenewLeash,
+        epoch: 2,
+        reason: "rearme_supervisionado_quorum".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::RenewLeash,
+                    2,
+                    "rearme_supervisionado_quorum",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+    engine
+        .reset_leash_with_quorum(&quorum, &renew_cert, 500_000_000)
+        .expect("re-arme 3/5 deve armar LEASH");
+    assert_eq!(engine.leash_state(), LeashBeaconState::Armed);
+
+    let reset_ok = engine.handle_command(
+        operator_uid,
+        None,
+        SafetyIpcCommand::OperatorReset {
+            reason: "reset_pos_rearme_quorum".into(),
+        },
+    );
+    assert!(
+        reset_ok.ok,
+        "OperatorReset após re-arme do LEASH via quórum deve ser aceito: {reset_ok:?}"
+    );
+    assert_eq!(engine.safety_state(), EStopState::Nominal);
+    assert!(!hw_driver.is_sto_latched());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// Regressão de relógio monotônico em `SafetyPlaneEngine::record_leash_beacon` deve escalar
+/// imediatamente o árbitro para `ClockFault`/`ActiveStop`, comandar `SafeTorqueOff` no hardware
+/// e invalidar o `SafetyEpochLease` local sem aguardar o próximo tick do watchdog.
+#[test]
+fn record_leash_beacon_clock_regression_escalates_sto_and_invalidates_lease() {
+    use arkhe_kernel::safety_lease::{
+        derive_evm_proof_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SharedMemoryLeaseBus,
+        DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    };
+    use arkhe_safety_daemon::watchdog::{
+        sign_leash_beacon, LeashBeaconConfig, LeashBeaconError, LeashBeaconState, WatchdogLevel,
+        DEFAULT_LEASH_BEACON_ID,
+    };
+
+    let dir = unique_temp_dir("arkhe-unified-leash-clock-fault");
+    let uid = current_uid();
+    let leash_key = SigningKey::from_bytes(&[0xb1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xb2u8; 32]);
+    let lease_key = SigningKey::from_bytes(&[0xb3u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let hw_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
+
+    let bus_path = dir.join("lease.shm");
+    let bus = SharedMemoryLeaseBus::new(&bus_path);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let proof = derive_evm_proof_hash(100, now_unix, "juno_hash_nominal");
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 100,
+        juno_block_time_secs: now_unix,
+        juno_block_hash: "juno_hash_nominal".into(),
+        evm_proof_hash: hex::encode(proof),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now_unix,
+        ttl_secs: 300,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with("dist-v1", &lease_key);
+    bus.write_lease(&lease).expect("publish nominal lease");
+
+    let verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key())
+            .with_bus(bus.clone()),
+    );
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(hw_driver.clone())
+    .with_lease_verifier(verifier)
+    .with_lease_revocation_signer("dist-v1", lease_key)
+    .with_leash_beacon(leash_cfg);
+
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        500_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+    assert!(!hw_driver.is_sto_latched());
+    assert!(
+        !bus.read_lease().expect("lease").local_estop_revoked,
+        "lease deve iniciar nominal antes da falha de relógio"
+    );
+
+    // Injeta regressão de relógio monotônico e envia próximo quadro LEASH sem chamar tick_watchdog().
+    clock.set_ns(9_000_000_000);
+    let next_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        2,
+        500_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine.record_leash_beacon(&next_frame),
+        Err(LeashBeaconError::MonotonicClockRegression)
+    );
+
+    assert_eq!(engine.leash_state(), LeashBeaconState::ClockFault);
+    assert_eq!(
+        engine.watchdog_level(),
+        WatchdogLevel::ClockFault,
+        "regressão de relógio em record_leash_beacon deve escalar watchdog_level para ClockFault"
+    );
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::ActiveStop,
+        "regressão de relógio em record_leash_beacon deve escalar watchdog_stage para ActiveStop"
+    );
+    assert_eq!(
+        engine.safety_state(),
+        EStopState::ActiveStop,
+        "regressão de relógio em record_leash_beacon deve escalar safety_state para ActiveStop"
+    );
+    assert!(
+        hw_driver.is_sto_latched(),
+        "regressão de relógio em record_leash_beacon deve comandar SafeTorqueOff imediatamente"
+    );
+    assert!(
+        bus.read_lease().expect("lease").local_estop_revoked,
+        "regressão de relógio em record_leash_beacon deve invalidar o SafetyEpochLease local"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// `SafetyPlaneEngine::reset_leash_with_quorum` NÃO pode armar o beacon `LEASH` caso o commit
+/// da época no quórum `3/5` falhe por corrida concorrente de época.
+#[test]
+fn reset_leash_with_quorum_does_not_arm_leash_when_commit_epoch_fails() {
+    use arkhe_safety_daemon::{
+        hardware::{
+            sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+            PhysicalCustodianQuorum, PHYSICAL_CUSTODIAN_COUNT,
+        },
+        watchdog::{
+            sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, MonotonicClock,
+            DEFAULT_LEASH_BEACON_ID,
+        },
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct RacingEpochClock {
+        now_ns: AtomicU64,
+        armed: AtomicBool,
+        quorum: Arc<PhysicalCustodianQuorum>,
+        racing_cert: CustodianQuorumCertificate,
+    }
+
+    impl MonotonicClock for RacingEpochClock {
+        fn now_ns(&self) -> u64 {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let _ = self
+                    .quorum
+                    .verify_certificate(&self.racing_cert, CustodianAction::RenewLeash);
+            }
+            self.now_ns.load(Ordering::SeqCst)
+        }
+    }
+
+    let dir = unique_temp_dir("arkhe-unified-leash-atomic-commit");
+    let uid = current_uid();
+    let leash_key = SigningKey::from_bytes(&[0xc1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xc2u8; 32]);
+
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x71; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = Arc::new(PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5"));
+    let renew_cert = CustodianQuorumCertificate {
+        action: CustodianAction::RenewLeash,
+        epoch: 2,
+        reason: "rearme_corrida_epoca".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::RenewLeash,
+                    2,
+                    "rearme_corrida_epoca",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(RacingEpochClock {
+        now_ns: AtomicU64::new(20_000_000_000),
+        armed: AtomicBool::new(false),
+        quorum: quorum.clone(),
+        racing_cert: renew_cert.clone(),
+    });
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_leash_beacon(leash_cfg);
+
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        500_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+    let revoke_frame = sign_leash_beacon(DEFAULT_LEASH_BEACON_ID, 1, 2, 0, true, &leash_key);
+    assert_eq!(
+        engine
+            .record_leash_beacon(&revoke_frame)
+            .expect("revogação LEASH assinada"),
+        LeashBeaconState::Revoked
+    );
+
+    // Ativa corrida determinística que consome a época 2 antes do commit.
+    clock.armed.store(true, Ordering::SeqCst);
+    let err = engine
+        .reset_leash_with_quorum(&quorum, &renew_cert, 500_000_000)
+        .expect_err("corrida de época deve rejeitar reset_leash_with_quorum fail-closed");
+    assert!(
+        err.contains("FAIL_CLOSED_QUORUM_REJECTED"),
+        "erro inesperado: {err}"
+    );
+    assert_eq!(
+        engine.leash_state(),
+        LeashBeaconState::Revoked,
+        "LEASH não pode permanecer armado quando o commit de época falha"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor — concorrência):
+/// Chamadas concorrentes com o mesmo certificado de época `3/5` em `reset_leash_with_quorum` e
+/// `clear_latches_with_quorum` devem serializar atomicamente: exatamente 1 sucesso, N-1 rejeições
+/// e incremento exato de 1 em `verified_certificates`.
+#[test]
+fn concurrent_quorum_reset_preserves_epoch_atomicity() {
+    use arkhe_safety_daemon::{
+        hardware::{
+            sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+            PhysicalCustodianQuorum, QuorumGuardedHardwareEStopDriver, PHYSICAL_CUSTODIAN_COUNT,
+        },
+        watchdog::{
+            sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, DEFAULT_LEASH_BEACON_ID,
+        },
+    };
+    use std::sync::Barrier;
+
+    let dir = unique_temp_dir("arkhe-unified-concurrent-quorum");
+    let uid = current_uid();
+    let leash_key = SigningKey::from_bytes(&[0xd1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xd2u8; 32]);
+
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x81; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = Arc::new(PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5"));
+    let primary = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let guarded = Arc::new(QuorumGuardedHardwareEStopDriver::new(
+        primary,
+        quorum.clone(),
+    ));
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(30_000_000_000));
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            audit_key,
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new")
+        .with_hardware_driver(guarded.clone())
+        .with_leash_beacon(leash_cfg),
+    );
+
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        500_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+    let revoke_frame = sign_leash_beacon(DEFAULT_LEASH_BEACON_ID, 1, 2, 0, true, &leash_key);
+    assert_eq!(
+        engine
+            .record_leash_beacon(&revoke_frame)
+            .expect("revogação LEASH assinada"),
+        LeashBeaconState::Revoked
+    );
+
+    const THREADS: usize = 8;
+
+    // 1. Corrida concorrente em reset_leash_with_quorum (época 2).
+    let renew_cert = Arc::new(CustodianQuorumCertificate {
+        action: CustodianAction::RenewLeash,
+        epoch: 2,
+        reason: "rearme_concorrente".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::RenewLeash,
+                    2,
+                    "rearme_concorrente",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    });
+    let barrier_leash = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let eng = engine.clone();
+        let q = quorum.clone();
+        let cert = renew_cert.clone();
+        let b = barrier_leash.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            eng.reset_leash_with_quorum(&q, &cert, 500_000_000)
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for h in handles {
+        match h.join().expect("thread join") {
+            Ok(receipt) => {
+                assert_eq!(receipt.epoch, 2);
+                ok_count += 1;
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("FAIL_CLOSED_QUORUM_REJECTED"),
+                    "erro concorrente inesperado: {err}"
+                );
+                err_count += 1;
+            }
+        }
+    }
+    assert_eq!(ok_count, 1, "exatamente 1 thread deve commitar a época 2");
+    assert_eq!(err_count, THREADS - 1);
+    assert_eq!(quorum.last_accepted_epoch().unwrap(), 2);
+    assert_eq!(quorum.verified_certificates(), 1);
+    assert_eq!(engine.leash_state(), LeashBeaconState::Armed);
+
+    // 2. Corrida concorrente em clear_latches_with_quorum (época 3).
+    guarded
+        .notify_leash_loss("leash_revoked")
+        .expect("notify_leash_loss");
+    assert!(guarded.is_sto_latched());
+
+    let clear_cert = Arc::new(CustodianQuorumCertificate {
+        action: CustodianAction::ClearHardwareLatch,
+        epoch: 3,
+        reason: "limpeza_concorrente".into(),
+        votes: [2usize, 3, 4]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::ClearHardwareLatch,
+                    3,
+                    "limpeza_concorrente",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    });
+    let barrier_clear = Arc::new(Barrier::new(THREADS));
+    let mut clear_handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let drv = guarded.clone();
+        let cert = clear_cert.clone();
+        let b = barrier_clear.clone();
+        clear_handles.push(std::thread::spawn(move || {
+            b.wait();
+            drv.clear_latches_with_quorum(&cert)
+        }));
+    }
+    let mut clear_ok = 0usize;
+    let mut clear_err = 0usize;
+    for h in clear_handles {
+        match h.join().expect("thread join") {
+            Ok(receipt) => {
+                assert_eq!(receipt.epoch, 3);
+                clear_ok += 1;
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("FAIL_CLOSED_QUORUM_REJECTED"),
+                    "erro concorrente inesperado: {err}"
+                );
+                clear_err += 1;
+            }
+        }
+    }
+    assert_eq!(clear_ok, 1, "exatamente 1 thread deve commitar a época 3");
+    assert_eq!(clear_err, THREADS - 1);
+    assert_eq!(quorum.last_accepted_epoch().unwrap(), 3);
+    assert_eq!(quorum.verified_certificates(), 2);
+    assert!(!guarded.is_sto_latched());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
