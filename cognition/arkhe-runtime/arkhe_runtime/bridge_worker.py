@@ -7,6 +7,7 @@ applies RLIMIT_CPU to bound worst-case CPU consumption.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 
@@ -76,21 +77,42 @@ def _run_acal_for_proposal(
     return self_model.export_acal_telemetry()
 
 
+def _require_finite_number(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} must be a finite non-boolean number, got {value!r}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"FAIL_CLOSED: {field_name} must be finite, got {value!r}")
+    return fval
+
+
+def _normalize_telemetry(telemetry: dict) -> dict[str, float]:
+    return {
+        "cpu_usage": _require_finite_number(telemetry.get("cpu_usage", 0.0), "telemetry.cpu_usage"),
+        "network_latency": _require_finite_number(
+            telemetry.get("network_latency", 0.0), "telemetry.network_latency"
+        ),
+        "active_connections": _require_finite_number(
+            telemetry.get("active_connections", 0.0), "telemetry.active_connections"
+        ),
+        "memory_usage": _require_finite_number(
+            telemetry.get("memory_usage", 0.0), "telemetry.memory_usage"
+        ),
+    }
+
+
 def _handle_propose_rsi_jax(
     telemetry: dict,
     external_goal: str | None,
     acal_lesion: str = "none",
 ) -> dict:
+    normalized_telemetry = _normalize_telemetry(telemetry)
+
     import arkhe_chain_bridge
     from arkhe_chain_bridge import world_model_simulate
     from arkhe_chain_handoff import build_worker_execution_record
-
-    normalized_telemetry = {
-        "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
-        "network_latency": float(telemetry.get("network_latency", 0.0)),
-        "active_connections": float(telemetry.get("active_connections", 0.0)),
-        "memory_usage": float(telemetry.get("memory_usage", 0.0)),
-    }
 
     if hasattr(arkhe_chain_bridge, "propose_from_telemetry"):
         result = arkhe_chain_bridge.propose_from_telemetry(
@@ -101,8 +123,12 @@ def _handle_propose_rsi_jax(
             "anchor": str(result.get("anchor", "NOMINAL_ACTIVE")),
             "goal": {"goal": str(result.get("goal", external_goal or "VIABILITY")), "urgency": 0.6},
             "action": str(result.get("action", "RSI_WORLD_MODEL_PROPOSE")),
-            "prediction_error": float(result.get("prediction_error", 0.0)),
-            "saturation": float(result.get("saturation", 0.0)),
+            "prediction_error": _require_finite_number(
+                result.get("prediction_error", 0.0), "decision.prediction_error"
+            ),
+            "saturation": _require_finite_number(
+                result.get("saturation", 0.0), "decision.saturation"
+            ),
             "sensory_energy": 0.0,
         }
         items = _build_propose_broadcast_items(decision_view, normalized_telemetry)
@@ -192,18 +218,21 @@ def _build_propose_broadcast_items(
     raw_goal = decision["goal"]
     if isinstance(raw_goal, dict):
         goal_name = str(raw_goal["goal"])
-        urgency = float(raw_goal.get("urgency", 0.5))
+        urgency = _require_finite_number(raw_goal.get("urgency", 0.5), "decision.goal.urgency")
     else:
         goal_name = str(raw_goal)
         urgency = 0.5
     action = str(decision["action"] or "MAINTAIN_STEADY_STATE")
-    prediction_error = float(decision["prediction_error"])
-    saturation = float(decision["saturation"])
-    energy = float(decision.get("sensory_energy", 0.0))
+    prediction_error = _require_finite_number(
+        decision["prediction_error"], "decision.prediction_error"
+    )
+    saturation = _require_finite_number(decision["saturation"], "decision.saturation")
+    energy = _require_finite_number(decision.get("sensory_energy", 0.0), "decision.sensory_energy")
 
-    cpu_norm = max(0.0, min(1.0, float(telemetry.get("cpu_usage", 0.0)) / 100.0))
-    lat_norm = max(0.0, min(1.0, float(telemetry.get("network_latency", 0.0)) / 500.0))
-    conn_norm = max(0.0, min(1.0, float(telemetry.get("active_connections", 0.0)) / 1000.0))
+    normalized = _normalize_telemetry(telemetry)
+    cpu_norm = max(0.0, min(1.0, normalized["cpu_usage"] / 100.0))
+    lat_norm = max(0.0, min(1.0, normalized["network_latency"] / 500.0))
+    conn_norm = max(0.0, min(1.0, normalized["active_connections"] / 1000.0))
     base_noise = max(0.04, min(0.45, 0.06 + 0.08 * cpu_norm + 0.06 * lat_norm + 0.04 * conn_norm))
 
     return [
@@ -269,12 +298,7 @@ def _handle_propose(payload: dict) -> dict:
         .strip()
         .lower()
     )
-    normalized_telemetry = {
-        "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
-        "network_latency": float(telemetry.get("network_latency", 0.0)),
-        "active_connections": float(telemetry.get("active_connections", 0.0)),
-        "memory_usage": float(telemetry.get("memory_usage", 0.0)),
-    }
+    normalized_telemetry = _normalize_telemetry(telemetry)
     if backend == "rsi_jax":
         return _handle_propose_rsi_jax(telemetry, external_goal, acal_lesion=acal_lesion)
 
@@ -314,12 +338,7 @@ def _handle_snapshot_layers(payload: dict) -> dict:
     telemetry = payload.get("telemetry")
     if isinstance(telemetry, dict) and payload.get("advance_step", False):
         cycle.step(
-            {
-                "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
-                "network_latency": float(telemetry.get("network_latency", 0.0)),
-                "active_connections": float(telemetry.get("active_connections", 0.0)),
-                "memory_usage": float(telemetry.get("memory_usage", 0.0)),
-            },
+            _normalize_telemetry(telemetry),
             external_goal=payload.get("external_goal"),
         )
     requested_layers = payload.get("layer_names")

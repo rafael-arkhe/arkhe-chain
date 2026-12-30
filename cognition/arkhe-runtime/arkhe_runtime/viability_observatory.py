@@ -28,11 +28,16 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Literal
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+except ImportError:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
 
 from arkhe_runtime.agi_eval_protocol import (
     AGI_EVAL_PROTOCOL_VERSION,
@@ -48,6 +53,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
+    _require_cryptography,
     canonical_json_bytes,
     sha256_canonical,
 )
@@ -3766,6 +3772,7 @@ def _verify_signed_isoflop_exception(
     sig_hex = _require_isoflop_hex(exception.signature_hex, 128, "signed_exception.signature_hex")
     sig_bytes = bytes.fromhex(sig_hex)
     message = ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN + canonical_json_bytes(payload)
+    _require_cryptography("verify_signed_isoflop_exception")
     for pub_hex in sorted(key_registry.trusted_pubkeys):
         if key_registry.is_revoked(pub_hex):
             continue
@@ -4051,6 +4058,7 @@ def sign_isoflop_exception(
         issued_at=_require_isoflop_non_neg_int(issued_at, "issued_at"),
         signature_hex="00" * 64,
     )
+    _require_cryptography("sign_isoflop_exception")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     message = ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN + canonical_json_bytes(
         unsigned.canonical_signing_payload()

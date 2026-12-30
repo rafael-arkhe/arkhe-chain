@@ -336,6 +336,7 @@ mod p4_daemon_storage_gate {
         );
         let plain_bytes = b"payload-texto-claro-proibido-p4-rpc";
         let plain_cid = CidV1::from_bytes(plain_bytes);
+        let cid_str = plain_cid.to_string_repr();
         assert!(
             matches!(
                 volatile_storage.put(plain_cid.clone(), plain_bytes.to_vec()),
@@ -373,7 +374,7 @@ mod p4_daemon_storage_gate {
         };
         let resp_plain = server
             .handle_request(OmniNodeRequest::PutEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
                 envelope: forged_plain_env,
                 ciphertext: plain_bytes.to_vec(),
             })
@@ -388,7 +389,7 @@ mod p4_daemon_storage_gate {
         tampered_ct[0] ^= 0xFF;
         let resp_tampered_put = server
             .handle_request(OmniNodeRequest::PutEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
                 envelope: valid_env.clone(),
                 ciphertext: tampered_ct,
             })
@@ -401,7 +402,7 @@ mod p4_daemon_storage_gate {
         // 3c. Nada foi persistido após rejeições: GetEncryptedChunk deve falhar fechado.
         let resp_missing = server
             .handle_request(OmniNodeRequest::GetEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
             })
             .await;
         assert!(
@@ -413,17 +414,22 @@ mod p4_daemon_storage_gate {
         //     GetEncryptedChunk deve rejeitar fail-closed.
         let resp_stored = server
             .handle_request(OmniNodeRequest::PutEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
                 envelope: valid_env.clone(),
                 ciphertext: valid_ct.clone(),
             })
             .await;
         assert!(
-            matches!(resp_stored, OmniNodeResponse::EncryptedChunkStored { ref cid } if cid == &plain_cid),
+            matches!(
+                resp_stored,
+                OmniNodeResponse::EncryptedChunkStored {
+                    ref cid,
+                    ref ciphertext_blake3,
+                } if cid == &cid_str && ciphertext_blake3 == &valid_env.ciphertext_blake3
+            ),
             "PutEncryptedChunk válido deve persistir antes da corrupção, obtido: {resp_stored:?}"
         );
 
-        let cid_str = plain_cid.to_string_repr();
         {
             let conn = Connection::open(&db_path).expect("abrir SQLite para corromper blob");
             let mut blob: Vec<u8> = conn
@@ -444,7 +450,7 @@ mod p4_daemon_storage_gate {
 
         let resp_corrupted_get = server
             .handle_request(OmniNodeRequest::GetEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
             })
             .await;
         assert!(
@@ -463,7 +469,7 @@ mod p4_daemon_storage_gate {
         }
         let resp_injected_plain = server
             .handle_request(OmniNodeRequest::GetEncryptedChunk {
-                cid: plain_cid.clone(),
+                cid: cid_str.clone(),
             })
             .await;
         assert!(
@@ -475,7 +481,7 @@ mod p4_daemon_storage_gate {
         let unencrypted_server = build_test_server(ChunkStorage::new());
         let resp_no_codec = unencrypted_server
             .handle_request(OmniNodeRequest::PutEncryptedChunk {
-                cid: plain_cid,
+                cid: cid_str,
                 envelope: valid_env,
                 ciphertext: valid_ct,
             })
@@ -499,6 +505,7 @@ mod p4_daemon_storage_gate {
         let key = [0xA5u8; XCHACHA20_KEY_BYTES];
         let plaintext = b"chunk-cifrado-p4-roundtrip-omninode-server-rpc";
         let cid = CidV1::from_bytes(plaintext);
+        let cid_str = cid.to_string_repr();
 
         let (envelope, ciphertext) = codec
             .seal_chunk(&key, plaintext)
@@ -512,13 +519,19 @@ mod p4_daemon_storage_gate {
 
             let put_resp = server
                 .handle_request(OmniNodeRequest::PutEncryptedChunk {
-                    cid: cid.clone(),
+                    cid: cid_str.clone(),
                     envelope: envelope.clone(),
                     ciphertext: ciphertext.clone(),
                 })
                 .await;
             assert!(
-                matches!(put_resp, OmniNodeResponse::EncryptedChunkStored { cid: ref stored_cid } if stored_cid == &cid),
+                matches!(
+                    put_resp,
+                    OmniNodeResponse::EncryptedChunkStored {
+                        cid: ref stored_cid,
+                        ref ciphertext_blake3,
+                    } if stored_cid == &cid_str && ciphertext_blake3 == &envelope.ciphertext_blake3
+                ),
                 "PutEncryptedChunk válido deve retornar EncryptedChunkStored, obtido: {put_resp:?}"
             );
         }
@@ -529,13 +542,17 @@ mod p4_daemon_storage_gate {
         let reopened_server = build_test_server(reopened_storage);
 
         let get_resp = reopened_server
-            .handle_request(OmniNodeRequest::GetEncryptedChunk { cid: cid.clone() })
+            .handle_request(OmniNodeRequest::GetEncryptedChunk {
+                cid: cid_str.clone(),
+            })
             .await;
         match get_resp {
             OmniNodeResponse::EncryptedChunk {
+                cid: fetched_cid,
                 envelope: fetched_env,
                 ciphertext: fetched_ct,
             } => {
+                assert_eq!(fetched_cid, cid_str);
                 assert_eq!(fetched_env, envelope);
                 assert_eq!(fetched_ct, ciphertext);
                 let decrypted = codec
@@ -551,4 +568,275 @@ mod p4_daemon_storage_gate {
         drop(reopened_server);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn reserve_loopback_addr() -> std::net::SocketAddr {
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("reservar porta loopback efêmera");
+    listener.local_addr().expect("endereço loopback local")
+}
+
+async fn http_get_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+) -> std::io::Result<(u16, serde_json::Value)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await?;
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "resposta HTTP incompleta")
+    })?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP inválido")
+        })?;
+    let json = serde_json::from_str(body.trim())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok((status, json))
+}
+
+async fn wait_for_readyz(addr: std::net::SocketAddr, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok((200, _)) = http_get_json(addr, "/readyz").await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("omninode não ficou pronto em /readyz dentro de {timeout:?}");
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Teste de consumidor negativo obrigatório:
+/// Valida que o modo padrão (`P4StorageMode::default() == StrictAead`) rejeita texto claro
+/// sem `--allow-unencrypted-chunks`, e que os handlers RPC `PutEncryptedChunk`/`GetEncryptedChunk`
+/// em `OmniNodeServer` aceitam apenas envelopes AEAD P4 válidos.
+#[tokio::test]
+async fn neg_default_bootstrap_rejects_plaintext_without_opt_out() {
+    use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+    use omninode_service::storage::P4StorageMode;
+
+    assert_eq!(P4StorageMode::default(), P4StorageMode::StrictAead);
+    assert!(P4StorageMode::default().is_strict_aead());
+
+    let (dir, db_path) = unique_temp_db("default-bootstrap-strict");
+    let plaintext = b"chunk-em-claro-bloqueado-no-bootstrap-padrao-p4";
+    let plain_cid = CidV1::from_bytes(plaintext);
+
+    // 1. Bootstrap padrão (SQLite WAL e volátil) rejeita texto claro sem opt-out explícito.
+    let default_wal = ChunkStorage::open_with_mode(&db_path, P4StorageMode::default())
+        .expect("abrir SQLite WAL com P4StorageMode::default()");
+    assert!(default_wal.is_p4_strict_aead());
+    let err_wal = default_wal
+        .put(plain_cid.clone(), plaintext.to_vec())
+        .expect_err("bootstrap SQLite padrão deve rejeitar plaintext sem opt-out");
+    assert!(matches!(
+        err_wal,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    let default_mem = ChunkStorage::in_memory_with_mode(P4StorageMode::default())
+        .expect("abrir SQLite em memória com P4StorageMode::default()");
+    assert!(default_mem.is_p4_strict_aead());
+    let err_mem = default_mem
+        .put(plain_cid.clone(), plaintext.to_vec())
+        .expect_err("bootstrap volátil padrão deve rejeitar plaintext sem opt-out");
+    assert!(matches!(
+        err_mem,
+        ChunkStorageError::EncryptedChunkRejected(_)
+    ));
+
+    // 2. RPC `PutEncryptedChunk` / `GetEncryptedChunk` no OmniNodeServer com storage P4 padrão:
+    //    rejeita envelope sem AEAD válido e persiste/recupera chunks selados com XChaCha20-Poly1305.
+    let server = OmniNodeServer::new(
+        default_wal,
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        libp2p_identity::Keypair::generate_ed25519(),
+        Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+    );
+
+    let key = [0x5Au8; XCHACHA20_KEY_BYTES];
+    let (valid_env, valid_ct) =
+        seal_encrypted_payload(&key, plaintext).expect("selar payload P4 válido");
+
+    // Envelope forjado em texto claro deve ser rejeitado fail-closed pelo RPC.
+    let forged_env = EncryptedStorageEnvelope {
+        version: ENVELOPE_VERSION,
+        aead_alg: "none".to_string(),
+        nonce: valid_env.nonce.clone(),
+        ciphertext_blake3: valid_env.plaintext_blake3.clone(),
+        plaintext_blake3: valid_env.plaintext_blake3.clone(),
+        cid: String::new(),
+        pin_status: PinStatus::Unpinned,
+        filecoin_deal_proof: None,
+    };
+    let forged_resp = server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: plain_cid.to_string_repr(),
+            envelope: forged_env,
+            ciphertext: plaintext.to_vec(),
+        })
+        .await;
+    assert!(
+        matches!(forged_resp, OmniNodeResponse::Error { .. }),
+        "PutEncryptedChunk deve rejeitar envelope sem AEAD válido, obtido: {forged_resp:?}"
+    );
+
+    // Chunk P4 válido deve persistir e ser recuperado via GetEncryptedChunk.
+    let put_resp = server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: plain_cid.to_string_repr(),
+            envelope: valid_env.clone(),
+            ciphertext: valid_ct.clone(),
+        })
+        .await;
+    match put_resp {
+        OmniNodeResponse::EncryptedChunkStored {
+            cid,
+            ciphertext_blake3,
+        } => {
+            assert_eq!(cid, plain_cid.to_string_repr());
+            assert_eq!(ciphertext_blake3, valid_env.ciphertext_blake3);
+        }
+        other => panic!("esperado EncryptedChunkStored, obtido: {other:?}"),
+    }
+
+    let get_resp = server
+        .handle_request(OmniNodeRequest::GetEncryptedChunk {
+            cid: plain_cid.to_string_repr(),
+        })
+        .await;
+    match get_resp {
+        OmniNodeResponse::EncryptedChunk {
+            cid,
+            envelope,
+            ciphertext,
+        } => {
+            assert_eq!(cid, plain_cid.to_string_repr());
+            assert_eq!(envelope, valid_env);
+            assert_eq!(ciphertext, valid_ct);
+            let decrypted = XChaCha20Poly1305ChunkCodec
+                .open_chunk(&key, &envelope, &ciphertext)
+                .expect("decifrar chunk retornado via GetEncryptedChunk");
+            assert_eq!(decrypted, plaintext);
+        }
+        other => panic!("esperado EncryptedChunk, obtido: {other:?}"),
+    }
+
+    // 3. Opt-out explícito (`LegacyUnencryptedOptOut`) permite migração de banco legado.
+    let (legacy_dir, legacy_db) = unique_temp_db("legacy-opt-out");
+    let legacy_storage =
+        ChunkStorage::open_with_mode(&legacy_db, P4StorageMode::LegacyUnencryptedOptOut)
+            .expect("abrir SQLite WAL com opt-out legado");
+    assert!(!legacy_storage.is_p4_strict_aead());
+    legacy_storage
+        .put(plain_cid.clone(), plaintext.to_vec())
+        .expect("opt-out legado explícito deve permitir janela de migração");
+    assert_eq!(
+        legacy_storage.get(&plain_cid).expect("ler chunk legado"),
+        Some(plaintext.to_vec())
+    );
+
+    drop(server);
+    drop(legacy_storage);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+}
+
+/// Teste de consumidor positivo obrigatório:
+/// Valida que o binário real `omninode-service` sinaliza `p4_strict_aead: true` em `/healthz`
+/// no bootstrap padrão e `p4_strict_aead: false` somente com a flag explícita auditável
+/// `--allow-unencrypted-chunks`.
+#[tokio::test]
+async fn pos_healthz_reports_p4_encryption_enforcement() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+
+    // 1. Bootstrap padrão (sem --allow-unencrypted-chunks): /healthz reporta p4_strict_aead = true.
+    let strict_health_addr = reserve_loopback_addr();
+    let (strict_dir, _) = unique_temp_db("healthz-strict");
+    std::fs::create_dir_all(&strict_dir).expect("criar diretório temporário strict");
+    let mut strict_child = Command::new(bin)
+        .arg("--allow-volatile-state")
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            strict_dir.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", strict_health_addr.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode-service em modo P4 estrito padrão");
+
+    wait_for_readyz(strict_health_addr, std::time::Duration::from_secs(10)).await;
+    let (status, body) = http_get_json(strict_health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz em modo padrão");
+    assert_eq!(status, 200);
+    assert_eq!(body["alive"], true);
+    assert_eq!(body["service"], "omninode");
+    assert_eq!(
+        body["p4_strict_aead"], true,
+        "/healthz padrão deve sinalizar p4_strict_aead=true, obtido: {body}"
+    );
+    terminate_child(&mut strict_child);
+
+    // 2. Opt-out explícito (--allow-unencrypted-chunks): /healthz reporta p4_strict_aead = false.
+    let optout_health_addr = reserve_loopback_addr();
+    let (optout_dir, _) = unique_temp_db("healthz-optout");
+    std::fs::create_dir_all(&optout_dir).expect("criar diretório temporário optout");
+    let mut optout_child = Command::new(bin)
+        .args(["--allow-volatile-state", "--allow-unencrypted-chunks"])
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            optout_dir.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", optout_health_addr.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode-service com --allow-unencrypted-chunks");
+
+    wait_for_readyz(optout_health_addr, std::time::Duration::from_secs(10)).await;
+    let (status, body) = http_get_json(optout_health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz com --allow-unencrypted-chunks");
+    assert_eq!(status, 200);
+    assert_eq!(body["alive"], true);
+    assert_eq!(body["service"], "omninode");
+    assert_eq!(
+        body["p4_strict_aead"], false,
+        "/healthz com --allow-unencrypted-chunks deve sinalizar p4_strict_aead=false, obtido: {body}"
+    );
+    terminate_child(&mut optout_child);
+
+    let _ = std::fs::remove_dir_all(&strict_dir);
+    let _ = std::fs::remove_dir_all(&optout_dir);
 }

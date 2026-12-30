@@ -29,12 +29,19 @@ if TYPE_CHECKING:
     from arkhe_runtime.aaca_algorithm_card import AlgorithmCardV1
     from arkhe_runtime.pretraining_arch_contract import PretrainingArchitectureOptimizerContract
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+except ImportError:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
+    Encoding = None  # type: ignore[assignment,misc]
+    PublicFormat = None  # type: ignore[assignment,misc]
 
 from arkhe_runtime.eval_receipt import (
     CROSS_CPU_STRICT_1ULP_POLICY as CROSS_CPU_STRICT_1ULP_POLICY,
@@ -69,6 +76,7 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
+    _require_cryptography,
     canonical_json_bytes,
     normalize_canonical_float,
     sha256_canonical,
@@ -800,6 +808,7 @@ def sign_cognitive_prereg_contract(
     normalized_thresholds = _normalize_prereg_thresholds(thresholds)
     reg_ts = _require_strict_non_neg_int(registered_at, "registered_at")
 
+    _require_cryptography("sign_cognitive_prereg_contract")
     priv_hex = _require_hex(signer_private_key_hex.strip().lower(), 64, "prereg_signer_private_key")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
@@ -888,6 +897,7 @@ def verify_cognitive_prereg_contract(
                 reason="untrusted_prereg_signer_key",
             )
 
+    _require_cryptography("verify_cognitive_prereg_contract")
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
     try:
         pub.verify(bytes.fromhex(sig_hex), contract.signing_bytes())
@@ -4229,6 +4239,7 @@ def sign_measurement(
     resolved_evaluator = manifest.evaluator if evaluator is None else evaluator
     assert_independent_evaluator(manifest.executor, resolved_evaluator)
 
+    _require_cryptography("sign_measurement")
     priv_hex = _require_hex(evaluator_private_key_hex.strip().lower(), 64, "evaluator_private_key")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
@@ -4630,6 +4641,7 @@ def verify_measurement(
 
     sig_hex = _require_hex(measurement.signature_hex, 128, "signature_hex")
     pub_hex = _require_hex(measurement.evaluator_pubkey_hex, 64, "evaluator_pubkey_hex")
+    _require_cryptography("verify_measurement")
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
     try:
         pub.verify(bytes.fromhex(sig_hex), measurement.signing_bytes())
