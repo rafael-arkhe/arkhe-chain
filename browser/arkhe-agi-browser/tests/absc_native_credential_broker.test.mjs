@@ -1169,15 +1169,27 @@ test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34
   );
 
   const byId = new Map(matrix.invariants.map((item) => [item.invariant_id, item]));
+  // ABSC-I03 declara 27 campos TLV (ABSC-CAPABILITY-C14N-1) e referencia absc_c14n_recovery.mjs
   const i03 = byId.get("ABSC-I03");
+  assert.ok(i03);
   assert.ok(i03.enforced_by.includes("27 campos TLV"));
   assert.ok(i03.enforced_by.includes("ABSC-CAPABILITY-C14N-1"));
+  assert.ok(!i03.enforced_by.includes("17 campos"));
+  assert.ok(i03.module_path.includes("trust_layer.mjs"));
   assert.ok(i03.module_path.includes("absc_c14n_recovery.mjs"));
 
+  // ABSC-I27..ABSC-I30 refletem a cobertura conjunta de extension_webext.mjs e absc_c14n_recovery.mjs
   for (const id of ["ABSC-I27", "ABSC-I28", "ABSC-I29", "ABSC-I30"]) {
     const entry = byId.get(id);
-    assert.ok(entry.module_path.includes("extension_webext.mjs"), `${id} deve incluir extension_webext.mjs`);
-    assert.ok(entry.module_path.includes("absc_c14n_recovery.mjs"), `${id} deve incluir absc_c14n_recovery.mjs`);
+    assert.ok(entry, `Invariante ausente na matriz: ${id}`);
+    assert.ok(
+      entry.module_path.includes("extension_webext.mjs"),
+      `${id} deve incluir extension_webext.mjs`,
+    );
+    assert.ok(
+      entry.module_path.includes("absc_c14n_recovery.mjs"),
+      `${id} deve incluir absc_c14n_recovery.mjs`,
+    );
   }
   assert.ok(byId.get("ABSC-I29").enforced_by.includes("INTENT_DURABLE"));
   assert.ok(byId.get("ABSC-I30").enforced_by.includes("UNCONFIRMED"));
