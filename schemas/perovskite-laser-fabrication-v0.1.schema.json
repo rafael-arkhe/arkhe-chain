@@ -1,0 +1,565 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/perovskite-laser-fabrication-v0.1.schema.json",
+  "title": "Arkhe Perovskite Laser Fabrication Record v0.1",
+  "description": "Contrato JSON Schema Draft 2020-12 versionado e fail-closed para registros de fabricação a laser de estruturas nanofotônicas de perovskita, impondo separação estrita de camada epistêmica (LITERATURE_REFERENCE, ANALYTICAL_MODEL, NUMERICAL_SIMULATION, EXPERIMENTAL_MEASUREMENT), vinculação de hardware_backed e barreira obrigatória de não-autoridade (authority_eligible: false).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_id",
+    "recorded_at_utc",
+    "epistemic_layer",
+    "authority_eligible",
+    "hardware_backed",
+    "material",
+    "laser_parameters",
+    "environment",
+    "characterization",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1.0",
+      "description": "Versão canônica do contrato de fabricação a laser de perovskitas."
+    },
+    "record_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "Identificador único e imutável do registro de fabricação."
+    },
+    "recorded_at_utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "Timestamp RFC 3339 do registro do artefato."
+    },
+    "epistemic_layer": {
+      "type": "string",
+      "enum": [
+        "LITERATURE_REFERENCE",
+        "ANALYTICAL_MODEL",
+        "NUMERICAL_SIMULATION",
+        "EXPERIMENTAL_MEASUREMENT"
+      ],
+      "description": "Camada epistêmica estrita do registro, proibindo conflação entre modelos/literatura e medição experimental."
+    },
+    "authority_eligible": {
+      "type": "boolean",
+      "const": false,
+      "description": "Barreira epistêmica obrigatória: registros de fabricação ou simulação nanofotônica nunca concedem autoridade operacional autônoma."
+    },
+    "hardware_backed": {
+      "type": "boolean",
+      "description": "Indica se o registro decorre de fabricação e caracterização experimental física (true apenas para EXPERIMENTAL_MEASUREMENT)."
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "composition",
+        "stoichiometry_class",
+        "host_matrix",
+        "substrate_material",
+        "precursor_thickness_nm",
+        "encapsulation_applied"
+      ],
+      "properties": {
+        "composition": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Fórmula química da perovskita (ex.: CsPbBr3, CsPbI3, MAPbBr3, CsPb(Br/I)3)."
+        },
+        "stoichiometry_class": {
+          "type": "string",
+          "enum": [
+            "all_inorganic_halide",
+            "hybrid_organic_inorganic",
+            "lead_free_double_perovskite",
+            "mixed_halide"
+          ],
+          "description": "Classe estequiométrica do precursor ou cristal de perovskita."
+        },
+        "host_matrix": {
+          "type": "string",
+          "enum": [
+            "glass_matrix",
+            "polymer_film",
+            "silica_substrate",
+            "silicon_nitride",
+            "thin_film_precursor",
+            "single_crystal"
+          ],
+          "description": "Matriz hospedeira ou meio onde ocorre a escrita/cristalização a laser."
+        },
+        "substrate_material": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Material do substrato físico (ex.: fused_silica, borosilicate_glass, Si/SiO2)."
+        },
+        "precursor_thickness_nm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Espessura do filme precursor em nanômetros (nulo quando escrito em volume de matriz vítrea)."
+        },
+        "encapsulation_applied": {
+          "type": "boolean",
+          "description": "Indica se houve encapsulamento protetor contra degradação por umidade ou oxigênio."
+        }
+      },
+      "description": "Especificação do sistema material de perovskita e substrato."
+    },
+    "laser_parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "laser_regime",
+        "wavelength_nm",
+        "pulse_duration_fs",
+        "repetition_rate_khz",
+        "pulse_energy_nj",
+        "average_power_mw",
+        "fluence_j_cm2",
+        "scan_speed_mm_s",
+        "numerical_aperture",
+        "passes"
+      ],
+      "properties": {
+        "laser_regime": {
+          "type": "string",
+          "enum": [
+            "femtosecond",
+            "picosecond",
+            "nanosecond",
+            "continuous_wave"
+          ],
+          "description": "Regime temporal do feixe laser de escrita direta ou padronização."
+        },
+        "wavelength_nm": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 15000,
+          "description": "Comprimento de onda central do laser em nanômetros."
+        },
+        "pulse_duration_fs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Duração de pulso em femtossegundos (obrigatório para regimes pulsados; nulo para continuous_wave)."
+        },
+        "repetition_rate_khz": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Taxa de repetição em kHz (obrigatório para regimes pulsados; nulo para continuous_wave)."
+        },
+        "pulse_energy_nj": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Energia por pulso em nanojoules (obrigatório para regimes pulsados; nulo para continuous_wave)."
+        },
+        "average_power_mw": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Potência óptica média incidente na amostra em miliwatts."
+        },
+        "fluence_j_cm2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Fluência óptica efetiva em J/cm²."
+        },
+        "scan_speed_mm_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Velocidade de varredura do estágio ou scanner em mm/s (0 para exposição estática pontual)."
+        },
+        "numerical_aperture": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1.7,
+          "description": "Abertura numérica (NA) da objetiva de focalização."
+        },
+        "passes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Número inteiro de passagens do feixe sobre a mesma trajetória."
+        }
+      },
+      "description": "Parâmetros ópticos e cinemáticos da escrita a laser."
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "atmosphere",
+        "temperature_k",
+        "relative_humidity_pct"
+      ],
+      "properties": {
+        "atmosphere": {
+          "type": "string",
+          "enum": [
+            "ambient_air",
+            "nitrogen_glovebox",
+            "argon_glovebox",
+            "vacuum",
+            "controlled_humidity"
+          ],
+          "description": "Atmosfera controlada durante a fabricação a laser."
+        },
+        "temperature_k": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 1200.0,
+          "description": "Temperatura ambiente ou de substrato em Kelvin."
+        },
+        "relative_humidity_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 100.0,
+          "description": "Umidade relativa percentual (nulo quando em vácuo)."
+        }
+      },
+      "description": "Condições ambientais durante o processo de fabricação."
+    },
+    "characterization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "structure_type",
+        "feature_size_nm",
+        "photoluminescence_peak_nm",
+        "photoluminescence_fwhm_nm",
+        "plqy_fraction",
+        "lasing_threshold_uj_cm2",
+        "q_factor",
+        "characterization_methods"
+      ],
+      "properties": {
+        "structure_type": {
+          "type": "string",
+          "enum": [
+            "nanocrystal_array",
+            "waveguide",
+            "metasurface",
+            "grating",
+            "microdisk_cavity",
+            "quantum_dot_pattern"
+          ],
+          "description": "Geometria nanofotônica alvo."
+        },
+        "feature_size_nm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Dimensão característica mínima fabricada ou modelada em nanômetros."
+        },
+        "photoluminescence_peak_nm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 200,
+          "maximum": 3000,
+          "description": "Comprimento de onda do pico de fotoluminescência em nanômetros."
+        },
+        "photoluminescence_fwhm_nm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Largura à meia altura (FWHM) do espectro de fotoluminescência em nanômetros."
+        },
+        "plqy_fraction": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Rendimento quântico de fotoluminescência (PLQY) adimensional no intervalo [0, 1]."
+        },
+        "lasing_threshold_uj_cm2": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Limiar de emissão laser em µJ/cm², quando caracterizado."
+        },
+        "q_factor": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "Fator de qualidade óptica Q da cavidade ou ressonador, quando caracterizado."
+        },
+        "characterization_methods": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "PL_spectroscopy",
+              "SEM",
+              "TEM",
+              "XRD",
+              "AFM",
+              "confocal_microscopy",
+              "time_resolved_PL",
+              "ellipsometry",
+              "FDTD_simulation",
+              "none"
+            ]
+          },
+          "description": "Lista de técnicas de caracterização efetivamente aplicadas (não pode conter 'none' em EXPERIMENTAL_MEASUREMENT)."
+        }
+      },
+      "description": "Geometria produzida e métricas de caracterização óptica/estrutural."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operator_or_source",
+        "instrument_id",
+        "calibration_timestamp",
+        "recipe_sha256",
+        "literature_doi"
+      ],
+      "properties": {
+        "operator_or_source": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Identificador do operador, laboratório ou fonte bibliográfica."
+        },
+        "instrument_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Identificador do equipamento de laser/caracterização (obrigatório em EXPERIMENTAL_MEASUREMENT)."
+        },
+        "calibration_timestamp": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          "description": "Timestamp RFC 3339 da última calibração do instrumento (obrigatório em EXPERIMENTAL_MEASUREMENT)."
+        },
+        "recipe_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Digest SHA-256 hexadecimal minúsculo (64 caracteres) da receita de fabricação ou modelo."
+        },
+        "literature_doi": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^10\\.\\d{4,9}/\\S+$",
+          "description": "DOI da publicação de referência (obrigatório em LITERATURE_REFERENCE)."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Observações complementares de auditoria ou reprodutibilidade."
+        }
+      },
+      "description": "Metadados de proveniência, calibração e reprodutibilidade do registro."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "epistemic_layer": {
+            "const": "EXPERIMENTAL_MEASUREMENT"
+          }
+        },
+        "required": [
+          "epistemic_layer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "hardware_backed": {
+            "const": true
+          },
+          "characterization": {
+            "properties": {
+              "characterization_methods": {
+                "items": {
+                  "not": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          },
+          "provenance": {
+            "properties": {
+              "instrument_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "calibration_timestamp": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "epistemic_layer": {
+            "enum": [
+              "LITERATURE_REFERENCE",
+              "ANALYTICAL_MODEL",
+              "NUMERICAL_SIMULATION"
+            ]
+          }
+        },
+        "required": [
+          "epistemic_layer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "hardware_backed": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "epistemic_layer": {
+            "const": "LITERATURE_REFERENCE"
+          }
+        },
+        "required": [
+          "epistemic_layer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "literature_doi": {
+                "type": "string",
+                "pattern": "^10\\.\\d{4,9}/\\S+$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "laser_parameters": {
+            "properties": {
+              "laser_regime": {
+                "const": "continuous_wave"
+              }
+            },
+            "required": [
+              "laser_regime"
+            ]
+          }
+        },
+        "required": [
+          "laser_parameters"
+        ]
+      },
+      "then": {
+        "properties": {
+          "laser_parameters": {
+            "properties": {
+              "pulse_duration_fs": {
+                "type": "null"
+              },
+              "repetition_rate_khz": {
+                "type": "null"
+              },
+              "pulse_energy_nj": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "laser_parameters": {
+            "properties": {
+              "laser_regime": {
+                "enum": [
+                  "femtosecond",
+                  "picosecond",
+                  "nanosecond"
+                ]
+              }
+            },
+            "required": [
+              "laser_regime"
+            ]
+          }
+        },
+        "required": [
+          "laser_parameters"
+        ]
+      },
+      "then": {
+        "properties": {
+          "laser_parameters": {
+            "properties": {
+              "pulse_duration_fs": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "repetition_rate_khz": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "pulse_energy_nj": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

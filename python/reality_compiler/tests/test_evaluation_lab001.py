@@ -21,19 +21,25 @@ if _PYTHON_ROOT not in sys.path:
 from reality_compiler.evaluation_revision import (  # noqa: E402
     GENESIS_HASH,
     AblationProtocol,
+    BaselineComparisonError,
+    BaselineComparisonRecord,
     CircularVerificationError,
     ConsciousnessClaim,
     ConsciousnessClaimCategory,
     ConsciousnessResearchExtension,
+    DimensionalScopeEnvelope,
     EmpiricalConflationError,
     EmpiricalEvaluationMetrics,
     EmpiricalValidityStatus,
     EvaluationPhase,
+    HoldoutFailureRateError,
+    HoldoutFailureRateReport,
     HoldoutLeakageError,
     NegativeEvidenceEntry,
     NegativeEvidenceLedger,
     NegativeEvidenceTamperError,
     ObservationRecord,
+    RcM11EvaluationContractProtocol,
     RevisionCycleStage,
     ScopeBoundaryError,
     SealedHoldoutVault,
@@ -534,5 +540,249 @@ def test_rc_t015_theory_revision_enforces_scope_domain_boundary() -> None:
         verification_rmse_threshold=0.5,
         falsification_rmse_threshold=1.0,
         evaluated_scope_domain="free_fall_t_in_[0.5,5.0]",
+    )
+    assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+
+
+def test_rc_m11_requires_kinematic_and_random_baselines_and_rejects_underperforming_candidate() -> (
+    None
+):
+    """RC-M11: bloqueia fail-closed omissão de baselines ou candidato que não supera cinemático e aleatório."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+    assert isinstance(engine, RcM11EvaluationContractProtocol)
+
+    envelope_2d = DimensionalScopeEnvelope(spatial_dimensions=2, scale_bounds=(0.5, 5.0))
+    hyp = TheoryHypothesis(
+        hypothesis_id="hyp-rc-m11-baselines-v1",
+        model_family="quadratic_2d",
+        version=1,
+        parameters=(("c2", 4.905),),
+        scope_domain="planar_kinematics_2d",
+        dimensional_scope=envelope_2d,
+    )
+    metrics = EmpiricalEvaluationMetrics(
+        hypothesis_id=hyp.hypothesis_id,
+        theory_version=hyp.version,
+        rmse=0.20,
+        max_abs_error=0.35,
+        sample_count=16,
+        holdout_commitment_sha256=hashlib.sha256(b"holdout-m11-baselines").hexdigest(),
+        audit_token_hash=hashlib.sha256(b"token-m11-baselines").hexdigest(),
+    )
+    failure_report = HoldoutFailureRateReport(
+        specialist_failure_rate=0.05,
+        unified_failure_rate=0.18,
+    )
+
+    # Negativo 1 (fail-closed): omissão de BaselineComparisonRecord é rejeitada
+    with pytest.raises(BaselineComparisonError, match="RC-M11"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            baseline_comparison=None,
+            holdout_failure_rate=failure_report,
+            requested_spatial_dimensions=2,
+            requested_scale=3.0,
+        )
+
+    # Negativo 2 (fail-closed): candidato não supera baseline cinemático (rmse=0.20 >= kinematic=0.15)
+    with pytest.raises(BaselineComparisonError, match="RC-M11"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            baseline_comparison=BaselineComparisonRecord(
+                kinematic_baseline_error=0.15,
+                random_baseline_error=2.50,
+            ),
+            holdout_failure_rate=failure_report,
+            requested_spatial_dimensions=2,
+            requested_scale=3.0,
+        )
+
+    # Negativo 3 (fail-closed): candidato não supera baseline aleatório (rmse=0.20 >= random=0.20)
+    with pytest.raises(BaselineComparisonError, match="RC-M11"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            baseline_comparison=BaselineComparisonRecord(
+                kinematic_baseline_error=1.20,
+                random_baseline_error=0.20,
+            ),
+            holdout_failure_rate=failure_report,
+            requested_spatial_dimensions=2,
+            requested_scale=3.0,
+        )
+
+    # Negativo 4 (fail-closed): valores de baseline inválidos (negativo / NaN)
+    with pytest.raises(BaselineComparisonError):
+        BaselineComparisonRecord(kinematic_baseline_error=-0.1, random_baseline_error=1.0)
+    with pytest.raises(BaselineComparisonError):
+        BaselineComparisonRecord(kinematic_baseline_error=1.0, random_baseline_error=float("nan"))
+
+
+def test_rc_m11_requires_holdout_failure_rate_specialist_vs_unified() -> None:
+    """RC-M11: exige reporte explícito de taxa de falha em holdout especialista vs. unificado."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+
+    envelope_2d = DimensionalScopeEnvelope(spatial_dimensions=2, scale_bounds=(0.5, 5.0))
+    hyp = TheoryHypothesis(
+        hypothesis_id="hyp-rc-m11-failure-rate-v1",
+        model_family="quadratic_2d",
+        version=1,
+        parameters=(("c2", 4.905),),
+        scope_domain="planar_kinematics_2d",
+        dimensional_scope=envelope_2d,
+    )
+    metrics = EmpiricalEvaluationMetrics(
+        hypothesis_id=hyp.hypothesis_id,
+        theory_version=hyp.version,
+        rmse=0.18,
+        max_abs_error=0.30,
+        sample_count=16,
+        holdout_commitment_sha256=hashlib.sha256(b"holdout-m11-rate").hexdigest(),
+        audit_token_hash=hashlib.sha256(b"token-m11-rate").hexdigest(),
+    )
+    baselines = BaselineComparisonRecord(
+        kinematic_baseline_error=1.40,
+        random_baseline_error=6.20,
+    )
+
+    # Negativo 1 (fail-closed): omissão de HoldoutFailureRateReport é rejeitada
+    with pytest.raises(HoldoutFailureRateError, match="RC-M11"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            baseline_comparison=baselines,
+            holdout_failure_rate=None,
+            requested_spatial_dimensions=2,
+            requested_scale=2.5,
+        )
+
+    # Negativo 2 (fail-closed): taxas fora do intervalo [0.0, 1.0]
+    with pytest.raises(HoldoutFailureRateError):
+        HoldoutFailureRateReport(specialist_failure_rate=-0.01, unified_failure_rate=0.2)
+    with pytest.raises(HoldoutFailureRateError):
+        HoldoutFailureRateReport(specialist_failure_rate=0.1, unified_failure_rate=1.05)
+
+    # Positivo: preserva separação explícita especialista vs. unificado
+    report = HoldoutFailureRateReport(
+        specialist_failure_rate=0.0625,
+        unified_failure_rate=0.25,
+    )
+    assert report.specialist_holdout_failure_rate == pytest.approx(0.0625)
+    assert report.unified_holdout_failure_rate == pytest.approx(0.25)
+
+    record = engine.evaluate_rc_m11(
+        hypothesis=hyp,
+        metrics=metrics,
+        verification_rmse_threshold=0.5,
+        falsification_rmse_threshold=1.0,
+        baseline_comparison=baselines,
+        holdout_failure_rate=report,
+        requested_spatial_dimensions=2,
+        requested_scale=2.5,
+    )
+    assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+    assert record.metrics is not None
+    assert record.metrics.baseline_comparison == baselines
+    assert record.metrics.holdout_failure_rate == report
+    assert record.metrics.holdout_failure_rate.specialist_holdout_failure_rate == pytest.approx(
+        0.0625
+    )
+    assert record.metrics.holdout_failure_rate.unified_holdout_failure_rate == pytest.approx(0.25)
+
+
+def test_rc_m11_rc_i15_blocks_3d_prediction_from_2d_restricted_model_and_scale_extrapolation() -> (
+    None
+):
+    """RC-M11 / RC-I15: bloqueia fail-closed (ScopeBoundaryError) predição 3D em modelo 2D e extrapolação de escala."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+
+    envelope_2d = DimensionalScopeEnvelope(spatial_dimensions=2, scale_bounds=(0.5, 5.0))
+    hyp_2d = TheoryHypothesis(
+        hypothesis_id="hyp-2d-only-v1",
+        model_family="planar_world_model_2d",
+        version=1,
+        parameters=(("k", 4.905),),
+        scope_domain="planar_2d_domain",
+        dimensional_scope=envelope_2d,
+    )
+    metrics = EmpiricalEvaluationMetrics(
+        hypothesis_id=hyp_2d.hypothesis_id,
+        theory_version=hyp_2d.version,
+        rmse=0.12,
+        max_abs_error=0.22,
+        sample_count=16,
+        holdout_commitment_sha256=hashlib.sha256(b"holdout-m11-2d").hexdigest(),
+        audit_token_hash=hashlib.sha256(b"token-m11-2d").hexdigest(),
+        baseline_comparison=BaselineComparisonRecord(
+            kinematic_baseline_error=1.50,
+            random_baseline_error=5.00,
+        ),
+        holdout_failure_rate=HoldoutFailureRateReport(
+            specialist_failure_rate=0.05,
+            unified_failure_rate=0.15,
+        ),
+    )
+
+    # Negativo 1 (fail-closed): predição 3D solicitada para modelo restrito a 2D -> ScopeBoundaryError (RC-I15)
+    with pytest.raises(ScopeBoundaryError, match="RC-I15"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp_2d,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            requested_spatial_dimensions=3,
+            requested_scale=2.0,
+        )
+
+    # Negativo 2 (fail-closed): extrapolação fora de scale_bounds -> ScopeBoundaryError (RC-I15)
+    with pytest.raises(ScopeBoundaryError, match="RC-I15"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp_2d,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            requested_spatial_dimensions=2,
+            requested_scale=25.0,
+        )
+
+    # Negativo 3 (fail-closed): hipótese sem DimensionalScopeEnvelope sob contrato RC-M11
+    hyp_no_envelope = TheoryHypothesis(
+        hypothesis_id="hyp-no-envelope-v1",
+        model_family="planar_world_model_2d",
+        version=1,
+        parameters=(("k", 4.905),),
+        scope_domain="planar_2d_domain",
+        dimensional_scope=None,
+    )
+    with pytest.raises(ScopeBoundaryError, match="RC-I15"):
+        engine.evaluate_rc_m11(
+            hypothesis=hyp_no_envelope,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            requested_spatial_dimensions=2,
+        )
+
+    # Positivo: predição 2D dentro de scale_bounds=(0.5, 5.0) é aceita
+    record = engine.evaluate_rc_m11(
+        hypothesis=hyp_2d,
+        metrics=metrics,
+        verification_rmse_threshold=0.5,
+        falsification_rmse_threshold=1.0,
+        requested_spatial_dimensions=2,
+        requested_scale=3.0,
     )
     assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
