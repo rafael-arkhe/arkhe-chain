@@ -36,7 +36,7 @@ use arkhe_kernel::governed_execution::{
     ContestationError, ContestationRecord, CorrectionError, CorrectionRecord, ExecutionReceipt,
     GovernedOutcome, GovernedPreparationOutcome, MmrCheckpoint, MmrLeafKind, MmrLog,
     PreparedGovernedExecution, ReceiptOutcome, ResolutionError, ResolutionOutcome,
-    ResolutionRecord, ReviewApproval,
+    ResolutionRecord, ReviewApproval, EXECUTION_RECEIPT_SCHEMA,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::rbb::mmr::Proof;
@@ -65,8 +65,6 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, ReconciledDispatch, ReconciliationVerdictKind,
     SqliteDispatchJournal,
 };
-#[cfg(feature = "sqlite-dispatch")]
-use arkhe_kernel::governed_execution::EXECUTION_RECEIPT_SCHEMA;
 #[cfg(feature = "sqlite-dispatch")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -344,6 +342,7 @@ enum GovernedWriterCmd {
     RecordKillSwitchRejection {
         receipt: ExecutionReceipt,
         target: Digest32,
+        causal_parents: Vec<Digest32>,
         now: i64,
         checkpoint_key_id: String,
         checkpoint_signer: SigningKey,
@@ -368,6 +367,7 @@ enum GovernedWriterCmd {
     FinalizeExecution {
         prepared: PreparedGovernedExecution,
         effect_output: Vec<u8>,
+        causal_parents: Vec<Digest32>,
         receipt_key_id: String,
         receipt_signer: SigningKey,
         checkpoint_key_id: String,
@@ -576,6 +576,7 @@ impl GovernedWriterHandle {
                 GovernedWriterCmd::RecordKillSwitchRejection {
                     receipt,
                     target,
+                    causal_parents,
                     now,
                     checkpoint_key_id,
                     checkpoint_signer,
@@ -593,7 +594,11 @@ impl GovernedWriterHandle {
                                 MmrLeafKind::ExecutionReceiptRejected,
                                 Some(target),
                             )
-                            .map_err(|e| GovernedStageError::Storage(format!("{e:?}")))?;
+                            .map_err(|e| {
+                                GovernedStageError::Storage(format!(
+                                    "falha ao anexar recibo de kill-switch no MMR: {e:?}"
+                                ))
+                            })?;
                         let receipt_proof = mmr
                             .prove(leaf_idx)
                             .map_err(|_| GovernedStageError::MmrProve)?;
@@ -603,7 +608,7 @@ impl GovernedWriterHandle {
                         let _ = enqueue_receipt_and_checkpoint_for_mirror(
                             store,
                             &receipt,
-                            vec![],
+                            causal_parents,
                             &checkpoint,
                             now,
                         );
@@ -631,6 +636,59 @@ impl GovernedWriterHandle {
                             &mmr_corrupted,
                             "PrepareExecution.write",
                         )?;
+                        // Fail-closed: nenhum efeito externo pode ser admitido ou despachado
+                        // sem ao menos um causal_parent autenticado em `intent.context_refs`.
+                        if crate::exec_dispatch::is_external_effect_intent(&intent.intent_type)
+                            && intent.context_refs.is_empty()
+                        {
+                            let mut receipt = ExecutionReceipt {
+                                schema: EXECUTION_RECEIPT_SCHEMA.into(),
+                                policy_id: policy_id.clone(),
+                                policy_version: None,
+                                policy_bundle_digest: None,
+                                active_candidate_digest: None,
+                                activation_event_digest: None,
+                                intent_digest: format!("blake3:{}", intent.digest().to_hex()),
+                                action_input_digest: format!(
+                                    "blake3:{}",
+                                    intent.parameters_digest.to_hex()
+                                ),
+                                outcome: ReceiptOutcome::Rejected {
+                                    reason: "FAIL_CLOSED: efeito externo exige ao menos um causal_parent autenticado em context_refs_hex".into(),
+                                },
+                                executed_at: now,
+                                signer_key_id: receipt_key_id.clone(),
+                                signature_hex: String::new(),
+                            };
+                            receipt.sign(&receipt_signer);
+                            let receipt_leaf_index = mmr
+                                .append_receipt_with_target(
+                                    &receipt,
+                                    MmrLeafKind::ExecutionReceiptRejected,
+                                    Some(intent.target),
+                                )
+                                .map_err(|e| {
+                                    GovernedStageError::Storage(format!(
+                                        "falha ao anexar recibo rejeitado no MMR: {e:?}"
+                                    ))
+                                })?;
+                            let outcome = GovernedOutcome {
+                                receipt,
+                                receipt_leaf_index,
+                                activation_leaf_index: None,
+                                output: None,
+                            };
+                            let payload = build_finalized_payload(
+                                store,
+                                &mmr,
+                                outcome,
+                                vec![],
+                                now,
+                                &checkpoint_key_id,
+                                &checkpoint_signer,
+                            )?;
+                            return Ok(PrepareExecutionResult::Immediate(payload));
+                        }
                         let prepared = prepare_governed_execution_with_review(
                             store,
                             &mut mmr,
@@ -651,7 +709,7 @@ impl GovernedWriterHandle {
                                     store,
                                     &mmr,
                                     outcome,
-                                    vec![],
+                                    intent.context_refs.clone(),
                                     now,
                                     &checkpoint_key_id,
                                     &checkpoint_signer,
@@ -668,6 +726,7 @@ impl GovernedWriterHandle {
                 GovernedWriterCmd::FinalizeExecution {
                     prepared,
                     effect_output,
+                    causal_parents,
                     receipt_key_id,
                     receipt_signer,
                     checkpoint_key_id,
@@ -693,7 +752,7 @@ impl GovernedWriterHandle {
                             store,
                             &mmr,
                             outcome,
-                            vec![],
+                            causal_parents,
                             now,
                             &checkpoint_key_id,
                             &checkpoint_signer,
@@ -2151,6 +2210,7 @@ async fn governed_execute(
     }
 
     let now = (state.clock)();
+    let causal_parents = context_refs.clone();
     let intent = WorkIntent {
         requested_by: state.actor.clone(),
         intent_type: req.intent_type,
@@ -2201,6 +2261,7 @@ async fn governed_execute(
                     .call(|reply| GovernedWriterCmd::RecordKillSwitchRejection {
                         receipt,
                         target: intent.target,
+                        causal_parents: causal_parents.clone(),
                         now,
                         checkpoint_key_id: state.checkpoint_key_id.clone(),
                         checkpoint_signer: state.checkpoint_signer.clone(),
@@ -2375,6 +2436,7 @@ async fn governed_execute(
                 .call(|reply| GovernedWriterCmd::FinalizeExecution {
                     prepared: ctx,
                     effect_output,
+                    causal_parents,
                     receipt_key_id: state.receipt_key_id.clone(),
                     receipt_signer: state.receipt_signer.clone(),
                     checkpoint_key_id: state.checkpoint_key_id.clone(),
