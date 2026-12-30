@@ -839,6 +839,7 @@ def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
         text = (root / rel).read_text(encoding="utf-8")
         if "FROM " not in text:
             raise RuntimeError(f"Dockerfile inválido (sem instrução FROM): {rel}")
+        _validate_dockerfile_prod_hardening(rel, text)
         checked.append(rel)
     return ReleaseSmokeStatus(
         command="python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
