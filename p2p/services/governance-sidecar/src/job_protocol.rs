@@ -9,8 +9,8 @@ use arkhe_core::{
 };
 use arkhe_warden::{
     decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
-    SqliteWardenStore, WardenCommand, WardenError, WardenResponse, DEFAULT_WARDEN_IPC_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    InitialWardenMode, SqliteWardenStore, WardenCommand, WardenError, WardenResponse,
+    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,6 +321,15 @@ impl SqliteWardenJobGate {
             store,
             actor: actor.into(),
         }
+    }
+
+    /// Abre um portão `WardenGate` respaldado pelo store SQLite WAL append-only (`revoked_grants`).
+    pub fn open_sqlite_wal(
+        db_path: impl AsRef<Path>,
+        actor: impl Into<String>,
+    ) -> Result<Self, WardenError> {
+        let store = SqliteWardenStore::open_with_mode(db_path.as_ref(), InitialWardenMode::Open)?;
+        Ok(Self::new(Arc::new(Mutex::new(store)), actor))
     }
 }
 

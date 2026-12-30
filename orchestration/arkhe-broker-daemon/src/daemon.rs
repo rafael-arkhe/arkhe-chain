@@ -242,41 +242,23 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             });
         }
 
-        // 3b. Isolated out-of-process Warden check (`W1`: fail-closed when Warden is absent,
-        // on revoked_grants, global halt, or IPC/transport/timeout failure).
-        let Some(warden) = &self.warden else {
-            let msg =
-                "FAIL_CLOSED: arkhe-warden client not configured (warden_socket absent)".to_owned();
-            self.finish_fenced(
-                &job,
-                BrokerJobOutcome::Failed {
-                    reason: msg.clone(),
-                },
-                "warden_absent",
-            )
-            .await?;
-            return Ok(ProcessOutcome::BlockedByWarden {
-                operation_id: op_hex,
-                reason: msg,
-            });
-        };
-        let req = CheckGrantRequest {
-            grant_id: canonical_grant_id(&job.requested_by, &job.action, &job.scope),
-            principal: job.requested_by.clone(),
-            action: job.action.clone(),
-            scope: job.scope.clone(),
-            now_unix: now,
-        };
-        match warden.check_grant(&req).await {
-            Ok(GrantCheckDecision::Allow { .. }) => {}
-            Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
-                let msg = format!("FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}");
+        // 3b. Isolated out-of-process Warden check (`W1`: fail-closed on absent warden,
+        // revoked_grants, global halt, or IPC/transport/timeout failure).
+        match &self.warden {
+            None if self.config.is_warden_bypass_allowed_for_tests() => {
+                tracing::warn!(
+                    operation_id = %op_hex,
+                    "allow_insecure_no_warden_for_tests ativo em build de teste; ignorando W1"
+                );
+            }
+            None => {
+                let msg = "FAIL_CLOSED: arkhe-warden obrigatório ausente (warden_socket não configurado; FREEZE = NOT_AUTHORIZED)".to_owned();
                 self.finish_fenced(
                     &job,
                     BrokerJobOutcome::Failed {
                         reason: msg.clone(),
                     },
-                    "warden_denied",
+                    "warden_absent",
                 )
                 .await?;
                 return Ok(ProcessOutcome::BlockedByWarden {
@@ -284,20 +266,48 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                     reason: msg,
                 });
             }
-            Err(err) => {
-                let msg = format!("FAIL_CLOSED: arkhe-warden IPC unavailable: {err}");
-                self.finish_fenced(
-                    &job,
-                    BrokerJobOutcome::Failed {
-                        reason: msg.clone(),
-                    },
-                    "warden_ipc_unavailable",
-                )
-                .await?;
-                return Ok(ProcessOutcome::BlockedByWarden {
-                    operation_id: op_hex,
-                    reason: msg,
-                });
+            Some(warden) => {
+                let req = CheckGrantRequest {
+                    grant_id: canonical_grant_id(&job.requested_by, &job.action, &job.scope),
+                    principal: job.requested_by.clone(),
+                    action: job.action.clone(),
+                    scope: job.scope.clone(),
+                    now_unix: now,
+                };
+                match warden.check_grant(&req).await {
+                    Ok(GrantCheckDecision::Allow { .. }) => {}
+                    Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
+                        let msg =
+                            format!("FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}");
+                        self.finish_fenced(
+                            &job,
+                            BrokerJobOutcome::Failed {
+                                reason: msg.clone(),
+                            },
+                            "warden_denied",
+                        )
+                        .await?;
+                        return Ok(ProcessOutcome::BlockedByWarden {
+                            operation_id: op_hex,
+                            reason: msg,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("FAIL_CLOSED: arkhe-warden IPC unavailable: {err}");
+                        self.finish_fenced(
+                            &job,
+                            BrokerJobOutcome::Failed {
+                                reason: msg.clone(),
+                            },
+                            "warden_ipc_unavailable",
+                        )
+                        .await?;
+                        return Ok(ProcessOutcome::BlockedByWarden {
+                            operation_id: op_hex,
+                            reason: msg,
+                        });
+                    }
+                }
             }
         }
 

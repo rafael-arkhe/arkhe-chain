@@ -120,14 +120,20 @@ pub struct BrokerDaemonConfig {
     /// Host kernel isolation policy (Linux Landlock LSM or Firecracker microVM).
     #[serde(default)]
     pub host_isolation: Option<HostIsolationPolicy>,
-    /// Unix domain socket path for the isolated `arkhe-warden` daemon (`W1–W4`).
-    /// Every broker dispatch checks `W1` (`check_grant`) fail-closed over IPC; when absent
-    /// (and no `WardenClient` is attached via `BrokerDaemon::with_warden`), dispatch fails closed.
+    /// Caminho do socket Unix do daemon isolado `arkhe-warden` (`W1–W4`).
+    /// Obrigatório em produção: todo despacho do broker verifica `W1` (`check_grant`)
+    /// em modo *fail-closed* via IPC.
     #[serde(default)]
     pub warden_socket: Option<PathBuf>,
     /// IPC timeout in milliseconds for `arkhe-warden` calls (defaults to 1000ms).
     #[serde(default = "default_warden_timeout_ms")]
     pub warden_timeout_ms: u64,
+    /// Flag explícita restrita a builds de teste (`cfg(test)` ou feature `test-utils`)
+    /// para permitir testes isolados de outros subsistemas sem daemon `arkhe-warden`.
+    /// Inexistente em builds de produção.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[serde(default)]
+    pub allow_insecure_no_warden_for_tests: bool,
 }
 
 fn default_true() -> bool {
@@ -166,6 +172,19 @@ impl BrokerDaemonConfig {
         }
     }
 
+    /// Indica se o bypass inseguro de Warden para testes está explicitamente habilitado.
+    /// Em builds de produção retorna sempre `false` (*fail-closed*).
+    pub fn is_warden_bypass_allowed_for_tests(&self) -> bool {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            self.allow_insecure_no_warden_for_tests
+        }
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            false
+        }
+    }
+
     /// Construct the fail-closed [`arkhe_warden::UnixSocketWardenClient`] when `warden_socket` is configured.
     pub fn build_warden_client(&self) -> Option<std::sync::Arc<dyn arkhe_warden::WardenClient>> {
         let path = self.warden_socket.clone()?;
@@ -180,6 +199,16 @@ impl BrokerDaemonConfig {
                 std::time::Duration::from_millis(timeout_ms),
             ),
         ))
+    }
+
+    /// Constrói o cliente obrigatório [`arkhe_warden::WardenClient`] em modo *fail-closed*,
+    /// rejeitando ausência de `warden_socket`.
+    pub fn require_warden_client(
+        &self,
+    ) -> Result<std::sync::Arc<dyn arkhe_warden::WardenClient>, String> {
+        self.build_warden_client().ok_or_else(|| {
+            "FAIL_CLOSED: arkhe-warden obrigatório ausente (warden_socket não configurado; FREEZE = NOT_AUTHORIZED)".to_owned()
+        })
     }
 
     /// Verify the operator-pinned sealed [`BarrierQualification`] digest when configured.

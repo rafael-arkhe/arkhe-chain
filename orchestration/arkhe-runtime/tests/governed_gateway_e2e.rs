@@ -20,19 +20,20 @@ use arkhe_runtime::governed_gateway::{
     GovernedExecuteResponse, GovernedGatewayState,
 };
 use arkhe_warden::{
-    canonical_grant_id, serve_unix_socket as serve_warden_unix_socket, InitialWardenMode,
-    UnixSocketWardenClient, WardenClient, WardenEngine, WardenPeerPolicy,
+    canonical_grant_id, serve_unix_socket as serve_warden_unix_socket, AuthorityRole,
+    InitialWardenMode, ResetLatchOrder, UnixSocketWardenClient, WardenClient, WardenEngine,
+    WardenPeerPolicy, WARDEN_GLOBAL_ADDRESS,
 };
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -218,9 +219,20 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
     // 1. Sobe daemon real `arkhe-warden` em socket Unix restrito (`SO_PEERCRED`).
     let warden_db = dir.path().join("warden.sqlite");
     let warden_sock = dir.path().join("warden.sock");
+    let safety_officer_sk = SigningKey::from_bytes(&[0xC2u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "key-safety-officer-e2e".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
     let warden_policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
     let warden_engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, warden_policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, warden_policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
     );
     let (warden_tx, warden_rx) = watch::channel(false);
     let warden_sock_clone = warden_sock.clone();
@@ -411,8 +423,27 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
     assert_eq!(body_halted["code"], "WARDEN_DENIED");
     assert_eq!(effect_calls.load(Ordering::SeqCst), 0);
 
-    // W4: operador reseta halt (mantendo `Publish` revogado e liberando `DraftDocument`).
-    warden_client.reset("reset-governed-e2e").await.unwrap();
+    // W4: autoridade não-operadora (`SafetyOfficer`) assina ordem de reset do halt
+    // (mantendo `Publish` revogado e liberando `DraftDocument`).
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let reset_order = ResetLatchOrder {
+        order_id: "ord-governed-e2e-reset".into(),
+        issuer: "key-safety-officer-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset-governed-e2e".into(),
+        issued_at,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    warden_client
+        .reset_with_signed_order(&reset_order)
+        .await
+        .unwrap();
 
     // Caso D: Warden permite, mas `context_refs_hex` vazio -> 403 MISSING_CAUSAL_PROOF, 0 efeitos.
     let (status_no_causal, body_no_causal) = post_json(
@@ -511,7 +542,8 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
     );
 
     // Deduplicação determinística em `receipt_to_evidence_envelope`.
-    let dedup_env = receipt_to_evidence_envelope(&ok_resp.receipt, &[causal_parent, causal_parent]);
+    let dedup_env =
+        receipt_to_evidence_envelope(&ok_resp.receipt, vec![causal_parent, causal_parent]);
     assert_eq!(dedup_env.causal_parents, vec![causal_parent]);
 
     state.shutdown().await;

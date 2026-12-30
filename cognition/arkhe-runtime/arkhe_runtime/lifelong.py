@@ -243,6 +243,28 @@ def recompute_evm_l2_delta_fp(weights_before_packed: bytes, weights_after_packed
     return math.isqrt(sum_sq)
 
 
+def _require_finite_float(value: Any, *, field_name: str) -> float:
+    """Valida escalar numérico finito em modo fail-closed, rejeitando `bool` e `NaN`/`±Inf`."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} não pode ser bool (recebido: {value!r})")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})")
+    return numeric
+
+
+def _require_positive_int(value: Any, *, field_name: str) -> int:
+    """Valida inteiro estritamente positivo em modo fail-closed, rejeitando `bool`."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f"{field_name} deve ser inteiro estritamente positivo (recebido: {value!r})"
+        )
+    return value
+
+
 def _normalize_address(addr: str) -> bytes:
     if not isinstance(addr, str):
         raise ValueError("address must be a hex string")
@@ -255,30 +277,6 @@ def _normalize_address(addr: str) -> bytes:
     return addr_bytes
 
 
-def _require_positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} deve ser um inteiro estritamente positivo, recebido {value!r}")
-    return value
-
-
-def _require_finite_non_negative_float(
-    value: Any, name: str, *, strictly_positive: bool = False
-) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} deve ser um número real finito, recebido bool: {value!r}")
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} deve ser um número real finito, recebido {value!r}") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"{name} deve ser finito, recebido {value!r}")
-    if strictly_positive and parsed <= 0.0:
-        raise ValueError(f"{name} deve ser estritamente positivo, recebido {value!r}")
-    if not strictly_positive and parsed < 0.0:
-        raise ValueError(f"{name} deve ser não negativo, recebido {value!r}")
-    return parsed
-
-
 def _bytes32_from_str_or_hex(value: str | bytes) -> bytes:
     if isinstance(value, (bytes, bytearray)):
         if len(value) != 32:
@@ -287,7 +285,7 @@ def _bytes32_from_str_or_hex(value: str | bytes) -> bytes:
     if not isinstance(value, str) or not value:
         raise ValueError("bytes32 identifier must be a non-empty string or 32 bytes")
     stripped = value[2:] if value.startswith(("0x", "0X")) else value
-    if len(stripped) == 64 and all(c in "0123456789abcdefABCDEF" for c in stripped):
+    if is_strict_hex(stripped, expected_len=64, lowercase_only=False):
         return bytes.fromhex(stripped)
     return _keccak256(value.encode("utf-8"))
 
@@ -470,7 +468,7 @@ class MetacognitiveGateSubmissionAdapter:
         rpc_url: str | None = None,
     ):
         _normalize_address(gate_address)
-        if chain_id <= 0:
+        if isinstance(chain_id, (bool, np.bool_)) or not isinstance(chain_id, int) or chain_id <= 0:
             raise ValueError("chain_id must be positive")
         self.gate_address = gate_address
         self.chain_id = int(chain_id)
@@ -879,15 +877,35 @@ class LifelongProjector:
         input_dim = int(resolved_encoder.input_dim)
         if input_dim <= 0:
             raise ValueError("`task_encoder.input_dim` deve ser estritamente positivo")
+        state_dim_val = _require_positive_int(state_dim, field_name="state_dim")
+        hidden_dim_val = _require_positive_int(hidden_dim, field_name="hidden_dim")
+        replay_capacity_val = _require_positive_int(replay_capacity, field_name="replay_capacity")
+        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, int):
+            raise ValueError(f"seed deve ser inteiro (recebido: {seed!r})")
+        lr_val = _require_finite_float(lr, field_name="lr")
+        if lr_val <= 0.0:
+            raise ValueError(f"lr deve ser estritamente positivo (recebido: {lr!r})")
+        ewc_lambda_val = _require_finite_float(ewc_lambda, field_name="ewc_lambda")
+        if ewc_lambda_val < 0.0:
+            raise ValueError(f"ewc_lambda deve ser não negativo (recebido: {ewc_lambda!r})")
+        reward_weight_val = _require_finite_float(reward_weight, field_name="reward_weight")
+        if reward_weight_val < 0.0:
+            raise ValueError(f"reward_weight deve ser não negativo (recebido: {reward_weight!r})")
+        next_weight_val = _require_finite_float(next_weight, field_name="next_weight")
+        if next_weight_val < 0.0:
+            raise ValueError(f"next_weight deve ser não negativo (recebido: {next_weight!r})")
+        validated_phi_c = (
+            None if phi_c is None else _require_finite_float(phi_c, field_name="phi_c")
+        )
         self.task_encoder: TaskStateEncoder = resolved_encoder
         self.input_dim = input_dim
-        self.state_dim = _require_positive_int(state_dim, "state_dim")
-        self.hidden_dim = _require_positive_int(hidden_dim, "hidden_dim")
-        self.lr = _require_finite_non_negative_float(lr, "lr", strictly_positive=True)
-        self.ewc_lambda = _require_finite_non_negative_float(ewc_lambda, "ewc_lambda")
-        self.replay_capacity = _require_positive_int(replay_capacity, "replay_capacity")
-        self.reward_weight = _require_finite_non_negative_float(reward_weight, "reward_weight")
-        self.next_weight = _require_finite_non_negative_float(next_weight, "next_weight")
+        self.state_dim = state_dim_val
+        self.hidden_dim = hidden_dim_val
+        self.lr = lr_val
+        self.ewc_lambda = ewc_lambda_val
+        self.replay_capacity = replay_capacity_val
+        self.reward_weight = reward_weight_val
+        self.next_weight = next_weight_val
         self.enforce_gate = enforce_gate
         self.receipt_issuer = receipt_issuer
         self.onchain_adapter = onchain_adapter
@@ -898,7 +916,7 @@ class LifelongProjector:
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
-        self._phi_c = phi_c
+        self._phi_c = validated_phi_c
         self._declared_effect = declared_effect
         self.ablation_contract = ablation_contract
         self.ablation_verdict = ablation_verdict

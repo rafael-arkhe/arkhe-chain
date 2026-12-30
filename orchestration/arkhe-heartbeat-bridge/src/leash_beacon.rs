@@ -7,7 +7,6 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt,
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -17,7 +16,6 @@ use std::{
     },
 };
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Tamanho exato em bytes do frame binário canônico [`LeashBeaconFrame`] (`R-I16`).
 pub const LEASH_BEACON_FRAME_BYTES: usize = 168;
@@ -49,47 +47,21 @@ pub const PHYSICAL_KILL_CUSTODIAN_COUNT: usize = 5;
 /// Limiar estrito de custódios distintos exigido para disparar Kill Físico (`3/5`).
 pub const PHYSICAL_KILL_QUORUM_THRESHOLD: usize = 3;
 
+/// Limite máximo de épocas pendentes simultâneas por custódio para evitar exaustão de memória.
+pub const MAX_PENDING_EPOCHS_PER_CUSTODIAN: usize = 16;
+
 /// Teto fixo de épocas simultâneas rastreadas no quórum físico `3/5` (`R-I07..R-I09`).
 pub const MAX_TRACKED_QUORUM_EPOCHS: usize = 16;
-
-/// Segredo simétrico de 32 bytes compartilhado entre emissor pai e [`LeashLivenessGate`]
-/// para autenticação BLAKE3 chaveada dos frames child de 17 bytes (`R-I16`).
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct LeashChildMacKey([u8; 32]);
-
-impl LeashChildMacKey {
-    /// Cria uma chave simétrica de MAC child a partir de 32 bytes secretos.
-    #[must_use]
-    pub const fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Retorna referência aos 32 bytes secretos da chave simétrica.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl From<[u8; 32]> for LeashChildMacKey {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl fmt::Debug for LeashChildMacKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("LeashChildMacKey")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
 
 /// Separador de domínio BLAKE3 para assinatura Ed25519 de [`LeashBeaconFrame`].
 pub const LEASH_BEACON_SIGNING_DOMAIN: &[u8] = b"ARKHE:LEASH:BEACON:168B:v1\0";
 
-/// Separador de domínio BLAKE3 para MAC autenticado de [`LeashChildBeaconFrame`].
-pub const LEASH_CHILD_MAC_DOMAIN: &[u8] = b"ARKHE:LEASH:CHILD:17B:v1\0";
+/// Separador de domínio BLAKE3 para cadeia de hashes unidirecional (TESLA/Lamport)
+/// de [`LeashChildBeaconFrame`] (`17B`).
+pub const LEASH_CHILD_CHAIN_DOMAIN: &[u8] = b"ARKHE:LEASH:CHILD_CHAIN:17B:v1\0";
+
+/// Salto máximo permitido de `seq` por frame child para evitar DoS de CPU na verificação da hash-chain.
+pub const LEASH_CHILD_MAX_SEQ_GAP: u32 = 64;
 
 /// Separador de domínio BLAKE3 para assinatura Ed25519 de [`PhysicalCustodianShare`].
 pub const PHYSICAL_KILL_SHARE_DOMAIN: &[u8] = b"ARKHE:PHYSICAL_KILL:SHARE:3OF5:v1\0";
@@ -245,7 +217,7 @@ pub enum PhysicalKillError {
 /// - `16..24`: `monotonic_ts_ns` (`u64` LE)
 /// - `24..32`: `ttl_ms` (`u64` LE)
 /// - `32..64`: `worker_id_hash` (`[u8; 32]`)
-/// - `64..72`: `nonce` (`[u8; 8]`)
+/// - `64..72`: `chain_anchor` (`[u8; 8]`, âncora da hash-chain unidirecional BLAKE3 para frames child)
 /// - `72..104`: `signer_pubkey` (`[u8; 32]`, Ed25519)
 /// - `104..168`: `signature` (`[u8; 64]`, Ed25519 sobre digest BLAKE3 de `0..104`)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,7 +230,7 @@ pub struct LeashBeaconFrame {
     pub monotonic_ts_ns: MonotonicTimestampNs,
     pub ttl_ms: u64,
     pub worker_id_hash: [u8; 32],
-    pub nonce: [u8; 8],
+    pub chain_anchor: [u8; 8],
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
 }
@@ -314,11 +286,11 @@ impl LeashBeaconFrame {
                 reason: "worker_id_hash não pode ser nulo".into(),
             });
         }
-        if self.nonce == [0u8; 8] {
+        if self.chain_anchor == [0u8; 8] {
             return Err(LeashError::InvalidFrameEnvelope {
                 expected_bytes: LEASH_BEACON_FRAME_BYTES,
                 actual_bytes,
-                reason: "nonce não pode ser nulo".into(),
+                reason: "chain_anchor não pode ser nulo".into(),
             });
         }
         Ok(())
@@ -334,7 +306,7 @@ impl LeashBeaconFrame {
         buf[16..24].copy_from_slice(&self.monotonic_ts_ns.as_nanos().to_le_bytes());
         buf[24..32].copy_from_slice(&self.ttl_ms.to_le_bytes());
         buf[32..64].copy_from_slice(&self.worker_id_hash);
-        buf[64..72].copy_from_slice(&self.nonce);
+        buf[64..72].copy_from_slice(&self.chain_anchor);
         buf[72..104].copy_from_slice(&self.signer_pubkey);
         buf
     }
@@ -346,14 +318,14 @@ impl LeashBeaconFrame {
         *hasher.finalize().as_bytes()
     }
 
-    /// Constrói e assina um frame `LEASH` canônico de 168 bytes.
+    /// Constrói e assina um frame `LEASH` canônico de 168 bytes ancorando a hash-chain child.
     pub fn sign(
         signing_key: &SigningKey,
         epoch: u64,
         monotonic_ts_ns: MonotonicTimestampNs,
         ttl_ms: u64,
         worker_id_hash: [u8; 32],
-        nonce: [u8; 8],
+        chain_anchor: [u8; 8],
     ) -> Result<Self, LeashError> {
         let mut frame = Self {
             magic: LEASH_BEACON_MAGIC,
@@ -364,7 +336,7 @@ impl LeashBeaconFrame {
             monotonic_ts_ns,
             ttl_ms,
             worker_id_hash,
-            nonce,
+            chain_anchor,
             signer_pubkey: signing_key.verifying_key().to_bytes(),
             signature: [0u8; 64],
         };
@@ -404,8 +376,8 @@ impl LeashBeaconFrame {
         let ttl_ms = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let mut worker_id_hash = [0u8; 32];
         worker_id_hash.copy_from_slice(&bytes[32..64]);
-        let mut nonce = [0u8; 8];
-        nonce.copy_from_slice(&bytes[64..72]);
+        let mut chain_anchor = [0u8; 8];
+        chain_anchor.copy_from_slice(&bytes[64..72]);
         let mut signer_pubkey = [0u8; 32];
         signer_pubkey.copy_from_slice(&bytes[72..104]);
         let mut signature = [0u8; 64];
@@ -420,7 +392,7 @@ impl LeashBeaconFrame {
             monotonic_ts_ns,
             ttl_ms,
             worker_id_hash,
-            nonce,
+            chain_anchor,
             signer_pubkey,
             signature,
         };
@@ -450,50 +422,91 @@ impl LeashBeaconFrame {
 /// - `0`: `tag` (`0x17`)
 /// - `1..5`: `epoch` (`u32` LE)
 /// - `5..9`: `seq` (`u32` LE)
-/// - `9..17`: `auth_mac` (`[u8; 8]`, MAC BLAKE3 truncado)
+/// - `9..17`: `chain_preimage` (`[u8; 8]`, pré-imagem da hash-chain unidirecional BLAKE3 ancorada no beacon pai)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeashChildBeaconFrame {
     pub tag: u8,
     pub epoch: u32,
     pub seq: u32,
-    pub auth_mac: [u8; 8],
+    pub chain_preimage: [u8; 8],
 }
 
 impl LeashChildBeaconFrame {
-    fn compute_mac(
+    /// Aplica um passo unidirecional da hash-chain BLAKE3 vinculado a `(worker_id_hash, parent_pubkey, epoch, seq)`.
+    #[must_use]
+    pub fn hash_chain_step(
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
-        child_mac_key: &LeashChildMacKey,
         epoch: u32,
         seq: u32,
+        preimage: [u8; 8],
     ) -> [u8; 8] {
-        let mut hasher = blake3::Hasher::new_keyed(child_mac_key.as_bytes());
-        hasher.update(LEASH_CHILD_MAC_DOMAIN);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(LEASH_CHILD_CHAIN_DOMAIN);
         hasher.update(&worker_id_hash);
         hasher.update(&parent_pubkey);
         hasher.update(&epoch.to_le_bytes());
         hasher.update(&seq.to_le_bytes());
+        hasher.update(&preimage);
         let digest = hasher.finalize();
-        let mut mac = [0u8; 8];
-        mac.copy_from_slice(&digest.as_bytes()[..8]);
-        mac
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest.as_bytes()[..8]);
+        out
     }
 
-    /// Constrói e autentica um frame child `LEASH` de 17 bytes vinculado ao worker, chave pública do pai e segredo simétrico.
-    #[must_use]
-    pub fn build(
+    /// Deriva a âncora `s_0 = H^chain_len(seed)` a ser assinada no [`LeashBeaconFrame`] pai.
+    pub fn derive_chain_anchor(
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
-        child_mac_key: &LeashChildMacKey,
         epoch: u32,
+        chain_len: u32,
+        seed: [u8; 8],
+    ) -> Result<[u8; 8], LeashError> {
+        if epoch == 0 || chain_len == 0 || seed == [0u8; 8] {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "epoch, chain_len e seed da hash-chain devem ser não nulos".into(),
+            });
+        }
+        let mut acc = seed;
+        for step_seq in (1..=chain_len).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, epoch, step_seq, acc);
+        }
+        Ok(acc)
+    }
+
+    /// Deriva a pré-imagem `s_seq` correspondente ao índice `1 <= seq <= chain_len`.
+    pub fn derive_preimage(
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        epoch: u32,
+        chain_len: u32,
+        seed: [u8; 8],
         seq: u32,
-    ) -> Self {
-        let auth_mac = Self::compute_mac(worker_id_hash, parent_pubkey, child_mac_key, epoch, seq);
+    ) -> Result<[u8; 8], LeashError> {
+        if epoch == 0 || chain_len == 0 || seq == 0 || seq > chain_len || seed == [0u8; 8] {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "parâmetros inválidos para derivação de pré-imagem da hash-chain".into(),
+            });
+        }
+        let mut acc = seed;
+        for step_seq in ((seq + 1)..=chain_len).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, epoch, step_seq, acc);
+        }
+        Ok(acc)
+    }
+
+    /// Constrói um frame child `LEASH` de 17 bytes revelando a pré-imagem `chain_preimage`.
+    #[must_use]
+    pub fn from_preimage(epoch: u32, seq: u32, chain_preimage: [u8; 8]) -> Self {
         Self {
             tag: LEASH_CHILD_TAG,
             epoch,
             seq,
-            auth_mac,
+            chain_preimage,
         }
     }
 
@@ -504,7 +517,7 @@ impl LeashChildBeaconFrame {
         out[0] = self.tag;
         out[1..5].copy_from_slice(&self.epoch.to_le_bytes());
         out[5..9].copy_from_slice(&self.seq.to_le_bytes());
-        out[9..17].copy_from_slice(&self.auth_mac);
+        out[9..17].copy_from_slice(&self.chain_preimage);
         out
     }
 
@@ -534,37 +547,55 @@ impl LeashChildBeaconFrame {
                 reason: "epoch e seq do child beacon devem ser maiores que zero".into(),
             });
         }
-        let mut auth_mac = [0u8; 8];
-        auth_mac.copy_from_slice(&bytes[9..17]);
+        let mut chain_preimage = [0u8; 8];
+        chain_preimage.copy_from_slice(&bytes[9..17]);
         Ok(Self {
             tag,
             epoch,
             seq,
-            auth_mac,
+            chain_preimage,
         })
     }
 
-    /// Verifica o MAC autenticado do frame child em tempo constante.
-    pub fn verify(
+    /// Verifica em tempo constante se `self.chain_preimage` valida a hash-chain ancorada em `expected_tip`
+    /// a partir de `last_verified_seq`, respeitando o limite [`LEASH_CHILD_MAX_SEQ_GAP`].
+    pub fn verify_preimage(
         &self,
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
-        child_mac_key: &LeashChildMacKey,
+        expected_tip: [u8; 8],
+        last_verified_seq: u32,
     ) -> Result<(), LeashError> {
-        let expected = Self::compute_mac(
-            worker_id_hash,
-            parent_pubkey,
-            child_mac_key,
-            self.epoch,
-            self.seq,
-        );
+        if self.tag != LEASH_CHILD_TAG || self.epoch == 0 {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "cabeçalho do child beacon inválido".into(),
+            });
+        }
+        if self.seq <= last_verified_seq {
+            return Err(LeashError::NonMonotonicEpoch {
+                previous_epoch: u64::from(last_verified_seq),
+                received_epoch: u64::from(self.seq),
+            });
+        }
+        let gap = self.seq - last_verified_seq;
+        if gap > LEASH_CHILD_MAX_SEQ_GAP {
+            return Err(LeashError::InvalidSignature(format!(
+                "salto de sequência da hash-chain excede o limite máximo ({gap} > {LEASH_CHILD_MAX_SEQ_GAP})"
+            )));
+        }
+        let mut acc = self.chain_preimage;
+        for step_seq in ((last_verified_seq + 1)..=self.seq).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, self.epoch, step_seq, acc);
+        }
         let mut diff = 0u8;
-        for (a, b) in self.auth_mac.iter().zip(expected.iter()) {
+        for (a, b) in acc.iter().zip(expected_tip.iter()) {
             diff |= a ^ b;
         }
         if diff != 0 {
             return Err(LeashError::InvalidSignature(
-                "MAC do child beacon LEASH inválido".into(),
+                "pré-imagem da hash-chain do child beacon LEASH inválida".into(),
             ));
         }
         Ok(())
@@ -872,6 +903,7 @@ struct WorkerLivenessEntry {
     last_epoch: u64,
     last_seen_ns: MonotonicTimestampNs,
     effective_window_ns: u64,
+    child_chain_tip: [u8; 8],
     last_child_seq: u32,
     last_child_seen_ns: Option<MonotonicTimestampNs>,
     revoked: bool,
@@ -880,7 +912,6 @@ struct WorkerLivenessEntry {
 /// Portão de liveness `LEASH` com semântica estrita *deny-by-omission* (`R-I16`).
 pub struct LeashLivenessGate {
     trusted_signer: VerifyingKey,
-    child_mac_key: LeashChildMacKey,
     max_window_ns: u64,
     warden_w2: Option<Arc<dyn WardenW2LatchSink>>,
     warden_w4: Option<Arc<dyn WardenW4OutcomeSink>>,
@@ -890,16 +921,11 @@ pub struct LeashLivenessGate {
 }
 
 impl LeashLivenessGate {
-    /// Cria um portão `LEASH` com chave simétrica para beacons child e janela máxima monotônica (em milissegundos).
+    /// Cria um portão `LEASH` com janela máxima monotônica (em milissegundos).
     #[must_use]
-    pub fn new(
-        trusted_signer: VerifyingKey,
-        child_mac_key: LeashChildMacKey,
-        max_window_ms: u64,
-    ) -> Self {
+    pub fn new(trusted_signer: VerifyingKey, max_window_ms: u64) -> Self {
         Self {
             trusted_signer,
-            child_mac_key,
             max_window_ns: max_window_ms.saturating_mul(1_000_000),
             warden_w2: None,
             warden_w4: None,
@@ -1011,6 +1037,7 @@ impl LeashLivenessGate {
                 last_epoch: frame.epoch,
                 last_seen_ns: now,
                 effective_window_ns,
+                child_chain_tip: frame.chain_anchor,
                 last_child_seq: 0,
                 last_child_seen_ns: None,
                 revoked: false,
@@ -1080,10 +1107,11 @@ impl LeashLivenessGate {
             });
         }
 
-        if let Err(err) = child.verify(
+        if let Err(err) = child.verify_preimage(
             worker_id_hash,
             self.trusted_signer.to_bytes(),
-            &self.child_mac_key,
+            entry.child_chain_tip,
+            entry.last_child_seq,
         ) {
             entry.revoked = true;
             return Err(err);
@@ -1112,6 +1140,7 @@ impl LeashLivenessGate {
             }
         }
 
+        entry.child_chain_tip = child.chain_preimage;
         entry.last_child_seq = child.seq;
         entry.last_child_seen_ns = Some(now);
         entry.last_seen_ns = now;
@@ -1230,6 +1259,25 @@ impl PhysicalCustodianShare {
         Ok(share)
     }
 
+    fn decode_strict_lowercase_hex_64(input: &str) -> Result<[u8; 64], PhysicalKillError> {
+        if input.len() != 128
+            || !input
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(PhysicalKillError::InvalidShareSignature(
+                "assinatura Ed25519 deve ser hex canônico minúsculo de exatamente 128 caracteres"
+                    .into(),
+            ));
+        }
+        let sig_bytes = hex::decode(input).map_err(|_| {
+            PhysicalKillError::InvalidShareSignature("assinatura hex inválida".into())
+        })?;
+        sig_bytes.try_into().map_err(|_| {
+            PhysicalKillError::InvalidShareSignature("assinatura Ed25519 deve ter 64 bytes".into())
+        })
+    }
+
     /// Verifica a integridade dos campos e a assinatura Ed25519 contra `expected_vk`.
     pub fn verify(&self, expected_vk: &VerifyingKey) -> Result<(), PhysicalKillError> {
         self.validate_semantic_fields()?;
@@ -1239,23 +1287,7 @@ impl PhysicalCustodianShare {
                 "chave pública do share diverge do custódio registrado".into(),
             ));
         }
-        if self.signature_hex.len() != 128
-            || !self
-                .signature_hex
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(PhysicalKillError::InvalidShareSignature(
-                "assinatura hex deve conter exatamente 128 caracteres hexadecimais minúsculos sem espaços"
-                    .into(),
-            ));
-        }
-        let sig_bytes = hex::decode(&self.signature_hex).map_err(|_| {
-            PhysicalKillError::InvalidShareSignature("assinatura hex inválida".into())
-        })?;
-        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-            PhysicalKillError::InvalidShareSignature("assinatura Ed25519 deve ter 64 bytes".into())
-        })?;
+        let sig_arr = Self::decode_strict_lowercase_hex_64(&self.signature_hex)?;
         let signature = Signature::from_bytes(&sig_arr);
         let digest = self.canonical_digest();
         expected_vk
@@ -1347,7 +1379,8 @@ impl PhysicalKillQuorum {
         })
     }
 
-    /// Submete um share assinado de custódio físico, aplicando anti-replay de custódio e nonce.
+    /// Submete um share assinado de custódio físico, aplicando anti-replay de custódio e nonce
+    /// com particionamento estrito por época (imune a DoS de época por custódio único).
     pub fn submit_share(
         &mut self,
         share: PhysicalCustodianShare,
@@ -1383,6 +1416,18 @@ impl PhysicalKillQuorum {
         } else if self.pending_shares_by_epoch.len() >= MAX_TRACKED_QUORUM_EPOCHS {
             return Err(PhysicalKillError::InvalidShare(format!(
                 "limite máximo de {MAX_TRACKED_QUORUM_EPOCHS} épocas ativas no quórum excedido"
+            )));
+        }
+
+        let custodian_pending_epochs = self
+            .pending_shares_by_epoch
+            .values()
+            .filter(|shares| shares.contains_key(&share.custodian_id))
+            .count();
+        if custodian_pending_epochs >= MAX_PENDING_EPOCHS_PER_CUSTODIAN {
+            return Err(PhysicalKillError::InvalidShare(format!(
+                "custódio '{}' excedeu o limite de {MAX_PENDING_EPOCHS_PER_CUSTODIAN} épocas pendentes simultâneas",
+                share.custodian_id
             )));
         }
 
@@ -1521,10 +1566,54 @@ impl PhysicalKillQuorum {
             .unwrap_or(0)
     }
 
+    /// Retorna a contagem atual de shares distintos válidos pendentes para uma época específica.
+    #[must_use]
+    pub fn pending_distinct_shares_for_epoch(&self, epoch: u64) -> usize {
+        self.pending_shares_by_epoch
+            .get(&epoch)
+            .map_or(0, BTreeMap::len)
+    }
+
     /// Expira formalmente épocas anteriores a `min_epoch`, descartando shares pendentes obsoletos.
     pub fn expire_epochs_before(&mut self, min_epoch: u64) {
         self.min_accepted_epoch = self.min_accepted_epoch.max(min_epoch);
         self.pending_shares_by_epoch
             .retain(|&tracked_epoch, _| tracked_epoch >= self.min_accepted_epoch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_warden_w2_latch_handles_poisoned_mutex_fail_closed_without_panic() {
+        let latch = Arc::new(InMemoryWardenW2Latch::new());
+        let latch_for_panic = Arc::clone(&latch);
+        let _ = std::thread::spawn(move || {
+            let _guard = latch_for_panic.record.lock().expect("lock inicial");
+            panic!("envenenamento intencional de mutex em teste");
+        })
+        .join();
+
+        let rec = WardenW2LatchRecord::build(
+            "R-I09",
+            1,
+            "teste-mutex-envenenado".into(),
+            Vec::new(),
+            MonotonicTimestampNs::from_millis(1_000),
+        );
+        let err = latch
+            .engage_persistent_latch(rec)
+            .expect_err("mutex envenenado deve retornar WardenW2SinkFault sem panic");
+        assert!(
+            matches!(err, PhysicalKillError::WardenW2SinkFault(_)),
+            "esperado WardenW2SinkFault, obtido: {err:?}"
+        );
+        assert!(
+            latch.is_latched(),
+            "latch fail-closed em memória deve permanecer ativo mesmo com mutex envenenado"
+        );
+        assert!(latch.latch_record().is_none());
     }
 }

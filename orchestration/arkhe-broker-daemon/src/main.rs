@@ -254,12 +254,7 @@ async fn run() -> Result<(), String> {
     config.verify_sealed_qualification()?;
     let isolation_attestation =
         config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
-    if config.warden_socket.is_none() {
-        return Err(
-            "FAIL_CLOSED: warden_socket (or ARKHE_WARDEN_SOCKET) is required in BrokerDaemonConfig"
-                .to_owned(),
-        );
-    }
+    let _ = config.require_warden_client()?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Connect to PostgreSQL under the restricted arkhe_broker_execute role so the

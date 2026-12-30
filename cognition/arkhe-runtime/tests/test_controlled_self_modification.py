@@ -1451,3 +1451,55 @@ def test_controlled_self_modifier_rejects_unicode_obfuscated_forbidden_targets(
         assert len(forbidden_checks) == 1
         assert forbidden_checks[0].passed is False
         assert expected_prefix in forbidden_checks[0].details
+
+
+def test_verify_ed25519_proposal_signature_rejects_non_strict_hex() -> None:
+    """Fail-closed: _verify_ed25519_proposal_signature rejeita espaços internos/externos, maiúsculas e tamanho inválido."""
+    priv, pub_hex = _make_ed25519_keypair()
+    proposal_digest = "a" * 64
+    sig_hex = priv.sign(proposal_digest.encode("ascii")).hex()
+
+    ok, reason = self_modification_module._verify_ed25519_proposal_signature(
+        proposal_digest=proposal_digest,
+        signature_hex=sig_hex,
+        pubkey_hex=pub_hex,
+    )
+    assert ok is True
+    assert reason == "ok"
+
+    bad_signatures = (
+        sig_hex.upper(),
+        f" {sig_hex} ",
+        f"{sig_hex}\n",
+        f"{sig_hex[:64]} {sig_hex[64:]}",
+        "aa" + (" " * 124) + "bb",
+        sig_hex[:-2],
+        sig_hex + "00",
+        "0x" + sig_hex[2:],
+    )
+    for bad_sig in bad_signatures:
+        ok_bad, reason_bad = self_modification_module._verify_ed25519_proposal_signature(
+            proposal_digest=proposal_digest,
+            signature_hex=bad_sig,
+            pubkey_hex=pub_hex,
+        )
+        assert ok_bad is False
+        assert reason_bad == "missing_or_malformed_signature_hex"
+
+    bad_pubkeys = (
+        pub_hex.upper(),
+        f" {pub_hex} ",
+        f"{pub_hex}\n",
+        f"{pub_hex[:32]} {pub_hex[32:]}",
+        "aa" + (" " * 60) + "bb",
+        pub_hex[:-2],
+        pub_hex + "00",
+    )
+    for bad_pub in bad_pubkeys:
+        ok_bad, reason_bad = self_modification_module._verify_ed25519_proposal_signature(
+            proposal_digest=proposal_digest,
+            signature_hex=sig_hex,
+            pubkey_hex=bad_pub,
+        )
+        assert ok_bad is False
+        assert reason_bad == "invalid_trusted_proposer_pubkey_hex"

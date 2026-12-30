@@ -18,8 +18,8 @@ use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_state::Kind as StateKind;
 use arkhe_warden::{
-    AuthorityRole, CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeOrigin,
-    OutcomeReportRecord, RevokedGrantRecord, WardenClient, WardenError, WardenHaltState,
+    CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+    RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -63,14 +63,9 @@ impl WardenClient for AllowAllTestWarden {
         Err(WardenError::Protocol("unused in test fixture".into()))
     }
 
-    async fn reset(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
-        Err(WardenError::Protocol("unused in test fixture".into()))
-    }
-
-    async fn reset_with_authority(
+    async fn reset_with_signed_order(
         &self,
-        _authority_role: AuthorityRole,
-        _reason: &str,
+        _signed_order: &SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError> {
         Err(WardenError::Protocol("unused in test fixture".into()))
     }
@@ -80,9 +75,17 @@ impl WardenClient for AllowAllTestWarden {
         _order_id: &str,
         _target_address: &str,
         _outcome: KillHookOutcome,
-        _origin: OutcomeOrigin,
         _detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), WardenError> {
         Err(WardenError::Protocol("unused in test fixture".into()))
     }
 
@@ -308,6 +311,7 @@ fn build_config(
         host_isolation: None,
         warden_socket: None,
         warden_timeout_ms: 1_000,
+        allow_insecure_no_warden_for_tests: true,
     }
 }
 

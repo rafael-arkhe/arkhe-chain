@@ -36,7 +36,7 @@ use arkhe_kernel::governed_execution::{
     ContestationError, ContestationRecord, CorrectionError, CorrectionRecord, ExecutionReceipt,
     GovernedOutcome, GovernedPreparationOutcome, MmrCheckpoint, MmrLeafKind, MmrLog,
     PreparedGovernedExecution, ReceiptOutcome, ResolutionError, ResolutionOutcome,
-    ResolutionRecord, ReviewApproval,
+    ResolutionRecord, ReviewApproval, EXECUTION_RECEIPT_SCHEMA,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::rbb::mmr::Proof;
@@ -68,8 +68,6 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, ReconciledDispatch, ReconciliationVerdictKind,
     SqliteDispatchJournal,
 };
-#[cfg(feature = "sqlite-dispatch")]
-use arkhe_kernel::governed_execution::EXECUTION_RECEIPT_SCHEMA;
 #[cfg(feature = "sqlite-dispatch")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -196,10 +194,10 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 
 /// Convert a signed [`ExecutionReceipt`] into an append-only [`EvidenceEnvelope`]
 /// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it,
-/// propagating `context_refs` into `causal_parents`.
+/// preserving deterministic first-appearance `causal_parents`.
 pub fn receipt_to_evidence_envelope(
     receipt: &ExecutionReceipt,
-    context_refs: &[Digest32],
+    causal_parents: Vec<Digest32>,
 ) -> EvidenceEnvelope {
     let record_hash = Digest32(receipt.leaf_hash());
     let subject = parse_blake3_digest(&receipt.intent_digest)
@@ -210,10 +208,10 @@ pub fn receipt_to_evidence_envelope(
         .as_deref()
         .and_then(parse_blake3_digest)
         .map(Digest32);
-    let mut causal_parents = Vec::with_capacity(context_refs.len());
-    for parent in context_refs {
-        if !causal_parents.contains(parent) {
-            causal_parents.push(*parent);
+    let mut deduped_parents = Vec::with_capacity(causal_parents.len());
+    for parent in causal_parents {
+        if !deduped_parents.contains(&parent) {
+            deduped_parents.push(parent);
         }
     }
     EvidenceEnvelope {
@@ -222,7 +220,7 @@ pub fn receipt_to_evidence_envelope(
         subject,
         payload_digest: receipt.object_digest(),
         policy_digest,
-        causal_parents,
+        causal_parents: deduped_parents,
     }
 }
 
@@ -347,7 +345,7 @@ enum GovernedWriterCmd {
     RecordKillSwitchRejection {
         receipt: ExecutionReceipt,
         target: Digest32,
-        context_refs: Vec<Digest32>,
+        causal_parents: Vec<Digest32>,
         now: i64,
         checkpoint_key_id: String,
         checkpoint_signer: SigningKey,
@@ -371,8 +369,8 @@ enum GovernedWriterCmd {
     },
     FinalizeExecution {
         prepared: PreparedGovernedExecution,
-        context_refs: Vec<Digest32>,
         effect_output: Vec<u8>,
+        causal_parents: Vec<Digest32>,
         receipt_key_id: String,
         receipt_signer: SigningKey,
         checkpoint_key_id: String,
@@ -432,7 +430,7 @@ fn build_finalized_payload(
     store: &mut SqliteActivationStore,
     mmr: &MmrLog,
     outcome: GovernedOutcome,
-    context_refs: &[Digest32],
+    causal_parents: Vec<Digest32>,
     now: i64,
     checkpoint_key_id: &str,
     checkpoint_signer: &SigningKey,
@@ -457,7 +455,7 @@ fn build_finalized_payload(
     enqueue_receipt_and_checkpoint_for_mirror(
         store,
         &outcome.receipt,
-        context_refs,
+        causal_parents,
         &checkpoint,
         now,
     )
@@ -581,7 +579,7 @@ impl GovernedWriterHandle {
                 GovernedWriterCmd::RecordKillSwitchRejection {
                     receipt,
                     target,
-                    context_refs,
+                    causal_parents,
                     now,
                     checkpoint_key_id,
                     checkpoint_signer,
@@ -599,7 +597,11 @@ impl GovernedWriterHandle {
                                 MmrLeafKind::ExecutionReceiptRejected,
                                 Some(target),
                             )
-                            .map_err(|e| GovernedStageError::Storage(format!("{e:?}")))?;
+                            .map_err(|e| {
+                                GovernedStageError::Storage(format!(
+                                    "falha ao anexar recibo de kill-switch no MMR: {e:?}"
+                                ))
+                            })?;
                         let receipt_proof = mmr
                             .prove(leaf_idx)
                             .map_err(|_| GovernedStageError::MmrProve)?;
@@ -609,7 +611,7 @@ impl GovernedWriterHandle {
                         let _ = enqueue_receipt_and_checkpoint_for_mirror(
                             store,
                             &receipt,
-                            &context_refs,
+                            causal_parents,
                             &checkpoint,
                             now,
                         );
@@ -637,6 +639,59 @@ impl GovernedWriterHandle {
                             &mmr_corrupted,
                             "PrepareExecution.write",
                         )?;
+                        // Fail-closed: nenhum efeito externo pode ser admitido ou despachado
+                        // sem ao menos um causal_parent autenticado em `intent.context_refs`.
+                        if crate::exec_dispatch::is_external_effect_intent(&intent.intent_type)
+                            && intent.context_refs.is_empty()
+                        {
+                            let mut receipt = ExecutionReceipt {
+                                schema: EXECUTION_RECEIPT_SCHEMA.into(),
+                                policy_id: policy_id.clone(),
+                                policy_version: None,
+                                policy_bundle_digest: None,
+                                active_candidate_digest: None,
+                                activation_event_digest: None,
+                                intent_digest: format!("blake3:{}", intent.digest().to_hex()),
+                                action_input_digest: format!(
+                                    "blake3:{}",
+                                    intent.parameters_digest.to_hex()
+                                ),
+                                outcome: ReceiptOutcome::Rejected {
+                                    reason: "FAIL_CLOSED: efeito externo exige ao menos um causal_parent autenticado em context_refs_hex".into(),
+                                },
+                                executed_at: now,
+                                signer_key_id: receipt_key_id.clone(),
+                                signature_hex: String::new(),
+                            };
+                            receipt.sign(&receipt_signer);
+                            let receipt_leaf_index = mmr
+                                .append_receipt_with_target(
+                                    &receipt,
+                                    MmrLeafKind::ExecutionReceiptRejected,
+                                    Some(intent.target),
+                                )
+                                .map_err(|e| {
+                                    GovernedStageError::Storage(format!(
+                                        "falha ao anexar recibo rejeitado no MMR: {e:?}"
+                                    ))
+                                })?;
+                            let outcome = GovernedOutcome {
+                                receipt,
+                                receipt_leaf_index,
+                                activation_leaf_index: None,
+                                output: None,
+                            };
+                            let payload = build_finalized_payload(
+                                store,
+                                &mmr,
+                                outcome,
+                                vec![],
+                                now,
+                                &checkpoint_key_id,
+                                &checkpoint_signer,
+                            )?;
+                            return Ok(PrepareExecutionResult::Immediate(payload));
+                        }
                         let prepared = prepare_governed_execution_with_review(
                             store,
                             &mut mmr,
@@ -657,7 +712,7 @@ impl GovernedWriterHandle {
                                     store,
                                     &mmr,
                                     outcome,
-                                    &intent.context_refs,
+                                    intent.context_refs.clone(),
                                     now,
                                     &checkpoint_key_id,
                                     &checkpoint_signer,
@@ -673,8 +728,8 @@ impl GovernedWriterHandle {
                 }
                 GovernedWriterCmd::FinalizeExecution {
                     prepared,
-                    context_refs,
                     effect_output,
+                    causal_parents,
                     receipt_key_id,
                     receipt_signer,
                     checkpoint_key_id,
@@ -700,7 +755,7 @@ impl GovernedWriterHandle {
                             store,
                             &mmr,
                             outcome,
-                            &context_refs,
+                            causal_parents,
                             now,
                             &checkpoint_key_id,
                             &checkpoint_signer,
@@ -1595,11 +1650,11 @@ pub fn spawn_mirror_replay_worker(
 fn enqueue_receipt_and_checkpoint_for_mirror(
     store: &mut SqliteActivationStore,
     receipt: &ExecutionReceipt,
-    context_refs: &[Digest32],
+    causal_parents: Vec<Digest32>,
     checkpoint: &MmrCheckpoint,
     now: i64,
 ) -> Result<(), String> {
-    let receipt_env = receipt_to_evidence_envelope(receipt, context_refs);
+    let receipt_env = receipt_to_evidence_envelope(receipt, causal_parents);
     let receipt_env_json =
         serde_json::to_string(&receipt_env).map_err(|e| format!("serialize receipt env: {e}"))?;
     let receipt_payload_json =
@@ -2181,6 +2236,7 @@ async fn governed_execute(
     }
 
     let now = (state.clock)();
+    let causal_parents = context_refs.clone();
     let intent = WorkIntent {
         requested_by: state.actor.clone(),
         intent_type: req.intent_type,
@@ -2231,7 +2287,7 @@ async fn governed_execute(
                     .call(|reply| GovernedWriterCmd::RecordKillSwitchRejection {
                         receipt,
                         target: intent.target,
-                        context_refs: intent.context_refs.clone(),
+                        causal_parents: causal_parents.clone(),
                         now,
                         checkpoint_key_id: state.checkpoint_key_id.clone(),
                         checkpoint_signer: state.checkpoint_signer.clone(),
@@ -2517,8 +2573,8 @@ async fn governed_execute(
                 .writer
                 .call(|reply| GovernedWriterCmd::FinalizeExecution {
                     prepared: ctx,
-                    context_refs: causal_context_refs,
                     effect_output,
+                    causal_parents,
                     receipt_key_id: state.receipt_key_id.clone(),
                     receipt_signer: state.receipt_signer.clone(),
                     checkpoint_key_id: state.checkpoint_key_id.clone(),

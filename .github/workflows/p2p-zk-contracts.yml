@@ -48,7 +48,9 @@ jobs:
             prover/Cargo.toml
             prover/Cargo.lock
             contracts/p2p/**
+            p2p/packages/**
             p2p/scripts/**
+            p2p/services/petals-relay/**
             architecture-registry.toml
             scripts/check_workflow_permissions.py
             scripts/tests/test_p2p_zk_locked_deps.py
@@ -191,3 +193,49 @@ jobs:
           cargo clippy --no-deps --locked -p arkhe-spice --all-targets --features zkml-risc0 -- -D warnings
           cargo test --locked -p arkhe-spice
           cargo test --locked -p arkhe-spice --features zkml-risc0
+
+  p2p-polyglot-tests:
+    name: P2P Polyglot Tests (p2p-browser-sdk, omninode-client-js & petals-relay)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned uv 0.13.10 with SHA-256 check
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz \
+            -o /tmp/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c  /tmp/uv-x86_64-unknown-linux-gnu.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/uv-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C "$HOME/.local/bin" uv-x86_64-unknown-linux-gnu/uv
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run p2p-browser-sdk tests
+        working-directory: p2p/packages/p2p-browser-sdk
+        run: npm test
+
+      - name: Run omninode-client-js tests
+        working-directory: p2p/packages/omninode-client-js
+        run: npm test
+
+      - name: Sync locked dev Python dependencies (pytest)
+        run: uv sync --frozen --only-group dev --no-install-workspace
+
+      - name: Run petals-relay pytest suite
+        run: uv run --frozen --no-sync pytest -q p2p/services/petals-relay

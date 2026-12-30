@@ -22,19 +22,26 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+except ImportError:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
+    Encoding = None  # type: ignore[assignment,misc]
+    PublicFormat = None  # type: ignore[assignment,misc]
 
 from arkhe_runtime.aaca_algorithm_card import (
     AacaEpistemicState,
     AacaGateId,
     AlgorithmCardV1,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, _require_cryptography
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
     TaskRecord,
@@ -212,6 +219,7 @@ def _verify_ed25519_signature(
         return False
     if key_registry.is_revoked(pubkey_hex) or not key_registry.is_trusted(pubkey_hex):
         return False
+    _require_cryptography("aaca_gates._verify_ed25519_signature")
     try:
         pubkey = Ed25519PublicKey.from_public_bytes(
             decode_strict_hex_bytes(pubkey_hex, expected_bytes=32, field_name="pubkey_hex")
@@ -565,6 +573,7 @@ def sign_gate_evidence(
     provenance: str = "verified_artifact",
 ) -> SignedGateEvidence:
     """Assina em Ed25519 uma evidência independente para um único gate AACA."""
+    _require_cryptography("sign_gate_evidence")
     priv_hex = _require_hex(evaluator_private_key_hex, 64, "evaluator_private_key_hex")
     private_key = Ed25519PrivateKey.from_private_bytes(
         decode_strict_hex_bytes(priv_hex, expected_bytes=32, field_name="evaluator_private_key_hex")
@@ -624,6 +633,7 @@ def sign_formal_proof_artifact(
     expires_at: int | None = None,
 ) -> FormalProofArtifact:
     """Assina em Ed25519 um artefato de prova formal verificado independentemente."""
+    _require_cryptography("sign_formal_proof_artifact")
     priv_hex = _require_hex(
         verifier_private_key_hex, 64, "verifier_private_key_hex", invariant="AACA-I9"
     )

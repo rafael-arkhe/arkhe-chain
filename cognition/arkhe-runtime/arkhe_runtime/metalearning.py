@@ -25,19 +25,24 @@ from arkhe_runtime.gate import (
 )
 
 
-def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
-    """Valida escalar numérico real finito (rejeita bool, não-numéricos, NaN/±Inf e negativos se proibido)."""
-    if isinstance(value, bool):
-        raise ValueError(f"{name} deve ser um número real finito, recebido bool: {value!r}")
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    allow_negative: bool = True,
+) -> float:
+    """Valida escalar numérico real finito (rejeita bool/np.bool_, não-numéricos, NaN/±Inf e negativos se proibido)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} não pode ser bool (recebido: {value!r})")
     try:
-        parsed = float(value)
+        numeric = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} deve ser um número real finito, recebido {value!r}") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"{name} deve ser finito, recebido {value!r}")
-    if not allow_negative and parsed < 0.0:
-        raise ValueError(f"{name} deve ser não negativo, recebido {value!r}")
-    return parsed
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})")
+    if not allow_negative and numeric < 0.0:
+        raise ValueError(f"{field_name} deve ser não negativo (recebido: {value!r})")
+    return numeric
 
 
 @dataclass(frozen=True)
@@ -98,21 +103,25 @@ class MetaController:
         self.horizon = 2
         self._horizon_score = float(self.horizon)
         self.replay_capacity = 32
-        self.kp_alpha_error = _require_finite_float(kp_alpha_error, "kp_alpha_error")
-        self.kp_alpha_regret = _require_finite_float(kp_alpha_regret, "kp_alpha_regret")
-        self.kp_lr_error = _require_finite_float(kp_lr_error, "kp_lr_error")
-        self.kp_lr_regret = _require_finite_float(kp_lr_regret, "kp_lr_regret")
-        self.kp_horizon_regret = _require_finite_float(kp_horizon_regret, "kp_horizon_regret")
-        self.kp_horizon_error = _require_finite_float(kp_horizon_error, "kp_horizon_error")
+        self.kp_alpha_error = _require_finite_float(kp_alpha_error, field_name="kp_alpha_error")
+        self.kp_alpha_regret = _require_finite_float(kp_alpha_regret, field_name="kp_alpha_regret")
+        self.kp_lr_error = _require_finite_float(kp_lr_error, field_name="kp_lr_error")
+        self.kp_lr_regret = _require_finite_float(kp_lr_regret, field_name="kp_lr_regret")
+        self.kp_horizon_regret = _require_finite_float(
+            kp_horizon_regret, field_name="kp_horizon_regret"
+        )
+        self.kp_horizon_error = _require_finite_float(
+            kp_horizon_error, field_name="kp_horizon_error"
+        )
         self.high_error_threshold = _require_finite_float(
-            high_error_threshold, "high_error_threshold"
+            high_error_threshold, field_name="high_error_threshold"
         )
         self._high_error_streak = 0
         self._proposal_seq = 0
         self._gate_rejection_penalties: dict[str, float] = {}
         self._gate_rejection_history: list[GateRejectionFeedback] = []
         self._receipt_issuer = receipt_issuer
-        self._phi_c = phi_c
+        self._phi_c = None if phi_c is None else _require_finite_float(phi_c, field_name="phi_c")
         self._declared_effect = declared_effect
         effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
@@ -185,10 +194,14 @@ class MetaController:
     ) -> dict[str, Any]:
         """Registra rejeição do ActionGate após rollback e executa `reflect()` com sinal negativo."""
         penalty_delta = _require_finite_float(
-            feedback.penalty_delta, "feedback.penalty_delta", allow_negative=False
+            feedback.penalty_delta,
+            field_name="feedback.penalty_delta",
+            allow_negative=False,
         )
-        safe_error = _require_finite_float(feedback.prediction_error, "feedback.prediction_error")
-        safe_regret = _require_finite_float(feedback.regret, "feedback.regret")
+        safe_error = _require_finite_float(
+            feedback.prediction_error, field_name="feedback.prediction_error"
+        )
+        safe_regret = _require_finite_float(feedback.regret, field_name="feedback.regret")
         if feedback.action:
             current = self._gate_rejection_penalties.get(feedback.action, 0.0)
             self._gate_rejection_penalties[feedback.action] = current + penalty_delta
@@ -229,12 +242,14 @@ class MetaController:
         phi_c: float | None = None,
         declared_effect: str | None = None,
     ) -> dict:
-        effective_phi_c = self._phi_c if phi_c is None else phi_c
+        effective_phi_c = (
+            self._phi_c if phi_c is None else _require_finite_float(phi_c, field_name="phi_c")
+        )
         effective_declared_effect = (
             self._declared_effect if declared_effect is None else declared_effect
         )
-        safe_error = _require_finite_float(prediction_error, "prediction_error")
-        safe_regret = _require_finite_float(action_regret, "action_regret")
+        safe_error = _require_finite_float(prediction_error, field_name="prediction_error")
+        safe_regret = _require_finite_float(action_regret, field_name="action_regret")
         error_gate = float(np.tanh(max(0.0, safe_error) / 0.15))
         regret_gate = float(np.tanh(max(0.0, safe_regret) / 10.0))
 

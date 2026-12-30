@@ -90,7 +90,7 @@ fn wrong_root_index_count_and_proof_are_rejected() {
     bad.inclusion.leaf_count = 4;
     assert!(result(&bad, &c).is_err());
     let mut bad = p;
-    bad.inclusion.steps[0].hash[0] ^= 1;
+    bad.inclusion.proof.hashes[0][0] ^= 1;
     assert!(result(&bad, &c).is_err());
 }
 
@@ -99,17 +99,42 @@ fn parser_rejects_unknown_duplicate_and_oversized_json() {
     let (p, c) = support::fixture();
     let c = serde_json::to_string(&c).unwrap();
     let json = serde_json::to_string(&p).unwrap();
-    assert!(verify(&json.replacen('{', "{\"unexpected\":true,", 1), &c).is_err());
-    assert!(verify(
-        &json.replacen(
-            "\"issued_at\":1100",
-            "\"issued_at\":1100,\"issued_at\":1100",
-            1
-        ),
-        &c
-    )
-    .is_err());
-    assert!(verify(&" ".repeat(32769), &c).is_err());
+    assert_eq!(
+        verify(&json.replacen('{', "{\"unexpected\":true,", 1), &c).unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(
+            &json.replacen(
+                "\"issued_at\":1100",
+                "\"issued_at\":1100,\"issued_at\":1100",
+                1
+            ),
+            &c
+        )
+        .unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(
+            &json.replacen("\"mandate\":", "\"mandate\":null,\"mandate\":", 1),
+            &c
+        )
+        .unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(
+            &json,
+            &c.replacen("\"now\":1150", "\"now\":1150,\"now\":1150", 1)
+        )
+        .unwrap_err(),
+        "INVALID_CONTEXT"
+    );
+    assert_eq!(
+        verify(&" ".repeat(32769), &c).unwrap_err(),
+        "INPUT_TOO_LARGE"
+    );
 }
 
 #[test]
