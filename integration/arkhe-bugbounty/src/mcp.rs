@@ -20,6 +20,32 @@ pub const HACKENPROOF_TOOL_ALLOWLIST: &[&str] = &[
 const PROTOCOL: &str = "2025-11-25";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_TOOLS: usize = 256;
+pub const MAX_SSE_EVENTS: usize = 64;
+
+/// Localiza o primeiro delimitador de evento SSE (`\n\n`, `\r\n\r\n`, `\r\n\n` ou `\n\r\n`)
+/// e retorna `(event_end, next_offset)` para drenagem incremental sem reprocessamento O(N²).
+fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if buf[i] == b'\n' {
+            let rest = &buf[i + 1..];
+            if rest.starts_with(b"\n") {
+                return Some((i, i + 2));
+            }
+            if rest.starts_with(b"\r\n") {
+                return Some((i, i + 3));
+            }
+        } else if buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n') {
+            let rest = &buf[i + 2..];
+            if rest.starts_with(b"\r\n") {
+                return Some((i, i + 4));
+            }
+            if rest.starts_with(b"\n") {
+                return Some((i, i + 3));
+            }
+        }
+    }
+    None
+}
 
 fn error(reason: &str) -> HackenProofError {
     HackenProofError::Permanent(reason.into())
@@ -297,22 +323,29 @@ impl AuthenticatedMcp {
             return Err(error("unsupported MCP response content type"));
         }
         let mut body = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut sse_events: usize = 0;
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|e| self.transport_error(e))?
         {
-            if body.len() + chunk.len() > MAX_BODY {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_BODY {
                 return Err(error("MCP response exceeds size bound"));
             }
             body.extend_from_slice(&chunk);
             if sse {
-                let text = match std::str::from_utf8(&body) {
-                    Ok(text) => text.replace("\r\n", "\n"),
-                    Err(e) if e.error_len().is_none() => continue,
-                    Err(_) => return Err(error("invalid MCP SSE UTF-8")),
-                };
-                for event in text.split("\n\n").take(text.matches("\n\n").count()) {
+                let mut consumed = 0usize;
+                while let Some((event_end, next_offset)) = find_sse_event_end(&body[consumed..]) {
+                    let event_bytes = &body[consumed..consumed + event_end];
+                    consumed += next_offset;
+                    sse_events = sse_events.saturating_add(1);
+                    if sse_events > MAX_SSE_EVENTS {
+                        return Err(error("MCP SSE event count exceeds bound"));
+                    }
+                    let event = std::str::from_utf8(event_bytes)
+                        .map_err(|_| error("invalid MCP SSE UTF-8"))?;
                     let data = event
                         .lines()
                         .filter_map(|l| l.strip_prefix("data:"))
@@ -322,10 +355,25 @@ impl AuthenticatedMcp {
                     if data.is_empty() {
                         continue;
                     }
-                    let message: Value = arkhe_verify_core::parse_json_str_no_duplicate_keys(&data)
-                        .map_err(|_| error("invalid or duplicate-key MCP SSE JSON"))?;
+                    let message = arkhe_verify_core::parse_json_str_no_duplicate_keys(&data)
+                        .map_err(|e| match e {
+                            arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
+                                error("MCP SSE JSON contains duplicate keys")
+                            }
+                            arkhe_verify_core::StrictJsonParseError::Syntax(_) => {
+                                error("invalid MCP SSE JSON")
+                            }
+                        })?;
                     if message.get("id").and_then(Value::as_u64) == Some(id) {
                         return Ok(message);
+                    }
+                }
+                if consumed > 0 {
+                    body.drain(..consumed);
+                }
+                if let Err(e) = std::str::from_utf8(&body) {
+                    if e.error_len().is_some() {
+                        return Err(error("invalid MCP SSE UTF-8"));
                     }
                 }
             }
@@ -333,8 +381,12 @@ impl AuthenticatedMcp {
         if sse {
             return Err(error("MCP SSE ended without matching response"));
         }
-        arkhe_verify_core::parse_json_value_no_duplicate_keys(&body)
-            .map_err(|_| error("invalid or duplicate-key MCP JSON"))
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(&body).map_err(|e| match e {
+            arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
+                error("MCP JSON contains duplicate keys")
+            }
+            arkhe_verify_core::StrictJsonParseError::Syntax(_) => error("invalid MCP JSON"),
+        })
     }
     async fn tools(&self, state: &mut State) -> Result<Vec<Value>, HackenProofError> {
         let mut tools = Vec::new();
@@ -440,5 +492,20 @@ impl<W: HackenProofWireCodec> HackenProofMcpClient for HttpHackenProofClient<W> 
         }
         self.codec
             .receipt(self.transport.call_tool(&name, args).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_sse_event_end;
+
+    #[test]
+    fn find_sse_event_end_handles_lf_crlf_and_mixed_delimiters() {
+        assert_eq!(find_sse_event_end(b"data: 1\n\ndata: 2"), Some((7, 9)));
+        assert_eq!(find_sse_event_end(b"data: 1\r\n\r\ndata: 2"), Some((7, 11)));
+        assert_eq!(find_sse_event_end(b"data: 1\r\n\ndata: 2"), Some((7, 10)));
+        assert_eq!(find_sse_event_end(b"data: 1\n\r\ndata: 2"), Some((7, 10)));
+        assert_eq!(find_sse_event_end(b"event: message\r\ndata: 1\r\n\r"), None);
+        assert_eq!(find_sse_event_end(b"\n\n"), Some((0, 2)));
     }
 }

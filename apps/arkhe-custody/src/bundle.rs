@@ -60,6 +60,7 @@ pub struct CompensationTombstone {
 
 /// Requisição idempotente para `POST /v1/custody/proofs/{receipt_id}/compensate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustodyCompensateRequest {
     /// Chave de idempotência ponta a ponta (`commitment_digest_hex`).
     pub saga_id: String,
@@ -102,6 +103,7 @@ pub fn canonical_tombstone_digest(
 /// Digest-only custody commit request sent by `arkhe-ask` to `arkhe-custody`.
 /// Never carries raw query text, raw answer text, or raw document chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustodyCommitRequest {
     /// 64-char hex digest (SHA-256 or BLAKE3) of the user query.
     pub query_digest_hex: String,

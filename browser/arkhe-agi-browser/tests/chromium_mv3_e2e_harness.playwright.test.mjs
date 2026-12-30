@@ -28,6 +28,7 @@ import {
   buildBrowserCompatibilityMatrix,
   buildChromiumMv3ExtensionManifest,
   materializeChromiumMv3Extension,
+  resolveValidatedCompatibilityStatus,
   runChromiumMv3E2eHarness,
   validateBrowserCompatibilityMatrix,
   validateChromiumMv3Manifest,
@@ -258,6 +259,29 @@ test("materialização da extensão MV3 gera artefatos determinísticos, pt-BR e
       "ui/trust_monitor.html",
       "ui/trust_monitor.js",
     ]);
+
+    const swSource = await readFile(
+      path.join(tempDir, "background/service_worker.js"),
+      "utf8",
+    );
+    assert.ok(
+      !swSource.includes('compatibility_status: "TESTED_IN_REAL_BROWSER"'),
+      "Service Worker deve inicializar em SUPPORTED_BY_DOCUMENTATION sem promoção estática",
+    );
+    assert.ok(swSource.includes("ARKHE_PROMOTE_CHROMIUM_EVIDENCE"));
+
+    assert.equal(
+      resolveValidatedCompatibilityStatus(false, SAMPLE_VALID_SHA256),
+      COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+    );
+    assert.equal(
+      resolveValidatedCompatibilityStatus(true, "0".repeat(64)),
+      COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+    );
+    assert.equal(
+      resolveValidatedCompatibilityStatus(true, SAMPLE_VALID_SHA256),
+      COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+    );
 
     const popupHtml = await readFile(
       path.join(tempDir, "ui/trust_monitor.html"),

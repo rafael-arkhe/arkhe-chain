@@ -14,7 +14,7 @@ use crate::{
     hardware::{
         CustodianAction, CustodianQuorumCertificate, EtherCatHardwareEStopAdapter,
         HardwareEStopDriver, HardwareStopCommand, PhysicalCustodianQuorum,
-        QuorumVerificationReceipt,
+        QuorumVerificationReceipt, FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED,
     },
     watchdog::{
         LeashBeaconConfig, LeashBeaconError, LeashBeaconFrame, LeashBeaconState, MonotonicClock,
@@ -127,6 +127,10 @@ pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
+
+/// Código de rejeição fail-closed emitido quando `OperatorReset` é solicitado enquanto o beacon
+/// `LEASH` não está saudável (`Expired`, `Revoked` ou `ClockFault`) sem re-arme prévio por quórum.
+pub const REJECTED_LEASH_UNHEALTHY: &str = "REJECTED_LEASH_UNHEALTHY";
 
 /// Motivo canônico de recusa fail-closed do portão unificado de frescor de heartbeat e watchdog
 /// compartilhado por `PreDispatch` e `ActuatorCommand`.
@@ -2198,10 +2202,10 @@ impl SafetyPlaneEngine {
                     EStopEvent::OperatorReset { caller: role },
                 ) {
                     EStopTransitionOutcome::Transitioned { .. } => {
-                        if !self.hardware_driver.requires_custodian_quorum()
-                            && !inner.watchdog_arbitrator.is_leash_healthy_at(now_ns)
-                        {
-                            let leash_state = inner.watchdog_arbitrator.leash_state_at(now_ns);
+                        let (leash_state, _) = inner
+                            .watchdog_arbitrator
+                            .evaluate_and_escalate_leash(now_ns);
+                        if !inner.watchdog_arbitrator.is_leash_healthy_at(now_ns) {
                             let current_state = inner.watchdog_arbitrator.safety_state();
                             self.emit_audit(
                                 &mut inner,
@@ -2217,7 +2221,7 @@ impl SafetyPlaneEngine {
                                     action: format!(
                                         "operator_reset_blocked_leash:{leash_state:?}:{reason}"
                                     ),
-                                    code: "REJECTED_LEASH_UNHEALTHY".into(),
+                                    code: REJECTED_LEASH_UNHEALTHY.into(),
                                     safety_state: current_state,
                                     clamps_active: true,
                                 },
@@ -2226,13 +2230,15 @@ impl SafetyPlaneEngine {
                             return self.build_response(
                                 &inner,
                                 false,
-                                "REJECTED_LEASH_UNHEALTHY".into(),
+                                REJECTED_LEASH_UNHEALTHY.into(),
                                 Some(peer_uid),
                                 None,
                                 telemetry,
                                 None,
                                 None,
-                                Some(format!("FAIL_CLOSED_LEASH_UNHEALTHY:{leash_state:?}")),
+                                Some(format!(
+                                    "{FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED}:leash_beacon_unhealthy:{leash_state:?}"
+                                )),
                             );
                         }
                         if let Err(err) = self.hardware_driver.clear_latches() {

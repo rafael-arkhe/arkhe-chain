@@ -78,7 +78,7 @@ _DISTRESS_ACTIONS = frozenset({"DISTRESS_SIGNAL", "DISTRESS", "REQUEST_CAPACITY"
 
 
 def _require_finite_float(name: str, value: Any) -> float:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} não pode ser bool (recebido: {value!r})")
     try:
         numeric = float(value)

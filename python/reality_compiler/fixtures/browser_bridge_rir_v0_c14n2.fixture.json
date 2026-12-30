@@ -1,0 +1,38 @@
+{
+  "contract": {
+    "schema_version": "arkhe.reality_ir.v0",
+    "format": "arkhe.reality-ir",
+    "format_version": "0",
+    "canonicalization_profile": "RIR-C14N-2",
+    "domain_separator": "arkhe.reality-ir.v0:RIR-C14N-2",
+    "traceability_matrix_version": "RIR-TRACEABILITY-MATRIX-v0.2",
+    "producer": "arkhe-agi-browser/AB-M17",
+    "domain": "browser.research",
+    "scope": "arkhe-agi-browser/AB-M17"
+  },
+  "captured_page": {
+    "source_url": "https://example.org/benchmark/thermal-v0",
+    "captured_at": "2026-12-29T12:10:00Z",
+    "tab_identity": {
+      "tab_id": "tab-rir-c14n2-01",
+      "origin": "https://example.org"
+    },
+    "content": "latencia_p99_ms=42;observacao=caf\u00e9",
+    "title": "Observa\u00e7\u00e3o P\u00fablica de Benchmark"
+  },
+  "candidate_claim": {
+    "statement": "A lat\u00eancia p99 observada na captura foi de 42ms.",
+    "metadata": {
+      "metric": "p99_ms",
+      "sample_count": 100
+    }
+  },
+  "typed_artifact": {
+    "node_type": "Hypothesis",
+    "payload": {
+      "created_at": "2026-12-29T12:15:00Z",
+      "statement": "Reduzir o tamanho do lote reduz a lat\u00eancia p99 abaixo de 50ms.",
+      "falsification_criterion": "p99_ms >= 50 em 3 execu\u00e7\u00f5es independentes"
+    }
+  }
+}
