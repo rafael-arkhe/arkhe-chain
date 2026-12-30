@@ -1553,31 +1553,8 @@ test("E2E-17 (absc_strict P0-03 CredentialBroker): blind autofill na origem exat
   assert.equal(JSON.stringify(leakRes).includes(secretValue), false);
 });
 
-test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC-I01..I34): PlatformCapabilityRegistry default/injetado no ArkheAgiBrowserRuntime, buildTrustMonitorView() e buildAbscComplianceMatrix() coerente com ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md", () => {
-  // 1. Injeção inválida de platformCapabilityRegistry falha fechado
-  assert.throws(
-    () => createRuntime({ platformCapabilityRegistry: { fake: true } }),
-    (err) =>
-      err instanceof PlatformCapabilityError &&
-      err.code === BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
-  );
-
-  // 1b. Injeção explícita de PlatformCapabilityRegistry válido é preservada pelo construtor
-  const injectedRegistry = new PlatformCapabilityRegistry();
-  injectedRegistry.register({
-    capability_id: "webext.mv3.scripting.executeScript",
-    browser_name: "chromium",
-    browser_version: "132.0",
-    manifest_version: 3,
-    supported: true,
-    assurance_level: PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
-    limitations: ["Requer evidência de execução em navegador real."],
-    verification_artifact: null,
-  });
-  const injectedRuntime = createRuntime({ platformCapabilityRegistry: injectedRegistry });
-  assert.equal(injectedRuntime.platformCapabilityRegistry, injectedRegistry);
-  assert.equal(injectedRuntime.listPlatformCapabilities().length, 1);
-
+test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC-I01..I34): registry default de PlatformCapabilityRegistry no ArkheAgiBrowserRuntime/Trust Monitor e buildAbscComplianceMatrix() coerente com ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md", () => {
+  // 1. Registry default instanciado pelo runtime
   const runtime = createRuntime();
   assert.ok(runtime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
   assert.equal(runtime.listPlatformCapabilities().length, 0);
@@ -1770,4 +1747,81 @@ test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC-I01..I34): PlatformCapabili
   assert.ok(matrixById.get("ABSC-I28").enforced_by.includes("verifyHumanConsentBinding"));
   assert.ok(matrixById.get("ABSC-I29").enforced_by.includes("INTENT_DURABLE"));
   assert.ok(matrixById.get("ABSC-I30").enforced_by.includes("UNCONFIRMED"));
+});
+
+test("E2E-19 (Consumidor ABSC-I21..I24): rejeição fail-closed de platformCapabilityRegistry inválido e injeção de registry customizado refletida em buildTrustMonitorView()", () => {
+  // 1. Rejeição fail-closed de injeções inválidas de platformCapabilityRegistry
+  for (const invalidRegistry of [{ fake: true }, "not-a-registry"]) {
+    assert.throws(
+      () => createRuntime({ platformCapabilityRegistry: invalidRegistry }),
+      (err) =>
+        err instanceof PlatformCapabilityError &&
+        err.code === BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
+    );
+  }
+
+  // 2. Injeção de PlatformCapabilityRegistry customizado preserva identidade da instância
+  const customRegistry = new PlatformCapabilityRegistry({ clock: () => 1_700_000_000_000 });
+  customRegistry.register({
+    capability_id: "webext.mv3.scripting.executeScript",
+    browser_name: "chromium",
+    browser_version: "132.0",
+    manifest_version: 3,
+    supported: true,
+    assurance_level: PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
+    limitations: ["Requer evidência de execução em navegador real."],
+    verification_artifact: null,
+  });
+
+  const runtime = createRuntime({ platformCapabilityRegistry: customRegistry });
+  assert.equal(runtime.platformCapabilityRegistry, customRegistry);
+  assert.equal(runtime.listPlatformCapabilities().length, 1);
+
+  // 3. ABSC-I22/I23 no registry customizado: método mock falha fechado
+  assert.throws(
+    () =>
+      customRegistry.promote("webext.mv3.scripting.executeScript", {
+        target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+        verification_artifact: {
+          artifact_sha256: sha256Hex("mock-claim-only"),
+          verification_method: "mock",
+          negative_test_passed: true,
+          runtime_fingerprint: "chromium-132-linux",
+        },
+      }),
+    (err) =>
+      err instanceof PlatformCapabilityError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_EPISTEMIC_PROMOTION_VIOLATION,
+  );
+
+  // 4. ABSC-I24: buildTrustMonitorView() reflete o registry customizado injetado (com e sem HTML)
+  const viewBefore = runtime.buildTrustMonitorView();
+  assert.equal(viewBefore.extension_only_limits_verified, true);
+  assert.equal(viewBefore.locked_limit_count, 6);
+  assert.equal(viewBefore.platform_capabilities.length, 1);
+  assert.equal(
+    viewBefore.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION],
+    1,
+  );
+  assert.equal(viewBefore.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.TESTED], 0);
+  assert.ok(viewBefore.html.includes('<html lang="pt-BR">'));
+
+  // 5. Promoção no registry customizado propaga em tempo real para buildTrustMonitorView({ includeHtml: false })
+  customRegistry.promote("webext.mv3.scripting.executeScript", {
+    target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+    verification_artifact: {
+      artifact_sha256: sha256Hex("chromium-132-real-e2e-negative-pass"),
+      verification_method: "runtime_adversarial_test",
+      negative_test_passed: true,
+      runtime_fingerprint: "chromium-132.0-linux-x64",
+    },
+  });
+
+  const viewAfter = runtime.buildTrustMonitorView({ includeHtml: false });
+  assert.equal(viewAfter.html, null);
+  assert.equal(
+    viewAfter.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION],
+    0,
+  );
+  assert.equal(viewAfter.platform_capability_counts[PLATFORM_ASSURANCE_LEVELS.TESTED], 1);
 });
