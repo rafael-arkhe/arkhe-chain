@@ -1494,6 +1494,298 @@ class SymbolicModelDiscovery:
         )
 
 
+class DifferentiablePhysicsDiscoveryEngine:
+    """Motor stdlib-only de descoberta física diferenciável com atribuição contrafactual (RC-M08).
+
+    Separa crescimento morfológico de motilidade ativa via intervenção contrafactual
+    ``do(size=size_t0)`` (congelamento de tamanho) e bloqueia fail-closed modelos
+    ``PIXEL_ONLY_PREDICTOR`` ou sem intervenção contrafactual explícita.
+    """
+
+    @staticmethod
+    def _validate_mechanistic_contract(
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> tuple[dict[str, float], CounterfactualInterventionProbe]:
+        if not isinstance(model_spec, DifferentiablePhysicsModelSpec):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: model_spec deve ser uma instância de DifferentiablePhysicsModelSpec."
+            )
+        if model_spec.model_class == MODEL_CLASS_PIXEL_ONLY_PREDICTOR:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' classificado como "
+                f"{MODEL_CLASS_PIXEL_ONLY_PREDICTOR} é rejeitado para atribuição mecanística "
+                "ou promoção de hipótese causal devido a ambiguidade de mecanismo em pixels (RC-M08)."
+            )
+        if model_spec.model_class != MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: model_class {model_spec.model_class!r} não suportado para "
+                f"atribuição mecanística; exigido {MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE!r}."
+            )
+        if probe is None:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' sem intervenção contrafactual "
+                "explícita (do(size=const)) não pode emitir atribuição mecanística (RC-M08)."
+            )
+        if not isinstance(probe, CounterfactualInterventionProbe):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: probe deve ser uma instância de CounterfactualInterventionProbe."
+            )
+        if probe.intervention_variable != "size":
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: atribuição crescimento vs. motilidade exige intervenção "
+                f"do(size=const); recebido do({probe.intervention_variable}={probe.frozen_value})."
+            )
+
+        params = model_spec.parameter_map()
+        missing = sorted(REQUIRED_DIFFERENTIABLE_PARAMETERS - set(params.keys()))
+        if missing:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' omitiu parâmetros diferenciáveis "
+                f"obrigatórios: {missing} (RC-M08)."
+            )
+        for req_name in sorted(REQUIRED_DIFFERENTIABLE_PARAMETERS):
+            val = params[req_name]
+            if not math.isfinite(val) or val <= 0.0:
+                raise PixelOnlyMechanismAmbiguityError(
+                    f"FAIL_CLOSED: parâmetro diferenciável '{req_name}' deve ser finito e > 0; "
+                    f"recebido {val!r}."
+                )
+        return params, probe
+
+    @staticmethod
+    def _effective_mobility(
+        mass: float,
+        stiffness: float,
+        size: float,
+        connectivity: float,
+        stiffness_coupling: float,
+        connectivity_coupling: float,
+    ) -> float:
+        """Fator suave e diferenciável de mobilidade mecânica em (mass, stiffness, size, connectivity)."""
+        eff_stiffness = stiffness * stiffness_coupling
+        eff_connectivity = connectivity * connectivity_coupling
+        denom = eff_stiffness * size + mass
+        if denom <= 0.0 or not math.isfinite(denom):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: denominador mecânico não positivo na dinâmica diferenciável."
+            )
+        return (eff_connectivity * eff_stiffness * size) / denom
+
+    @classmethod
+    def _simulate_trajectory(
+        cls,
+        params: Mapping[str, float],
+        *,
+        growth_rate_m_s: float,
+        motility_velocity_m_s: float,
+        stiffness_coupling: float,
+        connectivity_coupling: float,
+        duration_s: float,
+        steps: int,
+        frozen_size_m: float | None = None,
+    ) -> tuple[float, ...]:
+        """Integra deterministicamente a posição da frente/centroide em trajetória livre ou do(size=const)."""
+        dt = duration_s / float(steps)
+        mass = params["mass"]
+        stiffness = params["stiffness"]
+        size_t0 = params["size"]
+        connectivity = params["connectivity"]
+
+        positions: list[float] = [0.0]
+        pos = 0.0
+        for step_idx in range(steps):
+            t_cur = step_idx * dt
+            if frozen_size_m is not None:
+                size_cur = frozen_size_m
+                growth_step = 0.0
+            else:
+                size_cur = size_t0 + growth_rate_m_s * t_cur
+                growth_step = growth_rate_m_s * dt
+            mobility = cls._effective_mobility(
+                mass=mass,
+                stiffness=stiffness,
+                size=size_cur,
+                connectivity=connectivity,
+                stiffness_coupling=stiffness_coupling,
+                connectivity_coupling=connectivity_coupling,
+            )
+            motility_step = motility_velocity_m_s * mobility * dt
+            pos += motility_step + growth_step
+            positions.append(round(pos, 12))
+        return tuple(positions)
+
+    def freeze_size_intervention(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution:
+        """Executa intervenção contrafactual do(size=frozen_value) isolando growth vs. motility."""
+        params, resolved_probe = self._validate_mechanistic_contract(model_spec, probe)
+
+        free_traj = self._simulate_trajectory(
+            params,
+            growth_rate_m_s=float(model_spec.growth_rate_m_s),
+            motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+            stiffness_coupling=float(model_spec.stiffness_coupling),
+            connectivity_coupling=float(model_spec.connectivity_coupling),
+            duration_s=float(resolved_probe.duration_s),
+            steps=resolved_probe.steps,
+            frozen_size_m=None,
+        )
+        frozen_traj = self._simulate_trajectory(
+            params,
+            growth_rate_m_s=float(model_spec.growth_rate_m_s),
+            motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+            stiffness_coupling=float(model_spec.stiffness_coupling),
+            connectivity_coupling=float(model_spec.connectivity_coupling),
+            duration_s=float(resolved_probe.duration_s),
+            steps=resolved_probe.steps,
+            frozen_size_m=float(resolved_probe.frozen_value),
+        )
+
+        total_disp = max(0.0, free_traj[-1] - free_traj[0])
+        motility_disp = max(0.0, frozen_traj[-1] - frozen_traj[0])
+        growth_disp = max(0.0, total_disp - motility_disp)
+
+        if total_disp <= 1e-15:
+            growth_fraction = 0.0
+            motility_fraction = 0.0
+            attributed = "MIXED"
+        else:
+            growth_fraction = min(1.0, max(0.0, growth_disp / total_disp))
+            motility_fraction = min(1.0, max(0.0, motility_disp / total_disp))
+            threshold = float(resolved_probe.dominant_threshold_ratio)
+            if growth_fraction >= threshold:
+                attributed = "GROWTH"
+            elif motility_fraction >= threshold:
+                attributed = "MOTILITY"
+            else:
+                attributed = "MIXED"
+
+        # Sensibilidades diferenciáveis determinísticas por diferença finita central
+        sensitivities: list[tuple[str, float]] = []
+        for pname in ("mass", "stiffness", "size", "connectivity"):
+            base_val = params[pname]
+            eps = min(base_val * 0.1, 1e-6 * max(1.0, abs(base_val)))
+            plus_params = dict(params)
+            minus_params = dict(params)
+            plus_params[pname] = base_val + eps
+            minus_params[pname] = max(1e-12, base_val - eps)
+            delta = plus_params[pname] - minus_params[pname]
+            disp_plus = self._simulate_trajectory(
+                plus_params,
+                growth_rate_m_s=float(model_spec.growth_rate_m_s),
+                motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+                stiffness_coupling=float(model_spec.stiffness_coupling),
+                connectivity_coupling=float(model_spec.connectivity_coupling),
+                duration_s=float(resolved_probe.duration_s),
+                steps=resolved_probe.steps,
+                frozen_size_m=None,
+            )[-1]
+            disp_minus = self._simulate_trajectory(
+                minus_params,
+                growth_rate_m_s=float(model_spec.growth_rate_m_s),
+                motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+                stiffness_coupling=float(model_spec.stiffness_coupling),
+                connectivity_coupling=float(model_spec.connectivity_coupling),
+                duration_s=float(resolved_probe.duration_s),
+                steps=resolved_probe.steps,
+                frozen_size_m=None,
+            )[-1]
+            grad = (disp_plus - disp_minus) / delta
+            sensitivities.append((pname, round(grad, 12)))
+
+        unc_map = model_spec.uncertainty_map()
+        variance = 0.0
+        for pname, grad in sensitivities:
+            sigma_p = unc_map.get(pname, 0.0)
+            variance += (grad * sigma_p) ** 2
+        attribution_uncertainty = math.sqrt(variance) if variance > 0.0 else 0.0
+
+        intervention_expr = (
+            f"do({resolved_probe.intervention_variable}={resolved_probe.frozen_value:g})"
+        )
+        canonical_receipt_body = {
+            "attributed_mechanism": attributed,
+            "attribution_uncertainty_m": round(attribution_uncertainty, 12),
+            "free_trajectory_positions_m": list(free_traj),
+            "frozen_size_trajectory_positions_m": list(frozen_traj),
+            "growth_displacement_m": round(growth_disp, 12),
+            "growth_fraction": round(growth_fraction, 12),
+            "intervention_expression": intervention_expr,
+            "model_class": model_spec.model_class,
+            "model_id": model_spec.model_id,
+            "motility_displacement_m": round(motility_disp, 12),
+            "motility_fraction": round(motility_fraction, 12),
+            "parameter_sensitivities": [[k, v] for k, v in sensitivities],
+            "probe_id": resolved_probe.probe_id,
+            "specimen_type": model_spec.specimen_type,
+            "total_displacement_m": round(total_disp, 12),
+        }
+        receipt_sha256 = _sha256_text(
+            json.dumps(
+                canonical_receipt_body,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
+        return CounterfactualMechanismAttribution(
+            model_id=model_spec.model_id,
+            model_class=model_spec.model_class,
+            specimen_type=model_spec.specimen_type,
+            intervention_expression=intervention_expr,
+            free_trajectory_positions_m=free_traj,
+            frozen_size_trajectory_positions_m=frozen_traj,
+            total_displacement_m=round(total_disp, 12),
+            motility_displacement_m=round(motility_disp, 12),
+            growth_displacement_m=round(growth_disp, 12),
+            growth_fraction=round(growth_fraction, 12),
+            motility_fraction=round(motility_fraction, 12),
+            attributed_mechanism=attributed,
+            parameter_sensitivities=tuple(sensitivities),
+            attribution_uncertainty_m=round(attribution_uncertainty, 12),
+            receipt_sha256=receipt_sha256,
+        )
+
+    def attribute_mechanism(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution:
+        """Atribui mecanismo físico via intervenção contrafactual explícita (fail-closed)."""
+        return self.freeze_size_intervention(model_spec, probe)
+
+    def promote_causal_hypothesis(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+        *,
+        hypothesis_generator: HypothesisGenerator | None = None,
+    ) -> tuple[HypothesisSpec, CounterfactualMechanismAttribution]:
+        """Promove hipótese causal falsificável somente após atribuição contrafactual verificada."""
+        attribution = self.attribute_mechanism(model_spec, probe)
+        spec = HypothesisSpec(
+            hypothesis_id=f"causal-{model_spec.model_id}-{attribution.receipt_sha256[:12]}",
+            statement=(
+                f"Espécime '{model_spec.specimen_type}' sob {attribution.intervention_expression} "
+                f"atribuído ao mecanismo {attribution.attributed_mechanism} "
+                f"(recibo={attribution.receipt_sha256[:16]})"
+            ),
+            variables=("mass", "stiffness", "size", "connectivity", "displacement_m"),
+            falsification_criteria=model_spec.falsification_criteria,
+            predicted_observable="displacement_m",
+            prior_rationale=(
+                f"Atribuição contrafactual diferenciável ({attribution.attributed_mechanism}; "
+                f"growth={attribution.growth_fraction:.3f}, motility={attribution.motility_fraction:.3f})"
+            ),
+        )
+        if hypothesis_generator is not None:
+            hypothesis_generator.register(spec)
+        return spec, attribution
+
+
 # =============================================================================
 # RC-M09: Verified Compilation Engine (RC-I06, RC-I14, RC-I16)
 # =============================================================================
