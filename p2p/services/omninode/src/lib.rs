@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod browser_ws;
 pub mod health;
 pub mod kya_handshake;
 pub mod libp2p_transport;

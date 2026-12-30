@@ -121,6 +121,30 @@ fn self_declared_success_cannot_replace_cryptographic_evidence() {
 }
 
 #[test]
+fn policy_parser_enforces_f01_strict_json() {
+    let (p, c) = support::fixture();
+    let p_json = serde_json::to_string(&p).unwrap();
+    let c_json = serde_json::to_string(&c).unwrap();
+    let valid_policy = serde_json::to_string(&VerifierPolicy::default()).unwrap();
+    for bad_policy in [
+        format!("\u{FEFF}{valid_policy}"),
+        valid_policy.replacen(
+            "\"require_tee\":false",
+            "\"require_tee\":false,\"require_tee\":false",
+            1,
+        ),
+        format!("{valid_policy} {{}}"),
+    ] {
+        let report = verify_under_policy(&p_json, &c_json, None, &bad_policy);
+        assert_eq!(report["decision"], "REJECT");
+        assert!(report["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&"POLICY_INVALID".into()));
+    }
+}
+
+#[test]
 fn policy_rejects_duplicate_json_keys_fail_closed() {
     let (p, c) = support::fixture();
     let policy_json = serde_json::to_string(&VerifierPolicy::default())

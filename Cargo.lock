@@ -850,6 +850,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-normalization",
  "ureq 3.6.0",
 ]
 
@@ -1287,6 +1288,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_jcs",
+ "serde_json",
 ]
 
 [[package]]
@@ -2105,6 +2107,7 @@ dependencies = [
  "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",
+ "arkhe-warden",
  "arkhe-world-model",
  "arkhe-wormgraph",
  "async-trait",
@@ -2682,7 +2685,10 @@ dependencies = [
  "arkhe-safety-transport",
  "arkhe-telemetry",
  "async-trait",
+ "blake3",
  "clap",
+ "ed25519-dalek",
+ "hex",
  "rusqlite",
  "serde",
  "serde_json",

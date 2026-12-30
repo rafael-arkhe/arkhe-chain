@@ -66,3 +66,6 @@ forbidden-dir:vendor/arkhe-ui-0.1.0.tgz
 
 # Audited negative unit test verifying ModelConfig.__setstate__ fails closed on tampered checkpoint via pickle.loads
 unsafe-pickle:cognition/arkhe-main/DeepInfer-main/tests/test_model_digest_boot.py
+
+# Stdlib-only Go module (zero external dependencies; versioned go.sum required by LANG-I06)
+zero-byte:evidence/aaca-evidence-api/go.sum

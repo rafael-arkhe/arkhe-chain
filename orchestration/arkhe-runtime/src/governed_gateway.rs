@@ -25,7 +25,7 @@
 //!   a deployment obligation.
 
 use crate::http_error::{resolve_locale, HttpApiError};
-use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
 use arkhe_core::work::{RequestIdentity, WorkIntent, WorkIntentType};
 use arkhe_core::{CanonicalEncode, Digest32};
 use arkhe_governance::activation::ActivationError;
@@ -40,6 +40,9 @@ use arkhe_kernel::governed_execution::{
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::rbb::mmr::Proof;
+use arkhe_warden::{
+    canonical_grant_id, CheckGrantRequest, GrantCheckDecision, UnixSocketWardenClient, WardenClient,
+};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
@@ -1219,6 +1222,8 @@ pub struct GovernedGatewayState {
     pub effect: Arc<EffectFn>,
     async_effect: Arc<AsyncEffectFn>,
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    pub evidence_reader: Option<Arc<dyn EvidenceReader>>,
+    warden: Option<Arc<dyn WardenClient>>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
 }
@@ -1307,6 +1312,8 @@ impl GovernedGatewayState {
             effect,
             async_effect,
             evidence_mirror: None,
+            evidence_reader: None,
+            warden: None,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
@@ -1370,6 +1377,25 @@ impl GovernedGatewayState {
     pub fn with_evidence_mirror(mut self, mirror: Arc<dyn EvidenceCommitter>) -> Self {
         self.evidence_mirror = Some(mirror);
         self
+    }
+
+    /// Attach an [`EvidenceReader`] to verify that declared causal parents (`context_refs`)
+    /// exist in the evidence store before executing external effects.
+    pub fn with_evidence_reader(mut self, reader: Arc<dyn EvidenceReader>) -> Self {
+        self.evidence_reader = Some(reader);
+        self
+    }
+
+    /// Attach an isolated out-of-process [`WardenClient`] for fail-closed `W1` (`check_grant`)
+    /// enforcement before executing external effects.
+    pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Returns a reference to the configured [`WardenClient`], if any.
+    pub fn warden(&self) -> Option<&Arc<dyn WardenClient>> {
+        self.warden.as_ref()
     }
 
     /// Attach a fail-closed [`MountedCapabilityBroker`] opened via `authenticated_dispatch::open`
@@ -2287,6 +2313,118 @@ async fn governed_execute(
                         activation_proof: None,
                         checkpoint,
                     }),
+                ));
+            }
+        }
+    }
+
+    let causal_context_refs = intent.context_refs.clone();
+
+    // Fail-closed Warden W1 check (`check_grant`) before Phase 1 (`PrepareExecution`),
+    // dispatch reservation, or executing `(state.async_effect)`.
+    let Some(warden) = state.warden() else {
+        return Err(governed_decision_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DENIED",
+            "WARDEN_UNAVAILABLE",
+            "http.error.DISPATCH_BROKER_UNAVAILABLE",
+        )
+        .with_field(
+            "reason",
+            Value::String(
+                "FAIL_CLOSED: arkhe-warden client not configured on GovernedGatewayState".into(),
+            ),
+        ));
+    };
+    let warden_action = format!("{:?}", intent.intent_type);
+    let warden_req = CheckGrantRequest {
+        grant_id: canonical_grant_id(&intent.requested_by, &warden_action, &req.policy_id),
+        principal: intent.requested_by.clone(),
+        action: warden_action,
+        scope: req.policy_id.clone(),
+        now_unix: now,
+    };
+    match warden.check_grant(&warden_req).await {
+        Ok(GrantCheckDecision::Allow { .. }) => {}
+        Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
+            return Err(governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "DENIED",
+                "WARDEN_DENIED",
+                "http.error.CAPABILITY_GATE_DENIED",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}"
+                )),
+            ));
+        }
+        Err(err) => {
+            return Err(governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DENIED",
+                "WARDEN_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!("FAIL_CLOSED: arkhe-warden IPC unavailable: {err}")),
+            ));
+        }
+    }
+
+    // Fail-closed causal proof check before Phase 1 and executing `(state.async_effect)`.
+    if causal_context_refs.is_empty() {
+        return Err(governed_decision_error(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DENIED",
+            "MISSING_CAUSAL_PROOF",
+            "http.error.EVIDENCE_NOT_FOUND",
+        )
+        .with_field(
+            "reason",
+            Value::String(
+                "FAIL_CLOSED: causal proof (non-empty context_refs) is required before executing external effect"
+                    .into(),
+            ),
+        ));
+    }
+    if let Some(reader) = &state.evidence_reader {
+        for parent in &causal_context_refs {
+            let in_reader = reader.get(*parent).await.map_err(|err| {
+                governed_decision_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DENIED",
+                    "EVIDENCE_STORE_UNAVAILABLE",
+                    "http.error.EVIDENCE_STORE_UNAVAILABLE",
+                )
+                .with_field(
+                    "reason",
+                    Value::String(format!(
+                        "FAIL_CLOSED: causal proof store unavailable: {err}"
+                    )),
+                )
+            })?;
+            if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
+                return Err(governed_decision_error(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "DENIED",
+                    "MISSING_CAUSAL_PROOF",
+                    "http.error.EVIDENCE_NOT_FOUND",
+                )
+                .with_field(
+                    "reason",
+                    Value::String(format!(
+                        "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
+                        parent.to_hex()
+                    )),
                 ));
             }
         }
@@ -3291,6 +3429,23 @@ pub fn build_mounted_router_with_options(
 
     if let Some(mirror) = evidence_mirror {
         state = state.with_evidence_mirror(mirror);
+    }
+
+    if let Some(warden_socket) = std::env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        let timeout_ms = std::env::var(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
+        state = state.with_warden(Arc::new(UnixSocketWardenClient::new(
+            warden_socket,
+            Duration::from_millis(timeout_ms),
+        )));
     }
 
     let state = Arc::new(state);

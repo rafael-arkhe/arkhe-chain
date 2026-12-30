@@ -103,8 +103,14 @@ def verify_gate_decision_lease(
     """
     if not isinstance(lease, Mapping):
         raise AuthorityVerificationError("GateDecisionLease ausente ou malformado")
-    if not is_strict_hex(pinned_sidecar_pubkey_hex, 64):
+    if not isinstance(pinned_sidecar_pubkey_hex, str) or not is_strict_hex(
+        pinned_sidecar_pubkey_hex, expected_len=64
+    ):
         raise AuthorityVerificationError("pinned_sidecar_pubkey_hex inválido (requer 64 hex chars)")
+
+    sig_hex = lease.get("signature_hex")
+    if not isinstance(sig_hex, str) or not is_strict_hex(sig_hex, expected_len=128):
+        raise AuthorityVerificationError("signature_hex ausente ou malformado")
 
     now = int(time.time()) if now_unix is None else int(now_unix)
 
@@ -151,10 +157,6 @@ def verify_gate_decision_lease(
         raise AuthorityVerificationError(
             f"GateDecisionLease expirado em {expires_at} (agora={now})"
         )
-
-    sig_hex = lease.get("signature_hex")
-    if not isinstance(sig_hex, str) or not is_strict_hex(sig_hex, 128):
-        raise AuthorityVerificationError("signature_hex ausente ou malformado")
 
     payload = {
         "action": decision.get("action"),
@@ -348,6 +350,7 @@ class ConstitutionalEnforcementMode(str, Enum):
 
     STRICT = "strict"
     TEST_ONLY_PERMISSIVE = "test_only_permissive"
+
 
 _FORBIDDEN_SCOPE_TOKENS: tuple[str, ...] = (
     "gate",
@@ -1529,9 +1532,7 @@ class MetacognitiveGate:
             if require_evaluator_receipt is None
             else require_evaluator_receipt
         )
-        require_authority_stage = (
-            profile is GateProfile.PRODUCTION or resolved_client is not None
-        )
+        require_authority_stage = profile is GateProfile.PRODUCTION or resolved_client is not None
         stage_list: list[VerificationStage] = [
             StructuralMetricsStage(),
             ScopeAndLineageStage(),
@@ -2329,8 +2330,8 @@ class MetacognitiveGate:
             resolved_declared_effect: str | None = None
             for stage in self._stages:
                 if stage.name == "RustAuthorityLeaseStage" and not constitutional_checked:
-                    resolved_phi_c, resolved_declared_effect = (
-                        self._resolve_constitutional_signals(proposal)
+                    resolved_phi_c, resolved_declared_effect = self._resolve_constitutional_signals(
+                        proposal
                     )
                     const_rejection = self._verify_strict_constitutional_boundary(
                         proposal, ctx, resolved_phi_c, resolved_declared_effect
@@ -2352,8 +2353,8 @@ class MetacognitiveGate:
                     )
 
             if not constitutional_checked:
-                resolved_phi_c, resolved_declared_effect = (
-                    self._resolve_constitutional_signals(proposal)
+                resolved_phi_c, resolved_declared_effect = self._resolve_constitutional_signals(
+                    proposal
                 )
                 const_rejection = self._verify_strict_constitutional_boundary(
                     proposal, ctx, resolved_phi_c, resolved_declared_effect
@@ -2363,8 +2364,7 @@ class MetacognitiveGate:
 
             # Delega validação canônica MG-1..MG-7, Φ_C Gap-1, Camada 0 e commit de linhagem ao núcleo Rust (PyO3).
             if (
-                self._policy.constitutional_enforcement_mode
-                is ConstitutionalEnforcementMode.STRICT
+                self._policy.constitutional_enforcement_mode is ConstitutionalEnforcementMode.STRICT
                 and hasattr(self._rust_core, "evaluate_proposal_constitutional")
                 and isinstance(resolved_declared_effect, str)
             ):

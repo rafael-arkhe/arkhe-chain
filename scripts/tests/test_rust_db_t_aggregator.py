@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import check_workflow_permissions as cwp  # noqa: E402
 import rust_db_t_aggregator as agg  # noqa: E402
+
+_AGGREGATOR_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*|\s--\s+)(?:[^\s;&|]*\b)?python3?\s+scripts/rust_db_t_aggregator\.py(?P<args>[^;&|\n]*)"
+)
+_NON_EXEC_AGGREGATOR_FLAG_RE = re.compile(r"(?:^|\s)(?:--validate-only|--help|-h)(?:\s|$)")
 
 MAPPED_FILES: tuple[str, ...] = (
     "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
@@ -109,6 +116,56 @@ def _stub_cargo_runner(
         )
 
     return _run
+
+
+def _is_continue_on_error_enabled(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "false"}
+    return bool(value)
+
+
+def _find_real_aggregator_ci_invocations(workflows_dir: Path) -> list[tuple[str, str, str]]:
+    """Retorna `(workflow_name, job_id, command)` para execuções reais fail-closed do agregador no CI."""
+    if not workflows_dir.is_dir():
+        return []
+    workflow_paths = sorted(list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml")))
+    matches: list[tuple[str, str, str]] = []
+    for wf_path in workflow_paths:
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            continue
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
+        for job_id, job_def in jobs.items():
+            if not isinstance(job_def, dict):
+                continue
+            if _is_continue_on_error_enabled(job_def.get("continue-on-error", False)):
+                continue
+            steps = job_def.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                if _is_continue_on_error_enabled(step.get("continue-on-error", False)):
+                    continue
+                run_script = step.get("run")
+                if not isinstance(run_script, str) or "rust_db_t_aggregator.py" not in run_script:
+                    continue
+                joined_script = re.sub(r"\\\n\s*", " ", run_script)
+                for raw_line in joined_script.splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    for cmd_match in _AGGREGATOR_CMD_RE.finditer(line):
+                        args_tail = cmd_match.group("args")
+                        if _NON_EXEC_AGGREGATOR_FLAG_RE.search(args_tail):
+                            continue
+                        matches.append((wf_path.name, str(job_id), cmd_match.group(0).strip()))
+    return matches
 
 
 class RustDbTAggregatorTests(unittest.TestCase):
@@ -992,6 +1049,47 @@ class RustDbTAggregatorTests(unittest.TestCase):
                         for v in violations
                     )
                 )
+
+    def test_ci_workflow_executes_rust_db_t_aggregator_without_validate_only(self) -> None:
+        """Teste consumidor fail-closed: exige execução real (sem --validate-only) em .github/workflows/."""
+        # Validação negativa: workflows apenas com --validate-only, --help, comentário ou continue-on-error
+        # não satisfazem o contrato de execução real.
+        with tempfile.TemporaryDirectory() as td:
+            wf_dir = Path(td)
+            (wf_dir / "validate-only.yml").write_text(
+                (
+                    "name: validate-only\n"
+                    "on: [pull_request]\n"
+                    "jobs:\n"
+                    "  meta:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python3 scripts/rust_db_t_aggregator.py --validate-only\n"
+                    "      - run: python3 scripts/rust_db_t_aggregator.py --help\n"
+                    "      - run: |\n"
+                    "          # python3 scripts/rust_db_t_aggregator.py --output target/db-t-report.json\n"
+                    "          python3 scripts/rust_db_t_aggregator.py \\\n"
+                    "            --validate-only\n"
+                    "      - continue-on-error: true\n"
+                    "        run: python3 scripts/rust_db_t_aggregator.py --output target/db-t-report.json\n"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _find_real_aggregator_ci_invocations(wf_dir),
+                [],
+                msg="Detector não deve aceitar --validate-only, --help, comentário ou continue-on-error: true.",
+            )
+
+        invocations = _find_real_aggregator_ci_invocations(ROOT / ".github" / "workflows")
+        self.assertTrue(
+            invocations,
+            msg=(
+                "FAIL_CLOSED: nenhum workflow em .github/workflows/ executa "
+                "`scripts/rust_db_t_aggregator.py` em modo real (sem `--validate-only`) "
+                "e sem `continue-on-error: true`."
+            ),
+        )
 
 
 if __name__ == "__main__":
