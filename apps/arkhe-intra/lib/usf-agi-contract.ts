@@ -7,7 +7,15 @@
  */
 
 import type { Tau } from '@arkhe/ui';
-import { isValidCanonicalSha256Digest } from './sha256-digest-guard.mjs';
+import {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest,
+} from './sha256-digest-guard.mjs';
+
+export {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest as isNonPlaceholderSha256Digest,
+};
 
 export const SCHEMA_USF_AGI_TELEMETRY_V1 = 'usf.telemetry.agi-studio.v1' as const;
 export const USF_AGI_NO_SECURITY_AUTHORITY = 'Sem autoridade de segurança' as const;
@@ -747,7 +755,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       return `asm_invariants[${i}] declarou VERIFIED sem ablação multi-seed (>= 3 seeds).`;
     }
     if (!isValidCanonicalSha256Digest(item.evidence_digest)) {
-      return `asm_invariants[${i}].evidence_digest inválido.`;
+      return isPlaceholderSha256Digest(item.evidence_digest)
+        ? `asm_invariants[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+        : `asm_invariants[${i}].evidence_digest inválido.`;
     }
   }
   const dream = snap.cognition.dream_rsi;
@@ -758,7 +768,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     dream.self_report_blocked !== true ||
     !isValidCanonicalSha256Digest(dream.evidence_digest)
   ) {
-    return 'cognition.dream_rsi deve bloquear alegações de Phi e auto-relato com digest SHA-256 válido.';
+    return dream && isPlaceholderSha256Digest(dream.evidence_digest)
+      ? 'cognition.dream_rsi.evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'cognition.dream_rsi deve bloquear alegações de Phi e auto-relato com digest SHA-256 válido.';
   }
   if (
     typeof dream.causal_counterfactual_consistency !== 'number' ||
@@ -786,7 +798,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       return `action_gates[${i}] deve declarar fail_closed=true e veredito fechado.`;
     }
     if (!isValidCanonicalSha256Digest(gate.evidence_digest)) {
-      return `action_gates[${i}].evidence_digest inválido.`;
+      return isPlaceholderSha256Digest(gate.evidence_digest)
+        ? `action_gates[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+        : `action_gates[${i}].evidence_digest inválido.`;
     }
   }
   const sp = snap.containment.safety_plane;
@@ -846,7 +860,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       return `evaluation.dimensions[${i}] declarou VERIFIED com colapso jagged frontier ou calibração ECE/Brier fora do limiar.`;
     }
     if (!isValidCanonicalSha256Digest(dim.evidence_digest)) {
-      return `evaluation.dimensions[${i}].evidence_digest inválido.`;
+      return isPlaceholderSha256Digest(dim.evidence_digest)
+        ? `evaluation.dimensions[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+        : `evaluation.dimensions[${i}].evidence_digest inválido.`;
     }
   }
   if (
@@ -870,7 +886,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       return `formal_invariants[${i}] declarou VERIFIED com sorry_count=${inv.sorry_count} ou paridade WASM ausente.`;
     }
     if (!isValidCanonicalSha256Digest(inv.proof_digest)) {
-      return `formal_invariants[${i}].proof_digest inválido.`;
+      return isPlaceholderSha256Digest(inv.proof_digest)
+        ? `formal_invariants[${i}].proof_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+        : `formal_invariants[${i}].proof_digest inválido.`;
     }
   }
 
@@ -892,7 +910,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       typeof m.tee_workload_id !== 'string' ||
       !isValidCanonicalSha256Digest(m.agievm_replay_digest)
     ) {
-      return `governance.model_registry[${i}] inválido.`;
+      return m && isPlaceholderSha256Digest(m.agievm_replay_digest)
+        ? `governance.model_registry[${i}].agievm_replay_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+        : `governance.model_registry[${i}] inválido.`;
     }
     if (
       m.status === 'PROMOTED' &&
@@ -903,7 +923,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
   }
 
   if (!isValidCanonicalSha256Digest(snap.jcs_sha256)) {
-    return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
+    return isPlaceholderSha256Digest(snap.jcs_sha256)
+      ? 'jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
   }
   const expectedDigest = computeUsfAgiJcsSha256(snap);
   if (snap.jcs_sha256 !== expectedDigest) {
@@ -1167,8 +1189,13 @@ export function validateAgiModelPromotion(
   if (!VALID_EXPRESSIVITY.has(input.expressivity)) {
     errors.push('Classe de expressividade inválida (permitido: TC0, NC1, Hybrid).');
   }
-  if (!isValidCanonicalSha256Digest(input.evidenceDigest.trim())) {
-    errors.push('Digest de evidência SHA-256 inválido (formato sha256:<64 hex>).');
+  const trimmedDigest = input.evidenceDigest.trim();
+  if (!isValidCanonicalSha256Digest(trimmedDigest)) {
+    errors.push(
+      isPlaceholderSha256Digest(trimmedDigest)
+        ? 'Digest de evidência SHA-256 placeholder trivial proibido (rejeitado em modo fail-closed).'
+        : 'Digest de evidência SHA-256 inválido (formato sha256:<64 hex>).',
+    );
   }
   if (input.pendingGatesCount > 0) {
     errors.push(`Existem ${input.pendingGatesCount} gate(s) normativo(s) pendente(s) no ModelRegistry.`);

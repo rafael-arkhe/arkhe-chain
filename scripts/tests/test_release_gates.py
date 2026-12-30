@@ -579,150 +579,157 @@ class ReleaseGatesTests(unittest.TestCase):
                 msg=dup_errors,
             )
 
-    def test_verify_release_workflow_enforces_pre_push_trivy_image_gate(self) -> None:
-        workflow_path = ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL
-        workflow_text = workflow_path.read_text(encoding="utf-8")
-        expected_trivy_uses = "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25"
-
-        try:
+    def _parse_docker_image_steps(
+        self, workflow_text: str, *, use_pyyaml: bool
+    ) -> list[dict[str, object]]:
+        if use_pyyaml:
             import yaml  # type: ignore[import-untyped]
-        except ModuleNotFoundError:
-            yaml = None
 
-        if yaml is not None:
             parsed = yaml.safe_load(workflow_text)
-            jobs = parsed.get("jobs", {})
-            docker_job = jobs.get("docker-image", {})
+            self.assertIsInstance(parsed, dict)
+            docker_job = parsed.get("jobs", {}).get("docker-image", {})
             steps = docker_job.get("steps", [])
-            sign_job = jobs.get("sign-and-attest-release", {})
-            raw_sign_needs = sign_job.get("needs", [])
-            sign_needs = (
-                [raw_sign_needs] if isinstance(raw_sign_needs, str) else list(raw_sign_needs)
-            )
-        else:
-            # Fallback stdlib determinístico para runners `python -m unittest` sem PyYAML.
-            job_match = re.search(
-                r"^  docker-image:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
-                workflow_text,
-                flags=re.MULTILINE,
-            )
-            self.assertIsNotNone(
-                job_match, msg="Job docker-image ausente em arkhe-verify-release.yml"
-            )
-            assert job_match is not None
-            body = job_match.group("body")
-            steps_match = re.search(
-                r"^    steps:\n(?P<steps>(?:^(?:      .*|\s*)\n)*)",
-                body,
-                flags=re.MULTILINE,
-            )
-            self.assertIsNotNone(steps_match, msg="Bloco steps ausente em jobs.docker-image")
-            assert steps_match is not None
-            steps = []
-            current: dict[str, object] | None = None
-            in_with = False
-            in_run = False
-            for raw_line in steps_match.group("steps").splitlines():
-                if raw_line.startswith("      - "):
-                    if current is not None:
-                        steps.append(current)
-                    current = {}
-                    in_with = False
+            self.assertIsInstance(steps, list)
+            return steps
+
+        # Fallback stdlib determinístico para runners `python -m unittest` sem PyYAML.
+        job_match = re.search(
+            r"^  docker-image:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
+            workflow_text,
+            flags=re.MULTILINE,
+        )
+        self.assertIsNotNone(job_match, msg="Job docker-image ausente em arkhe-verify-release.yml")
+        assert job_match is not None
+        body = job_match.group("body")
+        steps_match = re.search(
+            r"^    steps:\n(?P<steps>(?:^(?:      .*|\s*)\n)*)",
+            body,
+            flags=re.MULTILINE,
+        )
+        self.assertIsNotNone(steps_match, msg="Bloco steps ausente em jobs.docker-image")
+        assert steps_match is not None
+        steps: list[dict[str, object]] = []
+        current: dict[str, object] | None = None
+        in_with = False
+        in_run = False
+        for raw_line in steps_match.group("steps").splitlines():
+            if raw_line.startswith("      - "):
+                if current is not None:
+                    steps.append(current)
+                current = {}
+                in_with = False
+                in_run = False
+                entry = raw_line[len("      - ") :].strip()
+                if ":" in entry:
+                    k, v = entry.split(":", 1)
+                    val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                    val: object = (
+                        True if val_raw == "true" else False if val_raw == "false" else val_raw
+                    )
+                    current[k.strip()] = val
+            elif (
+                current is not None
+                and raw_line.startswith("        ")
+                and not raw_line.startswith("          ")
+            ):
+                entry = raw_line.strip()
+                if entry == "with:":
+                    in_with = True
                     in_run = False
-                    entry = raw_line[len("      - ") :].strip()
-                    if ":" in entry:
-                        k, v = entry.split(":", 1)
-                        val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
-                        val: object = (
-                            True if val_raw == "true" else False if val_raw == "false" else val_raw
-                        )
-                        current[k.strip()] = val
-                elif (
-                    current is not None
-                    and raw_line.startswith("        ")
-                    and not raw_line.startswith("          ")
-                ):
-                    entry = raw_line.strip()
-                    if entry == "with:":
-                        in_with = True
+                    current["with"] = {}
+                elif ":" in entry and not entry.startswith("#"):
+                    in_with = False
+                    k, v = entry.split(":", 1)
+                    key = k.strip()
+                    val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                    if key == "run" and val_raw in {"|", ">", "|-", ">-"}:
+                        in_run = True
+                        current["run"] = ""
+                    else:
                         in_run = False
-                        current["with"] = {}
-                    elif ":" in entry and not entry.startswith("#"):
-                        in_with = False
-                        k, v = entry.split(":", 1)
-                        key = k.strip()
-                        val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
-                        if key == "run" and val_raw in {"|", ">", "|-", ">-"}:
-                            in_run = True
-                            current["run"] = ""
-                        else:
-                            in_run = False
-                            val = (
-                                True
-                                if val_raw == "true"
-                                else False
-                                if val_raw == "false"
-                                else val_raw
-                            )
-                            current[key] = val
-                elif current is not None and in_with and raw_line.startswith("          "):
-                    entry = raw_line.strip()
-                    if ":" in entry and not entry.startswith("#"):
-                        k, v = entry.split(":", 1)
-                        val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
                         val = (
                             True if val_raw == "true" else False if val_raw == "false" else val_raw
                         )
-                        with_map = current.setdefault("with", {})
-                        assert isinstance(with_map, dict)
-                        with_map[k.strip()] = val
-                elif current is not None and in_run and raw_line.startswith("          "):
-                    existing_run = str(current.get("run", ""))
-                    current["run"] = (
-                        f"{existing_run}\n{raw_line[10:]}" if existing_run else raw_line[10:]
-                    )
-            if current is not None:
-                steps.append(current)
+                        current[key] = val
+            elif current is not None and in_with and raw_line.startswith("          "):
+                entry = raw_line.strip()
+                if ":" in entry and not entry.startswith("#"):
+                    k, v = entry.split(":", 1)
+                    val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                    val = True if val_raw == "true" else False if val_raw == "false" else val_raw
+                    with_map = current.setdefault("with", {})
+                    assert isinstance(with_map, dict)
+                    with_map[k.strip()] = val
+            elif current is not None and in_run and raw_line.startswith("          "):
+                existing_run = str(current.get("run", ""))
+                current["run"] = (
+                    f"{existing_run}\n{raw_line[10:]}" if existing_run else raw_line[10:]
+                )
+        if current is not None:
+            steps.append(current)
+        return steps
 
-            sign_match = re.search(
-                r"^  sign-and-attest-release:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
-                workflow_text,
+    def _parse_sign_and_attest_release_needs(
+        self, workflow_text: str, *, use_pyyaml: bool
+    ) -> list[str]:
+        if use_pyyaml:
+            import yaml  # type: ignore[import-untyped]
+
+            parsed = yaml.safe_load(workflow_text)
+            self.assertIsInstance(parsed, dict)
+            sign_job = parsed.get("jobs", {}).get("sign-and-attest-release", {})
+            raw_sign_needs = sign_job.get("needs", [])
+            return [raw_sign_needs] if isinstance(raw_sign_needs, str) else list(raw_sign_needs)
+
+        sign_match = re.search(
+            r"^  sign-and-attest-release:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
+            workflow_text,
+            flags=re.MULTILINE,
+        )
+        sign_needs: list[str] = []
+        if sign_match is not None:
+            sign_body = sign_match.group("body")
+            inline_needs = re.search(
+                r"^    needs:\s*\[(?P<items>[^\]]*)\]",
+                sign_body,
                 flags=re.MULTILINE,
             )
-            sign_needs = []
-            if sign_match is not None:
-                sign_body = sign_match.group("body")
-                inline_needs = re.search(
-                    r"^    needs:\s*\[(?P<items>[^\]]*)\]",
+            if inline_needs is not None:
+                sign_needs = [
+                    item.strip().strip("'\"")
+                    for item in inline_needs.group("items").split(",")
+                    if item.strip()
+                ]
+            else:
+                scalar_needs = re.search(
+                    r"^    needs:\s*(?P<item>[^\s#]+)",
                     sign_body,
                     flags=re.MULTILINE,
                 )
-                if inline_needs is not None:
-                    sign_needs = [
-                        item.strip().strip("'\"")
-                        for item in inline_needs.group("items").split(",")
-                        if item.strip()
-                    ]
+                if scalar_needs is not None:
+                    sign_needs = [scalar_needs.group("item").strip().strip("'\"")]
                 else:
-                    scalar_needs = re.search(
-                        r"^    needs:\s*(?P<item>[^\s#]+)",
+                    block_needs = re.search(
+                        r"^    needs:\s*\n(?P<items>(?:^      -\s+.*\n)+)",
                         sign_body,
                         flags=re.MULTILINE,
                     )
-                    if scalar_needs is not None:
-                        sign_needs = [scalar_needs.group("item").strip().strip("'\"")]
-                    else:
-                        block_needs = re.search(
-                            r"^    needs:\s*\n(?P<items>(?:^      -\s+.*\n)+)",
-                            sign_body,
-                            flags=re.MULTILINE,
-                        )
-                        if block_needs is not None:
-                            sign_needs = [
-                                line.strip()[2:].strip().strip("'\"")
-                                for line in block_needs.group("items").splitlines()
-                                if line.strip().startswith("- ")
-                            ]
+                    if block_needs is not None:
+                        sign_needs = [
+                            line.strip()[2:].strip().strip("'\"")
+                            for line in block_needs.group("items").splitlines()
+                            if line.strip().startswith("- ")
+                        ]
+        return sign_needs
+
+    def _assert_verify_release_workflow_enforces_pre_push_trivy_image_gate(
+        self, *, use_pyyaml: bool
+    ) -> None:
+        workflow_path = ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        expected_trivy_uses = "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25"
+        steps = self._parse_docker_image_steps(workflow_text, use_pyyaml=use_pyyaml)
+        sign_needs = self._parse_sign_and_attest_release_needs(workflow_text, use_pyyaml=use_pyyaml)
 
         build_idx = next(
             (
@@ -845,6 +852,21 @@ class ReleaseGatesTests(unittest.TestCase):
             sign_needs,
             msg="sign-and-attest-release deve depender de docker-image para bloquear assinatura Cosign sem Trivy.",
         )
+
+    def test_verify_release_workflow_enforces_pre_push_trivy_image_gate(self) -> None:
+        try:
+            import yaml  # type: ignore[import-untyped]  # noqa: F401
+        except ModuleNotFoundError:
+            has_pyyaml = False
+        else:
+            has_pyyaml = True
+
+        parsers = (False, True) if has_pyyaml else (False,)
+        for use_pyyaml in parsers:
+            with self.subTest(parser="pyyaml" if use_pyyaml else "stdlib"):
+                self._assert_verify_release_workflow_enforces_pre_push_trivy_image_gate(
+                    use_pyyaml=use_pyyaml
+                )
 
     def test_provenance_mcp_dockerfile_uses_distroless_nonroot(self) -> None:
         dockerfile_path = ROOT / "packaging/core/deploy/Dockerfile"

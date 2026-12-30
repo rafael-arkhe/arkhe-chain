@@ -501,6 +501,33 @@ def test_acal_ablation_blocks_unicode_and_spaced_phenomenal_claims() -> None:
     assert benign_verdict.passed is True
 
 
+@pytest.mark.parametrize(
+    ("xs", "ys"),
+    [
+        ([float("nan"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("nan"), 0.3]),
+        ([float("inf"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("inf"), 0.3]),
+        ([float("-inf"), 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [float("-inf"), 0.3]),
+        ([True, 0.8], [0.2, 0.3]),
+        ([False, 0.8], [0.2, 0.3]),
+        ([0.8, 0.9], [True, 0.3]),
+        ([0.8, 0.9], [False, 0.3]),
+        ([float("nan")], [0.2, 0.3]),
+        ([True], [0.2, 0.3]),
+        ([1e308, -1e308], [0.2, 0.3]),
+        ([0.8, 0.9], [1e308, -1e308]),
+    ],
+)
+def test_compute_welch_t_test_rejects_nan_inf_bool_and_overflow(
+    xs: list[object], ys: list[object]
+) -> None:
+    """Controle adversarial: NaN/±Inf/bool/overflow em compute_welch_t_test falham fechado sem forjar p_value=0.0."""
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test(xs, ys)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
 def test_compute_welch_t_test_rejects_non_finite_and_bool_fail_closed(
     bad_value: float | bool,

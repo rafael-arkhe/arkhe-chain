@@ -19,7 +19,14 @@ import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
-import { isValidCanonicalSha256Digest } from './sha256-digest-guard.mjs';
+import {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest,
+} from './sha256-digest-guard.mjs';
+export {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest as isNonPlaceholderSha256Digest,
+};
 import { evaluateUsfAgiTelemetryJson, parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 const execute = promisify(execFile);
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -735,7 +742,9 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
       return `ac_gates[${i}].verdict inválido para '${spec.id}'.`;
     }
     if (!isValidCanonicalSha256Digest(entry.evidence_digest)) {
-      return `ac_gates[${i}].evidence_digest inválido para '${spec.id}'.`;
+      return isPlaceholderSha256Digest(entry.evidence_digest)
+        ? `ac_gates[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido para '${spec.id}'.`
+        : `ac_gates[${i}].evidence_digest inválido para '${spec.id}'.`;
     }
     if (typeof entry.summary_pt_br !== 'string' || !entry.summary_pt_br.trim()) {
       return `ac_gates[${i}].summary_pt_br não pode ser vazio para '${spec.id}'.`;
@@ -760,7 +769,9 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
       return `labs[${i}].verdict inválido para '${expectedId}'.`;
     }
     if (!isValidCanonicalSha256Digest(lab.probe_digest)) {
-      return `labs[${i}].probe_digest inválido para '${expectedId}'.`;
+      return isPlaceholderSha256Digest(lab.probe_digest)
+        ? `labs[${i}].probe_digest rejeitado: digest SHA-256 placeholder trivial proibido para '${expectedId}'.`
+        : `labs[${i}].probe_digest inválido para '${expectedId}'.`;
     }
     if (typeof lab.summary_pt_br !== 'string' || !lab.summary_pt_br.trim()) {
       return `labs[${i}].summary_pt_br não pode ser vazio para '${expectedId}'.`;
@@ -779,7 +790,9 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
   }
 
   if (!isValidCanonicalSha256Digest(snapshot.jcs_sha256)) {
-    return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
+    return isPlaceholderSha256Digest(snapshot.jcs_sha256)
+      ? 'jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
   }
   const expectedDigest = computeUsfAcMatrixJcsSha256(snapshot);
   if (snapshot.jcs_sha256 !== expectedDigest) {

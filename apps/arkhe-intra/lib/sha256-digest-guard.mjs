@@ -10,18 +10,18 @@
 export const CANONICAL_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 /** @type {RegExp} */
-const PLACEHOLDER_SHA256_DIGEST_RE = /^sha256:([0-9a-f])\1{63}$/;
+const PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
 
 /**
- * Indica se `value` corresponde a um digest SHA-256 placeholder uniforme
- * (64 dígitos hexadecimais minúsculos idênticos após o prefixo `sha256:`).
+ * Indica se `value` corresponde a um digest SHA-256 placeholder trivial uniforme
+ * (64 dígitos hexadecimais idênticos, com ou sem prefixo `sha256:`, ex.:
+ * `0000...`, `aaaa...`, `ffff...`), em paridade com `isPlaceholderSha256Hex()`.
  *
  * @param {unknown} value
  * @returns {boolean}
  */
 export function isPlaceholderSha256Digest(value) {
-  if (typeof value !== 'string') return false;
-  return PLACEHOLDER_SHA256_DIGEST_RE.test(value);
+  return typeof value === 'string' && PLACEHOLDER_SHA256_DIGEST_RE.test(value.trim());
 }
 
 /**

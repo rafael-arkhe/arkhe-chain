@@ -680,6 +680,189 @@ def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts() -> None:
     )
 
 
+def _collect_local_python_module_names(repo_root: Path) -> set[str]:
+    """Coleta nomes de módulos/pacotes Python locais do repositório aceitos em `scripts/tests`."""
+    names: set[str] = {"scripts", "tests", "packaging", "tools", "cognition", "python"}
+    local_dirs = (
+        repo_root / "scripts",
+        repo_root / "scripts" / "tests",
+        repo_root / "tools" / "scripts",
+        repo_root / "eval" / "verifiers",
+        repo_root / "ops" / "multicloud" / "scripts",
+        repo_root / "formal" / "proof" / "detinfer",
+        repo_root / "cognition" / "arkhe-runtime",
+        repo_root / "packaging" / "core" / "scripts",
+        repo_root / "packaging" / "core" / "deploy" / "cloud",
+    )
+    for directory in local_dirs:
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.suffix == ".py":
+                names.add(entry.stem)
+            elif entry.is_dir() and not entry.name.startswith(".") and entry.name != "__pycache__":
+                names.add(entry.name)
+    return names
+
+
+def test_scripts_tests_ast_stdlib_imports_and_no_duplicate_methods() -> None:
+    """Guarda AST fail-closed: bloqueia imports third-party top-level e métodos duplicados em `scripts/tests`."""
+    tests_dir = REPO_ROOT / "scripts" / "tests"
+    test_files = sorted(tests_dir.glob("test_*.py"))
+    assert test_files, f"Nenhum arquivo de teste encontrado em {tests_dir}"
+
+    local_modules = _collect_local_python_module_names(REPO_ROOT)
+    allowed_roots = set(sys.stdlib_module_names) | local_modules
+    violations: list[str] = []
+
+    for path in test_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        seen_top_funcs: dict[str, int] = {}
+
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root not in allowed_roots:
+                        violations.append(
+                            f"{path.name}:{node.lineno}: import third-party top-level proibido ({root!r})"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module:
+                    root = node.module.split(".")[0]
+                    if root not in allowed_roots:
+                        violations.append(
+                            f"{path.name}:{node.lineno}: import third-party top-level proibido ({root!r})"
+                        )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in seen_top_funcs:
+                    violations.append(
+                        f"{path.name}:{node.lineno}: função top-level duplicada {node.name!r} "
+                        f"(primeira definição na linha {seen_top_funcs[node.name]})"
+                    )
+                else:
+                    seen_top_funcs[node.name] = node.lineno
+            elif isinstance(node, ast.ClassDef):
+                seen_methods: dict[str, int] = {}
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if item.name in seen_methods:
+                            violations.append(
+                                f"{path.name}:{item.lineno}: método duplicado "
+                                f"{node.name}.{item.name} (primeira definição na linha {seen_methods[item.name]})"
+                            )
+                        else:
+                            seen_methods[item.name] = item.lineno
+
+    assert not violations, "Violações de contrato AST em `scripts/tests/test_*.py`:\n" + "\n".join(
+        violations
+    )
+
+
+def test_release_gate_workflows_pin_pyyaml_with_hashes() -> None:
+    """Exige `pyyaml` pinado com `--require-hashes` e SHA-256 de `uv.lock` nos workflows de release gates."""
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    pyyaml_pkg = next(
+        (pkg for pkg in uv_lock.get("package", []) if pkg.get("name") == "pyyaml"),
+        None,
+    )
+    assert pyyaml_pkg is not None, "Pacote `pyyaml` ausente em `uv.lock`"
+    expected_version = str(pyyaml_pkg["version"])
+    expected_wheel_hash = next(
+        (
+            str(w["hash"])
+            for w in pyyaml_pkg.get("wheels", [])
+            if "cp312" in str(w.get("url", ""))
+            and "manylinux" in str(w.get("url", ""))
+            and "x86_64" in str(w.get("url", ""))
+        ),
+        "",
+    )
+    assert expected_wheel_hash.startswith("sha256:"), (
+        f"Hash cp312 manylinux x86_64 ausente para pyyaml=={expected_version} em uv.lock"
+    )
+
+    required_tokens = (
+        "--require-hashes",
+        "--no-deps",
+        f"pyyaml=={expected_version}",
+        f"--hash={expected_wheel_hash}",
+    )
+    for rel_path in (
+        ".github/workflows/gate0-report-verify.yml",
+        ".github/workflows/monorepo-ci.yml",
+    ):
+        workflow_path = REPO_ROOT / rel_path
+        assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
+        content = workflow_path.read_text(encoding="utf-8")
+        missing = [token for token in required_tokens if token not in content]
+        assert not missing, (
+            f"{rel_path} deve instalar `pyyaml=={expected_version}` pinado com hash de `uv.lock`; "
+            f"tokens ausentes: {missing}"
+        )
+
+
+def test_release_gates_trivy_test_supports_dual_yaml_and_stdlib_paths() -> None:
+    """Valida parametrização dual (stdlib sem `yaml` e PyYAML quando disponível) em `test_release_gates.py`."""
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    # 1. Caminho stdlib puro (bloqueando explicitamente `yaml` em sys.modules)
+    stdlib_probe = (
+        "import sys, unittest\n"
+        "sys.modules['yaml'] = None\n"
+        "from scripts.tests.test_release_gates import ReleaseGatesTests\n"
+        "case = ReleaseGatesTests('test_verify_release_workflow_enforces_pre_push_trivy_image_gate')\n"
+        "assert hasattr(case, '_assert_verify_release_workflow_enforces_pre_push_trivy_image_gate'), (\n"
+        "    'ReleaseGatesTests deve expor helper parametrizado por use_pyyaml'\n"
+        ")\n"
+        "case._assert_verify_release_workflow_enforces_pre_push_trivy_image_gate(use_pyyaml=False)\n"
+        "result = unittest.TestResult()\n"
+        "case.run(result)\n"
+        "assert result.wasSuccessful(), f'failures={result.failures} errors={result.errors}'\n"
+    )
+    proc_stdlib = subprocess.run(
+        [sys.executable, "-c", stdlib_probe],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_stdlib.returncode == 0, (
+        "Falha ao executar `test_verify_release_workflow_enforces_pre_push_trivy_image_gate` "
+        f"no caminho stdlib sem PyYAML:\nstdout={proc_stdlib.stdout}\nstderr={proc_stdlib.stderr}"
+    )
+
+    # 2. Caminho PyYAML (quando PyYAML está instalado no interpretador atual, ex.: CI)
+    try:
+        import yaml  # type: ignore[import-untyped]  # noqa: F401
+    except ModuleNotFoundError:
+        return
+
+    pyyaml_probe = (
+        "import unittest\n"
+        "from scripts.tests.test_release_gates import ReleaseGatesTests\n"
+        "case = ReleaseGatesTests('test_verify_release_workflow_enforces_pre_push_trivy_image_gate')\n"
+        "case._assert_verify_release_workflow_enforces_pre_push_trivy_image_gate(use_pyyaml=True)\n"
+        "case._assert_verify_release_workflow_enforces_pre_push_trivy_image_gate(use_pyyaml=False)\n"
+        "result = unittest.TestResult()\n"
+        "case.run(result)\n"
+        "assert result.wasSuccessful(), f'failures={result.failures} errors={result.errors}'\n"
+    )
+    proc_pyyaml = subprocess.run(
+        [sys.executable, "-c", pyyaml_probe],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_pyyaml.returncode == 0, (
+        "Falha ao executar `test_verify_release_workflow_enforces_pre_push_trivy_image_gate` "
+        f"no modo dual (PyYAML + stdlib):\nstdout={proc_pyyaml.stdout}\nstderr={proc_pyyaml.stderr}"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -709,6 +892,15 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts(self) -> None:
         test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts()
+
+    def test_scripts_tests_ast_stdlib_imports_and_no_duplicate_methods(self) -> None:
+        test_scripts_tests_ast_stdlib_imports_and_no_duplicate_methods()
+
+    def test_release_gate_workflows_pin_pyyaml_with_hashes(self) -> None:
+        test_release_gate_workflows_pin_pyyaml_with_hashes()
+
+    def test_release_gates_trivy_test_supports_dual_yaml_and_stdlib_paths(self) -> None:
+        test_release_gates_trivy_test_supports_dual_yaml_and_stdlib_paths()
 
 
 if __name__ == "__main__":
