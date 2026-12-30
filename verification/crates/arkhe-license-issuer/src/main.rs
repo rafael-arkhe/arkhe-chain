@@ -207,6 +207,9 @@ pub fn issue(
                 .map_err(|_| "license expiry before epoch")?,
         ),
     };
+    if now == 0 {
+        return Err("clock unavailable");
+    }
     let e = Entitlement {
         profile: PROFILE.into(),
         product: product.clone(),
@@ -233,6 +236,15 @@ struct ActivateRequest {
     instance_name: String,
 }
 
+/// Faz parsing JSON estrito (F0.1, sem chaves duplicadas) da resposta `CreemLicense`.
+fn parse_creem_license(body: &[u8]) -> Result<CreemLicense, &'static str> {
+    let value = parse_json_value_no_duplicate_keys(body).map_err(|err| match err {
+        StrictJsonParseError::DuplicateKey(_) => "duplicate JSON key in provider response",
+        StrictJsonParseError::Syntax(_) => "invalid JSON in provider response",
+    })?;
+    serde_json::from_value(value).map_err(|_| "unexpected provider response")
+}
+
 type Reply = (StatusCode, Json<serde_json::Value>);
 
 fn refuse(code: StatusCode, msg: &str) -> Reply {
@@ -257,9 +269,9 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     }
     if let Some((ty, sub)) = essence.split_once('/') {
         ty.eq_ignore_ascii_case("application")
-            && sub
-                .rsplit_once('+')
-                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+            && sub.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+                !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+            })
     } else {
         false
     }
@@ -307,13 +319,18 @@ where
 }
 
 fn current_unix_secs_from(now: SystemTime) -> Result<u64, &'static str> {
-    now.duration_since(UNIX_EPOCH)
+    let secs = now
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .map_err(|_| "system clock before unix epoch")
+        .map_err(|_| "system clock before unix epoch")?;
+    if secs == 0 {
+        return Err("clock unavailable");
+    }
+    Ok(secs)
 }
 
 /// Retorna o timestamp Unix atual em segundos ou erro fail-closed se o relógio
-/// do sistema estiver anterior à época Unix.
+/// do sistema estiver anterior à época Unix ou igual a zero.
 pub fn current_unix_secs() -> Result<u64, &'static str> {
     current_unix_secs_from(SystemTime::now())
 }
@@ -380,16 +397,12 @@ async fn activate(
             return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response");
         }
     };
-    let license_value = match parse_json_value_no_duplicate_keys(&body) {
-        Ok(v) => v,
+    let license = match parse_creem_license(&body) {
+        Ok(l) => l,
         Err(reason) => {
-            tracing::warn!(%reason, "creem activate JSON response rejected");
+            tracing::warn!(reason, "creem activate response rejected");
             return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response");
         }
-    };
-    let license: CreemLicense = match serde_json::from_value(license_value) {
-        Ok(l) => l,
-        Err(_) => return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response"),
     };
     let now = match current_unix_secs() {
         Ok(ts) => ts,
@@ -556,9 +569,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 license_id,
                 instance_id,
-                issued_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs(),
+                issued_at: current_unix_secs().map_err(anyhow::Error::msg)?,
                 expires_at,
                 key_id: hex::encode(signing.verifying_key().to_bytes()),
             };
@@ -1017,13 +1028,26 @@ mod tests {
         assert!(current_unix_secs().unwrap() > 0);
     }
 
+    #[test]
+    fn current_unix_secs_and_issue_refuse_zero_clock() {
+        let now = current_unix_secs().expect("wall clock deve retornar timestamp Unix positivo");
+        assert!(now > 0);
+
+        assert_eq!(current_unix_secs_from(UNIX_EPOCH), Err("clock unavailable"));
+
+        let c = cfg(String::new());
+        let active = license("prod_team", "active", Some("active"));
+        assert_eq!(issue(&active, &c, 0).err(), Some("clock unavailable"));
+        assert!(issue(&active, &c, now).is_ok());
+    }
+
     #[tokio::test]
     async fn activate_rejects_duplicate_json_keys_in_request_and_creem_response() {
         use axum::response::IntoResponse;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let creem_hit = Arc::new(AtomicBool::new(false));
-        let creem_flag = Arc::clone(&creem_hit);
+        let creem_hits = Arc::new(AtomicUsize::new(0));
+        let creem_hits_handler = Arc::clone(&creem_hits);
 
         let creem = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let creem_addr = creem.local_addr().unwrap();
@@ -1031,9 +1055,9 @@ mod tests {
             let app = Router::new().route(
                 "/v1/licenses/activate",
                 post(move |Json(b): Json<serde_json::Value>| {
-                    let flag = Arc::clone(&creem_flag);
+                    let hits = Arc::clone(&creem_hits_handler);
                     async move {
-                        flag.store(true, Ordering::SeqCst);
+                        hits.fetch_add(1, Ordering::SeqCst);
                         match b["key"].as_str() {
                             Some("DUP-TOP-KEY") => (
                                 StatusCode::OK,
@@ -1045,6 +1069,12 @@ mod tests {
                                 StatusCode::OK,
                                 [(header::CONTENT_TYPE, "application/json")],
                                 r#"{"id":"lic_1","mode":"test","product_id":"prod_team","status":"active","expires_at":null,"instance":{"id":"ins_1","status":"deactivated","status":"active"}}"#,
+                            )
+                                .into_response(),
+                            Some("EXTRA-FIELDS-KEY") => (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                r#"{"id":"lic_1","mode":"test","object":"license","product_id":"prod_team","status":"active","activation":1,"activation_limit":3,"expires_at":null,"instance":{"id":"ins_1","object":"license-instance","name":"ci","status":"active"}}"#,
                             )
                                 .into_response(),
                             _ => StatusCode::NOT_FOUND.into_response(),
@@ -1074,13 +1104,14 @@ mod tests {
         let dup_req = http
             .post(format!("http://{issuer_addr}/v1/activate"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(r#"{"key":"BAD-KEY","key":"GOOD-KEY","instance_name":"ci"}"#)
+            .body(r#"{"key":"BAD-KEY","key":"EXTRA-FIELDS-KEY","instance_name":"ci"}"#)
             .send()
             .await
             .unwrap();
         assert_eq!(dup_req.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            !creem_hit.load(Ordering::SeqCst),
+        assert_eq!(
+            creem_hits.load(Ordering::SeqCst),
+            0,
             "StrictJson deve rejeitar chave duplicada antes de acionar o provedor Creem"
         );
 
@@ -1088,13 +1119,14 @@ mod tests {
         let bad_ct = http
             .post(format!("http://{issuer_addr}/v1/activate"))
             .header(header::CONTENT_TYPE, "text/plain")
-            .body(r#"{"key":"GOOD-KEY","instance_name":"ci"}"#)
+            .body(r#"{"key":"EXTRA-FIELDS-KEY","instance_name":"ci"}"#)
             .send()
             .await
             .unwrap();
         assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert!(
-            !creem_hit.load(Ordering::SeqCst),
+        assert_eq!(
+            creem_hits.load(Ordering::SeqCst),
+            0,
             "StrictJson deve rejeitar Content-Type inválido antes de acionar o provedor Creem"
         );
 
@@ -1106,7 +1138,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dup_top.status(), StatusCode::BAD_GATEWAY);
-        assert!(creem_hit.load(Ordering::SeqCst));
+        assert_eq!(creem_hits.load(Ordering::SeqCst), 1);
 
         // 4. Chave duplicada aninhada em `instance` da resposta Creem é rejeitada com 502.
         let dup_nested = http
@@ -1116,6 +1148,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dup_nested.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(creem_hits.load(Ordering::SeqCst), 2);
+
+        // 5. Campos extras legítimos na resposta da API Creem continuam sendo aceitos.
+        let ok_extra = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .json(&serde_json::json!({ "key": "EXTRA-FIELDS-KEY", "instance_name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_extra.status(), StatusCode::OK);
+        assert_eq!(creem_hits.load(Ordering::SeqCst), 3);
+
+        // 6. Verificação direta do parser auxiliar de CreemLicense.
+        assert!(parse_creem_license(
+            br#"{"id":"lic_1","mode":"test","product_id":"prod_team","status":"active","expires_at":null,"instance":{"id":"ins_1","status":"deactivated","status":"active"}}"#
+        )
+        .is_err());
 
         issuer_server.abort();
         creem_server.abort();
