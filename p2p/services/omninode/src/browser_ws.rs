@@ -1394,7 +1394,8 @@ mod tests {
             "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
             server_identity,
             Arc::new(PeerAllowlist::new(vec![verified_peer_id])),
-        );
+        )
+        .with_insecure_no_kya_handshake();
         // Registra peer autenticado no ActiveRouteTracker (mesma trilha do libp2p_transport).
         server.route_tracker().record_connection(
             &verified_peer_id,

@@ -75,7 +75,10 @@ async fn omninode_requires_volatile_flag_exits_on_sigterm_and_serves_metrics() {
     // 2. Com --allow-volatile-state deve servir /readyz e /metrics e encerrar limpo em SIGTERM.
     let health_addr = reserve_loopback_addr();
     let mut child = Command::new(bin)
-        .arg("--allow-volatile-state")
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
         .env("OMNINODE_PORT", "0")
         .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
         .stdout(Stdio::null())

@@ -374,6 +374,7 @@ pub struct OmniNodeServer {
     quarantine_manager: Arc<PeerQuarantineManager>,
     revocation_broadcaster: Arc<BroadcastRevocationBroadcaster>,
     handshake_verifier: Option<Arc<dyn PeerAdmissionVerifier>>,
+    require_kya_handshake: bool,
     verified_peers: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
     guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
@@ -423,6 +424,20 @@ impl OmniNodeServer {
             admission_policy,
             P2pGuardPolicy::default(),
         )
+    }
+
+    /// Inicializa o servidor com roteador semântico, identidade `libp2p` persistente, política
+    /// fail-closed de admissão e verificador P0 de handshake KYA/BSL acoplado explicitamente.
+    pub fn with_kya_handshake_verifier(
+        storage: ChunkStorage,
+        listen_addr: Multiaddr,
+        identity: Keypair,
+        router: SemanticInferenceRouter,
+        admission_policy: Arc<dyn PeerAdmissionPolicy>,
+        verifier: Arc<dyn PeerAdmissionVerifier>,
+    ) -> Self {
+        Self::with_router(storage, listen_addr, identity, router, admission_policy)
+            .with_handshake_verifier(verifier)
     }
 
     /// Inicializa o `OmniNodeServer` com identidade `libp2p` persistente, política de admissão
@@ -491,6 +506,7 @@ impl OmniNodeServer {
             quarantine_manager,
             revocation_broadcaster,
             handshake_verifier: None,
+            require_kya_handshake: true,
             verified_peers: Arc::new(RwLock::new(HashMap::new())),
             guard_policy,
             router: Arc::new(RwLock::new(router)),
@@ -798,7 +814,22 @@ impl OmniNodeServer {
     /// `OmniNodeRequest::PeerHandshake` com credenciais válidas e dentro da janela temporal.
     pub fn with_handshake_verifier(mut self, verifier: Arc<dyn PeerAdmissionVerifier>) -> Self {
         self.handshake_verifier = Some(verifier);
+        self.require_kya_handshake = true;
         self
+    }
+
+    /// Desabilita explicitamente a exigência de handshake KYA/BSL para ambientes de
+    /// desenvolvimento ou testes sem política KYA (auditável em `/healthz` como
+    /// `kya_handshake_required: false`; proibido em `OMNINODE_ENV=production`).
+    pub fn with_insecure_no_kya_handshake(mut self) -> Self {
+        self.handshake_verifier = None;
+        self.require_kya_handshake = false;
+        self
+    }
+
+    /// Indica se o servidor exige handshake P0 KYA/BSL fail-closed antes de admitir RPCs e chunks.
+    pub fn require_kya_handshake(&self) -> bool {
+        self.require_kya_handshake
     }
 
     /// Indica se o verificador P0 de handshake KYA/BSL está acoplado a este servidor.
@@ -835,11 +866,18 @@ impl OmniNodeServer {
     }
 
     /// Verifica se `peer_id` possui handshake P0 KYA/BSL ativo e não expirado.
+    ///
+    /// Por padrão (`require_kya_handshake == true`), falha fechado com
+    /// [`PeerHandshakeError::VerifierNotConfigured`] quando nenhum verificador KYA/BSL está
+    /// acoplado, eliminando qualquer retorno fail-open.
     pub fn check_peer_handshake_admission(
         &self,
         peer_id: &PeerId,
     ) -> Result<(), PeerHandshakeError> {
         let Some(verifier) = &self.handshake_verifier else {
+            if self.require_kya_handshake {
+                return Err(PeerHandshakeError::VerifierNotConfigured);
+            }
             return Ok(());
         };
         let now = verifier.current_unix_secs();
@@ -1613,7 +1651,8 @@ mod tests {
             OmniNodeConfig::default(),
             admission,
             guard_policy,
-        );
+        )
+        .with_insecure_no_kya_handshake();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (bound_tx, bound_rx) = oneshot::channel();
         let server_task = tokio::spawn({

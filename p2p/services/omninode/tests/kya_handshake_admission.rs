@@ -905,6 +905,619 @@ async fn pos_p0_valid_did_monotonic_delegation_and_bsl_admits_peer_over_libp2p()
     server_task.await.expect("join").expect("clean shutdown");
 }
 
+fn free_loopback_addr() -> std::net::SocketAddr {
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("local addr")
+}
+
+fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-omninode-kya-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema válido")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário");
+    dir
+}
+
+async fn http_get_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+) -> std::io::Result<(u16, serde_json::Value)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await?;
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resposta HTTP incompleta",
+        ));
+    };
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP inválido")
+        })?;
+    let json: serde_json::Value = serde_json::from_str(body.trim())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    Ok((status, json))
+}
+
+async fn wait_for_readyz(addr: std::net::SocketAddr, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok((200, _)) = http_get_json(addr, "/readyz").await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("omninode não ficou pronto em /readyz dentro de {timeout:?}");
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn kya_handshake_policy_from_env_parses_and_fails_closed() {
+    use omninode_service::kya_handshake::{
+        is_production_env_with_lookup, DEFAULT_KYA_EXPECTED_AUDIENCE, DEFAULT_KYA_REQUIRED_ACTION,
+        ENV_KYA_EXPECTED_AUDIENCE, ENV_KYA_MAX_HANDSHAKE_AGE_SECS, ENV_KYA_MAX_STATUS_AGE_SECS,
+        ENV_KYA_MIN_STATUS_SEQUENCE, ENV_KYA_REQUIRED_ACTION, ENV_KYA_REQUIRE_SUSPENSION_CHECK,
+        ENV_KYA_TRUSTED_PRINCIPALS, ENV_KYA_TRUSTED_STATUS_ISSUERS, ENV_OMNINODE_ENV,
+    };
+    use std::collections::HashMap;
+
+    let principal = Ed25519Actor::from_seed([41u8; 32]);
+    let status_issuer = Ed25519Actor::from_seed([42u8; 32]);
+
+    // 1. Sem OMNINODE_KYA_TRUSTED_PRINCIPALS falha fechado.
+    assert!(KyaHandshakePolicy::from_env_with_lookup(|_| Ok(None)).is_err());
+
+    // 2. OMNINODE_KYA_TRUSTED_PRINCIPALS vazia ou com DID inválido falha fechado.
+    assert!(KyaHandshakePolicy::from_env_with_lookup(|k| {
+        if k == ENV_KYA_TRUSTED_PRINCIPALS {
+            Ok(Some("   ".to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .is_err());
+    assert!(KyaHandshakePolicy::from_env_with_lookup(|k| {
+        if k == ENV_KYA_TRUSTED_PRINCIPALS {
+            Ok(Some("did:key:invalid".to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .is_err());
+
+    // 3. Configuração válida completa é carregada com todos os parâmetros.
+    let mut env_map: HashMap<&str, String> = HashMap::new();
+    env_map.insert(ENV_KYA_TRUSTED_PRINCIPALS, principal.did.clone());
+    env_map.insert(ENV_KYA_TRUSTED_STATUS_ISSUERS, status_issuer.did.clone());
+    env_map.insert(ENV_KYA_MIN_STATUS_SEQUENCE, "3".to_string());
+    env_map.insert(ENV_KYA_MAX_STATUS_AGE_SECS, "240".to_string());
+    env_map.insert(ENV_KYA_MAX_HANDSHAKE_AGE_SECS, "180".to_string());
+    env_map.insert(ENV_KYA_REQUIRE_SUSPENSION_CHECK, "true".to_string());
+
+    let policy =
+        KyaHandshakePolicy::from_env_with_lookup(|k| Ok(env_map.get(k).cloned())).expect("policy");
+    assert_eq!(policy.trusted_principals, vec![principal.did.clone()]);
+    assert_eq!(policy.trusted_status_issuers, vec![status_issuer.did]);
+    assert_eq!(policy.expected_audience, DEFAULT_KYA_EXPECTED_AUDIENCE);
+    assert_eq!(policy.required_action, DEFAULT_KYA_REQUIRED_ACTION);
+    assert_eq!(policy.minimum_status_sequence, 3);
+    assert_eq!(policy.max_status_age_seconds, 240);
+    assert_eq!(policy.max_handshake_age_seconds, 180);
+    assert!(policy.require_suspension_check);
+
+    // 4. Janela BSL fora de 1..=3600 falha fechado.
+    env_map.insert(ENV_KYA_MAX_STATUS_AGE_SECS, "3601".to_string());
+    assert!(KyaHandshakePolicy::from_env_with_lookup(|k| Ok(env_map.get(k).cloned())).is_err());
+    env_map.insert(ENV_KYA_MAX_STATUS_AGE_SECS, "0".to_string());
+    assert!(KyaHandshakePolicy::from_env_with_lookup(|k| Ok(env_map.get(k).cloned())).is_err());
+
+    // 5. Audiência e ação customizadas são aceitas quando válidas.
+    env_map.insert(ENV_KYA_MAX_STATUS_AGE_SECS, "300".to_string());
+    env_map.insert(ENV_KYA_EXPECTED_AUDIENCE, "arkhe:custom:aud".to_string());
+    env_map.insert(ENV_KYA_REQUIRED_ACTION, "omninode:chunk".to_string());
+    let custom =
+        KyaHandshakePolicy::from_env_with_lookup(|k| Ok(env_map.get(k).cloned())).expect("custom");
+    assert_eq!(custom.expected_audience, "arkhe:custom:aud");
+    assert_eq!(custom.required_action, "omninode:chunk");
+
+    // 6. Detecção de OMNINODE_ENV=production.
+    assert!(!is_production_env_with_lookup(|_| Ok(None)).unwrap());
+    assert!(is_production_env_with_lookup(|k| {
+        if k == ENV_OMNINODE_ENV {
+            Ok(Some("production".to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap());
+    assert!(is_production_env_with_lookup(|k| {
+        if k == ENV_OMNINODE_ENV {
+            Ok(Some("PRODUCTION".to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap());
+    assert!(!is_production_env_with_lookup(|k| {
+        if k == ENV_OMNINODE_ENV {
+            Ok(Some("development".to_string()))
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap());
+}
+
+#[tokio::test]
+async fn omninode_cli_rejects_missing_kya_policy_without_dev_opt_out() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+
+    // 1. Sem OMNINODE_KYA_TRUSTED_PRINCIPALS e sem --allow-insecure-no-kya-handshake deve falhar fechado.
+    let dir_missing = unique_temp_dir("cli-missing-kya");
+    let denied = Command::new(bin)
+        .arg("--allow-volatile-state")
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            dir_missing.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env_remove("OMNINODE_KYA_TRUSTED_PRINCIPALS")
+        .env_remove("OMNINODE_KYA_TRUSTED_STATUS_ISSUERS")
+        .env_remove("OMNINODE_ENV")
+        .output()
+        .expect("executar omninode sem política KYA");
+    assert!(
+        !denied.status.success(),
+        "omninode deve falhar fechado sem OMNINODE_KYA_TRUSTED_PRINCIPALS e sem flag dev"
+    );
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        stderr.contains("FAIL_CLOSED") && stderr.contains("OMNINODE_KYA_TRUSTED_PRINCIPALS"),
+        "stderr deveria indicar bloqueio fail-closed por ausência de OMNINODE_KYA_TRUSTED_PRINCIPALS, obtido: {stderr}"
+    );
+
+    // 2. Com --allow-insecure-no-kya-handshake e OMNINODE_ENV=production deve falhar fechado.
+    let dir_prod = unique_temp_dir("cli-prod-optout-denied");
+    let denied_prod = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_ENV", "production")
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            dir_prod.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .output()
+        .expect("executar omninode com opt-out em produção");
+    assert!(
+        !denied_prod.status.success(),
+        "omninode deve proibir --allow-insecure-no-kya-handshake quando OMNINODE_ENV=production"
+    );
+    let prod_stderr = String::from_utf8_lossy(&denied_prod.stderr);
+    assert!(
+        prod_stderr.contains("FAIL_CLOSED")
+            && prod_stderr.contains("--allow-insecure-no-kya-handshake")
+            && prod_stderr.contains("OMNINODE_ENV=production"),
+        "stderr deveria proibir flag em OMNINODE_ENV=production, obtido: {prod_stderr}"
+    );
+
+    // 3. Fora de produção com --allow-insecure-no-kya-handshake inicia e audita em /healthz.
+    let dir_dev = unique_temp_dir("cli-dev-optout-audited");
+    let health_addr = free_loopback_addr();
+    let mut child = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_ENV", "development")
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            dir_dev.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env_remove("OMNINODE_KYA_TRUSTED_PRINCIPALS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode com opt-out dev auditável");
+
+    wait_for_readyz(health_addr, std::time::Duration::from_secs(10)).await;
+    let (status, body) = http_get_json(health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz em opt-out dev");
+    assert_eq!(status, 200);
+    assert_eq!(body["alive"], true);
+    assert_eq!(
+        body["kya_handshake_required"], false,
+        "/healthz deve auditar kya_handshake_required=false quando --allow-insecure-no-kya-handshake está ativo, obtido: {body}"
+    );
+    terminate_child(&mut child);
+}
+
+#[tokio::test]
+async fn production_bootstrap_rejects_unauthenticated_rpc_fail_closed() {
+    use arkhe_consensus_core::ValidatorRegistry;
+    use arkhe_omninode_client::CidV1;
+    use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+    use arkhe_p2p::{
+        p4_storage::{XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES},
+        EncryptedChunkCodec, XChaCha20Poly1305ChunkCodec,
+    };
+    use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
+    use omninode_service::admission::AdmissionSnapshotFile;
+    use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
+    use std::collections::HashSet;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let principal = Ed25519Actor::from_seed([51u8; 32]);
+    let status_issuer = Ed25519Actor::from_seed([52u8; 32]);
+    let peer = Ed25519Actor::from_seed([53u8; 32]);
+    let unauth_peer = Ed25519Actor::from_seed([54u8; 32]);
+
+    // Prepara chunk cifrado P4 válido para testar PutEncryptedChunk / GetEncryptedChunk.
+    let codec = XChaCha20Poly1305ChunkCodec;
+    let key = [0x5Au8; XCHACHA20_KEY_BYTES];
+    let nonce = [0xA5u8; XCHACHA20_NONCE_BYTES];
+    let plaintext = b"chunk-cifrado-validado-por-handshake-kya-p0";
+    let (mut envelope, ciphertext) = codec
+        .seal_chunk_with_nonce(&key, &nonce, plaintext)
+        .expect("cifrar chunk P4");
+    let cid = CidV1::from_bytes(&ciphertext).to_string();
+    envelope.cid = cid.clone();
+
+    // Parte 1: OmniNodeServer padrão sem verificador acoplado falha fechado com VerifierNotConfigured
+    // e bloqueia ChainStatus, PutEncryptedChunk e GetEncryptedChunk (sem retorno Ok(()) fail-open).
+    let unconfigured_server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        Keypair::generate_ed25519(),
+        Arc::new(PeerAllowlist::new([peer.peer_id])),
+    );
+    assert!(
+        unconfigured_server.require_kya_handshake(),
+        "OmniNodeServer deve exigir handshake KYA por padrão"
+    );
+    assert_eq!(
+        unconfigured_server.check_peer_handshake_admission(&peer.peer_id),
+        Err(PeerHandshakeError::VerifierNotConfigured),
+        "sem verificador configurado, check_peer_handshake_admission deve retornar VerifierNotConfigured (nunca Ok(()))"
+    );
+    let (unconf_shutdown_tx, unconf_shutdown_rx) = oneshot::channel();
+    let (unconf_bound_tx, unconf_bound_rx) = oneshot::channel();
+    let unconf_task = tokio::spawn(async move {
+        unconfigured_server
+            .serve_until_with_addr(unconf_shutdown_rx, unconf_bound_tx)
+            .await
+    });
+    let (unconf_peer_id, unconf_addr) = unconf_bound_rx.await.expect("servidor padrão bound");
+
+    assert!(
+        send_request(
+            &peer.libp2p_keypair,
+            unconf_peer_id,
+            unconf_addr.clone(),
+            &OmniNodeRequest::ChainStatus,
+        )
+        .await
+        .is_err(),
+        "ChainStatus sem verificador KYA deve falhar fechado"
+    );
+    assert!(
+        send_request(
+            &peer.libp2p_keypair,
+            unconf_peer_id,
+            unconf_addr.clone(),
+            &OmniNodeRequest::PutEncryptedChunk {
+                cid: cid.clone(),
+                envelope: envelope.clone(),
+                ciphertext: ciphertext.clone(),
+            },
+        )
+        .await
+        .is_err(),
+        "PutEncryptedChunk sem verificador KYA deve falhar fechado"
+    );
+    assert!(
+        send_request(
+            &peer.libp2p_keypair,
+            unconf_peer_id,
+            unconf_addr,
+            &OmniNodeRequest::GetEncryptedChunk { cid: cid.clone() },
+        )
+        .await
+        .is_err(),
+        "GetEncryptedChunk sem verificador KYA deve falhar fechado"
+    );
+    let _ = unconf_shutdown_tx.send(());
+    unconf_task.await.expect("join").expect("clean shutdown");
+
+    // Parte 2: Bootstrap real do binário `omninode-service` em produção com
+    // OMNINODE_KYA_TRUSTED_PRINCIPALS e OMNINODE_KYA_TRUSTED_STATUS_ISSUERS.
+    let dir = unique_temp_dir("prod-bootstrap-e2e");
+    let db_path = dir.join("omninode_chunks.db");
+    let identity_path = dir.join("omninode-identity.key");
+    let snapshot_path = dir.join("admission_snapshot.cbor");
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+
+    let server_identity =
+        load_or_create_persistent_keypair(&identity_path).expect("identidade persistente");
+    let server_peer_id = server_identity.public().to_peer_id();
+
+    let peer_pk = ed25519_pubkey_from_keypair(&peer.libp2p_keypair).expect("pubkey peer");
+    let unauth_peer_pk =
+        ed25519_pubkey_from_keypair(&unauth_peer.libp2p_keypair).expect("pubkey unauth_peer");
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(peer_pk, 250_000, 1)
+        .expect("inscrever peer")
+        .record_successes(10);
+    tracker
+        .enroll_validator(unauth_peer_pk, 250_000, 1)
+        .expect("inscrever unauth_peer")
+        .record_successes(10);
+    let mut registry = ValidatorRegistry::new();
+    registry
+        .onboard_bonded("val-kya-peer", peer_pk, 250_000)
+        .expect("registrar peer");
+    registry
+        .onboard_bonded("val-kya-unauth-peer", unauth_peer_pk, 250_000)
+        .expect("registrar unauth_peer");
+    let rep_snap =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+    let pinned_root = rep_snap.reputation_state_root();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio válido")
+        .as_secs();
+
+    let snap_file = AdmissionSnapshotFile {
+        reputation_snapshot: rep_snap,
+        validator_registry: Some(registry),
+        captured_at_unix_secs: now_unix,
+        expected_reputation_state_root: Some(pinned_root),
+        config: Some(StakeAdmissionConfig {
+            min_bonded_stake: 200_000,
+            min_reputation_bps: 5_000,
+            max_snapshot_age_secs: 300,
+            max_snapshot_future_skew_secs: 30,
+            current_epoch: 5,
+        }),
+    };
+    std::fs::write(
+        &snapshot_path,
+        snap_file
+            .to_canonical_cbor()
+            .expect("serializar snapshot CBOR"),
+    )
+    .expect("gravar snapshot");
+
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+    let remote_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", bind_addr.port())
+        .parse()
+        .expect("multiaddr válido");
+
+    let mut child = Command::new(bin)
+        .env("OMNINODE_ENV", "production")
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
+        .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env("OMNINODE_ADMISSION_SNAPSHOT_PATH", &snapshot_path)
+        .env("OMNINODE_EXPECTED_REPUTATION_ROOT", pinned_root.to_hex())
+        .env("OMNINODE_KYA_TRUSTED_PRINCIPALS", &principal.did)
+        .env("OMNINODE_KYA_TRUSTED_STATUS_ISSUERS", &status_issuer.did)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário omninode-service em modo produção KYA fail-closed");
+
+    wait_for_readyz(health_addr, Duration::from_secs(10)).await;
+
+    let (health_status, health_body) = http_get_json(health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz em modo produção");
+    assert_eq!(health_status, 200);
+    assert_eq!(
+        health_body["kya_handshake_required"], true,
+        "/healthz de produção deve reportar kya_handshake_required=true, obtido: {health_body}"
+    );
+
+    // Negativo: sem PeerHandshake, RPC / PutEncryptedChunk / GetEncryptedChunk devem ser bloqueados.
+    assert!(
+        send_request(
+            &unauth_peer.libp2p_keypair,
+            server_peer_id,
+            remote_addr.clone(),
+            &OmniNodeRequest::ChainStatus,
+        )
+        .await
+        .is_err(),
+        "ChainStatus sem PeerHandshake deve ser bloqueado no binário omninode"
+    );
+    assert!(
+        send_request(
+            &unauth_peer.libp2p_keypair,
+            server_peer_id,
+            remote_addr.clone(),
+            &OmniNodeRequest::PutEncryptedChunk {
+                cid: cid.clone(),
+                envelope: envelope.clone(),
+                ciphertext: ciphertext.clone(),
+            },
+        )
+        .await
+        .is_err(),
+        "PutEncryptedChunk sem PeerHandshake deve ser bloqueado no binário omninode"
+    );
+    assert!(
+        send_request(
+            &unauth_peer.libp2p_keypair,
+            server_peer_id,
+            remote_addr.clone(),
+            &OmniNodeRequest::GetEncryptedChunk { cid: cid.clone() },
+        )
+        .await
+        .is_err(),
+        "GetEncryptedChunk sem PeerHandshake deve ser bloqueado no binário omninode"
+    );
+    assert!(
+        send_request(
+            &peer.libp2p_keypair,
+            server_peer_id,
+            remote_addr.clone(),
+            &OmniNodeRequest::ChainStatus,
+        )
+        .await
+        .is_err(),
+        "peer também deve ser bloqueado antes de completar PeerHandshake"
+    );
+
+    // Positivo: após PeerHandshake válido (DID + Mandate monotônico + BSL v1.0 fresco emitido por
+    // OMNINODE_KYA_TRUSTED_STATUS_ISSUERS), o peer é admitido para RPC e chunks cifrados P4.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio válido")
+        .as_secs();
+    let mandate = build_mandate(
+        &principal.did,
+        &peer.did,
+        &[TEST_ACTION, "omninode:chunk"],
+        now.saturating_sub(30),
+        now + 300,
+    );
+    let principal_signature =
+        principal.sign_hex(&mandate_payload(&mandate).expect("mandate payload"));
+    let digest = mandate_digest(&mandate).expect("mandate digest");
+    let hs_bytes = handshake_payload(
+        &peer.peer_id,
+        &peer.did,
+        &mandate.principal_did,
+        &digest,
+        TEST_CHALLENGE,
+        now,
+    )
+    .expect("handshake payload");
+    let handshake_signature = peer.sign_hex(&hs_bytes);
+    let bsl_env = build_status_envelope(
+        &status_issuer,
+        &mandate,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Revocation,
+            list_id: "https://status.arkhe.test/prod-revocation/v1",
+            index: 17,
+            sequence: 1,
+            valid_from: now.saturating_sub(15),
+            valid_until: now + 240,
+            bit_set: false,
+        },
+    );
+    let creds = PeerHandshakeCredentials {
+        agent_did: peer.did.clone(),
+        challenge: TEST_CHALLENGE.to_string(),
+        issued_at: now,
+        handshake_signature,
+        mandate,
+        principal_signature,
+        delegation_chain: Vec::new(),
+        revocation_evidence: RevocationEvidence::BitstringStatusList(Box::new(bsl_env)),
+        suspension_status: None,
+    };
+
+    let hs_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(creds),
+        },
+    )
+    .await
+    .expect("enviar PeerHandshake válido ao binário omninode");
+    assert!(
+        matches!(hs_resp, OmniNodeResponse::HandshakeAdmitted { .. }),
+        "PeerHandshake válido deve ser admitido, obtido: {hs_resp:?}"
+    );
+
+    let status_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("ChainStatus após PeerHandshake válido");
+    assert!(matches!(
+        status_resp,
+        OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    let put_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::PutEncryptedChunk {
+            cid: cid.clone(),
+            envelope: envelope.clone(),
+            ciphertext: ciphertext.clone(),
+        },
+    )
+    .await
+    .expect("PutEncryptedChunk após PeerHandshake válido");
+    assert!(
+        matches!(put_resp, OmniNodeResponse::EncryptedChunkStored { .. }),
+        "PutEncryptedChunk autenticado deve persistir chunk P4, obtido: {put_resp:?}"
+    );
+
+    let get_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr,
+        &OmniNodeRequest::GetEncryptedChunk { cid: cid.clone() },
+    )
+    .await
+    .expect("GetEncryptedChunk após PeerHandshake válido");
+    match get_resp {
+        OmniNodeResponse::EncryptedChunk {
+            cid: got_cid,
+            ciphertext: got_ct,
+            ..
+        } => {
+            assert_eq!(got_cid, cid);
+            assert_eq!(got_ct, ciphertext);
+        }
+        other => panic!("esperado EncryptedChunk após handshake válido, obtido: {other:?}"),
+    }
+
+    terminate_child(&mut child);
+}
+
 #[tokio::test]
 async fn strict_flag_enforces_kya_verifier_in_omninode_bootstrap() {
     use arkhe_consensus_core::ValidatorRegistry;
@@ -918,17 +1531,12 @@ async fn strict_flag_enforces_kya_verifier_in_omninode_bootstrap() {
     };
     use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
     use std::collections::HashSet;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-
-    fn free_loopback_addr() -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reservar porta loopback");
-        listener.local_addr().expect("ler endereço local")
-    }
 
     async fn http_get_status(addr: SocketAddr, path: &str) -> std::io::Result<u16> {
         let mut stream = TcpStream::connect(addr).await?;
@@ -947,15 +1555,7 @@ async fn strict_flag_enforces_kya_verifier_in_omninode_bootstrap() {
     }
 
     let bin = env!("CARGO_BIN_EXE_omninode-service");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("relógio do sistema válido")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "arkhe-omninode-kya-bootstrap-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("criar diretório temporário");
+    let dir = unique_temp_dir("kya-bootstrap-strict");
     let db_path = dir.join("omninode_chunks.db");
     let identity_path = dir.join("omninode-identity.key");
     let snapshot_path = dir.join("admission_snapshot.cbor");

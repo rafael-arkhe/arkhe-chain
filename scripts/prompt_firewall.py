@@ -108,6 +108,13 @@ def _normalize_for_scan(text: str) -> str:
     return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
 
 
+def normalize_untrusted_for_escaping(text: str) -> str:
+    """Normalize untrusted text with NFKC and strip invisible/format characters before escaping."""
+    if not isinstance(text, str):
+        raise ValueError("untrusted text must be a string")
+    return _normalize_for_scan(text)
+
+
 def _extract_untrusted_strings(obj: Any) -> list[str]:
     """Iteratively extract string keys and values from nested dict/list/tuple containers."""
     extracted: list[str] = []
