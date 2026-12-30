@@ -9,10 +9,12 @@ use omninode_service::admission::{
 use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
 use omninode_service::kya_handshake::{
     is_production_env, KyaHandshakePolicy, KyaStatusAdmissionVerifier, PeerAdmissionVerifier,
+    ENV_ARKHE_ENV, ENV_OMNINODE_ENV, ENV_REQUIRE_KYA_HANDSHAKE,
 };
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::privacy_overlay::{
-    ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
+    ensure_domain_b_runtime, spawn_overlay_watchdog, OverlayError, OverlayProbe, PrivacyMode,
+    PrivacyOverlayPolicy, SidecarOverlayProbe, DEFAULT_OVERLAY_WATCHDOG_SECS,
 };
 use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
@@ -31,12 +33,14 @@ struct CliFlags {
     allow_volatile: bool,
     p4_storage_mode: P4StorageMode,
     allow_insecure_no_kya_handshake: bool,
+    require_kya_handshake: bool,
 }
 
 fn parse_cli_flags() -> Result<CliFlags, String> {
     let mut allow_volatile = false;
     let mut p4_storage_mode = P4StorageMode::StrictAead;
     let mut allow_insecure_no_kya_handshake = false;
+    let mut require_kya_handshake = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--allow-volatile-state" => allow_volatile = true,
@@ -46,6 +50,7 @@ fn parse_cli_flags() -> Result<CliFlags, String> {
             "--allow-insecure-no-kya-handshake" => {
                 allow_insecure_no_kya_handshake = true;
             }
+            "--require-kya-handshake" => require_kya_handshake = true,
             other => return Err(format!("argumento desconhecido: {other}")),
         }
     }
@@ -53,7 +58,42 @@ fn parse_cli_flags() -> Result<CliFlags, String> {
         allow_volatile,
         p4_storage_mode,
         allow_insecure_no_kya_handshake,
+        require_kya_handshake,
     })
+}
+
+fn parse_optional_env_bool(var_name: &str) -> Result<Option<bool>, String> {
+    match std::env::var(var_name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" | "1" => Ok(Some(true)),
+            "false" | "0" => Ok(Some(false)),
+            other => Err(format!(
+                "{var_name} inválido ('{other}'): use true/false ou 1/0"
+            )),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{var_name} contém bytes UTF-8 inválidos"))
+        }
+    }
+}
+
+fn detect_strict_kya_profile() -> Result<Option<String>, String> {
+    for var_name in [ENV_OMNINODE_ENV, ENV_ARKHE_ENV] {
+        match std::env::var(var_name) {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "staging" => return Ok(Some(format!("{var_name}=staging"))),
+                "production" | "prod" => return Ok(Some(format!("{var_name}=production"))),
+                _ => {}
+            },
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!("{var_name} contém bytes UTF-8 inválidos"));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn parse_optional_env_path(var_name: &str) -> Option<PathBuf> {
@@ -92,6 +132,24 @@ fn parse_admission_reload_secs() -> Result<u64, String> {
         .map_err(|err| format!("OMNINODE_ADMISSION_RELOAD_SECS inválido ('{trimmed}'): {err}"))?;
     if secs == 0 {
         return Err("OMNINODE_ADMISSION_RELOAD_SECS deve ser maior ou igual a 1".to_string());
+    }
+    Ok(secs)
+}
+
+fn parse_overlay_watchdog_secs() -> Result<u64, String> {
+    let raw = match std::env::var("OMNINODE_OVERLAY_WATCHDOG_SECS") {
+        Ok(val) => val,
+        Err(_) => return Ok(DEFAULT_OVERLAY_WATCHDOG_SECS),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_OVERLAY_WATCHDOG_SECS);
+    }
+    let secs: u64 = trimmed
+        .parse()
+        .map_err(|err| format!("OMNINODE_OVERLAY_WATCHDOG_SECS inválido ('{trimmed}'): {err}"))?;
+    if secs == 0 {
+        return Err("OMNINODE_OVERLAY_WATCHDOG_SECS deve ser maior ou igual a 1".to_string());
     }
     Ok(secs)
 }
@@ -185,6 +243,34 @@ async fn main() {
         }
     };
 
+    let strict_kya_profile = match detect_strict_kya_profile() {
+        Ok(profile) => profile,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de ambiente de perfil KYA inválida (fail-closed)"
+            );
+            eprintln!("FAIL_CLOSED: configuração de ambiente inválida: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let env_require_kya = match parse_optional_env_bool(ENV_REQUIRE_KYA_HANDSHAKE) {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração OMNINODE_REQUIRE_KYA_HANDSHAKE inválida (fail-closed)"
+            );
+            eprintln!("FAIL_CLOSED: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
     if cli_flags.allow_insecure_no_kya_handshake && is_production {
         let msg = "FAIL_CLOSED: a flag --allow-insecure-no-kya-handshake é proibida quando OMNINODE_ENV=production.";
         tracing::error!(service = "omninode", "{msg}");
@@ -193,6 +279,25 @@ async fn main() {
         std::process::exit(1);
     }
 
+    if cli_flags.allow_insecure_no_kya_handshake
+        && (cli_flags.require_kya_handshake
+            || env_require_kya == Some(true)
+            || strict_kya_profile.is_some())
+    {
+        let msg = "FAIL_CLOSED: a flag --allow-insecure-no-kya-handshake é proibida em perfil estrito (staging/production) ou quando --require-kya-handshake / OMNINODE_REQUIRE_KYA_HANDSHAKE=true está ativo.";
+        tracing::error!(service = "omninode", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
+
+    if !cli_flags.allow_insecure_no_kya_handshake && env_require_kya == Some(false) {
+        let msg = "FAIL_CLOSED: OMNINODE_REQUIRE_KYA_HANDSHAKE=false é proibido no modo padrão fail-closed (use --allow-insecure-no-kya-handshake apenas fora de staging/production).";
+        tracing::error!(service = "omninode", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
     if !cli_flags.p4_storage_mode.is_strict_aead() {
         tracing::warn!(
             service = "omninode",
@@ -322,6 +427,16 @@ async fn main() {
         Ok(secs) => secs,
         Err(err) => {
             tracing::error!(service = "omninode", error = %err, "Intervalo de recarga de snapshot inválido");
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let overlay_watchdog_secs = match parse_overlay_watchdog_secs() {
+        Ok(secs) => secs,
+        Err(err) => {
+            tracing::error!(service = "omninode", error = %err, "Intervalo do watchdog de overlay inválido");
             eprintln!("Erro de configuração no OmniNode: {err}");
             telemetry.shutdown().await;
             std::process::exit(1);
@@ -609,7 +724,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let overlay_probe = Arc::new(SidecarOverlayProbe::default());
+    let overlay_probe: Arc<dyn OverlayProbe> = Arc::new(SidecarOverlayProbe::default());
     if privacy_policy.mode != PrivacyMode::Standard {
         match overlay_probe.probe(&privacy_policy).await {
             Ok(overlay_health) => {
@@ -639,12 +754,14 @@ async fn main() {
         }
     }
 
+    let server = server.with_privacy_overlay(privacy_policy.clone(), overlay_probe.clone());
+
     let health = OmniNodeHealthMonitor::with_admission_and_privacy_overlay(
         &server,
         Arc::clone(&admission_policy),
         require_admission_snapshot,
-        privacy_policy,
-        overlay_probe,
+        privacy_policy.clone(),
+        Arc::clone(&overlay_probe),
     );
 
     let reloader_task = admission_snapshot_path.as_ref().map(|snapshot_path| {
@@ -722,6 +839,26 @@ async fn main() {
         (cancel_tx, handle)
     });
 
+    let (overlay_shutdown_rx, overlay_watchdog_task) = match spawn_overlay_watchdog(
+        privacy_policy.clone(),
+        Arc::clone(&overlay_probe),
+        Duration::from_secs(overlay_watchdog_secs),
+    ) {
+        Some(watchdog) => {
+            tracing::info!(
+                service = "omninode",
+                privacy_mode = %privacy_policy.mode,
+                watchdog_secs = overlay_watchdog_secs,
+                "Watchdog periódico fail-closed de overlay de privacidade iniciado"
+            );
+            (
+                Some(watchdog.shutdown_rx),
+                Some((watchdog.cancel_tx, watchdog.handle)),
+            )
+        }
+        None => (None, None),
+    };
+
     let health_task = match spawn_loopback_health_server_for_monitor(health_addr, &health).await {
         Ok((addr, handle)) => {
             tracing::info!(
@@ -732,6 +869,10 @@ async fn main() {
             handle
         }
         Err(err) => {
+            if let Some((cancel_tx, handle)) = overlay_watchdog_task {
+                let _ = cancel_tx.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
             if let Some((cancel_tx, handle)) = reloader_task {
                 let _ = cancel_tx.send(());
                 let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -774,6 +915,10 @@ async fn main() {
                 Some((shutdown_tx, handle))
             }
             Err(err) => {
+                if let Some((cancel_tx, handle)) = overlay_watchdog_task {
+                    let _ = cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                }
                 if let Some((cancel_tx, handle)) = reloader_task {
                     let _ = cancel_tx.send(());
                     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -805,23 +950,72 @@ async fn main() {
         "Servidor OmniNode libp2p inicializado com identidade persistente"
     );
 
-    let exit_code = if let Err(err) = server
-        .run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
-        .await
-    {
-        health.mark_unhealthy();
-        tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
-        1
-    } else {
-        tracing::info!(
-            service = "omninode",
-            "Sinal de encerramento recebido; finalizando OmniNode com segurança"
-        );
-        0
+    let overlay_failure: Arc<std::sync::Mutex<Option<OverlayError>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let overlay_failure_for_signal = Arc::clone(&overlay_failure);
+    let health_for_signal = health.clone();
+    let shutdown_fut = async move {
+        tokio::select! {
+            _ = arkhe_telemetry::shutdown_signal() => {}
+            overlay_res = async {
+                match overlay_shutdown_rx {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                health_for_signal.mark_unhealthy();
+                let err = match overlay_res {
+                    Ok(err) => err,
+                    Err(_) => OverlayError::InvalidPolicy(
+                        "watchdog periódico de overlay encerrado inesperadamente (fail-closed)"
+                            .to_string(),
+                    ),
+                };
+                tracing::error!(
+                    service = "omninode",
+                    error = %err,
+                    "Watchdog de overlay acionou encerramento fail-closed do OmniNode após queda do sidecar"
+                );
+                if let Ok(mut guard) = overlay_failure_for_signal.lock() {
+                    *guard = Some(err);
+                }
+            }
+        }
+    };
+
+    let run_result = server.run_with_shutdown(&health, shutdown_fut).await;
+    let watchdog_failed = overlay_failure
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let exit_code = match (run_result, watchdog_failed) {
+        (Err(err), _) => {
+            health.mark_unhealthy();
+            tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
+            1
+        }
+        (Ok(()), Some(err)) => {
+            health.mark_unhealthy();
+            eprintln!(
+                "Encerramento fail-closed do OmniNode: overlay de privacidade indisponível após o boot: {err}"
+            );
+            1
+        }
+        (Ok(()), None) => {
+            tracing::info!(
+                service = "omninode",
+                "Sinal de encerramento recebido; finalizando OmniNode com segurança"
+            );
+            0
+        }
     };
     if let Some((ws_shutdown_tx, ws_handle)) = browser_ws_task {
         let _ = ws_shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), ws_handle).await;
+    }
+    if let Some((cancel_tx, handle)) = overlay_watchdog_task {
+        let _ = cancel_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
     if let Some((cancel_tx, handle)) = reloader_task {
         let _ = cancel_tx.send(());

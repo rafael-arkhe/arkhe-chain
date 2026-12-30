@@ -17,7 +17,12 @@ Environment=OMNINODE_TOR_SOCKS_ADDR=127.0.0.1:9050
 Environment=OMNINODE_WG_INTERFACE=wg0
 Environment=OMNINODE_OVERLAY_PROBE_TIMEOUT_MS=2000
 Environment=OMNINODE_ALLOW_CLEARNET_FALLBACK=false
-ExecStart=/usr/local/bin/omninode-service
+Environment=OMNINODE_REQUIRE_KYA_HANDSHAKE=true
+Environment=OMNINODE_KYA_EXPECTED_AUDIENCE=arkhe:omninode:p2p:v1
+Environment=OMNINODE_KYA_REQUIRED_ACTION=omninode:rpc
+Environment=OMNINODE_KYA_REQUIRE_SUSPENSION_CHECK=true
+EnvironmentFile=/etc/omninode/kya-policy.env
+ExecStart=/usr/local/bin/omninode-service --require-kya-handshake
 Restart=on-failure
 RestartSec=3s
 NoNewPrivileges=yes

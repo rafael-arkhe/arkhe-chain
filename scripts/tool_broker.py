@@ -89,6 +89,7 @@ class ToolBroker:
     def settle_tokens(self, grant, measured):
         """Host-only, trusted provider usage; never expose settlement to a candidate."""
         with self._lock:
+            natural(grant, "grant")
             natural(measured, "measured")
             if grant not in self._grants:
                 raise ValueError("unknown or already settled grant")

@@ -11,6 +11,8 @@ Este diretório contém exclusivamente os manifestos operacionais de **Domínio 
   - Valida `OMNINODE_ALLOW_CLEARNET_FALLBACK=false` (rejeita inicialização se ativado fora de `standard`).
   - Executa sonda SOCKS5 real em `127.0.0.1:9050` (`P2P-AC13`) e inspeção da interface `wg0` via `/sys/class/net/wg0/{operstate,flags}` (`P2P-AC14`).
   - Bloqueia qualquer fallback clearnet (`I-06`, `P2P-AC15`) e degrada `/readyz` para `503` imediatamente em caso de queda do sidecar.
+- **Verificador de handshake KYA/BSL (`--require-kya-handshake` / `OMNINODE_REQUIRE_KYA_HANDSHAKE=true`):**
+  - Instancia `KyaStatusAdmissionVerifier` no bootstrap e falha fechado caso `OMNINODE_KYA_TRUSTED_PRINCIPALS`, `OMNINODE_KYA_EXPECTED_AUDIENCE` ou `OMNINODE_KYA_REQUIRED_ACTION` estejam ausentes.
 
 ## Manifestos incluídos
 

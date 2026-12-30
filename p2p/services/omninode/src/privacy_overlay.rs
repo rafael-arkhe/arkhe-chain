@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// Variáveis de ambiente que identificam runtimes stateless proibidos para Domínio B.
 pub const PROHIBITED_STATELESS_ENV_VARS: &[&str] = &[
@@ -1897,4 +1897,115 @@ impl OverlayProbe for SidecarOverlayProbe {
             })
         })
     }
+}
+
+/// Intervalo padrão (em segundos) do watchdog periódico de overlay de privacidade.
+pub const DEFAULT_OVERLAY_WATCHDOG_SECS: u64 = 15;
+
+/// Controle de ciclo de vida do watchdog periódico de overlay de privacidade (`I-06`).
+pub struct OverlayWatchdog {
+    /// Canal de cancelamento cooperativo enviado durante encerramento normal do daemon.
+    pub cancel_tx: oneshot::Sender<()>,
+    /// Sinal fail-closed disparado quando a sonda detecta perda do sidecar Tor/WireGuard após o boot.
+    pub shutdown_rx: oneshot::Receiver<OverlayError>,
+    /// Handle da tarefa assíncrona do watchdog.
+    pub handle: tokio::task::JoinHandle<()>,
+}
+
+/// Inicia um watchdog periódico fail-closed que reexecuta `probe.probe(&policy)` enquanto
+/// `policy.mode != PrivacyMode::Standard`, disparando `shutdown_rx` caso o sidecar Tor ou
+/// a interface WireGuard caia ou degrade após o boot.
+///
+/// Retorna `None` quando `policy.mode == PrivacyMode::Standard`.
+pub fn spawn_overlay_watchdog(
+    policy: PrivacyOverlayPolicy,
+    probe: Arc<dyn OverlayProbe>,
+    interval: Duration,
+) -> Option<OverlayWatchdog> {
+    if policy.mode == PrivacyMode::Standard {
+        return None;
+    }
+
+    let effective_interval = interval.max(Duration::from_millis(1));
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<OverlayError>();
+
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(effective_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consome o tick imediato inicial; a sonda já foi validada no boot.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    tracing::info!(
+                        service = "omninode",
+                        privacy_mode = %policy.mode,
+                        "Watchdog periódico de overlay de privacidade encerrado com segurança"
+                    );
+                    break;
+                }
+                _ = ticker.tick() => {
+                    let probe_res = tokio::select! {
+                        _ = &mut cancel_rx => {
+                            tracing::info!(
+                                service = "omninode",
+                                privacy_mode = %policy.mode,
+                                "Watchdog periódico de overlay de privacidade cancelado durante sonda"
+                            );
+                            break;
+                        }
+                        res = probe.probe(&policy) => res,
+                    };
+
+                    match probe_res {
+                        Ok(health) if health.is_healthy() && health.mode == policy.mode => {
+                            tracing::debug!(
+                                service = "omninode",
+                                privacy_mode = %policy.mode,
+                                tor_reachable = ?health.tor_reachable,
+                                wireguard_up = ?health.wireguard_up,
+                                "Sonda periódica de overlay de privacidade saudável"
+                            );
+                        }
+                        Ok(degraded) => {
+                            let err = OverlayError::InvalidPolicy(format!(
+                                "overlay '{}' degradado ou incoerente após o boot (mode={}, tor={:?}, wg={:?}, clearnet_blocked={})",
+                                policy.mode,
+                                degraded.mode,
+                                degraded.tor_reachable,
+                                degraded.wireguard_up,
+                                degraded.clearnet_blocked,
+                            ));
+                            tracing::error!(
+                                service = "omninode",
+                                privacy_mode = %policy.mode,
+                                error = %err,
+                                "Watchdog de overlay detectou degradação do sidecar após o boot (fail-closed)"
+                            );
+                            let _ = shutdown_tx.send(err);
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                service = "omninode",
+                                privacy_mode = %policy.mode,
+                                error = %err,
+                                "Watchdog de overlay detectou queda do sidecar Tor/WireGuard após o boot (fail-closed)"
+                            );
+                            let _ = shutdown_tx.send(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Some(OverlayWatchdog {
+        cancel_tx,
+        shutdown_rx,
+        handle,
+    })
 }

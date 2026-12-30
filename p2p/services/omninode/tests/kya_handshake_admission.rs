@@ -1517,3 +1517,305 @@ async fn production_bootstrap_rejects_unauthenticated_rpc_fail_closed() {
 
     terminate_child(&mut child);
 }
+
+#[tokio::test]
+async fn strict_flag_enforces_kya_verifier_in_omninode_bootstrap() {
+    use arkhe_consensus_core::ValidatorRegistry;
+    use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+    use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
+    use omninode_service::admission::AdmissionSnapshotFile;
+    use omninode_service::kya_handshake::{
+        ENV_ARKHE_ENV, ENV_KYA_EXPECTED_AUDIENCE, ENV_KYA_MIN_STATUS_SEQUENCE,
+        ENV_KYA_REQUIRED_ACTION, ENV_KYA_TRUSTED_PRINCIPALS, ENV_KYA_TRUSTED_STATUS_ISSUERS,
+        ENV_REQUIRE_KYA_HANDSHAKE,
+    };
+    use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_get_status(addr: SocketAddr, path: &str) -> std::io::Result<u16> {
+        let mut stream = TcpStream::connect(addr).await?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await?;
+        let head = raw.split("\r\n\r\n").next().unwrap_or("");
+        head.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP ausente")
+            })
+    }
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let dir = unique_temp_dir("kya-bootstrap-strict");
+    let db_path = dir.join("omninode_chunks.db");
+    let identity_path = dir.join("omninode-identity.key");
+    let snapshot_path = dir.join("admission_snapshot.cbor");
+
+    // 1. Flag CLI --require-kya-handshake sem variáveis de política deve falhar o boot (fail-closed).
+    let cli_missing_output = Command::new(bin)
+        .arg("--require-kya-handshake")
+        .arg("--allow-volatile-state")
+        .env_remove(ENV_REQUIRE_KYA_HANDSHAKE)
+        .env_remove(ENV_ARKHE_ENV)
+        .env_remove("OMNINODE_ENV")
+        .env_remove(ENV_KYA_TRUSTED_PRINCIPALS)
+        .env_remove(ENV_KYA_EXPECTED_AUDIENCE)
+        .env_remove(ENV_KYA_REQUIRED_ACTION)
+        .output()
+        .expect("executar omninode-service com --require-kya-handshake sem política");
+    assert_eq!(
+        cli_missing_output.status.code(),
+        Some(1),
+        "--require-kya-handshake sem política deve abortar com código 1"
+    );
+    let cli_stderr = String::from_utf8_lossy(&cli_missing_output.stderr);
+    assert!(
+        cli_stderr.contains(ENV_KYA_TRUSTED_PRINCIPALS),
+        "stderr deve indicar variável de política KYA ausente, obtido: {cli_stderr}"
+    );
+
+    // 2. Env OMNINODE_REQUIRE_KYA_HANDSHAKE=true sem variáveis de política deve falhar o boot.
+    let env_missing_output = Command::new(bin)
+        .arg("--allow-volatile-state")
+        .env(ENV_REQUIRE_KYA_HANDSHAKE, "true")
+        .env_remove(ENV_ARKHE_ENV)
+        .env_remove("OMNINODE_ENV")
+        .env_remove(ENV_KYA_TRUSTED_PRINCIPALS)
+        .output()
+        .expect("executar omninode-service com OMNINODE_REQUIRE_KYA_HANDSHAKE=true sem política");
+    assert_eq!(
+        env_missing_output.status.code(),
+        Some(1),
+        "OMNINODE_REQUIRE_KYA_HANDSHAKE=true sem política deve abortar com código 1"
+    );
+
+    // 3. Perfis staging/production ativam KYA fail-closed mesmo sem flag explícita, e rejeitam opt-out.
+    for profile in ["staging", "production"] {
+        let profile_missing = Command::new(bin)
+            .arg("--allow-volatile-state")
+            .env(ENV_ARKHE_ENV, profile)
+            .env_remove(ENV_REQUIRE_KYA_HANDSHAKE)
+            .env_remove("OMNINODE_ENV")
+            .env_remove(ENV_KYA_TRUSTED_PRINCIPALS)
+            .output()
+            .expect("executar omninode-service em perfil estrito sem política");
+        assert_eq!(
+            profile_missing.status.code(),
+            Some(1),
+            "perfil ARKHE_ENV={profile} sem política KYA deve abortar com código 1"
+        );
+
+        let profile_conflict = Command::new(bin)
+            .arg("--allow-volatile-state")
+            .env(ENV_ARKHE_ENV, profile)
+            .env(ENV_REQUIRE_KYA_HANDSHAKE, "false")
+            .env_remove("OMNINODE_ENV")
+            .output()
+            .expect("executar omninode-service tentando desabilitar KYA em perfil estrito");
+        assert_eq!(
+            profile_conflict.status.code(),
+            Some(1),
+            "OMNINODE_REQUIRE_KYA_HANDSHAKE=false em ARKHE_ENV={profile} deve abortar com código 1"
+        );
+    }
+
+    // 4. Boot E2E real com --require-kya-handshake + política KYA válida + snapshot anti-Sybil:
+    //    prova que KyaStatusAdmissionVerifier foi instanciado e acoplado em main.rs.
+    let principal = Ed25519Actor::from_seed([51u8; 32]);
+    let peer = Ed25519Actor::from_seed([52u8; 32]);
+
+    let server_identity =
+        load_or_create_persistent_keypair(&identity_path).expect("criar identidade do servidor");
+    let server_peer_id = server_identity.public().to_peer_id();
+    let peer_pk = ed25519_pubkey_from_keypair(&peer.libp2p_keypair)
+        .expect("extrair chave pública Ed25519 do peer");
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(peer_pk, 250_000, 1)
+        .expect("inscrever peer no tracker de reputação")
+        .record_successes(10);
+    let mut registry = ValidatorRegistry::new();
+    registry
+        .onboard_bonded("val-kya-peer", peer_pk, 250_000)
+        .expect("registrar peer no ValidatorRegistry");
+    let rep_snap = ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new())
+        .expect("gerar snapshot de reputação");
+    let pinned_root = rep_snap.reputation_state_root();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema")
+        .as_secs();
+    let snap_file = AdmissionSnapshotFile {
+        reputation_snapshot: rep_snap,
+        validator_registry: Some(registry),
+        captured_at_unix_secs: now_unix,
+        expected_reputation_state_root: Some(pinned_root),
+        config: Some(StakeAdmissionConfig {
+            min_bonded_stake: 200_000,
+            min_reputation_bps: 5_000,
+            max_snapshot_age_secs: 300,
+            max_snapshot_future_skew_secs: 30,
+            current_epoch: 5,
+        }),
+    };
+    std::fs::write(
+        &snapshot_path,
+        snap_file
+            .to_canonical_cbor()
+            .expect("codificar snapshot CBOR"),
+    )
+    .expect("gravar snapshot anti-Sybil");
+
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+    let remote_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", bind_addr.port())
+        .parse()
+        .expect("multiaddr válido");
+
+    let mut child = Command::new(bin)
+        .arg("--require-kya-handshake")
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
+        .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env("OMNINODE_ADMISSION_SNAPSHOT_PATH", &snapshot_path)
+        .env("OMNINODE_EXPECTED_REPUTATION_ROOT", pinned_root.to_hex())
+        .env("OMNINODE_REQUIRE_ADMISSION_SNAPSHOT", "true")
+        .env(ENV_ARKHE_ENV, "production")
+        .env(ENV_REQUIRE_KYA_HANDSHAKE, "true")
+        .env(ENV_KYA_TRUSTED_PRINCIPALS, &principal.did)
+        .env(ENV_KYA_TRUSTED_STATUS_ISSUERS, &principal.did)
+        .env(ENV_KYA_EXPECTED_AUDIENCE, TEST_AUDIENCE)
+        .env(ENV_KYA_REQUIRED_ACTION, TEST_ACTION)
+        .env(ENV_KYA_MIN_STATUS_SEQUENCE, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode-service com --require-kya-handshake");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(200) = http_get_status(health_addr, "/readyz").await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "omninode-service com política KYA válida não ficou pronto em /readyz"
+    );
+
+    // 4a. Antes do PeerHandshake KYA, RPC deve ser rejeitada mesmo com snapshot anti-Sybil válido.
+    let unauthenticated_rpc = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        unauthenticated_rpc.is_err(),
+        "RPC sem PeerHandshake KYA deve ser rejeitada quando --require-kya-handshake está ativo"
+    );
+
+    // 4b. PeerHandshake com credenciais DID/Mandate/BSL válidas deve ser admitido.
+    let live_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema")
+        .as_secs();
+    let valid_creds = build_valid_credentials(
+        &principal,
+        &peer,
+        live_now.saturating_sub(2),
+        1,
+        live_now.saturating_sub(10),
+        live_now + 240,
+        false,
+    );
+    let hs_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(valid_creds),
+        },
+    )
+    .await
+    .expect("PeerHandshake KYA válido sobre libp2p");
+    assert!(
+        matches!(hs_resp, OmniNodeResponse::HandshakeAdmitted { .. }),
+        "esperado HandshakeAdmitted após credenciais KYA válidas, obtido: {hs_resp:?}"
+    );
+
+    // 4c. Após admissão KYA, RPC ChainStatus deve ser autorizada.
+    let status_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        remote_addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("ChainStatus após PeerHandshake KYA válido");
+    assert!(matches!(
+        status_resp,
+        OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM ao omninode-service");
+        assert!(kill_status.success());
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child.try_wait().expect("aguardar saída do omninode") {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "omninode-service não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(exit_status.code(), Some(0));
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // 5. Manifestos operacionais em ops/ devem ativar --require-kya-handshake e OMNINODE_REQUIRE_KYA_HANDSHAKE.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ops/domain-b/omninode-privacy-overlay");
+    let deployment = std::fs::read_to_string(manifest_dir.join("k8s/deployment.yaml"))
+        .expect("ler ops/domain-b/omninode-privacy-overlay/k8s/deployment.yaml");
+    assert!(deployment.contains("--require-kya-handshake"));
+    assert!(deployment.contains("OMNINODE_REQUIRE_KYA_HANDSHAKE"));
+    assert!(deployment.contains("OMNINODE_KYA_TRUSTED_PRINCIPALS"));
+    assert!(deployment.contains("OMNINODE_KYA_EXPECTED_AUDIENCE"));
+    assert!(deployment.contains("OMNINODE_KYA_REQUIRED_ACTION"));
+
+    let systemd_unit = std::fs::read_to_string(manifest_dir.join("systemd/arkhe-omninode.service"))
+        .expect("ler ops/domain-b/omninode-privacy-overlay/systemd/arkhe-omninode.service");
+    assert!(systemd_unit.contains("OMNINODE_REQUIRE_KYA_HANDSHAKE=true"));
+    assert!(systemd_unit.contains("--require-kya-handshake"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

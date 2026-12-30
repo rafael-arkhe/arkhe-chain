@@ -303,3 +303,78 @@ def test_cli_accepts_safe_diff_all_and_fails_closed_on_unsafe_input(tmp_path: Pa
     )
     assert fail_proc.returncode != 0
     assert "FAIL_CLOSED:" in fail_proc.stderr
+
+
+def test_aux_slot_clear_and_overwrite_fail_closed() -> None:
+    # 1. Limpar slot 0 de ARM com faixa inativa (900 900) deve remover ARM (last-write-wins)
+    diff_cleared_arm = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 0 0 0 900 900 0 0\n"
+    cleared_profile = normalizer.normalize_diff_all(diff_cleared_arm)
+    assert "arm" not in cleared_profile["modes"]
+    cleared_errors = normalizer.validate_profile(cleared_profile, normalizer.FC_PROFILE_SCHEMA)
+    assert cleared_errors, "Limpeza do slot 0 de ARM com `900 900` deve falhar a validação."
+    assert any("arm" in err for err in cleared_errors)
+
+    # 2. Sobrescrever slot 0 de ARM com outro modo (ANGLE) deve remover ARM e substituir o slot
+    diff_overwritten_arm = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 0 1 1 1300 1700 0 0\n"
+    overwritten_profile = normalizer.normalize_diff_all(diff_overwritten_arm)
+    assert "arm" not in overwritten_profile["modes"]
+    overwritten_errors = normalizer.validate_profile(
+        overwritten_profile, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert overwritten_errors, "Sobrescrita do slot 0 de ARM por ANGLE deve falhar a validação."
+    assert any("arm" in err for err in overwritten_errors)
+
+    # 3. Limpar slot 1 (ANGLE) mantém ARM no slot 0 e remove ANGLE de additional_modes
+    diff_cleared_angle = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 1 1 1 900 900 0 0\n"
+    cleared_angle_profile = normalizer.normalize_diff_all(diff_cleared_angle)
+    assert cleared_angle_profile["modes"]["arm"]["aux_channel"] == "AUX1"
+    assert "additional_modes" not in cleared_angle_profile["modes"]
+    assert normalizer.validate_profile(cleared_angle_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+@pytest.mark.parametrize(
+    "malformed_line",
+    [
+        "aux 0 0 0 1700",
+        "aux bad 0 0 1700 2100 0 0",
+        "aux",
+        "set failsafe_procedure DROP",
+        "set failsafe_procedure =",
+        "set = DROP",
+        "set failsafe_procedure = DROP EXTRA",
+        "map",
+        "map AETR 1234",
+        "serial 0 64",
+        "serial invalid line",
+    ],
+)
+def test_malformed_aux_or_set_lines_rejected(malformed_line: str) -> None:
+    malformed_diff = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\n{malformed_line}\n"
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(malformed_diff)
+
+
+def test_valid_serial_line_accepted_in_diff_all() -> None:
+    diff_with_serial = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nserial 0 64 115200 57600 0 115200\n"
+    profile = normalizer.normalize_diff_all(diff_with_serial)
+    assert normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+@pytest.mark.parametrize(
+    ("tx_version", "rx_version"),
+    [
+        ("2.5.0", "2.5.1"),
+        ("2.5.1", "2.5.1"),
+        ("1.2.0", "1.2.1"),
+    ],
+)
+def test_radio_profile_rejects_elrs_below_v3(tx_version: str, rx_version: str) -> None:
+    legacy_radio = normalizer.normalize_radio_profile(
+        edgetx_version="2.10.4",
+        elrs_tx_version=tx_version,
+        elrs_rx_version=rx_version,
+    )
+    assert legacy_radio["link"]["major_version_match"] is True
+    errors = normalizer.validate_profile(legacy_radio, normalizer.RADIO_PROFILE_SCHEMA)
+    assert errors, f"ELRS {tx_version}/{rx_version} (< 3.x) deveria ser rejeitado."
+    assert any("tx_major" in err or "rx_major" in err or "oneOf" in err for err in errors)
