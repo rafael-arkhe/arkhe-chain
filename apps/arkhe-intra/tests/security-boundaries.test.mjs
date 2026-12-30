@@ -1119,19 +1119,7 @@ test('GET /api/usf/snapshot: owner-gated 403, fail-closed 503, rate limit 429 co
       assert.equal(badDigestBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
       assert.match(badDigestBody.error, /SHA-256/i);
 
-      // 3b. Chaves duplicadas em registry.json (sombreamento de network_fetch_allowed) e no perfil RC4 devem falhar fechado com 503
-      const repoUsfRc4Dir = fileURLToPath(new URL('../../../schemas/usf/canon_v1_rc4', import.meta.url));
-      const brokenRc4Dir = join(brokenRoot, 'schemas', 'usf', 'canon_v1_rc4');
-      mkdirSync(brokenRc4Dir, { recursive: true });
-      writeFileSync(
-        join(brokenRc4Dir, 'usf_canon_v1_rc4_reconstructed.proto'),
-        readFileSync(join(repoUsfRc4Dir, 'usf_canon_v1_rc4_reconstructed.proto')),
-      );
-      writeFileSync(
-        join(brokenRc4Dir, 'usf_canon_v1_rc4_normative_profile.json'),
-        readFileSync(join(repoUsfRc4Dir, 'usf_canon_v1_rc4_normative_profile.json')),
-      );
-
+      // 3b. registry.json com chave duplicada (network_fetch_allowed) deve falhar fechado com 503
       writeFileSync(
         join(brokenRoot, 'schemas', 'usf', 'registry.json'),
         '{"network_fetch_allowed":true,"network_fetch_allowed":false,"schemas":[]}',
@@ -1142,34 +1130,48 @@ test('GET /api/usf/snapshot: owner-gated 403, fail-closed 503, rate limit 429 co
           'X-Forwarded-For': '198.51.100.16',
         },
       });
-      assert.equal(
-        dupRegistryRes.status,
-        503,
-        'registry.json com chave duplicada (sombreamento de network_fetch_allowed) deve falhar fechado com 503',
-      );
+      assert.equal(dupRegistryRes.status, 503, 'registry.json com chave duplicada deve falhar fechado com 503');
       const dupRegistryBody = await dupRegistryRes.json();
       assert.equal(dupRegistryBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
       assert.match(dupRegistryBody.error, /JSON inválido em schemas\/usf\/registry\.json/i);
 
+      // 3c. registry.json com colisão NFC/NFD deve falhar fechado com 503
       writeFileSync(
         join(brokenRoot, 'schemas', 'usf', 'registry.json'),
-        JSON.stringify({ network_fetch_allowed: false, schemas: [] }),
+        '{"network_fetch_allowed":false,"schemas":[],"caf\\u00e9":"FORGED","cafe\\u0301":"REAL"}',
       );
-      writeFileSync(
-        join(brokenRc4Dir, 'usf_canon_v1_rc4_normative_profile.json'),
-        '{"counts":{"messages":40,"messages":41},"canonical_jcs_rules":{"float_allowed":false}}',
-      );
-      const dupRc4Res = await fetch(`${baseUrl}/api/usf/snapshot`, {
+      const nfcRegistryRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
         headers: {
           Cookie: `arkhe_session=${ownerSession.token}`,
           'X-Forwarded-For': '198.51.100.17',
         },
       });
-      assert.equal(
-        dupRc4Res.status,
-        503,
-        'usf_canon_v1_rc4_normative_profile.json com chave duplicada deve falhar fechado com 503',
+      assert.equal(nfcRegistryRes.status, 503, 'registry.json com colisão NFC/NFD deve falhar fechado com 503');
+      const nfcRegistryBody = await nfcRegistryRes.json();
+      assert.equal(nfcRegistryBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.match(nfcRegistryBody.error, /JSON inválido em schemas\/usf\/registry\.json/i);
+
+      // 3d. perfil normativo RC4 com chave duplicada deve falhar fechado com 503
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'registry.json'),
+        JSON.stringify({ network_fetch_allowed: false, schemas: [] }),
       );
+      mkdirSync(join(brokenRoot, 'schemas', 'usf', 'canon_v1_rc4'), { recursive: true });
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'canon_v1_rc4', 'usf_canon_v1_rc4_normative_profile.json'),
+        '{"profile_version":"usf.canon.v1.rc4","profile_version":"forged","messages":[],"enums":[]}',
+      );
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'canon_v1_rc4', 'usf_canon_v1_rc4_reconstructed.proto'),
+        'syntax = "proto3";\n',
+      );
+      const dupRc4Res = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.18',
+        },
+      });
+      assert.equal(dupRc4Res.status, 503, 'perfil normativo RC4 com chave duplicada deve falhar fechado com 503');
       const dupRc4Body = await dupRc4Res.json();
       assert.equal(dupRc4Body.code, 'USF_SNAPSHOT_UNAVAILABLE');
       assert.match(dupRc4Body.error, /JSON inválido no perfil normativo RC4/i);

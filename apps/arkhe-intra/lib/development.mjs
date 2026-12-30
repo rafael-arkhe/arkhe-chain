@@ -19,7 +19,7 @@ import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
-import { evaluateUsfAgiTelemetryJson } from './usf-agi-contract.ts';
+import { evaluateUsfAgiTelemetryJson, parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 const execute = promisify(execFile);
 const sha = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -603,168 +603,6 @@ function parseStrictUtcTimestampNanos(raw) {
 }
 
 /**
- * Parser JSON estrito (UTF-8 fatal, NFC, rejeição de chaves duplicadas e números não finitos).
- */
-function parseStrictUsfJson(rawInput) {
-  let text;
-  if (rawInput instanceof Uint8Array || Buffer.isBuffer(rawInput)) {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(rawInput);
-  } else if (typeof rawInput === 'string') {
-    text = rawInput;
-  } else {
-    throw new Error('Entrada JSON inválida.');
-  }
-  const src = text.normalize('NFC');
-  let pos = 0;
-  const len = src.length;
-
-  function skipWs() {
-    while (pos < len) {
-      const ch = src.charCodeAt(pos);
-      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) pos += 1;
-      else break;
-    }
-  }
-
-  function parseString() {
-    const start = pos;
-    if (src[pos] !== '"') throw new Error(`Esperado '"' na posição ${pos}`);
-    pos += 1;
-    while (pos < len) {
-      const ch = src[pos];
-      if (ch === '\\') {
-        pos += 2;
-        if (pos > len) throw new Error('Escape JSON incompleto');
-        continue;
-      }
-      if (ch === '"') {
-        pos += 1;
-        return JSON.parse(src.slice(start, pos)).normalize('NFC');
-      }
-      if (ch.charCodeAt(0) < 0x20) throw new Error('Caractere de controle não escapado em string JSON');
-      pos += 1;
-    }
-    throw new Error('String JSON não terminada');
-  }
-
-  function parseNumber() {
-    const start = pos;
-    if (src[pos] === '-') pos += 1;
-    if (pos >= len) throw new Error('Número JSON incompleto');
-    if (src[pos] === '0') {
-      pos += 1;
-    } else if (src[pos] >= '1' && src[pos] <= '9') {
-      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
-    } else {
-      throw new Error(`Número JSON inválido na posição ${start}`);
-    }
-    if (src[pos] === '.') {
-      pos += 1;
-      if (pos >= len || src[pos] < '0' || src[pos] > '9') throw new Error('Fração numérica inválida');
-      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
-    }
-    if (src[pos] === 'e' || src[pos] === 'E') {
-      pos += 1;
-      if (src[pos] === '+' || src[pos] === '-') pos += 1;
-      if (pos >= len || src[pos] < '0' || src[pos] > '9') throw new Error('Expoente numérico inválido');
-      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
-    }
-    const rawNum = src.slice(start, pos);
-    const num = Number(rawNum);
-    if (!Number.isFinite(num)) throw new Error(`Número JSON não finito: ${rawNum}`);
-    return Object.is(num, -0) ? 0 : num;
-  }
-
-  function parseArray() {
-    pos += 1; // '['
-    const out = [];
-    skipWs();
-    if (src[pos] === ']') {
-      pos += 1;
-      return out;
-    }
-    while (pos < len) {
-      out.push(parseValue());
-      skipWs();
-      if (src[pos] === ',') {
-        pos += 1;
-        skipWs();
-        continue;
-      }
-      if (src[pos] === ']') {
-        pos += 1;
-        return out;
-      }
-      throw new Error(`Esperado ',' ou ']' em array JSON na posição ${pos}`);
-    }
-    throw new Error('Array JSON não terminado');
-  }
-
-  function parseObject() {
-    pos += 1; // '{'
-    const out = {};
-    const seenKeys = new Set();
-    skipWs();
-    if (src[pos] === '}') {
-      pos += 1;
-      return out;
-    }
-    while (pos < len) {
-      skipWs();
-      const key = parseString();
-      if (seenKeys.has(key)) {
-        throw new Error(`Chave JSON duplicada rejeitada (fail-closed): '${key}'`);
-      }
-      seenKeys.add(key);
-      skipWs();
-      if (src[pos] !== ':') throw new Error(`Esperado ':' após chave '${key}'`);
-      pos += 1;
-      out[key] = parseValue();
-      skipWs();
-      if (src[pos] === ',') {
-        pos += 1;
-        skipWs();
-        continue;
-      }
-      if (src[pos] === '}') {
-        pos += 1;
-        return out;
-      }
-      throw new Error(`Esperado ',' ou '}' em objeto JSON na posição ${pos}`);
-    }
-    throw new Error('Objeto JSON não terminado');
-  }
-
-  function parseValue() {
-    skipWs();
-    if (pos >= len) throw new Error('Fim inesperado de entrada JSON');
-    const ch = src[pos];
-    if (ch === '{') return parseObject();
-    if (ch === '[') return parseArray();
-    if (ch === '"') return parseString();
-    if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
-    if (src.startsWith('true', pos)) {
-      pos += 4;
-      return true;
-    }
-    if (src.startsWith('false', pos)) {
-      pos += 5;
-      return false;
-    }
-    if (src.startsWith('null', pos)) {
-      pos += 4;
-      return null;
-    }
-    throw new Error(`Token JSON inesperado na posição ${pos}`);
-  }
-
-  const parsed = parseValue();
-  skipWs();
-  if (pos !== len) throw new Error(`Conteúdo excedente após valor JSON na posição ${pos}`);
-  return parsed;
-}
-
-/**
  * Serialização determinística conforme RFC 8785 (JCS) + UTF-8 NFC.
  */
 export function canonicalizeUsfJcs(value) {
@@ -998,7 +836,7 @@ export function evaluateUsfAcMatrixTelemetryJson(rawJson, nowUtc = now(), source
 
   let parsed;
   try {
-    parsed = parseStrictUsfJson(rawJson);
+    parsed = parseStrictUsfAgiJson(rawJson);
   } catch (err) {
     return failClosedTelemetryEvaluation(
       'FAIL_CLOSED_INVALID',
@@ -1192,7 +1030,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   }
   let rawRegistry;
   try {
-    rawRegistry = parseStrictUsfJson(fs.readFileSync(registryPath));
+    rawRegistry = parseStrictUsfAgiJson(fs.readFileSync(registryPath));
   } catch {
     throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido em schemas/usf/registry.json.');
   }
@@ -1251,9 +1089,12 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   }
   let profile;
   try {
-    profile = parseStrictUsfJson(fs.readFileSync(profilePath));
+    profile = parseStrictUsfAgiJson(fs.readFileSync(profilePath));
   } catch {
     throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido no perfil normativo RC4.');
+  }
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Formato inválido no perfil normativo RC4.');
   }
   const reconSha = sha(fs.readFileSync(reconProtoPath));
   const reconMatches = reconSha === EXPECTED_RC4_RECONSTRUCTED_PROTO_SHA256;
