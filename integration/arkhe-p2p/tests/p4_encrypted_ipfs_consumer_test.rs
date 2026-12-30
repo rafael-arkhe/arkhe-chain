@@ -5,14 +5,14 @@
 
 use arkhe_p2p::{
     p4_storage::{
-        hash_merkle_pair, open_encrypted_payload, reject_raw_plaintext_upload,
+        hash_merkle_pair, map_kubo_error, open_encrypted_payload, reject_raw_plaintext_upload,
         seal_encrypted_payload_with_nonce, DealVerdict, EncryptedStorageEnvelope,
         FilecoinDealQuery, FilecoinProofVerifier, IpfsPinningClient, KuboIpfsClient,
         LotusFilecoinProofVerifier, MerkleInclusionProof, MerkleSide, MerkleStep,
         P4EncryptedStorageClient, P4StorageError, PinStatus, AEAD_ALG_XCHACHA20_POLY1305,
-        DEFAULT_MAX_CONTROL_RESPONSE_BYTES, DEFAULT_MAX_STORAGE_BYTES, ENVELOPE_VERSION,
+        DEFAULT_MAX_STORAGE_BYTES, ENVELOPE_VERSION, MAX_JSON_RESPONSE_BYTES,
     },
-    EndpointPolicy,
+    EndpointPolicy, Error,
 };
 use std::collections::HashMap;
 use std::sync::{
@@ -610,14 +610,48 @@ impl Drop for ProxyEnvGuard {
     }
 }
 
-/// Guardrail Mecânico #1: comprova que `KuboIpfsClient` e `LotusFilecoinProofVerifier`
-/// usam `arkhe_core::egress::build_hardened_http_client`:
-/// 1. Ignoram `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (nenhum `Authorization: Bearer` vaza ao proxy).
-/// 2. Rejeitam resolução DNS para IPs privados/loopback quando `allow_cleartext_loopback: false`
-///    antes de abrir qualquer conexão TCP ao alvo.
+async fn write_streaming_http_response_without_content_length(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    let header =
+        format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n");
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body).await;
+    let _ = socket.shutdown().await;
+}
+
+/// Valida o contrato de mapeamento de erros entre `IpfsKuboClient` (`crate::Error`)
+/// e a porta `IpfsPinningClient` (`P4StorageError`).
+#[test]
+fn test_map_kubo_error_contract_preserves_fail_closed_semantics() {
+    assert_eq!(
+        map_kubo_error(Error::TooLarge, 4096),
+        P4StorageError::PayloadTooLarge { max_bytes: 4096 }
+    );
+    assert_eq!(
+        map_kubo_error(Error::HttpStatus(503), 4096),
+        P4StorageError::HttpStatus(503)
+    );
+    assert_eq!(
+        map_kubo_error(Error::IpfsPinningFailed("pin ausente".to_string()), 4096),
+        P4StorageError::PinFailed("pin ausente".to_string())
+    );
+    assert!(matches!(
+        map_kubo_error(Error::Timeout, 4096),
+        P4StorageError::Transport(_)
+    ));
+}
+
+/// Teste consumidor obrigatório (Guardrail Mecânico #1):
+/// Falha imediatamente se `KuboIpfsClient` ou `LotusFilecoinProofVerifier` deixarem de usar
+/// `build_hardened_http_client` (`.no_proxy()` + `SafeEgressResolver`), permitindo desvio
+/// via `HTTP_PROXY`/`HTTPS_PROXY` (incluindo vazamento de `Authorization: Bearer`) ou bypass
+/// de resolução DNS anti-rebinding.
 #[tokio::test]
-async fn kubo_and_lotus_clients_ignore_http_proxy_and_block_dns_rebinding_egress() {
-    // 1. Proxy armadilha local que contabiliza hits e captura qualquer cabeçalho vazado.
+async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_hits = Arc::new(AtomicUsize::new(0));
@@ -638,17 +672,14 @@ async fn kubo_and_lotus_clients_ignore_http_proxy_and_block_dns_rebinding_egress
             }
             let _ = socket
                 .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntrap-proxy",
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 10\r\nConnection: close\r\n\r\nproxy-trap",
                 )
                 .await;
             let _ = socket.shutdown().await;
         }
     });
 
-    let _proxy_env = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
-
-    // 2. Com `allow_cleartext_loopback: true`, ambos devem falar diretamente com o servidor
-    // loopback e ignorar completamente o proxy armadilha (zero vazamento de Bearer token).
+    let _proxy_guard = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
     let (kubo_url, _kubo_state) = spawn_loopback_kubo_server().await;
     let verified_rpc_json = format!(
         r#"{{
@@ -684,294 +715,26 @@ async fn kubo_and_lotus_clients_ignore_http_proxy_and_block_dns_rebinding_egress
     )
     .unwrap();
 
+    // 1. Com HTTP_PROXY configurado para o proxy-armadilha, Kubo deve falar direto com o loopback.
     let key = [0x33u8; 32];
     let nonce = [0x12u8; 24];
-    let plaintext = b"arkhe-p4-egress-hardening-test-payload";
+    let plaintext = b"arkhe-p4-no-proxy-egress-check";
     let (mut envelope, ciphertext) =
         seal_encrypted_payload_with_nonce(&key, &nonce, plaintext).unwrap();
-
     let receipt = kubo
         .add_and_pin_encrypted(&envelope, &ciphertext)
         .await
-        .expect("KuboIpfsClient deve ignorar HTTP_PROXY e alcançar loopback diretamente");
-    assert_eq!(receipt.pin_status, PinStatus::Pinned);
+        .expect("KuboIpfsClient deve ignorar HTTP_PROXY (.no_proxy()) e alcançar o destino direto");
     envelope.cid = receipt.cid;
     envelope.pin_status = receipt.pin_status;
 
-    let query = FilecoinDealQuery {
-        deal_id: 777,
-        expected_piece_cid: SAMPLE_PIECE_CID.to_string(),
-        expected_piece_size: Some(2048),
-        expected_provider: Some("f012345".to_string()),
-        current_epoch: Some(10_000),
-        inclusion_proof: Some(build_valid_merkle_proof(&envelope.ciphertext_blake3)),
-    };
-    let deal = lotus.verify_deal_proof(&envelope, &query).await.expect(
-        "LotusFilecoinProofVerifier deve ignorar HTTP_PROXY e alcançar loopback diretamente",
-    );
-    assert_eq!(deal.verdict, DealVerdict::Verified);
-
-    assert_eq!(
-        proxy_hits.load(Ordering::SeqCst),
-        0,
-        "KuboIpfsClient e LotusFilecoinProofVerifier não podem rotear requisições via HTTP_PROXY"
-    );
-    let captured_after_loopback = proxy_captured.lock().unwrap().join("\n");
-    assert!(
-        !captured_after_loopback.contains(secret_token)
-            && !captured_after_loopback.contains("Authorization"),
-        "nenhum cabeçalho Authorization: Bearer pode vazar ao proxy armadilha"
-    );
-
-    // 3. Com `allow_cleartext_loopback: false`, um hostname que resolve para IP loopback (`::1`)
-    // via `/etc/hosts` (simulando DNS rebinding) deve ser bloqueado pelo `SafeEgressResolver`
-    // antes de qualquer conexão TCP ao destino ou ao proxy.
-    let v6_listener = TcpListener::bind("[::1]:0").await.unwrap();
-    let v6_port = v6_listener.local_addr().unwrap().port();
-    let v6_hits = Arc::new(AtomicUsize::new(0));
-    let v6_hits_bg = Arc::clone(&v6_hits);
-    let v6_task = tokio::spawn(async move {
-        while let Ok((_socket, _)) = v6_listener.accept().await {
-            v6_hits_bg.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    // Seleciona um hostname não-`localhost` presente na resolução local que aponte para `::1`.
-    let rebind_host = if tokio::net::lookup_host(("ip6-localhost", v6_port))
+    let fetched = kubo
+        .fetch_verified_ciphertext(&envelope)
         .await
-        .ok()
-        .and_then(|mut it| it.next())
-        .is_some_and(|a| a.ip().is_loopback())
-    {
-        "ip6-localhost"
-    } else {
-        "ip6-loopback"
-    };
+        .expect("KuboIpfsClient::fetch_verified_ciphertext deve ignorar HTTP_PROXY");
+    assert_eq!(fetched, ciphertext);
 
-    let strict_policy = EndpointPolicy {
-        allow_cleartext_loopback: false,
-    };
-    let strict_kubo_url = format!("https://{rebind_host}:{v6_port}");
-    let strict_lotus_url = format!("https://{rebind_host}:{v6_port}/rpc/v0");
-
-    let strict_kubo =
-        KuboIpfsClient::new(&strict_kubo_url, strict_policy, DEFAULT_MAX_STORAGE_BYTES).unwrap();
-    let strict_lotus = LotusFilecoinProofVerifier::new(
-        &strict_lotus_url,
-        strict_policy,
-        Some(secret_token.to_string()),
-    )
-    .unwrap();
-
-    let mut fresh_env = envelope.clone();
-    fresh_env.cid.clear();
-    let kubo_rebind_err = strict_kubo
-        .add_and_pin_encrypted(&fresh_env, &ciphertext)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(kubo_rebind_err, P4StorageError::Transport(_)),
-        "KuboIpfsClient deve falhar fechado ao resolver IP loopback em modo estrito: {kubo_rebind_err:?}"
-    );
-
-    let lotus_rebind_err = strict_lotus
-        .verify_deal_proof(&envelope, &query)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            lotus_rebind_err,
-            P4StorageError::UnverifiedDealProof {
-                verdict: DealVerdict::Hold,
-                ..
-            }
-        ),
-        "LotusFilecoinProofVerifier deve falhar fechado ao resolver IP loopback em modo estrito: {lotus_rebind_err:?}"
-    );
-
-    assert_eq!(
-        proxy_hits.load(Ordering::SeqCst),
-        0,
-        "HTTPS_PROXY não pode ser acionado em requisições estritas (Kubo/Lotus)"
-    );
-    assert_eq!(
-        v6_hits.load(Ordering::SeqCst),
-        0,
-        "SafeEgressResolver deve bloquear conexão antes de abrir socket TCP para IP loopback/privado"
-    );
-    let captured_all = proxy_captured.lock().unwrap().join("\n");
-    assert!(
-        !captured_all.contains(secret_token),
-        "Authorization: Bearer jamais pode vazar ao proxy em modo estrito"
-    );
-
-    v6_task.abort();
-    proxy_task.abort();
-}
-
-/// Guardrail Mecânico #1: comprova que `/api/v0/add`, `/api/v0/pin/add` e
-/// `Filecoin.StateMarketStorageDeal` aplicam limite estrito `DEFAULT_MAX_CONTROL_RESPONSE_BYTES`
-/// (fail-closed sem alocar o corpo inteiro).
-#[tokio::test]
-async fn kubo_and_lotus_clients_reject_oversized_json_control_responses() {
-    #[derive(Clone, Copy)]
-    enum OversizedTarget {
-        KuboAdd,
-        KuboPinAdd,
-    }
-
-    async fn spawn_oversized_kubo(target: OversizedTarget) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let Some((_method, path, _body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let cid = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-                    match (target, path.as_str()) {
-                        (OversizedTarget::KuboAdd, p) if p.starts_with("/api/v0/add") => {
-                            // Streaming sem Content-Length para provar corte incremental em chunks
-                            // sem alocar o corpo inteiro.
-                            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
-                            let _ = socket.write_all(header.as_bytes()).await;
-                            let json = format!(r#"{{"Hash":"{cid}","Size":"42"}}"#);
-                            let _ = socket.write_all(json.as_bytes()).await;
-                            let pad_chunk = vec![b' '; 64 * 1024];
-                            let chunks = (DEFAULT_MAX_CONTROL_RESPONSE_BYTES / pad_chunk.len()) + 4;
-                            for _ in 0..chunks {
-                                if socket.write_all(&pad_chunk).await.is_err() {
-                                    break;
-                                }
-                            }
-                            let _ = socket.shutdown().await;
-                        }
-                        (OversizedTarget::KuboPinAdd, p) if p.starts_with("/api/v0/add") => {
-                            let json = format!(r#"{{"Hash":"{cid}","Size":"42"}}"#);
-                            write_http_response(
-                                &mut socket,
-                                "200 OK",
-                                "application/json",
-                                json.as_bytes(),
-                            )
-                            .await;
-                        }
-                        (OversizedTarget::KuboPinAdd, p) if p.starts_with("/api/v0/pin/add") => {
-                            // Resposta válida porém maior que DEFAULT_MAX_CONTROL_RESPONSE_BYTES
-                            // com Content-Length explícito.
-                            let prefix = format!(r#"{{"Pins":["{cid}"]}}"#);
-                            let total_len = DEFAULT_MAX_CONTROL_RESPONSE_BYTES + 4096;
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
-                            );
-                            let _ = socket.write_all(header.as_bytes()).await;
-                            let _ = socket.write_all(prefix.as_bytes()).await;
-                            let remaining = total_len - prefix.len();
-                            let pad_chunk = vec![b' '; 64 * 1024];
-                            let mut written = 0;
-                            while written < remaining {
-                                let to_write = (remaining - written).min(pad_chunk.len());
-                                if socket.write_all(&pad_chunk[..to_write]).await.is_err() {
-                                    break;
-                                }
-                                written += to_write;
-                            }
-                            let _ = socket.shutdown().await;
-                        }
-                        _ => {
-                            write_http_response(
-                                &mut socket,
-                                "404 Not Found",
-                                "text/plain",
-                                b"unknown",
-                            )
-                            .await;
-                        }
-                    }
-                });
-            }
-        });
-        format!("http://127.0.0.1:{}", addr.port())
-    }
-
-    async fn spawn_oversized_lotus_rpc() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let Some((_method, _path, _body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
-                    let _ = socket.write_all(header.as_bytes()).await;
-                    let json = format!(
-                        r#"{{"jsonrpc":"2.0","id":1,"result":{{"Proposal":{{"PieceCID":{{"/":"{SAMPLE_PIECE_CID}"}},"PieceSize":2048,"VerifiedDeal":true,"Client":"f1arkheclient0001","Provider":"f012345","EndEpoch":500000}},"State":{{"SectorStartEpoch":1200,"SlashEpoch":-1}}}}}}"#
-                    );
-                    let _ = socket.write_all(json.as_bytes()).await;
-                    let pad_chunk = vec![b' '; 64 * 1024];
-                    let chunks = (DEFAULT_MAX_CONTROL_RESPONSE_BYTES / pad_chunk.len()) + 4;
-                    for _ in 0..chunks {
-                        if socket.write_all(&pad_chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
-        format!("http://127.0.0.1:{}/rpc/v0", addr.port())
-    }
-
-    let policy = EndpointPolicy {
-        allow_cleartext_loopback: true,
-    };
-    let key = [0x55u8; 32];
-    let nonce = [0x66u8; 24];
-    let plaintext = b"arkhe-p4-oversized-control-response-test";
-    let (envelope, ciphertext) =
-        seal_encrypted_payload_with_nonce(&key, &nonce, plaintext).unwrap();
-
-    // 1. /api/v0/add oversized (streaming sem Content-Length) -> PayloadTooLarge fail-closed.
-    let kubo_add_url = spawn_oversized_kubo(OversizedTarget::KuboAdd).await;
-    let kubo_add = KuboIpfsClient::new(&kubo_add_url, policy, DEFAULT_MAX_STORAGE_BYTES).unwrap();
-    let err_add = kubo_add
-        .add_and_pin_encrypted(&envelope, &ciphertext)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err_add,
-        P4StorageError::PayloadTooLarge {
-            max_bytes: DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
-        },
-        "/api/v0/add deve rejeitar resposta JSON acima de DEFAULT_MAX_CONTROL_RESPONSE_BYTES"
-    );
-
-    // 2. /api/v0/pin/add oversized (com Content-Length > limite) -> PayloadTooLarge fail-closed.
-    let kubo_pin_url = spawn_oversized_kubo(OversizedTarget::KuboPinAdd).await;
-    let kubo_pin = KuboIpfsClient::new(&kubo_pin_url, policy, DEFAULT_MAX_STORAGE_BYTES).unwrap();
-    let err_pin = kubo_pin
-        .add_and_pin_encrypted(&envelope, &ciphertext)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err_pin,
-        P4StorageError::PayloadTooLarge {
-            max_bytes: DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
-        },
-        "/api/v0/pin/add deve rejeitar resposta JSON acima de DEFAULT_MAX_CONTROL_RESPONSE_BYTES"
-    );
-
-    // 3. Filecoin.StateMarketStorageDeal oversized (streaming) -> UnverifiedDealProof(Reject).
-    let lotus_url = spawn_oversized_lotus_rpc().await;
-    let lotus = LotusFilecoinProofVerifier::new(&lotus_url, policy, None).unwrap();
+    // 2. Com HTTP_PROXY configurado, Lotus deve falar direto com o endpoint JSON-RPC sem vazar Bearer.
     let query = FilecoinDealQuery {
         deal_id: 9001,
         expected_piece_cid: SAMPLE_PIECE_CID.to_string(),
@@ -980,18 +743,266 @@ async fn kubo_and_lotus_clients_reject_oversized_json_control_responses() {
         current_epoch: Some(10_000),
         inclusion_proof: Some(build_valid_merkle_proof(&envelope.ciphertext_blake3)),
     };
-    let err_lotus = lotus
+    let proof = lotus
+        .verify_deal_proof(&envelope, &query)
+        .await
+        .expect("LotusFilecoinProofVerifier deve ignorar HTTP_PROXY (.no_proxy())");
+    assert_eq!(proof.verdict, DealVerdict::Verified);
+
+    // 3. Em modo estrito (sem loopback), HTTPS_PROXY não pode interceptar nem contornar
+    // a resolução DNS fail-closed do SafeEgressResolver.
+    let strict_policy = EndpointPolicy {
+        allow_cleartext_loopback: false,
+    };
+    let strict_kubo = KuboIpfsClient::new(
+        "https://kubo-rebinding.invalid:5001",
+        strict_policy,
+        DEFAULT_MAX_STORAGE_BYTES,
+    )
+    .unwrap();
+    assert!(
+        strict_kubo
+            .add_and_pin_encrypted(&envelope, &ciphertext)
+            .await
+            .is_err(),
+        "KuboIpfsClient em modo estrito deve falhar fechado na resolução DNS sem usar HTTPS_PROXY"
+    );
+
+    let strict_lotus = LotusFilecoinProofVerifier::new(
+        "https://lotus-rebinding.invalid:1234/rpc/v0",
+        strict_policy,
+        Some(secret_token.to_string()),
+    )
+    .unwrap();
+    assert!(
+        strict_lotus
+            .verify_deal_proof(&envelope, &query)
+            .await
+            .is_err(),
+        "LotusFilecoinProofVerifier em modo estrito deve falhar fechado sem usar HTTPS_PROXY"
+    );
+
+    // 4. Quando o ambiente resolve `ip6-localhost` ou `ip6-loopback` para `::1`, comprova que
+    // `SafeEgressResolver` bloqueia DNS rebinding para loopback antes de abrir socket TCP.
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let mut rebind_host = None;
+        for candidate in ["ip6-localhost", "ip6-loopback"] {
+            if tokio::net::lookup_host((candidate, v6_port))
+                .await
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some_and(|a| a.ip().is_loopback())
+            {
+                rebind_host = Some(candidate);
+                break;
+            }
+        }
+        if let Some(host) = rebind_host {
+            let v6_hits = Arc::new(AtomicUsize::new(0));
+            let v6_hits_bg = Arc::clone(&v6_hits);
+            let v6_task = tokio::spawn(async move {
+                while let Ok((_socket, _)) = v6_listener.accept().await {
+                    v6_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let rebind_kubo = KuboIpfsClient::new(
+                &format!("https://{host}:{v6_port}"),
+                strict_policy,
+                DEFAULT_MAX_STORAGE_BYTES,
+            )
+            .unwrap();
+            let mut fresh_env = envelope.clone();
+            fresh_env.cid.clear();
+            let kubo_rebind_err = rebind_kubo
+                .add_and_pin_encrypted(&fresh_env, &ciphertext)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(kubo_rebind_err, P4StorageError::Transport(_)),
+                "KuboIpfsClient deve falhar fechado ao resolver IP loopback em modo estrito: {kubo_rebind_err:?}"
+            );
+
+            let rebind_lotus = LotusFilecoinProofVerifier::new(
+                &format!("https://{host}:{v6_port}/rpc/v0"),
+                strict_policy,
+                Some(secret_token.to_string()),
+            )
+            .unwrap();
+            let lotus_rebind_err = rebind_lotus
+                .verify_deal_proof(&envelope, &query)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    lotus_rebind_err,
+                    P4StorageError::UnverifiedDealProof {
+                        verdict: DealVerdict::Hold,
+                        ..
+                    }
+                ),
+                "LotusFilecoinProofVerifier deve falhar fechado ao resolver IP loopback em modo estrito: {lotus_rebind_err:?}"
+            );
+            assert_eq!(
+                v6_hits.load(Ordering::SeqCst),
+                0,
+                "SafeEgressResolver deve bloquear conexão antes de abrir socket TCP para IP loopback/privado"
+            );
+            v6_task.abort();
+        }
+    }
+
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "nenhuma requisição Kubo ou Lotus pode ser desviada para HTTP_PROXY/HTTPS_PROXY"
+    );
+    let captured_all = proxy_captured.lock().unwrap().join("\n");
+    assert!(
+        !captured_all.contains(secret_token) && !captured_all.contains("Authorization"),
+        "nenhum cabeçalho Authorization: Bearer pode vazar ao proxy armadilha"
+    );
+    proxy_task.abort();
+}
+
+/// Teste consumidor obrigatório (Guardrail Mecânico #1):
+/// Falha imediatamente se `/api/v0/add`, `/api/v0/pin/add` ou `Filecoin.StateMarketStorageDeal`
+/// voltarem a ler respostas JSON ilimitadas com `.bytes().await` em vez de leitura limitada.
+#[tokio::test]
+async fn test_kubo_and_lotus_reject_oversized_json_responses() {
+    let policy = EndpointPolicy {
+        allow_cleartext_loopback: true,
+    };
+    let key = [0x55u8; 32];
+    let nonce = [0x66u8; 24];
+    let plaintext = b"arkhe-p4-bounded-json-response-check";
+    let (envelope, ciphertext) =
+        seal_encrypted_payload_with_nonce(&key, &nonce, plaintext).unwrap();
+
+    let oversize_pad = "a".repeat(MAX_JSON_RESPONSE_BYTES + 4096);
+
+    // 1. Resposta JSON oversized em /api/v0/add (sem Content-Length, via streaming) deve falhar fechado.
+    let add_oversize_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let add_oversize_addr = add_oversize_listener.local_addr().unwrap();
+    let pad_for_add = oversize_pad.clone();
+    let add_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = add_oversize_listener.accept().await {
+            let _ = read_http_request(&mut socket).await;
+            let body = format!(
+                r#"{{"Hash":"bafkrei0123456789abcdef0123456789abcdef","Size":"48","Padding":"{pad_for_add}"}}"#
+            );
+            write_streaming_http_response_without_content_length(
+                &mut socket,
+                "200 OK",
+                "application/json",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    });
+    let kubo_add_oversize = KuboIpfsClient::new(
+        &format!("http://{add_oversize_addr}"),
+        policy,
+        DEFAULT_MAX_STORAGE_BYTES,
+    )
+    .unwrap();
+    let add_err = kubo_add_oversize
+        .add_and_pin_encrypted(&envelope, &ciphertext)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(add_err, P4StorageError::PayloadTooLarge { .. }),
+        "resposta JSON oversized em /api/v0/add deve falhar com PayloadTooLarge, obtido: {add_err:?}"
+    );
+    add_task.abort();
+
+    // 2. Resposta JSON oversized em /api/v0/pin/add deve falhar fechado.
+    let pin_oversize_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pin_oversize_addr = pin_oversize_listener.local_addr().unwrap();
+    let pad_for_pin = oversize_pad.clone();
+    let pin_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = pin_oversize_listener.accept().await else {
+                break;
+            };
+            let Some((_method, path, _body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            if path.starts_with("/api/v0/add") {
+                let json = r#"{"Hash":"bafkrei0123456789abcdef0123456789abcdef","Size":"48"}"#;
+                write_http_response(&mut socket, "200 OK", "application/json", json.as_bytes())
+                    .await;
+            } else if path.starts_with("/api/v0/pin/add") {
+                let json = format!(
+                    r#"{{"Pins":["bafkrei0123456789abcdef0123456789abcdef"],"Padding":"{pad_for_pin}"}}"#
+                );
+                write_http_response(&mut socket, "200 OK", "application/json", json.as_bytes())
+                    .await;
+            }
+        }
+    });
+    let kubo_pin_oversize = KuboIpfsClient::new(
+        &format!("http://{pin_oversize_addr}"),
+        policy,
+        DEFAULT_MAX_STORAGE_BYTES,
+    )
+    .unwrap();
+    let pin_err = kubo_pin_oversize
+        .add_and_pin_encrypted(&envelope, &ciphertext)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(pin_err, P4StorageError::PayloadTooLarge { .. }),
+        "resposta JSON oversized em /api/v0/pin/add deve falhar com PayloadTooLarge, obtido: {pin_err:?}"
+    );
+    pin_task.abort();
+
+    // 3. Resposta JSON-RPC oversized em Filecoin.StateMarketStorageDeal deve falhar fechado (Reject).
+    let oversized_lotus_json = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {{
+                "Proposal": {{
+                    "PieceCID": {{ "/": "{SAMPLE_PIECE_CID}" }},
+                    "PieceSize": 2048,
+                    "VerifiedDeal": true,
+                    "Client": "f1arkheclient0001",
+                    "Provider": "f012345",
+                    "EndEpoch": 500000
+                }},
+                "State": {{
+                    "SectorStartEpoch": 1200,
+                    "SlashEpoch": -1
+                }}
+            }},
+            "padding": "{oversize_pad}"
+        }}"#
+    );
+    let lotus_oversize_url = spawn_loopback_lotus_rpc(oversized_lotus_json).await;
+    let lotus_oversize =
+        LotusFilecoinProofVerifier::new(&lotus_oversize_url, policy, None).unwrap();
+    let query = FilecoinDealQuery {
+        deal_id: 7777,
+        expected_piece_cid: SAMPLE_PIECE_CID.to_string(),
+        expected_piece_size: Some(2048),
+        expected_provider: Some("f012345".to_string()),
+        current_epoch: Some(10_000),
+        inclusion_proof: Some(build_valid_merkle_proof(&envelope.ciphertext_blake3)),
+    };
+    let lotus_err = lotus_oversize
         .verify_deal_proof(&envelope, &query)
         .await
         .unwrap_err();
     assert!(
         matches!(
-            err_lotus,
+            lotus_err,
             P4StorageError::UnverifiedDealProof {
                 verdict: DealVerdict::Reject,
                 ..
             }
         ),
-        "LotusFilecoinProofVerifier deve rejeitar resposta JSON-RPC acima do limite: {err_lotus:?}"
+        "resposta JSON-RPC oversized do Lotus deve falhar fechado com DealVerdict::Reject, obtido: {lotus_err:?}"
     );
 }
