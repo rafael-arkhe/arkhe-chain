@@ -649,11 +649,16 @@ mod tests {
                     #[cfg(not(feature = "sim-test-only"))]
                     Ok(IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. }) => {
                         IpcResponse::Error {
-                            code: "fault_injection_unsupported".to_string(),
+                            code: arkhe_ethercat_types::IPC_ERR_FAULT_INJECTION_DISABLED
+                                .to_string(),
                             message: "injeção ou reparo de cabo desabilitado sem sim-test-only"
                                 .to_string(),
                         }
                     }
+                    Ok(_) => IpcResponse::Error {
+                        code: "unsupported_request".to_string(),
+                        message: "requisição IPC não suportada pelo servidor seam".to_string(),
+                    },
                     Err(err) => IpcResponse::Error {
                         code: "BAD_REQUEST".to_string(),
                         message: err.to_string(),

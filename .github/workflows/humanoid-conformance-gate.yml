@@ -179,6 +179,7 @@ jobs:
           cargo check --locked -p arkhe-ethercat-bus --no-default-features
           cargo check --locked -p arkhe-ethercat-bus -p arkhe-ethercat-types --features arkhe-ethercat-types/sim-test-only
           cargo test --locked -p arkhe-ethercat-types -- --nocapture
+          cargo test --locked -p arkhe-ethercat-bus -p arkhe-ethercat-types --features arkhe-ethercat-types/sim-test-only --lib production_build_rejects_fault_injection_fail_closed_under_feature_unification -- --nocapture
           cargo test --locked -p arkhe-safety-protocol -p arkhe-safety-daemon --features arkhe-safety-daemon/sim-test-only -- --nocapture
           cargo test --locked -p arkhe-python-bridge -- --nocapture
 

@@ -16,6 +16,10 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
 /// Tamanho máximo de quadro JSON trocado por requisição/resposta IPC (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
 
+/// Código de erro IPC canônico retornado fail-closed quando uma variante de injeção de falha
+/// (`sim-test-only`) é recebida por um daemon compilado em modo de produção.
+pub const IPC_ERR_FAULT_INJECTION_DISABLED: &str = "fault_injection_disabled";
+
 /// Decodifica um quadro JSON do protocolo IPC EtherCAT em modo estrito (AACA/F0.1),
 /// aplicando o limite [`MAX_IPC_FRAME_BYTES`] e rejeitando fail-closed quadros vazios,
 /// chaves JSON duplicadas em qualquer nível de aninhamento e campos desconhecidos via
@@ -138,6 +142,7 @@ pub struct PreemptionSummary {
 /// Requisições aceitas pelo servidor IPC do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum IpcRequest {
     /// Verifica `BarrierQualification` e `ChannelPolicyBinding` contra a chave verificadora
     /// configurada no daemon e solicita energização dos 33 drives.

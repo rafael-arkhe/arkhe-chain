@@ -561,6 +561,245 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn parse_labeled_prometheus_counter_gateway(
+    rendered: &str,
+    metric_name: &str,
+    label_key: &str,
+    label_val: &str,
+) -> u64 {
+    let prefix = format!("{metric_name}{{{label_key}=\"{label_val}\"}} ");
+    rendered
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .and_then(|val| val.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn parse_unlabeled_prometheus_counter_gateway(rendered: &str, metric_name: &str) -> u64 {
+    let prefix = format!("{metric_name} ");
+    rendered
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .and_then(|val| val.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn relayer_distinguishes_estop_latched_degraded_from_ipc_transport_failure() {
+    use arkhe_safety_daemon::hardware::EtherCatHardwareEStopAdapter;
+    use std::sync::atomic::AtomicBool;
+
+    let _ = arkhe_observability::prometheus_handle();
+
+    let dir = unique_dir("relayer-degraded");
+    let daemon_sock = dir.join("daemon.sock");
+    let uid = current_uid();
+
+    // Relógio em 10s (10_000_000 us) com driver FSoE simulado fixado em 0 us força amostra stale
+    // (`FAIL_CLOSED_ACTIVE_STOP_STALE_SAMPLE`), onde o daemon retorna `ok = false` mas trava
+    // `safety_state != Nominal` localmente.
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-degraded-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap()
+        .with_hardware_driver(Arc::new(EtherCatHardwareEStopAdapter::new_at_us(0))),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine).await.unwrap();
+
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(XClockHeartbeatState {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain {
+        status: Mutex::new(EvmSafetyPlaneState {
+            circuit_breaker_tripped: false,
+            safety_veto_active: false,
+            heartbeat_enforced: true,
+            heartbeat_ttl_seconds: 30,
+            last_heartbeat_block_height: 99,
+            is_heartbeat_fresh: true,
+        }),
+        recorded: Mutex::new(Vec::new()),
+    });
+
+    let ready_degraded = Arc::new(AtomicBool::new(true));
+    let relayer_degraded = HeartbeatRelayer::new(
+        supervisor.clone(),
+        onchain.clone(),
+        SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300)),
+        RelayerConfig {
+            heartbeat_ttl_secs: 30,
+            poll_interval: Duration::from_secs(5),
+        },
+    )
+    .with_readiness_flag(Arc::clone(&ready_degraded));
+
+    let metrics_before = arkhe_observability::render_metrics();
+    let daemon_rejected_before = parse_labeled_prometheus_counter_gateway(
+        &metrics_before,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total",
+        "kind",
+        "daemon_rejected",
+    );
+    let legacy_ipc_errors_before = parse_unlabeled_prometheus_counter_gateway(
+        &metrics_before,
+        "arkhe_safety_relayer_estop_ipc_errors_total",
+    );
+    let degraded_ticks_before = parse_labeled_prometheus_counter_gateway(
+        &metrics_before,
+        "arkhe_safety_relayer_ticks_total",
+        "outcome",
+        "estop_latched_degraded",
+    );
+
+    // 1. Daemon acessível, porém resposta de trigger_e_stop retorna ok=false com safety_state != Nominal.
+    let outcome_degraded = relayer_degraded.sync_once_at(1_700_000_040).await;
+    match outcome_degraded {
+        RelayerTickOutcome::EStopLatchedDegraded {
+            reason,
+            safety_state,
+            code,
+        } => {
+            assert!(
+                reason.contains("xclock_heartbeat_ttl_expired"),
+                "motivo inesperado: {reason}"
+            );
+            assert_ne!(
+                safety_state,
+                EStopState::Nominal,
+                "safety_state deve permanecer travado fora de Nominal"
+            );
+            assert_eq!(code, "ACTIVE_STOP_SAFETY_LAYER_REJECTED");
+        }
+        other => panic!("esperava RelayerTickOutcome::EStopLatchedDegraded, obteve {other:?}"),
+    }
+    assert!(
+        !relayer_degraded.is_ready(),
+        "readiness do relayer deve degradar para false em EStopLatchedDegraded"
+    );
+    assert!(
+        !ready_degraded.load(Ordering::SeqCst),
+        "flag compartilhada de readiness deve ficar false em EStopLatchedDegraded"
+    );
+    assert_eq!(relayer_degraded.estop_ipc_error_count(), 1);
+
+    let metrics_after_degraded = arkhe_observability::render_metrics();
+    let daemon_rejected_after = parse_labeled_prometheus_counter_gateway(
+        &metrics_after_degraded,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total",
+        "kind",
+        "daemon_rejected",
+    );
+    let legacy_ipc_errors_after = parse_unlabeled_prometheus_counter_gateway(
+        &metrics_after_degraded,
+        "arkhe_safety_relayer_estop_ipc_errors_total",
+    );
+    let degraded_ticks_after = parse_labeled_prometheus_counter_gateway(
+        &metrics_after_degraded,
+        "arkhe_safety_relayer_ticks_total",
+        "outcome",
+        "estop_latched_degraded",
+    );
+    assert!(
+        daemon_rejected_after > daemon_rejected_before,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total{{kind=\"daemon_rejected\"}} deve incrementar (antes={daemon_rejected_before}, depois={daemon_rejected_after})"
+    );
+    assert!(
+        legacy_ipc_errors_after > legacy_ipc_errors_before,
+        "arkhe_safety_relayer_estop_ipc_errors_total deve incrementar (antes={legacy_ipc_errors_before}, depois={legacy_ipc_errors_after})"
+    );
+    assert!(
+        degraded_ticks_after > degraded_ticks_before,
+        "arkhe_safety_relayer_ticks_total{{outcome=\"estop_latched_degraded\"}} deve incrementar (antes={degraded_ticks_before}, depois={degraded_ticks_after})"
+    );
+
+    // 2. Falha de transporte IPC (socket inalcançável, estado do daemon desconhecido) -> EStopFailed.
+    let missing_sock = dir.join("missing-daemon.sock");
+    let ready_transport = Arc::new(AtomicBool::new(true));
+    let relayer_transport = HeartbeatRelayer::new(
+        supervisor,
+        onchain,
+        SafetyDaemonClient::new(&missing_sock, Duration::from_millis(100)),
+        RelayerConfig {
+            heartbeat_ttl_secs: 30,
+            poll_interval: Duration::from_secs(5),
+        },
+    )
+    .with_readiness_flag(Arc::clone(&ready_transport));
+
+    let transport_before = parse_labeled_prometheus_counter_gateway(
+        &metrics_after_degraded,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total",
+        "kind",
+        "transport_error",
+    );
+
+    let outcome_transport = relayer_transport.sync_once_at(1_700_000_040).await;
+    match outcome_transport {
+        RelayerTickOutcome::EStopFailed { reason, ipc_error } => {
+            assert!(
+                reason.contains("xclock_heartbeat_ttl_expired"),
+                "motivo inesperado: {reason}"
+            );
+            assert!(
+                !ipc_error.is_empty(),
+                "ipc_error deve descrever a falha de transporte"
+            );
+        }
+        other => panic!("esperava RelayerTickOutcome::EStopFailed, obteve {other:?}"),
+    }
+    assert!(!relayer_transport.is_ready());
+    assert!(!ready_transport.load(Ordering::SeqCst));
+
+    let metrics_after_transport = arkhe_observability::render_metrics();
+    let transport_after = parse_labeled_prometheus_counter_gateway(
+        &metrics_after_transport,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total",
+        "kind",
+        "transport_error",
+    );
+    assert!(
+        transport_after > transport_before,
+        "arkhe_safety_gateway_relayer_estop_ipc_errors_total{{kind=\"transport_error\"}} deve incrementar (antes={transport_before}, depois={transport_after})"
+    );
+
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn coherence_drop_triggers_network_quarantine_across_peers() {
     use arkhe_federation_proto::{
