@@ -567,3 +567,252 @@ async fn t_r_28_protocol_hardening_rejects_unknown_fields_duplicate_keys_oversiz
     server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40_r_i38() {
+    use arkhe_kernel::warden::{
+        AuthorityRole, KillHookOutcome, OutcomeOrigin, OutcomeReportProducer, ResetLatchOrder,
+        SignedWardenOrder, WardenError as KernelWardenError, WardenOrderKind, WardenOrderPayload,
+        WardenSubsystem, ZombieBoundConfig, ZombieBoundMonitor, WARDEN_FREEZE_STATUS,
+    };
+
+    let dir = temp_dir("r-i40-r-i38");
+    let now = 1_700_005_000_u64;
+    let uid = current_effective_uid().unwrap();
+    let warden_db = dir.join("warden.sqlite");
+    let warden_sock = dir.join("warden.sock");
+
+    // 1. Integração IPC real com `arkhe-warden`:
+    //    - `AuthorityRole::Operator` é rejeitado no reset (`R-I40`);
+    //    - `AuthorityRole::SafetyOfficer` é aceito;
+    //    - todos os 7 `KillHookOutcome` canônicos (`R-I38`) são persistidos;
+    //    - `OutcomeOrigin::Worker` + `KillHookOutcome::Unknown` é rejeitado (`R-I39`).
+    let policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let warden_client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    warden_client
+        .engage_halt("halt-para-teste-r-i40")
+        .await
+        .unwrap();
+
+    let ipc_op_err = warden_client
+        .reset_with_authority(AuthorityRole::Operator, "operator-nao-pode-resetar")
+        .await
+        .expect_err("IPC Warden deve rejeitar reset por AuthorityRole::Operator (R-I40)");
+    assert!(
+        matches!(ipc_op_err, WardenError::NonOperatorAuthorityRequired { .. }),
+        "esperado NonOperatorAuthorityRequired via IPC, obtido: {ipc_op_err:?}"
+    );
+    assert!(warden_client.status().await.unwrap().halted);
+
+    let ipc_officer_state = warden_client
+        .reset_with_authority(AuthorityRole::SafetyOfficer, "safety-officer-reset")
+        .await
+        .expect("SafetyOfficer deve conseguir resetar o latch via IPC (R-I40)");
+    assert!(!ipc_officer_state.halted);
+
+    assert_eq!(KillHookOutcome::ALL.len(), 7);
+    for (idx, outcome) in KillHookOutcome::ALL.into_iter().enumerate() {
+        let origin = if outcome == KillHookOutcome::Unknown {
+            OutcomeOrigin::Warden
+        } else {
+            OutcomeOrigin::Worker
+        };
+        let rec = warden_client
+            .record_outcome(
+                &format!("ord-ipc-canonical-{idx}"),
+                "tool:payments.transfer",
+                outcome,
+                origin,
+                "validacao-7-outcomes-r-i38",
+            )
+            .await
+            .expect("todos os 7 outcomes canônicos devem ser aceitos via IPC");
+        assert_eq!(rec.outcome, outcome);
+        assert_eq!(rec.origin, origin);
+    }
+
+    let ipc_worker_unknown = warden_client
+        .record_outcome(
+            "ord-ipc-worker-unknown",
+            "tool:payments.transfer",
+            KillHookOutcome::Unknown,
+            OutcomeOrigin::Worker,
+            "worker-forjando-unknown",
+        )
+        .await
+        .expect_err("Worker reportando Unknown deve falhar fechado via IPC (R-I39)");
+    assert!(matches!(
+        ipc_worker_unknown,
+        WardenError::WorkerCannotReportUnknown
+    ));
+
+    // 2. Contrato canônico no `KillSwitchController` do `arkhe-broker-daemon`:
+    //    - `AuthorityRole::Operator` é rejeitado via `can_reset_latch()` (`R-I40`);
+    //    - `SafetyOfficer` limpa o latch preservando `revoked_grants` (`R-I28`);
+    //    - `ZombieBoundMonitor` em ms (`w_max_ms + delta_h_ms + epsilon_ms` — `R-I37`) bloqueia estouro
+    //      e registra `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden` (`R-I39`);
+    //    - `record_warden_outcome` aceita os 7 outcomes canônicos (`R-I38`) e rejeita `Worker + Unknown`.
+    let issuer_sk = SigningKey::from_bytes(&[0x91u8; 32]);
+    let token_sk = SigningKey::from_bytes(&[0x92u8; 32]);
+    let mut issuers = BTreeMap::new();
+    issuers.insert("warden-ops".to_string(), issuer_sk.verifying_key());
+    let warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
+    let monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(400, 100, 50));
+    assert_eq!(monitor.config().bound_ms(), 550);
+
+    let ks =
+        KillSwitchController::open(&dir.join("kill-switch.sqlite"), InitialKillSwitchMode::Open)
+            .unwrap()
+            .with_warden(Arc::clone(&warden))
+            .with_zombie_bound_monitor(monitor);
+
+    let latch_order = SignedWardenOrder::sign(
+        WardenOrderPayload {
+            order_id: "ord-broker-e2e-latch".into(),
+            issuer: "warden-ops".into(),
+            kind: WardenOrderKind::LatchAndRevoke,
+            target_address: "tool:payments.transfer".into(),
+            revoke_grant_ids: vec!["grant-revoked-e2e".into()],
+            reason: "contencao-e2e-r-i37".into(),
+            issued_at: now,
+            ttl_secs: 60,
+            authority_role: None,
+        },
+        &issuer_sk,
+    )
+    .unwrap();
+
+    // Estouro do bound zumbi em ms (551 > 550) falha fechado e registra Unknown do Warden.
+    let zombie_err = ks
+        .apply_warden_order_with_authority(
+            &latch_order,
+            None,
+            Some(551),
+            now,
+            &NoopPreemptionDriver,
+        )
+        .expect_err("estouro do bound zumbi em ms deve falhar fechado (R-I37)");
+    assert!(matches!(
+        zombie_err,
+        KernelWardenError::ZombieBoundExceeded {
+            age_ms: 551,
+            bound_ms: 550
+        }
+    ));
+    let report = warden
+        .outcome_producer
+        .get_report("ord-broker-e2e-latch")
+        .unwrap()
+        .expect("relatório W4 deve registrar Unknown do Warden");
+    assert_eq!(report.current_state, KillHookOutcome::Unknown);
+    assert_eq!(report.transitions[0].origin, OutcomeOrigin::Warden);
+    assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
+
+    // Operator tentando resetar o latch no KillSwitchController falha fechado (R-I40).
+    let operator_reset = ResetLatchOrder {
+        order_id: "ord-broker-e2e-reset-op".into(),
+        issuer: "warden-ops".into(),
+        target_address: "tool:payments.transfer".into(),
+        role: AuthorityRole::Operator,
+        reason: "tentativa-operator-r-i40".into(),
+        issued_at: now + 1,
+        ttl_secs: 60,
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+    let ks_op_err = ks
+        .apply_warden_order_with_authority(
+            &operator_reset,
+            Some(AuthorityRole::Operator),
+            None,
+            now + 1,
+            &NoopPreemptionDriver,
+        )
+        .expect_err("KillSwitchController deve rejeitar reset por AuthorityRole::Operator (R-I40)");
+    assert!(matches!(
+        ks_op_err,
+        KernelWardenError::NonOperatorAuthorityRequired {
+            role: Some(AuthorityRole::Operator)
+        }
+    ));
+
+    // SafetyOfficer limpa latch preservando grant revogado (R-I28).
+    let officer_reset = ResetLatchOrder {
+        order_id: "ord-broker-e2e-reset-officer".into(),
+        issuer: "warden-ops".into(),
+        target_address: "tool:payments.transfer".into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset-safety-officer-r-i40".into(),
+        issued_at: now + 2,
+        ttl_secs: 60,
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+    ks.apply_warden_order_with_authority(
+        &officer_reset,
+        Some(AuthorityRole::SafetyOfficer),
+        None,
+        now + 2,
+        &NoopPreemptionDriver,
+    )
+    .expect("SafetyOfficer deve conseguir limpar o latch no KillSwitchController");
+
+    assert!(ks
+        .check_address("tool:payments.transfer", "grant-fresh-e2e", "op-1", now + 3)
+        .is_ok());
+    assert!(matches!(
+        ks.check_address(
+            "tool:payments.transfer",
+            "grant-revoked-e2e",
+            "op-2",
+            now + 3
+        ),
+        Err(KernelWardenError::GrantPermanentlyRevoked { .. })
+    ));
+
+    // Todos os 7 outcomes canônicos aceitos no KillSwitchController; Worker + Unknown rejeitado.
+    for (idx, outcome) in KillHookOutcome::ALL.into_iter().enumerate() {
+        let origin = if outcome == KillHookOutcome::Unknown {
+            OutcomeOrigin::Warden
+        } else {
+            OutcomeOrigin::Worker
+        };
+        let r = ks
+            .record_warden_outcome(
+                &format!("ord-ks-e2e-outcome-{idx}"),
+                "tool:payments.transfer",
+                outcome,
+                origin,
+                now + 4 + idx as u64,
+                "outcome-canonico-broker",
+            )
+            .expect("outcome canônico deve ser aceito no KillSwitchController");
+        assert_eq!(r.current_state, outcome);
+    }
+    let ks_worker_unknown = ks
+        .record_warden_outcome(
+            "ord-ks-e2e-worker-unknown",
+            "tool:payments.transfer",
+            KillHookOutcome::Unknown,
+            OutcomeOrigin::Worker,
+            now + 20,
+            "worker-forjando-unknown",
+        )
+        .expect_err("Worker + Unknown deve falhar fechado no KillSwitchController (R-I39)");
+    assert!(matches!(
+        ks_worker_unknown,
+        KernelWardenError::WorkerCannotReportUnknown
+    ));
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
