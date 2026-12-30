@@ -1269,7 +1269,7 @@ test("CTRL-T008: Regra 7 — os 6 limites extension-only são pré-registrados e
 
 test("security_contract_spec_matches_27_capability_fields", () => {
   assert.equal(CAPABILITY_SCHEMA_FIELDS.length, 27);
-  assert.equal(ABSC_CAPABILITY_FIELDS.length, 27);
+  assert.equal(ABSC_CAPABILITY_FIELDS.length, CAPABILITY_SCHEMA_FIELDS.length);
 
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
   const specPath = path.resolve(
@@ -1281,10 +1281,10 @@ test("security_contract_spec_matches_27_capability_fields", () => {
   const abM20Line = specContent
     .split(/\r?\n/)
     .find((line) => /^\|\s*`AB-M20`\s*\|\s*`CapabilityRegistry`\s*\|/.test(line));
-  assert.ok(abM20Line, "Linha AB-M20 (CapabilityRegistry) ausente na §3 da especificação Gate G0.");
+  assert.ok(abM20Line, "Linha da tabela §3 para AB-M20 (CapabilityRegistry) ausente na especificação.");
   assert.ok(
-    abM20Line.includes("27 campos TLV"),
-    "§3 AB-M20 deve declarar 27 campos TLV alinhados com CAPABILITY_SCHEMA_FIELDS.",
+    abM20Line.includes(`${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1)`),
+    `Linha AB-M20 na §3 deve declarar ${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1).`,
   );
   assert.ok(
     abM20Line.includes("CAPABILITY_SCHEMA_FIELDS"),
@@ -1293,11 +1293,11 @@ test("security_contract_spec_matches_27_capability_fields", () => {
   assert.equal(
     abM20Line.includes("17 campos"),
     false,
-    "§3 AB-M20 não deve conter referência obsoleta a 17 campos.",
+    "Linha AB-M20 na §3 não pode declarar '17 campos'.",
   );
   assert.equal(
     specContent.includes("17 campos"),
     false,
-    "Especificação Gate G0 não deve conter referência obsoleta a 17 campos.",
+    "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md não pode conter referências legadas a '17 campos'.",
   );
 });

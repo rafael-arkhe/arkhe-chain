@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }

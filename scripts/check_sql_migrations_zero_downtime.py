@@ -22,7 +22,9 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree);
 14. ``REPEATING_COLUMN_GROUP``: grupo repetitivo de colunas numeradas em ``CREATE TABLE`` (violação de 1NF, Módulo 04 — ex.: ``tag1``/``tag2`` ou ``phone_1``/``phone_2``); normalize em tabela filha ``1:N``;
 15. ``POLYMORPHIC_ASSOCIATION_FORBIDDEN``: par polimórfico ``<prefix>_type`` + ``<prefix>_id`` em ``CREATE TABLE`` (mesmo com ``CHECK (<prefix>_type IN (...))``); exige *Exclusive Arc* (FKs nullable distintas com ``REFERENCES`` + ``CHECK (num_nonnulls(...) = 1)``), salvo opt-out documentado via ``-- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN``;
-16. ``UNCONSTRAINED_POLYMORPHIC_REF``: ``CREATE TABLE`` com par polimórfico ``<prefix>_type`` + ``<prefix>_id``/``<prefix>_uuid`` sem ``CHECK (... <prefix>_type IN (...))`` ou padrão *Exclusive Arc*.
+16. ``UNCONSTRAINED_POLYMORPHIC_REF``: ``CREATE TABLE`` com par polimórfico ``<prefix>_type`` + ``<prefix>_id``/``<prefix>_uuid`` sem ``CHECK (... <prefix>_type IN (...))`` ou padrão *Exclusive Arc*;
+17. ``TIMESTAMP_WITHOUT_TZ``: definição de coluna ``TIMESTAMP`` / ``TIMESTAMP(n)`` / ``TIMESTAMP WITHOUT TIME ZONE`` em ``CREATE TABLE`` ou ``ALTER TABLE`` (use ``TIMESTAMPTZ`` ou ``TIMESTAMP WITH TIME ZONE``);
+18. ``FK_MISSING_ON_DELETE``: cláusula ``REFERENCES tabela(col)`` em ``CREATE TABLE`` ou ``ALTER TABLE`` sem política explícita ``ON DELETE (RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT)``.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -202,6 +204,8 @@ RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
 RULE_REPEATING_COLUMN_GROUP = "REPEATING_COLUMN_GROUP"
 RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN = "POLYMORPHIC_ASSOCIATION_FORBIDDEN"
 RULE_UNCONSTRAINED_POLYMORPHIC_REF = "UNCONSTRAINED_POLYMORPHIC_REF"
+RULE_TIMESTAMP_WITHOUT_TZ = "TIMESTAMP_WITHOUT_TZ"
+RULE_FK_MISSING_ON_DELETE = "FK_MISSING_ON_DELETE"
 RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
 RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
 
@@ -225,6 +229,8 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_REPEATING_COLUMN_GROUP,
         RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
         RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+        RULE_TIMESTAMP_WITHOUT_TZ,
+        RULE_FK_MISSING_ON_DELETE,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -455,6 +461,43 @@ POLYMORPHIC_TARGET_PREFIXES: frozenset[str] = frozenset(
     }
 )
 CHECK_CLAUSE_START_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
+TIMESTAMP_TYPE_RE = re.compile(
+    r"^(?:(?:\"?pg_catalog\"?)\s*\.\s*)?"
+    r"TIMESTAMP\b(?:\s*\(\s*\d+\s*\))?"
+    r"(?:\s+(?P<tz>WITH|WITHOUT)\s+TIME\s+ZONE\b)?",
+    re.IGNORECASE,
+)
+FK_REFERENCES_RE = re.compile(
+    r"\bREFERENCES\s+"
+    r"(?P<target>(?:(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?"
+    r"(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*))"
+    r"(?:\s*\([^)]*\))?",
+    re.IGNORECASE,
+)
+FK_ON_DELETE_RE = re.compile(
+    r"\bON\s+DELETE\s+(?:RESTRICT|NO\s+ACTION|CASCADE|SET\s+NULL|SET\s+DEFAULT)\b",
+    re.IGNORECASE,
+)
+ALTER_TABLE_ADD_COLUMN_RE = re.compile(
+    r"^ADD\s+"
+    r"(?:"
+    r"COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<col_explicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"|"
+    r"(?!CONSTRAINT\b|PRIMARY\b|UNIQUE\b|CHECK\b|FOREIGN\b|EXCLUDE\b)"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?P<col_implicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r")\s+(?P<rest>[\s\S]+)$",
+    re.IGNORECASE,
+)
+ALTER_TABLE_ALTER_TYPE_RE = re.compile(
+    r"^ALTER\s+(?:COLUMN\s+)?"
+    r"(?P<col>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s+"
+    r"(?:SET\s+DATA\s+)?TYPE\s+(?P<rest>[\s\S]+)$",
+    re.IGNORECASE,
+)
+ALTER_TABLE_ADD_CONSTRAINT_RE = re.compile(
+    r"^ADD\s+(?:CONSTRAINT\b|FOREIGN\s+KEY\b)",
+    re.IGNORECASE,
+)
 RUST_UUID_V4_CALL_RE = re.compile(r"\b(?:uuid\s*::\s*)?Uuid\s*::\s*new_v4\s*\(")
 RUST_UUID_V4_ALLOW_RE = re.compile(
     r"//\s*uuidv4-allow:\s*security-token\s*\(\s*(?P<reason>[^)]+?)\s*\)",
@@ -954,6 +997,139 @@ def _find_polymorphic_association_pairs(columns: Sequence[str]) -> list[str]:
             if prefix and f"{prefix}_id" in col_set:
                 prefixes.append(prefix)
     return prefixes
+
+
+def _extract_create_table_items(masked_stmt: str) -> tuple[str, list[str]] | None:
+    """Extrai `(table_name, items)` de um `CREATE TABLE (...)` já mascarado."""
+    table_match = CREATE_TABLE_NAME_RE.match(masked_stmt)
+    if not table_match:
+        return None
+    table_name = _normalize_index_name(table_match.group("name"))
+    idx = table_match.end()
+    n = len(masked_stmt)
+    while idx < n and masked_stmt[idx].isspace():
+        idx += 1
+    if idx >= n or masked_stmt[idx] != "(":
+        return None
+    body = _extract_balanced_parens_body(masked_stmt, idx)
+    if body is None:
+        return None
+    return table_name, _split_top_level_commas(body)
+
+
+def _unquote_sql_ident(raw_ident: str) -> str:
+    """Remove aspas duplas de um identificador SQL preservando aspas escapadas."""
+    if raw_ident.startswith('"') and raw_ident.endswith('"') and len(raw_ident) >= 2:
+        return raw_ident[1:-1].replace('""', '"')
+    return raw_ident
+
+
+def _match_timestamp_without_tz(type_clause: str) -> str | None:
+    """Retorna a declaração `TIMESTAMP` sem fuso horário no início de `type_clause`, ou `None`."""
+    match = TIMESTAMP_TYPE_RE.match(type_clause.lstrip())
+    if not match:
+        return None
+    if (match.group("tz") or "").upper() == "WITH":
+        return None
+    return match.group(0)
+
+
+def _find_timestamp_without_tz_columns(masked_stmt: str) -> list[tuple[str, str]]:
+    """Detecta definições de coluna `TIMESTAMP` sem fuso horário em `CREATE TABLE` ou `ALTER TABLE`."""
+    violations: list[tuple[str, str]] = []
+
+    created = _extract_create_table_items(masked_stmt)
+    if created is not None:
+        _, items = created
+        for raw_item in items:
+            item = raw_item.strip()
+            if not item:
+                continue
+            ident_match = CREATE_TABLE_ITEM_IDENT_RE.match(item)
+            if not ident_match:
+                continue
+            quoted = ident_match.group("quoted")
+            if quoted is not None:
+                col_name = _unquote_sql_ident(quoted)
+            else:
+                unquoted = ident_match.group("unquoted")
+                if unquoted.upper() in TABLE_CONSTRAINT_KEYWORDS:
+                    continue
+                col_name = unquoted
+            ts_type = _match_timestamp_without_tz(item[ident_match.end() :])
+            if ts_type is not None:
+                violations.append((col_name, ts_type))
+        return violations
+
+    header = ALTER_TABLE_HEADER_RE.match(masked_stmt)
+    if header:
+        body = masked_stmt[header.end() :]
+        for raw_action in _split_top_level_commas(body):
+            action = raw_action.strip()
+            if not action:
+                continue
+            add_match = ALTER_TABLE_ADD_COLUMN_RE.match(action)
+            if add_match:
+                raw_col = add_match.group("col_explicit") or add_match.group("col_implicit") or ""
+                ts_type = _match_timestamp_without_tz(add_match.group("rest"))
+                if ts_type is not None:
+                    violations.append((_unquote_sql_ident(raw_col), ts_type))
+                continue
+            alter_match = ALTER_TABLE_ALTER_TYPE_RE.match(action)
+            if alter_match:
+                ts_type = _match_timestamp_without_tz(alter_match.group("rest"))
+                if ts_type is not None:
+                    violations.append((_unquote_sql_ident(alter_match.group("col")), ts_type))
+    return violations
+
+
+def _find_missing_on_delete_in_clause(clause: str) -> list[str]:
+    """Retorna alvos `REFERENCES` em uma cláusula DDL sem `ON DELETE (...)` explícito."""
+    matches = list(FK_REFERENCES_RE.finditer(clause))
+    missing: list[str] = []
+    for idx, match in enumerate(matches):
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(clause)
+        tail = clause[match.end() : next_start]
+        if not FK_ON_DELETE_RE.search(tail):
+            missing.append(match.group("target"))
+    return missing
+
+
+def _find_fk_missing_on_delete(masked_stmt: str) -> list[str]:
+    """Detecta chaves estrangeiras (`REFERENCES`) sem `ON DELETE` explícito em `CREATE TABLE` ou `ALTER TABLE`."""
+    missing: list[str] = []
+
+    created = _extract_create_table_items(masked_stmt)
+    if created is not None:
+        _, items = created
+        for raw_item in items:
+            item = raw_item.strip()
+            if not item:
+                continue
+            ident_match = CREATE_TABLE_ITEM_IDENT_RE.match(item)
+            if ident_match and (
+                ident_match.group("quoted") is not None
+                or ident_match.group("unquoted").upper() not in TABLE_CONSTRAINT_KEYWORDS
+            ):
+                clause = item[ident_match.end() :].lstrip()
+            else:
+                clause = item
+            missing.extend(_find_missing_on_delete_in_clause(clause))
+        return missing
+
+    header = ALTER_TABLE_HEADER_RE.match(masked_stmt)
+    if header:
+        body = masked_stmt[header.end() :]
+        for raw_action in _split_top_level_commas(body):
+            action = raw_action.strip()
+            if not action:
+                continue
+            add_match = ALTER_TABLE_ADD_COLUMN_RE.match(action)
+            if add_match:
+                missing.extend(_find_missing_on_delete_in_clause(add_match.group("rest")))
+            elif ALTER_TABLE_ADD_CONSTRAINT_RE.match(action):
+                missing.extend(_find_missing_on_delete_in_clause(action))
+    return missing
 
 
 def _normalize_index_name(raw_name: str) -> str:
@@ -1715,6 +1891,38 @@ def lint_migration_text(
                         ),
                     )
                 )
+
+        if (
+            RULE_TIMESTAMP_WITHOUT_TZ not in allowed or RULE_FK_MISSING_ON_DELETE not in allowed
+        ) and (CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_RE.search(text)):
+            masked_stmt = _mask_string_literals(text)
+            if RULE_TIMESTAMP_WITHOUT_TZ not in allowed:
+                for col_name, raw_type in _find_timestamp_without_tz_columns(masked_stmt):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=stmt.start_line,
+                            rule=RULE_TIMESTAMP_WITHOUT_TZ,
+                            message=(
+                                f"Coluna `{col_name}` declara tipo `{raw_type}` sem fuso horário; "
+                                "utilize `TIMESTAMPTZ` ou `TIMESTAMP WITH TIME ZONE`."
+                            ),
+                        )
+                    )
+            if RULE_FK_MISSING_ON_DELETE not in allowed:
+                for ref_target in _find_fk_missing_on_delete(masked_stmt):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=stmt.start_line,
+                            rule=RULE_FK_MISSING_ON_DELETE,
+                            message=(
+                                f"Chave estrangeira `REFERENCES {ref_target}` sem cláusula "
+                                "explícita `ON DELETE (RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT)`; "
+                                "declare explicitamente a política de exclusão."
+                            ),
+                        )
+                    )
 
         created_index = _extract_created_index_name(text)
         if created_index is not None:
