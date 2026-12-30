@@ -4,7 +4,8 @@
 #   forbidden-dir:<relative-path>
 #   forbidden-artifact:<relative-path>
 #   unsafe-pickle:<relative-path>
-# Standard Python __init__.py files are exempted automatically.
+#   lang-inventory:<relative-path>
+# Standard Python __init__.py files and stdlib-only go.sum files are exempted automatically.
 
 zero-byte:apps/melodic-lab/src/app/app.css
 zero-byte:apps/preflight/src/app/app.css
@@ -66,3 +67,12 @@ forbidden-dir:vendor/arkhe-ui-0.1.0.tgz
 
 # Audited negative unit test verifying ModelConfig.__setstate__ fails closed on tampered checkpoint via pickle.loads
 unsafe-pickle:cognition/arkhe-main/DeepInfer-main/tests/test_model_digest_boot.py
+
+# Reconciliação auditada do baseline poliglota (LANG-001..015): 5 arquivos Kotlin/Android
+# legítimos (Expo React Native em mobile/arkhe-field e ponte JNI em p2p/mobile/app).
+# Novos arquivos .kt ou extensões fora de LANG-001..015 falham fail-closed no CI.
+lang-inventory:mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainActivity.kt
+lang-inventory:mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainApplication.kt
+lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/attestation/StrongBoxAttestation.kt
+lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/mmr/LocalMmr.kt
+lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt
