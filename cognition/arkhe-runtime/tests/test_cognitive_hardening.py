@@ -634,6 +634,100 @@ class CognitiveHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
 
+    def test_meta_controller_rejects_non_finite_and_bool_inputs_fail_closed(self):
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for param in (
+            "kp_alpha_error",
+            "kp_alpha_regret",
+            "kp_lr_error",
+            "kp_lr_regret",
+            "kp_horizon_regret",
+            "kp_horizon_error",
+            "high_error_threshold",
+        ):
+            for bad in bad_scalars:
+                with self.subTest(fn="MetaController.__init__", param=param, bad=bad):
+                    with self.assertRaises(ValueError):
+                        MetaController(**{param: bad})
+
+        meta = MetaController(
+            authority_client=LocalAuthorityAdapter(),
+            receipt_issuer=LocalReceiptIssuer(),
+        )
+        initial_state = (
+            meta.alpha,
+            meta.lr,
+            meta.horizon,
+            meta.replay_capacity,
+            meta._high_error_streak,
+        )
+
+        for bad in bad_scalars:
+            with self.subTest(fn="reflect_prediction_error", bad=bad):
+                with self.assertRaises(ValueError):
+                    meta.reflect(prediction_error=bad, action_regret=1.0)
+                self.assertEqual(
+                    (
+                        meta.alpha,
+                        meta.lr,
+                        meta.horizon,
+                        meta.replay_capacity,
+                        meta._high_error_streak,
+                    ),
+                    initial_state,
+                )
+
+            with self.subTest(fn="reflect_action_regret", bad=bad):
+                with self.assertRaises(ValueError):
+                    meta.reflect(prediction_error=0.05, action_regret=bad)
+                self.assertEqual(
+                    (
+                        meta.alpha,
+                        meta.lr,
+                        meta.horizon,
+                        meta.replay_capacity,
+                        meta._high_error_streak,
+                    ),
+                    initial_state,
+                )
+
+        for field_name in ("penalty_delta", "prediction_error", "regret"):
+            for trigger_reflect in (False, True):
+                for bad in bad_scalars:
+                    kwargs = {
+                        "action": "SCALE_UP_RESOURCES",
+                        "goal": "VIABILITY",
+                        "anchor": "CRITICAL_STRESS",
+                        "reason_code": "SAFETY_VETO",
+                        "step_index": 1,
+                        "prediction_error": 0.1,
+                        "regret": 2.0,
+                        "penalty_delta": 1.0,
+                    }
+                    kwargs[field_name] = bad
+                    feedback = GateRejectionFeedback(**kwargs)
+                    with self.subTest(
+                        fn="record_gate_rejection",
+                        field=field_name,
+                        trigger_reflect=trigger_reflect,
+                        bad=bad,
+                    ):
+                        with self.assertRaises(ValueError):
+                            meta.record_gate_rejection(feedback, trigger_reflect=trigger_reflect)
+                        self.assertEqual(meta.gate_rejection_penalties, {})
+                        self.assertEqual(meta.gate_rejection_history, ())
+                        self.assertEqual(
+                            (
+                                meta.alpha,
+                                meta.lr,
+                                meta.horizon,
+                                meta.replay_capacity,
+                                meta._high_error_streak,
+                            ),
+                            initial_state,
+                        )
+
     def test_meta_controller_fail_closed_on_invalid_scalars(self):
         bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
         init_params = (

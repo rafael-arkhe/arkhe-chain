@@ -345,6 +345,111 @@ def test_lifelong_projector_rejects_conflicting_onchain_and_attestation_adapters
         )
 
 
+def test_normalize_address_rejects_whitespace_and_non_strict_hex():
+    """Garante que `_normalize_address` rejeita whitespace interno/externo e hex não-estrito."""
+    assert len(_normalize_address(GATE_ADDRESS)) == 20
+    assert len(_normalize_address(GATE_ADDRESS.lower())) == 20
+    assert len(_normalize_address("0X" + GATE_ADDRESS[2:])) == 20
+    assert len(_normalize_address(GATE_ADDRESS[2:])) == 20
+
+    malformed_addresses = [
+        "0x" + "ab" * 19 + "  ",
+        "0x" + "  " + "ab" * 19,
+        "0x" + "ab" * 10 + " " + "cd" * 9 + "e",
+        "0x" + "ab" * 10 + "\t" + "cd" * 9 + "e",
+        "0x" + "ab" * 10 + "\n" + "cd" * 9 + "e",
+        " " + GATE_ADDRESS,
+        GATE_ADDRESS + " ",
+        "0x" + "zz" * 20,
+        "0x1234",
+        "",
+        None,
+        12345,
+    ]
+    for bad_addr in malformed_addresses:
+        with pytest.raises(ValueError):
+            _normalize_address(bad_addr)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        MetacognitiveGateSubmissionAdapter(
+            gate_address="0x" + "ab" * 19 + "  ",
+            chain_id=421614,
+            ed25519_private_key=RFC8032_SEED,
+            transport=lambda _t, _c: None,
+        )
+
+
+def test_lifelong_projector_rejects_non_finite_and_bool_hyperparameters():
+    """Garante que `LifelongProjector.__init__` rejeita hiperparâmetros não-finitos, bool e inválidos."""
+    bad_float_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+    for param in ("lr", "ewc_lambda", "reward_weight", "next_weight"):
+        for bad in bad_float_scalars:
+            with pytest.raises(ValueError):
+                LifelongProjector(enforce_gate=False, **{param: bad})
+
+    for bad_lr in (0.0, -0.01):
+        with pytest.raises(ValueError):
+            LifelongProjector(enforce_gate=False, lr=bad_lr)
+
+    for param in ("ewc_lambda", "reward_weight", "next_weight"):
+        with pytest.raises(ValueError):
+            LifelongProjector(enforce_gate=False, **{param: -1.0})
+
+    for param in ("state_dim", "hidden_dim", "replay_capacity"):
+        for bad_int in (0, -1, True, False, 2.5):
+            with pytest.raises(ValueError):
+                LifelongProjector(enforce_gate=False, **{param: bad_int})
+
+    for bad_seed in (True, False, 1.5):
+        with pytest.raises(ValueError):
+            LifelongProjector(enforce_gate=False, seed=bad_seed)
+
+    for bad_phi in bad_float_scalars:
+        with pytest.raises(ValueError):
+            LifelongProjector(enforce_gate=False, phi_c=bad_phi)
+
+
+def test_submission_adapter_invoke_enforces_allow_nan_false(monkeypatch):
+    """Garante que `MetacognitiveGateSubmissionAdapter.invoke` serializa JSON-RPC com `allow_nan=False`."""
+    import arkhe_runtime.lifelong as lifelong_mod
+
+    observed_allow_nan: list[bool | None] = []
+    real_dumps = lifelong_mod.json.dumps
+
+    def spy_dumps(obj, *args, **kwargs):
+        observed_allow_nan.append(kwargs.get("allow_nan"))
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(lifelong_mod.json, "dumps", spy_dumps)
+    monkeypatch.setattr(
+        lifelong_mod,
+        "fetch_bounded_json",
+        lambda _req, timeout_secs=15.0: {"jsonrpc": "2.0", "id": 1, "result": "0x1"},
+    )
+
+    adapter = MetacognitiveGateSubmissionAdapter(
+        gate_address=GATE_ADDRESS,
+        chain_id=421614,
+        ed25519_private_key=RFC8032_SEED,
+        rpc_url="http://127.0.0.1:8545",
+    )
+    proposal = adapter.build_proposal(
+        proposal_id="prop-allow-nan-1",
+        new_model_id="model-v1",
+        new_model_address=MODEL_V1_ADDRESS,
+        model_hash_before=b"\x11" * 32,
+        model_hash_after=b"\x22" * 32,
+        delta_norm=0.1,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+    )
+    submission = adapter.sign_proposal(proposal)
+    res = adapter.invoke(submission)
+    assert res["result"] == "0x1"
+    assert observed_allow_nan == [False]
+
+
 def test_normalize_address_and_signer_pubkey_reject_whitespace_via_strict_hex():
     """Garante rejeição fail-closed de whitespace em endereços EVM e pubkey_hex do signer."""
     with pytest.raises(ValueError):
