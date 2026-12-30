@@ -488,3 +488,241 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
     assert_eq!(rekor_calls.load(Ordering::SeqCst), 1);
     assert_eq!(bitcoin_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn custody_rejects_unauthenticated_malformed_json_with_401_and_enforces_f01_strict_json() {
+    let snapshot_sk = SigningKey::from_bytes(&[0x42; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_calls = Arc::new(AtomicUsize::new(0));
+    let kms_fail_next = Arc::new(AtomicBool::new(false));
+    let tsa_calls = Arc::new(AtomicUsize::new(0));
+
+    let service = Arc::new(
+        CustodyService::new(
+            Arc::new(InMemoryCustodyStore::new()),
+            snapshot_trust,
+            Arc::new(CountingKmsSigner {
+                sk: SigningKey::from_bytes(&[0x31; 32]),
+                calls: Arc::clone(&kms_calls),
+                fail_next: Arc::clone(&kms_fail_next),
+            }),
+            Arc::new(StubTsaClient {
+                calls: Arc::clone(&tsa_calls),
+            }),
+            Vec::new(),
+            Arc::new(NoopRevocationFetcher),
+            None,
+            None,
+        )
+        .with_verify_tsa_on_commit(false),
+    );
+    let app = build_router(Arc::new(CustodyAppState {
+        service,
+        bearer_token: "custody-secret-token".into(),
+    }));
+
+    // 1. Sem Bearer + JSON malformado -> 401 Unauthorized RFC 9457 (antes de extrair/desserializar corpo)
+    for uri in [
+        "/v1/custody/commit",
+        "/v1/custody/proofs/rcpt-nonexistent/compensate",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{not-valid-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "endpoint {uri} sem Bearer e com JSON inválido deve retornar 401 antes da extração de corpo"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_rfc9457_problem(
+            ct.as_deref(),
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        );
+    }
+
+    // /healthz continua acessível sem Bearer
+    let health_resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 2. Com Bearer válido: campo desconhecido deve falhar com 400 RFC 9457 em /commit e /compensate
+    let valid_commit = make_signed_commit_request(&snapshot_sk, 0x22);
+    let mut commit_with_unknown = serde_json::to_value(&valid_commit).unwrap();
+    commit_with_unknown
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".into(), Value::Bool(true));
+
+    let resp_unknown_commit = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", "tenant-idem")
+                .body(Body::from(
+                    serde_json::to_string(&commit_with_unknown).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_unknown_commit.status(), StatusCode::BAD_REQUEST);
+    let ct_uc = resp_unknown_commit
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_uc: Value = serde_json::from_slice(
+        &resp_unknown_commit
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_rfc9457_problem(
+        ct_uc.as_deref(),
+        &body_uc,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+
+    let resp_unknown_comp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/proofs/rcpt-1/compensate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", "tenant-idem")
+                .body(Body::from(
+                    r#"{"saga_id":"s1","stage":"reconcile","reason":"mismatch","extra":"nope"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_unknown_comp.status(), StatusCode::BAD_REQUEST);
+    let ct_ucomp = resp_unknown_comp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_ucomp: Value = serde_json::from_slice(
+        &resp_unknown_comp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_rfc9457_problem(
+        ct_ucomp.as_deref(),
+        &body_ucomp,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+
+    // 3. Com Bearer válido: chave JSON duplicada deve falhar com 400 RFC 9457 em /commit e /compensate
+    let valid_commit_json = serde_json::to_string(&valid_commit).unwrap();
+    let dup_commit_json = format!(
+        "{{\"query_digest_hex\":\"{}\",{}",
+        hex::encode([0x99; 32]),
+        valid_commit_json.trim_start_matches('{')
+    );
+    let resp_dup_commit = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", "tenant-idem")
+                .body(Body::from(dup_commit_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_dup_commit.status(), StatusCode::BAD_REQUEST);
+    let ct_dc = resp_dup_commit
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_dc: Value = serde_json::from_slice(
+        &resp_dup_commit
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_rfc9457_problem(
+        ct_dc.as_deref(),
+        &body_dc,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+
+    let resp_dup_comp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/proofs/rcpt-1/compensate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", "tenant-idem")
+                .body(Body::from(
+                    r#"{"saga_id":"s1","saga_id":"s2","stage":"reconcile","reason":"mismatch"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_dup_comp.status(), StatusCode::BAD_REQUEST);
+    let ct_dcomp = resp_dup_comp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_dcomp: Value = serde_json::from_slice(
+        &resp_dup_comp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_rfc9457_problem(
+        ct_dcomp.as_deref(),
+        &body_dcomp,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+
+    // Nenhum trilho externo foi invocado em nenhuma das rejeições acima.
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(tsa_calls.load(Ordering::SeqCst), 0);
+}
