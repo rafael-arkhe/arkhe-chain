@@ -1073,7 +1073,8 @@ class AgenticCognitiveCycle:
             relevance_score = existing_slot.relevance_score
             retired_pointer = f"asm://retired/gate/{act.target_slot_id}/{expected_digest[:16]}"
         elif act.op == "ASM_RETRO_REWEIGHT":
-            assert existing_slot is not None
+            if existing_slot is None:
+                return _reject(f"ASM_SLOT_NOT_FOUND:{act.target_slot_id}")
             decision_kind = AsmDecisionKind.RETRO_REWEIGHT
             to_status = existing_slot.status
             content_digest = existing_slot.content_digest

@@ -5044,6 +5044,123 @@ def test_bridge_worker_main_rejects_duplicate_op_nfc_collision_and_nan_f01(monke
     assert "bridge_worker error:" in err
 
 
+def test_asm_retro_reweight_rejects_non_finite_and_bool_weight_delta():
+    """Fail-closed: weight_delta NaN/±Inf/bool nunca pode promover relevância para 1.0."""
+    from dataclasses import dataclass
+
+    from arkhe_runtime.action_gate_client import (
+        ZERO_BYTES32_HEX,
+        ActionGateClient,
+        ActionGateReceipt,
+    )
+    from arkhe_runtime.operational_governance import (
+        ASM_ACTION_SCOPE,
+        AsmSlotCandidateAct,
+    )
+
+    invalid_deltas: list[object] = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    ]
+    valid_digest = "a" * 64
+
+    # 1. Construção direta e factory `build()` devem rejeitar NaN/±Inf/bool com ValueError.
+    for bad_delta in invalid_deltas:
+        with pytest.raises(ValueError):
+            AsmSlotCandidateAct(
+                op="ASM_RETRO_REWEIGHT",
+                target_slot_id="wm-slot-reweight-1",
+                proposal_digest_jcs=valid_digest,
+                rationale_tau="tau:reweight_check",
+                weight_delta=bad_delta,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            AsmSlotCandidateAct.build(
+                op="ASM_RETRO_REWEIGHT",
+                target_slot_id="wm-slot-reweight-1",
+                rationale_tau="tau:reweight_check",
+                weight_delta=bad_delta,  # type: ignore[arg-type]
+            )
+
+    # 2. Defesa em profundidade no `apply_asm_transition`: mesmo com objeto duck-typed
+    # contornando `__post_init__`, ASM_RETRO_REWEIGHT deve rejeitar fail-closed sem
+    # acionar ActionGate e sem promover `relevance_score` para 1.0.
+    gate_calls: list[str] = []
+
+    def _approving_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        gate_calls.append(action)
+        return ActionGateReceipt(
+            approved=True,
+            reason_code=ZERO_BYTES32_HEX,
+            receipt_hash="0x" + "ab" * 32,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id="0x" + "11" * 32,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"ok",
+            sequence=1,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+        )
+
+    @dataclass(frozen=True)
+    class _BypassedAsmAct:
+        op: str
+        target_slot_id: str
+        proposal_digest_jcs: str
+        rationale_tau: str
+        action_scope: str = ASM_ACTION_SCOPE
+        weight_delta: object = None
+        compressed_summary: str | None = None
+
+        def compute_proposal_digest_jcs(self) -> str:
+            return self.proposal_digest_jcs
+
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=ActionGateClient(executor=_approving_executor),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle.asm_controller.retain_with_uncertainty(
+        "wm-slot-reweight-1",
+        "digest-reweight-baseline",
+        uncertainty=0.1,
+        relevance_score=0.4,
+        provenance_refs=("test:reweight-baseline",),
+    )
+
+    for bad_delta in invalid_deltas:
+        bypassed_act = _BypassedAsmAct(
+            op="ASM_RETRO_REWEIGHT",
+            target_slot_id="wm-slot-reweight-1",
+            proposal_digest_jcs=valid_digest,
+            rationale_tau="tau:reweight_bypass",
+            weight_delta=bad_delta,
+        )
+        applied, receipt, raw_receipt = cycle.apply_asm_transition(
+            bypassed_act,  # type: ignore[arg-type]
+        )
+        assert applied is False
+        assert receipt.verdict == "DENY"
+        assert raw_receipt is None
+        slot = cycle.asm_controller.get_slot("wm-slot-reweight-1")
+        assert slot is not None
+        assert slot.relevance_score == pytest.approx(0.4)
+
+    assert gate_calls == []
+    assert len(cycle.asm_rejection_events) == len(invalid_deltas)
+    assert all(ev["reason"] == "ASM_INVALID_WEIGHT_DELTA" for ev in cycle.asm_rejection_events)
+
+
 def test_asm_retro_reweight_rejects_non_finite_and_bool_weight_delta_fail_closed():
     from arkhe_runtime.operational_governance import ASM_ACTION_SCOPE, AsmSlotCandidateAct
 

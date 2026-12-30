@@ -8,6 +8,7 @@ two transition models before the action is taken.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 
@@ -23,7 +24,7 @@ MOTOR_ACTIONS = (
 )
 
 
-def _require_finite_vector(vector: np.ndarray, name: str) -> np.ndarray:
+def _require_finite_vector(vector: Any, name: str) -> np.ndarray:
     if not isinstance(vector, np.ndarray):
         obj = np.asarray(vector, dtype=object)
         if any(isinstance(x, (bool, np.bool_)) for x in obj.flat):
@@ -39,6 +40,8 @@ def _require_finite_vector(vector: np.ndarray, name: str) -> np.ndarray:
 
 class LatentTransitionModel:
     def __init__(self, dim: int = 4, seed: int = 100, lr: float = 0.15):
+        if isinstance(dim, (bool, np.bool_)) or not isinstance(dim, int) or dim <= 0:
+            raise ValueError(f"dim deve ser um inteiro positivo (não booleano), obtido {dim!r}")
         if (
             isinstance(lr, (bool, np.bool_))
             or not isinstance(lr, (int, float, np.number))
@@ -70,10 +73,13 @@ class LatentTransitionModel:
     ) -> np.ndarray:
         resolved = self._resolve_action_embedding(action_embedding, action_embed)
         latent_arr = _require_finite_vector(latent, "latent")
-        raw = latent_arr @ self.T
-        if resolved is not None:
-            embed_arr = _require_finite_vector(resolved, "action_embedding")
-            raw = raw + embed_arr @ self.B
+        embed_arr = (
+            _require_finite_vector(resolved, "action_embedding") if resolved is not None else None
+        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = latent_arr @ self.T
+            if embed_arr is not None:
+                raw = raw + embed_arr @ self.B
         if not np.all(np.isfinite(raw)):
             raise ValueError("predição latente produziu valores não finitos")
         return raw
@@ -104,20 +110,23 @@ class LatentTransitionModel:
         )
         predicted = self.predict(previous_arr, action_embedding=embed_arr)
         error = actual_arr - predicted
-        mse = float(np.mean(error**2))
+        if not np.all(np.isfinite(error)):
+            raise ValueError("erro de predição latente produziu valores não finitos")
+        with np.errstate(over="ignore", invalid="ignore"):
+            mse = float(np.mean(error**2))
+            next_t = self.T + self.lr * np.outer(previous_arr, error)
+            next_b = (
+                self.B + self.lr * np.outer(embed_arr, error) if embed_arr is not None else None
+            )
         if not math.isfinite(mse):
             raise ValueError("mse não finito durante atualização de transição")
-        new_t = self.T + self.lr * np.outer(previous_arr, error)
-        if not np.all(np.isfinite(new_t)):
+        if not np.all(np.isfinite(next_t)):
             raise ValueError("atualização de T produziu valores não finitos")
-        new_b: np.ndarray | None = None
-        if embed_arr is not None:
-            new_b = self.B + self.lr * np.outer(embed_arr, error)
-            if not np.all(np.isfinite(new_b)):
-                raise ValueError("atualização de B produziu valores não finitos")
-        self.T = new_t
-        if new_b is not None:
-            self.B = new_b
+        if next_b is not None and not np.all(np.isfinite(next_b)):
+            raise ValueError("atualização de B produziu valores não finitos")
+        self.T = next_t
+        if next_b is not None:
+            self.B = next_b
         return mse
 
 
@@ -152,7 +161,11 @@ class DisagreementCuriosity:
             action_embedding=embed,
         )
         error = actual_arr - predicted
-        return float(np.mean(error**2))
+        with np.errstate(over="ignore", invalid="ignore"):
+            mse = float(np.mean(error**2))
+        if not math.isfinite(mse):
+            raise ValueError("mse não finito durante cálculo de discordância")
+        return mse
 
     def bonus(self, latent: np.ndarray, action: str) -> float:
         latent_arr = _require_finite_vector(latent, "latent")
