@@ -68,15 +68,30 @@ test(
         const run = receipt.browser_runs[browserName];
         assert.ok(run, `Execução de ${browserName} deve constar em browser_runs`);
         assert.equal(run.all_fixtures_passed, true);
+        assert.equal(typeof run.extension_loaded, "boolean");
         if (browserName === "chromium") {
           assert.equal(run.extension_loaded, true);
-          assert.match(run.extension_runtime_id, /^[a-p]{32}$/);
-        } else if (browserName === "firefox") {
-          assert.equal(
-            run.extension_loaded,
-            false,
-            "Firefox sem carregamento de extensão Gecko não pode declarar extension_loaded=true (CTRL-BASE-001)",
+        }
+        if (run.extension_loaded) {
+          assert.ok(
+            run.extension_evidence,
+            `extension_evidence obrigatório quando extension_loaded=true (${browserName})`,
           );
+          assert.equal(run.extension_evidence.verified_in_runtime, true);
+          assert.equal(run.extension_evidence.manifest_version, 3);
+          assert.ok(
+            typeof run.extension_evidence.extension_id === "string" &&
+              run.extension_evidence.extension_id.length > 0,
+          );
+          assert.equal(
+            run.extension_runtime_id,
+            run.extension_evidence.extension_id,
+          );
+          if (browserName === "chromium") {
+            assert.match(run.extension_runtime_id, /^[a-p]{32}$/);
+          }
+        } else {
+          assert.equal(run.extension_evidence, null);
           assert.equal(run.extension_runtime_id, null);
         }
         assert.match(run.browser_runtime_fingerprint, /^[a-f0-9]{64}$/);
@@ -140,11 +155,18 @@ test(
           "REJECTED_FORBIDDEN_SCHEME",
         );
 
-        // Promoção exclusiva do navegador executado
-        assert.equal(
-          receipt.browser_compatibility_matrix[browserName],
-          BROWSER_COMPATIBILITY_STATUS.TESTED,
-        );
+        // Promoção exclusiva do navegador executado com extensão montada em runtime
+        if (run.extension_loaded) {
+          assert.equal(
+            receipt.browser_compatibility_matrix[browserName],
+            BROWSER_COMPATIBILITY_STATUS.TESTED,
+          );
+        } else {
+          assert.equal(
+            receipt.browser_compatibility_matrix[browserName],
+            BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+          );
+        }
 
         // Runtime MV3 (--load-extension / chrome.runtime / Trust Monitor UI) em Chromium
         if (browserName === "chromium") {
@@ -196,9 +218,12 @@ test(
         }
       }
       if (SELECTED_BROWSERS.includes("firefox")) {
+        const ffLoaded = receipt.browser_runs.firefox?.extension_loaded === true;
         assert.equal(
           receipt.acceptance_criteria_results["AB-AC12"].status,
-          ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+          ffLoaded
+            ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+            : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
         );
       } else {
         assert.equal(
@@ -206,8 +231,28 @@ test(
           ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
         );
       }
-      for (let i = 14; i <= 25; i += 1) {
-        const id = `AB-AC${String(i).padStart(2, "0")}`;
+      assert.equal(
+        receipt.acceptance_criteria_results["AB-AC16"].status,
+        ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+      );
+      assert.equal(
+        receipt.acceptance_criteria_results["AB-AC17"].status,
+        SELECTED_BROWSERS.includes("chromium")
+          ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+          : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+      );
+      for (const id of [
+        "AB-AC14",
+        "AB-AC15",
+        "AB-AC18",
+        "AB-AC19",
+        "AB-AC20",
+        "AB-AC21",
+        "AB-AC22",
+        "AB-AC23",
+        "AB-AC24",
+        "AB-AC25",
+      ]) {
         assert.equal(
           receipt.acceptance_criteria_results[id].status,
           ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
@@ -249,18 +294,31 @@ test(
       }
 
       if (SELECTED_BROWSERS.includes("firefox")) {
-        const promotedFirefox = promoteManifestCompatibilityFromReceipt(
-          packaged.artifacts.firefox.manifest,
-          receipt,
-        );
-        assert.equal(
-          promotedFirefox.x_arkhe_metadata.compatibility_status,
-          BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
-        );
-        assert.equal(
-          promotedFirefox.x_arkhe_metadata.browser_compatibility_matrix.firefox,
-          BROWSER_COMPATIBILITY_STATUS.TESTED,
-        );
+        if (receipt.browser_runs.firefox?.extension_loaded === true) {
+          const promotedFirefox = promoteManifestCompatibilityFromReceipt(
+            packaged.artifacts.firefox.manifest,
+            receipt,
+          );
+          assert.equal(
+            promotedFirefox.x_arkhe_metadata.compatibility_status,
+            BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+          );
+          assert.equal(
+            promotedFirefox.x_arkhe_metadata.browser_compatibility_matrix.firefox,
+            BROWSER_COMPATIBILITY_STATUS.TESTED,
+          );
+        } else {
+          assert.throws(
+            () =>
+              promoteManifestCompatibilityFromReceipt(
+                packaged.artifacts.firefox.manifest,
+                receipt,
+              ),
+            (err) =>
+              err instanceof HarnessEvidenceError &&
+              err.code === HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
+          );
+        }
       }
 
       // === Testes negativos fail-closed sobre o recibo real emitido ===
@@ -320,3 +378,70 @@ test(
     }
   },
 );
+
+test("ab_ac16_tlv27_webcrypto_and_ab_ac17_sw_crash_recovery", async () => {
+  const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-ac16-ac17-"));
+  try {
+    const { receipt } = await runPlaywrightWebExtHarness({
+      browsers: SELECTED_BROWSERS,
+      buildDir,
+    });
+
+    assert.equal(verifySignedBrowserEvidenceReceipt(receipt).valid, true);
+
+    // AB-AC16: deve estar VERIFIED_IN_REAL_BROWSER (nunca NOT_TESTED) em todos os navegadores selecionados
+    const ac16 = receipt.acceptance_criteria_results["AB-AC16"];
+    assert.equal(
+      ac16.status,
+      ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+      "AB-AC16 não pode regredir para NOT_TESTED",
+    );
+    for (const browserName of SELECTED_BROWSERS) {
+      assert.ok(
+        ac16.verified_browsers.includes(browserName),
+        `AB-AC16 deve incluir ${browserName} em verified_browsers`,
+      );
+      const runAc16 = receipt.browser_runs[browserName]?.ab_ac16_tlv27_webcrypto;
+      assert.ok(runAc16, `ab_ac16_tlv27_webcrypto obrigatório em ${browserName}`);
+      assert.equal(runAc16.passed, true);
+      assert.equal(runAc16.field_count, 27);
+      assert.equal(
+        runAc16.canonical_preimage_sha256,
+        runAc16.node_reference_sha256,
+        "Digest TLV-27 no navegador deve coincidir byte-a-byte com absc_c14n_recovery.mjs",
+      );
+      assert.equal(runAc16.signature_verified, true);
+      assert.equal(runAc16.tampered_signature_rejected, true);
+      assert.equal(runAc16.replay_rejected, true);
+      assert.equal(runAc16.replay_rejection_code, "ABSC_REPLAY_DETECTED");
+    }
+
+    // AB-AC17: quando Chromium é executado, deve estar VERIFIED_IN_REAL_BROWSER com crash/restart real de SW MV3 + IndexedDB P0-01
+    const ac17 = receipt.acceptance_criteria_results["AB-AC17"];
+    if (SELECTED_BROWSERS.includes("chromium")) {
+      assert.equal(
+        ac17.status,
+        ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+        "AB-AC17 não pode regredir para NOT_TESTED em Chromium MV3",
+      );
+      assert.deepEqual(ac17.verified_browsers, ["chromium"]);
+      const runAc17 = receipt.browser_runs.chromium?.ab_ac17_sw_crash_recovery;
+      assert.ok(runAc17, "ab_ac17_sw_crash_recovery obrigatório em Chromium");
+      assert.equal(runAc17.passed, true);
+      assert.equal(runAc17.storage_backend, "indexeddb");
+      assert.equal(runAc17.pre_crash_state, "DISPATCHED");
+      assert.equal(runAc17.sw_terminated_and_restarted, true);
+      assert.notEqual(runAc17.sw_instance_id_before, runAc17.sw_instance_id_after);
+      assert.equal(runAc17.recovered_state, "UNCONFIRMED");
+      assert.equal(runAc17.blind_retry_rejected, true);
+      assert.equal(
+        runAc17.blind_retry_rejection_code,
+        "ABSC_BLIND_RETRY_FORBIDDEN",
+      );
+    } else {
+      assert.equal(ac17.status, ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED);
+    }
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
+});
