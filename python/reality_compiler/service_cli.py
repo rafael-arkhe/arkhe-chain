@@ -726,6 +726,8 @@ class RealityCompilerBackend(Protocol):
 
     def run_rc_lab_001(self, *, seed: int = 42) -> dict[str, Any]: ...
 
+    def run_rc_lab_002(self, *, seed: int = 42, dimensions: int = 2) -> dict[str, Any]: ...
+
 
 @runtime_checkable
 class ComplianceGateProtocol(Protocol):
@@ -2103,6 +2105,7 @@ class Wave1DynamicBackend:
         self._ir_mod, _ = _import_optional_module("reality_compiler.ir_contracts")
         self._compiler_mod, _ = _import_optional_module("reality_compiler.compiler_engine")
         self._eval_mod, _ = _import_optional_module("reality_compiler.evaluation_revision")
+        self._lab002_mod, _ = _import_optional_module("reality_compiler.lab_002_mechanics_2d")
 
         self._observation_gateway = (
             self._ir_mod.ObservationGateway()
@@ -2678,6 +2681,44 @@ class Wave1DynamicBackend:
         report = self._eval_mod.run_rc_lab_001(seed=seed)
         return _serialize_rc_lab_001_report(report)
 
+    def run_rc_lab_002(self, *, seed: int = 42, dimensions: int = 2) -> dict[str, Any]:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int):
+            raise InvalidPayloadError("Campo 'dimensions' deve ser um inteiro.")
+        if self._lab002_mod is None or not hasattr(self._lab002_mod, "run_rc_lab_002"):
+            raise SubsystemUnavailableError(
+                "FAIL_CLOSED: subsistema 'reality_compiler.lab_002_mechanics_2d' indisponível "
+                "para executar o laboratório canônico RC-LAB-002.",
+                error_code="SUBSYSTEM_UNAVAILABLE",
+                details={
+                    "missing_module": "reality_compiler.lab_002_mechanics_2d",
+                    "required_symbol": "run_rc_lab_002",
+                },
+            )
+        scope_err_cls = getattr(self._eval_mod, "ScopeBoundaryError", None)
+        try:
+            report = self._lab002_mod.run_rc_lab_002(seed=seed, dimensions=dimensions)
+        except Exception as exc:
+            if (scope_err_cls is not None and isinstance(exc, scope_err_cls)) or (
+                type(exc).__name__ == "ScopeBoundaryError"
+            ):
+                raise EpistemicRejectionError(
+                    str(exc),
+                    error_code="DIMENSIONAL_SCOPE_REJECTED",
+                    details={
+                        "lab_id": "RC-LAB-002",
+                        "dimensions": dimensions,
+                        "allowed_dimensions": 2,
+                    },
+                ) from exc
+            raise
+        if hasattr(report, "to_dict"):
+            return dict(report.to_dict())
+        if isinstance(report, Mapping):
+            return dict(report)
+        raise InvalidPayloadError("Retorno inesperado de run_rc_lab_002.")
+
 
 # ---------------------------------------------------------------------------
 # Superfície de Serviço HTTP /reality-compiler/v1
@@ -2750,6 +2791,7 @@ class RealityCompilerService:
             f"{API_PREFIX}/compile": {"POST"},
             f"{API_PREFIX}/evaluate": {"POST"},
             f"{API_PREFIX}/lab/rc-lab-001": {"POST"},
+            f"{API_PREFIX}/lab/rc-lab-002": {"POST"},
         }
 
         if path not in routes:
@@ -2806,6 +2848,16 @@ class RealityCompilerService:
                 if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
                     raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
                 result = self._backend.run_rc_lab_001(seed=raw_seed)
+                return ApiResponse(status_code=200, body=result)
+
+            if path == f"{API_PREFIX}/lab/rc-lab-002":
+                raw_seed = payload.get("seed", 42)
+                if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                    raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+                raw_dimensions = payload.get("dimensions", 2)
+                if isinstance(raw_dimensions, bool) or not isinstance(raw_dimensions, int):
+                    raise InvalidPayloadError("Campo 'dimensions' deve ser um inteiro.")
+                result = self._backend.run_rc_lab_002(seed=raw_seed, dimensions=raw_dimensions)
                 return ApiResponse(status_code=200, body=result)
 
             return ApiResponse(
@@ -3170,13 +3222,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_lab = subparsers.add_parser(
         "run-lab",
-        help="Executa o laboratório canônico RC-LAB-001.",
+        help="Executa um laboratório canônico (RC-LAB-001 ou RC-LAB-002).",
+    )
+    p_lab.add_argument(
+        "--lab",
+        choices=("RC-LAB-001", "RC-LAB-002"),
+        default="RC-LAB-001",
+        help="Identificador do laboratório executável (padrão: RC-LAB-001).",
     )
     p_lab.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Semente determinística para o laboratório RC-LAB-001 (padrão: 42).",
+        help="Semente determinística para o laboratório (padrão: 42).",
+    )
+    p_lab.add_argument(
+        "--dimensions",
+        type=int,
+        default=2,
+        help="Dimensionalidade de entrada para validação de escopo em RC-LAB-002 (padrão: 2).",
     )
 
     p_serve = subparsers.add_parser(
@@ -3371,9 +3435,22 @@ def main(
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "run-lab":
-        resp = svc.handle(
-            ApiRequest(method="POST", path=f"{API_PREFIX}/lab/rc-lab-001", body={"seed": args.seed})
-        )
+        if args.lab == "RC-LAB-002":
+            resp = svc.handle(
+                ApiRequest(
+                    method="POST",
+                    path=f"{API_PREFIX}/lab/rc-lab-002",
+                    body={"seed": args.seed, "dimensions": args.dimensions},
+                )
+            )
+        else:
+            resp = svc.handle(
+                ApiRequest(
+                    method="POST",
+                    path=f"{API_PREFIX}/lab/rc-lab-001",
+                    body={"seed": args.seed},
+                )
+            )
         target_stream = out if resp.status_code < 400 else err
         target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
