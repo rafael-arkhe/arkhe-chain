@@ -61,7 +61,7 @@ __all__ = [
 ]
 
 try:
-    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
     from qiskit.primitives import StatevectorSampler
 
     QISKIT_AVAILABLE = True
@@ -69,7 +69,8 @@ except ImportError:  # pragma: no cover
     QISKIT_AVAILABLE = False
 
 try:
-    import qiskit_aer  # noqa: F401
+    from qiskit_aer import AerSimulator
+    from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error
 
     QISKIT_AER_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -84,17 +85,19 @@ def _validate_probability(name: str, value: float, *, upper: float = 1.0) -> flo
 
 
 def _validate_regime(simulation_mode: str) -> ExecutionRegime:
+    if simulation_mode == "ideal_statevector":
+        return "ideal_statevector"
+    if simulation_mode == "noisy_simulator":
+        return "noisy_simulator"
     if simulation_mode == "qpu_hardware":
         raise NotImplementedError(
             "Regime 'qpu_hardware' não está configurado neste ambiente; "
             "use explicitamente 'ideal_statevector' ou 'noisy_simulator'."
         )
-    if simulation_mode not in ("ideal_statevector", "noisy_simulator"):
-        raise ValueError(
-            f"simulation_mode inválido: {simulation_mode!r}. "
-            "Valores aceitos: 'ideal_statevector', 'noisy_simulator', 'qpu_hardware'."
-        )
-    return simulation_mode
+    raise ValueError(
+        f"simulation_mode inválido: {simulation_mode!r}. "
+        "Valores aceitos: 'ideal_statevector', 'noisy_simulator', 'qpu_hardware'."
+    )
 
 
 def _build_qpe_circuit(phase: float, n_est: int) -> QuantumCircuit:
@@ -120,6 +123,29 @@ def _build_qpe_circuit(phase: float, n_est: int) -> QuantumCircuit:
 
     qc.measure(q_est, c_out)
     return qc
+
+
+def _build_aer_noise_model(
+    depolarizing_1q: float,
+    depolarizing_2q: float,
+    readout_error: float,
+) -> NoiseModel:
+    noise_model = NoiseModel()
+    if depolarizing_1q > 0.0:
+        noise_model.add_all_qubit_quantum_error(
+            depolarizing_error(depolarizing_1q, 1),
+            ["h", "x", "rz", "sx", "u", "u1", "u2", "u3"],
+        )
+    if depolarizing_2q > 0.0:
+        noise_model.add_all_qubit_quantum_error(
+            depolarizing_error(depolarizing_2q, 2),
+            ["cp", "cx", "swap"],
+        )
+    if readout_error > 0.0:
+        noise_model.add_all_qubit_readout_error(
+            ReadoutError([[1.0 - readout_error, readout_error], [readout_error, 1.0 - readout_error]])
+        )
+    return noise_model
 
 
 def add_plasma_phase_noise(
@@ -215,10 +241,22 @@ def run_qpe(
         raw_counts = job.result()[0].data.c.get_counts()
         backend_name = "qiskit.primitives.StatevectorSampler"
     else:
-        raise NotImplementedError(
-            "Regime 'noisy_simulator' com qiskit_aer.noise.NoiseModel ainda não implementado "
-            f"(depolarizing_1q={p1}, depolarizing_2q={p2}, readout_error={ro})."
-        )
+        if not QISKIT_AER_AVAILABLE:
+            raise ImportError(
+                "qiskit-aer necessário para simulation_mode='noisy_simulator'. "
+                "`pip install 'arkhe-rf[quantum]'`"
+            )
+        noise_model = _build_aer_noise_model(p1, p2, ro)
+        simulator = AerSimulator(noise_model=noise_model, seed_simulator=seed_int)
+        transpiled = transpile(qc, simulator, optimization_level=0)
+        job = simulator.run(transpiled, shots=shots_int, seed_simulator=seed_int)
+        raw_counts = job.result().get_counts()
+        backend_name = "qiskit_aer.AerSimulator"
+        noise_metadata = {
+            "depolarizing_1q": p1,
+            "depolarizing_2q": p2,
+            "readout_error": ro,
+        }
 
     counts = {str(bitstring): int(count) for bitstring, count in raw_counts.items()}
     total_shots = sum(counts.values())

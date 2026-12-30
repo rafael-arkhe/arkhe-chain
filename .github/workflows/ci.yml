@@ -1273,6 +1273,7 @@ jobs:
           required_modules = (
               "test_autoencoder",
               "test_quantum_pipeline",
+              "test_qpe_estimator",
               "test_elt_duckdb_consumer",
           )
           executed_by_module = {mod: 0 for mod in required_modules}
