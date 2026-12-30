@@ -81,6 +81,9 @@ jobs:
           fi
           cargo check --locked --all-targets --all-features -p arkhe-wormgraph
 
+      - name: Run F0.2 independent Rust verifier parity tests (aaca_f02)
+        run: cargo test --locked -p arkhe-verify-core --features f02-verifier --lib aaca_f02
+
   agievm-compile-gate:
     name: AGIEVM Foundry Compile, Unit Tests & ABI Gate
     runs-on: ubuntu-latest
