@@ -30,6 +30,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -802,13 +803,13 @@ def _verify_ed25519_proposal_signature(
 ) -> tuple[bool, str]:
     if _Ed25519PublicKey is None:
         return False, "ed25519_crypto_unavailable"
-    if not isinstance(signature_hex, str) or len(signature_hex.strip()) != 128:
+    if not isinstance(signature_hex, str) or not is_strict_hex(signature_hex, expected_len=128):
         return False, "missing_or_malformed_signature_hex"
-    if not _LOWER_HEX_64_RE.match(pubkey_hex):
+    if not is_strict_hex(pubkey_hex, expected_len=64):
         return False, "invalid_trusted_proposer_pubkey_hex"
     try:
         vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
-        vk.verify(bytes.fromhex(signature_hex.strip()), proposal_digest.encode("ascii"))
+        vk.verify(bytes.fromhex(signature_hex), proposal_digest.encode("ascii"))
     except Exception as exc:
         return False, f"ed25519_signature_invalid:{exc}"
     return True, "ok"

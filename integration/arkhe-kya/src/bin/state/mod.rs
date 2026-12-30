@@ -54,7 +54,8 @@ impl Guard {
         if bytes.len() > 1024 * 1024 {
             return Err("STATE_TOO_LARGE".into());
         }
-        let disk: Disk = serde_json::from_slice(&bytes).map_err(|_| "STATE_INVALID")?;
+        let disk: Disk = arkhe_kya_experimental::canonical::parse_strict_json_slice(&bytes)
+            .map_err(|_| "STATE_INVALID")?;
         if disk.profile != PROFILE || disk.rows.len() > 4096 {
             return Err("STATE_INVALID".into());
         }

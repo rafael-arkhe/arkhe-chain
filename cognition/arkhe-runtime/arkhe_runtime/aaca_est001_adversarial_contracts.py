@@ -58,6 +58,19 @@ class Ev14ContractError(ValueError):
         self.reason_code = reason_code
 
 
+class OptimizeModeUnsupportedError(RuntimeError):
+    """Erro fail-closed quando o runner `AACA-EST-001` é invocado sob `python -O` (`not __debug__`)."""
+
+    def __init__(
+        self,
+        message: str = "AACA-EST-001 runner cannot execute under python -O",
+        *,
+        reason_code: str = "EV14_OPTIMIZE_MODE_UNSUPPORTED",
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
 # =============================================================================
 # Enums Fechados (`AdvTestId`, `AdvVerdict`)
 # =============================================================================
@@ -827,6 +840,7 @@ __all__ = [
     "AdvVerdict",
     "Ev14AdversarialReceipt",
     "Ev14ContractError",
+    "OptimizeModeUnsupportedError",
     "build_ev14_adversarial_receipt",
     "validate_adv13_required_tests",
     "verify_ev14_adversarial_receipt",

@@ -575,7 +575,7 @@ async fn neg_p7_warden_unreachable_must_halt_and_reject_new_tokens() {
         let sock_path = dir.join("warden-halted.sock");
 
         let uid = current_effective_uid().unwrap();
-        let policy = WardenPeerPolicy::new(vec![uid], vec![uid], None).unwrap();
+        let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
         let warden_engine = Arc::new(WardenEngine::open_halted(&db_path, policy).unwrap());
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -757,7 +757,7 @@ async fn e2e_sidecar_ipc_rejects_dispatch_without_call_token_and_enforces_ack_no
 
     // 1. Inicia daemon real `arkhe-warden` sobre socket Unix 0o600 com SO_PEERCRED.
     let uid = current_effective_uid().unwrap();
-    let policy = WardenPeerPolicy::new(vec![uid], vec![uid], None).unwrap();
+    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
     let warden_engine = Arc::new(
         WardenEngine::open_with_mode(&warden_db_path, policy, InitialWardenMode::Open)
             .expect("abrir WardenEngine em modo Open"),

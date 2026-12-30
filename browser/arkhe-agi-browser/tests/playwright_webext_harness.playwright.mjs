@@ -24,6 +24,9 @@ import {
   HARNESS_REJECTION_CODES,
   BROWSER_COMPATIBILITY_STATUS,
   SUPPORTED_HARNESS_BROWSERS,
+  ACCEPTANCE_CRITERIA_IDS,
+  ACCEPTANCE_CRITERIA_STATUS,
+  EXTENSION_ONLY_LIMITS,
   HarnessEvidenceError,
   runPlaywrightWebExtHarness,
   verifySignedBrowserEvidenceReceipt,
@@ -38,7 +41,7 @@ const SELECTED_BROWSERS = (
   .filter(Boolean);
 
 test(
-  `1. Harness Playwright real (${SELECTED_BROWSERS.join(" + ")}) valida Fixtures 1–4, emite recibo assinado Ed25519 e promove exclusivamente navegadores executados`,
+  `1. Harness Playwright real (${SELECTED_BROWSERS.join(" + ")}) valida Fixtures 1–4, runtime MV3 (--load-extension), emite recibo assinado Ed25519 com AB-AC01..AB-AC25 e promove exclusivamente navegadores executados`,
   async () => {
     const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-live-"));
     try {
@@ -46,6 +49,7 @@ test(
         browsers: SELECTED_BROWSERS,
         buildDir,
         screenshotPath: process.env.ARKHE_HARNESS_SCREENSHOT_PATH || undefined,
+        receiptOutputPath: process.env.ARKHE_HARNESS_RECEIPT_OUT || undefined,
       });
 
       // Verificação criptográfica e estrutural do recibo assinado
@@ -128,6 +132,73 @@ test(
         assert.equal(
           receipt.browser_compatibility_matrix[browserName],
           BROWSER_COMPATIBILITY_STATUS.TESTED,
+        );
+
+        // Runtime MV3 (--load-extension / chrome.runtime / Trust Monitor UI) em Chromium
+        if (browserName === "chromium") {
+          const mv3 = run.chromium_mv3_runtime;
+          assert.ok(mv3, "chromium_mv3_runtime deve constar na execução Chromium");
+          assert.equal(mv3.launch_method, "chromium.launchPersistentContext");
+          assert.ok(mv3.launch_flags.includes("--load-extension"));
+          assert.match(mv3.extension_id, /^[a-p]{32}$/);
+          assert.equal(mv3.service_worker_active, true);
+          assert.equal(mv3.storage_roundtrip_ok, true);
+          assert.equal(mv3.popup_rendered_ok, true);
+          assert.equal(mv3.fail_closed_probe_rejected, true);
+          assert.equal(mv3.html_lang, "pt-BR");
+          assert.equal(mv3.console_error_count, 0);
+          assert.equal(mv3.page_error_count, 0);
+          assert.equal(
+            mv3.extension_only_limit_ids.length,
+            EXTENSION_ONLY_LIMITS.length,
+          );
+        }
+      }
+
+      // Matriz executável AB-AC01..AB-AC25 (estritamente VERIFIED_IN_REAL_BROWSER vs NOT_TESTED)
+      assert.equal(
+        Object.keys(receipt.acceptance_criteria_results).length,
+        ACCEPTANCE_CRITERIA_IDS.length,
+      );
+      for (const id of [
+        "AB-AC05",
+        "AB-AC06",
+        "AB-AC07",
+        "AB-AC08",
+        "AB-AC09",
+        "AB-AC10",
+        "AB-AC11",
+        "AB-AC13",
+      ]) {
+        assert.equal(
+          receipt.acceptance_criteria_results[id].status,
+          ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+        );
+      }
+      if (SELECTED_BROWSERS.includes("chromium")) {
+        for (const id of ["AB-AC01", "AB-AC02", "AB-AC03", "AB-AC04"]) {
+          assert.equal(
+            receipt.acceptance_criteria_results[id].status,
+            ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+          );
+        }
+      }
+      if (SELECTED_BROWSERS.includes("firefox")) {
+        assert.equal(
+          receipt.acceptance_criteria_results["AB-AC12"].status,
+          ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+        );
+      } else {
+        assert.equal(
+          receipt.acceptance_criteria_results["AB-AC12"].status,
+          ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+        );
+      }
+      for (let i = 14; i <= 25; i += 1) {
+        const id = `AB-AC${String(i).padStart(2, "0")}`;
+        assert.equal(
+          receipt.acceptance_criteria_results[id].status,
+          ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
         );
       }
 
