@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -915,6 +916,7 @@ def collect_results(
     spec_path: Path | None = None,
     run_cargo: bool = False,
     include_ignored: bool = False,
+    exclude_external_deps: bool = False,
     selected_protocols: Sequence[str] | None = None,
     runner: CommandRunner = _default_command_runner,
 ) -> dict[str, Any]:
@@ -936,14 +938,17 @@ def collect_results(
         spec_path=spec_path,
     )
     selected_set = set(selected_protocols) if selected_protocols else None
+    github_sha = os.environ.get("GITHUB_SHA") or None
 
     if violations or doc is None:
         return {
             "schema_version": SCHEMA_VERSION,
             "manifest_path": manifest_rel,
             "manifest_sha256": digest,
+            "github_sha": github_sha,
             "mode": "execute" if run_cargo else "validate-only",
             "include_ignored": include_ignored,
+            "exclude_external_deps": exclude_external_deps,
             "status": "FAIL",
             "summary": {
                 "total_protocols": EXPECTED_TOTAL_PROTOCOLS,
@@ -999,37 +1004,46 @@ def collect_results(
         requires_ignored: bool = bool(cargo_cfg["requires_ignored"])
         external_deps: list[str] = list(cargo_cfg["external_dependencies"])
 
-        if not run_cargo or (selected_set is not None and protocol_id not in selected_set):
+        excluded_by_external_deps = exclude_external_deps and bool(external_deps)
+        if (
+            not run_cargo
+            or (selected_set is not None and protocol_id not in selected_set)
+            or excluded_by_external_deps
+        ):
             not_run_count += 1
-            protocol_results.append(
-                {
-                    "protocol_id": protocol_id,
-                    "manifest_status": "MAPPED",
-                    "execution_status": "NOT_RUN",
-                    "invariant_ids": invariant_ids,
-                    "threat_id": threat_id,
-                    "package": package,
-                    "test_kind": test_kind,
-                    "test_target": test_target,
-                    "source_file": source_file,
-                    "requires_ignored": requires_ignored,
-                    "external_dependencies": external_deps,
-                    "tests": [
-                        {
-                            "name": fn_name,
-                            "status": "NOT_RUN",
-                            "command": build_cargo_test_command(
-                                package,
-                                test_target,
-                                fn_name,
-                                test_kind=test_kind,
-                                include_ignored=requires_ignored,
-                            ),
-                        }
-                        for fn_name in test_functions
-                    ],
-                }
-            )
+            entry_result: dict[str, Any] = {
+                "protocol_id": protocol_id,
+                "manifest_status": "MAPPED",
+                "execution_status": "NOT_RUN",
+                "invariant_ids": invariant_ids,
+                "threat_id": threat_id,
+                "package": package,
+                "test_kind": test_kind,
+                "test_target": test_target,
+                "source_file": source_file,
+                "requires_ignored": requires_ignored,
+                "external_dependencies": external_deps,
+                "tests": [
+                    {
+                        "name": fn_name,
+                        "status": "NOT_RUN",
+                        "command": build_cargo_test_command(
+                            package,
+                            test_target,
+                            fn_name,
+                            test_kind=test_kind,
+                            include_ignored=requires_ignored,
+                        ),
+                    }
+                    for fn_name in test_functions
+                ],
+            }
+            if run_cargo and excluded_by_external_deps:
+                entry_result["reason"] = (
+                    "Protocolo excluído em modo offline por --exclude-external-deps "
+                    f"(depende de {', '.join(external_deps)})."
+                )
+            protocol_results.append(entry_result)
             continue
 
         if requires_ignored and not include_ignored:
@@ -1147,8 +1161,10 @@ def collect_results(
         "schema_version": SCHEMA_VERSION,
         "manifest_path": manifest_rel,
         "manifest_sha256": digest,
+        "github_sha": github_sha,
         "mode": "execute" if run_cargo else "validate-only",
         "include_ignored": include_ignored,
+        "exclude_external_deps": exclude_external_deps,
         "status": overall_status,
         "summary": {
             "total_protocols": total,
@@ -1205,6 +1221,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Executa também testes mapeados com #[ignore] (ex.: DB-T29 com Postgres/Kafka).",
     )
     parser.add_argument(
+        "--exclude-external-deps",
+        action="store_true",
+        help=(
+            "Exclui protocolos mapeados que declaram external_dependencies não vazia "
+            "(ex.: postgres), executando apenas protocolos offline."
+        ),
+    )
+    parser.add_argument(
         "--protocol",
         action="append",
         dest="protocols",
@@ -1236,6 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         spec_path=args.spec,
         run_cargo=not args.validate_only,
         include_ignored=args.include_ignored,
+        exclude_external_deps=args.exclude_external_deps,
         selected_protocols=args.protocols,
     )
 
