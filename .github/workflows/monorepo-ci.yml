@@ -285,8 +285,13 @@ jobs:
             -p l4-governance-gateway \
             -p arkhe-p2p-test \
             -p arkhe-tests
-      - name: Validar serviço Python petals-relay
-        run: python3 -m compileall -q p2p/services/petals-relay/petals_relay
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Testar serviço Python petals-relay
+        run: |
+          python3 -m pip install --no-cache-dir --quiet pytest==9.2.0
+          pytest -q p2p/services/petals-relay
 
   rust-os:
     name: Rust — Camada OS (os/)

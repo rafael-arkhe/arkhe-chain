@@ -345,21 +345,21 @@ jobs:
       typecheck_command: pnpm --filter arkhe-creator-paybox typecheck
 
   omninode-client-js-typecheck:
-    name: TypeScript Typecheck (p2p/packages/omninode-client-js)
+    name: TypeScript Typecheck & Tests (p2p/packages/omninode-client-js)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
     with:
       working_directory: .
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm --dir p2p install --no-lockfile --filter @arkhe/omninode-client-js...
-      typecheck_command: pnpm --dir p2p --filter @arkhe/omninode-client-js run typecheck
+      typecheck_command: pnpm --dir p2p --filter @arkhe/omninode-client-js run typecheck && pnpm --dir p2p --filter @arkhe/omninode-client-js run test
 
   p2p-browser-sdk-typecheck:
-    name: TypeScript Typecheck (p2p/packages/p2p-browser-sdk)
+    name: TypeScript Typecheck & Tests (p2p/packages/p2p-browser-sdk)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
     with:
       working_directory: .
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm --dir p2p install --no-lockfile --filter @arkhe/p2p-browser-sdk...
-      typecheck_command: pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run typecheck
+      typecheck_command: pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run typecheck && pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run test
