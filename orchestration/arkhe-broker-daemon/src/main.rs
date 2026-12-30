@@ -254,6 +254,7 @@ async fn run() -> Result<(), String> {
     config.verify_sealed_qualification()?;
     let isolation_attestation =
         config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
+    let _ = config.require_warden_client()?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Connect to PostgreSQL under the restricted arkhe_broker_execute role so the

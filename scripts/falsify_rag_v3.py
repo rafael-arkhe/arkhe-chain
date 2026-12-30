@@ -12,7 +12,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
+
+
+class MutantResult(TypedDict):
+    mutant: str
+    test: str
+    detected: bool
+    exit_code: int
+
 
 MUTANTS = [
     (
@@ -57,14 +65,51 @@ MUTANTS = [
         'self._db.execute("BEGIN DEFERRED")',
         "test_two_connections_revocation_cannot_commit_inside_release",
     ),
+    (
+        "accept_str_candidates_in_prepare",
+        "or not isinstance(candidates, list)",
+        "or False  # injected fault: allow str candidates",
+        "test_prepare_rejects_string_candidates_and_context",
+    ),
+    (
+        "accept_str_context_in_prepare",
+        "or not isinstance(context, list)",
+        "or False  # injected fault: allow str context",
+        "test_prepare_rejects_string_candidates_and_context",
+    ),
+    (
+        "accept_duplicate_context_in_prepare",
+        "or len(set(context)) != len(context)",
+        "or False  # injected fault: allow duplicate context",
+        "test_prepare_rejects_duplicate_context_and_candidates",
+    ),
+    (
+        "accept_str_citations_in_complete",
+        "or not isinstance(citations, list)",
+        "or False  # injected fault: allow str citations",
+        "test_complete_rejects_string_citations",
+    ),
+    (
+        "accept_duplicate_citations_in_complete",
+        "or len(set(citations)) != len(citations)",
+        "or False  # injected fault: allow duplicate citations",
+        "test_complete_rejects_duplicate_citations",
+    ),
+    (
+        "accept_whitespace_source_metadata",
+        "isinstance(value, str) and value.strip()\n"
+        "                for value in (source_id, tenant, document_version)",
+        "bool(value)\n                for value in (source_id, tenant, document_version)",
+        "test_add_source_rejects_whitespace_and_non_str_or_non_bytes",
+    ),
 ]
 
 
-def run(output: Path) -> dict:
+def run(output: Path) -> dict[str, object]:
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
     source = (root / "scripts/arkhe_rag_v3.py").read_text(encoding="utf-8")
-    results: list[dict[str, Any]] = []
+    results: list[MutantResult] = []
     with tempfile.TemporaryDirectory() as directory:
         copy = Path(directory)
         (copy / "scripts").mkdir()
@@ -99,9 +144,14 @@ def run(output: Path) -> dict:
             killed = process.returncode != 0 and "FAIL:" in log and "ERROR:" not in log
             (output / (name + ".log")).write_text(log, encoding="utf-8")
             results.append(
-                dict(mutant=name, test=test, detected=killed, exit_code=process.returncode)
+                MutantResult(
+                    mutant=name,
+                    test=test,
+                    detected=killed,
+                    exit_code=process.returncode,
+                )
             )
-    summary = dict(
+    summary: dict[str, object] = dict(
         kind="enumerated-hand-written-mutants",
         fixture="synthetic",
         source_sha256=hashlib.sha256(source.encode()).hexdigest(),

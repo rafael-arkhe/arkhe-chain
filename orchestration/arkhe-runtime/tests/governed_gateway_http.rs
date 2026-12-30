@@ -933,3 +933,166 @@ async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_envelope() {
+    use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+    use arkhe_runtime::governed_gateway::receipt_to_evidence_envelope;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    struct RecordingCommitter {
+        envelopes: Mutex<Vec<EvidenceEnvelope>>,
+    }
+
+    #[async_trait]
+    impl EvidenceCommitter for RecordingCommitter {
+        async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+            let hash = evidence.record_hash;
+            self.envelopes.lock().unwrap().push(evidence);
+            Ok(hash)
+        }
+    }
+
+    let dir = TestTempDir::new("causal-parents-fail-closed");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let db_path = dir.path().join("gateway_activation.sqlite");
+    let dest_log = dir.path().join("external_effects.jsonl");
+    let store = SqliteActivationStore::open(&db_path, BUSY_TIMEOUT_MS).unwrap();
+    let mirror = Arc::new(RecordingCommitter {
+        envelopes: Mutex::new(Vec::new()),
+    });
+
+    let dest_for_effect = dest_log.clone();
+    let state = Arc::new(
+        GovernedGatewayState::new(
+            store,
+            TOKEN,
+            ACTOR,
+            trust_store(POLICY_KEY_ID, &policy_signer()),
+            trust_store(REVIEWER_KEY_ID, &reviewer_signer()),
+            RECEIPT_KEY_ID,
+            receipt_signer(),
+            CHECKPOINT_KEY_ID,
+            checkpoint_signer(),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(move |intent, input| {
+                let output = format!("EFFECT:{}", String::from_utf8_lossy(input)).into_bytes();
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&dest_for_effect)
+                    .map_err(|e| e.to_string())?;
+                writeln!(f, "{} {}", intent.digest().to_hex(), hex::encode(&output))
+                    .map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+                Ok(output)
+            }),
+        )
+        .with_evidence_mirror(Arc::clone(&mirror) as Arc<dyn EvidenceCommitter>),
+    );
+    let app = router(Arc::clone(&state));
+
+    // Ativa política permitindo Publish (efeito externo) e DraftDocument.
+    let (bundle, cand) = build_policy_bundle(
+        1,
+        0x81,
+        None,
+        vec![WorkIntentType::Publish, WorkIntentType::DraftDocument],
+        vec![],
+        EXPIRES_AT,
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle,
+            candidate_bytes_hex: hex::encode(&cand),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "activation body={act_body}");
+
+    // 1. Efeito externo (Publish) SEM causal_parents em context_refs_hex DEVE falhar fechado
+    //    com HTTP 403 DENIED antes de qualquer despacho externo.
+    let req_without_parents = GovernedExecuteRequest {
+        policy_id: POLICY_ID.into(),
+        intent_type: WorkIntentType::Publish,
+        target_hex: target_hex(),
+        action_input_hex: hex::encode(b"external-effect-without-causal-proof"),
+        request_key: "req-causal-missing-001".into(),
+        claimed_created_at: NOW,
+        context_refs_hex: vec![],
+        approval: None,
+    };
+    let (status_missing, body_missing) = post_json(
+        &app,
+        "/v1/governed/execute",
+        Some(TOKEN),
+        &req_without_parents,
+    )
+    .await;
+    assert_eq!(
+        status_missing,
+        StatusCode::FORBIDDEN,
+        "efeito externo sem context_refs_hex deve ser rejeitado com 403: body={body_missing}"
+    );
+    let resp_missing: GovernedExecuteResponse = serde_json::from_value(body_missing).unwrap();
+    assert_eq!(resp_missing.decision, "DENIED");
+    let missing_reason = resp_missing.reason.as_deref().unwrap_or("");
+    assert!(
+        missing_reason.contains("FAIL_CLOSED") && missing_reason.contains("context_refs_hex"),
+        "motivo da rejeição deve citar FAIL_CLOSED e context_refs_hex, obtido: {missing_reason}"
+    );
+    assert_eq!(
+        count_external_effects(&dest_log),
+        0,
+        "nenhum efeito externo pode ser executado sem prova causal"
+    );
+
+    // 2. Requisição COM context_refs_hex (incluindo duplicata) DEVE propagar causal_parents
+    //    em ordem determinística para o EvidenceEnvelope persistido no ledger de evidências.
+    let parent_a = Digest32::blake3(b"TEST:CAUSAL:PARENT:A\0", b"approval-or-evidence-a");
+    let parent_b = Digest32::blake3(b"TEST:CAUSAL:PARENT:B\0", b"approval-or-evidence-b");
+    let req_with_parents = GovernedExecuteRequest {
+        policy_id: POLICY_ID.into(),
+        intent_type: WorkIntentType::Publish,
+        target_hex: target_hex(),
+        action_input_hex: hex::encode(b"external-effect-with-causal-proof"),
+        request_key: "req-causal-present-001".into(),
+        claimed_created_at: NOW,
+        context_refs_hex: vec![
+            format!("blake3:{}", parent_a.to_hex()),
+            parent_b.to_hex(),
+            format!("blake3:{}", parent_a.to_hex()),
+        ],
+        approval: None,
+    };
+    let (_status_with, body_with) =
+        post_json(&app, "/v1/governed/execute", Some(TOKEN), &req_with_parents).await;
+    let resp_with: GovernedExecuteResponse = serde_json::from_value(body_with).unwrap();
+    let expected_leaf_hash = Digest32(resp_with.receipt.leaf_hash());
+    let mirrored_env = mirror
+        .envelopes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|env| {
+            env.record_hash == expected_leaf_hash && env.kind == "governed-execution-receipt"
+        })
+        .cloned()
+        .expect("recibo governado deve ser espelhado no EvidenceCommitter");
+    assert_eq!(
+        mirrored_env.causal_parents,
+        vec![parent_a, parent_b],
+        "EvidenceEnvelope espelhado deve preservar intent.context_refs sem duplicatas"
+    );
+
+    // 3. Verificação direta do contrato `receipt_to_evidence_envelope(receipt, causal_parents)`.
+    let direct_env =
+        receipt_to_evidence_envelope(&resp_with.receipt, vec![parent_a, parent_b, parent_a]);
+    assert_eq!(direct_env.causal_parents, vec![parent_a, parent_b]);
+
+    state.shutdown().await;
+}

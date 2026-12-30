@@ -36,19 +36,6 @@ class Denied(Exception):
     """Fixed reason codes only: no document text in exceptions."""
 
 
-def _validate_id_list(values: object, reason: str) -> list[str]:
-    if not isinstance(values, (list, tuple)) or not values:
-        raise Denied(reason)
-    items: list[str] = []
-    for item in values:
-        if not isinstance(item, str) or not item.strip():
-            raise Denied(reason)
-        items.append(item)
-    if len(set(items)) != len(items):
-        raise Denied(reason)
-    return items
-
-
 @dataclass(frozen=True)
 class Scope:
     tenant: str
@@ -150,12 +137,10 @@ class Gateway:
         self, source_id: str, tenant: str, document_version: str, content: bytes
     ) -> None:
         if (
-            not isinstance(source_id, str)
-            or not source_id.strip()
-            or not isinstance(tenant, str)
-            or not tenant.strip()
-            or not isinstance(document_version, str)
-            or not document_version.strip()
+            not all(
+                isinstance(value, str) and value.strip()
+                for value in (source_id, tenant, document_version)
+            )
             or not isinstance(content, bytes)
             or not content
         ):
@@ -167,6 +152,8 @@ class Gateway:
             )
 
     def _source(self, source_id: str, tenant: str) -> sqlite3.Row:
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise Denied("source_unavailable")
         row = self._db.execute(
             "SELECT * FROM sources WHERE id=? AND tenant=?", (source_id, tenant)
         ).fetchone()
@@ -270,18 +257,23 @@ class Gateway:
         There is no proof here that an arbitrary external runtime did so.
         """
         values = scope.values()
-        if not isinstance(generation_id, str) or not generation_id.strip():
-            raise Denied("context_outside_candidates_or_invalid")
-        validated_candidates = _validate_id_list(
-            candidates, "context_outside_candidates_or_invalid"
-        )
-        validated_context = _validate_id_list(context, "context_outside_candidates_or_invalid")
-        if not set(validated_context).issubset(validated_candidates):
+        if (
+            not isinstance(generation_id, str)
+            or not generation_id.strip()
+            or not isinstance(candidates, list)
+            or not isinstance(context, list)
+            or not context
+            or not all(isinstance(item, str) and item.strip() for item in candidates)
+            or not all(isinstance(item, str) and item.strip() for item in context)
+            or len(set(context)) != len(context)
+            or len(set(candidates)) != len(candidates)
+            or not set(context).issubset(candidates)
+        ):
             raise Denied("context_outside_candidates_or_invalid")
         with self._transaction():
             now = self._tick()
-            self._authorize(scope, validated_context, "generate", now)
-            sources = [self._source(source, scope.tenant) for source in validated_context]
+            self._authorize(scope, context, "generate", now)
+            sources = [self._source(source, scope.tenant) for source in context]
             manifest = [
                 dict(id=s["id"], document_version=s["document_version"], digest=s["digest"])
                 for s in sources
@@ -294,7 +286,7 @@ class Gateway:
                 (
                     generation_id,
                     *values,
-                    encoded(validated_candidates),
+                    encoded(candidates),
                     encoded(manifest),
                     context_digest,
                     "context_released",
@@ -308,6 +300,8 @@ class Gateway:
         return bodies
 
     def _generation(self, generation_id: str, scope: Scope) -> sqlite3.Row:
+        if not isinstance(generation_id, str) or not generation_id.strip():
+            raise Denied("generation_unavailable")
         row = self._db.execute(
             "SELECT * FROM generations WHERE id=? AND tenant=? "
             "AND principal=? AND destination=? AND purpose=?",
@@ -329,20 +323,26 @@ class Gateway:
 
     def complete(self, generation_id: str, scope: Scope, answer: str, citations: list[str]) -> None:
         """Trusted adapter submits a draft. Draft storage is not disclosure."""
-        if not isinstance(answer, str) or not answer.strip():
+        if (
+            not isinstance(answer, str)
+            or not answer.strip()
+            or not isinstance(citations, list)
+            or not citations
+            or not all(isinstance(item, str) and item.strip() for item in citations)
+            or len(set(citations)) != len(citations)
+        ):
             raise Denied("invalid_answer")
-        validated_citations = _validate_id_list(citations, "invalid_answer")
         with self._transaction():
             row = self._generation(generation_id, scope)
             if row["state"] != "context_released":
                 raise Denied("generation_already_completed")
             context = {s["id"] for s in json.loads(row["context"])}
-            if not set(validated_citations).issubset(context):
+            if not set(citations).issubset(context):
                 raise Denied("citation_outside_context")
             self._db.execute(
                 "UPDATE generations SET answer=?,citations=?,answer_digest=?,"
                 "state='ready' WHERE id=?",
-                (answer, encoded(validated_citations), digest(answer.encode()), generation_id),
+                (answer, encoded(citations), digest(answer.encode()), generation_id),
             )
 
     def release(self, generation_id: str, scope: Scope, action: str = "display") -> Release:

@@ -275,5 +275,110 @@ class L8ContainmentInterfaceContractTests(unittest.TestCase):
                 self.assertFalse(_is_hex_len(bad_hex, length))
 
 
+class GateDecisionLeaseStrictHexContractTests(unittest.TestCase):
+    """Contrato fail-closed: verify_gate_decision_lease exige hex canônico estrito (lowercase, sem whitespace)."""
+
+    @staticmethod
+    def _build_signed_lease() -> tuple[dict[str, object], str]:
+        import json
+
+        import blake3
+        from arkhe_runtime.gate import GATE_LEASE_DOMAIN
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        sk = Ed25519PrivateKey.generate()
+        pub_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        lease: dict[str, object] = {
+            "decision": {"action": "promote_weights", "allowed": True},
+            "checkpoint_digest": "a" * 64,
+            "evidence_hash": "b" * 64,
+            "expires_at": 2_000_000_000,
+            "issued_at": 1_765_000_000,
+            "lease_id": "lease-strict-hex-001",
+            "ledger_entry_hash": "c" * 64,
+            "runtime_id": "arkhe-runtime-test",
+        }
+        payload = {
+            "action": "promote_weights",
+            "allowed": True,
+            "checkpoint_digest": lease["checkpoint_digest"],
+            "evidence_hash": lease["evidence_hash"],
+            "expires_at": lease["expires_at"],
+            "issued_at": lease["issued_at"],
+            "lease_id": lease["lease_id"],
+            "ledger_entry_hash": lease["ledger_entry_hash"],
+            "runtime_id": lease["runtime_id"],
+        }
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
+        lease["signature_hex"] = sk.sign(digest).hex()
+        return lease, pub_hex
+
+    def test_verify_gate_decision_lease_rejects_non_strict_sig_hex(self) -> None:
+        from arkhe_runtime.gate import AuthorityVerificationError, verify_gate_decision_lease
+
+        valid_lease, pub_hex = self._build_signed_lease()
+        verified = verify_gate_decision_lease(
+            valid_lease,
+            pub_hex,
+            expected_checkpoint_digest="a" * 64,
+            now_unix=1_765_000_010,
+        )
+        self.assertEqual(verified["lease_id"], "lease-strict-hex-001")
+
+        valid_sig = str(valid_lease["signature_hex"])
+        bad_sigs = (
+            ("uppercase", valid_sig.upper()),
+            ("outer_spaces", f" {valid_sig} "),
+            ("trailing_newline", f"{valid_sig}\n"),
+            ("internal_space", f"{valid_sig[:64]} {valid_sig[64:]}"),
+            ("padded_internal_spaces_len_128", "aa" + (" " * 124) + "bb"),
+            ("short", valid_sig[:-2]),
+            ("long", valid_sig + "00"),
+            ("0x_prefix", "0x" + valid_sig[2:]),
+        )
+        for label, bad_sig in bad_sigs:
+            with self.subTest(case=label):
+                tampered = dict(valid_lease)
+                tampered["signature_hex"] = bad_sig
+                with self.assertRaises(AuthorityVerificationError):
+                    verify_gate_decision_lease(
+                        tampered,
+                        pub_hex,
+                        expected_checkpoint_digest="a" * 64,
+                        now_unix=1_765_000_010,
+                    )
+
+    def test_verify_gate_decision_lease_rejects_non_strict_pubkey_hex(self) -> None:
+        from arkhe_runtime.gate import AuthorityVerificationError, verify_gate_decision_lease
+
+        valid_lease, pub_hex = self._build_signed_lease()
+        bad_pubkeys = (
+            ("uppercase", pub_hex.upper()),
+            ("outer_spaces", f" {pub_hex} "),
+            ("trailing_newline", f"{pub_hex}\n"),
+            ("internal_space", f"{pub_hex[:32]} {pub_hex[32:]}"),
+            ("padded_internal_spaces_len_64", "aa" + (" " * 60) + "bb"),
+            ("short", pub_hex[:-2]),
+            ("long", pub_hex + "00"),
+            ("0x_prefix", "0x" + pub_hex[2:]),
+        )
+        for label, bad_pubkey in bad_pubkeys:
+            with self.subTest(case=label):
+                with self.assertRaises(AuthorityVerificationError):
+                    verify_gate_decision_lease(
+                        valid_lease,
+                        bad_pubkey,
+                        expected_checkpoint_digest="a" * 64,
+                        now_unix=1_765_000_010,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
