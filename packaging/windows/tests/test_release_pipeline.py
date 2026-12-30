@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -345,6 +347,306 @@ class UnifiedReleaseManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Tamanho divergente|SHA-256 divergente"):
                 contract.verify_unified_manifest(manifest, out_dir, sums_path=sums_path)
 
+    def test_load_unified_manifest_rejects_f01_strict_json_violations(self) -> None:
+        packaging_dir = REPO_ROOT / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+
+        import release_manifest_contract as contract
+
+        cases = [
+            ("duplicate_top_level_key", '{"schema": "a", "schema": "b"}', "Chave JSON duplicada"),
+            (
+                "duplicate_nested_key",
+                '{"outer": {"k": 1, "k": 2}}',
+                "Chave JSON duplicada",
+            ),
+            (
+                "duplicate_nfc_key",
+                '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+                "Chave JSON duplicada",
+            ),
+            ("nan_constant", '{"schema_version": NaN}', "Constante JSON não finita"),
+            ("infinity_constant", '{"schema_version": Infinity}', "Constante JSON não finita"),
+            (
+                "neg_infinity_constant",
+                '{"schema_version": -Infinity}',
+                "Constante JSON não finita",
+            ),
+            ("float_overflow", '{"metric": 1e309}', "Literal numérico JSON não finito"),
+            ("non_object_list", '["not", "an", "object"]', "deve conter um objeto JSON"),
+            ("lone_surrogate", '{"bad": "\\ud800"}', "surrogate UTF-16 isolado"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, payload, expected_pattern in cases:
+                with self.subTest(case=label):
+                    manifest_path = Path(tmp) / f"{label}.json"
+                    manifest_path.write_text(payload, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, expected_pattern):
+                        contract.load_unified_manifest(manifest_path)
+
+    def test_verify_unified_manifest_rejects_bool_as_int_and_duplicate_sha256sums(self) -> None:
+        packaging_dir = REPO_ROOT / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+
+        import release_manifest_contract as contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            one_byte_file = root / "cli" / "tiny.bin"
+            one_byte_file.parent.mkdir(parents=True, exist_ok=True)
+            one_byte_file.write_bytes(b"x")
+            one_byte_sha = contract.sha256_file(one_byte_file)
+
+            base_manifest = {
+                "schema": contract.UNIFIED_RELEASE_MANIFEST_SCHEMA,
+                "schema_version": 1,
+                "release_id": "test-rel",
+                "version": "0.1.0",
+                "repository": "rafael-arkhe/arkhe-chain",
+                "interface_families": ["cli"],
+                "artifacts": [
+                    {
+                        "family": "cli",
+                        "name": "tiny.bin",
+                        "path": "cli/tiny.bin",
+                        "platform": "linux",
+                        "kind": "cli-binary",
+                        "bytes": 1,
+                        "sha256": one_byte_sha,
+                    }
+                ],
+                "smoke_tests": {
+                    "cli": {"family": "cli", "status": "pass", "command": "tiny --version"},
+                },
+            }
+
+            # Baseline válido passa
+            ok = contract.verify_unified_manifest(base_manifest, root, require_families=("cli",))
+            self.assertEqual(ok["status"], "PASS")
+
+            # bool -> int rejeitado em schema_version (True == 1 em Python)
+            bool_schema_version = {**base_manifest, "schema_version": True}
+            with self.assertRaisesRegex(ValueError, "Versão de schema inválida"):
+                contract.verify_unified_manifest(
+                    bool_schema_version, root, require_families=("cli",)
+                )
+
+            # bool -> int rejeitado em bytes (True == 1 para arquivo de 1 byte)
+            for bool_val in (True, False):
+                with self.subTest(bytes_val=bool_val):
+                    bool_bytes_manifest = {
+                        **base_manifest,
+                        "artifacts": [{**base_manifest["artifacts"][0], "bytes": bool_val}],
+                    }
+                    with self.assertRaisesRegex(ValueError, "Tamanho inválido"):
+                        contract.verify_unified_manifest(
+                            bool_bytes_manifest, root, require_families=("cli",)
+                        )
+
+            # SHA256SUMS duplicado (caminho exato e caminho equivalente ./...)
+            dup_exact = root / "SHA256SUMS.dup_exact"
+            dup_exact.write_text(
+                f"{one_byte_sha}  cli/tiny.bin\n{one_byte_sha}  cli/tiny.bin\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Entrada duplicada em SHA256SUMS"):
+                contract.verify_sha256sums(dup_exact, root)
+
+            dup_normalized = root / "SHA256SUMS.dup_norm"
+            dup_normalized.write_text(
+                f"{one_byte_sha}  cli/tiny.bin\n{one_byte_sha}  ./cli/tiny.bin\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Entrada duplicada em SHA256SUMS"):
+                contract.verify_sha256sums(dup_normalized, root)
+
+    def test_unified_release_rejects_non_strict_ports_json(self) -> None:
+        packaging_dir = REPO_ROOT / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+
+        import unified_release
+
+        for label, bad_ports_json, expected_pattern in (
+            ("duplicate_keys", '{"version": 1, "version": 2}', "Chave JSON duplicada"),
+            ("nan_constant", '{"version": NaN}', "Constante JSON não finita"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_repo = Path(tmp) / "repo"
+                    for rel in (
+                        "packaging/windows/build.py",
+                        "packaging/core/deploy/Dockerfile",
+                        "packaging/core/deploy/compose.yaml",
+                        "packaging/core/sdk/arkhe_sdk.py",
+                        "packaging/core/sdk/arkhe_l10n.py",
+                        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+                    ):
+                        dst = fake_repo / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO_ROOT / rel, dst)
+
+                    ports_path = fake_repo / "config" / "ports.json"
+                    ports_path.parent.mkdir(parents=True, exist_ok=True)
+                    ports_path.write_text(bad_ports_json, encoding="utf-8")
+
+                    with self.assertRaisesRegex(ValueError, expected_pattern):
+                        unified_release.build_and_smoke_unified_release(
+                            out_dir=Path(tmp) / "out",
+                            version="0.2.0",
+                            repo_root=fake_repo,
+                        )
+
+    def _import_contract_module(self):
+        packaging_dir = REPO_ROOT / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+        import release_manifest_contract as contract
+
+        return contract
+
+    def _write_minimal_valid_manifest(
+        self, root: Path, *, payload: bytes = b"x"
+    ) -> tuple[dict[str, object], Path]:
+        contract = self._import_contract_module()
+        artifact_path = root / "artifact.bin"
+        artifact_path.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        manifest: dict[str, object] = {
+            "schema": contract.UNIFIED_RELEASE_MANIFEST_SCHEMA,
+            "schema_version": contract.UNIFIED_RELEASE_MANIFEST_VERSION,
+            "release_id": "arkhe-chain-v0.2.0",
+            "version": "0.2.0",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "interface_families": ["cli"],
+            "artifacts": [
+                {
+                    "family": "cli",
+                    "name": "artifact.bin",
+                    "path": "artifact.bin",
+                    "platform": "linux-x64",
+                    "kind": "cli-binary",
+                    "bytes": len(payload),
+                    "sha256": digest,
+                }
+            ],
+            "smoke_tests": {
+                "cli": {
+                    "family": "cli",
+                    "status": "pass",
+                    "command": "arkhe --version",
+                    "details": "ok",
+                }
+            },
+        }
+        return manifest, artifact_path
+
+    def test_load_unified_manifest_rejects_duplicate_json_keys_and_non_finite_constants(
+        self,
+    ) -> None:
+        contract = self._import_contract_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Chave duplicada no nível raiz ("schema")
+            dup_top = root / "dup-top.json"
+            dup_top.write_text(
+                "{\n"
+                '  "schema": "spoofed/v0",\n'
+                f'  "schema": "{contract.UNIFIED_RELEASE_MANIFEST_SCHEMA}",\n'
+                '  "schema_version": 1\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Chave JSON duplicada"):
+                contract.load_unified_manifest(dup_top)
+
+            # Chave duplicada em objeto aninhado ("status")
+            dup_nested = root / "dup-nested.json"
+            dup_nested.write_text(
+                "{\n"
+                f'  "schema": "{contract.UNIFIED_RELEASE_MANIFEST_SCHEMA}",\n'
+                '  "schema_version": 1,\n'
+                '  "smoke_tests": {\n'
+                '    "cli": {"status": "fail", "status": "pass"}\n'
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Chave JSON duplicada"):
+                contract.load_unified_manifest(dup_nested)
+
+            # Constantes JSON não finitas (NaN, Infinity, -Infinity)
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(constant=constant):
+                    bad_const = root / f"const-{constant}.json"
+                    bad_const.write_text(
+                        f'{{"schema": "{contract.UNIFIED_RELEASE_MANIFEST_SCHEMA}", "score": {constant}}}\n',
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, "Constante JSON não finita"):
+                        contract.load_unified_manifest(bad_const)
+
+            # Raiz JSON que não é objeto
+            non_object = root / "array-root.json"
+            non_object.write_text('["not-an-object"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "objeto JSON"):
+                contract.load_unified_manifest(non_object)
+
+    def test_verify_unified_manifest_rejects_bool_coercion_and_trailing_newline_sha256(
+        self,
+    ) -> None:
+        contract = self._import_contract_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, _ = self._write_minimal_valid_manifest(root, payload=b"x")
+
+            # Controle positivo: manifesto de 1 byte é válido
+            ok = contract.verify_unified_manifest(manifest, root, require_families=("cli",))
+            self.assertEqual(ok["status"], "PASS")
+
+            # Coerção bool -> int em schema_version (True == 1)
+            bool_schema_version = {**manifest, "schema_version": True}
+            with self.assertRaisesRegex(ValueError, "Versão de schema inválida"):
+                contract.verify_unified_manifest(
+                    bool_schema_version, root, require_families=("cli",)
+                )
+
+            # Coerção bool -> int em bytes (True == 1 com arquivo real de 1 byte)
+            artifact_entry = dict(manifest["artifacts"][0])  # type: ignore[index]
+            artifact_entry["bytes"] = True
+            bool_bytes = {**manifest, "artifacts": [artifact_entry]}
+            with self.assertRaisesRegex(ValueError, "Tamanho inválido"):
+                contract.verify_unified_manifest(bool_bytes, root, require_families=("cli",))
+
+            # Regex SHA256_HEX_RE não deve aceitar '\n' final
+            valid_sha = artifact_entry["sha256"]
+            self.assertIsNone(contract.SHA256_HEX_RE.match(f"{valid_sha}\n"))
+            newline_entry = dict(manifest["artifacts"][0])  # type: ignore[index]
+            newline_entry["sha256"] = f"{valid_sha}\n"
+            newline_manifest = {**manifest, "artifacts": [newline_entry]}
+            with self.assertRaisesRegex(ValueError, "SHA-256 inválido"):
+                contract.verify_unified_manifest(newline_manifest, root, require_families=("cli",))
+
+    def test_verify_sha256sums_rejects_duplicate_relative_paths(self) -> None:
+        contract = self._import_contract_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "artifact.bin"
+            payload = b"arkhe-release-payload"
+            target.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            sums_path = root / "SHA256SUMS"
+            sums_path.write_text(
+                f"{digest}  artifact.bin\n{digest}  artifact.bin\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Entrada duplicada em SHA256SUMS"):
+                contract.verify_sha256sums(sums_path, root)
+
 
 class WindowsArtifactVerificationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -491,13 +793,49 @@ class WindowsArtifactVerificationTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.verifier.verify_portable_archive(zip_path, base / "extract-dup")
 
-            # Non-finite JSON constant (NaN)
-            nan_json = (
-                f'{{\n  "Arkhe.exe": "{manifest["Arkhe.exe"]}",\n  "arkhe-cli.exe": NaN\n}}\n'
+            # Non-finite JSON constants (NaN, Infinity, -Infinity), overflow, and non-object root
+            for label, payload in (
+                (
+                    "nan",
+                    f'{{\n  "Arkhe.exe": "{manifest["Arkhe.exe"]}",\n  "arkhe-cli.exe": NaN\n}}\n',
+                ),
+                (
+                    "infinity",
+                    f'{{\n  "Arkhe.exe": "{manifest["Arkhe.exe"]}",\n  "arkhe-cli.exe": Infinity\n}}\n',
+                ),
+                ("float_overflow", '{"Arkhe.exe": 1e309}\n'),
+                ("non_object_root", '["Arkhe.exe"]\n'),
+            ):
+                with self.subTest(case=label):
+                    (msi_root / "manifest.sha256.json").write_text(payload, encoding="utf-8")
+                    with self.assertRaises(SystemExit):
+                        self.verifier.verify_msi_image(msi_image)
+
+    def test_verify_artifacts_cli_runs_standalone_without_import_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            msi_root = base / "payload"
+            self._populate_valid_root(msi_root)
+            zip_path = base / "Arkhe-0.2.0-windows-x64.zip"
+            self._pack_portable_zip(msi_root, zip_path)
+            extract_dest = base / "cli-extract"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(WINDOWS_DIR / "verify-artifacts.py"),
+                    str(zip_path),
+                    str(extract_dest),
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            (msi_root / "manifest.sha256.json").write_text(nan_json, encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                self.verifier.verify_msi_image(msi_image)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["files"], 3)
 
 
 if __name__ == "__main__":

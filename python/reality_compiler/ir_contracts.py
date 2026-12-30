@@ -162,6 +162,496 @@ RO_CRATE_1_3_CONTEXT = "https://w3id.org/ro/crate/1.3/context"
 RO_CRATE_1_3_SPEC_URI = "https://w3id.org/ro/crate/1.3"
 PROV_DM_SPEC_URI = "https://www.w3.org/TR/prov-dm/"
 
+REALITY_COMPILER_SPEC_DOCUMENT_ID = "REALITY-COMPILER-ARCHITECTURE-v0.1-draft"
+REALITY_COMPILER_SPEC_VERSION = "0.1.0-draft"
+
+
+# ---------------------------------------------------------------------------
+# Catálogo Normativo Canônico (`REALITY-COMPILER-ARCHITECTURE-v0.1-draft`)
+# Espelhado 1:1 com `rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py`
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CanonicalSubsystemSpec:
+    """Especificação normativa de um subsistema `RC-M01..RC-M12`."""
+
+    subsystem_id: str
+    name: str
+    responsibility: str
+    canonical_module: str
+
+
+@dataclass(frozen=True)
+class CanonicalInvariantSpec:
+    """Especificação normativa de um invariante `RC-I01..RC-I16`."""
+
+    invariant_id: str
+    name: str
+    statement: str
+    test_id: str
+    subsystem_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CanonicalTestSpec:
+    """Especificação normativa de um teste obrigatório `RC-T001..RC-T016`."""
+
+    test_id: str
+    invariant_id: str
+    required_outcome: str
+
+
+@dataclass(frozen=True)
+class CanonicalAcceptanceCriterionSpec:
+    """Especificação normativa de um critério de aceitação `RC-AC01..RC-AC25`."""
+
+    criterion_id: str
+    statement: str
+    invariant_ids: tuple[str, ...]
+    canonical_module: str
+    required_symbols: tuple[str, ...]
+
+
+CANONICAL_SUBSYSTEM_MANIFEST: tuple[CanonicalSubsystemSpec, ...] = (
+    CanonicalSubsystemSpec(
+        "RC-M01",
+        "Observation Gateway",
+        "Ingerir dados, registrar fonte/formato/metadados sem reinterpretar silenciosamente.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M02",
+        "Measurement & Calibration Engine",
+        "Registrar unidades, resolução, calibração e incerteza instrumental explícita.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M03",
+        "Epistemic Parser",
+        "Classificar registros sem promover inferências ou desconhecidos a fatos observados.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M04",
+        "Ontology & Domain Registry",
+        "Registrar ontologias, tipos, unidades, extensões de domínio e pressupostos versionados.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M05",
+        "Hypothesis Generator",
+        "Gerar hipóteses e modelos concorrentes sem autoaprovação científica.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M06",
+        "Reality Intermediate Representation",
+        "Representar modelos de forma tipada, versionada e independente de backend.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M07",
+        "Semantic & Causal Analyzer",
+        "Verificar tipos, unidades, dimensões, consistência matemática e declarações causais.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M08",
+        "Model Discovery & Optimization",
+        "Descoberta simbólica, busca de modelos e ajuste preservando observáveis declarados.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M09",
+        "Verified Compilation Engine",
+        "Traduzir Reality IR com contratos semânticos verificados e emissão de CompilationReceipt.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M10",
+        "Execution & Experiment Engine",
+        "Executar simulações sob limites e separar execução física autorizada da simulação.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M11",
+        "Independent Evaluation Engine",
+        "Avaliar generalização, incerteza, baselines e hipóteses concorrentes protegendo holdouts.",
+        "reality_compiler.evaluation_revision",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M12",
+        "Theory Revision Engine",
+        "Criar novas versões preservando resultados negativos e linhagem histórica reconstruível.",
+        "reality_compiler.evaluation_revision",
+    ),
+)
+
+CANONICAL_INVARIANT_MANIFEST: tuple[CanonicalInvariantSpec, ...] = (
+    CanonicalInvariantSpec(
+        "RC-I01",
+        "Epistemic Separation",
+        "Observação, hipótese, inferência, predição e evidência não podem ser confundidas.",
+        "RC-T001",
+        ("RC-M01", "RC-M03", "RC-M06"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I02",
+        "Model Reality Separation",
+        "Um modelo nunca será tratado como a própria realidade.",
+        "RC-T002",
+        ("RC-M04", "RC-M06", "RC-M10"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I03",
+        "Validation Separation",
+        "Validade de execução, validade matemática e validade empírica são independentes.",
+        "RC-T003",
+        ("RC-M07", "RC-M09", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I04",
+        "Provenance Completeness",
+        "Toda afirmação promovida deverá possuir proveniência suficiente para seu escopo.",
+        "RC-T004",
+        ("RC-M01", "RC-M05", "RC-M12"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I05",
+        "Uncertainty Preservation",
+        "Incertezas relevantes não poderão ser eliminadas silenciosamente.",
+        "RC-T005",
+        ("RC-M02", "RC-M06", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I06",
+        "Semantic Preservation",
+        "Toda transformação deverá declarar o contrato semântico e verificar suas condições.",
+        "RC-T006",
+        ("RC-M08", "RC-M09"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I07",
+        "Hypothesis Competition",
+        "Hipóteses concorrentes deverão ser preservadas quando os dados não permitirem discriminação.",
+        "RC-T007",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I08",
+        "Holdout Isolation",
+        "Dados de avaliação protegidos não poderão ser acessados pelo gerador durante a fase de geração.",
+        "RC-T008",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I09",
+        "Independent Verification",
+        "O gerador não poderá ser considerado verificador independente de sua própria saída.",
+        "RC-T009",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I10",
+        "Negative Evidence Preservation",
+        "Resultados negativos, contradições e refutações não poderão ser apagados do histórico científico.",
+        "RC-T010",
+        ("RC-M11", "RC-M12"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I11",
+        "Authorized Execution",
+        "Nenhum efeito externo poderá ser executado sem autorização válida.",
+        "RC-T011",
+        ("RC-M10",),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I12",
+        "Historical Reconstruction",
+        "Toda revisão relevante deverá preservar a possibilidade de reconstrução do histórico.",
+        "RC-T012",
+        ("RC-M12",),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I13",
+        "Domain Isolation",
+        "Extensões de domínio não poderão alterar silenciosamente a semântica do Core ou de outras extensões.",
+        "RC-T013",
+        ("RC-M04", "RC-M06"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I14",
+        "Explicit Approximation",
+        "Toda aproximação relevante deverá ser declarada e caracterizada.",
+        "RC-T014",
+        ("RC-M08", "RC-M09"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I15",
+        "Scope-Bounded Claims",
+        "Nenhuma afirmação de validade poderá ultrapassar o escopo efetivamente avaliado.",
+        "RC-T015",
+        ("RC-M07", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I16",
+        "Reproducibility Metadata",
+        "Toda execução relevante deverá registrar informações suficientes para avaliar sua reprodução.",
+        "RC-T016",
+        ("RC-M09", "RC-M10"),
+    ),
+)
+
+CANONICAL_TEST_MANIFEST: tuple[CanonicalTestSpec, ...] = (
+    CanonicalTestSpec("RC-T001", "RC-I01", "Promoção epistemológica indevida rejeitada"),
+    CanonicalTestSpec("RC-T002", "RC-I02", "Modelo identificado como representação"),
+    CanonicalTestSpec("RC-T003", "RC-I03", "Validades independentes"),
+    CanonicalTestSpec("RC-T004", "RC-I04", "Proveniência ausente rejeitada"),
+    CanonicalTestSpec("RC-T005", "RC-I05", "Incerteza preservada"),
+    CanonicalTestSpec("RC-T006", "RC-I06", "Transformação divergente bloqueada"),
+    CanonicalTestSpec("RC-T007", "RC-I07", "Hipóteses concorrentes preservadas"),
+    CanonicalTestSpec("RC-T008", "RC-I08", "Holdout inacessível ao gerador"),
+    CanonicalTestSpec("RC-T009", "RC-I09", "Verificação circular não aceita"),
+    CanonicalTestSpec("RC-T010", "RC-I10", "Evidência negativa preservada"),
+    CanonicalTestSpec("RC-T011", "RC-I11", "Efeito não autorizado bloqueado"),
+    CanonicalTestSpec("RC-T012", "RC-I12", "Histórico reconstruível"),
+    CanonicalTestSpec("RC-T013", "RC-I13", "Extensão não altera Core silenciosamente"),
+    CanonicalTestSpec("RC-T014", "RC-I14", "Aproximação não declarada bloqueada"),
+    CanonicalTestSpec("RC-T015", "RC-I15", "Afirmação fora do escopo rejeitada"),
+    CanonicalTestSpec("RC-T016", "RC-I16", "Metadados de execução obrigatórios"),
+)
+
+CANONICAL_ACCEPTANCE_CRITERIA_MANIFEST: tuple[CanonicalAcceptanceCriterionSpec, ...] = (
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC01",
+        "A IR distingue observações, hipóteses, inferências e predições.",
+        ("RC-I01",),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC02",
+        "Cada modelo declara seu domínio e escopo.",
+        ("RC-I02", "RC-I15"),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC03",
+        "Cada afirmação relevante possui proveniência.",
+        ("RC-I04",),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC04",
+        "Incertezas relevantes são preservadas.",
+        ("RC-I05",),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway", "EpistemicParser"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC05",
+        "A IR suporta extensões isoladas de domínio.",
+        ("RC-I13",),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC06",
+        "A tipagem dimensional detecta incompatibilidades.",
+        ("RC-I03", "RC-I06"),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC07",
+        "Relações causais declaram pressupostos.",
+        ("RC-I01", "RC-I15"),
+        "reality_compiler.compiler_engine",
+        ("HypothesisGenerator",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC08",
+        "Modelos concorrentes podem coexistir.",
+        ("RC-I07",),
+        "reality_compiler.compiler_engine",
+        ("HypothesisGenerator",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC09",
+        "Transformações possuem contratos semânticos.",
+        ("RC-I06",),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC10",
+        "Transformações críticas possuem validação independente.",
+        ("RC-I06", "RC-I09"),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC11",
+        "Aproximações são explicitamente declaradas.",
+        ("RC-I14",),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC12",
+        "O sistema distingue simulação e execução física.",
+        ("RC-I02", "RC-I11"),
+        "reality_compiler.compiler_engine",
+        ("ExecutionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC13",
+        "Backends declaram suas capacidades e limitações.",
+        ("RC-I15", "RC-I16"),
+        "reality_compiler.service_cli",
+        ("RealityCompilerService", "discover_subsystems"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC14",
+        "O avaliador não depende exclusivamente do gerador.",
+        ("RC-I09",),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC15",
+        "Holdouts são protegidos.",
+        ("RC-I08",),
+        "reality_compiler.evaluation_revision",
+        ("SealedHoldoutVault",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC16",
+        "Resultados negativos são preservados.",
+        ("RC-I10",),
+        "reality_compiler.evaluation_revision",
+        ("NegativeEvidenceLedger",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC17",
+        "Execuções produzem recibos auditáveis.",
+        ("RC-I04", "RC-I16"),
+        "reality_compiler.evaluation_revision",
+        ("run_rc_lab_001",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC18",
+        "Artefatos podem ser empacotados para reprodução.",
+        ("RC-I16",),
+        "reality_compiler.service_cli",
+        ("RealityCompilerService", "RealityCompilerHTTPServer"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC19",
+        "O histórico de revisões é reconstruível.",
+        ("RC-I12",),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC20",
+        "Efeitos externos exigem autorização Arkhe.",
+        ("RC-I11",),
+        "reality_compiler.compiler_engine",
+        ("ExecutionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC21",
+        "Uma prova formal de compilação não é tratada como prova empírica.",
+        ("RC-I03", "RC-I15"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC22",
+        "Uma hipótese informacional não é pressuposta pelo Core.",
+        ("RC-I02", "RC-I13"),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC23",
+        "Teorias de consciência são avaliadas como modelos concorrentes.",
+        ("RC-I07", "RC-I15"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC24",
+        "Ciclos recursivos exigem avaliações independentes.",
+        ("RC-I09", "RC-I12"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC25",
+        "O sistema pode rejeitar uma hipótese sem perder sua proveniência.",
+        ("RC-I04", "RC-I10"),
+        "reality_compiler.evaluation_revision",
+        ("NegativeEvidenceLedger", "TheoryRevisionEngine"),
+    ),
+)
+
+CANONICAL_RC_CATALOG: Mapping[str, Mapping[str, Any]] = {
+    "subsystems": {spec.subsystem_id: spec for spec in CANONICAL_SUBSYSTEM_MANIFEST},
+    "invariants": {spec.invariant_id: spec for spec in CANONICAL_INVARIANT_MANIFEST},
+    "tests": {spec.test_id: spec for spec in CANONICAL_TEST_MANIFEST},
+    "acceptance_criteria": {
+        spec.criterion_id: spec for spec in CANONICAL_ACCEPTANCE_CRITERIA_MANIFEST
+    },
+}
+
+
+@runtime_checkable
+class RealityCompilerCatalogProtocol(Protocol):
+    """Protocolo canônico de consulta ao catálogo normativo RC-M/RC-I/RC-T/RC-AC."""
+
+    @property
+    def document_id(self) -> str: ...
+
+    def get_catalog(self) -> Mapping[str, Mapping[str, Any]]: ...
+
+
+@runtime_checkable
+class RealityCompilerReexportProtocol(Protocol):
+    """Protocolo de reexportação canônica única a partir de `python/reality_compiler/`."""
+
+    @property
+    def canonical_package(self) -> str: ...
+
+    def catalog(self) -> Mapping[str, Mapping[str, Any]]: ...
+
+
+@runtime_checkable
+class ActionGateRealityAdapterProtocol(Protocol):
+    """Protocolo de adaptador fino entre `ActionGateClient` e o Reality Compiler canônico."""
+
+    @property
+    def canonical_engine_module(self) -> str: ...
+
+    def authorize_and_execute(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        expression: str,
+        inputs: Sequence[float],
+        action: str,
+        goal: str,
+        anchor: str,
+        required_scope: str,
+        telemetry: Mapping[str, Any] | None = None,
+        step_index: int = 0,
+    ) -> Any: ...
+
 
 # ---------------------------------------------------------------------------
 # Helpers internos de validação e canonicalização RFC 8785 (JCS)
@@ -444,6 +934,132 @@ def _combine_div_label(left_label: str, right_label: str, dim: DimensionVector) 
 
 
 @dataclass(frozen=True)
+class SIUnitSpec:
+    """Especificação de unidade SI ou derivada com fator linear e offset (RC-M02, RC-M07)."""
+
+    symbol: str
+    dimension: DimensionVector
+    scale_to_si: float = 1.0
+    offset_to_si: float = 0.0
+    is_absolute_temperature: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.symbol.strip():
+            raise DimensionalMismatchError("Símbolo de unidade SI não pode ser vazio.")
+        if not math.isfinite(self.scale_to_si) or self.scale_to_si <= 0.0:
+            raise DimensionalMismatchError(
+                f"scale_to_si inválido para unidade {self.symbol!r}: {self.scale_to_si!r}."
+            )
+        if not math.isfinite(self.offset_to_si):
+            raise DimensionalMismatchError(
+                f"offset_to_si não finito para unidade {self.symbol!r}: {self.offset_to_si!r}."
+            )
+        if self.is_absolute_temperature and self.dimension != DIM_TEMPERATURE:
+            raise DimensionalMismatchError(
+                f"Unidade '{self.symbol}' marcada como temperatura absoluta exige DIM_TEMPERATURE."
+            )
+
+
+class SIUnitRegistry:
+    """Registro de unidades SI com conversão dimensional e semântica de temperatura (RC-M02/M07)."""
+
+    def __init__(self, specs: Sequence[SIUnitSpec] = ()) -> None:
+        self._specs: dict[str, SIUnitSpec] = {}
+        for spec in specs:
+            self.register(spec)
+
+    def register(self, spec: SIUnitSpec) -> None:
+        self._specs[spec.symbol] = spec
+
+    def resolve(self, unit_symbol: str) -> SIUnitSpec:
+        spec = self._specs.get(unit_symbol)
+        if spec is None:
+            raise DimensionalMismatchError(f"Unidade desconhecida no registro SI: {unit_symbol!r}.")
+        return spec
+
+    def quantity(
+        self,
+        value: float,
+        unit_symbol: str,
+        *,
+        uncertainty: float = 0.0,
+        resolution: float | None = None,
+        calibration: CalibrationMetadata | None = None,
+    ) -> MeasurementQuantity:
+        spec = self.resolve(unit_symbol)
+        return MeasurementQuantity(
+            value=value,
+            uncertainty=uncertainty,
+            dimension=spec.dimension,
+            unit_label=spec.symbol,
+            resolution=resolution,
+            calibration=calibration,
+            is_absolute_temperature=spec.is_absolute_temperature,
+            scale_to_si=spec.scale_to_si,
+            offset_to_si=spec.offset_to_si,
+        )
+
+    def convert(self, quantity: MeasurementQuantity, target_unit: str) -> MeasurementQuantity:
+        src = self.resolve(quantity.unit_label)
+        dst = self.resolve(target_unit)
+        if src.dimension != dst.dimension:
+            raise DimensionalMismatchError(
+                f"Conversão dimensional incompatível: '{src.symbol}' -> '{dst.symbol}'."
+            )
+        if src.is_absolute_temperature != dst.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                f"Conversão inválida entre temperatura absoluta e diferença de temperatura: "
+                f"'{src.symbol}' -> '{dst.symbol}'."
+            )
+        si_val = quantity.value * src.scale_to_si + src.offset_to_si
+        dst_val = (si_val - dst.offset_to_si) / dst.scale_to_si
+        dst_unc = (quantity.uncertainty * src.scale_to_si) / dst.scale_to_si
+        return MeasurementQuantity(
+            value=dst_val,
+            uncertainty=dst_unc,
+            dimension=dst.dimension,
+            unit_label=dst.symbol,
+            resolution=quantity.resolution,
+            calibration=quantity.calibration,
+            is_absolute_temperature=dst.is_absolute_temperature,
+            scale_to_si=dst.scale_to_si,
+            offset_to_si=dst.offset_to_si,
+        )
+
+
+def build_default_si_unit_registry() -> SIUnitRegistry:
+    """Constrói registro SI canônico com unidades base, derivadas e escalas de temperatura."""
+    return SIUnitRegistry(
+        (
+            SIUnitSpec("1", DIMENSIONLESS, 1.0),
+            SIUnitSpec("kg", DIM_MASS, 1.0),
+            SIUnitSpec("g", DIM_MASS, 1e-3),
+            SIUnitSpec("m", DIM_LENGTH, 1.0),
+            SIUnitSpec("km", DIM_LENGTH, 1e3),
+            SIUnitSpec("cm", DIM_LENGTH, 1e-2),
+            SIUnitSpec("s", DIM_TIME, 1.0),
+            SIUnitSpec("ms", DIM_TIME, 1e-3),
+            SIUnitSpec("A", DIM_CURRENT, 1.0),
+            SIUnitSpec("K", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=True),
+            SIUnitSpec(
+                "degC", DIM_TEMPERATURE, 1.0, offset_to_si=273.15, is_absolute_temperature=True
+            ),
+            SIUnitSpec("dK", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=False),
+            SIUnitSpec(
+                "ddegC", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=False
+            ),
+            SIUnitSpec("mol", DIM_AMOUNT, 1.0),
+            SIUnitSpec("cd", DIM_LUMINOSITY, 1.0),
+            SIUnitSpec("m/s", DIM_VELOCITY, 1.0),
+            SIUnitSpec("m/s^2", DIM_ACCELERATION, 1.0),
+            SIUnitSpec("N", DIM_FORCE, 1.0),
+            SIUnitSpec("J", DIM_ENERGY, 1.0),
+            SIUnitSpec("W", DIM_POWER, 1.0),
+        )
+    )
+
+
+@dataclass(frozen=True)
 class MeasurementQuantity:
     """Grandeza física com incerteza (``sigma >= 0``), resolução, calibração e dimensão SI (RC-M02)."""
 
@@ -453,6 +1069,9 @@ class MeasurementQuantity:
     unit_label: str = "1"
     resolution: float | None = None
     calibration: CalibrationMetadata | None = None
+    is_absolute_temperature: bool = False
+    scale_to_si: float = 1.0
+    offset_to_si: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.value, bool) or not math.isfinite(float(self.value)):
@@ -468,10 +1087,25 @@ class MeasurementQuantity:
                 raise ValueError(f"Resolução deve ser >= 0; recebido {self.resolution!r}.")
         if not isinstance(self.dimension, DimensionVector):
             raise DimensionalMismatchError("dimension deve ser uma instância de DimensionVector.")
+        if self.is_absolute_temperature and self.dimension != DIM_TEMPERATURE:
+            raise DimensionalMismatchError(
+                "is_absolute_temperature=True exige dimensão DIM_TEMPERATURE."
+            )
+        if not math.isfinite(self.scale_to_si) or self.scale_to_si <= 0.0:
+            raise DimensionalMismatchError(f"scale_to_si inválido: {self.scale_to_si!r}.")
+        if not math.isfinite(self.offset_to_si):
+            raise DimensionalMismatchError(f"offset_to_si inválido: {self.offset_to_si!r}.")
         object.__setattr__(self, "value", float(self.value))
         object.__setattr__(self, "uncertainty", float(self.uncertainty))
+        object.__setattr__(self, "scale_to_si", float(self.scale_to_si))
+        object.__setattr__(self, "offset_to_si", float(self.offset_to_si))
         if self.resolution is not None:
             object.__setattr__(self, "resolution", float(self.resolution))
+
+    def _align_same_dimension(self, other: MeasurementQuantity) -> tuple[float, float]:
+        """Converte valor e incerteza de `other` para a escala linear de `self`."""
+        factor = other.scale_to_si / self.scale_to_si
+        return other.value * factor, other.uncertainty * factor
 
     def add(self, other: MeasurementQuantity) -> MeasurementQuantity:
         """Soma duas grandezas de mesma dimensão com propagação em quadratura gaussiana."""
@@ -482,11 +1116,33 @@ class MeasurementQuantity:
                 f"Incompatibilidade dimensional na soma: {self.unit_label} "
                 f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
             )
+        if self.is_absolute_temperature and other.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                "Soma de duas temperaturas absolutas é fisicamente inválida; "
+                "some uma diferença de temperatura (dK/ddegC)."
+            )
+        if self.is_absolute_temperature and not other.is_absolute_temperature:
+            delta_val, delta_unc = self._align_same_dimension(other)
+            return MeasurementQuantity(
+                value=self.value + delta_val,
+                uncertainty=math.hypot(self.uncertainty, delta_unc),
+                dimension=self.dimension,
+                unit_label=self.unit_label,
+                is_absolute_temperature=True,
+                scale_to_si=self.scale_to_si,
+                offset_to_si=self.offset_to_si,
+            )
+        if not self.is_absolute_temperature and other.is_absolute_temperature:
+            return other.add(self)
+
+        other_val, other_unc = self._align_same_dimension(other)
         return MeasurementQuantity(
-            value=self.value + other.value,
-            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            value=self.value + other_val,
+            uncertainty=math.hypot(self.uncertainty, other_unc),
             dimension=self.dimension,
             unit_label=self.unit_label,
+            scale_to_si=self.scale_to_si,
+            offset_to_si=self.offset_to_si,
         )
 
     def sub(self, other: MeasurementQuantity) -> MeasurementQuantity:
@@ -498,17 +1154,55 @@ class MeasurementQuantity:
                 f"Incompatibilidade dimensional na subtração: {self.unit_label} "
                 f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
             )
+        if self.is_absolute_temperature and other.is_absolute_temperature:
+            left_k = self.value * self.scale_to_si + self.offset_to_si
+            right_k = other.value * other.scale_to_si + other.offset_to_si
+            left_unc_k = self.uncertainty * self.scale_to_si
+            right_unc_k = other.uncertainty * other.scale_to_si
+            return MeasurementQuantity(
+                value=left_k - right_k,
+                uncertainty=math.hypot(left_unc_k, right_unc_k),
+                dimension=DIM_TEMPERATURE,
+                unit_label="dK",
+                is_absolute_temperature=False,
+                scale_to_si=1.0,
+                offset_to_si=0.0,
+            )
+        if self.is_absolute_temperature and not other.is_absolute_temperature:
+            delta_val, delta_unc = self._align_same_dimension(other)
+            return MeasurementQuantity(
+                value=self.value - delta_val,
+                uncertainty=math.hypot(self.uncertainty, delta_unc),
+                dimension=self.dimension,
+                unit_label=self.unit_label,
+                is_absolute_temperature=True,
+                scale_to_si=self.scale_to_si,
+                offset_to_si=self.offset_to_si,
+            )
+        if not self.is_absolute_temperature and other.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                "Não é permitido subtrair uma temperatura absoluta de uma diferença de temperatura."
+            )
+
+        other_val, other_unc = self._align_same_dimension(other)
         return MeasurementQuantity(
-            value=self.value - other.value,
-            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            value=self.value - other_val,
+            uncertainty=math.hypot(self.uncertainty, other_unc),
             dimension=self.dimension,
             unit_label=self.unit_label,
+            scale_to_si=self.scale_to_si,
+            offset_to_si=self.offset_to_si,
         )
 
     def mul(self, other: MeasurementQuantity) -> MeasurementQuantity:
         """Multiplica duas grandezas propagando dimensão e incerteza em primeira ordem."""
         if not isinstance(other, MeasurementQuantity):
             raise DimensionalMismatchError("Operando inválido para multiplicação dimensional.")
+        if self.offset_to_si != 0.0 or other.offset_to_si != 0.0:
+            raise DimensionalMismatchError(
+                "Multiplicação com escala de temperatura com offset (ex.: degC) exige "
+                "conversão explícita para Kelvin (K) ou diferença (dK)."
+            )
         result_dim = self.dimension.mul(other.dimension)
         result_val = self.value * other.value
         result_sigma = math.hypot(
@@ -526,6 +1220,11 @@ class MeasurementQuantity:
         """Divide duas grandezas propagando dimensão e incerteza em primeira ordem."""
         if not isinstance(other, MeasurementQuantity):
             raise DimensionalMismatchError("Operando inválido para divisão dimensional.")
+        if self.offset_to_si != 0.0 or other.offset_to_si != 0.0:
+            raise DimensionalMismatchError(
+                "Divisão com escala de temperatura com offset (ex.: degC) exige "
+                "conversão explícita para Kelvin (K) ou diferença (dK)."
+            )
         if other.value == 0.0:
             raise ZeroDivisionError("Divisão por grandeza física de valor zero.")
         result_dim = self.dimension.div(other.dimension)

@@ -842,5 +842,15 @@
       "reason": "Workspace Cargo dedicado para os 7 contratos CosmWasm (Juno) isolado do workspace raiz devido à dependência transitiva crypto-bigint 0.5.5 (RUSTSEC-2026-0387)."
     }
   ],
-  "boundary_waivers": []
+  "boundary_waivers": [
+    {
+      "id": "waiver-arkhe-state-sql-pool-env-guard",
+      "path": "state/arkhe-state/Cargo.toml",
+      "owner": "@rafael-arkhe",
+      "reason": "Permite arkhe-state reutilizar apenas arkhe_sql::pool (PgPoolConfig / RuntimeDbEnv / guarda fail-closed ARKHE_ENV vs DATABASE_URL) sem acesso ao histórico/append_only até extração eventual de crate arkhe-sql-pool.",
+      "expires_on": "2027-06-30",
+      "rule": "dependency_wall",
+      "detail": "arkhe-sql"
+    }
+  ]
 }

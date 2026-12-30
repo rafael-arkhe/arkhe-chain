@@ -8,7 +8,7 @@
       "package": "arkhe-policy-verify-wasm",
       "manifest_path": "verification/crates/arkhe-policy-verify-wasm/Cargo.toml",
       "artifact": "arkhe_policy_verify_wasm.wasm",
-      "baseline_raw_bytes": 445154,
+      "baseline_raw_bytes": 293378,
       "max_raw_bytes": 600000,
       "max_opt_bytes": 600000
     },

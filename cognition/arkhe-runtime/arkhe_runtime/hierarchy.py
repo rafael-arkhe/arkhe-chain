@@ -7,6 +7,7 @@ explícito de tarefas compostas, métodos com pré-condições e tarefas primiti
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -49,6 +50,19 @@ __all__ = [
 ]
 
 
+def _require_finite_float(value: Any, *, field_name: str) -> float:
+    """Valida escalar numérico finito em modo fail-closed, rejeitando `bool` e `NaN`/`±Inf`."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} não pode ser bool (recebido: {value!r})")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})")
+    return numeric
+
+
 class HierarchicalPlanner:
     def __init__(
         self,
@@ -81,6 +95,9 @@ class HierarchicalPlanner:
     def _summarize_recalled(recalled: Sequence[Any]) -> dict[str, dict[str, Any]]:
         """Agrega desfechos por ação delegando `AnchoredReceipt` ao `EpisodicMemoryAdapter`."""
         anchored_receipts = [item for item in recalled if isinstance(item, AnchoredReceipt)]
+        for receipt in anchored_receipts:
+            if receipt.reward is not None:
+                _require_finite_float(receipt.reward, field_name="reward")
         summary = (
             EpisodicMemoryAdapter.summarize_action_outcomes(anchored_receipts)
             if anchored_receipts
@@ -108,7 +125,8 @@ class HierarchicalPlanner:
                 entry["last_sequence"] = view.sequence
                 entry["last_outcome"] = view.outcome
             if view.reward is not None:
-                entry["rewards"].append(float(view.reward))
+                reward_val = _require_finite_float(view.reward, field_name="reward")
+                entry["rewards"].append(reward_val)
                 entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
             if view.record_hash:
                 entry["receipt_hashes"].append(view.record_hash)
@@ -197,7 +215,8 @@ class HierarchicalPlanner:
         discount: float,
     ) -> tuple[float, float, str, list[dict]]:
         sim_telemetry = dict(telemetry)
-        sim_sat = float(saturation)
+        sim_sat = _require_finite_float(saturation, field_name="saturation")
+        discount_val = _require_finite_float(discount, field_name="discount")
         sim_anchor = cognitive_anchor(sim_telemetry)
         accumulated = 0.0
         trajectory: list[dict] = []
@@ -214,13 +233,18 @@ class HierarchicalPlanner:
                     cand_nxt["cpu_usage"], cand_nxt["network_latency"]
                 )["Saturação"]
                 cand_relief = 80.0 * (sim_sat - cand_sat)
-                cand_score = float(cand_relief - cand_ethics["penalty"])
+                cand_score = _require_finite_float(
+                    cand_relief - cand_ethics["penalty"], field_name="cand_score"
+                )
                 if best_step is None or cand_score > best_step[0]:
                     best_step = (cand_score, cand_nxt, cand_sat, cand)
             if best_step is None:
                 break
             step_score, sim_telemetry, sim_sat, step_action = best_step
-            accumulated += (discount**depth) * step_score
+            accumulated = _require_finite_float(
+                accumulated + (discount_val**depth) * step_score,
+                field_name="accumulated",
+            )
             sim_anchor = cognitive_anchor(sim_telemetry)
             trajectory.append(
                 {
@@ -278,6 +302,19 @@ class HierarchicalPlanner:
                 )
             resolved_schema_digest = cleaned_digest
 
+        alpha_val = _require_finite_float(alpha, field_name="alpha")
+        discount_val = _require_finite_float(discount, field_name="discount")
+        validated_curiosity_bonus = {
+            act_name: _require_finite_float(raw_bonus, field_name=f"curiosity_bonus[{act_name!r}]")
+            for act_name, raw_bonus in (curiosity_bonus or {}).items()
+        }
+        validated_action_penalties = {
+            act_name: _require_finite_float(
+                raw_penalty, field_name=f"action_penalties[{act_name!r}]"
+            )
+            for act_name, raw_penalty in (action_penalties or {}).items()
+        }
+
         effective_horizon = max(1, int(horizon))
         effective_depth = (
             self.max_htn_depth if max_htn_depth is None else max(1, int(max_htn_depth))
@@ -298,7 +335,7 @@ class HierarchicalPlanner:
             anchor,
             latent,
             horizon=effective_horizon,
-            discount=discount,
+            discount=discount_val,
             transition_model=transition_model,
             action_embeddings=action_embeddings,
             telemetry=telemetry,
@@ -391,7 +428,16 @@ class HierarchicalPlanner:
 
         social_map = social_context if isinstance(social_context, Mapping) else {}
         raw_social_bias = social_map.get("action_bias")
-        social_action_bias = raw_social_bias if isinstance(raw_social_bias, Mapping) else {}
+        social_action_bias = (
+            {
+                act_name: _require_finite_float(
+                    raw_bias, field_name=f"social_action_bias[{act_name!r}]"
+                )
+                for act_name, raw_bias in raw_social_bias.items()
+            }
+            if isinstance(raw_social_bias, Mapping)
+            else {}
+        )
         social_act = social_map.get("act")
         selected_delegation_peer = social_map.get("selected_delegation_peer")
         raw_peer_weights = social_map.get("peer_weights")
@@ -426,14 +472,14 @@ class HierarchicalPlanner:
                 )["Saturação"]
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
-                bonus = alpha * curiosity_bonus.get(action, 0.0)
-                social_bonus = float(social_action_bias.get(action, 0.0))
+                bonus = alpha_val * validated_curiosity_bonus.get(action, 0.0)
+                social_bonus = social_action_bias.get(action, 0.0)
                 continuation, horizon_sat, horizon_anchor, cont_trajectory = (
                     self._rollout_continuation(
                         nxt,
                         saturation_next,
                         horizon=effective_horizon,
-                        discount=discount,
+                        discount=discount_val,
                     )
                 )
                 rollout_trajectory = [
@@ -446,16 +492,19 @@ class HierarchicalPlanner:
                     *cont_trajectory,
                 ]
                 gate_penalty = (
-                    float(action_penalties.get(action, 0.0)) * 50.0 if action_penalties else 0.0
+                    validated_action_penalties.get(action, 0.0) * 50.0
+                    if validated_action_penalties
+                    else 0.0
                 )
-                value = (
+                value = _require_finite_float(
                     utility.get(action, 0.0)
                     + relief
                     + bonus
                     + continuation
                     + social_bonus
                     - ethics["penalty"]
-                    - gate_penalty
+                    - gate_penalty,
+                    field_name=f"value[{action!r}]",
                 )
                 scored.append(
                     {
