@@ -15,10 +15,12 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+    from arkhe_runtime.operational_governance import (
+        AsmSlotCandidateAct as AsmSlotCandidateAct,
+    )
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -140,6 +142,43 @@ class ActionType(IntEnum):
     CHAT = 0
     TOOL_CALL = 1
     STATE_TRANSITION = ACTION_TYPE_STATE_TRANSITION
+
+
+@runtime_checkable
+class AsmTransitionKindProtocol(Protocol):
+    """Protocolo mínimo para tipos de transição ASM na fronteira `ActionGate`."""
+
+    @property
+    def value(self) -> str: ...
+
+
+@runtime_checkable
+class AsmCandidateActProtocol(Protocol):
+    """Protocolo estrutural mínimo para `AsmCandidateAct` na fronteira `ActionGate`."""
+
+    transition_kind: AsmTransitionKindProtocol
+    target_keys: tuple[str, ...]
+    action_scope: str
+    causal_parents: tuple[str, ...]
+
+    def canonical_payload(self) -> dict[str, Any]: ...
+
+    def digest(self) -> str: ...
+
+
+@runtime_checkable
+class AsmSlotCandidateActProtocol(Protocol):
+    """Protocolo estrutural mínimo para `AsmSlotCandidateAct` na fronteira `ActionGate`."""
+
+    op: str
+    target_slot_id: str
+    proposal_digest_jcs: str
+    rationale_tau: str
+    action_scope: str
+    weight_delta: float | None
+    compressed_summary: str | None
+
+    def compute_proposal_digest_jcs(self) -> str: ...
 
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -3344,7 +3383,7 @@ class ActionGateClient:
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         action_type: int = ActionType.CHAT,
         capability_flags: int | None = None,
-        asm_candidate_act: AsmCandidateAct | None = None,
+        asm_candidate_act: AsmCandidateActProtocol | None = None,
         dapp_name: str = "",
         skill_id: str = ZERO_BYTES32_HEX,
         skill_hash: str = ZERO_BYTES32_HEX,
@@ -3826,7 +3865,7 @@ class ActionGateClient:
 
     def execute_state_transition(
         self,
-        candidate_act: AsmCandidateAct,
+        candidate_act: AsmCandidateActProtocol,
         *,
         goal: str = "asm:working_memory",
         anchor: str = "state:asm",
@@ -3846,7 +3885,7 @@ class ActionGateClient:
         capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `AsmCandidateAct` via `ActionGate.ActionType.STATE_TRANSITION` (ASM-G3)."""
-        if not isinstance(candidate_act, AsmCandidateAct):
+        if not isinstance(candidate_act, AsmCandidateActProtocol):
             raise TypeError("candidate_act deve ser uma instância válida de AsmCandidateAct")
         merged_telemetry: dict[str, Any] = dict(telemetry) if telemetry is not None else {}
         merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
@@ -3924,7 +3963,7 @@ class ActionGateClient:
 
     def submit_asm_candidate_act(
         self,
-        act: AsmSlotCandidateAct,
+        act: AsmSlotCandidateActProtocol,
         *,
         step_index: int = 0,
         causal_parents: tuple[str, ...] = (),
@@ -5312,7 +5351,7 @@ class EvmActionGateAdapter:
 
     def submit_asm_candidate_act(
         self,
-        act: AsmSlotCandidateAct,
+        act: AsmSlotCandidateActProtocol,
         *,
         step_index: int = 0,
         causal_parents: tuple[str, ...] = (),
