@@ -449,6 +449,18 @@ async fn main() {
         admission_policy_trait,
     )
     .with_webtransport_addr(webtransport_addr);
+    let server = if let Some(sidecar_socket) =
+        parse_optional_env_path("OMNINODE_GOVERNANCE_SIDECAR_SOCKET")
+    {
+        tracing::info!(
+            service = "omninode",
+            governance_sidecar_socket = %sidecar_socket.display(),
+            "Cliente IPC do governance-sidecar conectado ao OmniNodeServer para protocolo de jobs"
+        );
+        server.with_governance_sidecar_socket(sidecar_socket)
+    } else {
+        server
+    };
     #[cfg(feature = "risc0-prover")]
     let server = match omninode_service::zk_prover::InferenceProofDispatcher::try_from_env() {
         Ok(Some(dispatcher)) => {

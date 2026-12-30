@@ -1,9 +1,13 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use arkhe_afir::verifier::AfirReplaySnapshot;
-use arkhe_core::{from_canonical_cbor, Digest32};
+use arkhe_core::{
+    from_canonical_cbor, CallToken, Digest32, HaltState, JobReceipt, JobRecord, JobState,
+    StopConfirmation,
+};
 use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
 pub use arkhe_inference_router::MAX_PERSISTED_CHAIN_STEPS;
 use arkhe_inference_router::{
@@ -19,6 +23,7 @@ use arkhe_spice::{InferenceChain, InferenceStepNode};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
 use futures::{SinkExt, StreamExt};
+use governance_sidecar::{IpcRequest, IpcResponse, JobStopConfirmationInput, SidecarIpcClient};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::{Keypair, PeerId};
@@ -395,6 +400,42 @@ pub enum OmniNodeRequest {
     PeerHandshake {
         credentials: Box<PeerHandshakeCredentials>,
     },
+    /// Despacha um job P2P exigindo `call_token` válido emitido e verificado pelo `governance-sidecar` (`I-09`, `I-12`).
+    DispatchJob {
+        job_id: String,
+        #[serde(default)]
+        call_token: Option<CallToken>,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Verifica recibo e liquida um job P2P via `governance-sidecar` (`I-10`, `I-15`).
+    SettleJob {
+        job_id: String,
+        receipt: JobReceipt,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Solicita parada de um job (`HALT_REQUESTED`), revogando o `call_token` no WAL do sidecar (`I-15`).
+    RequestJobHalt {
+        job_id: String,
+        reason: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Registra `HALT_ACK` do worker sem transicionar para `STOPPED` (`ACK != STOPPED`, `I-15`).
+    AckJobHalt {
+        job_id: String,
+        worker_did: String,
+        #[serde(default)]
+        acked_at: Option<u64>,
+    },
+    /// Confirma parada terminal verificada (`STOPPED`) mediante prova do worker ou expiração de lease + isolamento (`I-15`).
+    ConfirmJobStopped {
+        job_id: String,
+        confirmation: StopConfirmation,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -415,6 +456,21 @@ pub enum OmniNodeResponse {
     },
     HandshakeAdmitted {
         admission: VerifiedPeerAdmission,
+    },
+    JobDispatched {
+        record: JobRecord,
+    },
+    JobSettled {
+        record: JobRecord,
+    },
+    JobHaltRequested {
+        record: JobRecord,
+    },
+    JobHaltAcked {
+        record: JobRecord,
+    },
+    JobStopped {
+        record: JobRecord,
     },
     Error {
         message: String,
@@ -442,6 +498,7 @@ pub struct OmniNodeServer {
     commit_mutex: Arc<AsyncMutex<()>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
+    sidecar_ipc_client: Option<SidecarIpcClient>,
     #[cfg(feature = "risc0-prover")]
     inference_proof_dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
 }
@@ -554,9 +611,28 @@ impl OmniNodeServer {
             commit_mutex: Arc::new(AsyncMutex::new(())),
             config,
             verification_semaphore,
+            sidecar_ipc_client: None,
             #[cfg(feature = "risc0-prover")]
             inference_proof_dispatcher: None,
         }
+    }
+
+    /// Configura o caminho do socket Unix do `governance-sidecar` para impor o protocolo
+    /// `ARKHE-JOB-PROTOCOL-v0.1` no despacho e liquidação de jobs.
+    pub fn with_governance_sidecar_socket<P: AsRef<Path>>(mut self, socket_path: P) -> Self {
+        self.sidecar_ipc_client = Some(SidecarIpcClient::new(socket_path));
+        self
+    }
+
+    /// Injeta um [`SidecarIpcClient`] explícito no `OmniNodeServer`.
+    pub fn with_governance_sidecar_client(mut self, client: SidecarIpcClient) -> Self {
+        self.sidecar_ipc_client = Some(client);
+        self
+    }
+
+    /// Retorna o cliente IPC do `governance-sidecar`, se configurado.
+    pub fn governance_sidecar_client(&self) -> Option<&SidecarIpcClient> {
+        self.sidecar_ipc_client.as_ref()
     }
 
     /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de inferência.
@@ -870,6 +946,11 @@ impl OmniNodeServer {
             OmniNodeRequest::RouteInference { .. } => "route_inference",
             OmniNodeRequest::ChainStatus => "chain_status",
             OmniNodeRequest::PeerHandshake { .. } => "peer_handshake",
+            OmniNodeRequest::DispatchJob { .. } => "dispatch_job",
+            OmniNodeRequest::SettleJob { .. } => "settle_job",
+            OmniNodeRequest::RequestJobHalt { .. } => "request_job_halt",
+            OmniNodeRequest::AckJobHalt { .. } => "ack_job_halt",
+            OmniNodeRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -1030,6 +1111,249 @@ impl OmniNodeServer {
                     "PeerHandshake exige autenticação de PeerId no transporte libp2p (fail-closed)"
                         .to_string(),
             },
+            OmniNodeRequest::DispatchJob {
+                job_id,
+                call_token,
+                now_unix,
+            } => {
+                let Some(call_token) = call_token else {
+                    return OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: despacho do job '{job_id}' bloqueado sem call_token válido emitido pelo governance-sidecar (I-09)"
+                        ),
+                    };
+                };
+                let Some(client) = &self.sidecar_ipc_client else {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: cliente IPC do governance-sidecar não configurado para despacho de jobs"
+                                .to_string(),
+                    };
+                };
+                match client
+                    .send(&IpcRequest::DispatchJob {
+                        job_id,
+                        call_token: Some(call_token),
+                        now_unix,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JobState { record }) => {
+                        let record = *record;
+                        if record.state != JobState::Dispatch || record.halt_state.is_halted() {
+                            return OmniNodeResponse::Error {
+                                message: format!(
+                                    "FAIL_CLOSED: estado de despacho inválido retornado pelo governance-sidecar ({:?})",
+                                    record.state
+                                ),
+                            };
+                        }
+                        OmniNodeResponse::JobDispatched { record }
+                    }
+                    Ok(IpcResponse::Error { message }) => OmniNodeResponse::Error { message },
+                    Ok(other) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: resposta IPC inesperada do governance-sidecar em DispatchJob: {other:?}"
+                        ),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em DispatchJob: {err}"
+                        ),
+                    },
+                }
+            }
+            OmniNodeRequest::SettleJob {
+                job_id,
+                receipt,
+                now_unix,
+            } => {
+                let Some(client) = &self.sidecar_ipc_client else {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: cliente IPC do governance-sidecar não configurado para liquidação de jobs"
+                                .to_string(),
+                    };
+                };
+                match client
+                    .send(&IpcRequest::VerifyJobReceipt {
+                        job_id,
+                        receipt,
+                        now_unix,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JobState { record }) => {
+                        let record = *record;
+                        if record.state != JobState::Settled || record.halt_state.is_halted() {
+                            return OmniNodeResponse::Error {
+                                message: format!(
+                                    "FAIL_CLOSED: liquidação rejeitada pois o job não está em estado SETTLED sem parada ({:?}, {:?})",
+                                    record.state, record.halt_state
+                                ),
+                            };
+                        }
+                        OmniNodeResponse::JobSettled { record }
+                    }
+                    Ok(IpcResponse::Error { message }) => OmniNodeResponse::Error { message },
+                    Ok(other) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: resposta IPC inesperada do governance-sidecar em SettleJob: {other:?}"
+                        ),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em SettleJob: {err}"
+                        ),
+                    },
+                }
+            }
+            OmniNodeRequest::RequestJobHalt {
+                job_id,
+                reason,
+                now_unix,
+            } => {
+                let Some(client) = &self.sidecar_ipc_client else {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: cliente IPC do governance-sidecar não configurado para parada de jobs"
+                                .to_string(),
+                    };
+                };
+                match client
+                    .send(&IpcRequest::RequestJobHalt {
+                        job_id,
+                        reason,
+                        now_unix,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if stopped || record.is_stopped() {
+                            return OmniNodeResponse::Error {
+                                message:
+                                    "FAIL_CLOSED: RequestJobHalt não pode transicionar diretamente para STOPPED (I-15)"
+                                        .to_string(),
+                            };
+                        }
+                        OmniNodeResponse::JobHaltRequested { record }
+                    }
+                    Ok(IpcResponse::Error { message }) => OmniNodeResponse::Error { message },
+                    Ok(other) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: resposta IPC inesperada do governance-sidecar em RequestJobHalt: {other:?}"
+                        ),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em RequestJobHalt: {err}"
+                        ),
+                    },
+                }
+            }
+            OmniNodeRequest::AckJobHalt {
+                job_id,
+                worker_did,
+                acked_at,
+            } => {
+                let Some(client) = &self.sidecar_ipc_client else {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: cliente IPC do governance-sidecar não configurado para AckJobHalt"
+                                .to_string(),
+                    };
+                };
+                match client
+                    .send(&IpcRequest::RecordJobHaltAck {
+                        job_id,
+                        worker_did,
+                        acked_at,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if stopped
+                            || record.is_stopped()
+                            || !matches!(record.halt_state, HaltState::HaltAck { .. })
+                        {
+                            return OmniNodeResponse::Error {
+                                message:
+                                    "FAIL_CLOSED: HALT_ACK nunca pode transicionar para STOPPED (ACK != STOPPED, I-15)"
+                                        .to_string(),
+                            };
+                        }
+                        OmniNodeResponse::JobHaltAcked { record }
+                    }
+                    Ok(IpcResponse::Error { message }) => OmniNodeResponse::Error { message },
+                    Ok(other) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: resposta IPC inesperada do governance-sidecar em AckJobHalt: {other:?}"
+                        ),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em AckJobHalt: {err}"
+                        ),
+                    },
+                }
+            }
+            OmniNodeRequest::ConfirmJobStopped {
+                job_id,
+                confirmation,
+                now_unix,
+            } => {
+                let Some(client) = &self.sidecar_ipc_client else {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: cliente IPC do governance-sidecar não configurado para ConfirmJobStopped"
+                                .to_string(),
+                    };
+                };
+                let confirmation = match confirmation {
+                    StopConfirmation::SignedWorkerTermination(proof) => {
+                        JobStopConfirmationInput::SignedWorkerTermination { proof }
+                    }
+                    StopConfirmation::LeaseExpiredWithIsolationConfirmed {
+                        isolation_evidence_digest,
+                        ..
+                    } => JobStopConfirmationInput::LeaseExpiredWithIsolation {
+                        isolation_evidence_digest,
+                    },
+                };
+                match client
+                    .send(&IpcRequest::ConfirmJobStopped {
+                        job_id,
+                        confirmation,
+                        now_unix,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if !stopped || !record.is_stopped() {
+                            return OmniNodeResponse::Error {
+                                message:
+                                    "FAIL_CLOSED: confirmação de parada não atingiu estado terminal STOPPED (I-15)"
+                                        .to_string(),
+                            };
+                        }
+                        OmniNodeResponse::JobStopped { record }
+                    }
+                    Ok(IpcResponse::Error { message }) => OmniNodeResponse::Error { message },
+                    Ok(other) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: resposta IPC inesperada do governance-sidecar em ConfirmJobStopped: {other:?}"
+                        ),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em ConfirmJobStopped: {err}"
+                        ),
+                    },
+                }
+            }
         }
     }
 

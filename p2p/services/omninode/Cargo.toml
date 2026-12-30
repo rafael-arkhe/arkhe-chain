@@ -58,6 +58,7 @@ sha2.workspace = true
 # Justificativa: listener e cliente WebTransport HTTP/3 sobre QUIC com reload_config para rotação live de certhash (P2 Onda 1 / P2P-AC09).
 wtransport = { version = "0.7", default-features = false, features = ["ring", "self-signed"] }
 ed25519-dalek.workspace = true
+governance-sidecar = { path = "../governance-sidecar" }
 hex.workspace = true
 rand.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }

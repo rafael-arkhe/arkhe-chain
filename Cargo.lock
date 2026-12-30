@@ -8297,6 +8297,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures",
+ "governance-sidecar",
  "hex",
  "libp2p-autonat",
  "libp2p-connection-limits",
