@@ -8,15 +8,9 @@
  * sem browser residem em `playwright_webext_harness_contract.test.mjs`.
  *
  * Execução:
-<<<<<<<< HEAD:browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
- *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
- *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
- *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
-========
  *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
  *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
  *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
->>>>>>>> origin/main:browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
  */
 
 import test from "node:test";
