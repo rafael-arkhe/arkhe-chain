@@ -47,6 +47,8 @@ jobs:
             integrations/arkhe-python-runtime/**
             work/arkhe-learn-slice/**
             scripts/sync_agi_params.py
+            browser/arkhe-agi-browser/cognitive_research_bridge.mjs
+            python/reality_compiler/fixtures/browser_bridge_rir_v0_c14n2.fixture.json
             .github/workflows/python-monorepo-ci.yml
       - name: Detect Stage 2 GPU/CUDA/DeepInfer affected paths
         id: detect_stage2_cuda
@@ -154,11 +156,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
       - name: Run Reality Compiler stdlib-only test suite
         run: PYTHONPATH=python pytest -v python/reality_compiler/tests
+
+      - name: Run ActionGate -> Reality Compiler consumer test without cryptography
+        run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
       - name: Verify Reality Compiler CLI fail-closed readiness and export-evidence
         run: |

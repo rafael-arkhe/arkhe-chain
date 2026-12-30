@@ -40,15 +40,16 @@ Este diretório centraliza todos os **32 Architecture Decision Records (ADRs)** 
 | `ADR-030` | Independência dos vetores dourados (*golden vectors*) | Aceito (selado SHA-256) | 2026-10-30 | [docs/adr/ADR-030-golden-vectors-independence.md](ADR-030-golden-vectors-independence.md) | Verification | `verification/docs/ADR/ADR-0004-golden-vectors-independence.md` |
 | `ADR-031` | Particionamento HASH de `chunks`, tuning HNSW e limpeza zero-downtime da outbox | Aceito | 2026-12-20 | [docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md](ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md) | Arkhe Ask / Storage | `docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md` |
 | `ADR-032` | Congelamento de escopo em Arkhe Browser Extension (`extension-only`) e diferimento do Companion/Desktop para pós-G5 | Aceito | 2026-12-29 | [docs/adr/ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md](ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md) | Arkhe AGI Browser | `docs/adr/ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md` |
+| `ADR-033` | Admissão excepcional e isolada de 5 arquivos Kotlin (`.kt`) em escopo mobile Android (`LANG-001..015`) | Aceito | 2026-12-30 | [docs/adr/ADR-033-admissao-excepcional-kotlin-mobile-android.md](ADR-033-admissao-excepcional-kotlin-mobile-android.md) | Mobile Android / P2P | `docs/adr/ADR-033-admissao-excepcional-kotlin-mobile-android.md` |
 
 ## Notas de Migração
 
-- Todos os novos ADRs devem ser criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-033`), redigidos em `pt-BR` canônico conforme [`ADR-021`](ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md).
+- Todos os novos ADRs devem ser criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-034`), redigidos em `pt-BR` canônico conforme [`ADR-021`](ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md).
 - Os pacotes selados de referência (`storage/sql` e `verification`) mantêm seus guias complementares em [`docs/selados/storage-sql.md`](../selados/storage-sql.md) e [`docs/selados/verification-docs.md`](../selados/verification-docs.md).
 
 ## Como Criar um Novo ADR
 
-1. Copie [`docs/adr/0000-template.md`](0000-template.md) para `docs/adr/ADR-<NÚMERO>-<slug-em-kebab-case>.md`, escolhendo o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-033`).
+1. Copie [`docs/adr/0000-template.md`](0000-template.md) para `docs/adr/ADR-<NÚMERO>-<slug-em-kebab-case>.md`, escolhendo o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-034`).
 2. Redija o documento em **`pt-BR` canônico** (`ADR-021`), com tamanho mínimo de `800B` (sem stubs), incluindo cabeçalho `Status:` e `Reversibilidade:` válidos e todas as seções obrigatórias (`Contexto`, `Decisão`, `Alternativas Rejeitadas`, `Premissas & Incertezas`, `Tensões / Paradoxos Aceitos`, `Critério de Falsificação / Gatilho de Revisão`, `Responsável pela Revisão`, `Consequências`, `Análise Estrutural, Pre-mortem e Vieses`, `Contexto Geopolítico, Histórico e de Sistemas de Poder` e `Validação e Testes Consumidores`).
 3. Adicione a entrada correspondente na tabela **Índice Mestre** deste arquivo (`docs/adr/README.md`) com data no formato `AAAA-MM-DD`.
 4. Valide localmente antes de abrir o PR:
