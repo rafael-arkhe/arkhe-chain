@@ -1697,6 +1697,15 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
+        #[cfg(not(feature = "sim-test-only"))]
+        IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. } => {
+            IpcResponse::Error {
+                code: "fault_injection_unsupported".into(),
+                message:
+                    "injeção ou reparo de cabo desabilitado em build sem feature sim-test-only"
+                        .into(),
+            }
+        }
     }
 }
 
@@ -1997,5 +2006,49 @@ mod tests {
         let err = read_bounded_ipc_line(&mut bad_utf8, &mut line, 16).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(line.is_empty());
+    }
+
+    #[cfg(not(feature = "sim-test-only"))]
+    #[test]
+    fn dispatch_request_rejects_cable_fault_injection_without_sim_test_only() {
+        use crate::ring::RingDomain;
+
+        let pool = FixedIpcCommandPool::new();
+        let initial_telemetry =
+            EtherCatMaster::new(InMemoryRedundantRing::new()).rt_telemetry_state();
+        let telemetry = TelemetrySeqlock::new(initial_telemetry);
+
+        let break_resp = dispatch_request(
+            &pool,
+            &telemetry,
+            "ethercrab",
+            IpcRequest::InjectCableBreak {
+                domain: None,
+                segment: 1,
+            },
+        );
+        assert!(matches!(
+            break_resp,
+            IpcResponse::Error { ref code, .. } if code == "fault_injection_unsupported"
+        ));
+
+        let repair_resp = dispatch_request(
+            &pool,
+            &telemetry,
+            "ethercrab",
+            IpcRequest::RepairCable {
+                domain: Some(RingDomain::UpperBody),
+                segment: 2,
+            },
+        );
+        assert!(matches!(
+            repair_resp,
+            IpcResponse::Error { ref code, .. } if code == "fault_injection_unsupported"
+        ));
+        assert_eq!(
+            pool.total_enqueued(),
+            0,
+            "injeção/reparo de cabo sem sim-test-only deve falhar fechado sem enfileirar no pool RT"
+        );
     }
 }

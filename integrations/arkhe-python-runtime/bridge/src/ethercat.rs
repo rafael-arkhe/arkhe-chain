@@ -641,7 +641,19 @@ mod tests {
                         }
                     }
                     Ok(IpcRequest::AcknowledgeReconciliation) => IpcResponse::Reconciled,
-                    Ok(_) => IpcResponse::Ok,
+                    Ok(IpcRequest::Heartbeat) => IpcResponse::Ok,
+                    #[cfg(feature = "sim-test-only")]
+                    Ok(IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. }) => {
+                        IpcResponse::Ok
+                    }
+                    #[cfg(not(feature = "sim-test-only"))]
+                    Ok(IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. }) => {
+                        IpcResponse::Error {
+                            code: "fault_injection_unsupported".to_string(),
+                            message: "injeção ou reparo de cabo desabilitado sem sim-test-only"
+                                .to_string(),
+                        }
+                    }
                     Err(err) => IpcResponse::Error {
                         code: "BAD_REQUEST".to_string(),
                         message: err.to_string(),
