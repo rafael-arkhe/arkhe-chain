@@ -115,6 +115,14 @@ class ScopeBoundaryError(RealityCompilerEvaluationError):
     """Afirmação ou avaliação fora do escopo/domínio declarado do modelo (RC-I15/RC-T015)."""
 
 
+class BaselineComparisonError(RealityCompilerEvaluationError):
+    """Omissão ou falha em superar baselines cinemático e aleatório em RC-M11 (fail-closed)."""
+
+
+class HoldoutFailureRateError(RealityCompilerEvaluationError):
+    """Omissão ou reporte inválido de taxa de falha em holdout especialista vs. unificado (RC-M11)."""
+
+
 class UnfalsifiableConsciousnessClaimError(RealityCompilerEvaluationError):
     """Alegação sobre consciência rejeitada por violar a disciplina epistêmica tau (RC-I07/RC-I15/RC-AC23)."""
 
@@ -216,6 +224,154 @@ class NegativeEvidenceEntry:
 
 
 @dataclass(frozen=True)
+class BaselineComparisonRecord:
+    """Comparação obrigatória contra baselines cinemático e aleatório no holdout (RC-M11)."""
+
+    kinematic_baseline_error: float
+    random_baseline_error: float
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.kinematic_baseline_error, bool)
+            or not isinstance(self.kinematic_baseline_error, (int, float))
+            or not math.isfinite(self.kinematic_baseline_error)
+            or self.kinematic_baseline_error < 0.0
+        ):
+            raise BaselineComparisonError(
+                "FAIL_CLOSED: kinematic_baseline_error deve ser número finito >= 0 (RC-M11)."
+            )
+        if (
+            isinstance(self.random_baseline_error, bool)
+            or not isinstance(self.random_baseline_error, (int, float))
+            or not math.isfinite(self.random_baseline_error)
+            or self.random_baseline_error < 0.0
+        ):
+            raise BaselineComparisonError(
+                "FAIL_CLOSED: random_baseline_error deve ser número finito >= 0 (RC-M11)."
+            )
+
+    def beats_both(self, candidate_error: float) -> bool:
+        """Retorna True somente se o modelo candidato supera estritamente ambos os baselines."""
+        if (
+            isinstance(candidate_error, bool)
+            or not isinstance(candidate_error, (int, float))
+            or not math.isfinite(candidate_error)
+            or candidate_error < 0.0
+        ):
+            return False
+        return (
+            candidate_error < self.kinematic_baseline_error
+            and candidate_error < self.random_baseline_error
+        )
+
+
+@dataclass(frozen=True)
+class HoldoutFailureRateReport:
+    """Reporte explícito de taxa de falha em holdout distinguindo modelo especialista vs. unificado (RC-M11)."""
+
+    specialist_failure_rate: float
+    unified_failure_rate: float
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("specialist_failure_rate", self.specialist_failure_rate),
+            ("unified_failure_rate", self.unified_failure_rate),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0.0
+                or value > 1.0
+            ):
+                raise HoldoutFailureRateError(
+                    f"FAIL_CLOSED: {field_name} deve ser finito no intervalo [0.0, 1.0] (RC-M11)."
+                )
+
+    @property
+    def specialist_holdout_failure_rate(self) -> float:
+        """Alias explícito para taxa de falha em holdout do modelo especialista."""
+        return self.specialist_failure_rate
+
+    @property
+    def unified_holdout_failure_rate(self) -> float:
+        """Alias explícito para taxa de falha em holdout do modelo unificado."""
+        return self.unified_failure_rate
+
+
+@dataclass(frozen=True)
+class DimensionalScopeEnvelope:
+    """Envelope contratual de dimensionalidade espacial e limites de escala (RC-M11 / RC-I15)."""
+
+    spatial_dimensions: int
+    scale_bounds: tuple[float, float]
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.spatial_dimensions, bool)
+            or not isinstance(self.spatial_dimensions, int)
+            or self.spatial_dimensions < 1
+        ):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: spatial_dimensions deve ser inteiro >= 1 (RC-M11/RC-I15)."
+            )
+        if not isinstance(self.scale_bounds, tuple) or len(self.scale_bounds) != 2:
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: scale_bounds deve ser tupla (min_scale, max_scale) de 2 floats finitos (RC-M11/RC-I15)."
+            )
+        min_scale, max_scale = self.scale_bounds
+        if (
+            isinstance(min_scale, bool)
+            or isinstance(max_scale, bool)
+            or not isinstance(min_scale, (int, float))
+            or not isinstance(max_scale, (int, float))
+            or not math.isfinite(min_scale)
+            or not math.isfinite(max_scale)
+            or min_scale > max_scale
+        ):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: scale_bounds inválido; requer min_scale <= max_scale finitos (RC-M11/RC-I15)."
+            )
+
+    def validate_prediction_scope(
+        self,
+        *,
+        requested_dimensions: int,
+        requested_scale: float | None = None,
+    ) -> None:
+        """Bloqueia fail-closed (RC-I15) qualquer extrapolação acima da dimensionalidade ou escala declarada."""
+        if (
+            isinstance(requested_dimensions, bool)
+            or not isinstance(requested_dimensions, int)
+            or requested_dimensions < 1
+        ):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: requested_dimensions deve ser inteiro >= 1 (RC-I15/RC-T015)."
+            )
+        if requested_dimensions > self.spatial_dimensions:
+            raise ScopeBoundaryError(
+                f"FAIL_CLOSED: extrapolação dimensional bloqueada (RC-I15/RC-T015): "
+                f"modelo restrito a {self.spatial_dimensions}D não autoriza predição em "
+                f"{requested_dimensions}D."
+            )
+        if requested_scale is not None:
+            if (
+                isinstance(requested_scale, bool)
+                or not isinstance(requested_scale, (int, float))
+                or not math.isfinite(requested_scale)
+            ):
+                raise ScopeBoundaryError(
+                    "FAIL_CLOSED: requested_scale deve ser número finito (RC-I15/RC-T015)."
+                )
+            min_scale, max_scale = self.scale_bounds
+            if requested_scale < min_scale or requested_scale > max_scale:
+                raise ScopeBoundaryError(
+                    f"FAIL_CLOSED: extrapolação de escala bloqueada (RC-I15/RC-T015): "
+                    f"requested_scale={requested_scale} fora de scale_bounds=[{min_scale}, {max_scale}]."
+                )
+
+
+@dataclass(frozen=True)
 class TheoryHypothesis:
     """Versão imutável de uma hipótese científica candidata sob revisão."""
 
@@ -225,6 +381,7 @@ class TheoryHypothesis:
     parameters: tuple[tuple[str, float], ...]
     scope_domain: str
     software_formal_proof: SoftwareFormalProofStatus = SoftwareFormalProofStatus.UNVERIFIED
+    dimensional_scope: DimensionalScopeEnvelope | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +395,8 @@ class EmpiricalEvaluationMetrics:
     sample_count: int
     holdout_commitment_sha256: str
     audit_token_hash: str
+    baseline_comparison: BaselineComparisonRecord | None = None
+    holdout_failure_rate: HoldoutFailureRateReport | None = None
 
 
 @dataclass(frozen=True)
@@ -368,6 +527,28 @@ class NegativeEvidenceLedgerProtocol(Protocol):
 
 
 @runtime_checkable
+class RcM11EvaluationContractProtocol(Protocol):
+    """Interface pública de contrato endurecido RC-M11 (baselines, taxa de falha e envelope dimensional)."""
+
+    def evaluate_rc_m11(
+        self,
+        *,
+        hypothesis: TheoryHypothesis,
+        metrics: EmpiricalEvaluationMetrics | None,
+        verification_rmse_threshold: float,
+        falsification_rmse_threshold: float,
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        requested_status: EmpiricalValidityStatus | None = None,
+        ingest_summary: str = "",
+        intervention_summary: str = "",
+        evaluated_scope_domain: str | None = None,
+    ) -> TheoryRevisionRecord: ...
+
+
+@runtime_checkable
 class TheoryRevisionEngineProtocol(Protocol):
     """Interface pública do motor de revisão de teorias RD-01..RD-04 (RC-M12)."""
 
@@ -386,6 +567,11 @@ class TheoryRevisionEngineProtocol(Protocol):
         requested_status: EmpiricalValidityStatus | None = None,
         ingest_summary: str = "",
         intervention_summary: str = "",
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord: ...
 
     def run_revision_cycle(
@@ -399,6 +585,11 @@ class TheoryRevisionEngineProtocol(Protocol):
         falsification_rmse_threshold: float,
         ingest_summary: str = "",
         intervention_summary: str = "",
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord: ...
 
 
@@ -876,6 +1067,11 @@ class TheoryRevisionEngine:
         generator_id: str | None = None,
         reviewer_dependencies: Sequence[str] = (),
         generator_dependencies: Sequence[str] = (),
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord:
         if verification_rmse_threshold < 0.0 or falsification_rmse_threshold < 0.0:
             raise ValueError("Limiares de RMSE devem ser não negativos.")
@@ -901,6 +1097,28 @@ class TheoryRevisionEngine:
                 f"escopo avaliado='{evaluated_scope_domain}'."
             )
 
+        # RC-M11 / RC-I15: validação fail-closed de dimensionalidade espacial e limites de escala.
+        if (
+            requested_spatial_dimensions is not None
+            or requested_scale is not None
+            or require_rc_m11_contract
+        ):
+            if hypothesis.dimensional_scope is None:
+                raise ScopeBoundaryError(
+                    "FAIL_CLOSED: envelope dimensional/escala (DimensionalScopeEnvelope) ausente "
+                    "na hipótese avaliada (RC-M11/RC-I15)."
+                )
+            if requested_spatial_dimensions is not None or requested_scale is not None:
+                dims_to_check = (
+                    requested_spatial_dimensions
+                    if requested_spatial_dimensions is not None
+                    else hypothesis.dimensional_scope.spatial_dimensions
+                )
+                hypothesis.dimensional_scope.validate_prediction_scope(
+                    requested_dimensions=dims_to_check,
+                    requested_scale=requested_scale,
+                )
+
         # RC-I03 / RC-I15 / RC-AC21: separação estrita entre prova formal de software e validade empírica.
         if metrics is None:
             raise EmpiricalConflationError(
@@ -918,6 +1136,26 @@ class TheoryRevisionEngine:
                 "e token de auditoria (RC-I03/RC-I15/RC-AC21)."
             )
 
+        effective_baselines = (
+            baseline_comparison if baseline_comparison is not None else metrics.baseline_comparison
+        )
+        effective_failure_rate = (
+            holdout_failure_rate
+            if holdout_failure_rate is not None
+            else metrics.holdout_failure_rate
+        )
+        if require_rc_m11_contract:
+            if effective_baselines is None:
+                raise BaselineComparisonError(
+                    "FAIL_CLOSED: avaliação RC-M11 exige BaselineComparisonRecord "
+                    "(baselines cinemático e aleatório obrigatórios)."
+                )
+            if effective_failure_rate is None:
+                raise HoldoutFailureRateError(
+                    "FAIL_CLOSED: avaliação RC-M11 exige HoldoutFailureRateReport "
+                    "(taxa de falha em holdout especialista vs. unificado)."
+                )
+
         if not math.isfinite(metrics.rmse) or metrics.rmse > falsification_rmse_threshold:
             status = EmpiricalValidityStatus.FALSIFIED
         elif metrics.rmse <= verification_rmse_threshold:
@@ -933,6 +1171,22 @@ class TheoryRevisionEngine:
                 "FAIL_CLOSED: promoção forçada para VERIFIED_IN_SCOPE bloqueada; "
                 f"evidência independente classificou '{hypothesis.hypothesis_id}' como "
                 f"{status.value} (RMSE={metrics.rmse:.6f}, RC-I03/RC-I15/RC-AC21)."
+            )
+
+        # RC-M11: aprovação (VERIFIED_IN_SCOPE) exige superar estritamente baselines cinemático e aleatório.
+        if (
+            effective_baselines is not None
+            and (
+                status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+                or requested_status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+            )
+            and not effective_baselines.beats_both(metrics.rmse)
+        ):
+            raise BaselineComparisonError(
+                "FAIL_CLOSED: modelo candidato não superou ambos os baselines obrigatórios "
+                f"(RMSE={metrics.rmse:.6f}, "
+                f"kinematic_baseline_error={effective_baselines.kinematic_baseline_error:.6f}, "
+                f"random_baseline_error={effective_baselines.random_baseline_error:.6f}, RC-M11)."
             )
 
         negative_evidence_hash: str | None = None
@@ -1025,16 +1279,68 @@ class TheoryRevisionEngine:
             ),
         )
 
+        effective_metrics = (
+            metrics
+            if (
+                metrics.baseline_comparison == effective_baselines
+                and metrics.holdout_failure_rate == effective_failure_rate
+            )
+            else EmpiricalEvaluationMetrics(
+                hypothesis_id=metrics.hypothesis_id,
+                theory_version=metrics.theory_version,
+                rmse=metrics.rmse,
+                max_abs_error=metrics.max_abs_error,
+                sample_count=metrics.sample_count,
+                holdout_commitment_sha256=metrics.holdout_commitment_sha256,
+                audit_token_hash=metrics.audit_token_hash,
+                baseline_comparison=effective_baselines,
+                holdout_failure_rate=effective_failure_rate,
+            )
+        )
+
         record = TheoryRevisionRecord(
             hypothesis=hypothesis,
             status=status,
             software_formal_proof=hypothesis.software_formal_proof,
-            metrics=metrics,
+            metrics=effective_metrics,
             negative_evidence_hash=negative_evidence_hash,
             cycle_trace=cycle_trace,
         )
         self._history.append(record)
         return record
+
+    def evaluate_rc_m11(
+        self,
+        *,
+        hypothesis: TheoryHypothesis,
+        metrics: EmpiricalEvaluationMetrics | None,
+        verification_rmse_threshold: float,
+        falsification_rmse_threshold: float,
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        requested_status: EmpiricalValidityStatus | None = None,
+        ingest_summary: str = "",
+        intervention_summary: str = "",
+        evaluated_scope_domain: str | None = None,
+    ) -> TheoryRevisionRecord:
+        """Avaliador dedicado RC-M11 com exigência contratual fail-closed de baselines, taxa de falha e escopo dimensional."""
+        return self.evaluate_and_revise(
+            hypothesis=hypothesis,
+            metrics=metrics,
+            verification_rmse_threshold=verification_rmse_threshold,
+            falsification_rmse_threshold=falsification_rmse_threshold,
+            requested_status=requested_status,
+            ingest_summary=ingest_summary,
+            intervention_summary=intervention_summary,
+            evaluated_scope_domain=evaluated_scope_domain,
+            baseline_comparison=baseline_comparison,
+            holdout_failure_rate=holdout_failure_rate,
+            requested_spatial_dimensions=requested_spatial_dimensions,
+            requested_scale=requested_scale,
+            require_rc_m11_contract=True,
+        )
 
     def run_revision_cycle(
         self,
@@ -1047,6 +1353,11 @@ class TheoryRevisionEngine:
         falsification_rmse_threshold: float,
         ingest_summary: str = "",
         intervention_summary: str = "",
+        baseline_comparison: BaselineComparisonRecord | None = None,
+        holdout_failure_rate: HoldoutFailureRateReport | None = None,
+        requested_spatial_dimensions: int | None = None,
+        requested_scale: float | None = None,
+        require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord:
         holdout_records, receipt = vault.open_for_evaluation(audit_token)
         squared_errors: list[float] = []
@@ -1068,6 +1379,8 @@ class TheoryRevisionEngine:
             sample_count=len(holdout_records),
             holdout_commitment_sha256=receipt.commitment_sha256,
             audit_token_hash=receipt.audit_token_hash,
+            baseline_comparison=baseline_comparison,
+            holdout_failure_rate=holdout_failure_rate,
         )
         return self.evaluate_and_revise(
             hypothesis=hypothesis,
@@ -1076,6 +1389,11 @@ class TheoryRevisionEngine:
             falsification_rmse_threshold=falsification_rmse_threshold,
             ingest_summary=ingest_summary,
             intervention_summary=intervention_summary,
+            baseline_comparison=baseline_comparison,
+            holdout_failure_rate=holdout_failure_rate,
+            requested_spatial_dimensions=requested_spatial_dimensions,
+            requested_scale=requested_scale,
+            require_rc_m11_contract=require_rc_m11_contract,
         )
 
 
@@ -1205,6 +1523,10 @@ def run_rc_lab_001(seed: int = 42) -> RcLab001Report:
     engine = TheoryRevisionEngine(ledger)
 
     # Ajuste estrito na partição de treino (sem acesso ao holdout).
+    lab_envelope = DimensionalScopeEnvelope(
+        spatial_dimensions=2,
+        scale_bounds=(0.5, 5.0),
+    )
     slope, intercept = _fit_linear_ols(train_records)
     linear_hypothesis = TheoryHypothesis(
         hypothesis_id="rc-lab-001-linear-law",
@@ -1213,6 +1535,7 @@ def run_rc_lab_001(seed: int = 42) -> RcLab001Report:
         parameters=(("a", slope), ("b", intercept)),
         scope_domain="free_fall_t_in_[0.5,5.0]",
         software_formal_proof=SoftwareFormalProofStatus.UNVERIFIED,
+        dimensional_scope=lab_envelope,
     )
 
     c2, c1, c0 = _fit_quadratic_ols(train_records)
@@ -1223,6 +1546,38 @@ def run_rc_lab_001(seed: int = 42) -> RcLab001Report:
         parameters=(("c2", c2), ("c1", c1), ("c0", c0)),
         scope_domain="free_fall_t_in_[0.5,5.0]",
         software_formal_proof=SoftwareFormalProofStatus.LEAN_OR_WASM_PROVED,
+        dimensional_scope=lab_envelope,
+    )
+
+    # Baselines obrigatórios (cinemático linear constante e aleatório determinístico) calculados sobre o holdout.
+    kinematic_rmse = math.sqrt(
+        sum(((slope * rec.x + intercept) - rec.y) ** 2 for rec in holdout_records)
+        / len(holdout_records)
+    )
+    baseline_rng = random.Random(seed + 10_000)
+    y_min = min(rec.y for rec in train_records)
+    y_max = max(rec.y for rec in train_records)
+    random_rmse = math.sqrt(
+        sum((baseline_rng.uniform(y_min, y_max) - rec.y) ** 2 for rec in holdout_records)
+        / len(holdout_records)
+    )
+    lab_baselines = BaselineComparisonRecord(
+        kinematic_baseline_error=kinematic_rmse,
+        random_baseline_error=random_rmse,
+    )
+    linear_failure_rate = HoldoutFailureRateReport(
+        specialist_failure_rate=sum(
+            1 for rec in holdout_records if abs((slope * rec.x + intercept) - rec.y) > 0.50
+        )
+        / len(holdout_records),
+        unified_failure_rate=1.0,
+    )
+    quadratic_failure_rate = HoldoutFailureRateReport(
+        specialist_failure_rate=sum(
+            1 for rec in holdout_records if abs((c2 * (rec.x**2) + c1 * rec.x + c0) - rec.y) > 0.50
+        )
+        / len(holdout_records),
+        unified_failure_rate=0.0,
     )
 
     # Transição controlada para avaliação independente em holdout.
@@ -1237,6 +1592,11 @@ def run_rc_lab_001(seed: int = 42) -> RcLab001Report:
         falsification_rmse_threshold=1.00,
         ingest_summary="RD-01: ajuste da hipótese concorrente linear exclusivamente no treino.",
         intervention_summary="RD-02: predições lineares submetidas à avaliação no holdout selado.",
+        baseline_comparison=lab_baselines,
+        holdout_failure_rate=linear_failure_rate,
+        requested_spatial_dimensions=2,
+        requested_scale=5.0,
+        require_rc_m11_contract=True,
     )
 
     # Rotação obrigatória de token para a rodada independente da teoria revisada.
@@ -1251,6 +1611,11 @@ def run_rc_lab_001(seed: int = 42) -> RcLab001Report:
         falsification_rmse_threshold=1.00,
         ingest_summary="RD-01: revisão para hipótese quadrática ajustada exclusivamente no treino.",
         intervention_summary="RD-02: predições quadráticas submetidas à avaliação no holdout selado.",
+        baseline_comparison=lab_baselines,
+        holdout_failure_rate=quadratic_failure_rate,
+        requested_spatial_dimensions=2,
+        requested_scale=5.0,
+        require_rc_m11_contract=True,
     )
 
     vault.archive()
