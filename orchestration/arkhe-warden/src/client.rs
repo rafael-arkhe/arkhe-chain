@@ -5,8 +5,8 @@ use crate::protocol::{
     KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenClient,
     WardenCommand, WardenError, WardenHaltState, WardenResponse,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_WORKER_CANNOT_REPORT_UNKNOWN, DEFAULT_WARDEN_IPC_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -107,6 +107,26 @@ impl UnixSocketWardenClient {
                 uid: resp.peer_uid.unwrap_or(u32::MAX),
             },
             CODE_WORKER_CANNOT_REPORT_UNKNOWN => WardenError::WorkerCannotReportUnknown,
+            CODE_UNTRUSTED_OUTCOME_ORIGIN => WardenError::UntrustedOutcomeOrigin {
+                peer_role: None,
+                claimed_origin: OutcomeOrigin::Warden,
+            },
+            CODE_ZOMBIE_BOUND_EXCEEDED => {
+                let parse_metric = |key: &str| -> u64 {
+                    msg.split(key)
+                        .nth(1)
+                        .and_then(|rest| {
+                            let digits: String =
+                                rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            digits.parse::<u64>().ok()
+                        })
+                        .unwrap_or(0)
+                };
+                WardenError::ZombieBoundExceeded {
+                    age_ms: parse_metric("age_ms="),
+                    bound_ms: parse_metric("bound_ms="),
+                }
+            }
             CODE_NON_OPERATOR_AUTHORITY_REQUIRED => {
                 WardenError::NonOperatorAuthorityRequired { role: None }
             }
@@ -168,11 +188,6 @@ impl WardenClient for UnixSocketWardenClient {
         })
     }
 
-    async fn reset(&self, reason: &str) -> Result<WardenHaltState, WardenError> {
-        self.reset_with_authority(AuthorityRole::SafetyOfficer, reason)
-            .await
-    }
-
     async fn reset_with_authority(
         &self,
         authority_role: AuthorityRole,
@@ -197,7 +212,6 @@ impl WardenClient for UnixSocketWardenClient {
         order_id: &str,
         target_address: &str,
         outcome: KillHookOutcome,
-        origin: OutcomeOrigin,
         detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError> {
         let resp = self
@@ -205,7 +219,7 @@ impl WardenClient for UnixSocketWardenClient {
                 order_id: order_id.to_owned(),
                 target_address: target_address.to_owned(),
                 outcome,
-                origin,
+                origin: None,
                 detail: detail.to_owned(),
             })
             .await?;
@@ -215,6 +229,16 @@ impl WardenClient for UnixSocketWardenClient {
         resp.outcome_report.ok_or_else(|| {
             WardenError::Protocol("resposta W4 sem campo outcome_report (fail-closed)".into())
         })
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::CheckZombieBounds {})
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        Ok(0)
     }
 
     async fn status(&self) -> Result<WardenHaltState, WardenError> {
