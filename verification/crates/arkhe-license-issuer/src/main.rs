@@ -3,10 +3,14 @@
 //! reaches the CLI. Creem enforces activation limits; this service only signs.
 
 use anyhow::Context;
-use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
+use arkhe_verify_core::{
+    entitlement::{self, Entitlement, PROFILE},
+    parse_json_value_no_duplicate_keys, StrictJsonParseError,
+};
 use axum::{
-    extract::{MatchedPath, Request, State},
-    http::{HeaderMap, StatusCode},
+    body::Bytes,
+    extract::{FromRequest, MatchedPath, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -14,8 +18,12 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tracing::Instrument;
 
 #[derive(Parser)]
@@ -229,6 +237,87 @@ type Reply = (StatusCode, Json<serde_json::Value>);
 
 fn refuse(code: StatusCode, msg: &str) -> Reply {
     (code, Json(serde_json::json!({ "error": msg })))
+}
+
+/// Extrator Axum JSON estrito que exige `Content-Type: application/json`,
+/// respeita `DefaultBodyLimit` e rejeita chaves duplicadas em qualquer nível
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`].
+#[allow(dead_code)]
+pub struct StrictJson<T>(pub T);
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = content_type.to_str() else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    if let Some((ty, sub)) = essence.split_once('/') {
+        ty.eq_ignore_ascii_case("application")
+            && sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    } else {
+        false
+    }
+}
+
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Reply;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(refuse(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            ));
+        }
+
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|rejection| refuse(rejection.status(), "invalid request body"))?;
+
+        let value = parse_json_value_no_duplicate_keys(&bytes).map_err(|err| match err {
+            StrictJsonParseError::DuplicateKey(_) => {
+                refuse(StatusCode::BAD_REQUEST, "duplicate JSON key")
+            }
+            StrictJsonParseError::Syntax(_) => {
+                refuse(StatusCode::BAD_REQUEST, "invalid JSON payload")
+            }
+        })?;
+
+        let parsed = serde_json::from_value::<T>(value).map_err(|err| {
+            let status = if err.is_data() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            refuse(status, "invalid JSON payload")
+        })?;
+
+        Ok(Self(parsed))
+    }
+}
+
+fn current_unix_secs_from(now: SystemTime) -> Result<u64, &'static str> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| "system clock before unix epoch")
+}
+
+/// Retorna o timestamp Unix atual em segundos ou erro fail-closed se o relógio
+/// do sistema estiver anterior à época Unix.
+#[allow(dead_code)]
+pub fn current_unix_secs() -> Result<u64, &'static str> {
+    current_unix_secs_from(SystemTime::now())
 }
 
 async fn read_bounded_body(
