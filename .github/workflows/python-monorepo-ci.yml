@@ -166,6 +166,9 @@ jobs:
       - name: Run Reality Compiler stdlib-only test suite
         run: PYTHONPATH=python pytest -v python/reality_compiler/tests
 
+      - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
+
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
