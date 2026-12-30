@@ -162,6 +162,7 @@ fn build_broker_config(
         host_isolation: None,
         warden_socket: Some(warden_socket),
         warden_timeout_ms,
+        warden_zombie_sweep_interval_ms: 1_000,
         allow_insecure_no_warden_for_tests: false,
     }
 }
@@ -1754,5 +1755,101 @@ async fn test_ipc_zombie_bound_monitor_triggers_warden_unknown_r_i37() {
     assert_eq!(persisted[0].outcome, KillHookOutcome::Unknown);
     assert_eq!(persisted[0].origin, OutcomeOrigin::Warden);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_broker_periodic_zombie_sweep_triggers_warden_unknown() {
+    let dir = temp_dir("broker-periodic-zombie-sweep");
+    let now = 1_700_006_000_i64;
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[41u8; 32]);
+    let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
+        &[42u8; 32],
+    )));
+    let warden_db = dir.join("warden.sqlite");
+    let warden_sock = dir.join("warden.sock");
+
+    // Configura ZombieBoundMonitor com bound_ms = 20 + 10 + 5 = 35 ms.
+    let zombie_cfg = ZombieBoundConfig::new(20, 10, 5);
+    assert_eq!(zombie_cfg.bound_ms(), 35);
+    let policy =
+        WardenPeerPolicy::new(vec![uid], vec![], vec![uid.saturating_add(1)], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_zombie_bound_monitor(ZombieBoundMonitor::new(zombie_cfg)),
+    );
+    let (warden_tx, warden_rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let engine_ref = Arc::clone(&engine);
+    let warden_server =
+        tokio::spawn(async move { serve_unix_socket(&sock_clone, engine_ref, warden_rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    // Sobe BrokerDaemon com varredura periódica de limites zumbi a cada 15 ms.
+    let mut config = build_broker_config(&dir, &qual_signer, uid, now, warden_sock.clone(), 2_000);
+    config.warden_zombie_sweep_interval_ms = 15;
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&config.kill_switch_db_path, InitialKillSwitchMode::Open)
+            .unwrap(),
+    );
+    let executor = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let daemon = BrokerDaemon::new(
+        config,
+        store,
+        ks,
+        executor,
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer,
+    );
+    let (sweep_tx, sweep_rx) = watch::channel(false);
+    let sweep_task = daemon
+        .spawn_warden_zombie_sweep_loop(sweep_rx)
+        .expect("BrokerDaemon com warden_socket deve iniciar loop periódico de zombie sweep");
+
+    // Emite ordem de parada (W3 engage_halt) sem qualquer resposta de worker e sem chamar
+    // `check_zombie_bounds` manualmente — o loop periódico do broker deve acionar o Warden.
+    let client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    let halted = client
+        .engage_halt("ordem-sem-resposta-para-sweep-periodico-do-broker")
+        .await
+        .unwrap();
+    let expected_order_id = format!("halt-epoch-{}", halted.epoch);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let persisted = loop {
+        let records = engine.list_outcomes(&expected_order_id).unwrap();
+        if !records.is_empty() {
+            break records;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "loop periódico do arkhe-broker-daemon não acionou check_zombie_bounds() dentro do prazo para sintetizar Unknown no arkhe-warden"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    assert_eq!(
+        persisted.len(),
+        1,
+        "WardenEngine deve persistir exatamente 1 registro Unknown sintetizado por ordem"
+    );
+    assert_eq!(persisted[0].order_id, expected_order_id);
+    assert_eq!(persisted[0].outcome, KillHookOutcome::Unknown);
+    assert_eq!(persisted[0].origin, OutcomeOrigin::Warden);
+
+    // Aguarda mais alguns ticks para confirmar ausência de duplicação no SQLite WAL.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let persisted_after = engine.list_outcomes(&expected_order_id).unwrap();
+    assert_eq!(persisted_after.len(), 1);
+
+    let _ = sweep_tx.send(true);
+    sweep_task.await.unwrap();
+    let _ = warden_tx.send(true);
+    warden_server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

@@ -847,3 +847,1103 @@ async fn pos_healthz_reports_p4_encryption_enforcement() {
     let _ = std::fs::remove_dir_all(&strict_dir);
     let _ = std::fs::remove_dir_all(&optout_dir);
 }
+
+struct LoopbackKuboState {
+    blobs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    pinned: std::sync::Mutex<Vec<String>>,
+    tamper_cat_bit: std::sync::atomic::AtomicBool,
+}
+
+async fn read_loopback_http_request(
+    socket: &mut tokio::net::TcpStream,
+) -> Option<(String, String, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    let body = buf[header_end..header_end + content_length].to_vec();
+    Some((method, path, body))
+}
+
+fn extract_loopback_multipart_file(body: &[u8]) -> Option<Vec<u8>> {
+    let header_sep = body.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let rest = &body[header_sep + 4..];
+    let tail_pos = rest.windows(4).rposition(|w| w == b"\r\n--")?;
+    Some(rest[..tail_pos].to_vec())
+}
+
+fn loopback_query_arg(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn write_loopback_http_response(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body).await;
+    let _ = socket.shutdown().await;
+}
+
+async fn spawn_loopback_kubo_server() -> (String, Arc<LoopbackKuboState>) {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("vincular servidor Kubo loopback");
+    let addr = listener.local_addr().expect("endereço loopback Kubo");
+    let state = Arc::new(LoopbackKuboState {
+        blobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        pinned: std::sync::Mutex::new(Vec::new()),
+        tamper_cat_bit: AtomicBool::new(false),
+    });
+
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let Some((_method, path, body)) = read_loopback_http_request(&mut socket).await
+                else {
+                    return;
+                };
+                if path.starts_with("/api/v0/add") {
+                    let Some(file_bytes) = extract_loopback_multipart_file(&body) else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"bad",
+                        )
+                        .await;
+                        return;
+                    };
+                    let digest_hex = hex::encode(Sha256::digest(&file_bytes));
+                    let cid = format!("bafkrei{}", &digest_hex[..32]);
+                    let size = file_bytes.len();
+                    st.blobs.lock().unwrap().insert(cid.clone(), file_bytes);
+                    let json = format!(r#"{{"Hash":"{cid}","Size":"{size}"}}"#);
+                    write_loopback_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        json.as_bytes(),
+                    )
+                    .await;
+                } else if path.starts_with("/api/v0/pin/add") {
+                    let Some(cid) = loopback_query_arg(&path, "arg") else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"arg",
+                        )
+                        .await;
+                        return;
+                    };
+                    st.pinned.lock().unwrap().push(cid.clone());
+                    let json = format!(r#"{{"Pins":["{cid}"]}}"#);
+                    write_loopback_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        json.as_bytes(),
+                    )
+                    .await;
+                } else if path.starts_with("/api/v0/cat") {
+                    let Some(cid) = loopback_query_arg(&path, "arg") else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"arg",
+                        )
+                        .await;
+                        return;
+                    };
+                    let maybe = st.blobs.lock().unwrap().get(&cid).cloned();
+                    match maybe {
+                        Some(mut bytes) => {
+                            if st.tamper_cat_bit.load(Ordering::SeqCst) && !bytes.is_empty() {
+                                bytes[0] ^= 0x01;
+                            }
+                            write_loopback_http_response(
+                                &mut socket,
+                                "200 OK",
+                                "application/octet-stream",
+                                &bytes,
+                            )
+                            .await;
+                        }
+                        None => {
+                            write_loopback_http_response(
+                                &mut socket,
+                                "404 Not Found",
+                                "text/plain",
+                                b"missing",
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    write_loopback_http_response(
+                        &mut socket,
+                        "404 Not Found",
+                        "text/plain",
+                        b"unknown",
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+/// Teste de consumidor obrigatório (`KuboIpfsClient` + verificação SHA-256 + `DealVerdict::Hold`):
+/// Se o acoplamento de `KuboIpfsClient` (pinning, verificação de digest SHA-256/BLAKE3-256 em
+/// `fetch_verified_ciphertext` ou `DealVerdict::Hold` explícito para consultas Filecoin) for
+/// removido do `ChunkStorage` do `omninode`, este teste falha imediatamente.
+#[tokio::test]
+async fn omninode_kubo_pin_and_digest_verification_rejects_corrupted_ciphertext() {
+    use omninode_service::storage::{IpfsPinningConfig, P4StorageMode};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+
+    let (kubo_url, kubo_state) = spawn_loopback_kubo_server().await;
+    let (dir, db_path) = unique_temp_db("kubo-pin-digest");
+
+    let key = [0x4Du8; XCHACHA20_KEY_BYTES];
+    let plaintext = b"payload-confidencial-p4-kubo-pinning-sha256-omninode";
+    let codec = XChaCha20Poly1305ChunkCodec;
+    let (envelope, ciphertext) = codec
+        .seal_chunk(&key, plaintext)
+        .expect("selagem XChaCha20-Poly1305 válida");
+    let expected_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+
+    // 1. Sem Kubo acoplado, operações de pinning/leitura IPFS falham fechadas.
+    let unconfigured = ChunkStorage::open_with_mode(&db_path, P4StorageMode::StrictAead)
+        .expect("abrir ChunkStorage P4 sem Kubo");
+    assert!(!unconfigured.has_ipfs_pinning());
+    assert!(matches!(
+        unconfigured
+            .pin_encrypted_chunk(&envelope, &ciphertext)
+            .await,
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+    assert!(matches!(
+        unconfigured
+            .fetch_verified_ciphertext(&envelope, &expected_sha256)
+            .await,
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+
+    // 2. Endpoint HTTP em claro sem allow_cleartext_loopback é rejeitado fail-closed.
+    let strict_cfg = IpfsPinningConfig::new(&kubo_url);
+    assert!(matches!(
+        unconfigured.clone().with_ipfs_pinning(&strict_cfg),
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+
+    // 3. Acoplamento Kubo válido em loopback: pinning + digest SHA-256 + leitura verificada.
+    let loopback_cfg = IpfsPinningConfig::new(&kubo_url).with_allow_cleartext_loopback(true);
+    let storage = unconfigured
+        .with_ipfs_pinning(&loopback_cfg)
+        .expect("acoplar KuboIpfsClient loopback ao ChunkStorage");
+    assert!(storage.has_ipfs_pinning());
+
+    let pin_result = storage
+        .pin_encrypted_chunk(&envelope, &ciphertext)
+        .await
+        .expect("pin_encrypted_chunk deve enviar e fixar ciphertext no Kubo loopback");
+    assert_eq!(pin_result.receipt.pin_status, PinStatus::Pinned);
+    assert!(!pin_result.receipt.cid.is_empty());
+    assert_eq!(pin_result.ciphertext_sha256, expected_sha256);
+    assert!(
+        kubo_state
+            .pinned
+            .lock()
+            .unwrap()
+            .contains(&pin_result.receipt.cid),
+        "servidor Kubo loopback deve registrar /api/v0/pin/add para o CID retornado"
+    );
+
+    let mut pinned_envelope = envelope.clone();
+    pinned_envelope.cid = pin_result.receipt.cid.clone();
+    pinned_envelope.pin_status = pin_result.receipt.pin_status.clone();
+
+    let fetched = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
+        .await
+        .expect("fetch_verified_ciphertext válido deve suceder");
+    assert_eq!(fetched, ciphertext);
+    let decrypted = codec
+        .open_chunk(&key, &pinned_envelope, &fetched)
+        .expect("ciphertext baixado do Kubo deve decifrar para o plaintext original");
+    assert_eq!(decrypted, plaintext);
+
+    // 4. Corrupção de 1 bit no ciphertext retornado pelo Kubo (/api/v0/cat) deve ser rejeitada.
+    kubo_state.tamper_cat_bit.store(true, Ordering::SeqCst);
+    let err_corrupted = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
+        .await
+        .expect_err("fetch_verified_ciphertext deve rejeitar ciphertext corrompido pelo Kubo");
+    assert!(
+        matches!(err_corrupted, ChunkStorageError::EncryptedChunkRejected(_)),
+        "esperado EncryptedChunkRejected para ciphertext corrompido, obtido: {err_corrupted:?}"
+    );
+
+    // 5. Divergência no digest SHA-256 esperado deve ser rejeitada fail-closed mesmo com BLAKE3 íntegro.
+    kubo_state.tamper_cat_bit.store(false, Ordering::SeqCst);
+    let mut wrong_sha256 = pin_result.ciphertext_sha256;
+    wrong_sha256[0] ^= 0xFF;
+    let err_sha256 = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &wrong_sha256)
+        .await
+        .expect_err("fetch_verified_ciphertext deve rejeitar divergência de digest SHA-256");
+    assert!(
+        matches!(err_sha256, ChunkStorageError::IpfsDigestMismatch { .. }),
+        "esperado IpfsDigestMismatch para digest SHA-256 divergente, obtido: {err_sha256:?}"
+    );
+
+    // 6. Consultas Filecoin retornam DealVerdict::Hold explícito até a fase 2.
+    let filecoin_query = FilecoinDealQuery {
+        deal_id: 77,
+        expected_piece_cid: "baga6ea4seaqexamplepiececid000000000000000000000000000000000"
+            .to_string(),
+        expected_piece_size: Some(2048),
+        expected_provider: None,
+        current_epoch: Some(200),
+        inclusion_proof: None,
+    };
+    assert_eq!(
+        storage.query_filecoin_deal_verdict(&pinned_envelope, &filecoin_query),
+        DealVerdict::Hold,
+        "consultas Filecoin devem retornar DealVerdict::Hold explícito até a fase 2"
+    );
+
+    // 7. Wiring em main.rs bloqueia fail-closed quando OMNINODE_IPFS_API_URL usa HTTP em claro
+    //    sem OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK=true.
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let output = std::process::Command::new(bin)
+        .arg("--allow-volatile-state")
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env_remove("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK")
+        .output()
+        .expect("executar omninode-service com OMNINODE_IPFS_API_URL em claro");
+    assert!(
+        !output.status.success(),
+        "omninode-service deve falhar fechado quando OMNINODE_IPFS_API_URL em claro não autoriza loopback"
+    );
+
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+mod p4_kubo_lotus_helpers {
+    use arkhe_p2p::p4_storage::{hash_merkle_pair, MerkleInclusionProof, MerkleSide, MerkleStep};
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    pub const SAMPLE_PIECE_CID: &str =
+        "baga6ea4seaqao7s73y24kcutaosvacpdjgfe5pw76ooefnyqw4ynr3d2y6x2mpq";
+
+    pub struct LoopbackKuboState {
+        pub blobs: Mutex<HashMap<String, Vec<u8>>>,
+        pub pinned: Mutex<Vec<String>>,
+        pub tamper_cat_bit: AtomicBool,
+        pub requests_received: AtomicUsize,
+    }
+
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+
+        let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let mut lines = header_str.lines();
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+
+        let mut content_length: usize = 0;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+
+        while buf.len() < header_end + content_length {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body = buf[header_end..header_end + content_length].to_vec();
+        Some((method, path, body))
+    }
+
+    fn extract_multipart_file(body: &[u8]) -> Option<Vec<u8>> {
+        let header_sep = body.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let rest = &body[header_sep + 4..];
+        let tail_pos = rest.windows(4).rposition(|w| w == b"\r\n--")?;
+        Some(rest[..tail_pos].to_vec())
+    }
+
+    fn query_arg(path: &str, key: &str) -> Option<String> {
+        let (_, query) = path.split_once('?')?;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == key {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    async fn write_http_response(
+        socket: &mut tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body).await;
+        let _ = socket.shutdown().await;
+    }
+
+    pub async fn spawn_loopback_kubo_server() -> (String, Arc<LoopbackKuboState>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback Kubo test server");
+        let addr = listener.local_addr().expect("local addr Kubo");
+        let state = Arc::new(LoopbackKuboState {
+            blobs: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(Vec::new()),
+            tamper_cat_bit: AtomicBool::new(false),
+            requests_received: AtomicUsize::new(0),
+        });
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let Some((_method, path, body)) = read_http_request(&mut socket).await else {
+                        return;
+                    };
+                    st.requests_received.fetch_add(1, Ordering::SeqCst);
+
+                    if path.starts_with("/api/v0/add") {
+                        let Some(file_bytes) = extract_multipart_file(&body) else {
+                            write_http_response(
+                                &mut socket,
+                                "400 Bad Request",
+                                "text/plain",
+                                b"bad",
+                            )
+                            .await;
+                            return;
+                        };
+                        use sha2::Digest as _;
+                        let digest = hex::encode(sha2::Sha256::digest(&file_bytes));
+                        let cid = format!("bafkrei{}", &digest[..32]);
+                        let size = file_bytes.len();
+                        st.blobs.lock().unwrap().insert(cid.clone(), file_bytes);
+                        let json = format!(r#"{{"Hash":"{cid}","Size":"{size}"}}"#);
+                        write_http_response(
+                            &mut socket,
+                            "200 OK",
+                            "application/json",
+                            json.as_bytes(),
+                        )
+                        .await;
+                    } else if path.starts_with("/api/v0/pin/add") {
+                        let Some(cid) = query_arg(&path, "arg") else {
+                            write_http_response(
+                                &mut socket,
+                                "400 Bad Request",
+                                "text/plain",
+                                b"arg",
+                            )
+                            .await;
+                            return;
+                        };
+                        st.pinned.lock().unwrap().push(cid.clone());
+                        let json = format!(r#"{{"Pins":["{cid}"]}}"#);
+                        write_http_response(
+                            &mut socket,
+                            "200 OK",
+                            "application/json",
+                            json.as_bytes(),
+                        )
+                        .await;
+                    } else if path.starts_with("/api/v0/cat") {
+                        let Some(cid) = query_arg(&path, "arg") else {
+                            write_http_response(
+                                &mut socket,
+                                "400 Bad Request",
+                                "text/plain",
+                                b"arg",
+                            )
+                            .await;
+                            return;
+                        };
+                        let maybe = st.blobs.lock().unwrap().get(&cid).cloned();
+                        match maybe {
+                            Some(mut bytes) => {
+                                if st.tamper_cat_bit.load(Ordering::SeqCst) && !bytes.is_empty() {
+                                    bytes[0] ^= 0x01;
+                                }
+                                write_http_response(
+                                    &mut socket,
+                                    "200 OK",
+                                    "application/octet-stream",
+                                    &bytes,
+                                )
+                                .await;
+                            }
+                            None => {
+                                write_http_response(
+                                    &mut socket,
+                                    "404 Not Found",
+                                    "text/plain",
+                                    b"missing",
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        write_http_response(&mut socket, "404 Not Found", "text/plain", b"unknown")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), state)
+    }
+
+    pub async fn spawn_loopback_lotus_rpc(response_json: Arc<Mutex<String>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback Lotus JSON-RPC test server");
+        let addr = listener.local_addr().expect("local addr Lotus");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = Arc::clone(&response_json);
+                tokio::spawn(async move {
+                    let Some((_method, _path, _req_body)) = read_http_request(&mut socket).await
+                    else {
+                        return;
+                    };
+                    let body = payload.lock().unwrap().clone();
+                    write_http_response(&mut socket, "200 OK", "application/json", body.as_bytes())
+                        .await;
+                });
+            }
+        });
+
+        format!("http://127.0.0.1:{}/rpc/v0", addr.port())
+    }
+
+    pub fn build_valid_merkle_proof(leaf_blake3: &str) -> MerkleInclusionProof {
+        let leaf: [u8; 32] = hex::decode(leaf_blake3).unwrap().try_into().unwrap();
+        let sibling_right = [0x5au8; 32];
+        let parent = hash_merkle_pair(&leaf, &sibling_right);
+        let sibling_left = [0xa5u8; 32];
+        let root = hash_merkle_pair(&sibling_left, &parent);
+
+        MerkleInclusionProof {
+            leaf_blake3: leaf_blake3.to_string(),
+            inclusion_root: hex::encode(root),
+            path: vec![
+                MerkleStep {
+                    sibling_hex: hex::encode(sibling_right),
+                    side: MerkleSide::Right,
+                },
+                MerkleStep {
+                    sibling_hex: hex::encode(sibling_left),
+                    side: MerkleSide::Left,
+                },
+            ],
+        }
+    }
+}
+
+/// Teste de consumidor obrigatório (Guardrail Mecânico #1):
+/// Valida o acoplamento real de `KuboIpfsClient` e `LotusFilecoinProofVerifier` (via
+/// `P4EncryptedStorageClient` de `integration/arkhe-p2p`) ao `omninode`:
+/// 1. `PutEncryptedChunk` fixa ciphertext cifrado em servidor HTTP Kubo local e `GetEncryptedChunk`
+///    recupera + valida digest `BLAKE3-256` diretamente do Kubo (falhando fechado em adulteração);
+/// 2. Verificação de deals Filecoin rejeita *fail-closed* com `DealVerdict::Hold` quando a prova
+///    está ausente ou Lotus não está configurado, rejeita deal punido (*slashed*, `SlashEpoch >= 0`),
+///    e aceita deal ativo selado com prova de inclusão Merkle válida (`DealVerdict::Verified`);
+/// 3. `/healthz` reporta honestamente o backend P4 ativo tanto em modo local quanto com Kubo/Lotus
+///    via variáveis `OMNINODE_IPFS_API_URL` e `OMNINODE_LOTUS_RPC_URL`.
+#[tokio::test]
+async fn omninode_pins_encrypted_chunk_to_kubo_and_verifies_lotus_deal_fail_closed() {
+    use omninode_service::health::{
+        spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor,
+    };
+    use omninode_service::p4_distributed::KuboLotusP4Backend;
+    use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+    use omninode_service::storage::{P4DistributedConfig, P4StorageMode};
+    use std::process::{Command, Stdio};
+    use std::sync::{atomic::Ordering, Mutex};
+
+    let (kubo_url, kubo_state) = p4_kubo_lotus_helpers::spawn_loopback_kubo_server().await;
+
+    let active_deal_json = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {{
+                "Proposal": {{
+                    "PieceCID": {{ "/": "{}" }},
+                    "PieceSize": 4096,
+                    "VerifiedDeal": true,
+                    "Client": "f1arkheclient001",
+                    "Provider": "f01234",
+                    "EndEpoch": 500000
+                }},
+                "State": {{
+                    "SectorStartEpoch": 1200,
+                    "SlashEpoch": -1
+                }}
+            }}
+        }}"#,
+        p4_kubo_lotus_helpers::SAMPLE_PIECE_CID
+    );
+    let slashed_deal_json = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {{
+                "Proposal": {{
+                    "PieceCID": {{ "/": "{}" }},
+                    "PieceSize": 4096,
+                    "VerifiedDeal": true,
+                    "Client": "f1arkheclient001",
+                    "Provider": "f01234",
+                    "EndEpoch": 500000
+                }},
+                "State": {{
+                    "SectorStartEpoch": 1200,
+                    "SlashEpoch": 2500
+                }}
+            }}
+        }}"#,
+        p4_kubo_lotus_helpers::SAMPLE_PIECE_CID
+    );
+    let unsealed_deal_json = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {{
+                "Proposal": {{
+                    "PieceCID": {{ "/": "{}" }},
+                    "PieceSize": 4096,
+                    "VerifiedDeal": false,
+                    "Client": "f1arkheclient001",
+                    "Provider": "f01234",
+                    "EndEpoch": 500000
+                }},
+                "State": {{
+                    "SectorStartEpoch": -1,
+                    "SlashEpoch": -1
+                }}
+            }}
+        }}"#,
+        p4_kubo_lotus_helpers::SAMPLE_PIECE_CID
+    );
+
+    let lotus_response = Arc::new(Mutex::new(active_deal_json.clone()));
+    let lotus_url =
+        p4_kubo_lotus_helpers::spawn_loopback_lotus_rpc(Arc::clone(&lotus_response)).await;
+
+    // 1. Configuração inválida (Lotus sem Kubo) e HTTP em loopback sem opt-in devem falhar fechadas.
+    let invalid_lotus_only = P4DistributedConfig {
+        ipfs_api_url: None,
+        lotus_rpc_url: Some(lotus_url.clone()),
+        ..P4DistributedConfig::default()
+    };
+    assert!(
+        KuboLotusP4Backend::from_config(&invalid_lotus_only).is_err(),
+        "Lotus sem Kubo deve falhar fechado"
+    );
+    let blocked_cleartext = P4DistributedConfig {
+        ipfs_api_url: Some(kubo_url.clone()),
+        lotus_rpc_url: Some(lotus_url.clone()),
+        allow_cleartext_loopback: false,
+        ..P4DistributedConfig::default()
+    };
+    assert!(
+        KuboLotusP4Backend::from_config(&blocked_cleartext).is_err(),
+        "HTTP em loopback sem allow_cleartext_loopback deve ser bloqueado pela EndpointPolicy"
+    );
+
+    // 2. Configura OmniNodeServer com Kubo + Lotus reais em loopback.
+    let distributed_cfg = P4DistributedConfig {
+        ipfs_api_url: Some(kubo_url.clone()),
+        lotus_rpc_url: Some(lotus_url.clone()),
+        lotus_bearer_token: None,
+        allow_cleartext_loopback: true,
+        ..P4DistributedConfig::default()
+    };
+    let backend = KuboLotusP4Backend::from_config(&distributed_cfg)
+        .expect("construir KuboLotusP4Backend válido")
+        .expect("backend distribuído deve estar ativo");
+
+    let (dir, db_path) = unique_temp_db("kubo-lotus-distributed");
+    let storage = ChunkStorage::open_with_mode(&db_path, P4StorageMode::StrictAead)
+        .expect("abrir armazenamento SQLite WAL P4 estrito");
+    let server = OmniNodeServer::new(
+        storage,
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        libp2p_identity::Keypair::generate_ed25519(),
+        Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+    )
+    .with_distributed_p4_backend(Arc::new(backend));
+
+    // 3. PutEncryptedChunk rejeita plaintext antes de tocar no servidor Kubo.
+    let plaintext = b"payload-confidencial-p4-kubo-lotus-omninode";
+    let local_cid = CidV1::from_bytes(plaintext).to_string_repr();
+    let key = [0x4Bu8; XCHACHA20_KEY_BYTES];
+    let (valid_env, valid_ct) =
+        seal_encrypted_payload(&key, plaintext).expect("selar payload XChaCha20-Poly1305");
+
+    let forged_plain_env = EncryptedStorageEnvelope {
+        version: ENVELOPE_VERSION,
+        aead_alg: "none".to_string(),
+        nonce: valid_env.nonce.clone(),
+        ciphertext_blake3: valid_env.plaintext_blake3.clone(),
+        plaintext_blake3: valid_env.plaintext_blake3.clone(),
+        cid: String::new(),
+        pin_status: PinStatus::Unpinned,
+        filecoin_deal_proof: None,
+    };
+    let forged_resp = server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: local_cid.clone(),
+            envelope: forged_plain_env,
+            ciphertext: plaintext.to_vec(),
+        })
+        .await;
+    assert!(
+        matches!(forged_resp, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+        "PutEncryptedChunk deve rejeitar texto claro antes de enviar ao Kubo, obtido: {forged_resp:?}"
+    );
+    assert_eq!(
+        kubo_state.requests_received.load(Ordering::SeqCst),
+        0,
+        "nenhuma requisição HTTP pode alcançar o Kubo quando o envelope é inválido"
+    );
+
+    // 4. PutEncryptedChunk válido faz upload + pinning real no Kubo HTTP local.
+    let put_resp = server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: local_cid.clone(),
+            envelope: valid_env.clone(),
+            ciphertext: valid_ct.clone(),
+        })
+        .await;
+    let pinned_cid = match put_resp {
+        OmniNodeResponse::EncryptedChunkStored {
+            cid,
+            ciphertext_blake3,
+        } => {
+            assert_eq!(ciphertext_blake3, valid_env.ciphertext_blake3);
+            assert!(
+                cid.starts_with("bafkrei"),
+                "CID retornado deve ser o CID pinado no Kubo, obtido: {cid}"
+            );
+            cid
+        }
+        other => panic!("esperado EncryptedChunkStored após pinning no Kubo, obtido: {other:?}"),
+    };
+    assert_eq!(
+        kubo_state.pinned.lock().unwrap().as_slice(),
+        std::slice::from_ref(&pinned_cid),
+        "Kubo deve ter confirmado /api/v0/pin/add para o ciphertext"
+    );
+    let stored_in_kubo = kubo_state
+        .blobs
+        .lock()
+        .unwrap()
+        .get(&pinned_cid)
+        .cloned()
+        .expect("ciphertext deve estar armazenado no Kubo");
+    assert_eq!(stored_in_kubo, valid_ct);
+    assert_ne!(stored_in_kubo, plaintext);
+
+    // 5. GetEncryptedChunk busca do Kubo via /api/v0/cat e valida BLAKE3-256.
+    let get_resp = server
+        .handle_request(OmniNodeRequest::GetEncryptedChunk {
+            cid: pinned_cid.clone(),
+        })
+        .await;
+    match get_resp {
+        OmniNodeResponse::EncryptedChunk {
+            cid,
+            envelope,
+            ciphertext,
+        } => {
+            assert_eq!(cid, pinned_cid);
+            assert_eq!(envelope.cid, pinned_cid);
+            assert_eq!(envelope.pin_status, PinStatus::Pinned);
+            assert_eq!(ciphertext, valid_ct);
+            let decrypted = XChaCha20Poly1305ChunkCodec
+                .open_chunk(&key, &envelope, &ciphertext)
+                .expect("decifrar payload recuperado via Kubo");
+            assert_eq!(decrypted, plaintext);
+        }
+        other => panic!("esperado EncryptedChunk via Kubo, obtido: {other:?}"),
+    }
+
+    // 6. Corrupção de 1 bit no /api/v0/cat do Kubo deve falhar fechado na leitura.
+    kubo_state.tamper_cat_bit.store(true, Ordering::SeqCst);
+    let tampered_get = server
+        .handle_request(OmniNodeRequest::GetEncryptedChunk {
+            cid: pinned_cid.clone(),
+        })
+        .await;
+    assert!(
+        matches!(tampered_get, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+        "GetEncryptedChunk deve rejeitar ciphertext adulterado retornado pelo Kubo, obtido: {tampered_get:?}"
+    );
+    kubo_state.tamper_cat_bit.store(false, Ordering::SeqCst);
+
+    // 7. Verificação Filecoin fail-closed:
+    // 7a. Prova de inclusão Merkle ausente -> DealVerdict::Hold.
+    let query_missing_proof = FilecoinDealQuery {
+        deal_id: 777,
+        expected_piece_cid: p4_kubo_lotus_helpers::SAMPLE_PIECE_CID.to_string(),
+        expected_piece_size: Some(4096),
+        expected_provider: Some("f01234".to_string()),
+        current_epoch: Some(5000),
+        inclusion_proof: None,
+    };
+    let err_missing_proof = server
+        .verify_filecoin_deal(&pinned_cid, &query_missing_proof)
+        .await
+        .expect_err("prova Merkle ausente deve falhar fechado com DealVerdict::Hold");
+    assert!(
+        matches!(
+            err_missing_proof,
+            P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                ..
+            }
+        ),
+        "esperado DealVerdict::Hold para prova ausente, obtido: {err_missing_proof:?}"
+    );
+
+    let merkle_proof =
+        p4_kubo_lotus_helpers::build_valid_merkle_proof(&valid_env.ciphertext_blake3);
+    let valid_query = FilecoinDealQuery {
+        deal_id: 777,
+        expected_piece_cid: p4_kubo_lotus_helpers::SAMPLE_PIECE_CID.to_string(),
+        expected_piece_size: Some(4096),
+        expected_provider: Some("f01234".to_string()),
+        current_epoch: Some(5000),
+        inclusion_proof: Some(merkle_proof),
+    };
+
+    // 7b. Deal ainda não selado (SectorStartEpoch <= 0) -> DealVerdict::Hold.
+    *lotus_response.lock().unwrap() = unsealed_deal_json;
+    let err_unsealed = server
+        .verify_filecoin_deal(&pinned_cid, &valid_query)
+        .await
+        .expect_err("deal não selado deve falhar fechado com DealVerdict::Hold");
+    assert!(
+        matches!(
+            err_unsealed,
+            P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                ..
+            }
+        ),
+        "esperado DealVerdict::Hold para deal não selado, obtido: {err_unsealed:?}"
+    );
+
+    // 7c. Deal punido (SlashEpoch >= 0) -> rejeição fail-closed (DealVerdict::Reject).
+    *lotus_response.lock().unwrap() = slashed_deal_json;
+    let err_slashed = server
+        .verify_filecoin_deal(&pinned_cid, &valid_query)
+        .await
+        .expect_err("deal slashed deve ser rejeitado fail-closed");
+    assert!(
+        matches!(
+            err_slashed,
+            P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Reject,
+                ..
+            }
+        ),
+        "esperado DealVerdict::Reject para deal slashed, obtido: {err_slashed:?}"
+    );
+    let rpc_slashed = server
+        .handle_request(OmniNodeRequest::VerifyFilecoinDeal {
+            cid: pinned_cid.clone(),
+            query: valid_query.clone(),
+        })
+        .await;
+    assert!(
+        matches!(rpc_slashed, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+        "RPC VerifyFilecoinDeal deve rejeitar deal slashed fail-closed, obtido: {rpc_slashed:?}"
+    );
+
+    // 7d. Deal ativo e selado com prova Merkle válida -> DealVerdict::Verified + persistido no envelope.
+    *lotus_response.lock().unwrap() = active_deal_json;
+    let rpc_verified = server
+        .handle_request(OmniNodeRequest::VerifyFilecoinDeal {
+            cid: pinned_cid.clone(),
+            query: valid_query.clone(),
+        })
+        .await;
+    match rpc_verified {
+        OmniNodeResponse::FilecoinDealVerified { cid, proof } => {
+            assert_eq!(cid, pinned_cid);
+            assert_eq!(proof.verdict, DealVerdict::Verified);
+            assert_eq!(proof.deal_id, 777);
+            assert_eq!(proof.piece_cid, p4_kubo_lotus_helpers::SAMPLE_PIECE_CID);
+        }
+        other => panic!("esperado FilecoinDealVerified, obtido: {other:?}"),
+    }
+
+    let get_after_deal = server
+        .handle_request(OmniNodeRequest::GetEncryptedChunk {
+            cid: pinned_cid.clone(),
+        })
+        .await;
+    match get_after_deal {
+        OmniNodeResponse::EncryptedChunk { envelope, .. } => {
+            let deal_proof = envelope
+                .filecoin_deal_proof
+                .expect("envelope recuperado deve conter prova Filecoin verificada");
+            assert_eq!(deal_proof.verdict, DealVerdict::Verified);
+            assert_eq!(deal_proof.deal_id, 777);
+        }
+        other => panic!("esperado EncryptedChunk com prova Filecoin, obtido: {other:?}"),
+    }
+
+    // 7e. Backend Kubo-only (sem Lotus) retorna DealVerdict::Hold fail-closed na verificação Filecoin.
+    let kubo_only_cfg = P4DistributedConfig {
+        ipfs_api_url: Some(kubo_url.clone()),
+        lotus_rpc_url: None,
+        lotus_bearer_token: None,
+        allow_cleartext_loopback: true,
+        ..P4DistributedConfig::default()
+    };
+    let kubo_only_backend = KuboLotusP4Backend::from_config(&kubo_only_cfg)
+        .expect("construir backend Kubo-only")
+        .expect("backend Kubo-only ativo");
+    let kubo_only_server = OmniNodeServer::new(
+        ChunkStorage::in_memory_with_mode(P4StorageMode::StrictAead).expect("mem storage"),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        libp2p_identity::Keypair::generate_ed25519(),
+        Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+    )
+    .with_distributed_p4_backend(Arc::new(kubo_only_backend));
+
+    let _ = kubo_only_server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: local_cid.clone(),
+            envelope: valid_env,
+            ciphertext: valid_ct,
+        })
+        .await;
+    let err_no_lotus = kubo_only_server
+        .verify_filecoin_deal(&local_cid, &valid_query)
+        .await
+        .expect_err("Kubo-only sem Lotus deve falhar fechado com DealVerdict::Hold");
+    assert!(
+        matches!(
+            err_no_lotus,
+            P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                ..
+            }
+        ),
+        "esperado DealVerdict::Hold sem Lotus, obtido: {err_no_lotus:?}"
+    );
+
+    // 8. Status honesto em /healthz para Kubo+Lotus, Kubo-only e binário real omninode-service.
+    let monitor_full = OmniNodeHealthMonitor::new(&server);
+    let (health_addr_full, health_handle_full) =
+        spawn_loopback_health_server_for_monitor("127.0.0.1:0".parse().unwrap(), &monitor_full)
+            .await
+            .expect("spawn healthz Kubo+Lotus");
+    let (status_full, body_full) = http_get_json(health_addr_full, "/healthz")
+        .await
+        .expect("GET /healthz Kubo+Lotus");
+    assert_eq!(status_full, 200);
+    assert_eq!(body_full["p4_strict_aead"], true);
+    assert_eq!(body_full["p4_storage_backend"], "kubo_ipfs_lotus_filecoin");
+    assert_eq!(body_full["p4_ipfs_kubo_configured"], true);
+    assert_eq!(body_full["p4_filecoin_lotus_configured"], true);
+    health_handle_full.abort();
+
+    let monitor_kubo = OmniNodeHealthMonitor::new(&kubo_only_server);
+    let snap_kubo = monitor_kubo.health_snapshot();
+    assert_eq!(snap_kubo.p4_storage_backend, "kubo_ipfs");
+    assert!(snap_kubo.p4_ipfs_kubo_configured);
+    assert!(!snap_kubo.p4_filecoin_lotus_configured);
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let daemon_health_addr = reserve_loopback_addr();
+    let (daemon_dir, _) = unique_temp_db("daemon-kubo-lotus-healthz");
+    std::fs::create_dir_all(&daemon_dir).expect("criar dir temporário daemon");
+    let mut child = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            daemon_dir.join("omninode-identity.key"),
+        )
+        .env("OMNINODE_HEALTH_ADDR", daemon_health_addr.to_string())
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_LOTUS_RPC_URL", &lotus_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode-service com OMNINODE_IPFS_API_URL e OMNINODE_LOTUS_RPC_URL");
+
+    wait_for_readyz(daemon_health_addr, std::time::Duration::from_secs(10)).await;
+    let (daemon_status, daemon_body) = http_get_json(daemon_health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz do daemon com Kubo+Lotus");
+    assert_eq!(daemon_status, 200);
+    assert_eq!(daemon_body["p4_strict_aead"], true);
+    assert_eq!(
+        daemon_body["p4_storage_backend"],
+        "kubo_ipfs_lotus_filecoin"
+    );
+    assert_eq!(daemon_body["p4_ipfs_kubo_configured"], true);
+    assert_eq!(daemon_body["p4_filecoin_lotus_configured"], true);
+    terminate_child(&mut child);
+
+    // Daemon com OMNINODE_LOTUS_RPC_URL sem OMNINODE_IPFS_API_URL deve recusar inicialização (fail-closed).
+    let bad_status = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            daemon_dir.join("bad-identity.key"),
+        )
+        .env("OMNINODE_LOTUS_RPC_URL", &lotus_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar omninode-service com Lotus sem Kubo");
+    assert!(
+        !bad_status.success(),
+        "omninode-service deve falhar fechado quando OMNINODE_LOTUS_RPC_URL está definido sem OMNINODE_IPFS_API_URL"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&daemon_dir);
+}

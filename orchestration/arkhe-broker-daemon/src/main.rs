@@ -13,7 +13,7 @@ use arkhe_barrier::container::OsPreemptionDriver;
 use arkhe_broker_daemon::{
     ap2_payment::{Ap2PaymentExecutor, UnifiedBrokerProvider},
     config::BrokerDaemonConfig,
-    daemon::{BrokerDaemon, ProcessOutcome},
+    daemon::{BrokerDaemon, ProcessOutcome, WardenZombieSweepWorker},
     kill_switch::{send_unix_command, KillSwitchCommand, KillSwitchController},
     kms::{BrokerReceiptSigner, KmsSignerConfig},
     providers::ProviderAdapterRegistry,
@@ -254,7 +254,7 @@ async fn run() -> Result<(), String> {
     config.verify_sealed_qualification()?;
     let isolation_attestation =
         config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
-    let _ = config.require_warden_client()?;
+    let warden_client = config.require_warden_client()?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Connect to PostgreSQL under the restricted arkhe_broker_execute role so the
@@ -366,9 +366,16 @@ async fn run() -> Result<(), String> {
 
     let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
-        shutdown_rx,
+        shutdown_rx.clone(),
     );
     supervisor.track("reconcile_task", reconcile_task);
+
+    let zombie_sweep_worker = Arc::new(WardenZombieSweepWorker::new(
+        warden_client,
+        config.warden_zombie_sweep_interval(),
+    ));
+    let zombie_sweep_task = zombie_sweep_worker.spawn_loop(shutdown_rx);
+    supervisor.track("warden_zombie_sweep_task", zombie_sweep_task);
 
     // 6. Run broker dispatch loop bound to UnifiedBrokerProvider & KMS signer.
     let daemon = BrokerDaemon::new_with_signer(

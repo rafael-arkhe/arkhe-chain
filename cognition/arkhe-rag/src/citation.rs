@@ -55,27 +55,59 @@ pub struct NliScore {
     pub entailment: f64,
 }
 
+/// Limiar probabilístico validado no intervalo fechado `[0.0, 1.0]`.
+///
+/// Rejeita `NaN`, `±Inf` e valores fora de `[0.0, 1.0]` na construção,
+/// eliminando comparações *fail-open* como `score < f64::NAN`.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct UnitThreshold(f64);
+
+impl UnitThreshold {
+    /// Constrói um limiar validado garantindo finitude e intervalo `[0.0, 1.0]`.
+    pub fn try_new(value: f64) -> Result<Self, CitationError> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(CitationError::InvalidThreshold { value });
+        }
+        Ok(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Retorna o valor `f64` garantidamente finito no intervalo `[0.0, 1.0]`.
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Construtor interno `const` para constantes pré-validadas em `[0.0, 1.0]`.
+    pub(crate) const fn from_valid_const(value: f64) -> Self {
+        Self(value)
+    }
+}
+
 impl NliScore {
-    /// Basis-point integer encoding `(contradiction_bps, neutral_bps, entailment_bps)`
-    /// summing to 10_000 for deterministic integer-only JSON/CBOR reports.
-    ///
-    /// Falha fechado com `(10_000, 0, 0)` caso qualquer componente seja não-finito
-    /// (`NaN`, `±Inf`) ou fora de `[0.0, 1.0]`.
-    pub fn to_bps(&self) -> (u32, u32, u32) {
-        if !self.contradiction.is_finite()
-            || !self.neutral.is_finite()
-            || !self.entailment.is_finite()
-            || !(0.0..=1.0).contains(&self.contradiction)
-            || !(0.0..=1.0).contains(&self.neutral)
-            || !(0.0..=1.0).contains(&self.entailment)
-        {
-            return (10_000, 0, 0);
+    /// Converte as probabilidades NLI para basis points `(contradiction_bps, neutral_bps, entailment_bps)`
+    /// somando `10_000`, rejeitando `NaN`, `±Inf` ou valores fora de `[0.0, 1.0]`.
+    pub fn try_to_bps(&self) -> Result<(u32, u32, u32), CitationError> {
+        let valid = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        if !valid(self.contradiction) || !valid(self.neutral) || !valid(self.entailment) {
+            return Err(CitationError::InvalidNliScore {
+                contradiction: self.contradiction,
+                neutral: self.neutral,
+                entailment: self.entailment,
+            });
         }
         let c_min = ((self.contradiction * 10_000.0).round() as u32).min(10_000);
         let n = ((self.neutral * 10_000.0).round() as u32).min(10_000 - c_min);
         let e = ((self.entailment * 10_000.0).round() as u32).min(10_000 - c_min - n);
         let c = 10_000 - n - e;
-        (c, n, e)
+        Ok((c, n, e))
+    }
+
+    /// Basis-point integer encoding `(contradiction_bps, neutral_bps, entailment_bps)`
+    /// summing to 10_000 for deterministic integer-only JSON/CBOR reports.
+    ///
+    /// Em modo *fail-closed*, retorna `(10_000, 0, 0)` (100% contradição) caso qualquer
+    /// componente seja `NaN`, `±Inf` ou esteja fora de `[0.0, 1.0]`.
+    pub fn to_bps(&self) -> (u32, u32, u32) {
+        self.try_to_bps().unwrap_or((10_000, 0, 0))
     }
 }
 
@@ -129,6 +161,16 @@ pub enum CitationError {
     SuspiciousUnicodeObfuscation {
         codepoint: u32,
     },
+    /// Limiar probabilístico inválido (`NaN`, `±Inf` ou fora de `[0.0, 1.0]`).
+    InvalidThreshold {
+        value: f64,
+    },
+    /// Pontuação NLI inválida (`NaN`, `±Inf` ou componente fora de `[0.0, 1.0]`).
+    InvalidNliScore {
+        contradiction: f64,
+        neutral: f64,
+        entailment: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,14 +207,28 @@ pub trait CitationVerifier: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct OverlapVerifier {
-    pub min_keyword_overlap: f64,
+    min_keyword_overlap: UnitThreshold,
 }
 
 impl Default for OverlapVerifier {
     fn default() -> Self {
         Self {
-            min_keyword_overlap: 0.5,
+            min_keyword_overlap: UnitThreshold::from_valid_const(0.5),
         }
+    }
+}
+
+impl OverlapVerifier {
+    /// Constrói um `OverlapVerifier` com limiar mínimo validado em `[0.0, 1.0]`.
+    pub fn with_min_overlap(min_keyword_overlap: f64) -> Result<Self, CitationError> {
+        Ok(Self {
+            min_keyword_overlap: UnitThreshold::try_new(min_keyword_overlap)?,
+        })
+    }
+
+    /// Retorna o limiar mínimo de sobreposição de palavras-chave validado.
+    pub const fn min_keyword_overlap(&self) -> UnitThreshold {
+        self.min_keyword_overlap
     }
 }
 
@@ -599,14 +655,6 @@ impl OverlapVerifier {
         chunk: &Evidence<'_>,
         chunk_cache: &mut Option<AnalyzedText>,
     ) -> Result<(), CitationError> {
-        if !self.min_keyword_overlap.is_finite() || !(0.0..=1.0).contains(&self.min_keyword_overlap)
-        {
-            return Err(CitationError::InsufficientSupport {
-                claim: claim.text.to_string(),
-                score: 0.0,
-            });
-        }
-
         // 2. Entity exactness — case-sensitive, no normalization.
         for entity in &claim_analyzed.entities {
             if !chunk.text.contains(&entity.text) {
@@ -634,10 +682,7 @@ impl OverlapVerifier {
 
         // 4. Keyword overlap for generic claims.
         let score = keyword_overlap_from_analyzed(claim_analyzed, chunk_analyzed);
-        if !matches!(
-            score.partial_cmp(&self.min_keyword_overlap),
-            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        ) {
+        if !score.is_finite() || score < self.min_keyword_overlap.get() {
             return Err(CitationError::InsufficientSupport {
                 claim: claim.text.to_string(),
                 score: if score.is_finite() { score } else { 0.0 },
@@ -649,16 +694,6 @@ impl OverlapVerifier {
 
 impl CitationVerifier for OverlapVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
-        if !self.min_keyword_overlap.is_finite() || !(0.0..=1.0).contains(&self.min_keyword_overlap)
-        {
-            return Err(CitationError::InsufficientSupport {
-                claim: claims
-                    .first()
-                    .map(|c| c.text.to_string())
-                    .unwrap_or_default(),
-                score: 0.0,
-            });
-        }
         if claims.is_empty() {
             return Err(CitationError::InsufficientSupport {
                 claim: String::new(),

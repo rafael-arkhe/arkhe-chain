@@ -804,6 +804,79 @@ impl SignedHostTelemetryBundle {
     }
 }
 
+/// Rótulo epistêmico fechado (`τ`) não auto-autorizante aceito na fronteira `POST /v1/work`.
+///
+/// Rótulos auto-autorizantes como `CONFIRMADO`, `VERIFIED`, `COMPLETED`, `AUTORIZADO` ou
+/// `APROVADO` são estruturalmente inexistentes neste enum e falham fechado na desserialização.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TauEpistemicLabel {
+    #[serde(rename = "REPORTADO")]
+    Reportado,
+    #[serde(rename = "DERIVADO")]
+    Derivado,
+    #[serde(rename = "HIPÓTESE")]
+    Hipotese,
+    #[serde(rename = "INCONCLUSIVO")]
+    Inconclusivo,
+    #[serde(rename = "NÃO ENCONTRADO")]
+    NaoEncontrado,
+}
+
+impl TauEpistemicLabel {
+    /// Lista fechada dos rótulos canônicos não auto-autorizantes aceitos em `POST /v1/work`.
+    pub const ALLOWED_SUBMISSION_LABELS: [&'static str; 5] = [
+        "REPORTADO",
+        "DERIVADO",
+        "HIPÓTESE",
+        "INCONCLUSIVO",
+        "NÃO ENCONTRADO",
+    ];
+
+    /// Retorna a representação textual canônica em NFC do rótulo `τ`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reportado => "REPORTADO",
+            Self::Derivado => "DERIVADO",
+            Self::Hipotese => "HIPÓTESE",
+            Self::Inconclusivo => "INCONCLUSIVO",
+            Self::NaoEncontrado => "NÃO ENCONTRADO",
+        }
+    }
+
+    /// Confirma que o rótulo nunca concede auto-autorização nem atesta verificação independente.
+    #[must_use]
+    pub const fn is_non_self_authorizing(self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Display for TauEpistemicLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Valida em modo fail-closed o identificador lexical P9 (`adapter_manifest_id`).
+///
+/// Aceita apenas identificadores ASCII canônicos de 1 a 128 bytes compostos por
+/// `[A-Za-z0-9._:-]`, sem espaços nas extremidades e sem sequências de travessia (`..`).
+pub fn validate_adapter_manifest_id(manifest_id: &str) -> Result<(), RuntimeClientError> {
+    if manifest_id.is_empty()
+        || manifest_id.trim() != manifest_id
+        || manifest_id.len() > 128
+        || manifest_id.contains("..")
+        || manifest_id
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
+    {
+        return Err(RuntimeClientError::InvalidAdapterManifestId(format!(
+            "esperado identificador ASCII canônico sem espaços ou travessia (1..=128 bytes): `{manifest_id}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Contrato canônico aceito por `POST /v1/work` no `arkhe-runtime`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -819,6 +892,10 @@ pub struct ProposedWork {
     pub review_decision: Option<ReviewDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tau_epistemic_label: Option<TauEpistemicLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_manifest_id: Option<String>,
 }
 
 impl ProposedWork {
@@ -881,7 +958,27 @@ impl ProposedWork {
             telemetry_attestation: None,
             review_decision: None,
             human_review: None,
+            tau_epistemic_label: None,
+            adapter_manifest_id: None,
         }
+    }
+
+    /// Anexa um rótulo epistêmico `τ` não auto-autorizante à submissão `POST /v1/work`.
+    #[must_use]
+    pub const fn with_tau_epistemic_label(mut self, label: TauEpistemicLabel) -> Self {
+        self.tau_epistemic_label = Some(label);
+        self
+    }
+
+    /// Anexa um `adapter_manifest_id` validado sob contrato P9 à submissão `POST /v1/work`.
+    pub fn with_adapter_manifest_id(
+        mut self,
+        manifest_id: impl Into<String>,
+    ) -> Result<Self, RuntimeClientError> {
+        let id = manifest_id.into();
+        validate_adapter_manifest_id(&id)?;
+        self.adapter_manifest_id = Some(id);
+        Ok(self)
     }
 
     /// Anexa uma atestação de telemetria assinada pelo host vinculada a `self.intent.digest()`.
@@ -1366,6 +1463,8 @@ pub enum RuntimeClientError {
     InvalidDigest(String),
     #[error("tipo de objeto canônico inválido (esperado um dos 5 tipos CamelCase): {0}")]
     InvalidObjectKind(String),
+    #[error("adapter_manifest_id inválido: {0}")]
+    InvalidAdapterManifestId(String),
     #[error("erro de configuração de credencial do arkhe-runtime: {0}")]
     CredentialError(String),
     #[error("autenticação rejeitada pelo arkhe-runtime: {0}")]
@@ -3646,5 +3745,51 @@ mod tests {
         assert_eq!(ex_ts.as_deref(), Some(expected_tracestate));
 
         server.abort();
+    }
+
+    #[test]
+    fn proposed_work_serializes_tau_label_and_adapter_manifest_id_and_rejects_self_authorizing() {
+        let work = ProposedWork::from_prompt("mcp-actor", "analisar", "text_generation", None, 42)
+            .with_tau_epistemic_label(TauEpistemicLabel::Hipotese)
+            .with_adapter_manifest_id("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
+            .expect("adapter_manifest_id canônico deve ser aceito");
+
+        let serialized = serde_json::to_value(&work).expect("serialização de ProposedWork");
+        assert_eq!(serialized["tau_epistemic_label"], "HIPÓTESE");
+        assert_eq!(
+            serialized["adapter_manifest_id"],
+            "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"
+        );
+
+        let roundtrip: ProposedWork =
+            serde_json::from_value(serialized).expect("desserialização de ProposedWork");
+        assert_eq!(
+            roundtrip.tau_epistemic_label,
+            Some(TauEpistemicLabel::Hipotese)
+        );
+        assert_eq!(
+            roundtrip.adapter_manifest_id.as_deref(),
+            Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
+        );
+
+        for forbidden in [
+            "CONFIRMADO",
+            "CONFIRMED",
+            "VERIFIED",
+            "COMPLETED",
+            "AUTORIZADO",
+            "APROVADO",
+        ] {
+            let err = serde_json::from_value::<TauEpistemicLabel>(serde_json::json!(forbidden))
+                .expect_err("rótulo auto-autorizante deve falhar fechado");
+            assert!(!err.to_string().is_empty());
+        }
+
+        for invalid_id in ["", "   ", "../escape", "id com espaco"] {
+            assert!(
+                validate_adapter_manifest_id(invalid_id).is_err(),
+                "adapter_manifest_id inválido `{invalid_id}` deve ser rejeitado"
+            );
+        }
     }
 }
