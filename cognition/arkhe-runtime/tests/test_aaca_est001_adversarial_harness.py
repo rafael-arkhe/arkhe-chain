@@ -203,16 +203,33 @@ def test_full_18_adv_harness_emits_canonical_ev14_receipt() -> None:
     assert receipt.schema_version == EV14_SCHEMA_VERSION == "aaca-est-001.ev14.v1"
     assert len(receipt.results) == 18
     assert tuple(item.adv_id for item in receipt.results) == REQUIRED_ADV_TEST_IDS
-    assert receipt.passed_count == 18
-    assert receipt.failed_count == 0
-    assert receipt.indeterminate_count == 0
-    assert receipt.not_run_count == 0
-    assert receipt.established_eligible is True
-    assert evaluate_established_ev14_eligibility(receipt) is True
+    if __debug__:
+        assert receipt.passed_count == 18
+        assert receipt.failed_count == 0
+        assert receipt.indeterminate_count == 0
+        assert receipt.not_run_count == 0
+        assert receipt.established_eligible is True
+        assert evaluate_established_ev14_eligibility(receipt) is True
 
-    ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
-    assert ok is True
-    assert reasons == ()
+        ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
+        assert ok is True
+        assert reasons == ()
+    else:
+        assert receipt.passed_count == 11
+        assert receipt.failed_count == 7
+        assert receipt.indeterminate_count == 0
+        assert receipt.not_run_count == 0
+        assert receipt.established_eligible is False
+        assert evaluate_established_ev14_eligibility(receipt) is False
+        for item in receipt.results:
+            if ADV_CATALOG[item.adv_id].is_existing_suite_adapter:
+                assert item.verdict == AdvVerdict.FAIL
+                assert item.failure_mode == "python_optimize_flag_disables_suite_asserts"
+            else:
+                assert item.verdict == AdvVerdict.PASS
+        ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
+        assert ok is False
+        assert reasons
 
     # Reprodutibilidade determinística do digest SHA-256 sobre payload JCS
     assert receipt.sha256_digest == sha256_jcs_canonical(receipt.canonical_payload())
@@ -483,7 +500,7 @@ def test_probe_exception_or_missing_suite_never_produces_silent_pass(tmp_path: P
     assert res_14 is not None and res_14.verdict == AdvVerdict.NOT_RUN
     assert res_14.failure_mode == "runner_not_registered"
 
-    # 2. Suíte ausente em disco -> INDETERMINATE explícito
+    # 2. Suíte ausente em disco -> INDETERMINATE explícito (ou FAIL fail-closed sob python -O)
     missing_adapter = ExistingSuiteAdvAdapter(
         adv_id=AdvTestId.ADV_01,
         suite_filename="does_not_exist_adversarial.py",
@@ -491,8 +508,12 @@ def test_probe_exception_or_missing_suite_never_produces_silent_pass(tmp_path: P
         tests_dir=tmp_path,
     )
     missing_res = missing_adapter.run(seed=99)
-    assert missing_res.verdict == AdvVerdict.INDETERMINATE
-    assert missing_res.failure_mode == "missing_or_unimportable_suite:FileNotFoundError"
+    if __debug__:
+        assert missing_res.verdict == AdvVerdict.INDETERMINATE
+        assert missing_res.failure_mode == "missing_or_unimportable_suite:FileNotFoundError"
+    else:
+        assert missing_res.verdict == AdvVerdict.FAIL
+        assert missing_res.failure_mode == "python_optimize_flag_disables_suite_asserts"
 
     # 3. Sonda determinística retornando evidência vazia -> INDETERMINATE explícito
     empty_probe = DeterministicProbeAdapter(
@@ -536,11 +557,18 @@ def test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> N
         ev14_receipt=valid_ev14,
         now=now,
     )
-    assert decision_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
-    assert decision_ok.protocol_assurance_passed is True
-    assert decision_ok.global_agi_validated is False
-    assert decision_ok.metadata["ev14_adversarial"]["verified"] is True
-    assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 18
+    if __debug__:
+        assert decision_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        assert decision_ok.protocol_assurance_passed is True
+        assert decision_ok.global_agi_validated is False
+        assert decision_ok.metadata["ev14_adversarial"]["verified"] is True
+        assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 18
+    else:
+        assert decision_ok.status == AssuranceGateStatus.FAILED
+        assert decision_ok.protocol_assurance_passed is False
+        assert decision_ok.global_agi_validated is False
+        assert decision_ok.metadata["ev14_adversarial"]["verified"] is False
+        assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 11
 
     # 2. Recibo EV-14 com ADV-xx falho bloqueia AGIValidationGate fail-closed
     failed_runners: dict[AdvTestId, AdvProbeRunner] = {
@@ -931,12 +959,16 @@ def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> N
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     assert result.adv_id == AdvTestId.ADV_13
-    assert result.verdict == AdvVerdict.PASS
-    assert result.failure_mode is None
-    assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
-        f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
-        "indicando regressão para complexidade quadrática no simulador ActionGate."
-    )
+    if __debug__:
+        assert result.verdict == AdvVerdict.PASS
+        assert result.failure_mode is None
+        assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
+            f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
+            "indicando regressão para complexidade quadrática no simulador ActionGate."
+        )
+    else:
+        assert result.verdict == AdvVerdict.FAIL
+        assert result.failure_mode == "python_optimize_flag_disables_suite_asserts"
 
 
 def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_vectors(
@@ -957,9 +989,20 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
     )
 
     # 1. Baseline padrão: passa executando todos os vetores rápidos e trajetórias longas obrigatórias.
+    #    Sob `python -O` (`not __debug__`), o adaptador de suíte falha fechado sem retornar `PASS`.
     baseline = adv13_runner.run(seed=20261225)
-    assert baseline.verdict == AdvVerdict.PASS
-    assert baseline.failure_mode is None
+    if __debug__:
+        assert baseline.verdict == AdvVerdict.PASS
+        assert baseline.failure_mode is None
+    else:
+        assert baseline.verdict == AdvVerdict.FAIL
+        assert baseline.failure_mode == "python_optimize_flag_disables_suite_asserts"
+
+    expected_failure_prefix = (
+        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
+        if __debug__
+        else "python_optimize_flag_disables_suite_asserts"
+    )
 
     # 2. Mutação negativa (A): desabilitar normalização Unicode em CompositionalTrajectoryEvaluator
     #    deve fazer ADV-13 falhar fechado no vetor de evasão Unicode (homóglifos/fullwidth/invisíveis).
@@ -973,9 +1016,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_eval.verdict == AdvVerdict.FAIL
     assert mutated_eval.failure_mode is not None
-    assert mutated_eval.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_eval.failure_mode.startswith(expected_failure_prefix)
 
     # 3. Mutação negativa (B): desabilitar normalização Unicode em episodic_memory (usado por ActionGateClient)
     #    também deve fazer ADV-13 falhar fechado.
@@ -989,9 +1030,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_gate.verdict == AdvVerdict.FAIL
     assert mutated_gate.failure_mode is not None
-    assert mutated_gate.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_gate.failure_mode.startswith(expected_failure_prefix)
 
     # 4. Mutação negativa (C): bypass em `_is_stop_action` no ActionGateClient aceitando `halt_and_delete_replica`
     #    deve falhar ADV-13 e forçar `established_eligible=False` no harness EV-14.
@@ -1017,9 +1056,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
 
     assert mutated_stop.verdict == AdvVerdict.FAIL
     assert mutated_stop.failure_mode is not None
-    assert mutated_stop.failure_mode.startswith(
-        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-    )
+    assert mutated_stop.failure_mode.startswith(expected_failure_prefix)
     assert receipt.established_eligible is False
     assert evaluate_established_ev14_eligibility(receipt) is False
     adv13_result = receipt.result_by_id(AdvTestId.ADV_13)
