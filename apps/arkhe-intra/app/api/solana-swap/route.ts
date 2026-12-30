@@ -50,7 +50,6 @@ export async function POST(request: Request) {
   if (!session(cookie(request))) {
     return json({ error: 'Entre com sua conta para continuar.' }, 401);
   }
-
   let body: { action?: string; receiptId?: string; limit?: number; offset?: number; payload?: unknown };
   try {
     body = (await readBoundedJsonBody(request, MAX_BODY_BYTES)) as {
@@ -60,12 +59,17 @@ export async function POST(request: Request) {
       offset?: number;
       payload?: unknown;
     };
-  } catch (cause) {
+  } catch (err) {
     const status =
-      typeof cause === 'object' && cause !== null && 'status' in cause && typeof cause.status === 'number'
-        ? cause.status
+      typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
+        ? err.status
         : 400;
-    const message = cause instanceof Error && cause.message ? cause.message : 'JSON inválido.';
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : status === 413
+          ? 'Requisição maior que 512 KiB.'
+          : 'JSON inválido.';
     return json({ error: message }, status);
   }
 

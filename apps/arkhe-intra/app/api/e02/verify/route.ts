@@ -21,7 +21,12 @@ export async function POST(request: Request) {
       typeof cause === 'object' && cause !== null && 'status' in cause && typeof cause.status === 'number'
         ? cause.status
         : 400;
-    const message = cause instanceof Error && cause.message ? cause.message : 'JSON inválido.';
+    const message =
+      cause instanceof Error && cause.message
+        ? cause.message
+        : status === 413
+          ? 'Requisição maior que 512 KiB.'
+          : 'JSON inválido.';
     return json({ error: message }, status);
   }
   try {

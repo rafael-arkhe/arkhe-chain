@@ -1113,6 +1113,7 @@ jobs:
           GRANT arkhe_custody_app TO arkhe_custody_ci;
           SQL
           ARKHE_CUSTODY_TEST_DATABASE_URL="$CUSTODY_APP_DATABASE_URL" python scripts/record_gate.py custody-force-rls -- cargo test --locked -p arkhe-custody --test postgres_rls_isolation -- --nocapture
+          ARKHE_CUSTODY_TEST_DATABASE_URL="$CUSTODY_APP_DATABASE_URL" python scripts/record_gate.py rust-db-t-aggregator-db-t11 -- python3 scripts/rust_db_t_aggregator.py --protocol DB-T11 --output "${ARKHE_EVIDENCE_DIR}/rust-db-t-evidence-db-t11-${GITHUB_SHA}.json"
       - name: Provision restricted ritual role and run arkhe-ritual FORCE RLS PostgreSQL tests
         if: matrix.suite == 'arkhe-ritual'
         run: |
@@ -1396,7 +1397,7 @@ jobs:
       - go-evidence-api
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1466,3 +1467,34 @@ jobs:
             exit 1
           fi
           echo "OK: todos os 24 jobs obrigatórios de evidência concluíram com result == 'success'."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download offline Rust DB-T evidence artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: execution-kernel-and-contracts-${{ github.run_attempt }}
+          path: /tmp/db-t-offline
+      - name: Download online PostgreSQL DB-T11 evidence artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: execution-postgres-migration-matrix-arkhe-custody-${{ github.run_attempt }}
+          path: /tmp/db-t-online
+      - name: Consolidate offline and online Rust DB-T coverage for GITHUB_SHA
+        run: |
+          set -euo pipefail
+          python3 scripts/rust_db_t_aggregator.py \
+            --merge \
+            "/tmp/db-t-offline/rust-db-t-evidence-${GITHUB_SHA}.json" \
+            "/tmp/db-t-online/rust-db-t-evidence-db-t11-${GITHUB_SHA}.json" \
+            --output "docs/evidence/ci/${GITHUB_RUN_ID}/db-t-consolidated/rust-db-t-consolidated-${GITHUB_SHA}.json"
+      - name: Upload consolidated Rust DB-T coverage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-db-t-consolidated-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/db-t-consolidated/
+          if-no-files-found: error
+          retention-days: 30
