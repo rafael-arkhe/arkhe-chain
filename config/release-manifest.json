@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "5cb7c4a1fe8eea32a7747ad58dab368bd5129a7d123d78b35abbd438ba9adb5c"
+    "manifest_content_sha256": "c513d77913a6d9d31c7d9a107788b0e766b1e2edd193fc8373ebb6ba6898e927"
   },
   "interfaces": [
     {
@@ -98,8 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "e7d0a613d2bca885e9f10db1f75ce05fa6a9422a707b8019abba33197af67ff5",
-          "size_bytes": 8534
+          "sha256": "87803fe457d25296a8bbf154d456be07c1b1497ba98f03ff75d22d00973ae367",
+          "size_bytes": 8099
         }
       ],
       "smoke_test": {
