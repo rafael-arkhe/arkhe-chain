@@ -159,6 +159,7 @@ fn build_broker_config(
         host_isolation: None,
         warden_socket: Some(warden_socket),
         warden_timeout_ms,
+        allow_insecure_no_warden_for_tests: false,
     }
 }
 
@@ -811,6 +812,110 @@ async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40
         ks_worker_unknown,
         KernelWardenError::WorkerCannotReportUnknown
     ));
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn broker_fails_closed_when_warden_absent_or_denied() {
+    let dir = temp_dir("fail-closed-warden-absent-or-denied");
+    let now = 1_700_000_000_i64;
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[41u8; 32]);
+    let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
+        &[42u8; 32],
+    )));
+
+    // 1. Warden ausente (`warden_socket: None`, sem bypass de teste): DEVE falhar fechado
+    //    com 0 execuções externas e preservar `FREEZE = NOT_AUTHORIZED`.
+    let mut cfg_absent =
+        build_broker_config(&dir, &qual_signer, uid, now, dir.join("unused.sock"), 1_000);
+    cfg_absent.warden_socket = None;
+    cfg_absent.allow_insecure_no_warden_for_tests = false;
+    assert!(
+        cfg_absent.require_warden_client().is_err(),
+        "require_warden_client deve rejeitar configuração sem warden_socket"
+    );
+
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&cfg_absent.kill_switch_db_path, InitialKillSwitchMode::Open)
+            .unwrap(),
+    );
+    let executor = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let daemon_absent = BrokerDaemon::new(
+        cfg_absent,
+        store.clone(),
+        ks.clone(),
+        executor.clone(),
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer.clone(),
+    );
+
+    enqueue_job(&store, 50, "agent-prod", "publish", "prod-api");
+    let out_absent = daemon_absent.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            out_absent,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("FAIL_CLOSED") && reason.contains("FREEZE = NOT_AUTHORIZED")
+        ),
+        "broker deve falhar fechado quando Warden está ausente: obtido {out_absent:?}"
+    );
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        0,
+        "nenhum efeito externo pode ser executado sem verificação W1 do Warden"
+    );
+
+    // 2. Warden presente, mas negando W1 (concessão revogada via W2): DEVE falhar fechado.
+    let warden_db = dir.join("warden-denied.sqlite");
+    let warden_sock = dir.join("warden-denied.sock");
+    let policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let warden_client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    let grant_id = canonical_grant_id("agent-prod", "publish", "prod-api");
+    warden_client
+        .revoke_grant(&grant_id, "agent-prod", "fail-closed-denied-test")
+        .await
+        .unwrap();
+
+    let cfg_denied = build_broker_config(&dir, &qual_signer, uid, now, warden_sock, 2_000);
+    let daemon_denied = BrokerDaemon::new(
+        cfg_denied,
+        store.clone(),
+        ks,
+        executor.clone(),
+        Arc::new(NoopPreemptionDriver),
+        receipt_signer,
+    );
+
+    enqueue_job(&store, 51, "agent-prod", "publish", "prod-api");
+    let out_denied = daemon_denied.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            out_denied,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("FAIL_CLOSED") && reason.contains("GrantRevoked")
+        ),
+        "broker deve falhar fechado quando Warden nega W1: obtido {out_denied:?}"
+    );
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        0,
+        "nenhum efeito externo pode ser executado quando Warden nega W1"
+    );
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
