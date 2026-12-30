@@ -5,7 +5,8 @@ use arkhe_heartbeat_bridge::leash_beacon::{
     verify_zombie_bound, InMemoryWardenW2Latch, InMemoryWardenW4Sink, LeashBeaconFrame,
     LeashChildBeaconFrame, LeashError, LeashLivenessGate, OutcomeKind, PhysicalChannelFault,
     PhysicalCustodianShare, PhysicalKillDecision, PhysicalKillError, PhysicalKillQuorum,
-    WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES, LEASH_CHILD_BEACON_BYTES,
+    WardenW2LatchRecord, WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES,
+    LEASH_CHILD_BEACON_BYTES, LEASH_CHILD_MAX_SEQ_GAP, MAX_TRACKED_QUORUM_EPOCHS,
 };
 use arkhe_safety_protocol::MonotonicTimestampNs;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -548,11 +549,10 @@ fn r_i37_zombie_bound_fails_closed_on_excess_zero_window_and_overflow() {
 
 /// Teste adversarial: observador passivo com acesso apenas a campos públicos (`worker_id_hash`,
 /// `parent_pubkey`, `epoch`, `seq`, `chain_anchor`) NÃO consegue forjar um `LeashChildBeaconFrame`
-/// de 17B sem a pré-imagem da hash-chain BLAKE3 ancorada no beacon pai assinado em Ed25519.
+/// de 17B sem a pré-imagem da hash-chain BLAKE3 ancorada no beacon pai assinado em Ed25519;
+/// além disso, `entry.last_epoch > u32::MAX` é rejeitado explicitamente com `ChildEpochOverflow`.
 #[test]
 fn adversarial_forged_child_beacon_without_hash_chain_preimage_is_rejected_and_revokes_worker() {
-    use arkhe_heartbeat_bridge::leash_beacon::LEASH_CHILD_MAX_SEQ_GAP;
-
     let beacon_key = SigningKey::from_bytes(&[0x77; 32]);
     let parent_pk = beacon_key.verifying_key().to_bytes();
     let worker = worker_hash("worker-hash-chain-hardening");
@@ -636,10 +636,41 @@ fn adversarial_forged_child_beacon_without_hash_chain_preimage_is_rejected_and_r
         matches!(gap_err, LeashError::InvalidSignature(_)),
         "esperado InvalidSignature para salto excessivo, obtido: {gap_err:?}"
     );
+
+    // 5. Época pai acima de u32::MAX falha explicitamente com ChildEpochOverflow (sem mascarar bits).
+    let overflow_epoch = u64::from(u32::MAX) + 1;
+    let t_overflow = MonotonicTimestampNs::from_millis(115_000);
+    let parent_overflow = LeashBeaconFrame::sign(
+        &beacon_key,
+        overflow_epoch,
+        t_overflow,
+        5_000,
+        worker,
+        [0x44; 8],
+    )
+    .expect("assinar frame pai com época > u32::MAX");
+    gate.ingest_beacon_bytes(&parent_overflow.encode(), t_overflow)
+        .expect("ingerir frame pai com época > u32::MAX");
+
+    let child_after_overflow = LeashChildBeaconFrame::from_preimage(1, 1, [0x55; 8]);
+    let overflow_err = gate
+        .ingest_child_beacon_bytes(
+            worker,
+            &child_after_overflow.encode(),
+            MonotonicTimestampNs::from_millis(116_000),
+        )
+        .expect_err("T-R-16: epoch > u32::MAX deve falhar com ChildEpochOverflow");
+    assert_eq!(
+        overflow_err,
+        LeashError::ChildEpochOverflow {
+            epoch: overflow_epoch,
+        }
+    );
 }
 
 /// Teste adversarial: um único custódio comprometido enviando `share.epoch > current_epoch`
-/// NÃO pode limpar os shares pendentes dos demais custódios nem impedir o fechamento do quórum 3/5.
+/// NÃO pode limpar os shares pendentes dos demais custódios nem impedir o fechamento do quórum 3/5;
+/// o teto `MAX_TRACKED_QUORUM_EPOCHS` também falha fechado sem limpar épocas ativas.
 #[test]
 fn adversarial_single_custodian_higher_epoch_cannot_dos_three_of_five_quorum() {
     let (keys, registry) = make_custodian_keys();
@@ -671,26 +702,48 @@ fn adversarial_single_custodian_higher_epoch_cannot_dos_three_of_five_quorum() {
         }
     );
 
-    // Custódio 5 (comprometido) envia share válido com época futura (999) tentando limpar época 10.
-    let rogue_share = PhysicalCustodianShare::sign(
+    // Custódio 5 (comprometido) tenta DoS enviando shares para épocas futuras (999..)
+    // até atingir o teto MAX_TRACKED_QUORUM_EPOCHS sem conseguir apagar a época 10.
+    for offset in 0..(MAX_TRACKED_QUORUM_EPOCHS - 1) {
+        let bogus_epoch = 999 + offset as u64;
+        let mut nonce = [0xE0; 16];
+        nonce[0] = (offset + 1) as u8;
+        let bogus_share = PhysicalCustodianShare::sign(
+            &keys[4].0,
+            &keys[4].1,
+            bogus_epoch,
+            nonce,
+            "dos-epoch-bump",
+            MonotonicTimestampNs::from_millis(200_010),
+        )
+        .expect("share malicioso época futura");
+        let dec = quorum
+            .submit_share(bogus_share, MonotonicTimestampNs::from_millis(200_010))
+            .expect("época extra dentro do teto");
+        assert_eq!(
+            dec,
+            PhysicalKillDecision::SubQuorumPending {
+                epoch: bogus_epoch,
+                valid_distinct_shares: 1,
+                required: 3,
+            }
+        );
+    }
+
+    // Próxima época nova além do teto MAX_TRACKED_QUORUM_EPOCHS deve falhar fechado sem apagar ep10.
+    let overflow_share = PhysicalCustodianShare::sign(
         &keys[4].0,
         &keys[4].1,
-        999,
-        [0xCF; 16],
-        "dos-epoch-bump",
-        MonotonicTimestampNs::from_millis(200_010),
+        5_000,
+        [0xEF; 16],
+        "dos-overflow",
+        MonotonicTimestampNs::from_millis(200_015),
     )
-    .expect("share malicioso época 999");
-    assert_eq!(
-        quorum
-            .submit_share(rogue_share, MonotonicTimestampNs::from_millis(200_010))
-            .expect("share isolado na época 999"),
-        PhysicalKillDecision::SubQuorumPending {
-            epoch: 999,
-            valid_distinct_shares: 1,
-            required: 3,
-        }
-    );
+    .expect("share excedente");
+    let cap_err = quorum
+        .submit_share(overflow_share, MonotonicTimestampNs::from_millis(200_015))
+        .expect_err("exceder MAX_TRACKED_QUORUM_EPOCHS deve falhar fechado");
+    assert!(matches!(cap_err, PhysicalKillError::InvalidShare(_)));
 
     // Shares pendentes da época 10 devem permanecer intactos!
     assert_eq!(quorum.pending_distinct_shares_for_epoch(10), 2);
@@ -726,15 +779,22 @@ fn adversarial_single_custodian_higher_epoch_cannot_dos_three_of_five_quorum() {
             );
             assert_eq!(outcome_report.epoch, 10);
             assert_eq!(outcome_report.quorum_count, 3);
+            assert_eq!(
+                outcome_report.outcome_kind,
+                OutcomeKind::PhysicalKillQuorumEngaged
+            );
         }
         other => panic!("esperado QuorumReachedLatched para época 10, obtido: {other:?}"),
     }
     assert!(quorum.is_latched());
     assert!(w2.is_latched());
+    assert_eq!(w4.reports().len(), 1);
 }
 
 /// Teste adversarial F0.1: `PhysicalCustodianShare::verify` deve rejeitar `signature_hex`
-/// não-canônico (espaços em branco à esquerda/direita, letras maiúsculas ou prefixo `0x`).
+/// não-canônico (espaços em branco à esquerda/direita, quebra de linha, maiúsculas, prefixo `0x`
+/// ou comprimento divergente) e `InMemoryWardenW2Latch` com mutex envenenado falha fechado sem
+/// `panic!`, mantendo `is_latched() == true`.
 #[test]
 fn adversarial_non_canonical_signature_hex_is_rejected_fail_closed() {
     let (keys, _registry) = make_custodian_keys();
@@ -771,7 +831,7 @@ fn adversarial_non_canonical_signature_hex_is_rejected_fail_closed() {
 
     // 3. Letras maiúsculas (não-canônico).
     let mut uppercase = valid_share.clone();
-    uppercase.signature_hex = valid_share.signature_hex.to_uppercase();
+    uppercase.signature_hex = valid_share.signature_hex.to_ascii_uppercase();
     assert!(
         matches!(
             uppercase.verify(&vk),
@@ -789,5 +849,44 @@ fn adversarial_non_canonical_signature_hex_is_rejected_fail_closed() {
             Err(PhysicalKillError::InvalidShareSignature(_))
         ),
         "signature_hex com prefixo 0x deve ser rejeitado (F0.1)"
+    );
+
+    // 5. Hex truncado (< 128 chars).
+    let mut short_share = valid_share;
+    short_share.signature_hex.truncate(126);
+    assert!(
+        matches!(
+            short_share.verify(&vk),
+            Err(PhysicalKillError::InvalidShareSignature(_))
+        ),
+        "signature_hex com tamanho diferente de 128 deve ser rejeitado (F0.1)"
+    );
+
+    // 6. Mutex envenenado em InMemoryWardenW2Latch falha fechado sem panic e mantém latch ativo.
+    let w2 = InMemoryWardenW2Latch::new();
+    w2.poison_record_for_test();
+    let rec = WardenW2LatchRecord {
+        warden: "W2".to_string(),
+        invariant_code: "R-I09".to_string(),
+        epoch: 5,
+        reason: "teste mutex envenenado".to_string(),
+        custodian_ids: vec![keys[0].0.clone()],
+        latched_at_ns: t0,
+        digest_hex: "00".repeat(32),
+    };
+    let latch_err = w2
+        .engage_persistent_latch(rec)
+        .expect_err("T-R-09: mutex envenenado deve retornar Err(WardenW2SinkFault) sem panic");
+    assert!(
+        matches!(latch_err, PhysicalKillError::WardenW2SinkFault(_)),
+        "esperado WardenW2SinkFault para mutex envenenado, obtido: {latch_err:?}"
+    );
+    assert!(
+        w2.is_latched(),
+        "T-R-09: mesmo com mutex envenenado, o latch atômico fail-closed deve permanecer true"
+    );
+    assert!(
+        w2.latch_record().is_none(),
+        "T-R-09: latch_record não deve dar panic em mutex envenenado"
     );
 }

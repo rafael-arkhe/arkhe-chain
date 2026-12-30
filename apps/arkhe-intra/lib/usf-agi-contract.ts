@@ -411,64 +411,104 @@ export function defaultUsfAgiNormativeGates(): UsfAgiNormativeGates {
 }
 
 /**
- * Parser JSON estrito que rejeita chaves duplicadas e conteúdo excedente.
+ * Parser JSON estrito único (UTF-8 fatal, NFC, rejeição de caracteres de controle < 0x20,
+ * chaves duplicadas incluindo colisões NFC/NFD, números não finitos e conteúdo excedente).
  */
 export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
-  const text = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
-  const len = text.length;
+  let text: string;
+  if (typeof raw === 'string') {
+    text = raw;
+  } else if (raw instanceof Uint8Array) {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } else {
+    throw new Error('Entrada JSON inválida.');
+  }
+  const src = text.normalize('NFC');
+  const len = src.length;
   let pos = 0;
 
   function skipWs() {
     while (pos < len) {
-      const ch = text.charCodeAt(pos);
+      const ch = src.charCodeAt(pos);
       if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) pos += 1;
       else break;
     }
   }
 
   function parseString(): string {
-    if (text[pos] !== '"') throw new Error(`String JSON esperada na posição ${pos}`);
+    if (src[pos] !== '"') throw new Error(`String JSON esperada na posição ${pos}.`);
     const start = pos;
     pos += 1;
     while (pos < len) {
-      const ch = text[pos];
+      const ch = src[pos];
       if (ch === '\\') {
         pos += 2;
-      } else if (ch === '"') {
-        pos += 1;
-        return JSON.parse(text.slice(start, pos)) as string;
-      } else {
-        pos += 1;
+        if (pos > len) throw new Error('Escape JSON incompleto.');
+        continue;
       }
+      if (ch === '"') {
+        pos += 1;
+        return (JSON.parse(src.slice(start, pos)) as string).normalize('NFC');
+      }
+      if (src.charCodeAt(pos) < 0x20) {
+        throw new Error('Caractere de controle não escapado em string JSON.');
+      }
+      pos += 1;
     }
     throw new Error('String JSON não terminada.');
+  }
+
+  function parseNumber(): number {
+    const start = pos;
+    if (src[pos] === '-') pos += 1;
+    if (pos >= len) throw new Error('Número JSON incompleto.');
+    if (src[pos] === '0') {
+      pos += 1;
+    } else if (src[pos] >= '1' && src[pos] <= '9') {
+      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    } else {
+      throw new Error(`Número JSON inválido na posição ${start}.`);
+    }
+    if (src[pos] === '.') {
+      pos += 1;
+      if (pos >= len || src[pos] < '0' || src[pos] > '9') {
+        throw new Error('Fração numérica inválida.');
+      }
+      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    }
+    if (src[pos] === 'e' || src[pos] === 'E') {
+      pos += 1;
+      if (src[pos] === '+' || src[pos] === '-') pos += 1;
+      if (pos >= len || src[pos] < '0' || src[pos] > '9') {
+        throw new Error('Expoente numérico inválido.');
+      }
+      while (pos < len && src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    }
+    const rawNum = src.slice(start, pos);
+    const num = Number(rawNum);
+    if (!Number.isFinite(num)) throw new Error(`Número JSON não finito: ${rawNum}.`);
+    return Object.is(num, -0) ? 0 : num;
   }
 
   function parseValue(): unknown {
     skipWs();
     if (pos >= len) throw new Error('Fim inesperado do JSON.');
-    const ch = text[pos];
+    const ch = src[pos];
     if (ch === '{') return parseObject();
     if (ch === '[') return parseArray();
     if (ch === '"') return parseString();
-    if (ch === 't' && text.startsWith('true', pos)) {
+    if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+    if (ch === 't' && src.startsWith('true', pos)) {
       pos += 4;
       return true;
     }
-    if (ch === 'f' && text.startsWith('false', pos)) {
+    if (ch === 'f' && src.startsWith('false', pos)) {
       pos += 5;
       return false;
     }
-    if (ch === 'n' && text.startsWith('null', pos)) {
+    if (ch === 'n' && src.startsWith('null', pos)) {
       pos += 4;
       return null;
-    }
-    const numMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(pos));
-    if (numMatch) {
-      pos += numMatch[0].length;
-      const num = Number(numMatch[0]);
-      if (!Number.isFinite(num)) throw new Error('Número JSON não finito.');
-      return num;
     }
     throw new Error(`Token JSON inválido na posição ${pos}.`);
   }
@@ -477,16 +517,16 @@ export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
     pos += 1;
     const arr: unknown[] = [];
     skipWs();
-    if (text[pos] === ']') {
+    if (src[pos] === ']') {
       pos += 1;
       return arr;
     }
     while (pos < len) {
       arr.push(parseValue());
       skipWs();
-      if (text[pos] === ',') {
+      if (src[pos] === ',') {
         pos += 1;
-      } else if (text[pos] === ']') {
+      } else if (src[pos] === ']') {
         pos += 1;
         return arr;
       } else {
@@ -501,7 +541,7 @@ export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
     const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     const seen = new Set<string>();
     skipWs();
-    if (text[pos] === '}') {
+    if (src[pos] === '}') {
       pos += 1;
       return obj;
     }
@@ -513,13 +553,13 @@ export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
       }
       seen.add(key);
       skipWs();
-      if (text[pos] !== ':') throw new Error(`Esperado ':' após chave '${key}'.`);
+      if (src[pos] !== ':') throw new Error(`Esperado ':' após chave '${key}'.`);
       pos += 1;
       obj[key] = parseValue();
       skipWs();
-      if (text[pos] === ',') {
+      if (src[pos] === ',') {
         pos += 1;
-      } else if (text[pos] === '}') {
+      } else if (src[pos] === '}') {
         pos += 1;
         return obj;
       } else {
