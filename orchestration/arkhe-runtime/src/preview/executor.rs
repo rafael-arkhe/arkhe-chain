@@ -282,7 +282,7 @@ pub async fn prepare(
     let dir = config.artifact_store.join(spec.artifact_digest.to_hex());
     let bundle: SourceBundle = read_json(&dir.join("bundle.json"))?;
     bundle.verify(spec)?;
-    let stage = std::env::temp_dir().join(format!("arkhe-preview-sealed-{}", uuid::Uuid::new_v4()));
+    let stage = std::env::temp_dir().join(format!("arkhe-preview-sealed-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&stage).map_err(|_| "staging unavailable")?;
     let prepared = PreparedExecution {
         config,
@@ -466,7 +466,7 @@ pub async fn execute(
 ) -> Result<serde_json::Value, String> {
     use std::sync::atomic::Ordering;
     p.cleanup_allowed.store(false, Ordering::SeqCst);
-    let name = format!("arkhe-preview-{}", uuid::Uuid::new_v4());
+    let name = format!("arkhe-preview-{}", uuid::Uuid::now_v7());
     let volume = format!(
         "{}:/input:ro",
         p.stage.to_str().ok_or("staging path invalid")?

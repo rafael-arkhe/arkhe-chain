@@ -23,7 +23,7 @@ pub mod telemetry;
 use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname};
 pub use arkhe_core::egress::{validate_outbound_ip, SafeEgressResolver};
 use auth::{KeycloakAuth, Tenant};
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -196,7 +196,8 @@ pub fn validate_receipt_id(receipt_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Valida `query` de `POST /v1/ask` contra bytes NUL/CRLF e payloads excessivos.
+/// Valida `query` de `POST /v1/ask` e `POST /v1/ask/stream` contra consulta vazia,
+/// bytes NUL/CRLF, caracteres de controle e payloads excessivos.
 pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
     if query.len() > MAX_ASK_QUERY_BYTES {
         return Err("query_too_large");
@@ -206,6 +207,9 @@ pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
         .any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
     {
         return Err("invalid_query");
+    }
+    if query.trim().is_empty() {
+        return Err("empty_query");
     }
     Ok(())
 }
@@ -279,10 +283,123 @@ struct AppState {
     stream_queue_timeout: Duration,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AskRequest {
     query: String,
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = content_type.to_str() else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    if let Some((ty, sub)) = essence.split_once('/') {
+        ty.eq_ignore_ascii_case("application")
+            && sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    } else {
+        false
+    }
+}
+
+/// Requisição validada para `POST /v1/ask` e `POST /v1/ask/stream`.
+///
+/// Consolida em um único extrator `FromRequest` (fail-closed):
+/// - verificação de `Content-Type` JSON (`application/json` ou `application/*+json`);
+/// - leitura do corpo respeitando `DefaultBodyLimit`;
+/// - parsing F0.1 sem chaves duplicadas via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`];
+/// - desserialização estrita (`#[serde(deny_unknown_fields)]`) em `AskRequest`;
+/// - validação de consulta (`validate_ask_query`) e rejeição de consulta vazia (`empty_query`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedAskRequest(AskRequest);
+
+impl ValidatedAskRequest {
+    /// Retorna a consulta já validada (não vazia, sem NUL/CRLF/controles e dentro de [`MAX_ASK_QUERY_BYTES`]).
+    pub fn query(&self) -> &str {
+        &self.0.query
+    }
+
+    /// Consome o wrapper retornando a consulta validada.
+    pub fn into_query(self) -> String {
+        self.0.query
+    }
+}
+
+impl<S> FromRequest<S> for ValidatedAskRequest
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(ask_problem(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Cabeçalho Content-Type deve ser application/json.",
+            ));
+        }
+
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|rejection| {
+                ask_problem(
+                    rejection.status(),
+                    "invalid_request_body",
+                    "Corpo da requisição inválido ou acima do limite permitido.",
+                )
+            })?;
+
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes).map_err(|err| match err {
+            arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => ask_problem(
+                StatusCode::BAD_REQUEST,
+                "duplicate_json_key",
+                "Payload JSON rejeitado em modo fail-closed por chave duplicada.",
+            ),
+            arkhe_verify_core::StrictJsonParseError::Syntax(_) => ask_problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "Payload JSON malformado.",
+            ),
+        })?;
+
+        let parsed = serde_json::from_slice::<AskRequest>(&bytes).map_err(|err| {
+            if err.is_data() {
+                ask_problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unprocessable_json_payload",
+                    "Payload JSON incompatível com o esquema esperado.",
+                )
+            } else {
+                ask_problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    "Payload JSON malformado.",
+                )
+            }
+        })?;
+
+        if let Err(code) = validate_ask_query(&parsed.query) {
+            if code == "empty_query" {
+                return Err(AskError::EmptyQuery.into_response());
+            }
+            return Err(ask_problem(
+                StatusCode::BAD_REQUEST,
+                code,
+                "Consulta inválida ou fora dos limites permitidos.",
+            ));
+        }
+
+        Ok(Self(parsed))
+    }
 }
 
 async fn orchestrate_outbox_and_custody(
@@ -486,20 +603,13 @@ fn ask_problem(status: StatusCode, code: &str, detail: &str) -> Response {
 async fn ask(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
-    Json(req): Json<AskRequest>,
+    req: ValidatedAskRequest,
 ) -> Response {
-    if let Err(code) = validate_ask_query(&req.query) {
-        return ask_problem(
-            StatusCode::BAD_REQUEST,
-            code,
-            "Consulta inválida ou fora dos limites permitidos.",
-        );
-    }
-    match state.pipeline.ask(&tenant, &req.query).await {
+    match state.pipeline.ask(&tenant, req.query()).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
             if let Err((code, detail)) =
-                orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+                orchestrate_outbox_and_custody(&state, &tenant, req.query(), &mut response).await
             {
                 if let Some(internal_detail) = detail {
                     tracing::error!(
@@ -605,22 +715,18 @@ fn sse_frame(event: &AskStreamEvent) -> Event {
         .data(event.to_sse_json().to_string())
 }
 
-fn sse_error_frame(error: &str, detail: Option<&str>) -> Event {
-    let payload = match detail {
-        Some(d) => json!({ "error": error, "detail": d }),
-        None => json!({ "error": error }),
-    };
-    Event::default().event("error").data(payload.to_string())
+fn sse_error_frame(error: &str) -> Event {
+    Event::default()
+        .event("error")
+        .data(json!({ "error": error }).to_string())
 }
 
 async fn ask_stream(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
-    Json(req): Json<AskRequest>,
+    req: ValidatedAskRequest,
 ) -> Response {
-    if req.query.trim().is_empty() {
-        return AskError::EmptyQuery.into_response();
-    }
+    let query = req.into_query();
     let stream_started = std::time::Instant::now();
 
     let permit = match tokio::time::timeout(
@@ -657,7 +763,7 @@ async fn ask_stream(
         let (delta_tx, mut delta_rx) = mpsc::channel::<String>(32);
         let mut emitted_native_delta = false;
 
-        let pipeline_fut = state.pipeline.ask_stream(&tenant, &req.query, delta_tx);
+        let pipeline_fut = state.pipeline.ask_stream(&tenant, &query, delta_tx);
         tokio::pin!(pipeline_fut);
 
         let result = loop {
@@ -703,10 +809,17 @@ async fn ask_stream(
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "accepted")
                     .increment(1);
                 if let Err((code, detail)) =
-                    orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+                    orchestrate_outbox_and_custody(&state, &tenant, &query, &mut response).await
                 {
+                    if let Some(internal_detail) = detail {
+                        tracing::error!(
+                            code = %code,
+                            internal_detail = %internal_detail,
+                            "falha interna ao orquestrar outbox ou custódia durante streaming"
+                        );
+                    }
                     record_ttft("error");
-                    let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
+                    let _ = tx.send(Ok(sse_error_frame(code))).await;
                     return;
                 }
 
@@ -732,21 +845,21 @@ async fn ask_stream(
             }
             Err(AskError::EmptyQuery) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("empty_query"))).await;
             }
             Err(AskError::Unauthorized) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("unauthorized"))).await;
             }
             Err(AskError::Store(detail)) => {
                 tracing::error!(error = %detail, "falha no armazenamento de evidências durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("store", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("store"))).await;
             }
             Err(AskError::Llm(detail)) => {
                 tracing::error!(error = %detail, "falha no provedor LLM upstream durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("llm", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("llm"))).await;
             }
         }
     });

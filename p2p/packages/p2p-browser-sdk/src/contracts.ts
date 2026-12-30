@@ -10,6 +10,12 @@
  */
 
 export const P2P_BROWSER_PROTOCOL_VERSION = "arkhe-p2p-browser/1" as const;
+export const P2P_BROWSER_HANDSHAKE_PATH = "/p2p/browser-handshake" as const;
+
+export type BrowserActiveTransport =
+  | "webrtc"
+  | "webtransport"
+  | "circuit-relay-v2";
 
 export const P2P_BROWSER_INVARIANTS = Object.freeze([
   "I-01",
@@ -185,8 +191,10 @@ export interface HonestNetworkTelemetry {
   readonly did: string | null;
   readonly keyExtractable: false;
   readonly connectedRelayUrl: string | null;
+  readonly connectedRelayPeerId: string | null;
   readonly authenticatedRelaySessionId: string | null;
   readonly connectedPeerCount: number;
+  readonly verifiedPeerIds: readonly string[];
   readonly lastHandshakeAt: string | null;
   readonly lastErrorCode: P2PErrorCode | null;
   readonly lastErrorMessage: string | null;
@@ -200,14 +208,18 @@ export interface RelayHelloMessage {
   readonly clientRole: "browser-light-client";
   readonly did: string;
   readonly publicKeyHex: string;
+  readonly relayUrl?: string;
 }
 
 export interface RelayHandshakeChallenge {
   readonly type: "challenge";
   readonly relayId: string;
+  readonly relayPeerId: string;
+  readonly relayPublicKeyHex: string;
   readonly nonce: string;
   readonly issuedAt: string;
   readonly expiresAt: string;
+  readonly challengeSignatureHex: string;
 }
 
 export interface RelayAuthenticateMessage {
@@ -220,9 +232,16 @@ export interface RelayAuthenticateMessage {
 export interface RelayHandshakeReceipt {
   readonly type: "authenticated";
   readonly relayId: string;
+  readonly relayPeerId: string;
+  readonly relayPublicKeyHex: string;
   readonly sessionId: string;
+  readonly nonce: string;
+  readonly clientDid: string;
+  readonly activeTransport: BrowserActiveTransport;
+  readonly verifiedPeerIds: readonly string[];
   readonly verifiedPeerCount: number;
   readonly serverTime: string;
+  readonly receiptSignatureHex: string;
 }
 
 export interface SignedP2PFrame {
@@ -272,6 +291,11 @@ export interface P2PTransportAdapter {
 export interface BrowserP2PClientConfig {
   /** Allowlist explícita de URLs de relays P2 permitidos (paridade com CSP `connect-src`). */
   readonly allowedRelays: readonly string[];
+  /**
+   * Mapeamento opcional de pinagem `relayUrl -> relayPeerId` (libp2p Ed25519 `12D3KooW...`).
+   * Quando definido para uma URL, o handshake rejeita fail-closed qualquer `relayPeerId` divergente.
+   */
+  readonly expectedRelayPeerIds?: Readonly<Record<string, string>>;
   /** Armazenamento de identidade DID/Ed25519 não-extraível. */
   readonly identityStore: BrowserIdentityStore;
   /** Adaptador de transporte (padrão: WebSocket nativo). */

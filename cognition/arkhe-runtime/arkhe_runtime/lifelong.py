@@ -47,6 +47,7 @@ from arkhe_runtime.attestation_bridge import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.gate import (
     AuthorityProvider,
     GateProfile,
@@ -246,9 +247,36 @@ def _normalize_address(addr: str) -> bytes:
     if not isinstance(addr, str):
         raise ValueError("address must be a hex string")
     raw = addr[2:] if addr.startswith(("0x", "0X")) else addr
-    if len(raw) != 40:
-        raise ValueError(f"EVM address must be 20 bytes (40 hex chars), got {addr!r}")
-    return bytes.fromhex(raw)
+    if not is_strict_hex(raw, expected_len=40, lowercase_only=False):
+        raise ValueError(f"EVM address must be 20 bytes (40 strict hex chars), got {addr!r}")
+    addr_bytes = bytes.fromhex(raw)
+    if len(addr_bytes) != 20:
+        raise ValueError(f"EVM address must be 20 bytes, got {len(addr_bytes)}")
+    return addr_bytes
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} deve ser um inteiro estritamente positivo, recebido {value!r}")
+    return value
+
+
+def _require_finite_non_negative_float(
+    value: Any, name: str, *, strictly_positive: bool = False
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} deve ser um número real finito, recebido bool: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} deve ser um número real finito, recebido {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} deve ser finito, recebido {value!r}")
+    if strictly_positive and parsed <= 0.0:
+        raise ValueError(f"{name} deve ser estritamente positivo, recebido {value!r}")
+    if not strictly_positive and parsed < 0.0:
+        raise ValueError(f"{name} deve ser não negativo, recebido {value!r}")
+    return parsed
 
 
 def _bytes32_from_str_or_hex(value: str | bytes) -> bytes:
@@ -450,20 +478,16 @@ class MetacognitiveGateSubmissionAdapter:
         if signer is not None:
             self._private_key: Ed25519PrivateKey | None = None
             raw_pubkey_hex = signer.pubkey_hex
-            if (
-                not isinstance(raw_pubkey_hex, str)
-                or not raw_pubkey_hex
-                or raw_pubkey_hex != raw_pubkey_hex.strip()
-            ):
+            if not isinstance(raw_pubkey_hex, str) or not raw_pubkey_hex:
                 raise ValueError(
                     "FAIL_CLOSED: signer deve expor pubkey_hex Ed25519 pinada de 32 bytes na inicialização"
                 )
             normalized_pubkey_hex = (
-                raw_pubkey_hex[2:] if raw_pubkey_hex.lower().startswith("0x") else raw_pubkey_hex
+                raw_pubkey_hex[2:] if raw_pubkey_hex.startswith(("0x", "0X")) else raw_pubkey_hex
             )
-            if len(normalized_pubkey_hex) != 64:
+            if not is_strict_hex(normalized_pubkey_hex, expected_len=64, lowercase_only=False):
                 raise ValueError(
-                    "FAIL_CLOSED: signer.pubkey_hex deve ter exatamente 32 bytes (64 chars hex)"
+                    "FAIL_CLOSED: signer.pubkey_hex deve ter exatamente 32 bytes (64 chars hex estritos)"
                 )
             try:
                 pinned_pubkey = bytes.fromhex(normalized_pubkey_hex)
@@ -594,7 +618,8 @@ class MetacognitiveGateSubmissionAdapter:
                     {"to": self.gate_address, "data": "0x" + submission.calldata.hex()},
                     "latest",
                 ],
-            }
+            },
+            allow_nan=False,
         ).encode("utf-8")
         req = urllib_request.Request(
             self.rpc_url,
@@ -856,13 +881,13 @@ class LifelongProjector:
             raise ValueError("`task_encoder.input_dim` deve ser estritamente positivo")
         self.task_encoder: TaskStateEncoder = resolved_encoder
         self.input_dim = input_dim
-        self.state_dim = state_dim
-        self.hidden_dim = hidden_dim
-        self.lr = lr
-        self.ewc_lambda = ewc_lambda
-        self.replay_capacity = replay_capacity
-        self.reward_weight = reward_weight
-        self.next_weight = next_weight
+        self.state_dim = _require_positive_int(state_dim, "state_dim")
+        self.hidden_dim = _require_positive_int(hidden_dim, "hidden_dim")
+        self.lr = _require_finite_non_negative_float(lr, "lr", strictly_positive=True)
+        self.ewc_lambda = _require_finite_non_negative_float(ewc_lambda, "ewc_lambda")
+        self.replay_capacity = _require_positive_int(replay_capacity, "replay_capacity")
+        self.reward_weight = _require_finite_non_negative_float(reward_weight, "reward_weight")
+        self.next_weight = _require_finite_non_negative_float(next_weight, "next_weight")
         self.enforce_gate = enforce_gate
         self.receipt_issuer = receipt_issuer
         self.onchain_adapter = onchain_adapter

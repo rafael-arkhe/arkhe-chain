@@ -488,3 +488,223 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
     assert_eq!(rekor_calls.load(Ordering::SeqCst), 1);
     assert_eq!(bitcoin_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn custody_rejects_unauthenticated_malformed_json_with_401_and_enforces_f01_strict_json() {
+    let snapshot_sk = SigningKey::from_bytes(&[0x42; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_calls = Arc::new(AtomicUsize::new(0));
+    let tsa_calls = Arc::new(AtomicUsize::new(0));
+    let rekor_calls = Arc::new(AtomicUsize::new(0));
+    let bitcoin_calls = Arc::new(AtomicUsize::new(0));
+
+    let service = Arc::new(
+        CustodyService::new(
+            Arc::new(InMemoryCustodyStore::new()),
+            snapshot_trust,
+            Arc::new(CountingKmsSigner {
+                sk: SigningKey::from_bytes(&[0x31; 32]),
+                calls: Arc::clone(&kms_calls),
+                fail_next: Arc::new(AtomicBool::new(false)),
+            }),
+            Arc::new(StubTsaClient {
+                calls: Arc::clone(&tsa_calls),
+            }),
+            Vec::new(),
+            Arc::new(NoopRevocationFetcher),
+            Some(Arc::new(CountingRekorRail {
+                calls: Arc::clone(&rekor_calls),
+            })),
+            Some(Arc::new(CountingBitcoinRail {
+                calls: Arc::clone(&bitcoin_calls),
+            })),
+        )
+        .with_verify_tsa_on_commit(false),
+    );
+    let app = build_router(Arc::new(CustodyAppState {
+        service,
+        bearer_token: "custody-secret-token".into(),
+    }));
+
+    // 1. Requisições não autenticadas com JSON malformado (ou sem Content-Type) devem retornar 401 RFC 9457,
+    //    nunca 400/415/422 por extração de JSON antes da autenticação Bearer em middleware.
+    for (uri, auth_header, content_type, body) in [
+        (
+            "/v1/custody/commit",
+            None,
+            Some("application/json"),
+            "{not-json",
+        ),
+        ("/v1/custody/commit", None, None, "{not-json"),
+        (
+            "/v1/custody/commit",
+            Some("Bearer wrong-token"),
+            Some("application/json"),
+            "{\"query_digest_hex\":",
+        ),
+        (
+            "/v1/custody/proofs/rcpt-unauth/compensate",
+            None,
+            Some("application/json"),
+            "{not-json",
+        ),
+        (
+            "/v1/custody/proofs/rcpt-unauth/compensate",
+            Some("Bearer wrong-token"),
+            None,
+            "",
+        ),
+    ] {
+        let mut req_builder = Request::post(uri);
+        if let Some(ct) = content_type {
+            req_builder = req_builder.header(header::CONTENT_TYPE, ct);
+        }
+        if let Some(auth) = auth_header {
+            req_builder = req_builder.header(header::AUTHORIZATION, auth);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req_builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "endpoint {uri} deve retornar 401 antes de validar JSON para requisição não autenticada"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let payload: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_rfc9457_problem(
+            ct.as_deref(),
+            &payload,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        );
+    }
+
+    // /healthz continua acessível sem Bearer
+    let health_resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 2. Requisições autenticadas com violações F-01 (chaves duplicadas, campos desconhecidos, JSON malformado)
+    //    em POST /v1/custody/commit devem retornar 400 Bad Request RFC 9457.
+    let valid_commit = make_signed_commit_request(&snapshot_sk, 0x44);
+    let valid_commit_json = serde_json::to_string(&valid_commit).unwrap();
+    let commit_duplicate_root_key = valid_commit_json.replacen(
+        "\"query_digest_hex\":",
+        &format!(
+            "\"query_digest_hex\":\"{}\",\"query_digest_hex\":",
+            hex::encode([0x99; 32])
+        ),
+        1,
+    );
+    let commit_duplicate_nested_key = valid_commit_json.replacen(
+        "\"snapshot_id\":",
+        "\"snapshot_id\":\"snap-shadow\",\"snapshot_id\":",
+        1,
+    );
+    let mut commit_unknown_field_val = serde_json::to_value(&valid_commit).unwrap();
+    commit_unknown_field_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".into(), Value::Bool(true));
+    let commit_unknown_field = serde_json::to_string(&commit_unknown_field_val).unwrap();
+
+    for (label, payload) in [
+        ("duplicate_root_key", commit_duplicate_root_key),
+        ("duplicate_nested_key", commit_duplicate_nested_key),
+        ("unknown_field", commit_unknown_field),
+        ("malformed_json", "{broken".to_string()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/custody/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                    .header("x-tenant-id", "tenant-idem")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "POST /v1/custody/commit ({label}) deve falhar fechado com 400 Bad Request"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_rfc9457_problem(
+            ct.as_deref(),
+            &body,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
+
+    // 3. Requisições autenticadas com violações F-01 em POST /v1/custody/proofs/{receipt_id}/compensate
+    //    devem retornar 400 Bad Request RFC 9457.
+    for (label, payload) in [
+        (
+            "duplicate_key",
+            r#"{"saga_id":"saga-1","saga_id":"saga-2","stage":"ask_outbox_reconcile","reason":"divergencia"}"#,
+        ),
+        (
+            "unknown_field",
+            r#"{"saga_id":"saga-1","stage":"ask_outbox_reconcile","reason":"divergencia","extra":123}"#,
+        ),
+        ("malformed_json", "{broken"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/custody/proofs/rcpt-strict-001/compensate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                    .header("x-tenant-id", "tenant-idem")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "POST /v1/custody/proofs/{{receipt_id}}/compensate ({label}) deve falhar fechado com 400 Bad Request"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_rfc9457_problem(
+            ct.as_deref(),
+            &body,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
+
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(tsa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rekor_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bitcoin_calls.load(Ordering::SeqCst), 0);
+}

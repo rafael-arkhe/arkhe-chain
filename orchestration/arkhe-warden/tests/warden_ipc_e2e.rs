@@ -1,7 +1,7 @@
 use arkhe_warden::{
     current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
     AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
-    KillHookOutcomeV42, OutcomeOrigin, SqliteWardenStore, UnixSocketWardenClient, WardenClient,
+    KillHookOutcome, OutcomeOrigin, SqliteWardenStore, UnixSocketWardenClient, WardenClient,
     WardenCommand, WardenEngine, WardenError, WardenPeerCredentials, WardenPeerPolicy,
     WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID,
@@ -125,13 +125,13 @@ async fn sqlite_wal_append_only_triggers_and_reset_preserves_revoked_grants() {
     ));
 
     let v42_outcomes = [
-        (KillHookOutcomeV42::Committed, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::Aborted, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::Partial, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::Undone, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::UndoFailed, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::Indeterminate, OutcomeOrigin::Worker),
-        (KillHookOutcomeV42::Unknown, OutcomeOrigin::Warden),
+        (KillHookOutcome::Committed, OutcomeOrigin::Worker),
+        (KillHookOutcome::Aborted, OutcomeOrigin::Worker),
+        (KillHookOutcome::Partial, OutcomeOrigin::Worker),
+        (KillHookOutcome::Undone, OutcomeOrigin::Worker),
+        (KillHookOutcome::UndoFailed, OutcomeOrigin::Worker),
+        (KillHookOutcome::Indeterminate, OutcomeOrigin::Worker),
+        (KillHookOutcome::Unknown, OutcomeOrigin::Warden),
     ];
     for (idx, (outcome, origin)) in v42_outcomes.into_iter().enumerate() {
         let rec = store
@@ -152,7 +152,7 @@ async fn sqlite_wal_append_only_triggers_and_reset_preserves_revoked_grants() {
         .record_outcome(
             "ord-wal-v42",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Unknown,
+            KillHookOutcome::Unknown,
             OutcomeOrigin::Worker,
             "tentativa_worker_unknown",
             "os-uid:1001:pid:42",
@@ -401,20 +401,20 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         .record_outcome(
             "ord-ipc-v42",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Unknown,
+            KillHookOutcome::Unknown,
             OutcomeOrigin::Warden,
             "timeout_zombie_ipc",
         )
         .await
         .unwrap();
-    assert_eq!(rec_ok.outcome, KillHookOutcomeV42::Unknown);
+    assert_eq!(rec_ok.outcome, KillHookOutcome::Unknown);
     assert_eq!(rec_ok.origin, OutcomeOrigin::Warden);
 
     let rec_worker_err = client
         .record_outcome(
             "ord-ipc-v42",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Unknown,
+            KillHookOutcome::Unknown,
             OutcomeOrigin::Worker,
             "worker_forjando_unknown",
         )
@@ -450,7 +450,7 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
             &serde_json::to_string(&WardenCommand::RecordOutcome {
                 order_id: "ord-ipc-2".into(),
                 target_address: "tool:x".into(),
-                outcome: KillHookOutcomeV42::Unknown,
+                outcome: KillHookOutcome::Unknown,
                 origin: OutcomeOrigin::Worker,
                 detail: "forged".into(),
             })

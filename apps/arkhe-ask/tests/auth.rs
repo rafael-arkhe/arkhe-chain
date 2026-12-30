@@ -457,36 +457,47 @@ async fn dast_http_input_validation_blocks_traversal_injection_and_crlf_without_
         }
     }
 
-    // Query com NUL, CRLF ou tamanho acima do limite é rejeitada com 400 sem vazar stack trace.
-    for malicious_query in [
-        "hello\r\nX-Injected: true".to_string(),
-        "hello\0world".to_string(),
-        "a".repeat(arkhe_ask::MAX_ASK_QUERY_BYTES + 1),
-    ] {
+    // Query com NUL, CRLF ou tamanho acima do limite é rejeitada com 400 sem vazar stack trace
+    // tanto em POST /v1/ask quanto em POST /v1/ask/stream.
+    for endpoint in ["/v1/ask", "/v1/ask/stream"] {
+        for malicious_query in [
+            "hello\r\nX-Injected: true".to_string(),
+            "hello\0world".to_string(),
+            "a".repeat(arkhe_ask::MAX_ASK_QUERY_BYTES + 1),
+        ] {
+            let resp = client
+                .post(format!("{base_url}{endpoint}"))
+                .bearer_auth(&token)
+                .json(&json!({"query": malicious_query}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "endpoint {endpoint} deveria rejeitar query maliciosa com 400"
+            );
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains("panicked at") && !body.contains("src/"));
+        }
+
+        // JSON malformado retorna 400 sem vazar stack trace.
         let resp = client
-            .post(format!("{base_url}/v1/ask"))
+            .post(format!("{base_url}{endpoint}"))
             .bearer_auth(&token)
-            .json(&json!({"query": malicious_query}))
+            .header("content-type", "application/json")
+            .body("{malformed-json")
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{endpoint} deveria rejeitar JSON malformado com 400"
+        );
         let body = resp.text().await.unwrap();
-        assert!(!body.contains("panicked at") && !body.contains("src/"));
+        assert!(!body.contains("panicked at") && !body.contains("backtrace"));
     }
-
-    // JSON malformado retorna 400 sem vazar stack trace.
-    let resp = client
-        .post(format!("{base_url}/v1/ask"))
-        .bearer_auth(&token)
-        .header("content-type", "application/json")
-        .body("{malformed-json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-    let body = resp.text().await.unwrap();
-    assert!(!body.contains("panicked at") && !body.contains("backtrace"));
 }
 
 #[tokio::test]

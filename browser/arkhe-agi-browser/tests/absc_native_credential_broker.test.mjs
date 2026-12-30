@@ -15,6 +15,11 @@ import {
   ABSC_CONTRACT_VERSION,
   ABSC_PROTOCOL_VERSION,
   ABSC_INVARIANT_IDS,
+  NATIVE_HOST_SCOPE_STATUS,
+  NATIVE_HOST_SCOPE_FREEZE_ADR,
+  ISOLATION_BACKENDS,
+  MIN_LANDLOCK_NET_ABI_VERSION,
+  ARKHE_CHAIN_ISOLATION_DEFAULTS,
   NATIVE_HANDSHAKE_STEPS,
   NATIVE_HOST_OPERATIONS,
   NATIVE_HOST_OPERATION_ALLOWLIST,
@@ -32,6 +37,7 @@ import {
   computeHandshakeTranscriptHash,
   createExtensionAuthResponse,
   verifyHostSessionAcceptance,
+  validateIsolationProfile,
   NativeMessagingHost,
   assertNoSecretLeakage,
   CredentialBroker,
@@ -1183,4 +1189,105 @@ test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34
     },
   });
   assert.notEqual(obs.epistemic_status, "VERIFIED_FACT");
+});
+
+/* -------------------------------------------------------------------------- */
+/* Consolidação P0-02 Pós-G5: DEFERRED_POST_G5 (ADR-032) e Isolamento         */
+/* -------------------------------------------------------------------------- */
+
+test("P0-02 consolidado marca NativeMessagingHost como DEFERRED_POST_G5 (ADR-032) e valida perfis Landlock/Firecracker pós-G5", () => {
+  assert.equal(NATIVE_HOST_SCOPE_STATUS, "DEFERRED_POST_G5");
+  assert.equal(NATIVE_HOST_SCOPE_FREEZE_ADR, "ADR-032");
+  assert.equal(NativeMessagingHost.SCOPE_STATUS, "DEFERRED_POST_G5");
+  assert.equal(NativeMessagingHost.SCOPE_FREEZE_ADR, "ADR-032");
+
+  // 1. Landlock LSM ABI >= 4 válido
+  const landlock = validateIsolationProfile({
+    backend: ISOLATION_BACKENDS.LANDLOCK_LSM,
+    abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+    restrict_network: true,
+    restrict_filesystem: true,
+  });
+  assert.equal(landlock.backend, ISOLATION_BACKENDS.LANDLOCK_LSM);
+  assert.equal(landlock.scope_status, "DEFERRED_POST_G5");
+  assert.equal(landlock.scope_freeze_adr, "ADR-032");
+
+  // 2. Firecracker microVM válido
+  const digest = `sha256:${"a".repeat(64)}`;
+  const firecracker = validateIsolationProfile({
+    backend: ISOLATION_BACKENDS.FIRECRACKER_MICRO_VM,
+    seccomp_strict: true,
+    jailer_binary: "/usr/bin/jailer",
+    firecracker_binary: "/usr/bin/firecracker",
+    kernel_digest: digest,
+    rootfs_digest: digest,
+    cgroup_v2: {
+      cpu_max: ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_cpu_max,
+      pids_max: ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_pids_max,
+      swap_max: ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_swap_max,
+    },
+  });
+  assert.equal(firecracker.backend, ISOLATION_BACKENDS.FIRECRACKER_MICRO_VM);
+  assert.equal(firecracker.scope_status, "DEFERRED_POST_G5");
+
+  // 3. Rejeita fail-closed variáveis permissivas em produção, ABI < 4 e backend desconhecido
+  assert.throws(
+    () =>
+      validateIsolationProfile(
+        {
+          backend: ISOLATION_BACKENDS.LANDLOCK_LSM,
+          abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+          restrict_network: true,
+          restrict_filesystem: true,
+        },
+        { ARKHE_DISABLE_SANDBOX: "1" },
+      ),
+    (err) =>
+      err instanceof NativeHostProtocolError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_PERMISSIVE_SANDBOX_FALLBACK,
+  );
+
+  assert.throws(
+    () =>
+      validateIsolationProfile({
+        backend: ISOLATION_BACKENDS.LANDLOCK_LSM,
+        abi_version: 3,
+        restrict_network: true,
+        restrict_filesystem: true,
+      }),
+    (err) =>
+      err instanceof NativeHostProtocolError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+  );
+
+  assert.throws(
+    () => validateIsolationProfile({ backend: "unconfined" }),
+    (err) =>
+      err instanceof NativeHostProtocolError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+  );
+
+  // 4. Ativação com enforcePostG5Gate=true falha fail-closed pré-G5 sem evidência completa
+  const extKeyPair = crypto.generateKeyPairSync("ed25519");
+  assert.throws(
+    () =>
+      new NativeMessagingHost({
+        trustedExtensions: { "ext-post-g5-test": extKeyPair.publicKey },
+        isolationProfile: landlock,
+        enforcePostG5Gate: true,
+      }),
+    (err) =>
+      err instanceof NativeHostProtocolError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_DEFERRED_POST_G5,
+  );
+
+  // 5. Instância de contrato expõe getScopeDeferralStatus() com DEFERRED_POST_G5 e perfil validado
+  const host = new NativeMessagingHost({
+    trustedExtensions: { "ext-post-g5-test": extKeyPair.publicKey },
+    isolationProfile: landlock,
+  });
+  const deferral = host.getScopeDeferralStatus();
+  assert.equal(deferral.scope_status, "DEFERRED_POST_G5");
+  assert.equal(deferral.adr_id, "ADR-032");
+  assert.equal(deferral.isolation_profile.backend, ISOLATION_BACKENDS.LANDLOCK_LSM);
 });

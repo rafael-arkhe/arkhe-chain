@@ -12,11 +12,14 @@ import crypto from "node:crypto";
 
 import {
   DOMAIN_SEPARATORS,
+  CAPABILITY_DOMAIN_SEPARATOR,
   REJECTION_CODES,
   SIGNATURE_ALGORITHMS,
   TRUST_SOURCES,
   POLICY_DECISIONS,
+  ABSC_ACTION_STATES,
   ACTION_STATES,
+  ABSC_CAPABILITY_FIELDS,
   CONTROL_STATES,
   AUDIT_STATES,
   CAPABILITY_SCHEMA_FIELDS,
@@ -235,7 +238,7 @@ test("AB-T019: JCS RFC 8785 fail-closed, parser JSON anti-chave-duplicada e iden
 /* AB-T020: Capability Token & Registry (AB-M20)                              */
 /* ========================================================================== */
 
-test("AB-T020: CapabilityRegistry emite 17 campos, valida assinatura em tempo constante, TTL, max_uses, anti-replay e revogação", () => {
+test("AB-T020: CapabilityRegistry emite 27 campos TLV (ABSC-CAPABILITY-C14N-1), valida assinatura em tempo constante, TTL, max_uses, anti-replay e revogação", () => {
   let now = 1_700_000_000_000;
   const secretKey = crypto.randomBytes(32);
   const registry = new CapabilityRegistry({
@@ -260,18 +263,34 @@ test("AB-T020: CapabilityRegistry emite 17 campos, valida assinatura em tempo co
     policy_version: "v0.1",
   });
 
-  // Valida que todos os 17 campos estão presentes
+  // Valida contrato unificado: 27 campos TLV + separador "ARKHE-AGI-BROWSER/CAPABILITY/v1\0"
+  assert.equal(CAPABILITY_SCHEMA_FIELDS.length, 27);
+  assert.equal(ABSC_CAPABILITY_FIELDS.length, 27);
+  assert.equal(DOMAIN_SEPARATORS.CAPABILITY, "ARKHE-AGI-BROWSER/CAPABILITY/v1\0");
+  assert.ok(CAPABILITY_DOMAIN_SEPARATOR.equals(Buffer.from("ARKHE-AGI-BROWSER/CAPABILITY/v1\0", "ascii")));
+  assert.equal(ACTION_STATES, ABSC_ACTION_STATES);
+  for (const requiredState of [
+    "INTENT_DURABLE",
+    "DISPATCH_READY",
+    "ACKNOWLEDGED",
+    "OUTCOME_PENDING",
+    "UNCONFIRMED",
+    "CANCELLED_BEFORE_DISPATCH",
+    "CONTAINED",
+  ]) {
+    assert.equal(ABSC_ACTION_STATES[requiredState], requiredState);
+  }
   for (const field of CAPABILITY_SCHEMA_FIELDS) {
     assert.ok(Object.prototype.hasOwnProperty.call(token, field), `Campo ausente: ${field}`);
+    assert.ok(Object.prototype.hasOwnProperty.call(token.fields, field), `Campo ausente em token.fields: ${field}`);
   }
 
-  // Valida preimage canônico com separador ARKHE-AGI-BROWSER-CAPABILITY-v0.1\n
-  const { signature, ...withoutSig } = token;
+  // Valida assinatura sobre SHA256(TLV_preimage)
   const expectedSig = crypto
     .createHmac("sha256", secretKey)
-    .update(Buffer.from(`${DOMAIN_SEPARATORS.CAPABILITY}${canonicalizeJcs(withoutSig)}`, "utf8"))
+    .update(Buffer.from(token.preimage_sha256, "hex"))
     .digest("hex");
-  assert.equal(signature, expectedSig);
+  assert.equal(token.signature, expectedSig);
 
   // Positivo: verificação e consumo
   assert.equal(registry.verify(token).valid, true);
@@ -338,8 +357,8 @@ test("AB-T020: CapabilityRegistry emite 17 campos, valida assinatura em tempo co
     ttl_ms: 30_000,
     max_uses: 1,
   });
-  registry.revoke(revocableToken.capability_id, "USER_CANCELLED");
-  assert.equal(registry.isRevoked(revocableToken.capability_id), true);
+  registry.revoke(revocableToken.token_id, "USER_CANCELLED");
+  assert.equal(registry.isRevoked(revocableToken.token_id), true);
   assert.throws(
     () => registry.verify(revocableToken),
     (err) => err instanceof TrustLayerError && err.code === REJECTION_CODES.REJECTED_REVOKED_CAPABILITY,

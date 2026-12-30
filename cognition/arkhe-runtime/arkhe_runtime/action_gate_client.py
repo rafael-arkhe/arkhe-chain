@@ -85,6 +85,7 @@ from arkhe_runtime.inference_envelope import (
     compute_bitllm_receipt_digest,
     compute_inference_envelope_digest,
     compute_sha256_hex,
+    is_strict_uint256,
     is_valid_hardware_quote,
     normalize_bytes32_strict,
     normalize_evm_address_strict,
@@ -1018,7 +1019,7 @@ def validate_inference_envelope(
     )
     if (
         isinstance(envelope.hardware_quote, str)
-        and envelope.hardware_quote.strip() == UNATTESTED_LOCAL_HARDWARE_QUOTE
+        and envelope.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
         and resolved_tier == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
     ):
         return EnvelopeValidationResult(
@@ -1072,8 +1073,9 @@ def validate_inference_envelope(
         )
 
     if (
-        receipt.prompt_tokens < 0
-        or receipt.completion_tokens < 0
+        not is_strict_uint256(receipt.prompt_tokens)
+        or not is_strict_uint256(receipt.completion_tokens)
+        or not is_strict_uint256(receipt.accounted_tokens)
         or (receipt.prompt_tokens == 0 and receipt.completion_tokens == 0)
     ):
         return EnvelopeValidationResult(
@@ -1082,8 +1084,15 @@ def validate_inference_envelope(
             detail="contagem de tokens inválida no recibo BitLLM",
         )
 
-    expected_tokens = compute_accounted_tokens(receipt.prompt_tokens, receipt.completion_tokens)
-    if int(receipt.accounted_tokens) != expected_tokens:
+    try:
+        expected_tokens = compute_accounted_tokens(receipt.prompt_tokens, receipt.completion_tokens)
+    except ValueError:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="contagem de tokens excede o limite uint256 no recibo BitLLM",
+        )
+    if receipt.accounted_tokens != expected_tokens:
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,

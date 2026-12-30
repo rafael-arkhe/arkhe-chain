@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import socket
@@ -12,6 +13,9 @@ import urllib.request
 
 import numpy as np
 from arkhe_runtime.broker_service import (
+    _build_ranked_actions,
+    _Handler,
+    _parse_advisory_query,
     bind_service,
     probe,
 )
@@ -125,6 +129,49 @@ class BrokerServiceTests(unittest.TestCase):
             service.shutdown()
             thread.join(timeout=2)
             service.server_close()
+
+    def test_parse_advisory_query_rejects_non_finite_and_bool_defaults(self):
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+        for key in ("cpu_usage", "network_latency", "active_connections", "memory_usage"):
+            for bad in bad_scalars:
+                defaults = {
+                    "cpu_usage": 35.0,
+                    "network_latency": 25.0,
+                    "active_connections": 150.0,
+                    "memory_usage": 45.0,
+                }
+                defaults[key] = bad
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaises(ValueError):
+                        _parse_advisory_query("", defaults)
+
+    def test_build_ranked_actions_rejects_non_finite_and_bool_values(self):
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+        for bad in bad_scalars:
+            plan = {
+                "horizon": 2,
+                "subgoals": [
+                    {"candidates": [{"action": "SHED_LIGHT_LOAD", "value": bad, "ethics": "ALLOW"}]}
+                ],
+            }
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    _build_ranked_actions(plan)
+
+    def test_handler_send_enforces_allow_nan_false(self):
+        handler = object.__new__(_Handler)
+        handler.wfile = io.BytesIO()
+        headers_sent: list[tuple[str, str]] = []
+        handler.send_response = lambda _status: headers_sent.append(("status", str(_status)))
+        handler.send_header = lambda k, v: headers_sent.append((k, v))
+        handler.end_headers = lambda: headers_sent.append(("end", ""))
+
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    handler._send({"metric": bad})
+        self.assertEqual(headers_sent, [])
+        self.assertEqual(handler.wfile.getvalue(), b"")
 
 
 def _unbound_port() -> int:
