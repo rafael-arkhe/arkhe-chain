@@ -518,7 +518,12 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     title: "Benchmark Público",
   });
 
-  assert.equal(obs.schema_version, "RC-M01..M12/v0.1");
+  assert.equal(obs.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(obs.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(obs.reality_ir_document.format, "arkhe.reality-ir");
+  assert.equal(obs.reality_ir_document.format_version, "0");
+  assert.equal(obs.artifact_sha256, obs.rir_c14n_2_digest.hex);
+  assert.equal(obs.rir_c14n_2_digest.domain_separator, "arkhe.reality-ir.v0:RIR-C14N-2");
   assert.equal(obs.node_type, KnowledgeNodeType.OBSERVATION);
   assert.equal(obs.epistemic_status, EpistemicStatus.UNVERIFIED_OBSERVATION);
   assert.equal(obs.can_authorize_browser_action, false);
@@ -528,6 +533,9 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     statement: "A latência p99 observada na captura foi de 42ms.",
   });
 
+  assert.equal(claim.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(claim.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(claim.artifact_sha256, claim.rir_c14n_2_digest.hex);
   assert.equal(claim.node_type, KnowledgeNodeType.CANDIDATE_CLAIM);
   assert.equal(claim.epistemic_status, EpistemicStatus.CANDIDATE_CLAIM);
   assert.equal(claim.can_authorize_browser_action, false);
@@ -559,7 +567,7 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
   );
 });
 
-test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR-C14N-2) sem alterar schema_version legado", () => {
+test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR-C14N-2) preservando schema_version canônico", () => {
   const bridge = new RealityCompilerBridge();
 
   const obs = bridge.compileCapturedPageToObservation({
@@ -573,8 +581,8 @@ test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR
   const obsEnvelope = bridge.toRealityIrV0Envelope(obs);
   const obsEnvelopeStandalone = toRealityIrV0Envelope(obs);
 
-  // Contrato legado permanece intacto
-  assert.equal(obs.schema_version, "RC-M01..M12/v0.1");
+  // Contrato canônico arkhe.reality_ir.v0 preservado
+  assert.equal(obs.schema_version, "arkhe.reality_ir.v0");
   assert.equal(obs.epistemic_status, EpistemicStatus.UNVERIFIED_OBSERVATION);
   assert.equal(obs.can_authorize_browser_action, false);
 
@@ -594,7 +602,7 @@ test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR
   assert.equal(obsEnvelope.collection_presence.hypotheses, "ABSENT");
   assert.equal(obsEnvelope.observations.length, 1);
   assert.equal(obsEnvelope.observations[0].id, obs.observation_id);
-  assert.equal(obsEnvelope.extensions.ab_m17_legacy_schema_version, "RC-M01..M12/v0.1");
+  assert.equal(obsEnvelope.extensions.ab_m17_legacy_schema_version, "arkhe.reality_ir.v0");
   assert.equal(obsEnvelope.extensions.can_authorize_browser_action, false);
 
   // CandidateClaim mapeado para hypotheses com createdAt explícito
@@ -606,7 +614,7 @@ test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR
     domain: "performance-benchmark",
     scope: "browser-capture-v0",
   });
-  assert.equal(claim.schema_version, "RC-M01..M12/v0.1");
+  assert.equal(claim.schema_version, "arkhe.reality_ir.v0");
   assert.equal(claimEnvelope.header.epistemic_state, "PROPOSED");
   assert.equal(claimEnvelope.semantic_contract.domain, "performance-benchmark");
   assert.equal(claimEnvelope.collection_presence.hypotheses, "PRESENT");

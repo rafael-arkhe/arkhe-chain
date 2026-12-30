@@ -111,6 +111,54 @@ export const RejectionCode = Object.freeze({
   REJECTED_INTEGRITY_MISMATCH: "REJECTED_INTEGRITY_MISMATCH",
 });
 
+/** Contrato canônico Reality IR v0 (`arkhe.reality_ir.v0` / `RIR-C14N-2`). */
+export const REALITY_IR_V0_CONTRACT = Object.freeze({
+  schema_version: "arkhe.reality_ir.v0",
+  format: "arkhe.reality-ir",
+  format_version: "0",
+  canonicalization_profile: "RIR-C14N-2",
+  domain_separator: "arkhe.reality-ir.v0:RIR-C14N-2",
+  traceability_matrix_version: "RIR-TRACEABILITY-MATRIX-v0.2",
+  producer: "arkhe-agi-browser/AB-M17",
+  domain: "browser.research",
+  scope: "arkhe-agi-browser/AB-M17",
+  collection_names: Object.freeze([
+    "domain_registry",
+    "entities",
+    "state_variables",
+    "relations",
+    "equations",
+    "constraints",
+    "causal_structure",
+    "observations",
+    "hypotheses",
+    "assumptions",
+    "inferences",
+    "predictions",
+    "interventions",
+    "evidence",
+    "validity_conditions",
+  ]),
+});
+
+const NODE_TYPE_TO_RIR_COLLECTION = Object.freeze({
+  [KnowledgeNodeType.OBSERVATION]: "observations",
+  [KnowledgeNodeType.CANDIDATE_CLAIM]: "hypotheses",
+  [KnowledgeNodeType.INFERENCE]: "inferences",
+  [KnowledgeNodeType.HYPOTHESIS]: "hypotheses",
+  [KnowledgeNodeType.SIMULATION_RESULT]: "predictions",
+  [KnowledgeNodeType.EVALUATION_RECORD]: "evidence",
+});
+
+const NODE_TYPE_TO_RIR_EPISTEMIC_STATE = Object.freeze({
+  [KnowledgeNodeType.OBSERVATION]: "UNASSESSED",
+  [KnowledgeNodeType.CANDIDATE_CLAIM]: "PROPOSED",
+  [KnowledgeNodeType.INFERENCE]: "PROPOSED",
+  [KnowledgeNodeType.HYPOTHESIS]: "PROPOSED",
+  [KnowledgeNodeType.SIMULATION_RESULT]: "PROPOSED",
+  [KnowledgeNodeType.EVALUATION_RECORD]: "INCONCLUSIVE",
+});
+
 /** Schemas descritivos dos contratos de interface AB-M08..AB-M18. */
 export const SCHEMAS = Object.freeze({
   CognitiveRequest: Object.freeze({
@@ -158,13 +206,18 @@ export const SCHEMAS = Object.freeze({
   RealityCompilerArtifact: Object.freeze({
     required: Object.freeze([
       "schema_version",
+      "canonicalization_profile",
       "module_id",
       "node_type",
       "epistemic_status",
       "can_authorize_browser_action",
+      "reality_ir_document",
+      "rir_c14n_2_digest",
       "artifact_sha256",
     ]),
     invariants: Object.freeze({
+      schema_version: REALITY_IR_V0_CONTRACT.schema_version,
+      canonicalization_profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
       can_authorize_browser_action: false,
     }),
   }),
@@ -322,6 +375,297 @@ export function sha256Hex(input) {
     );
   }
   return hash.digest("hex");
+}
+
+function compareUnicodeCodePoints(a, b) {
+  const iterA = a[Symbol.iterator]();
+  const iterB = b[Symbol.iterator]();
+  while (true) {
+    const nextA = iterA.next();
+    const nextB = iterB.next();
+    if (nextA.done && nextB.done) {
+      return 0;
+    }
+    if (nextA.done) {
+      return -1;
+    }
+    if (nextB.done) {
+      return 1;
+    }
+    const cpA = nextA.value.codePointAt(0);
+    const cpB = nextB.value.codePointAt(0);
+    if (cpA !== cpB) {
+      return cpA - cpB;
+    }
+  }
+}
+
+function normalizeRirJsonTree(value) {
+  if (value === null || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT,
+        "AB-M17",
+        "Números não finitos (NaN/Infinity) são proibidos na canonicalização RIR-C14N-2."
+      );
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (typeof value === "string") {
+    return value.normalize("NFC");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeRirJsonTree(item));
+  }
+  if (isPlainObject(value)) {
+    const sortedKeys = Object.keys(value)
+      .filter((k) => value[k] !== undefined)
+      .sort(compareUnicodeCodePoints);
+    const normalized = {};
+    for (const key of sortedKeys) {
+      normalized[key.normalize("NFC")] = normalizeRirJsonTree(value[key]);
+    }
+    return normalized;
+  }
+  throw new CognitiveBridgeError(
+    RejectionCode.REJECTED_INVALID_INPUT,
+    "AB-M17",
+    `Tipo não serializável em RIR-C14N-2: ${typeof value}.`
+  );
+}
+
+function serializeRirCanonicalJson(value) {
+  if (value === null) {
+    return "null";
+  }
+  const t = typeof value;
+  if (t === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (t === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT,
+        "AB-M17",
+        "Números não finitos (NaN/Infinity) são proibidos em RIR-C14N-2."
+      );
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (t === "string") {
+    return JSON.stringify(value.normalize("NFC"));
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => serializeRirCanonicalJson(item)).join(",")}]`;
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort(compareUnicodeCodePoints);
+  const pairs = keys.map(
+    (k) => `${JSON.stringify(k.normalize("NFC"))}:${serializeRirCanonicalJson(value[k])}`
+  );
+  return `{${pairs.join(",")}}`;
+}
+
+/**
+ * Calcula o `Digest` criptográfico canônico `RIR-C14N-2` com separador de domínio
+ * (`arkhe.reality-ir.v0:RIR-C14N-2\x00 || canonical_bytes`), em paridade 1:1 com
+ * `python/reality_compiler/rir_v0_c14n2.py::compute_rir_c14n_2_digest`.
+ */
+export function computeRirC14n2Digest(
+  canonicalBytes,
+  domainSeparator = REALITY_IR_V0_CONTRACT.domain_separator
+) {
+  if (!(canonicalBytes instanceof Uint8Array)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "canonicalBytes deve ser Uint8Array para cálculo do digest RIR-C14N-2."
+    );
+  }
+  if (!isNonEmptyString(domainSeparator)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "domainSeparator não vazio é obrigatório para digest RIR-C14N-2."
+    );
+  }
+  const hash = createHash("sha256");
+  hash.update(domainSeparator, "utf8");
+  hash.update(Buffer.from([0x00]));
+  hash.update(canonicalBytes);
+  return deepFreeze({
+    algorithm: "sha256",
+    hex: hash.digest("hex"),
+    domain_separator: domainSeparator,
+  });
+}
+
+/**
+ * Canonicaliza um documento `arkhe.reality-ir` v0 segundo o perfil `RIR-C14N-2`
+ * em paridade byte-a-byte com `python/reality_compiler/rir_v0_c14n2.py::canonicalize_rir_c14n_2`.
+ */
+export function canonicalizeRirC14n2(document) {
+  if (!isPlainObject(document)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "AB-M17",
+      "Documento Reality IR v0 deve ser um objeto JSON."
+    );
+  }
+
+  const provenanceInput = isPlainObject(document.provenance) ? document.provenance : {};
+  const inputDigests = Array.isArray(provenanceInput.input_digests)
+    ? provenanceInput.input_digests
+        .map((d) => ({
+          algorithm: String(d.algorithm),
+          hex: String(d.hex),
+          domain_separator: String(d.domain_separator),
+        }))
+        .sort((a, b) => {
+          const c1 = compareUnicodeCodePoints(a.algorithm, b.algorithm);
+          if (c1 !== 0) return c1;
+          const c2 = compareUnicodeCodePoints(a.domain_separator, b.domain_separator);
+          if (c2 !== 0) return c2;
+          return compareUnicodeCodePoints(a.hex, b.hex);
+        })
+    : [];
+
+  const provenanceCanonical = {
+    producer: provenanceInput.producer,
+    traceability_matrix_version:
+      provenanceInput.traceability_matrix_version ?? REALITY_IR_V0_CONTRACT.traceability_matrix_version,
+    input_digests: inputDigests,
+  };
+
+  const uncertaintyInput = isPlainObject(document.uncertainty_model)
+    ? document.uncertainty_model
+    : { profile: "EXACT", specs: [] };
+  const uncertaintyCanonical = {
+    profile: uncertaintyInput.profile ?? "EXACT",
+    specs: Array.isArray(uncertaintyInput.specs)
+      ? [...uncertaintyInput.specs].sort((a, b) =>
+          compareUnicodeCodePoints(String(a?.spec_id ?? ""), String(b?.spec_id ?? ""))
+        )
+      : [],
+  };
+
+  const canonicalObj = {
+    format: document.format,
+    format_version: document.format_version,
+    canonicalization_profile: document.canonicalization_profile,
+    header: document.header,
+    semantic_contract: document.semantic_contract,
+    provenance: provenanceCanonical,
+    uncertainty_model: uncertaintyCanonical,
+    extensions: isPlainObject(document.extensions) ? document.extensions : {},
+    collection_presence: document.collection_presence,
+  };
+
+  for (const colName of REALITY_IR_V0_CONTRACT.collection_names) {
+    const presence = document.collection_presence?.[colName];
+    if (presence === "EMPTY") {
+      canonicalObj[colName] = [];
+    } else if (presence === "PRESENT") {
+      const items = Array.isArray(document[colName]) ? document[colName] : [];
+      const normalizedItems = items.map((item) => normalizeRirJsonTree(item));
+      normalizedItems.sort((a, b) => {
+        const idCmp = compareUnicodeCodePoints(String(a?.id ?? ""), String(b?.id ?? ""));
+        if (idCmp !== 0) {
+          return idCmp;
+        }
+        return compareUnicodeCodePoints(serializeRirCanonicalJson(a), serializeRirCanonicalJson(b));
+      });
+      canonicalObj[colName] = normalizedItems;
+    }
+  }
+
+  const normalizedRoot = normalizeRirJsonTree(canonicalObj);
+  const canonicalText = serializeRirCanonicalJson(normalizedRoot);
+  const canonicalBytes = new Uint8Array(Buffer.from(canonicalText, "utf8"));
+  const digest = computeRirC14n2Digest(canonicalBytes, REALITY_IR_V0_CONTRACT.domain_separator);
+
+  return deepFreeze({
+    profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
+    canonical_bytes: canonicalBytes,
+    digest,
+  });
+}
+
+function buildCollectionPresenceMap(presentCollection) {
+  const map = {};
+  for (const colName of REALITY_IR_V0_CONTRACT.collection_names) {
+    map[colName] = colName === presentCollection ? "PRESENT" : "ABSENT";
+  }
+  return map;
+}
+
+function buildSignedRealityIrV0Document({
+  documentId,
+  title,
+  createdAt,
+  epistemicState,
+  sourceDigest = null,
+  inputDigests = [],
+  extensions = {},
+  collectionName,
+  collectionItems,
+}) {
+  const header = {
+    document_id: documentId,
+    title,
+    created_at: createdAt,
+    epistemic_state: epistemicState,
+    validation_state: "NOT_VALIDATED",
+    ...(sourceDigest !== null ? { source_digest: sourceDigest } : {}),
+  };
+
+  const baseDocument = {
+    format: REALITY_IR_V0_CONTRACT.format,
+    format_version: REALITY_IR_V0_CONTRACT.format_version,
+    canonicalization_profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
+    header,
+    semantic_contract: {
+      domain: REALITY_IR_V0_CONTRACT.domain,
+      scope: REALITY_IR_V0_CONTRACT.scope,
+      strict_additional_properties: true,
+      belnap_four_valued: true,
+      require_intervention_authorization: true,
+    },
+    provenance: {
+      producer: REALITY_IR_V0_CONTRACT.producer,
+      traceability_matrix_version: REALITY_IR_V0_CONTRACT.traceability_matrix_version,
+      input_digests: inputDigests,
+    },
+    uncertainty_model: {
+      profile: "EPISTEMIC",
+      specs: [],
+    },
+    extensions,
+    collection_presence: buildCollectionPresenceMap(collectionName),
+    [collectionName]: collectionItems,
+  };
+
+  const c14n = canonicalizeRirC14n2(baseDocument);
+  const signedDocument = {
+    ...baseDocument,
+    provenance: {
+      ...baseDocument.provenance,
+      canonical_digest: {
+        algorithm: c14n.digest.algorithm,
+        hex: c14n.digest.hex,
+        domain_separator: c14n.digest.domain_separator,
+      },
+    },
+  };
+
+  return {
+    realityIrDocument: signedDocument,
+    rirDigest: c14n.digest,
+  };
 }
 
 function assertValidIsoTimestamp(value, moduleId, fieldName, rejectionCode = RejectionCode.REJECTED_PROVENANCE_INCOMPLETE) {
@@ -1468,27 +1812,73 @@ export class RealityCompilerBridge {
       );
     }
 
-    const core = {
-      schema_version: "RC-M01..M12/v0.1",
+    const capturedAt = capturedPage.captured_at.trim();
+    const title = isNonEmptyString(capturedPage.title) ? capturedPage.title.trim() : undefined;
+    const provenance = {
+      source_url: sourceUrl,
+      captured_at: capturedAt,
+      tab_identity: tabIdentity,
+      content_sha256: contentSha256,
+    };
+
+    const seedSha256 = sha256Hex(
+      canonicalizeJson({
+        module_id: "AB-M17",
+        node_type: KnowledgeNodeType.OBSERVATION,
+        provenance,
+        ...(title !== undefined ? { title } : {}),
+      })
+    );
+    const observationId = `obs_${seedSha256.slice(0, 24)}`;
+    const sourceDigest = {
+      algorithm: "sha256",
+      hex: contentSha256,
+      domain_separator: "arkhe.reality-ir.v0:browser-capture",
+    };
+
+    const { realityIrDocument, rirDigest } = buildSignedRealityIrV0Document({
+      documentId: `rir:ab-m17:${observationId}`,
+      title: title ?? `Browser Observation (${sourceUrl})`,
+      createdAt: capturedAt,
+      epistemicState: NODE_TYPE_TO_RIR_EPISTEMIC_STATE[KnowledgeNodeType.OBSERVATION],
+      sourceDigest: { ...sourceDigest },
+      inputDigests: [{ ...sourceDigest }],
+      extensions: {
+        can_authorize_browser_action: false,
+        epistemic_status: EpistemicStatus.UNVERIFIED_OBSERVATION,
+        module_id: "AB-M17",
+        node_type: KnowledgeNodeType.OBSERVATION,
+        trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+      },
+      collectionName: NODE_TYPE_TO_RIR_COLLECTION[KnowledgeNodeType.OBSERVATION],
+      collectionItems: [
+        {
+          id: observationId,
+          epistemic_state: NODE_TYPE_TO_RIR_EPISTEMIC_STATE[KnowledgeNodeType.OBSERVATION],
+          validation_state: "NOT_VALIDATED",
+          digest: { ...sourceDigest },
+          source_url: sourceUrl,
+          captured_at: capturedAt,
+          tab_identity: clonePlain(tabIdentity),
+          ...(title !== undefined ? { title } : {}),
+        },
+      ],
+    });
+
+    return deepFreeze({
+      observation_id: observationId,
+      schema_version: REALITY_IR_V0_CONTRACT.schema_version,
+      canonicalization_profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
       module_id: "AB-M17",
       node_type: KnowledgeNodeType.OBSERVATION,
       epistemic_status: EpistemicStatus.UNVERIFIED_OBSERVATION,
       can_authorize_browser_action: false,
       trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
-      provenance: {
-        source_url: sourceUrl,
-        captured_at: capturedPage.captured_at.trim(),
-        tab_identity: tabIdentity,
-        content_sha256: contentSha256,
-      },
-      ...(isNonEmptyString(capturedPage.title) ? { title: capturedPage.title.trim() } : {}),
-    };
-
-    const artifactSha256 = sha256Hex(canonicalizeJson(core));
-    return deepFreeze({
-      observation_id: `obs_${artifactSha256.slice(0, 24)}`,
-      ...core,
-      artifact_sha256: artifactSha256,
+      provenance,
+      ...(title !== undefined ? { title } : {}),
+      reality_ir_document: realityIrDocument,
+      rir_c14n_2_digest: { ...rirDigest },
+      artifact_sha256: rirDigest.hex,
     });
   }
 
@@ -1513,23 +1903,77 @@ export class RealityCompilerBridge {
     }
     this.#assertNoForbiddenPromotion(claimPayload);
 
-    const core = {
-      schema_version: "RC-M01..M12/v0.1",
+    const statement = claimPayload.statement.trim();
+    const metadata = claimPayload.metadata !== undefined ? clonePlain(claimPayload.metadata) : undefined;
+    const createdAt = isNonEmptyString(claimPayload.created_at)
+      ? claimPayload.created_at.trim()
+      : isNonEmptyString(observation.provenance?.captured_at)
+        ? observation.provenance.captured_at.trim()
+        : "1970-01-01T00:00:00Z";
+
+    const seedSha256 = sha256Hex(
+      canonicalizeJson({
+        module_id: "AB-M17",
+        node_type: KnowledgeNodeType.CANDIDATE_CLAIM,
+        derived_from_observation_id: observation.observation_id,
+        statement,
+        ...(metadata !== undefined ? { metadata } : {}),
+      })
+    );
+    const claimId = `clm_${seedSha256.slice(0, 24)}`;
+
+    const inputDigests =
+      isNonEmptyString(observation.artifact_sha256) && SHA256_HEX_REGEX.test(observation.artifact_sha256)
+        ? [
+            {
+              algorithm: "sha256",
+              hex: observation.artifact_sha256,
+              domain_separator: REALITY_IR_V0_CONTRACT.domain_separator,
+            },
+          ]
+        : [];
+
+    const { realityIrDocument, rirDigest } = buildSignedRealityIrV0Document({
+      documentId: `rir:ab-m17:${claimId}`,
+      title: `Candidate Claim (${observation.observation_id})`,
+      createdAt,
+      epistemicState: NODE_TYPE_TO_RIR_EPISTEMIC_STATE[KnowledgeNodeType.CANDIDATE_CLAIM],
+      inputDigests,
+      extensions: {
+        can_authorize_browser_action: false,
+        epistemic_status: EpistemicStatus.CANDIDATE_CLAIM,
+        module_id: "AB-M17",
+        node_type: KnowledgeNodeType.CANDIDATE_CLAIM,
+        trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+      },
+      collectionName: NODE_TYPE_TO_RIR_COLLECTION[KnowledgeNodeType.CANDIDATE_CLAIM],
+      collectionItems: [
+        {
+          id: claimId,
+          epistemic_state: NODE_TYPE_TO_RIR_EPISTEMIC_STATE[KnowledgeNodeType.CANDIDATE_CLAIM],
+          validation_state: "NOT_VALIDATED",
+          derived_from_observation_id: observation.observation_id,
+          statement,
+          ...(metadata !== undefined ? { metadata: clonePlain(metadata) } : {}),
+        },
+      ],
+    });
+
+    return deepFreeze({
+      claim_id: claimId,
+      schema_version: REALITY_IR_V0_CONTRACT.schema_version,
+      canonicalization_profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
       module_id: "AB-M17",
       node_type: KnowledgeNodeType.CANDIDATE_CLAIM,
       epistemic_status: EpistemicStatus.CANDIDATE_CLAIM,
       can_authorize_browser_action: false,
       trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
       derived_from_observation_id: observation.observation_id,
-      statement: claimPayload.statement.trim(),
-      ...(claimPayload.metadata !== undefined ? { metadata: clonePlain(claimPayload.metadata) } : {}),
-    };
-
-    const artifactSha256 = sha256Hex(canonicalizeJson(core));
-    return deepFreeze({
-      claim_id: `clm_${artifactSha256.slice(0, 24)}`,
-      ...core,
-      artifact_sha256: artifactSha256,
+      statement,
+      ...(metadata !== undefined ? { metadata } : {}),
+      reality_ir_document: realityIrDocument,
+      rir_c14n_2_digest: { ...rirDigest },
+      artifact_sha256: rirDigest.hex,
     });
   }
 
@@ -1563,20 +2007,59 @@ export class RealityCompilerBridge {
     delete sanitizedPayload.epistemic_status;
     delete sanitizedPayload.can_authorize_browser_action;
 
-    const core = {
-      schema_version: "RC-M01..M12/v0.1",
+    const createdAt = isNonEmptyString(sanitizedPayload.created_at)
+      ? sanitizedPayload.created_at.trim()
+      : isNonEmptyString(sanitizedPayload.captured_at)
+        ? sanitizedPayload.captured_at.trim()
+        : "1970-01-01T00:00:00Z";
+
+    const seedSha256 = sha256Hex(
+      canonicalizeJson({
+        module_id: "AB-M17",
+        node_type: nodeType,
+        epistemic_status: expectedStatus,
+        payload: sanitizedPayload,
+      })
+    );
+    const artifactId = `rc_${nodeType.toLowerCase()}_${seedSha256.slice(0, 20)}`;
+    const rirCollection = NODE_TYPE_TO_RIR_COLLECTION[nodeType];
+    const rirEpistemicState = NODE_TYPE_TO_RIR_EPISTEMIC_STATE[nodeType];
+
+    const collectionItem = {
+      id: artifactId,
+      epistemic_state: rirEpistemicState,
+      validation_state: "NOT_VALIDATED",
+      ...(rirCollection === "evidence" ? { evidence_truth: "NEITHER" } : {}),
+      payload: clonePlain(sanitizedPayload),
+    };
+
+    const { realityIrDocument, rirDigest } = buildSignedRealityIrV0Document({
+      documentId: `rir:ab-m17:${artifactId}`,
+      title: `Reality Compiler Artifact (${nodeType})`,
+      createdAt,
+      epistemicState: rirEpistemicState,
+      extensions: {
+        can_authorize_browser_action: false,
+        epistemic_status: expectedStatus,
+        module_id: "AB-M17",
+        node_type: nodeType,
+      },
+      collectionName: rirCollection,
+      collectionItems: [collectionItem],
+    });
+
+    return deepFreeze({
+      artifact_id: artifactId,
+      schema_version: REALITY_IR_V0_CONTRACT.schema_version,
+      canonicalization_profile: REALITY_IR_V0_CONTRACT.canonicalization_profile,
       module_id: "AB-M17",
       node_type: nodeType,
       epistemic_status: expectedStatus,
       can_authorize_browser_action: false,
       payload: sanitizedPayload,
-    };
-
-    const artifactSha256 = sha256Hex(canonicalizeJson(core));
-    return deepFreeze({
-      artifact_id: `rc_${nodeType.toLowerCase()}_${artifactSha256.slice(0, 20)}`,
-      ...core,
-      artifact_sha256: artifactSha256,
+      reality_ir_document: realityIrDocument,
+      rir_c14n_2_digest: { ...rirDigest },
+      artifact_sha256: rirDigest.hex,
     });
   }
 
@@ -1584,30 +2067,14 @@ export class RealityCompilerBridge {
    * Conversor explícito `AB-M17` -> envelope Reality IR v0 (`arkhe.reality-ir`,
    * `format_version = "0"`, `canonicalization_profile = "RIR-C14N-2"`) validável por
    * `python/reality_compiler/rir_v0_c14n2.py::validate_reality_ir_v0`, preservando
-   * intactos os artefatos legados (`schema_version = "RC-M01..M12/v0.1"`).
+   * o `schema_version` canônico (`arkhe.reality_ir.v0`) emitido pela ponte.
    */
   toRealityIrV0Envelope(artifact, options = {}) {
     return toRealityIrV0Envelope(artifact, options);
   }
 }
 
-const REALITY_IR_V0_COLLECTIONS = Object.freeze([
-  "domain_registry",
-  "entities",
-  "state_variables",
-  "relations",
-  "equations",
-  "constraints",
-  "causal_structure",
-  "observations",
-  "hypotheses",
-  "assumptions",
-  "inferences",
-  "predictions",
-  "interventions",
-  "evidence",
-  "validity_conditions",
-]);
+const REALITY_IR_V0_COLLECTIONS = REALITY_IR_V0_CONTRACT.collection_names;
 
 const AB_M17_NODE_TYPE_TO_RIR_V0 = Object.freeze({
   [KnowledgeNodeType.OBSERVATION]: Object.freeze({
@@ -1680,8 +2147,8 @@ function assertJsonFiniteValue(value, context = "artifact") {
 }
 
 /**
- * Converte um artefato legado `AB-M17` (`RC-M01..M12/v0.1`) em envelope
- * Reality IR v0 (`arkhe.reality-ir`, perfil `RIR-C14N-2`) sem alterar o formato legado.
+ * Converte um artefato `AB-M17` (`arkhe.reality_ir.v0`) em envelope
+ * Reality IR v0 (`arkhe.reality-ir`, perfil `RIR-C14N-2`) preservando os metadados de origem.
  *
  * @param {Record<string, unknown>} artifact
  * @param {Record<string, unknown>} [options]
@@ -1879,7 +2346,7 @@ export function toRealityIrV0Envelope(artifact, options = {}) {
     extensions: {
       ab_m17_legacy_schema_version: isNonEmptyString(artifact.schema_version)
         ? artifact.schema_version.trim()
-        : "RC-M01..M12/v0.1",
+        : REALITY_IR_V0_CONTRACT.schema_version,
       ab_m17_module_id: "AB-M17",
       ab_m17_node_type: artifact.node_type,
       ab_m17_epistemic_status: artifact.epistemic_status,
