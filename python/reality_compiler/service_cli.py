@@ -754,6 +754,13 @@ class RealityCompilerServiceProtocol(Protocol):
     ) -> ReadinessReport: ...
 
 
+@runtime_checkable
+class BehavioralEvidenceCollectorProtocol(Protocol):
+    """Protocolo público do coletor executável de evidências comportamentais RC-T001..RC-T016."""
+
+    def collect(self, *, seed: int = 42) -> EvidenceBundleInput: ...
+
+
 # ---------------------------------------------------------------------------
 # Descoberta dinâmica da Onda 1 e portão de prontidão RC-AC01..RC-AC25
 # ---------------------------------------------------------------------------
@@ -1365,6 +1372,15 @@ def export_gate_evidence(
         }
 
     return exported
+
+
+def collect_behavioral_evidence(seed: int = 42) -> EvidenceBundleInput:
+    """Executa deterministicamente os 16 pares RC-T001..RC-T016 + RC-LAB-001 (contrato)."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+    raise NotImplementedError(
+        "FAIL_CLOSED: coletor comportamental RC-T001..RC-T016 ainda não vinculado à implementação."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2370,6 +2386,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Caminho opcional para arquivo JSON de EvidenceBundleInput.",
     )
 
+    p_collect = subparsers.add_parser(
+        "collect-evidence",
+        help=(
+            "Executa deterministicamente os 16 pares de probes RC-T001..RC-T016 e RC-LAB-001 "
+            "para gerar um EvidenceBundleInput com digests SHA-256 reais."
+        ),
+    )
+    p_collect.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Semente determinística para execução da suíte comportamental e RC-LAB-001 (padrão: 42).",
+    )
+    p_collect.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o JSON de EvidenceBundleInput coletado.",
+    )
+
     p_export = subparsers.add_parser(
         "export-evidence",
         help=(
@@ -2382,6 +2418,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Caminho opcional para arquivo JSON de EvidenceBundleInput.",
+    )
+    p_export.add_argument(
+        "--run-suite",
+        action="store_true",
+        help=(
+            "Executa o coletor comportamental RC-T001..RC-T016 + RC-LAB-001 antes de exportar "
+            "o JSON de evidências do portão."
+        ),
+    )
+    p_export.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Semente determinística utilizada em conjunto com --run-suite (padrão: 42).",
     )
     p_export.add_argument(
         "--output",
@@ -2530,14 +2580,50 @@ def main(
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         return EXIT_OK
 
+    if args.command == "collect-evidence":
+        try:
+            bundle = collect_behavioral_evidence(seed=args.seed)
+        except (RealityCompilerServiceError, NotImplementedError) as exc:
+            error_code = (
+                exc.error_code
+                if isinstance(exc, RealityCompilerServiceError)
+                else "COLLECTOR_NOT_IMPLEMENTED"
+            )
+            error_message = (
+                exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
+            )
+            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
+            return EXIT_EPISTEMIC_OR_GATE_REJECTED
+        serialized_bundle = (
+            json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        )
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(serialized_bundle, encoding="utf-8")
+        out.write(serialized_bundle)
+        return EXIT_OK
+
     if args.command == "export-evidence":
         try:
-            cli_evidence = _load_evidence_file(args.evidence)
+            if args.run_suite and args.evidence is not None:
+                raise InvalidPayloadError(
+                    "FAIL_CLOSED: não combine --run-suite e --evidence na mesma invocação."
+                )
+            if args.run_suite:
+                cli_evidence = collect_behavioral_evidence(seed=args.seed)
+            else:
+                cli_evidence = _load_evidence_file(args.evidence)
             exported = svc.export_evidence(evidence=cli_evidence)
-        except RealityCompilerServiceError as exc:
-            err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+        except (RealityCompilerServiceError, NotImplementedError) as exc:
+            error_code = (
+                exc.error_code
+                if isinstance(exc, RealityCompilerServiceError)
+                else "COLLECTOR_NOT_IMPLEMENTED"
             )
+            error_message = (
+                exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
+            )
+            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         serialized = json.dumps(exported, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output is not None:
