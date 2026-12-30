@@ -1393,3 +1393,231 @@ fn icp_brasil_verify_endpoint_enforces_chain_oid_and_fail_closed_revocation() {
     );
     gw_thread2.join().unwrap();
 }
+
+#[test]
+fn gateway_rejects_duplicate_headers_trailing_bytes_duplicate_json_keys_and_nonce_cap() {
+    use arkhe_pix_bcb::{
+        compute_request_digest, GatewayAttestationsRequest, HEADER_CLIENT_KEY_ID, HEADER_NONCE,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    };
+    use arkhe_pix_gateway::GatewayServerConfig;
+    use ed25519_dalek::Signer as EdSigner;
+    use std::net::TcpStream;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let node_sk = EdSigningKey::from_bytes(&[0x51; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[0x52; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "strict-node",
+        node_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "strict-gw",
+        gw_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let native_client = Arc::new(NativeBcbClient::new("https://psp.internal"));
+    let native_registry = Arc::new(NativeCertificateRegistry::default());
+
+    // Zero max_seen_nonces must fail closed at server construction.
+    assert!(PixGatewayServer::new(
+        GatewayServerConfig {
+            gateway_key_id: "strict-gw".into(),
+            gateway_signing_key: gw_sk.clone(),
+            broker_key_id: "strict-gw".into(),
+            broker_signing_key: gw_sk.clone(),
+            client_keys: client_keys.clone(),
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: 0,
+        },
+        Arc::clone(&native_client),
+        Arc::clone(&native_registry),
+    )
+    .is_err());
+
+    // Cap seen_nonces at 3:
+    //  - 3 raw invalid HTTP requests (rejected before nonce recording: duplicate headers,
+    //    Transfer-Encoding, trailing bytes)
+    //  - 1 signed request with duplicate JSON keys (consumes nonce #1, fails F0.1 with HTTP 400)
+    //  - 2 valid GatewayHttpClient requests (consume nonces #2 and #3, succeed with HTTP 200)
+    //  - 1 additional valid GatewayHttpClient request (hits max_seen_nonces=3 -> HTTP 429)
+    let gateway = PixGatewayServer::new(
+        GatewayServerConfig {
+            gateway_key_id: "strict-gw".into(),
+            gateway_signing_key: gw_sk.clone(),
+            broker_key_id: "strict-gw".into(),
+            broker_signing_key: gw_sk,
+            client_keys,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: 3,
+        },
+        native_client,
+        native_registry,
+    )
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_thread = thread::spawn(move || {
+        gateway.serve_tcp(gw_listener, Some(7)).unwrap();
+    });
+
+    let send_raw = |raw: &[u8]| -> String {
+        let mut stream = TcpStream::connect(gw_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(raw).unwrap();
+        stream.flush().unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        String::from_utf8(resp).unwrap()
+    };
+
+    let build_signed_raw =
+        |path: &str, nonce: &str, body: &[u8], extra_header: &str, trailing: &[u8]| -> Vec<u8> {
+            let digest = compute_request_digest("POST", path, "strict-node", now, nonce, body);
+            let sig = node_sk.sign(&digest);
+            let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+            let mut raw = format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: pix-gateway.internal\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {len}\r\n\
+                 Connection: close\r\n\
+                 {extra_header}\
+                 {HEADER_CLIENT_KEY_ID}: strict-node\r\n\
+                 {HEADER_TIMESTAMP}: {now}\r\n\
+                 {HEADER_NONCE}: {nonce}\r\n\
+                 {HEADER_SIGNATURE}: {sig_b64}\r\n\
+                 \r\n",
+                len = body.len(),
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            raw.extend_from_slice(trailing);
+            raw
+        };
+
+    // 1. Duplicate HTTP header (duplicate Content-Length) must fail closed with HTTP 400.
+    let dup_hdr_body = br#"{"environment":"Pix"}"#;
+    let dup_hdr_raw = build_signed_raw(
+        "/v1/attestations",
+        "nonce-dup-header",
+        dup_hdr_body,
+        "Content-Length: 21\r\n",
+        b"",
+    );
+    let dup_hdr_resp = send_raw(&dup_hdr_raw);
+    assert!(
+        dup_hdr_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected HTTP 400 for duplicate Content-Length header, got: {dup_hdr_resp}"
+    );
+    assert!(
+        dup_hdr_resp.contains("duplicate HTTP/1.1 header"),
+        "expected duplicate header diagnostic, got: {dup_hdr_resp}"
+    );
+
+    // 2. Transfer-Encoding: chunked must fail closed with HTTP 400.
+    let te_raw = b"POST /v1/attestations HTTP/1.1\r\n\
+                   Host: pix-gateway.internal\r\n\
+                   Transfer-Encoding: chunked\r\n\
+                   Content-Length: 21\r\n\
+                   \r\n\
+                   {\"environment\":\"Pix\"}";
+    let te_resp = send_raw(te_raw);
+    assert!(
+        te_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected HTTP 400 for Transfer-Encoding, got: {te_resp}"
+    );
+
+    // 3. Trailing bytes beyond Content-Length must fail closed with HTTP 400 (no silent truncation).
+    let trailing_raw = build_signed_raw(
+        "/v1/attestations",
+        "nonce-trailing-bytes",
+        dup_hdr_body,
+        "",
+        b"EXTRA",
+    );
+    let trailing_resp = send_raw(&trailing_raw);
+    assert!(
+        trailing_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected HTTP 400 for trailing bytes after Content-Length, got: {trailing_resp}"
+    );
+    assert!(
+        trailing_resp.contains("trailing bytes"),
+        "expected trailing bytes diagnostic, got: {trailing_resp}"
+    );
+
+    // 4. Signed request with duplicate JSON keys must fail closed under F0.1 with HTTP 400.
+    let dup_json_body = br#"{"environment":"Pix","environment":"Pix"}"#;
+    let dup_json_raw = build_signed_raw(
+        "/v1/attestations",
+        "nonce-dup-json-key",
+        dup_json_body,
+        "",
+        b"",
+    );
+    let dup_json_resp = send_raw(&dup_json_raw);
+    assert!(
+        dup_json_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected HTTP 400 for duplicate JSON keys under F0.1, got: {dup_json_resp}"
+    );
+
+    // 5. Nonce cache cap: 2 more valid requests succeed (reaching max_seen_nonces=3),
+    //    and the next distinct request within the replay window fails closed with HTTP 429.
+    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(gw_addr),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("strict-node", node_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+
+    gw_client
+        .get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+        .unwrap();
+    gw_client
+        .get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+        .unwrap();
+    let cap_err = gw_client
+        .get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(cap_err, BcbError::GatewayHttpStatus { status: 429, .. }),
+        "expected HTTP 429 when seen_nonces reaches max_seen_nonces, got {cap_err:?}"
+    );
+
+    gw_thread.join().unwrap();
+}
