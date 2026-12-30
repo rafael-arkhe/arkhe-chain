@@ -8,10 +8,7 @@
 
 use crate::{FencedCheckpoint, StateError};
 use serde::{Deserialize, Serialize};
-use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
-    PgPool, Row,
-};
+use sqlx::{postgres::PgConnectOptions, PgPool, Row};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -345,6 +342,15 @@ pub async fn load_fenced_journal_state(
     })
 }
 
+/// Retorna a configuração canônica de pool PostgreSQL do journal de retomada,
+/// aplicando `statement_cache_capacity(0)` (compatível com PgBouncer em `poolMode: transaction`),
+/// `max_connections(2)`, `acquire_timeout(5s)` e guarda fail-closed `ARKHE_ENV` vs `DATABASE_URL`
+/// via `arkhe-sql`.
+pub fn journal_pool_config() -> arkhe_sql::pool::PgPoolConfig {
+    arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(2, Duration::from_secs(5))
+        .with_statement_cache_capacity(0)
+}
+
 /// Constrói [`PgConnectOptions`] com `statement_cache_capacity(0)` para
 /// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
 /// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` para o ambiente informado.
@@ -352,16 +358,15 @@ pub fn pg_connect_options_for_env(
     env: arkhe_sql::pool::RuntimeDbEnv,
     url: &str,
 ) -> Result<PgConnectOptions, String> {
-    arkhe_sql::pool::PgPoolConfig::new(2)
+    journal_pool_config()
         .with_runtime_env(env)
-        .with_statement_cache_capacity(0)
         .connect_options(url)
         .map_err(|e| e.to_string())
 }
 
-/// Constrói [`PgConnectOptions`] com `statement_cache_capacity(0)` para
-/// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
-/// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` resolvida do ambiente atual.
+/// Constrói [`PgConnectOptions`] validando fail-closed `ARKHE_ENV` vs `url` via `arkhe-sql`
+/// e aplicando `statement_cache_capacity(0)` para compatibilidade com PgBouncer em
+/// `poolMode: transaction`.
 pub fn pg_connect_options(url: &str) -> Result<PgConnectOptions, String> {
     pg_connect_options_for_env(arkhe_sql::pool::RuntimeDbEnv::from_env(), url)
 }
@@ -370,11 +375,8 @@ pub async fn load_fenced_journal_state_from_url(
     url: &str,
     tenant_id: &str,
 ) -> Result<JournalResumeState, String> {
-    let connect_opts = pg_connect_options(url)?;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_with(connect_opts)
+    let pool = journal_pool_config()
+        .connect(url)
         .await
         .map_err(|e| e.to_string())?;
     let result = load_fenced_journal_state(&pool, tenant_id).await;
@@ -389,22 +391,90 @@ mod pgbouncer_pool_tests {
 
     #[test]
     fn journal_pg_connect_options_disables_statement_cache_for_pgbouncer() {
-        let opts =
-            pg_connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe")
-                .expect("PgConnectOptions válido para host produtivo");
+        let prod_opts = journal_pool_config()
+            .with_runtime_env(RuntimeDbEnv::Production)
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe")
+            .expect("PgConnectOptions válido em Production");
         assert!(
-            format!("{opts:?}").contains("statement_cache_capacity: 0"),
-            "journal::pg_connect_options deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+            format!("{prod_opts:?}").contains("statement_cache_capacity: 0"),
+            "journal::pg_connect_options deve desabilitar statement_cache_capacity para PgBouncer, obtido: {prod_opts:?}"
         );
 
-        let dev_opts = pg_connect_options_for_env(
-            RuntimeDbEnv::Development,
-            "postgres://arkhe:secret@127.0.0.1:6432/arkhe",
-        )
-        .expect("PgConnectOptions válido em Development");
+        let dev_opts = journal_pool_config()
+            .with_runtime_env(RuntimeDbEnv::Development)
+            .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+            .expect("PgConnectOptions válido em Development");
         assert!(
             format!("{dev_opts:?}").contains("statement_cache_capacity: 0"),
-            "journal::pg_connect_options_for_env(Development) deve desabilitar statement_cache_capacity para PgBouncer, obtido: {dev_opts:?}"
+            "journal_pool_config em Development deve manter statement_cache_capacity: 0, obtido: {dev_opts:?}"
+        );
+    }
+
+    #[test]
+    fn journal_pg_connect_options_rejects_local_and_staging_urls_in_production() {
+        let cfg = journal_pool_config().with_runtime_env(RuntimeDbEnv::Production);
+        for url in [
+            "postgres://arkhe:secret@127.0.0.1:6432/arkhe",
+            "postgres://arkhe:secret@localhost:5432/arkhe",
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+            "postgres://arkhe_dev:secret@pg.arkhe.internal:5432/arkhe",
+        ] {
+            let err = cfg.connect_options(url).expect_err(&format!(
+                "Production deve rejeitar fail-closed a URL: {url}"
+            ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED"),
+                "erro deve indicar bloqueio FAIL_CLOSED para {url}, obtido: {msg}"
+            );
+        }
+
+        // Quando ARKHE_ENV está ausente (padrão fail-closed = Production),
+        // pg_connect_options também rejeita URL de staging.
+        if std::env::var(arkhe_sql::pool::ENV_ARKHE_ENV).is_err() {
+            let err = pg_connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
+                .expect_err("pg_connect_options deve rejeitar 127.0.0.1 sob padrão Production");
+            assert!(
+                err.contains("FAIL_CLOSED"),
+                "erro esperado com FAIL_CLOSED, obtido: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_pg_connect_options_rejects_production_url_in_staging_and_development() {
+        for env in [RuntimeDbEnv::Staging, RuntimeDbEnv::Development] {
+            let err = journal_pool_config()
+                .with_runtime_env(env)
+                .connect_options("postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe_prod")
+                .expect_err(&format!("{env} deve rejeitar URL produtiva fail-closed"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED"),
+                "erro esperado com FAIL_CLOSED em {env}, obtido: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn load_fenced_journal_state_from_url_fails_closed_on_env_mismatch() {
+        let env = RuntimeDbEnv::from_env();
+        let mismatched_url = match env {
+            RuntimeDbEnv::Production => {
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging"
+            }
+            RuntimeDbEnv::Staging | RuntimeDbEnv::Development => {
+                "postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe_prod"
+            }
+        };
+        let err = load_fenced_journal_state_from_url(mismatched_url, "tenant-fail-closed")
+            .await
+            .expect_err(
+                "load_fenced_journal_state_from_url deve falhar fechado em mismatch de ambiente",
+            );
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED antes de conectar, obtido: {err}"
         );
     }
 
