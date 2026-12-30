@@ -1921,10 +1921,7 @@ dependencies = [
 name = "arkhe-policy-verify-wasm"
 version = "0.1.0"
 dependencies = [
- "arkhe-auth-md",
- "arkhe-mmr",
  "arkhe-verify-core",
- "arkhe-verify-primitives",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
