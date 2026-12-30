@@ -6863,6 +6863,33 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
+  // Colisão Unicode NFC vs NFD ("caf\u00e9" vs "cafe\u0301") e caractere de controle < 0x20 não escapado devem falhar fechado
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"caf\\u00e9":"FORGED","cafe\\u0301":"REAL"}'),
+    /Chave JSON duplicada/i,
+    'parseStrictUsfAgiJson deve rejeitar colisão NFC vs NFD via escape Unicode',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"caf\u00e9":"FORGED","cafe\u0301":"REAL"}'),
+    /Chave JSON duplicada/i,
+    'parseStrictUsfAgiJson deve rejeitar colisão NFC vs NFD literal',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"msg":"linha1\nlinha2"}'),
+    /controle não escapado/i,
+    'parseStrictUsfAgiJson deve rejeitar caractere de controle < 0x20 não escapado',
+  );
+  const nfcCollisionEval = agi.evaluateUsfAgiTelemetryJson(
+    '{"caf\\u00e9":"FORGED","cafe\\u0301":"REAL"}',
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(nfcCollisionEval.status, 'INVALID');
+  assert.match(
+    nfcCollisionEval.reason_pt_br,
+    /Chave JSON duplicada/i,
+    'evaluateUsfAgiTelemetryJson deve rejeitar colisão NFC vs NFD no parser estrito',
+  );
+
   // Violação de prova formal (sorry_count > 0 com tau VERIFIED) deve falhar fechado (INVALID)
   const badProof = makeValidAgiSnapshot({
     evaluation: {
