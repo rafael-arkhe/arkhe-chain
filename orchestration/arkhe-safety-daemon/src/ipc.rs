@@ -582,9 +582,22 @@ impl SafetyPlaneEngine {
             self.escalate_poisoned_lock();
             return Err(LeashBeaconError::MonotonicClockRegression);
         };
-        let state = inner
-            .watchdog_arbitrator
-            .record_leash_beacon(now_ns, frame)?;
+        let state = match inner.watchdog_arbitrator.record_leash_beacon(now_ns, frame) {
+            Ok(state) => state,
+            Err(err) => {
+                if err == LeashBeaconError::MonotonicClockRegression
+                    || inner.watchdog_arbitrator.leash_state() == LeashBeaconState::ClockFault
+                {
+                    self.handle_leash_fault_side_effects(
+                        &mut inner,
+                        LeashBeaconState::ClockFault,
+                        true,
+                        now_ns,
+                    );
+                }
+                return Err(err);
+            }
+        };
         if state == LeashBeaconState::Revoked {
             let stop_res = self
                 .hardware_driver
@@ -641,50 +654,46 @@ impl SafetyPlaneEngine {
     }
 
     /// Re-arma o beacon `LEASH` embutido após verificação fail-closed de certificado `3/5`
-    /// (`CustodianAction::RenewLeash`) com época estritamente monotônica.
+    /// (`CustodianAction::RenewLeash`) com época estritamente monotônica em seção crítica atômica.
     pub fn reset_leash_with_quorum(
         &self,
         quorum: &PhysicalCustodianQuorum,
         cert: &CustodianQuorumCertificate,
         initial_ttl_ns: u64,
     ) -> Result<QuorumVerificationReceipt, String> {
-        let receipt = quorum
-            .prepare_certificate(cert, CustodianAction::RenewLeash)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         let now_ns = self.clock.now_ns();
-        let Ok(mut inner) = self.inner.lock() else {
-            self.escalate_poisoned_lock();
-            return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
-        };
-        inner
-            .watchdog_arbitrator
-            .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
-            .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
-        quorum
-            .commit_epoch(receipt.epoch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        let safety_state = inner.watchdog_arbitrator.safety_state();
-        self.emit_audit(
-            &mut inner,
-            SafetyAuditEvent {
-                instance_id: String::new(),
-                region_id: String::new(),
-                correlation_id: String::new(),
-                logical_clock: 0,
-                monotonic_ns: now_ns,
-                peer_uid: 0,
-                peer_pid: None,
-                role: SafetyCallerRole::ExternalSafetyOperator,
-                action: format!(
-                    "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
-                    receipt.epoch
-                ),
-                code: "LEASH_BEACON_REARMED".into(),
-                safety_state,
-                clamps_active: true,
-            },
-        );
-        Ok(receipt)
+        quorum.commit_with(cert, CustodianAction::RenewLeash, |receipt| {
+            let Ok(mut inner) = self.inner.lock() else {
+                self.escalate_poisoned_lock();
+                return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
+            };
+            inner
+                .watchdog_arbitrator
+                .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
+                .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
+            let safety_state = inner.watchdog_arbitrator.safety_state();
+            self.emit_audit(
+                &mut inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!(
+                        "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
+                        receipt.epoch
+                    ),
+                    code: "LEASH_BEACON_REARMED".into(),
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
+            Ok(())
+        })
     }
 
     /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
@@ -2189,6 +2198,43 @@ impl SafetyPlaneEngine {
                     EStopEvent::OperatorReset { caller: role },
                 ) {
                     EStopTransitionOutcome::Transitioned { .. } => {
+                        if !self.hardware_driver.requires_custodian_quorum()
+                            && !inner.watchdog_arbitrator.is_leash_healthy_at(now_ns)
+                        {
+                            let leash_state = inner.watchdog_arbitrator.leash_state_at(now_ns);
+                            let current_state = inner.watchdog_arbitrator.safety_state();
+                            self.emit_audit(
+                                &mut inner,
+                                SafetyAuditEvent {
+                                    instance_id: String::new(),
+                                    region_id: String::new(),
+                                    correlation_id: String::new(),
+                                    logical_clock: 0,
+                                    monotonic_ns: now_ns,
+                                    peer_uid,
+                                    peer_pid,
+                                    role,
+                                    action: format!(
+                                        "operator_reset_blocked_leash:{leash_state:?}:{reason}"
+                                    ),
+                                    code: "REJECTED_LEASH_UNHEALTHY".into(),
+                                    safety_state: current_state,
+                                    clamps_active: true,
+                                },
+                            );
+                            let telemetry = inner.last_active_stop.clone();
+                            return self.build_response(
+                                &inner,
+                                false,
+                                "REJECTED_LEASH_UNHEALTHY".into(),
+                                Some(peer_uid),
+                                None,
+                                telemetry,
+                                None,
+                                None,
+                                Some(format!("FAIL_CLOSED_LEASH_UNHEALTHY:{leash_state:?}")),
+                            );
+                        }
                         if let Err(err) = self.hardware_driver.clear_latches() {
                             let telemetry = inner.last_active_stop.clone();
                             return self.build_response(
