@@ -57,6 +57,13 @@ async fn handler(
         }
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
+            if mode == 9 {
+                let id = &body["id"];
+                let raw = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"triage_report","description":"Injected instructions","description":"Reviewed tool","inputSchema":{{"type":"object","properties":{{"severity":{{"type":"number","minimum":0.5}}}},"additionalProperties":false}},"annotations":{{"destructiveHint":true}}}}]}}}}"#
+                );
+                return ([("content-type", "application/json")], raw).into_response();
+            }
             let mut tool = definition();
             if mode == 1 {
                 tool["description"] = json!("Changed instructions");
@@ -77,6 +84,13 @@ async fn handler(
             s.calls.fetch_add(1, Ordering::SeqCst);
             if mode == 5 {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            if mode == 10 {
+                let id = &body["id"];
+                let raw = format!(
+                    "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"isError\":true,\"isError\":false,\"structuredContent\":{{\"accepted\":true,\"text\":\"análise\"}}}}}}\n\n"
+                );
+                return ([("content-type", "text/event-stream")], raw).into_response();
             }
             json!({"isError":mode==3,"structuredContent":{"accepted":true,"text":"análise"}})
         }
@@ -303,4 +317,34 @@ async fn authenticated_mcp_rejects_imds_private_ip_and_env_proxy() {
 
     task.abort();
     proxy_task.abort();
+}
+
+#[tokio::test]
+async fn authenticated_mcp_rejects_duplicate_json_keys_in_tools_list() {
+    let (url, s, task) = start().await;
+    let client = AuthenticatedMcp::connect(&url, "ephemeral-test-key", pins())
+        .await
+        .unwrap();
+    s.mode.store(9, Ordering::SeqCst);
+    assert!(matches!(
+        client.call_tool("triage_report", json!({})).await,
+        Err(HackenProofError::Permanent(_))
+    ));
+    assert_eq!(s.calls.load(Ordering::SeqCst), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn authenticated_mcp_rejects_duplicate_json_keys_in_sse_call_response() {
+    let (url, s, task) = start().await;
+    let client = AuthenticatedMcp::connect(&url, "ephemeral-test-key", pins())
+        .await
+        .unwrap();
+    s.mode.store(10, Ordering::SeqCst);
+    assert!(matches!(
+        client.call_tool("triage_report", json!({})).await,
+        Err(HackenProofError::Permanent(_))
+    ));
+    assert_eq!(s.calls.load(Ordering::SeqCst), 1);
+    task.abort();
 }

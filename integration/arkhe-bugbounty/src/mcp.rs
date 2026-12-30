@@ -322,8 +322,8 @@ impl AuthenticatedMcp {
                     if data.is_empty() {
                         continue;
                     }
-                    let message: Value =
-                        serde_json::from_str(&data).map_err(|_| error("invalid MCP SSE JSON"))?;
+                    let message: Value = arkhe_verify_core::parse_json_str_no_duplicate_keys(&data)
+                        .map_err(|_| error("invalid or duplicate-key MCP SSE JSON"))?;
                     if message.get("id").and_then(Value::as_u64) == Some(id) {
                         return Ok(message);
                     }
@@ -333,7 +333,8 @@ impl AuthenticatedMcp {
         if sse {
             return Err(error("MCP SSE ended without matching response"));
         }
-        serde_json::from_slice(&body).map_err(|_| error("invalid MCP JSON"))
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(&body)
+            .map_err(|_| error("invalid or duplicate-key MCP JSON"))
     }
     async fn tools(&self, state: &mut State) -> Result<Vec<Value>, HackenProofError> {
         let mut tools = Vec::new();
