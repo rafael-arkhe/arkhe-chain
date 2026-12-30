@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 try:
     import qiskit.qasm2 as qasm2
@@ -188,7 +189,11 @@ class QuantumResilienceValidatorV3:
         iters: int = 6,
         seed: int | None = 42,
         target: str | None = None,
-    ) -> dict:
+        execution_regime: str = "local_aer_ideal",
+        noise_model: Any | None = None,
+        calibration_timestamp: str | None = None,
+        signed_at: str | None = None,
+    ) -> dict[str, Any]:
         """Executa a validação quântica de resiliência via busca de Grover.
 
         Contrato:
@@ -199,8 +204,14 @@ class QuantumResilienceValidatorV3:
           decomposição ``v-chain`` para o ``target`` arbitrário (sem arquivo QASM estático nem
           sobrescrita fixa de ``target``).
         - Quando ``use_ancilla=False``, propaga ``marked=target`` para o circuito corrigido.
+        - ``execution_regime`` aceita ``local_aer_ideal`` (padrão) e ``local_aer_noisy`` (exige
+          ``noise_model`` do ``qiskit_aer`` e ``calibration_timestamp`` RFC 3339); regimes QPU
+          (``ibm_quantum_qpu``, ``azure_quantum_qpu``) falham fechado sem credenciais.
         - ``seed`` (padrão ``42``; quando informado) garante determinismo na transpilação e na
           simulação.
+        - O retorno inclui ``execution_regime``, ``sdk_version``, ``noise_model_applied``,
+          ``authority_eligible: False`` e ``quantum_execution_envelope`` validado contra
+          ``schemas/quantum-execution-envelope.schema.json``.
         """
         if shots <= 0:
             raise ValueError(f"shots deve ser positivo, obtido {shots}.")

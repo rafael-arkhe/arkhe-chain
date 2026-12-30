@@ -2,10 +2,48 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
+import jsonschema
 import pytest
 from qiskit.quantum_info import Statevector
 
+from arkhe_quantum_validator.statevector_oracle import (
+    compute_oracle_provenance_payload_sha256,
+    validate_oracle_envelope,
+)
 from arkhe_quantum_validator.validator_v3 import QuantumResilienceValidatorV3
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCHEMA_PATH = REPO_ROOT / "schemas" / "quantum-execution-envelope.schema.json"
+
+
+def _load_schema_validator() -> jsonschema.Draft202012Validator:
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
+
+
+def _rust_parity_provenance_sha256(envelope: dict) -> str:
+    """Replica exatamente compute_provenance_payload_sha256 de arkhe-verify-core/src/quantum_envelope.rs."""
+    metadata = {
+        "authority_eligible": envelope["authority_eligible"],
+        "backend_name": envelope["backend_name"],
+        "calibration_timestamp": envelope["calibration_timestamp"],
+        "circuit_hash": envelope["circuit_hash"],
+        "circuit_ir_format": envelope["circuit_ir_format"],
+        "execution_regime": envelope["execution_regime"],
+        "noise_model_applied": envelope["noise_model_applied"],
+        "provider": envelope["provider"],
+        "schema_version": envelope["schema_version"],
+        "sdk_version": envelope["sdk_version"],
+        "seed": envelope["seed"],
+        "shots": envelope["shots"],
+    }
+    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _vector_from_bitstring(bitstring: str) -> list[float]:
@@ -142,3 +180,132 @@ def test_validate_rejects_invalid_inputs_fail_closed() -> None:
         validator.validate(target="011001", shots=0)
     with pytest.raises(ValueError):
         validator.validate(target="011001", iters=0)
+
+
+def test_validator_emits_schema_valid_envelope_and_supports_noisy_regime() -> None:
+    """Teste consumidor: validate() emite envelope validado por JSON Schema e suporta local_aer_noisy."""
+    from qiskit_aer.noise import NoiseModel, depolarizing_error
+
+    schema_validator = _load_schema_validator()
+    validator = QuantumResilienceValidatorV3(use_ancilla=True)
+    assert not hasattr(validator, "script_path")
+
+    ideal = validator.validate(
+        target="1010",
+        shots=2048,
+        iters=3,
+        seed=42,
+        execution_regime="local_aer_ideal",
+    )
+    assert ideal["execution_regime"] == "local_aer_ideal"
+    assert ideal["noise_model_applied"] is False
+    assert ideal["authority_eligible"] is False
+    assert isinstance(ideal["sdk_version"], str) and "qiskit==" in ideal["sdk_version"]
+    assert ideal["backend"] == "aer_simulator"
+
+    env_ideal = ideal["quantum_execution_envelope"]
+    schema_validator.validate(env_ideal)
+    validate_oracle_envelope(env_ideal)
+    expected_ideal_digest = _rust_parity_provenance_sha256(env_ideal)
+    assert env_ideal["provenance_signature"]["payload_sha256"] == expected_ideal_digest
+    assert env_ideal["provenance_signature"]["signature_hex"] == expected_ideal_digest
+    assert compute_oracle_provenance_payload_sha256(env_ideal) == expected_ideal_digest
+    assert env_ideal["execution_regime"] == "local_aer_ideal"
+    assert env_ideal["provider"] == "qiskit_aer_simulator"
+    assert env_ideal["noise_model_applied"] is False
+    assert env_ideal["calibration_timestamp"] is None
+    assert env_ideal["authority_eligible"] is False
+    assert env_ideal["circuit_ir_format"] == "openqasm3"
+    assert len(env_ideal["circuit_hash"]) == 64
+
+    noise_model = NoiseModel()
+    noise_model.add_all_qubit_quantum_error(depolarizing_error(0.02, 1), ["h", "x", "rz", "p"])
+    noise_model.add_all_qubit_quantum_error(depolarizing_error(0.05, 2), ["cx"])
+    noise_model.add_all_qubit_quantum_error(depolarizing_error(0.08, 3), ["ccx"])
+
+    noisy = validator.validate(
+        target="1010",
+        shots=2048,
+        iters=3,
+        seed=42,
+        execution_regime="local_aer_noisy",
+        noise_model=noise_model,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+    )
+    assert noisy["execution_regime"] == "local_aer_noisy"
+    assert noisy["noise_model_applied"] is True
+    assert noisy["authority_eligible"] is False
+    assert noisy["fidelity"] < ideal["fidelity"]
+
+    env_noisy = noisy["quantum_execution_envelope"]
+    schema_validator.validate(env_noisy)
+    validate_oracle_envelope(env_noisy)
+    expected_noisy_digest = _rust_parity_provenance_sha256(env_noisy)
+    assert env_noisy["provenance_signature"]["payload_sha256"] == expected_noisy_digest
+    assert env_noisy["provenance_signature"]["signature_hex"] == expected_noisy_digest
+    assert env_noisy["execution_regime"] == "local_aer_noisy"
+    assert env_noisy["provider"] == "qiskit_aer_simulator"
+    assert env_noisy["noise_model_applied"] is True
+    assert env_noisy["calibration_timestamp"] == "2026-12-30T00:00:00Z"
+    assert env_noisy["authority_eligible"] is False
+
+
+def test_validate_rejects_qpu_without_credentials_and_invalid_regimes_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regimes QPU sem credenciais, regimes desconhecidos e ruído inconsistente falham fechado."""
+    from qiskit_aer.noise import NoiseModel
+
+    monkeypatch.delenv("IBM_QUANTUM_TOKEN", raising=False)
+    monkeypatch.delenv("AZURE_QUANTUM_RESOURCE_ID", raising=False)
+    monkeypatch.delenv("AZURE_QUANTUM_LOCATION", raising=False)
+
+    validator = QuantumResilienceValidatorV3(use_ancilla=False)
+
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+        validator.validate(target="1010", shots=256, iters=3, execution_regime="ibm_quantum_qpu")
+
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+        validator.validate(target="1010", shots=256, iters=3, execution_regime="azure_quantum_qpu")
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validator.validate(target="1010", shots=256, iters=3, execution_regime="ad_hoc_simulator")
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validator.validate(
+            target="1010",
+            shots=256,
+            iters=3,
+            execution_regime="local_aer_noisy",
+            noise_model=None,
+            calibration_timestamp="2026-12-30T00:00:00Z",
+        )
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validator.validate(
+            target="1010",
+            shots=256,
+            iters=3,
+            execution_regime="local_aer_noisy",
+            noise_model=NoiseModel(),
+            calibration_timestamp=None,
+        )
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validator.validate(
+            target="1010",
+            shots=256,
+            iters=3,
+            execution_regime="local_aer_ideal",
+            noise_model=NoiseModel(),
+        )
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validator.validate(
+            target="1010",
+            shots=256,
+            iters=3,
+            execution_regime="local_aer_noisy",
+            noise_model="not_a_noise_model",
+            calibration_timestamp="2026-12-30T00:00:00Z",
+        )

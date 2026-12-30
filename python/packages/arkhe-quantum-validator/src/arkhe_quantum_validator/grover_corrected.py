@@ -97,8 +97,21 @@ def run_grover(
     shots: int = SHOTS,
     seed: int | None = DEFAULT_SEED,
     qasm_output_path: str | Path | None = None,
+    execution_regime: str = "local_aer_ideal",
+    noise_model: Any | None = None,
+    calibration_timestamp: str | None = None,
+    signed_at: str | None = None,
 ) -> dict[str, Any]:
-    """Transpila, simula deterministicamente e opcionalmente grava o QASM."""
+    """Transpila, simula deterministicamente e opcionalmente grava o QASM.
+
+    Contrato:
+    - ``execution_regime`` aceita ``local_aer_ideal`` (padrão) e ``local_aer_noisy`` (exige
+      ``noise_model`` do ``qiskit_aer`` e ``calibration_timestamp`` RFC 3339); regimes QPU
+      (``ibm_quantum_qpu``, ``azure_quantum_qpu``) falham fechado sem credenciais.
+    - Retorna ``execution_regime``, ``sdk_version``, ``noise_model_applied``,
+      ``authority_eligible: False`` e ``quantum_execution_envelope`` validado contra
+      ``schemas/quantum-execution-envelope.schema.json``.
+    """
     if shots <= 0:
         raise ValueError(f"shots deve ser positivo, obtido {shots}.")
 
