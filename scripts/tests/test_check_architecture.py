@@ -30,6 +30,7 @@ from check_architecture import (  # noqa: E402
     check_pure_verifier_dependencies,
     check_rust_members_against_registry,
     check_slo_budgets_parity,
+    check_verify_wasm_strict_json_boundary,
     derive_rust_members,
     discover_adr_files,
     discover_crates,
@@ -1873,6 +1874,81 @@ def test_pr_template_includes_reversibility_and_antibias_checks():
     PrTemplateDecisionChecksTests(
         "test_pr_template_includes_reversibility_and_antibias_checks"
     ).test_pr_template_includes_reversibility_and_antibias_checks()
+
+
+class VerifyWasmStrictJsonBoundaryTests(unittest.TestCase):
+    def test_real_repo_passes_f01_verify_wasm_strict_json_boundary(self):
+        self.assertEqual(check_verify_wasm_strict_json_boundary(ROOT), [])
+
+    def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            src_dir = tmp_root / "verification" / "crates" / "arkhe-verify-wasm" / "src"
+            src_dir.mkdir(parents=True)
+            lib_rs = src_dir / "lib.rs"
+
+            # Produção limpa + uso em #[cfg(test)] e #[cfg(all(test, feature = "js-bindings"))] passa.
+            lib_rs.write_text(
+                "\n".join(
+                    [
+                        "pub fn ok(s: &str) -> Result<u64, String> {",
+                        "    // comentário citando serde_json::from_str não deve disparar falso positivo",
+                        "    arkhe_verify_core::from_json_str_strict(s).map_err(|e| e.to_string())",
+                        "}",
+                        '#[cfg(all(test, feature = "js-bindings"))]',
+                        "mod tests {",
+                        "    fn helper() {",
+                        '        let _: u64 = serde_json::from_str("1").unwrap();',
+                        '        let _: u64 = serde_json::from_slice(b"1").unwrap();',
+                        "    }",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_verify_wasm_strict_json_boundary(tmp_root), [])
+
+            # Reintrodução de serde_json::from_str em produção falha fechado.
+            lib_rs.write_text(
+                "pub fn bad(s: &str) -> u64 { serde_json::from_str(s).unwrap() }\n",
+                encoding="utf-8",
+            )
+            errs = check_verify_wasm_strict_json_boundary(tmp_root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("verify-wasm F0.1 boundary", errs[0])
+
+            # Reintrodução de serde_json::from_slice após bloco #[cfg(test)] falha fechado.
+            lib_rs.write_text(
+                "\n".join(
+                    [
+                        "#[cfg(test)]",
+                        "mod tests {",
+                        '    fn ok() { let _: u64 = serde_json::from_str("1").unwrap(); }',
+                        "}",
+                        "pub fn bad_after_test(b: &[u8]) -> u64 {",
+                        "    serde_json::from_slice(b).unwrap()",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errs = check_verify_wasm_strict_json_boundary(tmp_root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("lib.rs:6", errs[0])
+
+
+def test_real_repo_passes_f01_verify_wasm_strict_json_boundary():
+    VerifyWasmStrictJsonBoundaryTests(
+        "test_real_repo_passes_f01_verify_wasm_strict_json_boundary"
+    ).test_real_repo_passes_f01_verify_wasm_strict_json_boundary()
+
+
+def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test():
+    VerifyWasmStrictJsonBoundaryTests(
+        "test_rejects_direct_serde_json_in_prod_and_allows_cfg_test"
+    ).test_rejects_direct_serde_json_in_prod_and_allows_cfg_test()
 
 
 if __name__ == "__main__":
