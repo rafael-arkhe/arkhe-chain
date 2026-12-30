@@ -33,6 +33,11 @@ _AUX_RE = re.compile(
     r"^aux\s+(?P<slot>\d+)\s+(?P<mode_id>\d+)\s+(?P<aux_index>\d+)\s+"
     r"(?P<range_start>\d+)\s+(?P<range_end>\d+)(?:\s+\d+\s+\d+)?\s*$"
 )
+_SERIAL_RE = re.compile(
+    r"^serial\s+(?P<port_id>\d+)\s+(?P<function_mask>\d+)\s+"
+    r"(?P<msp_baud>\d+)\s+(?P<gps_baud>\d+)\s+"
+    r"(?P<telemetry_baud>\d+)\s+(?P<blackbox_baud>\d+)\s*$"
+)
 
 _FAMILY_CANONICAL: dict[str, str] = {
     "betaflight": "Betaflight",
@@ -90,10 +95,10 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     receiver: dict[str, Any] = {}
     failsafe: dict[str, Any] = {}
     modes: dict[str, Any] = {}
-    additional_modes: list[dict[str, Any]] = []
+    aux_slots: dict[int, tuple[int, str, int, int]] = {}
     battery: dict[str, Any] = {}
 
-    for line in raw_text.splitlines():
+    for line_no, line in enumerate(raw_text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
@@ -112,14 +117,24 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         if stripped.startswith("#"):
             continue
 
-        map_match = _MAP_RE.match(stripped)
-        if map_match is not None:
+        command = stripped.split(None, 1)[0].lower()
+
+        if command == "map":
+            map_match = _MAP_RE.match(stripped)
+            if map_match is None:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: linha `map` malformada na linha {line_no}: {stripped!r}"
+                )
             raw_map = map_match.group("value").upper()
             receiver["channel_map"] = raw_map[:4]
             continue
 
-        set_match = _SET_RE.match(stripped)
-        if set_match is not None:
+        if command == "set":
+            set_match = _SET_RE.match(stripped)
+            if set_match is None:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: linha `set` malformada na linha {line_no}: {stripped!r}"
+                )
             key = set_match.group("key").lower()
             value = set_match.group("value")
 
@@ -139,37 +154,60 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                 battery["cell_count"] = _parse_int(value, key)
             continue
 
-        aux_match = _AUX_RE.match(stripped)
-        if aux_match is not None:
+        if command == "serial":
+            if _SERIAL_RE.match(stripped) is None:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: linha `serial` malformada na linha {line_no}: {stripped!r}"
+                )
+            continue
+
+        if command == "aux":
+            aux_match = _AUX_RE.match(stripped)
+            if aux_match is None:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: linha `aux` malformada na linha {line_no}: {stripped!r}"
+                )
+            slot = _parse_int(aux_match.group("slot"), "aux.slot")
             mode_id = _parse_int(aux_match.group("mode_id"), "aux.mode_id")
             aux_index = _parse_int(aux_match.group("aux_index"), "aux.aux_index")
             range_start = _parse_int(aux_match.group("range_start"), "aux.range_start")
             range_end = _parse_int(aux_match.group("range_end"), "aux.range_end")
 
             if range_start >= range_end:
+                aux_slots.pop(slot, None)
                 continue
 
             aux_channel = f"AUX{aux_index + 1}"
-            if mode_id == 0:
-                modes["arm"] = {
-                    "aux_channel": aux_channel,
-                    "range_start": range_start,
-                    "range_end": range_end,
-                }
-            else:
-                additional_modes.append(
-                    {
-                        "mode_name": _AUX_MODE_NAMES.get(mode_id, f"MODE_{mode_id}"),
-                        "aux_channel": aux_channel,
-                        "range_start": range_start,
-                        "range_end": range_end,
-                    }
-                )
+            aux_slots[slot] = (mode_id, aux_channel, range_start, range_end)
+            continue
 
     if firmware is None:
         raise FlightConfigNormalizationError(
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
         )
+
+    additional_modes: list[dict[str, Any]] = []
+    for slot in sorted(aux_slots):
+        mode_id, aux_channel, range_start, range_end = aux_slots[slot]
+        if mode_id == 0:
+            if "arm" in modes:
+                raise FlightConfigNormalizationError(
+                    "FAIL_CLOSED: múltiplos slots ativos para o modo ARM não são permitidos."
+                )
+            modes["arm"] = {
+                "aux_channel": aux_channel,
+                "range_start": range_start,
+                "range_end": range_end,
+            }
+        else:
+            additional_modes.append(
+                {
+                    "mode_name": _AUX_MODE_NAMES.get(mode_id, f"MODE_{mode_id}"),
+                    "aux_channel": aux_channel,
+                    "range_start": range_start,
+                    "range_end": range_end,
+                }
+            )
 
     if additional_modes:
         modes["additional_modes"] = additional_modes

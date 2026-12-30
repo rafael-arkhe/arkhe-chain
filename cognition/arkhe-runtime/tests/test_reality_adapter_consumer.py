@@ -181,3 +181,35 @@ def test_eval_receipt_ed25519_fails_closed_without_cryptography(
     with pytest.raises(eval_receipt.CryptographyUnavailableError):
         eval_receipt.verify_evaluation_receipt({}, key_registry=empty_registry)
 
+
+def test_action_gate_client_decoupled_from_operational_governance_eager_import() -> None:
+    """Fronteira `action_gate_client` não deve importar `operational_governance` ansiosamente."""
+    import os
+    import subprocess
+    import sys
+
+    from arkhe_runtime.action_gate_client import (
+        AsmCandidateActProtocol,
+        AsmSlotCandidateActProtocol,
+        AsmTransitionKindProtocol,
+    )
+
+    assert getattr(AsmTransitionKindProtocol, "_is_runtime_protocol", False) is True
+    assert getattr(AsmCandidateActProtocol, "_is_runtime_protocol", False) is True
+    assert getattr(AsmSlotCandidateActProtocol, "_is_runtime_protocol", False) is True
+
+    probe = (
+        "import sys; "
+        "import arkhe_runtime.action_gate_client as agc; "
+        "assert 'arkhe_runtime.operational_governance' not in sys.modules, "
+        "'operational_governance importado ansiosamente por action_gate_client'; "
+        "assert agc.ActionType.STATE_TRANSITION == 2"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        check=False,
+    )
+    assert proc.returncode == 0, f"Falha no isolamento de import: {proc.stderr or proc.stdout}"
