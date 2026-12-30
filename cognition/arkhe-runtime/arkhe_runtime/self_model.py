@@ -79,6 +79,8 @@ def _signal_id_for_item(item: dict, index: int) -> str:
 
 
 def _salience_to_bps(raw_salience: Any) -> int:
+    if isinstance(raw_salience, bool):
+        return 0
     try:
         val = float(raw_salience)
     except (TypeError, ValueError):
@@ -91,10 +93,12 @@ def _salience_to_bps(raw_salience: Any) -> int:
 
 
 def _clean_noise_level(raw_noise: Any) -> float:
+    if isinstance(raw_noise, bool):
+        return DERIVED_NOISE_THRESHOLD + 1.0
     try:
         val = float(raw_noise)
     except (TypeError, ValueError):
-        return 0.05
+        return DERIVED_NOISE_THRESHOLD + 1.0
     if not math.isfinite(val) or val < 0.0:
         return DERIVED_NOISE_THRESHOLD + 1.0
     return 0.0 if val == 0.0 else val
@@ -225,7 +229,17 @@ class SelfModel:
         if vector is None:
             raise ValueError("`task_embedding.vector` deve ser uma sequência numérica não vazia")
         try:
-            values = tuple(float(v) for v in vector)
+            raw_items = tuple(vector)
+        except TypeError as exc:
+            raise ValueError(
+                "`task_embedding.vector` deve conter apenas escalares finitos"
+            ) from exc
+        if any(isinstance(v, bool) for v in raw_items):
+            raise ValueError(
+                "`task_embedding.vector` deve conter apenas escalares finitos (bool não permitido)"
+            )
+        try:
+            values = tuple(float(v) for v in raw_items)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "`task_embedding.vector` deve conter apenas escalares finitos"
