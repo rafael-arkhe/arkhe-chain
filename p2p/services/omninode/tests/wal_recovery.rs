@@ -96,6 +96,7 @@ async fn omninode_persists_chunks_across_restart_and_survives_sigterm() {
     let health_addr = free_loopback_addr();
     let bin = env!("CARGO_BIN_EXE_omninode-service");
     let mut child = Command::new(bin)
+        .arg("--allow-insecure-no-kya-handshake")
         .env("OMNINODE_STORAGE_PATH", &db_path)
         .env(
             "OMNINODE_IDENTITY_KEY_PATH",
@@ -328,7 +329,8 @@ async fn omninode_libp2p_chunk_reads_and_health_do_not_starve_current_thread_wor
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
         Libp2pKeypair::generate_ed25519(),
         admission,
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let monitor = OmniNodeHealthMonitor::new(&server);
     let (health_addr, health_handle) =
         spawn_loopback_health_server("127.0.0.1:0".parse().unwrap(), monitor.registry())
@@ -751,6 +753,7 @@ async fn omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer() {
             .expect("multiaddr válido");
 
     let mut child = Command::new(bin)
+        .arg("--allow-insecure-no-kya-handshake")
         .env("OMNINODE_STORAGE_PATH", &db_path)
         .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
         .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
@@ -1083,6 +1086,7 @@ async fn omninode_binary_routes_trusted_afir_and_rejects_replay_over_libp2p() {
             .expect("multiaddr válido");
 
     let mut child = Command::new(bin)
+        .arg("--allow-insecure-no-kya-handshake")
         .env("OMNINODE_STORAGE_PATH", &db_path)
         .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
         .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
@@ -1466,6 +1470,7 @@ async fn omninode_binary_routes_trusted_afir_from_env_and_rejects_replay() {
             .expect("multiaddr válido");
 
     let mut child = Command::new(bin)
+        .arg("--allow-insecure-no-kya-handshake")
         .env("OMNINODE_STORAGE_PATH", &db_path)
         .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
         .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
@@ -1863,6 +1868,7 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
                 .parse()
                 .expect("multiaddr válido");
         let child = Command::new(bin)
+            .arg("--allow-insecure-no-kya-handshake")
             .env("OMNINODE_STORAGE_PATH", &db_path)
             .env("OMNINODE_IDENTITY_KEY_PATH", &identity_path)
             .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
@@ -2307,6 +2313,7 @@ async fn omninode_rejects_permissive_identity_keyfile_and_creates_0600_atomicall
     let bind_addr = free_loopback_addr();
     let health_addr = free_loopback_addr();
     let mut child = Command::new(bin)
+        .arg("--allow-insecure-no-kya-handshake")
         .env("OMNINODE_STORAGE_PATH", &db_path)
         .env("OMNINODE_IDENTITY_KEY_PATH", &fresh_key_path)
         .env("OMNINODE_BIND_ADDR", bind_addr.to_string())

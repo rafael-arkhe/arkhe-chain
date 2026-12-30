@@ -782,7 +782,10 @@ async fn pos_healthz_reports_p4_encryption_enforcement() {
     let (strict_dir, _) = unique_temp_db("healthz-strict");
     std::fs::create_dir_all(&strict_dir).expect("criar diretório temporário strict");
     let mut strict_child = Command::new(bin)
-        .arg("--allow-volatile-state")
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
         .env("OMNINODE_PORT", "0")
         .env(
             "OMNINODE_IDENTITY_KEY_PATH",
@@ -812,7 +815,11 @@ async fn pos_healthz_reports_p4_encryption_enforcement() {
     let (optout_dir, _) = unique_temp_db("healthz-optout");
     std::fs::create_dir_all(&optout_dir).expect("criar diretório temporário optout");
     let mut optout_child = Command::new(bin)
-        .args(["--allow-volatile-state", "--allow-unencrypted-chunks"])
+        .args([
+            "--allow-volatile-state",
+            "--allow-unencrypted-chunks",
+            "--allow-insecure-no-kya-handshake",
+        ])
         .env("OMNINODE_PORT", "0")
         .env(
             "OMNINODE_IDENTITY_KEY_PATH",
