@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
@@ -29,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 
 TRANSFER_CONTRACT_VERSION = "arkhe.patchwork.d1.cross-domain-transfer.v1"
 TRANSFER_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:D1:TRANSFER_ATTESTATION:v1\x00"
@@ -69,9 +69,6 @@ FORBIDDEN_PROMPT_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "benchmark_prompt_overrides",
     }
 )
-
-_HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX_128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 
 
 class TransferContractError(ValueError):
@@ -168,7 +165,7 @@ def _require_finite_float(
 
 
 def _require_sha256_hex(value: object, field_name: str) -> str:
-    if not isinstance(value, str) or _HEX_64_RE.match(value) is None:
+    if not isinstance(value, str) or not is_strict_sha256_hex(value, lowercase_only=False):
         raise TransferContractError(
             f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal de 64 caracteres.",
             reason=f"invalid_{field_name}",
@@ -449,22 +446,24 @@ class ExternalTransferAttestation:
             return False
         if not isinstance(self.auditor_org, str) or not self.auditor_org.strip():
             return False
-        if not isinstance(verdict_digest, str) or _HEX_64_RE.match(verdict_digest) is None:
+        if not isinstance(verdict_digest, str) or not is_strict_sha256_hex(
+            verdict_digest, lowercase_only=False
+        ):
             return False
         if not isinstance(self.verdict_digest, str) or self.verdict_digest != verdict_digest:
             return False
-        if not isinstance(self.auditor_pubkey_hex, str):
+        if not isinstance(self.auditor_pubkey_hex, str) or not is_strict_hex(
+            self.auditor_pubkey_hex, expected_len=64, lowercase_only=False
+        ):
             return False
-        pub_hex = self.auditor_pubkey_hex.strip().lower()
-        if _HEX_64_RE.match(pub_hex) is None:
-            return False
+        pub_hex = self.auditor_pubkey_hex.lower()
         if key_registry.is_revoked(pub_hex) or not key_registry.is_trusted(pub_hex):
             return False
-        if not isinstance(self.signature_hex, str):
+        if not isinstance(self.signature_hex, str) or not is_strict_hex(
+            self.signature_hex, expected_len=128, lowercase_only=False
+        ):
             return False
-        sig_hex = self.signature_hex.strip().lower()
-        if _HEX_128_RE.match(sig_hex) is None:
-            return False
+        sig_hex = self.signature_hex.lower()
         try:
             pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
             pub.verify(bytes.fromhex(sig_hex), self.signing_bytes())

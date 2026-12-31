@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -54,6 +53,7 @@ from arkhe_runtime.eval_harness.decomposition import (
 )
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 from arkhe_runtime.fleet_quarantine import HumanEscalationDecision
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
@@ -85,8 +85,6 @@ ALLOWED_HUMAN_BASELINE_DOMAINS: frozenset[str] = frozenset(
     set(CANONICAL_DOMAIN_BASELINE_MAP.keys()) | set(CANONICAL_DOMAIN_BASELINE_MAP.values())
 )
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
 
 class HumanParityRunnerError(AgiEvalProtocolError):
     """Erro fail-closed de violação de contrato do runner de paridade humana (D2)."""
@@ -111,13 +109,17 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
 
 
 def _require_sha256_hex(value: Any, field_name: str) -> str:
-    cleaned = _require_non_empty_str(value, field_name)
-    if _SHA256_HEX_RE.match(cleaned) is None:
+    if not isinstance(value, str) or not value.strip():
+        raise HumanParityRunnerError(
+            f"Campo obrigatório '{field_name}' deve ser string não vazia.",
+            reason=f"invalid_{field_name}",
+        )
+    if not is_strict_sha256_hex(value, lowercase_only=False):
         raise HumanParityRunnerError(
             f"Campo '{field_name}' deve ser um digest hexadecimal SHA-256 de 64 caracteres.",
             reason=f"invalid_{field_name}_digest",
         )
-    return cleaned.lower()
+    return value.lower()
 
 
 def _require_unit_float(
