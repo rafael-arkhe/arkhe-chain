@@ -25,6 +25,7 @@ LINEAGE_SCHEMA_VERSION = "corvo-arkhe.lineage.v1"
 JCS_MAX_SAFE_INT = (1 << 53) - 1
 VALID_VERDICTS = frozenset({"Allow", "Reject"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_PLACEHOLDER_SHA256_RE = re.compile(r"^([0-9a-f])\1{63}$")
 
 # Variantes Unicode de hífen/travessão normalizadas para '-' antes da redação LGPD.
 _PII_DASH_TRANSLATION = str.maketrans(
@@ -329,10 +330,21 @@ def _require_str_list(data: Mapping[str, Any], field: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def is_placeholder_sha256(value: str) -> bool:
+    """Retorna True se `value` for um digest SHA-256 placeholder trivial (64 dígitos hex idênticos)."""
+    if not isinstance(value, str):
+        return False
+    return _PLACEHOLDER_SHA256_RE.fullmatch(value) is not None
+
+
 def _require_sha256(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _SHA256_RE.match(value):
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
         raise SchemaValidationError(
             f"campo '{field}' deve ser hash SHA-256 hexadecimal de 64 chars"
+        )
+    if is_placeholder_sha256(value):
+        raise SchemaValidationError(
+            f"campo '{field}' não pode usar digest SHA-256 placeholder trivial: {value!r}"
         )
     return value
 
