@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from grade_external_citation_review import grade
+from grade_external_citation_review import grade, parse
 from prepare_external_citation_review import PUBLIC_FILES, prepare
 
 
@@ -102,6 +102,30 @@ class ExternalReviewTests(unittest.TestCase):
             stream.write("changed")
         with self.assertRaises(ValueError):
             self.grade()
+
+    def test_parse_and_grade_reject_strict_json_f01_violations(self):
+        for label, payload in (
+            ("ieee754_overflow", '{"v": 1e309}'),
+            ("nfc_collision", '{"caf\u00e9": 1, "cafe\u0301": 2}'),
+            ("lone_surrogate", '{"s": "\\ud800"}'),
+        ):
+            with self.subTest(target="parse", case=label):
+                with self.assertRaises(ValueError):
+                    parse(payload)
+
+        base_submission = self.submission.read_text(encoding="utf-8")
+        self.assertTrue(base_submission.endswith("}"))
+        for label, extra_fields in (
+            ("ieee754_overflow", ', "v": 1e309'),
+            ("nfc_collision", ', "caf\u00e9": 1, "cafe\u0301": 2'),
+            ("lone_surrogate", ', "s": "\\ud800"'),
+        ):
+            with self.subTest(target="grade", case=label):
+                self.submission.write_text(
+                    base_submission[:-1] + extra_fields + "}", encoding="utf-8"
+                )
+                with self.assertRaises(ValueError):
+                    self.grade()
 
 
 if __name__ == "__main__":
