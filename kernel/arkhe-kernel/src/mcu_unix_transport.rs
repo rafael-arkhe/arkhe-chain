@@ -21,7 +21,7 @@ use arkhe_safety_mcu::{
 };
 use arkhe_safety_transport::{
     load_required_signing_key, load_required_verifying_key, PeerUidPolicy, TransportError,
-    UdsServerLimits,
+    UdsServerLimits, DEFAULT_UDS_WRITE_TIMEOUT,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -1277,6 +1277,7 @@ pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
     limits: UdsServerLimits,
+    write_timeout: Duration,
     mcu: Arc<Mutex<ServerMcuState>>,
 }
 
@@ -1307,6 +1308,7 @@ impl UnixSocketMcuServer {
                 idle_read_timeout: DEFAULT_SERVER_IDLE_TIMEOUT,
                 max_line_bytes: MAX_RPC_LINE_BYTES,
             },
+            write_timeout: DEFAULT_UDS_WRITE_TIMEOUT,
             mcu: Arc::new(Mutex::new(ServerMcuState {
                 controller,
                 last_tick: std::time::Instant::now(),
@@ -1347,6 +1349,17 @@ impl UnixSocketMcuServer {
     /// Retorna o timeout de ociosidade por conexão configurado neste servidor.
     pub fn idle_timeout(&self) -> Duration {
         self.limits.idle_read_timeout
+    }
+
+    /// Sobrescreve explicitamente o timeout fail-closed de escrita NDJSON por resposta UDS.
+    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
+        self
+    }
+
+    /// Retorna o timeout de escrita NDJSON configurado neste servidor.
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via
