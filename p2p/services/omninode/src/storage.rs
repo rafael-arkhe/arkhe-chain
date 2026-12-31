@@ -38,15 +38,35 @@ pub const OMNINODE_LOTUS_BEARER_TOKEN_ENV: &str = "OMNINODE_LOTUS_BEARER_TOKEN";
 /// endpoints Kubo/Lotus em testes ou ambientes locais controlados (padrão `false`, fail-closed).
 pub const OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV: &str = "OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK";
 
+/// Alias legado de compatibilidade para [`OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV`].
+///
+/// Aceito apenas quando `OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK` não está definido ou possui o
+/// mesmo valor booleano; valores divergentes falham fechado (`FAIL_CLOSED`).
+pub const OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV: &str =
+    "OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK";
+
 /// Variável de ambiente opcional que define o limite máximo de payload cifrado em bytes.
 pub const OMNINODE_P4_MAX_STORAGE_BYTES_ENV: &str = "OMNINODE_P4_MAX_STORAGE_BYTES";
 
-/// Configuração do backend P4 distribuído (IPFS Kubo + verificador de deals Filecoin Lotus/Boost)
-/// acoplado ao daemon `omninode`.
+/// Alias legado de compatibilidade para [`OMNINODE_P4_MAX_STORAGE_BYTES_ENV`].
+///
+/// Aceito apenas quando `OMNINODE_P4_MAX_STORAGE_BYTES` não está definido ou possui o mesmo
+/// limite em bytes; valores divergentes falham fechado (`FAIL_CLOSED`).
+pub const OMNINODE_IPFS_MAX_BYTES_ENV: &str = "OMNINODE_IPFS_MAX_BYTES";
+
+/// Contrato único de configuração do backend P4 distribuído (IPFS Kubo + verificador de deals
+/// Filecoin Lotus/Boost) acoplado ao daemon `omninode`.
 ///
 /// Quando `ipfs_api_url` está ausente, o daemon opera apenas com armazenamento P4 local SQLite WAL.
 /// Quando configurado, substitui o armazenamento exclusivamente local por pinning real em IPFS Kubo
 /// e verificação *fail-closed* de deals Filecoin via Lotus/Boost JSON-RPC.
+///
+/// Variáveis de ambiente aceitas:
+/// - `OMNINODE_IPFS_API_URL` (obrigatória para ativar backend distribuído)
+/// - `OMNINODE_LOTUS_RPC_URL` (opcional; exige `OMNINODE_IPFS_API_URL`)
+/// - `OMNINODE_LOTUS_BEARER_TOKEN` (opcional)
+/// - `OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK` (canônica; alias compatível `OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK`, rejeita divergência)
+/// - `OMNINODE_P4_MAX_STORAGE_BYTES` (canônica; alias compatível `OMNINODE_IPFS_MAX_BYTES`, rejeita divergência)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct P4DistributedConfig {
     /// URL base da API HTTP do nó IPFS Kubo (ex.: `https://kubo.internal:5001`).
@@ -78,42 +98,53 @@ impl P4DistributedConfig {
     /// Carrega a configuração do backend P4 distribuído a partir das variáveis de ambiente
     /// do daemon `omninode` em modo *fail-closed*.
     pub fn from_env() -> Result<Self, String> {
-        let ipfs_api_url = read_optional_env(OMNINODE_IPFS_API_URL_ENV)?;
-        let lotus_rpc_url = read_optional_env(OMNINODE_LOTUS_RPC_URL_ENV)?;
-        let lotus_bearer_token = read_optional_env(OMNINODE_LOTUS_BEARER_TOKEN_ENV)?;
-
-        let allow_cleartext_loopback = match std::env::var(OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV)
-        {
-            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "false" | "0" => false,
-                "true" | "1" => true,
-                other => {
-                    return Err(format!(
-                        "{OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV} inválido ('{other}'): use true/false ou 1/0"
-                    ));
-                }
-            },
-            Err(std::env::VarError::NotPresent) => false,
+        Self::from_env_with_lookup(|var_name| match std::env::var(var_name) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{var_name} contém bytes UTF-8 inválidos"))
+            }
+        })
+    }
+
+    /// Variante determinística de [`Self::from_env`] com função de leitura de ambiente injetável.
+    pub fn from_env_with_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Result<Option<String>, String>,
+    {
+        let ipfs_api_url = read_optional_env_with_lookup(&lookup, OMNINODE_IPFS_API_URL_ENV)?;
+        let lotus_rpc_url = read_optional_env_with_lookup(&lookup, OMNINODE_LOTUS_RPC_URL_ENV)?;
+        let lotus_bearer_token =
+            read_optional_env_with_lookup(&lookup, OMNINODE_LOTUS_BEARER_TOKEN_ENV)?;
+
+        let canonical_loopback =
+            parse_optional_env_bool_with_lookup(&lookup, OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV)?;
+        let legacy_loopback = parse_optional_env_bool_with_lookup(
+            &lookup,
+            OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+        )?;
+        let allow_cleartext_loopback = match (canonical_loopback, legacy_loopback) {
+            (Some(canonical), Some(legacy)) if canonical != legacy => {
                 return Err(format!(
-                    "{OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV} contém bytes UTF-8 inválidos"
+                    "FAIL_CLOSED: divergência entre {OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV}={canonical} e alias legado {OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV}={legacy}"
                 ));
             }
+            (Some(val), _) | (None, Some(val)) => val,
+            (None, None) => false,
         };
 
-        let max_storage_bytes = match std::env::var(OMNINODE_P4_MAX_STORAGE_BYTES_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|err| {
-                format!(
-                    "{OMNINODE_P4_MAX_STORAGE_BYTES_ENV} inválido ('{}'): {err}",
-                    raw.trim()
-                )
-            })?,
-            Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_MAX_STORAGE_BYTES,
-            Err(std::env::VarError::NotUnicode(_)) => {
+        let canonical_max_bytes =
+            parse_optional_env_usize_with_lookup(&lookup, OMNINODE_P4_MAX_STORAGE_BYTES_ENV)?;
+        let legacy_max_bytes =
+            parse_optional_env_usize_with_lookup(&lookup, OMNINODE_IPFS_MAX_BYTES_ENV)?;
+        let max_storage_bytes = match (canonical_max_bytes, legacy_max_bytes) {
+            (Some(canonical), Some(legacy)) if canonical != legacy => {
                 return Err(format!(
-                    "{OMNINODE_P4_MAX_STORAGE_BYTES_ENV} contém bytes UTF-8 inválidos"
+                    "FAIL_CLOSED: divergência entre {OMNINODE_P4_MAX_STORAGE_BYTES_ENV}={canonical} e alias legado {OMNINODE_IPFS_MAX_BYTES_ENV}={legacy}"
                 ));
             }
+            (Some(val), _) | (None, Some(val)) => val,
+            (None, None) => DEFAULT_MAX_STORAGE_BYTES,
         };
 
         let cfg = Self {
@@ -156,9 +187,12 @@ impl P4DistributedConfig {
     }
 }
 
-fn read_optional_env(var_name: &str) -> Result<Option<String>, String> {
-    match std::env::var(var_name) {
-        Ok(raw) => {
+fn read_optional_env_with_lookup<F>(lookup: &F, var_name: &str) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    match lookup(var_name)? {
+        Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 Ok(None)
@@ -166,11 +200,48 @@ fn read_optional_env(var_name: &str) -> Result<Option<String>, String> {
                 Ok(Some(trimmed.to_string()))
             }
         }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("{var_name} contém bytes UTF-8 inválidos"))
-        }
+        None => Ok(None),
     }
+}
+
+fn parse_optional_env_bool_with_lookup<F>(
+    lookup: &F,
+    var_name: &str,
+) -> Result<Option<bool>, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    let Some(raw) = lookup(var_name)? else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "false" | "0" => Ok(Some(false)),
+        "true" | "1" => Ok(Some(true)),
+        other => Err(format!(
+            "{var_name} inválido ('{other}'): use true/false ou 1/0"
+        )),
+    }
+}
+
+fn parse_optional_env_usize_with_lookup<F>(
+    lookup: &F,
+    var_name: &str,
+) -> Result<Option<usize>, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    let Some(raw) = lookup(var_name)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<usize>()
+        .map_err(|err| format!("{var_name} inválido ('{trimmed}'): {err}"))?;
+    Ok(Some(parsed))
 }
 
 /// Porta assíncrona do backend P4 distribuído do `omninode` para pinning IPFS cifrado
@@ -244,14 +315,6 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(BUSY_TIMEOUT_MS
 
 /// Tempo limite padrão para verificações assíncronas de saúde do armazenamento de chunks.
 pub const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(1_000);
-
-/// Variável de ambiente opcional que autoriza HTTP em claro apenas em loopback (`127.0.0.1` / `::1`)
-/// para a API RPC do IPFS Kubo (uso exclusivo em testes locais).
-pub const OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV: &str =
-    "OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK";
-
-/// Variável de ambiente opcional com o limite máximo de bytes por ciphertext enviado/baixado do Kubo.
-pub const OMNINODE_IPFS_MAX_BYTES_ENV: &str = "OMNINODE_IPFS_MAX_BYTES";
 
 /// Configuração explícita de pinning remoto IPFS Kubo acoplado ao [`ChunkStorage`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

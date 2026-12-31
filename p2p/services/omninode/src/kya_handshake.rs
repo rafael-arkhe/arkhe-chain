@@ -264,28 +264,29 @@ impl KyaHandshakePolicy {
     where
         F: Fn(&str) -> Result<Option<String>, String>,
     {
-        let raw_principals = lookup(ENV_KYA_TRUSTED_PRINCIPALS)?.ok_or_else(|| {
-            format!(
-                "{ENV_KYA_TRUSTED_PRINCIPALS} não definida (fail-closed): informe ao menos um principal raiz did:key:z... confiável"
-            )
-        })?;
-        let trusted_principals =
-            parse_did_key_csv(ENV_KYA_TRUSTED_PRINCIPALS, &raw_principals, true)?;
+        Self::from_typed_lookup(&|var| {
+            lookup(var).map_err(|reason| KyaHandshakeEnvError::InvalidValue { var, reason })
+        })
+        .map_err(|err| err.to_string())
+    }
 
-        let trusted_status_issuers = match lookup(ENV_KYA_TRUSTED_STATUS_ISSUERS)? {
-            Some(raw) if !raw.trim().is_empty() => {
-                parse_did_key_csv(ENV_KYA_TRUSTED_STATUS_ISSUERS, &raw, false)?
-            }
-            _ => Vec::new(),
-        };
+    fn from_typed_lookup<F>(lookup: &F) -> Result<Self, KyaHandshakeEnvError>
+    where
+        F: Fn(&'static str) -> Result<Option<String>, KyaHandshakeEnvError>,
+    {
+        let trusted_principals = parse_did_list_var(ENV_KYA_TRUSTED_PRINCIPALS, true, lookup)?;
+        let trusted_status_issuers =
+            parse_did_list_var(ENV_KYA_TRUSTED_STATUS_ISSUERS, false, lookup)?;
 
         let expected_audience = match lookup(ENV_KYA_EXPECTED_AUDIENCE)? {
             Some(raw) if !raw.trim().is_empty() => {
                 let trimmed = raw.trim().to_string();
                 if !valid_kya_text(&trimmed, 1, 256) {
-                    return Err(format!(
-                        "{ENV_KYA_EXPECTED_AUDIENCE} inválido: deve ter entre 1 e 256 caracteres válidos"
-                    ));
+                    return Err(KyaHandshakeEnvError::InvalidValue {
+                        var: ENV_KYA_EXPECTED_AUDIENCE,
+                        reason: "deve ter entre 1 e 256 caracteres ASCII imprimíveis sem controle"
+                            .to_string(),
+                    });
                 }
                 trimmed
             }
@@ -296,9 +297,11 @@ impl KyaHandshakePolicy {
             Some(raw) if !raw.trim().is_empty() => {
                 let trimmed = raw.trim().to_string();
                 if !valid_kya_text(&trimmed, 1, 64) {
-                    return Err(format!(
-                        "{ENV_KYA_REQUIRED_ACTION} inválido: deve ter entre 1 e 64 caracteres válidos"
-                    ));
+                    return Err(KyaHandshakeEnvError::InvalidValue {
+                        var: ENV_KYA_REQUIRED_ACTION,
+                        reason: "deve ter entre 1 e 64 caracteres ASCII imprimíveis sem controle"
+                            .to_string(),
+                    });
                 }
                 trimmed
             }
@@ -308,9 +311,12 @@ impl KyaHandshakePolicy {
         let minimum_status_sequence = match lookup(ENV_KYA_MIN_STATUS_SEQUENCE)? {
             Some(raw) if !raw.trim().is_empty() => {
                 let trimmed = raw.trim();
-                trimmed.parse::<u32>().map_err(|err| {
-                    format!("{ENV_KYA_MIN_STATUS_SEQUENCE} inválido ('{trimmed}'): {err}")
-                })?
+                trimmed
+                    .parse::<u32>()
+                    .map_err(|err| KyaHandshakeEnvError::InvalidValue {
+                        var: ENV_KYA_MIN_STATUS_SEQUENCE,
+                        reason: format!("inteiro u32 inválido ('{trimmed}'): {err}"),
+                    })?
             }
             _ => 0,
         };
@@ -318,13 +324,20 @@ impl KyaHandshakePolicy {
         let max_status_age_seconds = match lookup(ENV_KYA_MAX_STATUS_AGE_SECS)? {
             Some(raw) if !raw.trim().is_empty() => {
                 let trimmed = raw.trim();
-                let secs = trimmed.parse::<u32>().map_err(|err| {
-                    format!("{ENV_KYA_MAX_STATUS_AGE_SECS} inválido ('{trimmed}'): {err}")
-                })?;
+                let secs =
+                    trimmed
+                        .parse::<u32>()
+                        .map_err(|err| KyaHandshakeEnvError::InvalidValue {
+                            var: ENV_KYA_MAX_STATUS_AGE_SECS,
+                            reason: format!("inteiro u32 inválido ('{trimmed}'): {err}"),
+                        })?;
                 if secs == 0 || secs > 3600 {
-                    return Err(format!(
-                        "{ENV_KYA_MAX_STATUS_AGE_SECS} inválido ({secs}): deve estar entre 1 e 3600 segundos"
-                    ));
+                    return Err(KyaHandshakeEnvError::InvalidValue {
+                        var: ENV_KYA_MAX_STATUS_AGE_SECS,
+                        reason: format!(
+                            "valor {secs} fora do intervalo permitido 1..=3600 segundos"
+                        ),
+                    });
                 }
                 secs
             }
@@ -334,31 +347,26 @@ impl KyaHandshakePolicy {
         let max_handshake_age_seconds = match lookup(ENV_KYA_MAX_HANDSHAKE_AGE_SECS)? {
             Some(raw) if !raw.trim().is_empty() => {
                 let trimmed = raw.trim();
-                let secs = trimmed.parse::<u64>().map_err(|err| {
-                    format!("{ENV_KYA_MAX_HANDSHAKE_AGE_SECS} inválido ('{trimmed}'): {err}")
-                })?;
+                let secs =
+                    trimmed
+                        .parse::<u64>()
+                        .map_err(|err| KyaHandshakeEnvError::InvalidValue {
+                            var: ENV_KYA_MAX_HANDSHAKE_AGE_SECS,
+                            reason: format!("inteiro u64 inválido ('{trimmed}'): {err}"),
+                        })?;
                 if secs == 0 {
-                    return Err(format!(
-                        "{ENV_KYA_MAX_HANDSHAKE_AGE_SECS} inválido (0): deve ser maior ou igual a 1 segundo"
-                    ));
+                    return Err(KyaHandshakeEnvError::InvalidValue {
+                        var: ENV_KYA_MAX_HANDSHAKE_AGE_SECS,
+                        reason: "deve ser maior ou igual a 1 segundo".to_string(),
+                    });
                 }
                 secs
             }
             _ => DEFAULT_MAX_HANDSHAKE_AGE_SECS,
         };
 
-        let require_suspension_check = match lookup(ENV_KYA_REQUIRE_SUSPENSION_CHECK)? {
-            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "false" | "0" => false,
-                "true" | "1" => true,
-                other => {
-                    return Err(format!(
-                        "{ENV_KYA_REQUIRE_SUSPENSION_CHECK} inválido ('{other}'): use true/false ou 1/0"
-                    ));
-                }
-            },
-            None => false,
-        };
+        let require_suspension_check =
+            parse_optional_bool_var(ENV_KYA_REQUIRE_SUSPENSION_CHECK, lookup)?.unwrap_or(false);
 
         Ok(Self {
             trusted_principals,
@@ -371,35 +379,6 @@ impl KyaHandshakePolicy {
             require_suspension_check,
         })
     }
-}
-
-fn parse_did_key_csv(
-    var_name: &str,
-    raw: &str,
-    require_non_empty: bool,
-) -> Result<Vec<String>, String> {
-    if raw.trim().is_empty() {
-        if require_non_empty {
-            return Err(format!(
-                "{var_name} está vazia (fail-closed): informe ao menos um DID Ed25519 did:key:z..."
-            ));
-        }
-        return Ok(Vec::new());
-    }
-
-    let mut dids = Vec::new();
-    for (idx, part) in raw.split(',').enumerate() {
-        let entry = part.trim();
-        if entry.is_empty() {
-            return Err(format!("{var_name} contém entrada vazia na posição {idx}"));
-        }
-        decode_ed25519_did_key(entry)
-            .map_err(|err| format!("{var_name} contém DID inválido na posição {idx}: {err}"))?;
-        if !dids.iter().any(|existing| existing == entry) {
-            dids.push(entry.to_string());
-        }
-    }
-    Ok(dids)
 }
 
 /// Retorna `true` quando `OMNINODE_ENV` indica ambiente de produção (`production` ou `prod`).
@@ -435,20 +414,18 @@ pub enum KyaHandshakeEnvError {
     #[error("valor inválido para '{var}': {reason}")]
     InvalidValue { var: &'static str, reason: String },
     #[error(
-        "conflito fail-closed: handshake KYA exigido ({source_reason}), mas {ENV_REQUIRE_KYA_HANDSHAKE} foi explicitamente definido como false"
+        "conflito fail-closed: handshake KYA exigido ({source_reason}); opt-out via --allow-insecure-no-kya-handshake ou {ENV_REQUIRE_KYA_HANDSHAKE}=false é proibido"
     )]
     StrictModeConflict { source_reason: String },
 }
 
-/// Contrato de configuração de ambiente e CLI para instanciar [`KyaStatusAdmissionVerifier`]
+/// Contrato único de configuração de ambiente e CLI para instanciar [`KyaStatusAdmissionVerifier`]
 /// no bootstrap do `omninode` (`main.rs`).
 ///
-/// # Plano explícito de remoção do modo permissivo
-/// O modo permissivo (`require_kya_handshake == false`) existe exclusivamente como janela de
-/// transição opt-in fora dos perfis `staging`/`production`. Assim que todos os manifestos
-/// operacionais e pipelines de teste fornecerem `OMNINODE_KYA_TRUSTED_PRINCIPALS`,
-/// `OMNINODE_KYA_EXPECTED_AUDIENCE` e `OMNINODE_KYA_REQUIRED_ACTION`, o padrão será invertido
-/// para `true` e o ramo permissivo será removido em definitivo (`I-13`).
+/// Opera em modo *fail-closed* por padrão (`require_kya_handshake == true`): a verificação de
+/// handshake KYA/BSL só pode ser desabilitada explicitamente via `--allow-insecure-no-kya-handshake`
+/// fora dos perfis estritos (`staging`/`production`) e sem `--require-kya-handshake` ou
+/// `OMNINODE_REQUIRE_KYA_HANDSHAKE=true`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KyaHandshakeEnvConfig {
     pub require_kya_handshake: bool,
@@ -526,78 +503,63 @@ where
     Ok(out)
 }
 
-fn parse_required_text_var<F>(
-    var: &'static str,
-    max_len: usize,
-    lookup: &F,
-) -> Result<String, KyaHandshakeEnvError>
-where
-    F: Fn(&'static str) -> Result<Option<String>, KyaHandshakeEnvError>,
-{
-    let raw = match lookup(var)? {
-        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => return Err(KyaHandshakeEnvError::MissingPolicyVar { var }),
-    };
-    if !valid_kya_text(&raw, 1, max_len) {
-        return Err(KyaHandshakeEnvError::InvalidValue {
-            var,
-            reason: format!(
-                "texto inválido (exige entre 1 e {max_len} caracteres ASCII imprimíveis sem controle)"
-            ),
-        });
-    }
-    Ok(raw)
-}
-
 impl KyaHandshakeEnvConfig {
-    /// Carrega e valida a configuração de handshake KYA/BSL a partir das variáveis de ambiente
-    /// do processo e da flag CLI `--require-kya-handshake`.
-    pub fn from_env(cli_require_flag: bool) -> Result<Self, KyaHandshakeEnvError> {
-        Self::from_lookup(cli_require_flag, |var| match std::env::var(var) {
-            Ok(val) => Ok(Some(val)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err(KyaHandshakeEnvError::InvalidUnicode { var })
+    /// Carrega e valida *fail-closed* a configuração de handshake KYA/BSL a partir das variáveis
+    /// de ambiente do processo e das flags CLI (`--allow-insecure-no-kya-handshake` e
+    /// `--require-kya-handshake`).
+    pub fn from_env(
+        allow_insecure_no_kya_handshake: bool,
+        cli_require_flag: bool,
+    ) -> Result<Self, KyaHandshakeEnvError> {
+        Self::from_lookup(allow_insecure_no_kya_handshake, cli_require_flag, |var| {
+            match std::env::var(var) {
+                Ok(val) => Ok(Some(val)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    Err(KyaHandshakeEnvError::InvalidUnicode { var })
+                }
             }
         })
     }
 
-    /// Carrega e valida a configuração de handshake KYA/BSL usando uma função de leitura injetada
-    /// (determinística e isolada para testes).
-    pub fn from_lookup<F>(cli_require_flag: bool, lookup: F) -> Result<Self, KyaHandshakeEnvError>
+    /// Carrega e valida *fail-closed* a configuração de handshake KYA/BSL usando uma função de
+    /// leitura injetada (determinística e isolada para testes).
+    pub fn from_lookup<F>(
+        allow_insecure_no_kya_handshake: bool,
+        cli_require_flag: bool,
+        lookup: F,
+    ) -> Result<Self, KyaHandshakeEnvError>
     where
         F: Fn(&'static str) -> Result<Option<String>, KyaHandshakeEnvError>,
     {
-        let enforced_by_profile = if let Some(val) = lookup(ENV_OMNINODE_ENV)? {
-            is_strict_runtime_profile(&val).map(|p| format!("{ENV_OMNINODE_ENV}={p}"))
-        } else {
-            None
-        }
-        .or(if let Some(val) = lookup(ENV_ARKHE_ENV)? {
-            is_strict_runtime_profile(&val).map(|p| format!("{ENV_ARKHE_ENV}={p}"))
-        } else {
-            None
-        });
+        let omninode_profile = match lookup(ENV_OMNINODE_ENV)? {
+            Some(val) => is_strict_runtime_profile(&val).map(|p| format!("{ENV_OMNINODE_ENV}={p}")),
+            None => None,
+        };
+        let arkhe_profile = match lookup(ENV_ARKHE_ENV)? {
+            Some(val) => is_strict_runtime_profile(&val).map(|p| format!("{ENV_ARKHE_ENV}={p}")),
+            None => None,
+        };
+        let enforced_by_profile = omninode_profile.or(arkhe_profile);
 
         let env_require = parse_optional_bool_var(ENV_REQUIRE_KYA_HANDSHAKE, &lookup)?;
 
-        if env_require == Some(false) {
-            if cli_require_flag {
-                return Err(KyaHandshakeEnvError::StrictModeConflict {
-                    source_reason: "flag CLI --require-kya-handshake".to_string(),
-                });
-            }
+        if allow_insecure_no_kya_handshake {
             if let Some(profile) = enforced_by_profile {
                 return Err(KyaHandshakeEnvError::StrictModeConflict {
                     source_reason: format!("perfil estrito {profile}"),
                 });
             }
-        }
-
-        let require_kya_handshake =
-            cli_require_flag || env_require == Some(true) || enforced_by_profile.is_some();
-
-        if !require_kya_handshake {
+            if cli_require_flag {
+                return Err(KyaHandshakeEnvError::StrictModeConflict {
+                    source_reason: "flag CLI --require-kya-handshake".to_string(),
+                });
+            }
+            if env_require == Some(true) {
+                return Err(KyaHandshakeEnvError::StrictModeConflict {
+                    source_reason: format!("{ENV_REQUIRE_KYA_HANDSHAKE}=true"),
+                });
+            }
             return Ok(Self {
                 require_kya_handshake: false,
                 enforced_by_profile: None,
@@ -605,77 +567,18 @@ impl KyaHandshakeEnvConfig {
             });
         }
 
-        let trusted_principals = parse_did_list_var(ENV_KYA_TRUSTED_PRINCIPALS, true, &lookup)?;
-        let trusted_status_issuers =
-            parse_did_list_var(ENV_KYA_TRUSTED_STATUS_ISSUERS, false, &lookup)?;
-        let expected_audience = parse_required_text_var(ENV_KYA_EXPECTED_AUDIENCE, 256, &lookup)?;
-        let required_action = parse_required_text_var(ENV_KYA_REQUIRED_ACTION, 64, &lookup)?;
+        if env_require == Some(false) {
+            let source_reason = if let Some(profile) = enforced_by_profile {
+                format!("perfil estrito {profile}")
+            } else if cli_require_flag {
+                "flag CLI --require-kya-handshake".to_string()
+            } else {
+                "modo padrão fail-closed".to_string()
+            };
+            return Err(KyaHandshakeEnvError::StrictModeConflict { source_reason });
+        }
 
-        let minimum_status_sequence = match lookup(ENV_KYA_MIN_STATUS_SEQUENCE)? {
-            Some(raw) if !raw.trim().is_empty() => {
-                raw.trim()
-                    .parse::<u32>()
-                    .map_err(|err| KyaHandshakeEnvError::InvalidValue {
-                        var: ENV_KYA_MIN_STATUS_SEQUENCE,
-                        reason: format!("inteiro u32 inválido ('{}'): {err}", raw.trim()),
-                    })?
-            }
-            _ => 0,
-        };
-
-        let max_status_age_seconds = match lookup(ENV_KYA_MAX_STATUS_AGE_SECS)? {
-            Some(raw) if !raw.trim().is_empty() => {
-                let secs = raw.trim().parse::<u32>().map_err(|err| {
-                    KyaHandshakeEnvError::InvalidValue {
-                        var: ENV_KYA_MAX_STATUS_AGE_SECS,
-                        reason: format!("inteiro u32 inválido ('{}'): {err}", raw.trim()),
-                    }
-                })?;
-                if secs == 0 || secs > 3600 {
-                    return Err(KyaHandshakeEnvError::InvalidValue {
-                        var: ENV_KYA_MAX_STATUS_AGE_SECS,
-                        reason: format!(
-                            "valor {secs} fora do intervalo permitido 1..=3600 segundos"
-                        ),
-                    });
-                }
-                secs
-            }
-            _ => DEFAULT_MAX_STATUS_AGE_SECS,
-        };
-
-        let max_handshake_age_seconds = match lookup(ENV_KYA_MAX_HANDSHAKE_AGE_SECS)? {
-            Some(raw) if !raw.trim().is_empty() => {
-                let secs = raw.trim().parse::<u64>().map_err(|err| {
-                    KyaHandshakeEnvError::InvalidValue {
-                        var: ENV_KYA_MAX_HANDSHAKE_AGE_SECS,
-                        reason: format!("inteiro u64 inválido ('{}'): {err}", raw.trim()),
-                    }
-                })?;
-                if secs == 0 {
-                    return Err(KyaHandshakeEnvError::InvalidValue {
-                        var: ENV_KYA_MAX_HANDSHAKE_AGE_SECS,
-                        reason: "deve ser maior ou igual a 1 segundo".to_string(),
-                    });
-                }
-                secs
-            }
-            _ => DEFAULT_MAX_HANDSHAKE_AGE_SECS,
-        };
-
-        let require_suspension_check =
-            parse_optional_bool_var(ENV_KYA_REQUIRE_SUSPENSION_CHECK, &lookup)?.unwrap_or(false);
-
-        let policy = KyaHandshakePolicy {
-            trusted_principals,
-            trusted_status_issuers,
-            expected_audience,
-            required_action,
-            minimum_status_sequence,
-            max_status_age_seconds,
-            max_handshake_age_seconds,
-            require_suspension_check,
-        };
+        let policy = KyaHandshakePolicy::from_typed_lookup(&lookup)?;
 
         Ok(Self {
             require_kya_handshake: true,
@@ -1263,9 +1166,22 @@ mod tests {
     }
 
     #[test]
-    fn default_opt_in_is_disabled_outside_strict_profiles() {
-        let cfg = KyaHandshakeEnvConfig::from_lookup(false, map_lookup(&[]))
-            .expect("modo opt-in padrão não deve falhar fora de staging/production");
+    fn default_fail_closed_requires_policy_and_explicit_dev_opt_out_disables_kya() {
+        let err_default = KyaHandshakeEnvConfig::from_lookup(false, false, map_lookup(&[]))
+            .expect_err("modo padrão fail-closed sem política deve falhar fechado");
+        assert_eq!(
+            err_default,
+            KyaHandshakeEnvError::MissingPolicyVar {
+                var: ENV_KYA_TRUSTED_PRINCIPALS
+            }
+        );
+
+        let cfg = KyaHandshakeEnvConfig::from_lookup(
+            true,
+            false,
+            map_lookup(&[(ENV_OMNINODE_ENV, "development")]),
+        )
+        .expect("opt-out explícito fora de staging/production deve ser permitido");
         assert!(!cfg.is_enabled());
         assert!(cfg.policy().is_none());
         assert!(cfg.build_verifier().is_none());
@@ -1273,7 +1189,7 @@ mod tests {
 
     #[test]
     fn strict_flag_and_profiles_fail_closed_when_policy_vars_missing() {
-        let err_cli = KyaHandshakeEnvConfig::from_lookup(true, map_lookup(&[]))
+        let err_cli = KyaHandshakeEnvConfig::from_lookup(false, true, map_lookup(&[]))
             .expect_err("flag CLI sem política deve falhar fechado");
         assert_eq!(
             err_cli,
@@ -1283,6 +1199,7 @@ mod tests {
         );
 
         let err_env = KyaHandshakeEnvConfig::from_lookup(
+            false,
             false,
             map_lookup(&[(ENV_REQUIRE_KYA_HANDSHAKE, "true")]),
         )
@@ -1300,9 +1217,12 @@ mod tests {
             (ENV_OMNINODE_ENV, "staging"),
             (ENV_OMNINODE_ENV, "prod"),
         ] {
-            let err_profile =
-                KyaHandshakeEnvConfig::from_lookup(false, map_lookup(&[(env_key, profile_val)]))
-                    .expect_err("perfil staging/production sem política deve falhar fechado");
+            let err_profile = KyaHandshakeEnvConfig::from_lookup(
+                false,
+                false,
+                map_lookup(&[(env_key, profile_val)]),
+            )
+            .expect_err("perfil staging/production sem política deve falhar fechado");
             assert_eq!(
                 err_profile,
                 KyaHandshakeEnvError::MissingPolicyVar {
@@ -1313,8 +1233,9 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_conflict_rejects_explicit_false_in_staging_production_or_cli() {
+    fn strict_mode_conflict_rejects_opt_out_in_staging_production_or_cli() {
         let err_cli = KyaHandshakeEnvConfig::from_lookup(
+            false,
             true,
             map_lookup(&[(ENV_REQUIRE_KYA_HANDSHAKE, "false")]),
         )
@@ -1326,6 +1247,7 @@ mod tests {
 
         let err_prod = KyaHandshakeEnvConfig::from_lookup(
             false,
+            false,
             map_lookup(&[
                 (ENV_ARKHE_ENV, "production"),
                 (ENV_REQUIRE_KYA_HANDSHAKE, "false"),
@@ -1335,6 +1257,18 @@ mod tests {
         assert!(matches!(
             err_prod,
             KyaHandshakeEnvError::StrictModeConflict { .. }
+        ));
+
+        let err_insecure_prod = KyaHandshakeEnvConfig::from_lookup(
+            true,
+            false,
+            map_lookup(&[(ENV_OMNINODE_ENV, "production")]),
+        )
+        .expect_err("--allow-insecure-no-kya-handshake em production deve falhar fechado");
+        assert!(matches!(
+            err_insecure_prod,
+            KyaHandshakeEnvError::StrictModeConflict { ref source_reason }
+                if source_reason.contains("OMNINODE_ENV=production")
         ));
     }
 
@@ -1346,6 +1280,7 @@ mod tests {
         let principals_csv = format!("{principal_a}, {principal_b}");
 
         let cfg = KyaHandshakeEnvConfig::from_lookup(
+            false,
             true,
             map_lookup(&[
                 (ENV_ARKHE_ENV, "production"),
@@ -1380,6 +1315,7 @@ mod tests {
 
         // DID inválido deve falhar fechado.
         let err_did = KyaHandshakeEnvConfig::from_lookup(
+            false,
             true,
             map_lookup(&[
                 (ENV_KYA_TRUSTED_PRINCIPALS, "did:key:invalid"),
@@ -1398,6 +1334,7 @@ mod tests {
 
         // max_status_age_seconds fora de 1..=3600 deve falhar fechado.
         let err_age = KyaHandshakeEnvConfig::from_lookup(
+            false,
             true,
             map_lookup(&[
                 (ENV_KYA_TRUSTED_PRINCIPALS, &principal_a),
