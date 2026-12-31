@@ -20,19 +20,23 @@ import secrets
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from scipy.signal import cheby1, filtfilt
 
-from catedral_os.substrates.v98 import (
-    assert_non_authority_stc_payload,
-    stc_epistemic_metadata,
+from catedral_os.substrates.epistemic_boundary import (
+    assert_non_authority_analytical_payload,
+    build_analytical_epistemic_metadata,
 )
 
 HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 
 logger = logging.getLogger("cathedral.substrate_257_v5")
+
+SIMULATION_FIDELITY = "analytical_stc_beam_steering_model"
+assert_non_authority_stc_payload = assert_non_authority_analytical_payload
 
 
 class SSVEPFrequency(Enum):
@@ -232,6 +236,11 @@ class STCMetasurface:
         # Saturado em [-1, 1] para arcsin bem definido
         return float(np.clip(raw, -1.0, 1.0))
 
+    @staticmethod
+    def _epistemic_metadata() -> dict[str, Any]:
+        """Retorna travas epistêmicas fail-closed do modelo analítico STC v5."""
+        return build_analytical_epistemic_metadata(simulation_fidelity=SIMULATION_FIDELITY)
+
     def generate_harmonic_beam(self, harmonic: HarmonicChannel) -> dict:
         """
         Física STC corrigida: devolve o ângulo calculado a partir da relação
@@ -240,7 +249,7 @@ class STCMetasurface:
         sin_theta = self._compute_sin_theta(harmonic)
         angle_computed = float(np.degrees(np.arcsin(sin_theta)))
         angle_reference = self._angle_empirico[harmonic]
-        return {
+        payload = {
             "harmonic": harmonic.value,
             "angle_deg": angle_computed,
             "reference_angle_deg": angle_reference,
@@ -249,8 +258,10 @@ class STCMetasurface:
             "element_spacing_d": self.d,
             "modulation_index_N": self.modulation_index_N,
             "valid": abs(angle_computed) <= 90.0,
-            **stc_epistemic_metadata(),
+            **self._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(payload)
+        return payload
 
 
 # ============================================================================
@@ -353,26 +364,32 @@ class Substrate257BSTCM:
             "timestamp": time.time(),
             "classification": result,
             "beam": beam,
+            **self.metasurface._epistemic_metadata(),
         }
         self.history.append(entry)
 
-        epistemic = stc_epistemic_metadata()
         if self.wormgraph:
             wormgraph_payload = {
                 "event": "bstcm_v5",
                 "classification": result,
                 "beam": beam,
                 "timestamp": entry["timestamp"],
-                **epistemic,
+                **self.metasurface._epistemic_metadata(),
             }
-            assert_non_authority_stc_payload(wormgraph_payload)
+            assert_non_authority_analytical_payload(wormgraph_payload)
             self.wormgraph.commit(wormgraph_payload)
 
         if self.prolog:
             if command >= 0:
                 self.prolog.assertz(f"bstcm_v5(command({command}), status({result['status']}))")
 
-        return {"classification": result, "beam": beam, **epistemic}
+        output = {
+            "classification": result,
+            "beam": beam,
+            **self.metasurface._epistemic_metadata(),
+        }
+        assert_non_authority_analytical_payload(output)
+        return output
 
     def get_status(self) -> dict:
         return {

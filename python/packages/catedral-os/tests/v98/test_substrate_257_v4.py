@@ -6,6 +6,10 @@ Testes automatizados para Substrato 257 v4 (pytest) — BSTCM Unified Integratio
 import numpy as np
 import pytest
 
+from catedral_os.substrates.epistemic_boundary import (
+    EPISTEMIC_LAYER,
+    assert_non_authority_analytical_payload,
+)
 from catedral_os.substrates.v98.substrate_257_v4_unified import (
     FSOBridge,
     HarmonicChannel,
@@ -157,6 +161,43 @@ EXPECTED_STC_EPISTEMIC_LOCKS = {
     "hardware_backed": False,
     "authority_eligible": False,
 }
+
+
+def test_stc_metasurface_v4_and_wormgraph_enforce_analytical_non_authority(signal):
+    """Garante que STCMetasurface v4 e commits no wormgraph aplicam travas epistêmicas fail-closed."""
+    assert assert_non_authority_stc_payload is assert_non_authority_analytical_payload
+
+    class RecordingWormGraph:
+        def __init__(self):
+            self.commits: list[dict] = []
+
+        def commit(self, payload: dict) -> None:
+            self.commits.append(payload)
+
+    ms = STCMetasurface()
+    for harmonic in HarmonicChannel:
+        beam = ms.generate_harmonic_beam(harmonic)
+        assert_non_authority_analytical_payload(beam)
+        assert beam["evidence_tier"] == EPISTEMIC_LAYER
+        assert beam["authority_eligible"] is False
+
+    for score in (0.5, 0.6, 0.7):
+        rsi_out = ms.rsi_optimize(score)
+        assert_non_authority_analytical_payload(rsi_out)
+
+    wormgraph = RecordingWormGraph()
+    substrate = Substrate257Unified(wormgraph=wormgraph)
+    output = substrate.process_and_evolve(signal, validation_score=0.85)
+    assert_non_authority_analytical_payload(output)
+    assert len(wormgraph.commits) == 1
+    assert_non_authority_analytical_payload(wormgraph.commits[0])
+    assert wormgraph.commits[0]["evidence_tier"] == EPISTEMIC_LAYER
+    assert wormgraph.commits[0]["authority_eligible"] is False
+
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_analytical_payload(
+            {**wormgraph.commits[0], "authority_eligible": True}
+        )
 
 
 def test_stc_metasurface_v4_enforces_analytical_non_authority(signal, monkeypatch):

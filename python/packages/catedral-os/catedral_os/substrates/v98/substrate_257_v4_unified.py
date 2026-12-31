@@ -18,19 +18,23 @@ import secrets
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from scipy.signal import cheby1, filtfilt
 
-from catedral_os.substrates.v98 import (
-    assert_non_authority_stc_payload,
-    stc_epistemic_metadata,
+from catedral_os.substrates.epistemic_boundary import (
+    assert_non_authority_analytical_payload,
+    build_analytical_epistemic_metadata,
 )
 
 HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 
 logger = logging.getLogger("catedral.substrate_257_v4")
+
+SIMULATION_FIDELITY = "analytical_stc_harmonic_table_model"
+assert_non_authority_stc_payload = assert_non_authority_analytical_payload
 
 
 # ============================================================================
@@ -208,6 +212,11 @@ class STCMetasurface:
             for c in range(c_start, c_end):
                 self.led_frequencies[r, c] = freq
 
+    @staticmethod
+    def _epistemic_metadata() -> dict[str, Any]:
+        """Retorna travas epistêmicas fail-closed do modelo analítico STC v4."""
+        return build_analytical_epistemic_metadata(simulation_fidelity=SIMULATION_FIDELITY)
+
     def generate_harmonic_beam(self, harmonic: HarmonicChannel) -> dict:
         angle_map = {
             HarmonicChannel.FUNDAMENTAL: 0.0,
@@ -216,21 +225,25 @@ class STCMetasurface:
             HarmonicChannel.PLUS_2ND: -45.0,
             HarmonicChannel.MINUS_2ND: 10.0,
         }
-        return {
+        payload = {
             "harmonic": harmonic.value,
             "angle_deg": angle_map.get(harmonic, 0),
-            **stc_epistemic_metadata(),
+            **self._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(payload)
+        return payload
 
     def rsi_optimize(self, validation_score: float) -> dict:
         """RSI optimization: adjust STC matrices based on validation score."""
         self._rsi_fitness_history.append(validation_score)
         if len(self._rsi_fitness_history) < 3:
-            return {
+            payload = {
                 "status": "collecting",
                 "score": validation_score,
-                **stc_epistemic_metadata(),
+                **self._epistemic_metadata(),
             }
+            assert_non_authority_analytical_payload(payload)
+            return payload
 
         # Simple hill-climbing: if score improved, keep mutation; else revert
         improvement = validation_score - self._rsi_fitness_history[-2]
@@ -239,13 +252,15 @@ class STCMetasurface:
         else:
             self._mutation_strength = max(0.01, self._mutation_strength * 0.9)
 
-        return {
+        payload = {
             "status": "optimized",
             "score": validation_score,
             "mutation_strength": self._mutation_strength,
             "improvement": improvement,
-            **stc_epistemic_metadata(),
+            **self._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(payload)
+        return payload
 
 
 # ============================================================================
@@ -368,7 +383,6 @@ class Substrate257Unified:
             coherence = self.di_meter.measure_communication_coherence(22.0, 18.0)
 
         # 6. Registro no WormGraph (fail-closed contra elevação de autoridade)
-        epistemic = stc_epistemic_metadata()
         if self.wormgraph:
             wormgraph_payload = {
                 "event": "bstcm_unified",
@@ -379,9 +393,9 @@ class Substrate257Unified:
                 "hybrid": hybrid,
                 "coherence": coherence,
                 "timestamp": time.time(),
-                **epistemic,
+                **self.metasurface._epistemic_metadata(),
             }
-            assert_non_authority_stc_payload(wormgraph_payload)
+            assert_non_authority_analytical_payload(wormgraph_payload)
             self.wormgraph.commit(wormgraph_payload)
 
         self.history.append(
@@ -390,18 +404,21 @@ class Substrate257Unified:
                 "command": command,
                 "angle": angle,
                 "rsi_score": validation_score,
+                **self.metasurface._epistemic_metadata(),
             }
         )
 
-        return {
+        output = {
             "classification": result,
             "stc_angle": angle,
             "stc_harmonic": harmonic.value,
             "rsi": rsi_result,
             "hybrid_transmission": hybrid,
             "coherence": coherence,
-            **epistemic,
+            **self.metasurface._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(output)
+        return output
 
 
 # ============================================================================
