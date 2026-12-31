@@ -55,6 +55,8 @@ _AUX_MODE_NAMES: dict[int, str] = {
     35: "FLIP_OVER_AFTER_CRASH",
 }
 
+_SERIAL_RX_FUNCTION_MASK = 64
+
 
 class FlightConfigNormalizationError(ValueError):
     """Erro fail-closed disparado quando a entrada `diff all` ou parâmetros são inválidos."""
@@ -223,7 +225,9 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         )
 
     serial_rx_uarts = sorted(
-        port_id for port_id, function_mask in serial_ports.items() if (function_mask & 64) != 0
+        port_id
+        for port_id, function_mask in serial_ports.items()
+        if (function_mask & _SERIAL_RX_FUNCTION_MASK) != 0
     )
     if serial_rx_uarts or firmware["family"] == "Betaflight":
         receiver["serial_rx_uarts"] = serial_rx_uarts

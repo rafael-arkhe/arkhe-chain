@@ -314,8 +314,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             (root / "packages/arkhe-attestation/Cargo.toml").write_text(
                 '[package]\nname = "arkhe-attestation-native"\nversion = "0.1.0"\n\n'
                 "[dependencies]\n"
-                'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
-                'rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b" }\n',
+                'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                'rev = "1b0c4d956a8bc4fa77ea82c33a2f944ef5079e80" }\n',
                 encoding="utf-8",
             )
             errors = guard.validate_repository(
@@ -1151,9 +1151,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         self.assertIsNotNone(entry)
         assert entry is not None
         self.assertEqual(entry["owner_repo"], "rafael-arkhe/arkhe-chain")
-        self.assertEqual(
-            entry["canonical_path"], "python/packages/causal-topological-blockchain"
-        )
+        self.assertEqual(entry["canonical_path"], "python/packages/causal-topological-blockchain")
         self.assertEqual(entry["kind"], "python")
 
         # 1. O proprietário canônico rafael-arkhe/arkhe-chain aceita o pacote no caminho canônico.
@@ -1166,9 +1164,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertFalse(
                 any("causal-topological-blockchain" in e for e in errors),
                 errors,
@@ -1181,9 +1177,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             rogue_dir = root / "causal-topological-blockchain"
             rogue_dir.mkdir(parents=True)
             (rogue_dir / "README.md").write_text("# cópia duplicada\n", encoding="utf-8")
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertTrue(
                 any(
                     "causal-topological-blockchain" in e
@@ -1206,9 +1200,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     dup_dir = root / "causal-topological-blockchain"
                     dup_dir.mkdir(parents=True)
                     (dup_dir / "README.md").write_text("# cópia proibida\n", encoding="utf-8")
-                    errors = guard.validate_repository(
-                        root, foreign_repo, self.registry_path
-                    )
+                    errors = guard.validate_repository(root, foreign_repo, self.registry_path)
                     self.assertTrue(
                         any(
                             "causal-topological-blockchain" in e
@@ -1228,9 +1220,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe", self.registry_path)
             self.assertTrue(
                 any(
                     "causal-topological-blockchain" in e
@@ -1322,13 +1312,13 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n',
+                "[workspace]\nmembers = []\n",
                 encoding="utf-8",
             )
             p2p_dir = root / "arkhe-agi-p2p"
             p2p_dir.mkdir(parents=True)
             (p2p_dir / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n',
+                "[workspace]\nmembers = []\n",
                 encoding="utf-8",
             )
             errors = guard.validate_repository(
@@ -1850,7 +1840,9 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         )
         assert isinstance(arkhe_safe_cli_spec, dict)
         self.assertEqual(arkhe_safe_cli_spec["owner_repo"], "rafael-arkhe/arkhe")
-        self.assertEqual(arkhe_safe_cli_spec["canonical_path"], "safe-core-monorepo/crates/arkhe-cli")
+        self.assertEqual(
+            arkhe_safe_cli_spec["canonical_path"], "safe-core-monorepo/crates/arkhe-cli"
+        )
 
         # 1. Comparação cruzada com pacotes desambiguados não produz colisão global para arkhe-cli.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1904,7 +1896,9 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 self.registry_path,
             )
             self.assertTrue(
-                any("Colisão global de nome de crate 'arkhe-cli'" in err for err in collision_errors),
+                any(
+                    "Colisão global de nome de crate 'arkhe-cli'" in err for err in collision_errors
+                ),
                 collision_errors,
             )
             self.assertTrue(
