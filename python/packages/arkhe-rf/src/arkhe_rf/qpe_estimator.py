@@ -15,14 +15,14 @@ clássico (numpy puro) fica disponível.
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
 
 import numpy as np
 
-from .quantum_envelope import AerSimulatorAdapter, StatevectorSamplerAdapter
-from .quantum_pipeline import (
-    QuantumExecutionEnvelope,
-    assert_non_authority_envelope,
+from .quantum_envelope import (
+    AerSimulatorAdapter,
+    StatevectorSamplerAdapter,
     build_quantum_execution_envelope,
 )
 
@@ -43,7 +43,6 @@ class _QPEResultRequired(TypedDict):
     shots: int
     seed: int
     simulation_mode: ExecutionRegime
-    execution_envelope: QuantumExecutionEnvelope
     execution_regime: str
     noise_model: Literal["none", "classical_postprocess"] | dict[str, float]
     backend: str
@@ -68,10 +67,8 @@ __all__ = [
     "QISKIT_AER_AVAILABLE",
     "QISKIT_AVAILABLE",
     "QPEResult",
-    "QuantumExecutionEnvelope",
     "SIMULATION_AUTHORITY",
     "add_plasma_phase_noise",
-    "assert_non_authority_envelope",
     "run_qpe",
     "run_qpe_with_plasma_noise",
 ]
@@ -263,13 +260,6 @@ def run_qpe(
             payload={"n_est": n_est_int, "unitary_phase": phase, "simulation_mode": regime},
         )
         backend_name = "qiskit.primitives.StatevectorSampler"
-        execution_envelope = build_quantum_execution_envelope(
-            execution_regime="ideal_simulator",
-            backend=backend_name,
-            seed=seed_int,
-            shots=shots_int,
-            noise_model="none",
-        )
     else:
         if not QISKIT_AER_AVAILABLE:
             raise ImportError(
@@ -302,13 +292,6 @@ def run_qpe(
             "depolarizing_2q": p2,
             "readout_error": ro,
         }
-        execution_envelope = build_quantum_execution_envelope(
-            execution_regime="noisy_simulator",
-            backend=backend_name,
-            seed=seed_int,
-            shots=shots_int,
-            noise_model=f"qiskit_aer_depolarizing_readout(p1={p1:g},p2={p2:g},readout={ro:g})",
-        )
 
     counts = {str(bitstring): int(count) for bitstring, count in raw_counts.items()}
     total_shots = sum(counts.values())
@@ -329,7 +312,6 @@ def run_qpe(
         "shots": shots_int,
         "seed": seed_int,
         "simulation_mode": regime,
-        "execution_envelope": execution_envelope,
         "execution_regime": str(signed_envelope["execution_regime"]),
         "noise_model": noise_metadata,
         "backend": backend_name,
@@ -358,9 +340,9 @@ def run_qpe_with_plasma_noise(
 
     Quando `density_perturb > 0`, `phi_estimated`, `k_decimal` e
     `confidence` são degradados pelo modelo de saturação, e o resultado
-    ganha os campos `plasma_noise` e `density_perturb`, preservando os
-    metadados de proveniência (`execution_regime`, `backend`, `authority`) e
-    atualizando `execution_envelope` para `execution_regime="noisy_simulator"`.
+    ganha os campos `plasma_noise` e `density_perturb`, reconstruindo
+    `quantum_execution_envelope` em `execution_regime="local_aer_noisy"`
+    com `noise_model_applied=True` e `authority_eligible=False`.
     """
     result = run_qpe(
         unitary_phase,
@@ -383,16 +365,36 @@ def run_qpe_with_plasma_noise(
             result["noise_model"] = "classical_postprocess"
         result["plasma_noise"] = noise["phase_noise"]
         result["density_perturb"] = dp
-        base_noise = result["execution_envelope"]["noise_model"]
-        plasma_noise_desc = f"dpdm_plasma_phase_noise(density_perturb={dp:g})"
-        combined_noise = plasma_noise_desc if base_noise == "none" else f"{base_noise}+{plasma_noise_desc}"
-        result["execution_envelope"] = build_quantum_execution_envelope(
-            execution_regime="noisy_simulator",
-            backend=result["backend"],
-            seed=int(seed),
-            shots=int(shots),
-            noise_model=combined_noise,
+
+        base_env = result["quantum_execution_envelope"]
+        base_payload = dict(base_env.get("payload", {}))
+        base_payload["density_perturb"] = dp
+        base_payload["phi_estimated"] = float(result["phi_estimated"])
+        base_payload["plasma_noise"] = True
+        base_payload["plasma_phase_noise"] = float(noise["phase_noise"])
+
+        cal_ts = base_env.get("calibration_timestamp") or datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
         )
+        noisy_envelope = build_quantum_execution_envelope(
+            execution_regime="local_aer_noisy",
+            provider="qiskit_aer_simulator",
+            backend_name=str(base_env["backend_name"]),
+            sdk_version=str(base_env["sdk_version"]),
+            circuit_ir_format=str(base_env["circuit_ir_format"]),
+            circuit_hash=str(base_env["circuit_hash"]),
+            seed=base_env["seed"],
+            shots=int(base_env["shots"]),
+            calibration_timestamp=cal_ts,
+            noise_model_applied=True,
+            authority_eligible=False,
+            signer_id=str(base_env["provenance_signature"]["signer_id"]),
+            payload=base_payload,
+            plasma_noise=True,
+            density_perturb=dp,
+        )
+        result["quantum_execution_envelope"] = noisy_envelope
+        result["execution_regime"] = str(noisy_envelope["execution_regime"])
 
     return result
 
