@@ -503,6 +503,49 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
     return violations
 
 
+def _validate_bundle_arm_coupling(fc_payload: Any, radio_payload: Any) -> list[str]:
+    """Valida o acoplamento fail-closed entre `flight_controller.modes.arm` e `radio.arm_switch`."""
+    if not isinstance(fc_payload, dict) or not isinstance(radio_payload, dict):
+        return []
+
+    modes = fc_payload.get("modes")
+    arm = modes.get("arm") if isinstance(modes, dict) else None
+    arm_switch = radio_payload.get("arm_switch")
+    if not isinstance(arm, dict) or not isinstance(arm_switch, dict):
+        return []
+
+    violations: list[str] = []
+
+    fc_aux = arm.get("aux_channel")
+    radio_aux = arm_switch.get("aux_channel")
+    if isinstance(fc_aux, str) and isinstance(radio_aux, str) and fc_aux != radio_aux:
+        violations.append(
+            "flight_controller.modes.arm.aux_channel: "
+            f"canal AUX do FC ({fc_aux}) diverge do canal AUX da chave de ARM do rádio ({radio_aux})"
+        )
+
+    range_start = arm.get("range_start")
+    range_end = arm.get("range_end")
+    disarmed_us = arm_switch.get("disarmed_us")
+    armed_us = arm_switch.get("armed_us")
+
+    if _is_strict_int(range_start) and _is_strict_int(range_end) and range_start < range_end:
+        if _is_strict_int(disarmed_us) and range_start <= disarmed_us <= range_end:
+            violations.append(
+                "radio.arm_switch.disarmed_us: "
+                f"pulso desarmado ({disarmed_us} us) cai dentro da faixa ativa de ARM do FC "
+                f"[{range_start}, {range_end}] (always-armed ou chave invertida proibida)"
+            )
+        if _is_strict_int(armed_us) and not (range_start <= armed_us <= range_end):
+            violations.append(
+                "radio.arm_switch.armed_us: "
+                f"pulso armado ({armed_us} us) fora da faixa ativa de ARM do FC "
+                f"[{range_start}, {range_end}] (posição armada inalcançável)"
+            )
+
+    return violations
+
+
 def validate_profile(
     payload: dict[str, Any],
     schema_filename: str = FC_PROFILE_SCHEMA,
@@ -531,6 +574,12 @@ def validate_profile(
             _validate_crossfield_invariants(
                 payload.get("flight_controller"),
                 prefix="flight_controller.",
+            )
+        )
+        formatted.extend(
+            _validate_bundle_arm_coupling(
+                payload.get("flight_controller"),
+                payload.get("radio"),
             )
         )
 

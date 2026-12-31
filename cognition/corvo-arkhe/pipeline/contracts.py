@@ -25,7 +25,6 @@ LINEAGE_SCHEMA_VERSION = "corvo-arkhe.lineage.v1"
 JCS_MAX_SAFE_INT = (1 << 53) - 1
 VALID_VERDICTS = frozenset({"Allow", "Reject"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_PLACEHOLDER_SHA256_RE = re.compile(r"^([0-9a-f])\1{63}$")
 
 # Variantes Unicode de hífen/travessão normalizadas para '-' antes da redação LGPD.
 _PII_DASH_TRANSLATION = str.maketrans(
@@ -330,11 +329,24 @@ def _require_str_list(data: Mapping[str, Any], field: str) -> tuple[str, ...]:
     return tuple(items)
 
 
-def is_placeholder_sha256(value: str) -> bool:
-    """Retorna True se `value` for um digest SHA-256 placeholder trivial (64 dígitos hex idênticos)."""
+def is_placeholder_sha256(value: Any) -> bool:
+    """Indica se `value` é um digest SHA-256 placeholder trivial.
+
+    Reconhece digests hexadecimais de 64 caracteres (com ou sem prefixo
+    `sha256:`) compostos por um único dígito repetido (ex.: `0000...`,
+    `aaaa...`, `ffff...`) ou por padrões periódicos curtos de período divisor
+    de 64 (ex.: `ab` * 32, `abcd` * 16, `deadbeef` * 8, `0123456789abcdef` * 4).
+    """
     if not isinstance(value, str):
         return False
-    return _PLACEHOLDER_SHA256_RE.fullmatch(value) is not None
+    candidate = value.strip().lower()
+    if candidate.startswith("sha256:"):
+        candidate = candidate[len("sha256:") :]
+    if not _SHA256_RE.fullmatch(candidate):
+        return False
+    if len(set(candidate)) == 1:
+        return True
+    return any(candidate == candidate[:period] * (64 // period) for period in (2, 4, 8, 16))
 
 
 def _require_sha256(value: Any, field: str) -> str:
@@ -344,7 +356,7 @@ def _require_sha256(value: Any, field: str) -> str:
         )
     if is_placeholder_sha256(value):
         raise SchemaValidationError(
-            f"campo '{field}' não pode usar digest SHA-256 placeholder trivial: {value!r}"
+            f"campo '{field}' rejeita digest SHA-256 placeholder trivial: {value!r}"
         )
     return value
 

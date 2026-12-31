@@ -479,8 +479,8 @@ class ContainerHardeningTests(unittest.TestCase):
             "Serviço 'mcp' deve usar probe nativo Node em vez de curl em node:24-alpine.",
         )
         self.assertIn("node", mcp_hc)
-        self.assertIn("fetch(", mcp_hc)
-        self.assertIn("http://127.0.0.1:8787/readyz", mcp_hc)
+        self.assertIn("src/index.js", mcp_hc)
+        self.assertIn("--probe-readyz", mcp_hc)
 
         dockerfiles = _discover_dockerfiles()
         self.assertTrue(dockerfiles, "Nenhum Dockerfile descoberto no repositório.")

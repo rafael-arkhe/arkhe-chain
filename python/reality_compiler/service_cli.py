@@ -15,7 +15,6 @@ import json
 import math
 import re
 import sys
-import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, NoReturn, Protocol, TextIO, runtime_checkable
+from typing import Any, Protocol, TextIO, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 
 from reality_compiler.canonical_ids import (
@@ -33,6 +32,7 @@ from reality_compiler.canonical_ids import (
     INVARIANT_IDS,
     TEST_IDS,
     canonical_test_ids_for_criterion,
+    loads_strict_json_object,
 )
 
 CONTRACT_VERSION: str = "v0.1-draft"
@@ -55,7 +55,7 @@ _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
         "lesion_mode",
     }
 )
-_ALLOWED_BUNDLE_KEYS: frozenset[str] = frozenset(
+_ALLOWED_EVIDENCE_BUNDLE_KEYS: frozenset[str] = frozenset(
     {
         "test_executions",
         "rc_lab_001",
@@ -301,72 +301,6 @@ class SubsystemUnavailableError(RealityCompilerServiceError):
         super().__init__(message, status_code=503, error_code=error_code, details=details)
 
 
-def _reject_non_finite_constant(token: str) -> NoReturn:
-    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise InvalidPayloadError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida: {token}",
-        error_code="INVALID_JSON",
-    )
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
-    result: dict[str, Any] = {}
-    seen_nfc: dict[str, str] = {}
-    for key, value in pairs:
-        if key in result:
-            raise InvalidPayloadError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}",
-                error_code="INVALID_JSON",
-            )
-        nfc_key = unicodedata.normalize("NFC", key)
-        if nfc_key in seen_nfc:
-            prev = seen_nfc[nfc_key]
-            raise InvalidPayloadError(
-                f"FAIL_CLOSED: chave JSON duplicada (colisão NFC) proibida: {prev!r} e {key!r}",
-                error_code="INVALID_JSON",
-            )
-        seen_nfc[nfc_key] = key
-        result[key] = value
-    return result
-
-
-def _loads_strict_json_object(raw_text: str, *, context: str) -> dict[str, Any]:
-    """Analisa objeto JSON em modo estrito fail-closed (rejeita NaN/Infinity e duplicatas)."""
-    try:
-        parsed = json.loads(
-            raw_text,
-            parse_constant=_reject_non_finite_constant,
-            object_pairs_hook=_reject_duplicate_keys,
-        )
-    except InvalidPayloadError:
-        raise
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise InvalidPayloadError(
-            f"{context} JSON inválido: {exc}",
-            error_code="INVALID_JSON",
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise InvalidPayloadError(
-            f"{context} deve ser um objeto JSON.",
-            error_code="INVALID_PAYLOAD",
-        )
-    return parsed
-
-
-def _validate_allowed_keys(
-    obj: Mapping[str, Any],
-    allowed_keys: frozenset[str],
-    context: str,
-) -> None:
-    """Enforça schema fechado (`additionalProperties: false`) em modo fail-closed."""
-    unknown_keys = sorted(set(obj.keys()) - allowed_keys)
-    if unknown_keys:
-        raise InvalidPayloadError(
-            f"FAIL_CLOSED: chaves desconhecidas proibidas em {context}: " + ", ".join(unknown_keys)
-        )
-
-
 # ---------------------------------------------------------------------------
 # Enumerações canônicas
 # ---------------------------------------------------------------------------
@@ -571,6 +505,20 @@ class ExternalReviewEvidence:
         }
 
 
+def _validate_allowed_keys(
+    obj: Mapping[str, Any],
+    allowed_keys: frozenset[str],
+    context: str,
+) -> None:
+    """Enforça schema fechado (`additionalProperties: false`) em modo fail-closed."""
+    unknown_keys = sorted(str(key) for key in obj if key not in allowed_keys)
+    if unknown_keys:
+        raise InvalidPayloadError(
+            f"FAIL_CLOSED: chaves desconhecidas proibidas em {context} (AACA/F0.1): "
+            + ", ".join(unknown_keys)
+        )
+
+
 @dataclass(frozen=True)
 class EvidenceBundleInput:
     """Contrato de entrada de evidências comportamentais e revisão externa para readiness."""
@@ -583,39 +531,41 @@ class EvidenceBundleInput:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> EvidenceBundleInput:
-        """Constrói EvidenceBundleInput validando tipos e allowlist de chaves em modo fail-closed."""
+        """Constrói EvidenceBundleInput validando tipos e schema fechado de forma fail-closed."""
         if not isinstance(raw, Mapping):
             raise InvalidPayloadError("EvidenceBundleInput deve ser um objeto JSON.")
-        _validate_allowed_keys(raw, _ALLOWED_BUNDLE_KEYS, "EvidenceBundleInput")
+        _validate_allowed_keys(raw, _ALLOWED_EVIDENCE_BUNDLE_KEYS, "EvidenceBundleInput")
 
         raw_tests = raw.get("test_executions", ())
         parsed_tests: list[TestExecutionEvidence] = []
-        test_items: list[tuple[str, Mapping[str, Any]]] = []
         if isinstance(raw_tests, Mapping):
+            test_items: list[Mapping[str, Any]] = []
             for tid, entry in raw_tests.items():
                 if not isinstance(entry, Mapping):
                     raise InvalidPayloadError(
                         f"Entrada de test_executions[{tid!r}] deve ser um objeto JSON."
                     )
+                _validate_allowed_keys(
+                    entry, _ALLOWED_TEST_EXECUTION_KEYS, f"test_executions[{tid!r}]"
+                )
                 merged = dict(entry)
                 merged.setdefault("test_id", str(tid))
-                test_items.append((repr(tid), merged))
+                test_items.append(merged)
         elif isinstance(raw_tests, (list, tuple)):
+            test_items = []
             for idx, entry in enumerate(raw_tests):
                 if not isinstance(entry, Mapping):
                     raise InvalidPayloadError(
                         f"Entrada de test_executions[{idx}] deve ser um objeto JSON."
                     )
-                test_items.append((str(idx), entry))
+                _validate_allowed_keys(
+                    entry, _ALLOWED_TEST_EXECUTION_KEYS, f"test_executions[{idx}]"
+                )
+                test_items.append(entry)
         else:
             raise InvalidPayloadError("Campo 'test_executions' deve ser uma lista ou objeto JSON.")
 
-        for item_label, entry in test_items:
-            _validate_allowed_keys(
-                entry,
-                _ALLOWED_TEST_EXECUTION_KEYS,
-                f"test_executions[{item_label}]",
-            )
+        for entry in test_items:
             raw_pos = entry.get("positive_evidence", ())
             raw_neg = entry.get("negative_evidence", ())
             if not isinstance(raw_pos, (list, tuple)) or not all(
@@ -674,9 +624,7 @@ class EvidenceBundleInput:
                     "Campo 'external_independent_review' deve ser um objeto JSON."
                 )
             _validate_allowed_keys(
-                raw_review,
-                _ALLOWED_EXTERNAL_REVIEW_KEYS,
-                "external_independent_review",
+                raw_review, _ALLOWED_EXTERNAL_REVIEW_KEYS, "external_independent_review"
             )
             parsed_review = ExternalReviewEvidence(
                 status=str(raw_review.get("status", "")).strip(),
@@ -693,11 +641,7 @@ class EvidenceBundleInput:
         ):
             raise InvalidPayloadError("Campo 'rc_ac21_claims' deve ser uma lista de objetos JSON.")
         for idx, item in enumerate(raw_claims):
-            _validate_allowed_keys(
-                item,
-                _ALLOWED_RC_AC21_CLAIM_KEYS,
-                f"rc_ac21_claims[{idx}]",
-            )
+            _validate_allowed_keys(item, _ALLOWED_RC_AC21_CLAIM_KEYS, f"rc_ac21_claims[{idx}]")
         parsed_claims = tuple(dict(item) for item in raw_claims)
 
         raw_bundle_digest = raw.get("bundle_digest_sha256")
@@ -3164,9 +3108,10 @@ def _make_request_handler(
                 if content_length > 0:
                     raw_body = self.rfile.read(content_length)
                     try:
-                        raw_text = raw_body.decode("utf-8")
-                        body_obj = _loads_strict_json_object(raw_text, context="Corpo")
-                    except UnicodeDecodeError as exc:
+                        decoded = loads_strict_json_object(
+                            raw_body.decode("utf-8"), context="Corpo JSON"
+                        )
+                    except (UnicodeDecodeError, ValueError) as exc:
                         self._send_api_response(
                             ApiResponse(
                                 status_code=400,
@@ -3180,20 +3125,7 @@ def _make_request_handler(
                             )
                         )
                         return
-                    except InvalidPayloadError as exc:
-                        self._send_api_response(
-                            ApiResponse(
-                                status_code=exc.status_code,
-                                body={
-                                    "error": {
-                                        "code": exc.error_code,
-                                        "message": exc.message,
-                                        "details": exc.details,
-                                    }
-                                },
-                            )
-                        )
-                        return
+                    body_obj = decoded
 
             req = ApiRequest(
                 method=method,
@@ -3289,9 +3221,8 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
-                raw_text = raw.decode("utf-8")
-                body_obj = _loads_strict_json_object(raw_text, context="Corpo")
-            except UnicodeDecodeError as exc:
+                decoded = loads_strict_json_object(raw.decode("utf-8"), context="Corpo JSON")
+            except (UnicodeDecodeError, ValueError) as exc:
                 return json_response_cls(
                     status_code=400,
                     content={
@@ -3302,17 +3233,7 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
                         }
                     },
                 )
-            except InvalidPayloadError as exc:
-                return json_response_cls(
-                    status_code=exc.status_code,
-                    content={
-                        "error": {
-                            "code": exc.error_code,
-                            "message": exc.message,
-                            "details": exc.details,
-                        }
-                    },
-                )
+            body_obj = decoded
         return _to_json_response(
             service.handle(ApiRequest(method="POST", path=path, body=body_obj))
         )
@@ -3495,7 +3416,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def _load_cli_payload(raw_arg: str, stdin: TextIO) -> Mapping[str, Any]:
     raw_text = stdin.read() if raw_arg == "-" else raw_arg
-    return _loads_strict_json_object(raw_text, context="Payload no CLI")
+    try:
+        return loads_strict_json_object(raw_text, context="Payload JSON no CLI")
+    except ValueError as exc:
+        raise InvalidPayloadError(f"Payload JSON inválido no CLI: {exc}") from exc
 
 
 def _load_evidence_file(evidence_path: Path | None) -> EvidenceBundleInput | None:
@@ -3505,12 +3429,9 @@ def _load_evidence_file(evidence_path: Path | None) -> EvidenceBundleInput | Non
         raise InvalidPayloadError(f"Arquivo de evidência não encontrado: {evidence_path}")
     try:
         raw_text = evidence_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise InvalidPayloadError(
-            f"Arquivo de evidência JSON inválido: {exc}",
-            error_code="INVALID_JSON",
-        ) from exc
-    parsed = _loads_strict_json_object(raw_text, context="Arquivo de evidência")
+        parsed = loads_strict_json_object(raw_text, context="Arquivo de evidência")
+    except (OSError, ValueError) as exc:
+        raise InvalidPayloadError(f"Arquivo de evidência JSON inválido: {exc}") from exc
     return EvidenceBundleInput.from_mapping(parsed)
 
 

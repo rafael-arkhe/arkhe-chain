@@ -668,3 +668,172 @@ def test_validate_profile_rejects_inverted_lipo_thresholds_and_arm_range() -> No
     bundle_errors = normalizer.validate_profile(bundle_inverted, normalizer.BUNDLE_SCHEMA)
     assert bundle_errors
     assert any("flight_controller.battery.warning_cell_voltage" in err for err in bundle_errors)
+
+
+def test_bundle_rejects_inverted_always_armed_and_unreachable_arm_switch() -> None:
+    def _make_bundle(
+        *,
+        range_start: int = 1700,
+        range_end: int = 2100,
+        disarmed_us: int = 1000,
+        armed_us: int = 2000,
+        fc_aux_channel: str = "AUX1",
+        radio_aux_channel: str = "AUX1",
+    ) -> dict[str, Any]:
+        fc_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+        fc_profile["modes"]["arm"] = {
+            "aux_channel": fc_aux_channel,
+            "range_start": range_start,
+            "range_end": range_end,
+        }
+        radio_profile = normalizer.normalize_radio_profile(
+            edgetx_version="2.10.4",
+            elrs_tx_version="3.4.3",
+            elrs_rx_version="3.3.2",
+            arm_aux_channel=radio_aux_channel,
+            arm_switch_name="SA",
+            disarmed_us=disarmed_us,
+            armed_us=armed_us,
+        )
+        return {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": fc_profile,
+            "radio": radio_profile,
+            "bench_safety": {
+                "props_removed": True,
+                "smoke_stopper_used": True,
+                "vtx_antenna_connected": True,
+                "failsafe_bench_verified": True,
+            },
+        }
+
+    # Controle: acoplamento válido (incluindo limite exato armed_us == range_start)
+    assert normalizer.validate_profile(_make_bundle(), normalizer.BUNDLE_SCHEMA) == []
+    assert normalizer.validate_profile(_make_bundle(armed_us=1700), normalizer.BUNDLE_SCHEMA) == []
+
+    # 1. Always-armed: disarmed_us (1000) cai dentro da faixa ARM do FC [900, 2100]
+    always_armed_bundle = _make_bundle(range_start=900, range_end=2100)
+    always_armed_errors = normalizer.validate_profile(always_armed_bundle, normalizer.BUNDLE_SCHEMA)
+    assert always_armed_errors, "Bundle always-armed deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in always_armed_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(always_armed_bundle, normalizer.BUNDLE_SCHEMA)
+
+    # 2. Chave invertida: faixa ARM do FC [900, 1300] ativa em disarmed_us=1000 e inativa em armed_us=2000
+    inverted_bundle = _make_bundle(range_start=900, range_end=1300)
+    inverted_errors = normalizer.validate_profile(inverted_bundle, normalizer.BUNDLE_SCHEMA)
+    assert inverted_errors, "Bundle com chave ARM invertida deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in inverted_errors)
+    assert any("armed_us" in err for err in inverted_errors)
+
+    # 3. Limite inclusivo: disarmed_us == range_start (1300) ainda aciona ARM e deve falhar
+    boundary_disarmed_bundle = _make_bundle(range_start=1300, range_end=2100, disarmed_us=1300)
+    boundary_errors = normalizer.validate_profile(
+        boundary_disarmed_bundle, normalizer.BUNDLE_SCHEMA
+    )
+    assert boundary_errors, "disarmed_us igual a range_start deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in boundary_errors)
+
+    # 4. Posição armada inalcançável: faixa ARM do FC [1400, 1600] não cobre armed_us=2000
+    unreachable_bundle = _make_bundle(range_start=1400, range_end=1600)
+    unreachable_errors = normalizer.validate_profile(unreachable_bundle, normalizer.BUNDLE_SCHEMA)
+    assert unreachable_errors, "Bundle com posição armada inalcançável deve ser rejeitado."
+    assert any("armed_us" in err for err in unreachable_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(unreachable_bundle, normalizer.BUNDLE_SCHEMA)
+
+    # 5. Divergência de canal AUX entre FC e rádio deve ser rejeitada no acoplamento
+    mismatched_aux_bundle = _make_bundle(fc_aux_channel="AUX1", radio_aux_channel="AUX2")
+    mismatched_aux_errors = normalizer.validate_profile(
+        mismatched_aux_bundle, normalizer.BUNDLE_SCHEMA
+    )
+    assert mismatched_aux_errors, "Divergência de canal AUX entre FC e rádio deve falhar."
+    assert any("aux_channel" in err for err in mismatched_aux_errors)
+    coupling_errors = normalizer._validate_bundle_arm_coupling(
+        mismatched_aux_bundle["flight_controller"],
+        mismatched_aux_bundle["radio"],
+    )
+    assert coupling_errors, (
+        "_validate_bundle_arm_coupling deve rejeitar divergência de aux_channel."
+    )
+    assert any("aux_channel" in err for err in coupling_errors)
+
+
+def test_manual_json_betaflight_requires_serial_rx_and_dshot() -> None:
+    def _manual_betaflight_profile() -> dict[str, Any]:
+        return {
+            "schema_version": "arkhe.flight-config.fc-profile.v1",
+            "source_format": "manual_json",
+            "firmware": {
+                "family": "Betaflight",
+                "version": "4.5.1",
+                "board": "STM32F405",
+            },
+            "receiver": {
+                "protocol": "CRSF",
+                "channel_map": "AETR",
+                "aux_channel_order": "1234",
+                "serial_rx_uarts": [0],
+            },
+            "motor_protocol": "DSHOT600",
+            "failsafe": {
+                "procedure": "DROP",
+            },
+            "modes": {
+                "arm": {
+                    "aux_channel": "AUX1",
+                    "range_start": 1700,
+                    "range_end": 2100,
+                }
+            },
+        }
+
+    # Controle: manual_json Betaflight completo com Serial RX e DShot deve passar
+    valid_manual_bf = _manual_betaflight_profile()
+    assert normalizer.validate_profile(valid_manual_bf, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 1. manual_json Betaflight sem motor_protocol deve falhar fail-closed
+    missing_dshot = copy.deepcopy(valid_manual_bf)
+    del missing_dshot["motor_protocol"]
+    dshot_errors = normalizer.validate_profile(missing_dshot, normalizer.FC_PROFILE_SCHEMA)
+    assert dshot_errors, "manual_json Betaflight sem motor_protocol deve ser rejeitado."
+    assert any("motor_protocol" in err for err in dshot_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(missing_dshot, normalizer.FC_PROFILE_SCHEMA)
+
+    # 2. manual_json Betaflight sem receiver.serial_rx_uarts deve falhar fail-closed
+    missing_serial_rx = copy.deepcopy(valid_manual_bf)
+    del missing_serial_rx["receiver"]["serial_rx_uarts"]
+    missing_rx_errors = normalizer.validate_profile(missing_serial_rx, normalizer.FC_PROFILE_SCHEMA)
+    assert missing_rx_errors, "manual_json Betaflight sem serial_rx_uarts deve ser rejeitado."
+    assert any("serial_rx_uarts" in err for err in missing_rx_errors)
+
+    # 3. manual_json Betaflight com receiver.serial_rx_uarts vazio deve falhar fail-closed
+    empty_serial_rx = copy.deepcopy(valid_manual_bf)
+    empty_serial_rx["receiver"]["serial_rx_uarts"] = []
+    empty_rx_errors = normalizer.validate_profile(empty_serial_rx, normalizer.FC_PROFILE_SCHEMA)
+    assert empty_rx_errors, "manual_json Betaflight com serial_rx_uarts=[] deve ser rejeitado."
+    assert any("receiver.serial_rx_uarts" in err for err in empty_rx_errors)
+
+    # 4. Betaflight sem source_format (omitido) também não pode contornar Serial RX / DShot
+    omitted_source_format = copy.deepcopy(valid_manual_bf)
+    del omitted_source_format["source_format"]
+    del omitted_source_format["motor_protocol"]
+    omitted_source_format["receiver"]["serial_rx_uarts"] = []
+    omitted_errors = normalizer.validate_profile(
+        omitted_source_format, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert omitted_errors, (
+        "Betaflight sem source_format não pode contornar requisitos DShot/Serial RX."
+    )
+    assert any("motor_protocol" in err for err in omitted_errors)
+    assert any("receiver.serial_rx_uarts" in err for err in omitted_errors)
+
+    # 5. Controle negativo de escopo: manual_json iNav sem motor_protocol/serial_rx_uarts segue válido
+    manual_inav = copy.deepcopy(valid_manual_bf)
+    manual_inav["firmware"]["family"] = "iNav"
+    manual_inav["firmware"]["version"] = "7.1.2"
+    manual_inav["firmware"]["board"] = "MATEKF405SE"
+    del manual_inav["motor_protocol"]
+    del manual_inav["receiver"]["serial_rx_uarts"]
+    assert normalizer.validate_profile(manual_inav, normalizer.FC_PROFILE_SCHEMA) == []
