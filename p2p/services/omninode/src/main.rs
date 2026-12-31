@@ -7,10 +7,7 @@ use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
 use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
-use omninode_service::kya_handshake::{
-    is_production_env, KyaHandshakePolicy, KyaStatusAdmissionVerifier, PeerAdmissionVerifier,
-    ENV_ARKHE_ENV, ENV_OMNINODE_ENV, ENV_REQUIRE_KYA_HANDSHAKE,
-};
+use omninode_service::kya_handshake::{KyaHandshakeEnvConfig, PeerAdmissionVerifier};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::p4_distributed::KuboLotusP4Backend;
 use omninode_service::privacy_overlay::{
@@ -61,40 +58,6 @@ fn parse_cli_flags() -> Result<CliFlags, String> {
         allow_insecure_no_kya_handshake,
         require_kya_handshake,
     })
-}
-
-fn parse_optional_env_bool(var_name: &str) -> Result<Option<bool>, String> {
-    match std::env::var(var_name) {
-        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(None),
-            "true" | "1" => Ok(Some(true)),
-            "false" | "0" => Ok(Some(false)),
-            other => Err(format!(
-                "{var_name} inválido ('{other}'): use true/false ou 1/0"
-            )),
-        },
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("{var_name} contém bytes UTF-8 inválidos"))
-        }
-    }
-}
-
-fn detect_strict_kya_profile() -> Result<Option<String>, String> {
-    for var_name in [ENV_OMNINODE_ENV, ENV_ARKHE_ENV] {
-        match std::env::var(var_name) {
-            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "staging" => return Ok(Some(format!("{var_name}=staging"))),
-                "production" | "prod" => return Ok(Some(format!("{var_name}=production"))),
-                _ => {}
-            },
-            Err(std::env::VarError::NotPresent) => {}
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("{var_name} contém bytes UTF-8 inválidos"));
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn parse_optional_env_path(var_name: &str) -> Option<PathBuf> {
@@ -230,75 +193,6 @@ async fn main() {
         }
     };
 
-    let is_production = match is_production_env() {
-        Ok(val) => val,
-        Err(err) => {
-            tracing::error!(
-                service = "omninode",
-                error = %err,
-                "Configuração OMNINODE_ENV inválida (fail-closed)"
-            );
-            eprintln!("FAIL_CLOSED: configuração OMNINODE_ENV inválida: {err}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-    };
-
-    let strict_kya_profile = match detect_strict_kya_profile() {
-        Ok(profile) => profile,
-        Err(err) => {
-            tracing::error!(
-                service = "omninode",
-                error = %err,
-                "Configuração de ambiente de perfil KYA inválida (fail-closed)"
-            );
-            eprintln!("FAIL_CLOSED: configuração de ambiente inválida: {err}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-    };
-
-    let env_require_kya = match parse_optional_env_bool(ENV_REQUIRE_KYA_HANDSHAKE) {
-        Ok(val) => val,
-        Err(err) => {
-            tracing::error!(
-                service = "omninode",
-                error = %err,
-                "Configuração OMNINODE_REQUIRE_KYA_HANDSHAKE inválida (fail-closed)"
-            );
-            eprintln!("FAIL_CLOSED: {err}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-    };
-
-    if cli_flags.allow_insecure_no_kya_handshake && is_production {
-        let msg = "FAIL_CLOSED: a flag --allow-insecure-no-kya-handshake é proibida quando OMNINODE_ENV=production.";
-        tracing::error!(service = "omninode", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
-
-    if cli_flags.allow_insecure_no_kya_handshake
-        && (cli_flags.require_kya_handshake
-            || env_require_kya == Some(true)
-            || strict_kya_profile.is_some())
-    {
-        let msg = "FAIL_CLOSED: a flag --allow-insecure-no-kya-handshake é proibida em perfil estrito (staging/production) ou quando --require-kya-handshake / OMNINODE_REQUIRE_KYA_HANDSHAKE=true está ativo.";
-        tracing::error!(service = "omninode", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
-
-    if !cli_flags.allow_insecure_no_kya_handshake && env_require_kya == Some(false) {
-        let msg = "FAIL_CLOSED: OMNINODE_REQUIRE_KYA_HANDSHAKE=false é proibido no modo padrão fail-closed (use --allow-insecure-no-kya-handshake apenas fora de staging/production).";
-        tracing::error!(service = "omninode", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
     if !cli_flags.p4_storage_mode.is_strict_aead() {
         tracing::warn!(
             service = "omninode",
@@ -358,6 +252,22 @@ async fn main() {
         eprintln!("{msg}");
         telemetry.shutdown().await;
         std::process::exit(1);
+    };
+
+    let kya_env_config = match KyaHandshakeEnvConfig::from_env(
+        cli_flags.allow_insecure_no_kya_handshake,
+        cli_flags.require_kya_handshake,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let msg = format!(
+                "FAIL_CLOSED: configuração de bootstrap P0 KYA/BSL inválida: {err}. Defina OMNINODE_KYA_TRUSTED_PRINCIPALS ou use --allow-insecure-no-kya-handshake apenas fora de staging/production."
+            );
+            tracing::error!(service = "omninode", error = %err, "{msg}");
+            eprintln!("{msg}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
     };
 
     let port: u16 = std::env::var("OMNINODE_PORT")
@@ -652,7 +562,32 @@ async fn main() {
     };
 
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
-    let server = if cli_flags.allow_insecure_no_kya_handshake {
+    let server = if let Some(verifier) = kya_env_config.build_verifier() {
+        let kya_policy = verifier.policy();
+        tracing::info!(
+            service = "omninode",
+            kya_handshake_required = true,
+            enforced_by_profile = ?kya_env_config.enforced_by_profile(),
+            trusted_principals_count = kya_policy.trusted_principals.len(),
+            trusted_status_issuers_count = kya_policy.trusted_status_issuers.len(),
+            expected_audience = %kya_policy.expected_audience,
+            required_action = %kya_policy.required_action,
+            minimum_status_sequence = kya_policy.minimum_status_sequence,
+            max_status_age_seconds = kya_policy.max_status_age_seconds,
+            max_handshake_age_seconds = kya_policy.max_handshake_age_seconds,
+            require_suspension_check = kya_policy.require_suspension_check,
+            "Verificador fail-closed KyaStatusAdmissionVerifier acoplado por padrão ao OmniNodeServer"
+        );
+        let verifier: Arc<dyn PeerAdmissionVerifier> = verifier;
+        OmniNodeServer::with_kya_handshake_verifier(
+            storage,
+            listen_addr.clone(),
+            identity,
+            router,
+            admission_policy_trait,
+            verifier,
+        )
+    } else {
         tracing::warn!(
             service = "omninode",
             kya_handshake_required = false,
@@ -666,42 +601,6 @@ async fn main() {
             admission_policy_trait,
         )
         .with_insecure_no_kya_handshake()
-    } else {
-        let kya_policy = match KyaHandshakePolicy::from_env() {
-            Ok(policy) => policy,
-            Err(err) => {
-                let msg = format!(
-                    "FAIL_CLOSED: política de handshake P0 KYA/BSL obrigatória ausente ou inválida: {err}. Defina OMNINODE_KYA_TRUSTED_PRINCIPALS ou use --allow-insecure-no-kya-handshake apenas fora de produção."
-                );
-                tracing::error!(service = "omninode", error = %err, "{msg}");
-                eprintln!("{msg}");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        tracing::info!(
-            service = "omninode",
-            kya_handshake_required = true,
-            trusted_principals_count = kya_policy.trusted_principals.len(),
-            trusted_status_issuers_count = kya_policy.trusted_status_issuers.len(),
-            expected_audience = %kya_policy.expected_audience,
-            required_action = %kya_policy.required_action,
-            minimum_status_sequence = kya_policy.minimum_status_sequence,
-            max_status_age_seconds = kya_policy.max_status_age_seconds,
-            max_handshake_age_seconds = kya_policy.max_handshake_age_seconds,
-            require_suspension_check = kya_policy.require_suspension_check,
-            "Verificador fail-closed KyaStatusAdmissionVerifier acoplado por padrão ao OmniNodeServer"
-        );
-        let verifier: Arc<dyn PeerAdmissionVerifier> =
-            Arc::new(KyaStatusAdmissionVerifier::new(kya_policy));
-        OmniNodeServer::with_kya_handshake_verifier(
-            storage,
-            listen_addr.clone(),
-            identity,
-            router,
-            admission_policy_trait,
-            verifier,
-        )
     }
     .with_webtransport_addr(webtransport_addr);
     let server = if let Some(backend) = distributed_p4_backend {
