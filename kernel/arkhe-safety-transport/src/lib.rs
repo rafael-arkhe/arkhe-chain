@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 pub mod hardened_listener;
@@ -29,6 +29,9 @@ pub const DEFAULT_UDS_MAX_CONCURRENT_CLIENTS: usize = 64;
 
 /// Timeout padrão de leitura ociosa por linha NDJSON em conexões UDS.
 pub const DEFAULT_UDS_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão de escrita (incluindo `flush`) por linha NDJSON em conexões UDS.
+pub const DEFAULT_UDS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Limite padrão de bytes por linha NDJSON em conexões UDS (64 KiB).
 pub const DEFAULT_UDS_MAX_LINE_BYTES: usize = 64 * 1024;
@@ -115,6 +118,8 @@ pub enum TransportError {
     InvalidLimits(String),
     #[error("timeout de leitura UDS após {timeout_ms} ms")]
     ReadTimeout { timeout_ms: u64 },
+    #[error("timeout de escrita UDS após {timeout_ms} ms")]
+    WriteTimeout { timeout_ms: u64 },
     #[error(
         "linha NDJSON excede limite máximo de {max_bytes} bytes ou não possui delimitador '\\n'"
     )]
@@ -421,6 +426,48 @@ pub(crate) fn classify_io_error(err: std::io::Error, timeout: Duration) -> Trans
         | ErrorKind::NotConnected
         | ErrorKind::UnexpectedEof => TransportError::Disconnected(err.to_string()),
         _ => TransportError::Io(err.to_string()),
+    }
+}
+
+pub(crate) fn classify_write_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => TransportError::WriteTimeout {
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        },
+        ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::NotConnected
+        | ErrorKind::UnexpectedEof => TransportError::Disconnected(err.to_string()),
+        _ => TransportError::Io(err.to_string()),
+    }
+}
+
+/// Escreve integralmente `payload` e executa `flush` em um escritor assíncrono UDS dentro de
+/// `timeout` (fail-closed), retornando [`TransportError::WriteTimeout`] caso um peer lento não
+/// drene a leitura antes do vencimento.
+pub async fn write_strict_line_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    if timeout.is_zero() {
+        return Err(TransportError::InvalidLimits(
+            "timeout de escrita UDS deve ser maior que zero".into(),
+        ));
+    }
+    match tokio::time::timeout(timeout, async {
+        writer.write_all(payload).await?;
+        writer.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(classify_write_io_error(err, timeout)),
+        Err(_elapsed) => Err(TransportError::WriteTimeout {
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        }),
     }
 }
 
@@ -776,5 +823,34 @@ mod tests {
             over_err,
             TransportError::LineTooLargeOrUnterminated { max_bytes: 8 }
         );
+    }
+
+    #[tokio::test]
+    async fn write_strict_line_with_timeout_enforces_bounds_and_slow_reader_timeout() {
+        // 1. Timeout zero falha fechado com InvalidLimits.
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        let zero_err =
+            write_strict_line_with_timeout(&mut writer, b"{\"ok\":true}\n", Duration::ZERO)
+                .await
+                .unwrap_err();
+        assert!(matches!(zero_err, TransportError::InvalidLimits(_)));
+
+        // 2. Escrita nominal com leitor drenando conclui com sucesso.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        write_strict_line_with_timeout(&mut writer, b"{\"ok\":true}\n", DEFAULT_UDS_WRITE_TIMEOUT)
+            .await
+            .unwrap();
+        let mut received = vec![0u8; 12];
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"{\"ok\":true}\n");
+
+        // 3. Peer que não drena leitura acima da capacidade do buffer falha com WriteTimeout.
+        let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+        let oversized = vec![b'x'; 256];
+        let timeout_err =
+            write_strict_line_with_timeout(&mut writer, &oversized, Duration::from_millis(30))
+                .await
+                .unwrap_err();
+        assert_eq!(timeout_err, TransportError::WriteTimeout { timeout_ms: 30 });
     }
 }

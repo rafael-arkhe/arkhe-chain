@@ -1726,6 +1726,99 @@ mod cross_process_consumers {
         let _ = server_handle.join();
         let _ = std::fs::remove_file(&sock_path);
     }
+
+    /// Teste consumidor: valida que um peer MCU travado na leitura (sem drenar o buffer UDS)
+    /// é encerrado por timeout de escrita (`write_strict_line_with_timeout`) e libera o permit
+    /// do semáforo de `MAX_CONCURRENT_MCU_CLIENTS`, permitindo atendimento de novos clientes.
+    #[test]
+    fn mcu_server_reaps_slow_reader_on_write_timeout_and_releases_semaphore_permit() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("mcu-write-timeout-reap", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xE1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xE2u8; 32]);
+        let write_timeout = Duration::from_millis(150);
+        let server = UnixSocketMcuServer::new(
+            &sock_path,
+            current_uid_policy(),
+            test_joint_limits(),
+            mcu_sk,
+            gov_sk.verifying_key(),
+            true,
+        )
+        .with_limits(UdsServerLimits {
+            max_concurrent_clients: 1,
+            idle_read_timeout: Duration::from_secs(30),
+            max_line_bytes: MAX_RPC_LINE_BYTES,
+        })
+        .with_write_timeout(write_timeout);
+        assert_eq!(server.write_timeout(), write_timeout);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("falha ao criar runtime Tokio para teste de write_timeout MCU");
+            rt.block_on(async move {
+                tokio::select! {
+                    _ = server.serve() => {}
+                    _ = shutdown_rx => {}
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket UDS do servidor MCU"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Peer lento ocupa o único permit (max_concurrent_clients=1) e envia rajada de
+        // requisições JointLimits (~3.5 KiB por resposta) sem nunca drenar a leitura,
+        // saturando o buffer UDS do kernel até travar o write do servidor.
+        let mut slow_peer =
+            UnixStream::connect(&sock_path).expect("falha ao conectar peer lento ao servidor MCU");
+        slow_peer
+            .set_write_timeout(Some(Duration::from_millis(200)))
+            .expect("falha ao configurar write_timeout no peer lento");
+
+        let mut burst = Vec::with_capacity(512 * 14);
+        for _ in 0..512 {
+            burst.extend_from_slice(b"\"JointLimits\"\n");
+        }
+        // Envia rajadas até preencher o buffer de resposta do servidor (ou até o servidor cortar).
+        for _ in 0..8 {
+            if slow_peer.write_all(&burst).is_err() {
+                break;
+            }
+        }
+        let _ = slow_peer.flush();
+
+        // Aguarda o vencimento do write_timeout (150 ms) com folga, mantendo slow_peer aberto
+        // e sem drenar nenhuma resposta — muito abaixo do idle_read_timeout (30 s).
+        std::thread::sleep(Duration::from_millis(600));
+
+        // Com write_strict_line_with_timeout, o servidor deve ter encerrado o peer lento e
+        // liberado o permit do semáforo, permitindo que um novo cliente execute health_check.
+        let recovered =
+            UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
+                .expect("falha ao criar transporte UDS após write_timeout do peer lento");
+        recovered.health_check().expect(
+            "servidor MCU deve encerrar peer lento em write_timeout e liberar permit do semáforo",
+        );
+
+        drop(slow_peer);
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }
 
 #[cfg(feature = "test-utils")]
