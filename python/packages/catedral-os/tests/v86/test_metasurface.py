@@ -5,6 +5,9 @@ Testes unitários para o Substrato Metasuperfície.
 Executar: pytest tests/test_metasurface.py -v
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
 from catedral_os.orchestration.v86_orchestrator import CatedralOSv86
@@ -155,3 +158,33 @@ def test_epistemic_metadata_fail_closed():
     fresh = default_ms.get_status()
     assert fresh["authority_eligible"] is False
     assert fresh["evidence_tier"] == "ANALYTICAL_MODEL"
+
+
+def test_v86_state_snapshot_aligns_with_metasurface_epistemic_status():
+    """Garante que o snapshot v86 reflete todas as travas epistêmicas de SiliconMetasurface.get_status()."""
+    snapshot_path = (
+        Path(__file__).resolve().parents[2]
+        / "catedral_os"
+        / "assets"
+        / "data"
+        / "v86"
+        / "catedral_os_v86_state.json"
+    )
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    metasurface_snapshot = snapshot["metasurface"]
+    assert_non_authority_metasurface_payload(metasurface_snapshot)
+
+    expected_status = SiliconMetasurface().get_status()
+    for key in (
+        "evidence_tier",
+        "epistemic_layer",
+        "simulation_only",
+        "fdtd_fem_validated",
+        "device_fabricated",
+        "hardware_backed",
+        "simulation_fidelity",
+        "authority_eligible",
+    ):
+        assert key in metasurface_snapshot, f"Campo epistêmico ausente no snapshot v86: {key}"
+        assert metasurface_snapshot[key] == expected_status[key]
+        assert type(metasurface_snapshot[key]) is type(expected_status[key])
