@@ -8,6 +8,7 @@ import {
 } from './crypto-utils';
 import {
   computeContentHash,
+  deriveEpistemicTauSnapshot,
   formatJsonError,
   isHex64,
   isPlaceholderSha256Hex,
@@ -245,87 +246,104 @@ describe('preflight-verifier-core', () => {
     expect(report502.checks.find(c => c.id === 'I7')?.result).toBe('NOT_CHECKED');
   });
 
-  it('rejects placeholder SHA-256 digests in isPlaceholderSha256Hex and isHex64', () => {
-    const validDigest = sha256Sync(new TextEncoder().encode('arkhe-valid-digest-vector'));
+  it('rejeita digests SHA-256 placeholders triviais e periódicos em isPlaceholderSha256Hex e isHex64', () => {
     const placeholders = [
       '0'.repeat(64),
       'a'.repeat(64),
       'f'.repeat(64),
       'A'.repeat(64),
+      'ab'.repeat(32),
       'deadbeef'.repeat(8),
       '0123456789abcdef'.repeat(4)
     ];
 
-    expect(isPlaceholderSha256Hex(validDigest)).toBe(false);
-    expect(isPlaceholderSha256Hex('not-a-hex-digest')).toBe(false);
-    expect(isPlaceholderSha256Hex(null)).toBe(false);
-    expect(isHex64(validDigest)).toBe(true);
-
-    for (const placeholder of placeholders) {
-      expect(isPlaceholderSha256Hex(placeholder)).toBe(true);
-      expect(isHex64(placeholder.toLowerCase())).toBe(false);
+    for (const digest of placeholders) {
+      expect(isPlaceholderSha256Hex(digest)).toBe(true);
+      expect(isHex64(digest)).toBe(false);
+      expect(isHex64(digest.toLowerCase())).toBe(false);
     }
+
+    expect(isPlaceholderSha256Hex(`sha256:${'0'.repeat(64)}`)).toBe(true);
+
+    const validDigest = sha256Sync(new Uint8Array([1, 2, 3, 4, 5]));
+    expect(isPlaceholderSha256Hex(validDigest)).toBe(false);
+    expect(isHex64(validDigest)).toBe(true);
+    expect(isPlaceholderSha256Hex(null)).toBe(false);
+    expect(isPlaceholderSha256Hex('not-a-hex-digest')).toBe(false);
+    expect(isPlaceholderSha256Hex('short')).toBe(false);
   });
 
-  it('fails closed in I14, I8a, and I1a/I1b when placeholder SHA-256 digests are supplied', async () => {
+  it('marca I14 e I8a como FAIL em modo release para digests placeholder e degrada epistemicTau para HOLD (HIPÓTESE)', async () => {
     const scenario = buildSampleScenarios()[0];
-
-    // I14: placeholder script_sha256 must fail
-    const ledgerI14: ArkheLedger = {
-      ...structuredClone(scenario.ledger),
-      script_sha256: '0'.repeat(64)
+    const ledgerWithPlaceholders: ArkheLedger = {
+      ...scenario.ledger,
+      script_sha256: '0'.repeat(64),
+      anchor: scenario.ledger.anchor
+        ? {
+            ...scenario.ledger.anchor,
+            mmr_root: 'a'.repeat(64)
+          }
+        : undefined
     };
-    const reportI14 = await runPreflightVerificationCore({
-      ledger: ledgerI14,
+
+    const report = await runPreflightVerificationCore({
+      ledger: ledgerWithPlaceholders,
       mode: 'release',
-      trustPolicy: ledgerI14.trust_policy,
+      trustPolicy: ledgerWithPlaceholders.trust_policy,
       audioABytes: scenario.audioABytes,
       audioBBytes: scenario.audioBBytes,
       c2paAVerified: scenario.c2paAVerified,
       c2paBVerified: scenario.c2paBVerified,
       online: false
     });
-    expect(reportI14.checks.find(c => c.id === 'I14')?.result).toBe('FAIL');
 
-    // I8a: placeholder anchor.mmr_root must fail
-    const ledgerI8a: ArkheLedger = structuredClone(scenario.ledger);
-    ledgerI8a.anchor = {
-      ...ledgerI8a.anchor!,
-      mmr_root: 'a'.repeat(64)
+    const checkI14 = report.checks.find(c => c.id === 'I14');
+    const checkI8a = report.checks.find(c => c.id === 'I8a');
+    expect(checkI14?.result).toBe('FAIL');
+    expect(checkI14?.detail.toLowerCase()).toContain('placeholder');
+    expect(checkI8a?.result).toBe('FAIL');
+    expect(checkI8a?.detail.toLowerCase()).toContain('placeholder');
+    expect(report.overallStatus).not.toBe('PASS');
+    expect(report.overallStatus).toBe('FAIL');
+
+    const tau = deriveEpistemicTauSnapshot({report});
+    expect(tau.state).toBe('HOLD');
+    expect(tau.descriptor.canonicalTauLabel).toBe('HIPÓTESE');
+  });
+
+  it('falha I1a e I1b quando audioASha256/audioBSha256 e target_a/target_b coincidem ambos em digest placeholder', async () => {
+    const scenario = buildSampleScenarios()[0];
+    const zeroDigest = '0'.repeat(64);
+    const repeatADigest = 'a'.repeat(64);
+    const ledgerWithPlaceholderAudio: ArkheLedger = {
+      ...scenario.ledger,
+      target_a: {
+        ...scenario.ledger.target_a,
+        sha256: zeroDigest
+      },
+      target_b: {
+        ...scenario.ledger.target_b,
+        sha256: repeatADigest
+      }
     };
-    const reportI8a = await runPreflightVerificationCore({
-      ledger: ledgerI8a,
+
+    const report = await runPreflightVerificationCore({
+      ledger: ledgerWithPlaceholderAudio,
       mode: 'release',
-      trustPolicy: ledgerI8a.trust_policy,
-      audioABytes: scenario.audioABytes,
-      audioBBytes: scenario.audioBBytes,
+      trustPolicy: ledgerWithPlaceholderAudio.trust_policy,
+      audioASha256: zeroDigest,
+      audioBSha256: repeatADigest,
       c2paAVerified: scenario.c2paAVerified,
       c2paBVerified: scenario.c2paBVerified,
       online: false
     });
-    expect(reportI8a.checks.find(c => c.id === 'I8a')?.result).toBe('FAIL');
 
-    // I1a / I1b: matching placeholder audio digests must still fail closed
-    const ledgerI1: ArkheLedger = structuredClone(scenario.ledger);
-    ledgerI1.target_a = {
-      ...ledgerI1.target_a,
-      sha256: '0'.repeat(64)
-    };
-    ledgerI1.target_b = {
-      ...ledgerI1.target_b,
-      sha256: 'a'.repeat(64)
-    };
-    const reportI1 = await runPreflightVerificationCore({
-      ledger: ledgerI1,
-      mode: 'release',
-      trustPolicy: ledgerI1.trust_policy,
-      audioASha256: '0'.repeat(64),
-      audioBSha256: 'a'.repeat(64),
-      c2paAVerified: scenario.c2paAVerified,
-      c2paBVerified: scenario.c2paBVerified,
-      online: false
-    });
-    expect(reportI1.checks.find(c => c.id === 'I1a')?.result).toBe('FAIL');
-    expect(reportI1.checks.find(c => c.id === 'I1b')?.result).toBe('FAIL');
+    const checkI1a = report.checks.find(c => c.id === 'I1a');
+    const checkI1b = report.checks.find(c => c.id === 'I1b');
+    expect(checkI1a?.result).toBe('FAIL');
+    expect(checkI1a?.detail.toLowerCase()).toContain('placeholder');
+    expect(checkI1b?.result).toBe('FAIL');
+    expect(checkI1b?.detail.toLowerCase()).toContain('placeholder');
+    expect(report.overallStatus).toBe('FAIL');
   });
 });

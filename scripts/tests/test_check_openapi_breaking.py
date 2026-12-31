@@ -160,12 +160,18 @@ def test_default_specs_include_runtime_and_solana_swap() -> None:
     assert runtime_doc["openapi"] == "3.1.0"
     routes_src = RUNTIME_HTTP_ROUTES_PATH.read_text(encoding="utf-8")
     declared_routes = re.findall(r'\.route\("([^"]+)"', routes_src)
-    assert len(declared_routes) == 20, (
-        f"esperadas 20 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
+    assert len(declared_routes) == 19, (
+        f"esperadas 19 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
     )
-    missing_routes = [route for route in declared_routes if route not in runtime_doc["paths"]]
+    declared_route_set = set(declared_routes)
+    documented_routes = set(runtime_doc["paths"].keys())
+    missing_routes = [route for route in declared_routes if route not in documented_routes]
     assert not missing_routes, (
         f"rotas de http_routes.rs ausentes em {RUNTIME_SPEC_REL}: {missing_routes}"
+    )
+    phantom_routes = sorted(documented_routes - declared_route_set)
+    assert not phantom_routes, (
+        f"rotas fantasmas em {RUNTIME_SPEC_REL} ausentes em http_routes.rs: {phantom_routes}"
     )
 
     for immutable_route in (

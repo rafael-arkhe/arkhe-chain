@@ -118,16 +118,27 @@ export interface SolanaTxResult {
 
 // --- Utility Primitives ---
 
+const HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
+const PLACEHOLDER_SHA256_PERIODS = [1, 2, 4, 8, 16] as const;
+
+/**
+ * Indica se `val` corresponde a um digest SHA-256 placeholder trivial uniforme
+ * (64 dígitos hexadecimais idênticos) ou periódico (períodos divisores de 64:
+ * 2, 4, 8 ou 16 caracteres repetidos, com ou sem prefixo `sha256:`), em paridade
+ * com `apps/arkhe-intra/lib/sha256-digest-guard.mjs`.
+ */
 export function isPlaceholderSha256Hex(val: unknown): boolean {
   if (typeof val !== 'string') {
     return false;
   }
-  const normalized = val.toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+  const normalized = val.trim().toLowerCase();
+  const hex = normalized.startsWith('sha256:') ? normalized.slice(7) : normalized;
+  if (!HEX64_LOWER_RE.test(hex)) {
     return false;
   }
-  for (const period of [1, 2, 4, 8, 16]) {
-    if (normalized.slice(0, period).repeat(64 / period) === normalized) {
+  for (const period of PLACEHOLDER_SHA256_PERIODS) {
+    const unit = hex.slice(0, period);
+    if (unit.repeat(64 / period) === hex) {
       return true;
     }
   }
@@ -135,7 +146,7 @@ export function isPlaceholderSha256Hex(val: unknown): boolean {
 }
 
 export function isHex64(val: unknown): boolean {
-  return typeof val === 'string' && /^[0-9a-f]{64}$/.test(val) && !isPlaceholderSha256Hex(val);
+  return typeof val === 'string' && HEX64_LOWER_RE.test(val) && !isPlaceholderSha256Hex(val);
 }
 
 export function hAscii(str: string): string {
@@ -1184,27 +1195,28 @@ export async function runPreflightVerificationCore(
   // 2. Audio Binding (I1a & I1b) - P1-2: Obrigatório em ambos os modos
   const shaA = params.audioASha256 ?? (params.audioABytes ? await sha256(params.audioABytes) : undefined);
   if (shaA) {
-    if (!isHex64(shaA) || !isHex64(ledger.target_a.sha256)) {
-      const placeholderA = isPlaceholderSha256Hex(shaA) || isPlaceholderSha256Hex(ledger.target_a.sha256);
-      checks.push({
-        id: 'I1a',
-        name: 'Audio A SHA-256',
-        result: 'FAIL',
-        detail: placeholderA ? 'digest placeholder rejeitado (fail-closed)' : 'formato SHA-256 inválido',
-        severity: 'hard',
-        category: 'audio'
-      });
+    const expectedA = ledger.target_a.sha256;
+    const validDigestsA = isHex64(shaA) && isHex64(expectedA);
+    const matchA = validDigestsA && shaA === expectedA;
+    let detailA: string;
+    if (matchA) {
+      detailA = `${shaA.slice(0, 16)}… (Match)`;
+    } else if (!validDigestsA) {
+      detailA =
+        isPlaceholderSha256Hex(shaA) || isPlaceholderSha256Hex(expectedA)
+          ? 'Digest SHA-256 placeholder trivial rejeitado'
+          : 'Digest SHA-256 inválido (esperado hex64 canônico)';
     } else {
-      const matchA = shaA === ledger.target_a.sha256;
-      checks.push({
-        id: 'I1a',
-        name: 'Audio A SHA-256',
-        result: matchA ? 'PASS' : 'FAIL',
-        detail: matchA ? `${shaA.slice(0, 16)}… (Match)` : `Calculado ${shaA.slice(0, 12)}… ≠ Esperado ${ledger.target_a.sha256.slice(0, 12)}…`,
-        severity: 'hard',
-        category: 'audio'
-      });
+      detailA = `Calculado ${shaA.slice(0, 12)}… ≠ Esperado ${expectedA.slice(0, 12)}…`;
     }
+    checks.push({
+      id: 'I1a',
+      name: 'Audio A SHA-256',
+      result: matchA ? 'PASS' : 'FAIL',
+      detail: detailA,
+      severity: 'hard',
+      category: 'audio'
+    });
   } else {
     checks.push({
       id: 'I1a',
@@ -1218,27 +1230,28 @@ export async function runPreflightVerificationCore(
 
   const shaB = params.audioBSha256 ?? (params.audioBBytes ? await sha256(params.audioBBytes) : undefined);
   if (shaB) {
-    if (!isHex64(shaB) || !isHex64(ledger.target_b.sha256)) {
-      const placeholderB = isPlaceholderSha256Hex(shaB) || isPlaceholderSha256Hex(ledger.target_b.sha256);
-      checks.push({
-        id: 'I1b',
-        name: 'Audio B SHA-256',
-        result: 'FAIL',
-        detail: placeholderB ? 'digest placeholder rejeitado (fail-closed)' : 'formato SHA-256 inválido',
-        severity: 'hard',
-        category: 'audio'
-      });
+    const expectedB = ledger.target_b.sha256;
+    const validDigestsB = isHex64(shaB) && isHex64(expectedB);
+    const matchB = validDigestsB && shaB === expectedB;
+    let detailB: string;
+    if (matchB) {
+      detailB = `${shaB.slice(0, 16)}… (Match)`;
+    } else if (!validDigestsB) {
+      detailB =
+        isPlaceholderSha256Hex(shaB) || isPlaceholderSha256Hex(expectedB)
+          ? 'Digest SHA-256 placeholder trivial rejeitado'
+          : 'Digest SHA-256 inválido (esperado hex64 canônico)';
     } else {
-      const matchB = shaB === ledger.target_b.sha256;
-      checks.push({
-        id: 'I1b',
-        name: 'Audio B SHA-256',
-        result: matchB ? 'PASS' : 'FAIL',
-        detail: matchB ? `${shaB.slice(0, 16)}… (Match)` : `Calculado ${shaB.slice(0, 12)}… ≠ Esperado ${ledger.target_b.sha256.slice(0, 12)}…`,
-        severity: 'hard',
-        category: 'audio'
-      });
+      detailB = `Calculado ${shaB.slice(0, 12)}… ≠ Esperado ${expectedB.slice(0, 12)}…`;
     }
+    checks.push({
+      id: 'I1b',
+      name: 'Audio B SHA-256',
+      result: matchB ? 'PASS' : 'FAIL',
+      detail: detailB,
+      severity: 'hard',
+      category: 'audio'
+    });
   } else {
     checks.push({
       id: 'I1b',
@@ -1266,7 +1279,7 @@ export async function runPreflightVerificationCore(
       id: 'I2',
       name: 'content_hash formato',
       result: 'FAIL',
-      detail: 'não hex64',
+      detail: isPlaceholderSha256Hex(claimedHash) ? 'digest placeholder trivial rejeitado' : 'não hex64',
       severity: 'hard',
       category: 'hash'
     });
@@ -1518,9 +1531,7 @@ export async function runPreflightVerificationCore(
         id: 'I8a',
         name: 'MMR root',
         result: 'FAIL',
-        detail: isPlaceholderSha256Hex(anchor.mmr_root)
-          ? 'digest placeholder rejeitado (fail-closed)'
-          : 'não hex64',
+        detail: isPlaceholderSha256Hex(anchor.mmr_root) ? 'digest placeholder trivial rejeitado' : 'não hex64',
         severity: 'hard',
         category: 'mmr'
       });
@@ -1999,9 +2010,7 @@ export async function runPreflightVerificationCore(
       id: 'I14',
       name: 'script_sha256',
       result: 'FAIL',
-      detail: isPlaceholderSha256Hex(ledger.script_sha256)
-        ? 'digest placeholder rejeitado (fail-closed)'
-        : 'formato inválido',
+      detail: isPlaceholderSha256Hex(ledger.script_sha256) ? 'digest placeholder trivial rejeitado' : 'formato inválido',
       severity: 'hard',
       category: 'system'
     });
