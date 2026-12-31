@@ -29,7 +29,6 @@ def test_qpe_contract_exposes_execution_regimes_and_result_keys():
         "shots",
         "seed",
         "simulation_mode",
-        "execution_envelope",
         "execution_regime",
         "backend",
         "authority",
@@ -90,7 +89,7 @@ def test_plasma_noise_degrades_qpe_output():
     assert clean["simulation_mode"] == "ideal_statevector"
     assert noisy["simulation_mode"] == "ideal_statevector"
     assert clean["execution_regime"] == "local_aer_ideal"
-    assert noisy["execution_regime"] == "local_aer_ideal"
+    assert noisy["execution_regime"] == "local_aer_noisy"
     assert noisy["authority"] == SIMULATION_AUTHORITY
     assert noisy["authority_eligible"] is False
 
@@ -221,7 +220,6 @@ def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
 def test_qpe_provenance_and_authority_boundary():
     required_fields = {
         "confidence",
-        "execution_envelope",
         "execution_regime",
         "noise_model",
         "backend",
@@ -251,7 +249,7 @@ def test_qpe_provenance_and_authority_boundary():
     assert clean["quantum_execution_envelope"]["execution_regime"] == "local_aer_ideal"
 
     noisy = run_qpe_with_plasma_noise(0.30, n_est=5, shots=1024, density_perturb=10.0, seed=42)
-    assert noisy["execution_regime"] == "local_aer_ideal"
+    assert noisy["execution_regime"] == "local_aer_noisy"
     assert noisy["noise_model"] == "classical_postprocess"
     assert noisy["backend"] == "qiskit.primitives.StatevectorSampler"
     assert noisy["sdk_version"] == raw["sdk_version"]
@@ -262,44 +260,48 @@ def test_qpe_provenance_and_authority_boundary():
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
-    """run_qpe e run_qpe_with_plasma_noise devem expor QuantumExecutionEnvelope não-autoritativo."""
-    from arkhe_rf.quantum_pipeline import assert_non_authority_envelope
+    """run_qpe e run_qpe_with_plasma_noise devem expor quantum_execution_envelope canônico não-autoritativo."""
+    from arkhe_rf.quantum_envelope import QuantumEnvelopeError, validate_quantum_execution_envelope
 
     ideal = run_qpe(0.25, n_est=6, shots=1024, seed=7)
-    assert "execution_envelope" in ideal
-    ideal_env = assert_non_authority_envelope(ideal["execution_envelope"])
-    assert ideal_env["execution_regime"] == "ideal_simulator"
-    assert ideal_env["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert "execution_envelope" not in ideal
+    ideal_env = validate_quantum_execution_envelope(ideal["quantum_execution_envelope"])
+    assert ideal_env["execution_regime"] == "local_aer_ideal"
+    assert ideal_env["provider"] == "qiskit_statevector_sampler"
     assert ideal_env["sdk_version"].startswith("qiskit==")
     assert ideal_env["seed"] == 7
     assert ideal_env["shots"] == 1024
-    assert ideal_env["noise_model"] == "none"
+    assert ideal_env["noise_model_applied"] is False
     assert ideal_env["authority_eligible"] is False
 
     clean = run_qpe_with_plasma_noise(0.25, n_est=6, shots=1024, density_perturb=0.0, seed=7)
-    clean_env = assert_non_authority_envelope(clean["execution_envelope"])
-    assert clean_env["execution_regime"] == "ideal_simulator"
-    assert clean_env["noise_model"] == "none"
+    assert "execution_envelope" not in clean
+    clean_env = validate_quantum_execution_envelope(clean["quantum_execution_envelope"])
+    assert clean_env["execution_regime"] == "local_aer_ideal"
+    assert clean_env["noise_model_applied"] is False
     assert clean_env["authority_eligible"] is False
 
     noisy = run_qpe_with_plasma_noise(0.25, n_est=6, shots=1024, density_perturb=10.0, seed=7)
-    noisy_env = assert_non_authority_envelope(noisy["execution_envelope"])
-    assert noisy_env["execution_regime"] == "noisy_simulator"
-    assert "dpdm_plasma_phase_noise" in noisy_env["noise_model"]
+    assert "execution_envelope" not in noisy
+    noisy_env = validate_quantum_execution_envelope(noisy["quantum_execution_envelope"])
+    assert noisy_env["execution_regime"] == "local_aer_noisy"
+    assert noisy_env["noise_model_applied"] is True
+    assert noisy_env["payload"]["plasma_noise"] is True
+    assert noisy_env["payload"]["density_perturb"] == 10.0
     assert noisy_env["shots"] == 1024
     assert noisy_env["seed"] == 7
     assert noisy_env["authority_eligible"] is False
 
-    with pytest.raises(ValueError, match="authority_eligible"):
-        assert_non_authority_envelope({**noisy_env, "authority_eligible": True})
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
+        validate_quantum_execution_envelope({**noisy_env, "authority_eligible": True})
 
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
-    """Quando density_perturb > 0, quantum_execution_envelope deve ser reconstruído como local_aer_noisy."""
+    """Teste consumidor fail-closed: density_perturb > 0 promove o envelope canônico para local_aer_noisy."""
     from arkhe_rf.quantum_envelope import validate_quantum_execution_envelope
 
-    noisy = run_qpe_with_plasma_noise(
+    res = run_qpe_with_plasma_noise(
         unitary_phase=0.25,
         n_est=3,
         shots=256,
@@ -307,21 +309,22 @@ def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
         seed=42,
         simulation_mode="ideal_statevector",
     )
-    assert noisy["execution_envelope"]["execution_regime"] == "noisy_simulator"
 
-    canonical_env = validate_quantum_execution_envelope(noisy["quantum_execution_envelope"])
-    assert canonical_env["execution_regime"] == "local_aer_noisy"
-    assert canonical_env["noise_model_applied"] is True
-    assert canonical_env["authority_eligible"] is False
-    assert isinstance(canonical_env["calibration_timestamp"], str)
-    assert len(canonical_env["calibration_timestamp"]) > 0
-
-    payload = canonical_env["payload"]
-    assert payload["density_perturb"] == pytest.approx(0.1)
-    assert payload["plasma_noise"] == pytest.approx(noisy["plasma_noise"])
-    assert payload["phi_estimated"] == pytest.approx(noisy["phi_estimated"])
-    assert payload["k_decimal"] == noisy["k_decimal"]
-    assert payload["confidence"] == pytest.approx(noisy["confidence"])
+    assert "execution_envelope" not in res
+    env = validate_quantum_execution_envelope(res["quantum_execution_envelope"])
+    assert env["execution_regime"] == "local_aer_noisy"
+    assert env["provider"] == "qiskit_aer_simulator"
+    assert env["noise_model_applied"] is True
+    assert env["authority_eligible"] is False
+    assert isinstance(env["calibration_timestamp"], str) and len(env["calibration_timestamp"]) > 0
+    assert env["payload"]["plasma_noise"] is True
+    assert env["payload"]["plasma_phase_noise"] == pytest.approx(res["plasma_noise"])
+    assert env["payload"]["density_perturb"] == pytest.approx(0.1)
+    assert env["payload"]["phi_estimated"] == pytest.approx(res["phi_estimated"])
+    assert env["payload"]["k_decimal"] == res["k_decimal"]
+    assert env["payload"]["confidence"] == pytest.approx(res["confidence"])
+    assert res["execution_regime"] == "local_aer_noisy"
+    assert res["authority_eligible"] is False
 
     clean = run_qpe_with_plasma_noise(
         unitary_phase=0.25,
@@ -331,6 +334,7 @@ def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
         seed=42,
         simulation_mode="ideal_statevector",
     )
+    assert "execution_envelope" not in clean
     clean_env = validate_quantum_execution_envelope(clean["quantum_execution_envelope"])
     assert clean_env["execution_regime"] == "local_aer_ideal"
     assert clean_env["noise_model_applied"] is False
@@ -343,9 +347,9 @@ def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
         seed=42,
         simulation_mode="noisy_simulator",
     )
+    assert "execution_envelope" not in noisy_aer
     noisy_aer_env = validate_quantum_execution_envelope(noisy_aer["quantum_execution_envelope"])
     assert noisy_aer_env["execution_regime"] == "local_aer_noisy"
     assert noisy_aer_env["noise_model_applied"] is True
     assert noisy_aer_env["payload"]["density_perturb"] == pytest.approx(0.1)
     assert noisy_aer_env["payload"]["phi_estimated"] == pytest.approx(noisy_aer["phi_estimated"])
-

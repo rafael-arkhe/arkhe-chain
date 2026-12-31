@@ -13,7 +13,7 @@ arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-depin = { path = "../arkhe-depin" }
 arkhe-p2p = { path = "../arkhe-p2p" }
 hex.workspace = true
-jsonwebtoken = "9.3"
+jsonwebtoken = "12.0"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

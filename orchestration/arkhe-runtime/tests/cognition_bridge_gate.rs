@@ -646,6 +646,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::clone(&monitor),
+        agi_protocol_verifier: None,
     });
 
     assert_eq!(state.acal_snapshot().step_index, 0);

@@ -56,6 +56,7 @@ use arkhe_kernel::{
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
+use arkhe_runtime_client::AgiProtocolVerifier;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy, WormGraph};
 use axum::{
@@ -1198,6 +1199,7 @@ pub struct LiveState {
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
+    pub agi_protocol_verifier: Option<Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>>,
 }
 
 #[cfg(feature = "cognition-full")]
@@ -1386,6 +1388,8 @@ pub struct ProposedWork {
     pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
     #[serde(default)]
     pub adapter_manifest_id: Option<String>,
+    #[serde(default)]
+    pub agi_protocol_envelope: Option<arkhe_runtime_client::AgiProtocolDispatchEnvelope>,
 }
 
 fn to_lean_telemetry_bundle(
@@ -1607,6 +1611,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "DISPATCH_KILL_SWITCH_ENGAGED",
             "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
         ),
+        GovernedPipelineError::WardenDenied(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "WARDEN_DENIED",
+            "http.error.CAPABILITY_GATE_DENIED",
+        )
+        .with_field("reason", Value::String(reason)),
         GovernedPipelineError::DispatchReservationRejected(_) => HttpApiError::new(
             StatusCode::CONFLICT,
             locale,
@@ -1786,6 +1797,7 @@ where
             work.payload.clone(),
             work.closed_mandate_hex.clone(),
             work.authenticated_nonce_hex.clone(),
+            work.agi_protocol_envelope.clone(),
         )
     });
 
@@ -1806,7 +1818,7 @@ where
 
     if let (
         Some((tenant_id, queue)),
-        Some((intent, req_channels, req_payload, closed_hex, nonce_hex)),
+        Some((intent, req_channels, req_payload, closed_hex, nonce_hex, agi_protocol_envelope)),
     ) = (async_target, async_meta)
     {
         let auth_hex = response
@@ -1837,7 +1849,7 @@ where
         } else {
             req_channels
         };
-        let payload = req_payload.unwrap_or_else(|| {
+        let mut payload = req_payload.unwrap_or_else(|| {
             json!({
                 "intent_digest": intent.digest().to_hex(),
                 "parameters_digest": intent.parameters_digest.to_hex(),
@@ -1845,6 +1857,13 @@ where
                 "claimed_created_at": intent.claimed_created_at,
             })
         });
+        if let Some(ref envelope) = agi_protocol_envelope {
+            if let Some(obj) = payload.as_object_mut() {
+                if let Ok(env_val) = serde_json::to_value(envelope) {
+                    obj.insert("agi_protocol_envelope".into(), env_val);
+                }
+            }
+        }
         let admission_digest = FencedDispatchJob::compute_admission_digest(
             tenant_id,
             &intent.requested_by,
@@ -1869,6 +1888,7 @@ where
             admission_digest,
             closed_mandate,
             authenticated_nonce,
+            agi_protocol_envelope,
         };
         let enqueued = queue.enqueue(&job).await.map_err(|err| {
             if err.contains("already consumed")
@@ -1943,6 +1963,52 @@ async fn commit_proposed_work_inner(
 
     let tau_epistemic_label = work.tau_epistemic_label;
     let adapter_manifest_id = work.adapter_manifest_id.clone();
+    let agi_protocol_envelope = work.agi_protocol_envelope.clone();
+
+    let verified_agi_envelope = match agi_protocol_envelope.as_ref() {
+        Some(envelope) => {
+            let observed_physical_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let verified = if let Some(verifier) = s.agi_protocol_verifier.as_deref() {
+                verifier.verify_chain(envelope, observed_physical_ms)
+            } else {
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
+                    .verify_chain(envelope, observed_physical_ms)
+            };
+            match verified {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    return Err(HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        err.code().as_str(),
+                        "http.error.AUTHORIZATION_REJECTED",
+                    )
+                    .with_field("reason", Value::String(err.to_string())));
+                }
+            }
+        }
+        None if classify(&work.intent.intent_type) == Classification::Protected
+            && s.agi_protocol_verifier.is_some() =>
+        {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                arkhe_runtime_client::AgiProtocolRejectionCode::UnverifiedIdentityScope.as_str(),
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field(
+                "reason",
+                Value::String(
+                    "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: efeito externo protegido exige AgiProtocolDispatchEnvelope verificado (P8->P7-HLC->P6)"
+                        .into(),
+                ),
+            ));
+        }
+        None => None,
+    };
 
     if classify(&work.intent.intent_type) == Classification::Protected {
         if legacy_sync_dispatch_env_configured() {
@@ -1990,6 +2056,12 @@ async fn commit_proposed_work_inner(
             tau_epistemic_label,
             adapter_manifest_id.as_deref(),
         );
+        if let Some(verified) = verified_agi_envelope {
+            if let (Some(obj), Ok(val)) = (response.as_object_mut(), serde_json::to_value(verified))
+            {
+                obj.insert("agi_protocol_verified".into(), val);
+            }
+        }
         return Ok(response);
     }
 
@@ -2363,6 +2435,7 @@ pub fn build_proposed_work_from_simple(
         authenticated_nonce_hex: None,
         tau_epistemic_label: req.tau_epistemic_label,
         adapter_manifest_id: req.adapter_manifest_id,
+        agi_protocol_envelope: None,
     })
 }
 
@@ -3902,6 +3975,7 @@ mod probe_tests {
             cognition_orchestrator: None,
             trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
+            agi_protocol_verifier: None,
         })
     }
 
@@ -5992,6 +6066,7 @@ mod tests {
             authenticated_nonce_hex: None,
             tau_epistemic_label: None,
             adapter_manifest_id: None,
+            agi_protocol_envelope: None,
         };
         let response = commit_protected_work_async_only(
             &runtime,

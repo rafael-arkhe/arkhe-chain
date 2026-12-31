@@ -117,6 +117,8 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "sdlc_predictive_model",
         "max_presto_recoverable_r2",
         "required_circular_ablation_features",
+        "presto_dataset_kind",
+        "presto_claimed_scope",
         "schema_version",
     }
 )
@@ -355,6 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--presto-claim-scope",
+        "--presto-claimed-scope",
+        dest="presto_claim_scope",
         default=None,
         help=(
             "Escopo epistêmico PRESTO declarado (ex.: DESCRIPTIVE_PROXY_CORRELATION, "
@@ -1311,6 +1315,7 @@ def ingest_eval_receipt(
     presto_audit_json_path: Path | None = None,
     presto_claim_scope: str | None = None,
     presto_dataset_kind: str | None = None,
+    presto_claimed_scope: str | None = None,
     presto_stat_receipt_json_path: Path | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
@@ -1394,18 +1399,33 @@ def ingest_eval_receipt(
             presto_stat_validation_receipt_digest
         )
 
+    resolved_presto_dataset_kind = (
+        presto_dataset_kind
+        if presto_dataset_kind is not None
+        else wrapper_meta.get("presto_dataset_kind")
+    )
+    resolved_presto_claimed_scope = (
+        presto_claim_scope
+        if presto_claim_scope is not None
+        else (
+            presto_claimed_scope
+            if presto_claimed_scope is not None
+            else wrapper_meta.get("presto_claimed_scope")
+        )
+    )
+
     presto_claim_verdict: PrestoClaimAndStatReceipt | None = None
     if (
-        presto_claim_scope is not None
-        or presto_dataset_kind is not None
+        resolved_presto_claimed_scope is not None
+        or resolved_presto_dataset_kind is not None
         or presto_stat_validation_receipt_digest is not None
         or envelope.require_presto_claim_boundary
         or envelope.sdlc_predictive_model
     ):
         presto_claim_verdict = evaluate_presto_claim_boundary(
             model_or_report_id=receipt.receipt_id,
-            dataset_kind=presto_dataset_kind,
-            claimed_scope=presto_claim_scope,
+            dataset_kind=resolved_presto_dataset_kind,
+            claimed_scope=resolved_presto_claimed_scope,
             stat_validation_passed=presto_stat_passed,
             stat_receipt_digest=presto_stat_validation_receipt_digest,
             stat_failure_reasons=presto_stat_failure_reasons,
@@ -1434,8 +1454,8 @@ def ingest_eval_receipt(
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         presto_audit_receipt_digest=presto_audit_receipt_digest,
-        presto_dataset_kind=presto_dataset_kind,
-        presto_claimed_scope=presto_claim_scope,
+        presto_dataset_kind=resolved_presto_dataset_kind,
+        presto_claimed_scope=resolved_presto_claimed_scope,
         presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
         extra_artifact_digests=extra_artifact_digests,
     )

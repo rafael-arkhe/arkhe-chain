@@ -33,6 +33,7 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     DORA_TO_PRESTO_PHASE_MAP,
     EXPECTED_PRESTO_METRIC_COUNT,
     EXPECTED_SDLC_PHASE_COUNT,
+    PDM_CONTRACT_VERSION,
     PRESTO_MAPPING_SCHEMA_VERSION,
     PRESTO_METRIC_CATALOG,
     PRESTO_METRICS_BY_ID,
@@ -40,11 +41,20 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     PROXY_ADAPTERS,
     REAL_PROXY_DATASETS,
     ClaimScope,
+    PdmClaimScope,
+    PdmDomainCriticality,
+    PdmEpistemicBoundaryError,
+    PdmEpistemicClaimSpec,
+    PdmEvidenceSourceKind,
+    PdmFieldValidationEvidence,
+    PdmOperationalKpiKind,
+    PdmXaiMethodKind,
     PrestoClaimBoundaryError,
     PrestoSchemaValidationError,
     ProxyDatasetAdapterProtocol,
     ProxyDatasetKind,
     SdlcPhase,
+    enforce_pdm_epistemic_boundary,
     enforce_presto_claim_boundary,
     get_metrics_by_phase,
     get_presto_metric_spec,
@@ -756,3 +766,278 @@ def test_dora_v1_readonly_bridge_translates_arkhe_presto_mapping() -> None:
         binding["evidence_origin"] = "production_telemetry"
     with pytest.raises(PrestoClaimBoundaryError):
         project_dora_v1_report_readonly(launder_origin)
+
+
+# ---------------------------------------------------------------------------
+# 5. Submódulo lógico PdM Indústria 4.0 / Arez 2026 (fronteira epistêmica)
+# ---------------------------------------------------------------------------
+
+_VALID_FIELD_DIGEST = "a" * 64
+
+
+def _valid_longitudinal_field_evidence(
+    *,
+    asset_cohort_size: int = 4,
+    longitudinal_duration_days: int = 210,
+    observed_failure_cycles: int = 5,
+    independent_maintenance_log_verified: bool = True,
+) -> PdmFieldValidationEvidence:
+    return PdmFieldValidationEvidence(
+        asset_cohort_size=asset_cohort_size,
+        longitudinal_duration_days=longitudinal_duration_days,
+        observed_failure_cycles=observed_failure_cycles,
+        field_evidence_digest_sha256=_VALID_FIELD_DIGEST,
+        independent_maintenance_log_verified=independent_maintenance_log_verified,
+    )
+
+
+def test_pdm_benchmark_blocks_critical_domain_overclaim() -> None:
+    """Teste consumidor obrigatório: benchmark laboratorial não pode reivindicar domínio industrial crítico."""
+    assert issubclass(PdmEpistemicBoundaryError, PrestoClaimBoundaryError)
+    assert issubclass(PdmEpistemicBoundaryError, EpistemicLaunderingError)
+
+    # 1. Benchmark laboratorial (ex.: NASA C-MAPSS / CWRU) bloqueado em domínio crítico
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-cmapss-rul-v1",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+            domain_criticality=PdmDomainCriticality.CRITICAL_INFRASTRUCTURE,
+            benchmark_name="NASA-C-MAPSS-FD001",
+        )
+
+    # 2. Mesmo declarando escopo diagnóstico, benchmark em domínio CRITICAL_INFRASTRUCTURE é bloqueado
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            PdmEpistemicClaimSpec(
+                model_or_report_id="pdm-cwru-bearing-critical",
+                evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+                claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+                domain_criticality=PdmDomainCriticality.CRITICAL_INFRASTRUCTURE,
+                benchmark_name="CWRU-Bearing",
+            )
+        )
+
+    # 3. Simulação sintética e piloto curto também não podem reivindicar domínio crítico
+    for source in (
+        PdmEvidenceSourceKind.SYNTHETIC_SIMULATION,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT,
+    ):
+        with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+            enforce_pdm_epistemic_boundary(
+                model_or_report_id=f"pdm-overclaim-{source.value}",
+                evidence_source=source,
+                claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+                domain_criticality=PdmDomainCriticality.CRITICAL_INFRASTRUCTURE,
+            )
+
+
+def test_pdm_separates_lab_benchmarks_from_operational_kpis_and_xai_causality() -> None:
+    """Benchmarks, simulações e XAI post-hoc não podem reivindicar KPIs operacionais nem causa raiz causal."""
+    # Benchmark laboratorial tentando alegar ganho de OEE/MTBF/parada não planejada falha fail-closed
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-femto-kpi-overclaim",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+            operational_kpis=(
+                PdmOperationalKpiKind.OEE,
+                PdmOperationalKpiKind.UNPLANNED_DOWNTIME_RATE,
+            ),
+            benchmark_name="FEMTO-PRONOSTIA",
+        )
+
+    # Anexar KPI operacional a um diagnóstico de benchmark também falha fail-closed
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-lab-hidden-kpi",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+            operational_kpis=(PdmOperationalKpiKind.MTBF,),
+        )
+
+    # XAI post-hoc (SHAP/LIME) não pode reivindicar causa raiz causal nem com validação em campo
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-shap-causal-overclaim",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+            domain_criticality=PdmDomainCriticality.STANDARD_INDUSTRIAL,
+            xai_method=PdmXaiMethodKind.POST_HOC_ATTRIBUTION,
+            field_validation=_valid_longitudinal_field_evidence(),
+        )
+
+    # XAI correlacional sem método declarado falha fail-closed
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-xai-missing-method",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
+            xai_method=PdmXaiMethodKind.NONE,
+        )
+
+    # CAUSAL_FIELD_VERIFIED incompatível com fonte laboratorial/sintética
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-lab-causal-xai-spoof",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
+            xai_method=PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED,
+        )
+
+
+def test_pdm_origin_anti_spoofing_and_longitudinal_field_thresholds() -> None:
+    """Anti-spoofing de DataOrigin e critérios mínimos de validação longitudinal em campo."""
+    # Benchmark disfarçado de SENSOR é bloqueado
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-spoof-lab-sensor",
+            evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+            data_origin=DataOrigin.SENSOR,
+        )
+
+    # Simulação sintética disfarçada de benchmark real ou sensor é bloqueada
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-spoof-synth-lab",
+            evidence_source=PdmEvidenceSourceKind.SYNTHETIC_SIMULATION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+            data_origin=DataOrigin.SIMULATION,
+        )
+
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-spoof-synth-sensor",
+            evidence_source=PdmEvidenceSourceKind.SYNTHETIC_SIMULATION,
+            claimed_scope=PdmClaimScope.SYNTHETIC_FAULT_STRESS_TEST,
+            data_origin=DataOrigin.SENSOR,
+        )
+
+    # Validação longitudinal sem metadados, sem log verificado ou com janela insuficiente falha
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-field-missing-evidence",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+            operational_kpis=(PdmOperationalKpiKind.MTTR,),
+        )
+
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-field-unverified-log",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+            operational_kpis=(PdmOperationalKpiKind.MTTR,),
+            field_validation=_valid_longitudinal_field_evidence(
+                independent_maintenance_log_verified=False
+            ),
+        )
+
+    # Domínio crítico exige >= 180 dias, >= 3 ciclos de falha e coorte >= 2
+    with pytest.raises(PdmEpistemicBoundaryError, match="FAIL_CLOSED:"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-critical-short-window",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+            domain_criticality=PdmDomainCriticality.CRITICAL_INFRASTRUCTURE,
+            field_validation=_valid_longitudinal_field_evidence(
+                asset_cohort_size=1,
+                longitudinal_duration_days=120,
+                observed_failure_cycles=2,
+            ),
+        )
+
+    # Digest SHA-256 inválido ou mistura ambígua de `claim` + kwargs falha como schema error
+    with pytest.raises(PrestoSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-bad-digest",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+            operational_kpis=(PdmOperationalKpiKind.OEE,),
+            field_validation=PdmFieldValidationEvidence(
+                asset_cohort_size=2,
+                longitudinal_duration_days=120,
+                observed_failure_cycles=2,
+                field_evidence_digest_sha256="not-a-sha256",
+                independent_maintenance_log_verified=True,
+            ),
+        )
+
+    with pytest.raises(PrestoSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
+            PdmEpistemicClaimSpec(
+                model_or_report_id="pdm-ambiguous",
+                evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+                claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+            ),
+            benchmark_name="NASA-C-MAPSS",
+        )
+
+
+def test_pdm_allows_scoped_lab_xai_and_verified_longitudinal_field_claims() -> None:
+    """Escopos bem delimitados em laboratório, XAI correlacional e campo longitudinal são aceitos."""
+    lab_diag = enforce_pdm_epistemic_boundary(
+        model_or_report_id="pdm-cmapss-diag-ok",
+        evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+        claimed_scope=PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC,
+        benchmark_name="NASA-C-MAPSS-FD001",
+    )
+    assert lab_diag.contract_version == PDM_CONTRACT_VERSION
+    assert lab_diag.allowed is True
+    assert lab_diag.longitudinal_field_verified is False
+    assert lab_diag.data_origin is DataOrigin.DERIVED
+    assert len(lab_diag.assessment_digest_sha256) == 64
+
+    xai_corr = enforce_pdm_epistemic_boundary(
+        model_or_report_id="pdm-shap-corr-ok",
+        evidence_source=PdmEvidenceSourceKind.LAB_BENCHMARK,
+        claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
+        xai_method=PdmXaiMethodKind.POST_HOC_ATTRIBUTION,
+        benchmark_name="CWRU-Bearing",
+    )
+    assert xai_corr.allowed is True
+    assert xai_corr.xai_method is PdmXaiMethodKind.POST_HOC_ATTRIBUTION
+
+    field_kpi = enforce_pdm_epistemic_boundary(
+        model_or_report_id="pdm-plant-a-kpi-ok",
+        evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+        claimed_scope=PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+        domain_criticality=PdmDomainCriticality.STANDARD_INDUSTRIAL,
+        operational_kpis=(
+            PdmOperationalKpiKind.MTBF,
+            PdmOperationalKpiKind.OEE,
+            PdmOperationalKpiKind.MTBF,
+        ),
+        field_validation=_valid_longitudinal_field_evidence(
+            asset_cohort_size=3,
+            longitudinal_duration_days=120,
+            observed_failure_cycles=2,
+        ),
+    )
+    assert field_kpi.allowed is True
+    assert field_kpi.longitudinal_field_verified is True
+    assert field_kpi.operational_kpis == (PdmOperationalKpiKind.MTBF, PdmOperationalKpiKind.OEE)
+
+    field_critical = enforce_pdm_epistemic_boundary(
+        PdmEpistemicClaimSpec(
+            model_or_report_id="pdm-turbine-critical-ok",
+            evidence_source=PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION,
+            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+            domain_criticality=PdmDomainCriticality.CRITICAL_INFRASTRUCTURE,
+            operational_kpis=(
+                PdmOperationalKpiKind.UNPLANNED_DOWNTIME_RATE,
+                PdmOperationalKpiKind.FALSE_ALARM_RATE,
+            ),
+            xai_method=PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED,
+            field_validation=_valid_longitudinal_field_evidence(
+                asset_cohort_size=6,
+                longitudinal_duration_days=365,
+                observed_failure_cycles=7,
+            ),
+        )
+    )
+    assert field_critical.allowed is True
+    assert field_critical.longitudinal_field_verified is True
+    assert field_critical.data_origin is DataOrigin.SENSOR
+    assert field_critical.xai_method is PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED

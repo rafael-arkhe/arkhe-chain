@@ -18,6 +18,7 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-runtime = { path = "../arkhe-runtime", default-features = false }
+arkhe-runtime-client.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
 arkhe-warden.workspace = true

@@ -1819,3 +1819,136 @@ async fn strict_flag_enforces_kya_verifier_in_omninode_bootstrap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Teste consumidor obrigatório (P0 fonte única de verdade):
+/// Exercita `KyaHandshakeEnvConfig::from_lookup` — o mesmo parser de ambiente e CLI invocado por
+/// `main.rs` no bootstrap do `omninode` — nos perfis `dev`, `staging` e `production`.
+#[test]
+fn kya_handshake_env_config_matches_main_bootstrap_across_profiles() {
+    use omninode_service::kya_handshake::{
+        KyaHandshakeEnvConfig, KyaHandshakeEnvError, DEFAULT_KYA_EXPECTED_AUDIENCE,
+        DEFAULT_KYA_REQUIRED_ACTION, ENV_ARKHE_ENV, ENV_KYA_TRUSTED_PRINCIPALS,
+        ENV_KYA_TRUSTED_STATUS_ISSUERS, ENV_OMNINODE_ENV, ENV_REQUIRE_KYA_HANDSHAKE,
+    };
+    use std::collections::HashMap;
+
+    let principal = Ed25519Actor::from_seed([61u8; 32]);
+    let issuer = Ed25519Actor::from_seed([62u8; 32]);
+
+    let lookup_from = |vars: &[(&'static str, &str)]| {
+        let map: HashMap<&'static str, String> =
+            vars.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
+        move |key: &'static str| Ok(map.get(key).cloned())
+    };
+
+    // 1. Perfil `dev`: modo padrão é fail-closed; opt-out só funciona com --allow-insecure-no-kya-handshake.
+    let dev_default_err =
+        KyaHandshakeEnvConfig::from_lookup(false, false, lookup_from(&[(ENV_OMNINODE_ENV, "dev")]))
+            .expect_err("perfil dev sem política e sem opt-out deve falhar fechado");
+    assert_eq!(
+        dev_default_err,
+        KyaHandshakeEnvError::MissingPolicyVar {
+            var: ENV_KYA_TRUSTED_PRINCIPALS
+        }
+    );
+
+    let dev_opt_out =
+        KyaHandshakeEnvConfig::from_lookup(true, false, lookup_from(&[(ENV_OMNINODE_ENV, "dev")]))
+            .expect(
+                "perfil dev com --allow-insecure-no-kya-handshake deve permitir opt-out auditável",
+            );
+    assert!(!dev_opt_out.is_enabled());
+    assert!(dev_opt_out.enforced_by_profile().is_none());
+    assert!(dev_opt_out.build_verifier().is_none());
+
+    let dev_conflict = KyaHandshakeEnvConfig::from_lookup(
+        true,
+        true,
+        lookup_from(&[(ENV_OMNINODE_ENV, "dev")]),
+    )
+    .expect_err("combinar --allow-insecure-no-kya-handshake com --require-kya-handshake deve falhar fechado");
+    assert!(matches!(
+        dev_conflict,
+        KyaHandshakeEnvError::StrictModeConflict { .. }
+    ));
+
+    let dev_env_false = KyaHandshakeEnvConfig::from_lookup(
+        false,
+        false,
+        lookup_from(&[
+            (ENV_OMNINODE_ENV, "dev"),
+            (ENV_REQUIRE_KYA_HANDSHAKE, "false"),
+        ]),
+    )
+    .expect_err("OMNINODE_REQUIRE_KYA_HANDSHAKE=false sem flag CLI deve falhar fechado");
+    assert!(matches!(
+        dev_env_false,
+        KyaHandshakeEnvError::StrictModeConflict { .. }
+    ));
+
+    // 2. Perfis `staging` e `production` (OMNINODE_ENV e ARKHE_ENV):
+    //    proíbem --allow-insecure-no-kya-handshake e exigem política KYA válida.
+    for (env_var, raw_profile, expected_tag) in [
+        (ENV_OMNINODE_ENV, "staging", "OMNINODE_ENV=staging"),
+        (ENV_OMNINODE_ENV, "production", "OMNINODE_ENV=production"),
+        (ENV_ARKHE_ENV, "staging", "ARKHE_ENV=staging"),
+        (ENV_ARKHE_ENV, "production", "ARKHE_ENV=production"),
+    ] {
+        let opt_out_err =
+            KyaHandshakeEnvConfig::from_lookup(true, false, lookup_from(&[(env_var, raw_profile)]))
+                .expect_err("opt-out inseguro deve ser proibido em staging/production");
+        assert!(
+            matches!(
+                opt_out_err,
+                KyaHandshakeEnvError::StrictModeConflict { ref source_reason }
+                    if source_reason.contains(expected_tag)
+            ),
+            "esperado StrictModeConflict mencionando {expected_tag}, obtido: {opt_out_err:?}"
+        );
+
+        let missing_err = KyaHandshakeEnvConfig::from_lookup(
+            false,
+            false,
+            lookup_from(&[(env_var, raw_profile)]),
+        )
+        .expect_err("staging/production sem OMNINODE_KYA_TRUSTED_PRINCIPALS deve falhar fechado");
+        assert_eq!(
+            missing_err,
+            KyaHandshakeEnvError::MissingPolicyVar {
+                var: ENV_KYA_TRUSTED_PRINCIPALS
+            }
+        );
+
+        let valid_cfg = KyaHandshakeEnvConfig::from_lookup(
+            false,
+            false,
+            lookup_from(&[
+                (env_var, raw_profile),
+                (ENV_KYA_TRUSTED_PRINCIPALS, &principal.did),
+                (ENV_KYA_TRUSTED_STATUS_ISSUERS, &issuer.did),
+            ]),
+        )
+        .expect("staging/production com política KYA válida deve construir verificador");
+        assert!(valid_cfg.is_enabled());
+        assert_eq!(valid_cfg.enforced_by_profile(), Some(expected_tag));
+        let verifier = valid_cfg
+            .build_verifier()
+            .expect("verificador KYA deve ser instanciado");
+        assert_eq!(
+            verifier.policy().trusted_principals,
+            vec![principal.did.clone()]
+        );
+        assert_eq!(
+            verifier.policy().trusted_status_issuers,
+            vec![issuer.did.clone()]
+        );
+        assert_eq!(
+            verifier.policy().expected_audience,
+            DEFAULT_KYA_EXPECTED_AUDIENCE
+        );
+        assert_eq!(
+            verifier.policy().required_action,
+            DEFAULT_KYA_REQUIRED_ACTION
+        );
+    }
+}

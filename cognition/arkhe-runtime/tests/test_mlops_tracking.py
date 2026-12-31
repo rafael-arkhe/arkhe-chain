@@ -3320,6 +3320,390 @@ def test_record_mlops_eval_read_json_object_and_conformal_scores_fail_closed(
         assert exc_info.value.reason == "missing_conformal_scores"
 
 
+def test_drift_envelope_blocks_presto_production_uptime_overclaim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório PRESTO anti-overclaim: bloqueia PRODUCTION_UPTIME_CAUSAL para 4 proxies e sintético."""
+    import os
+    import subprocess
+
+    from arkhe_runtime.eval_receipt import (
+        ConstitutionalEnvelopeSummary,
+        GuardrailPolicyDeltaSummary,
+        StepMetricsSummary,
+        generate_evaluator_keypair,
+        sign_evaluation_receipt,
+    )
+    from arkhe_runtime.mlops_tracking import PRESTO_EPISTEMIC_OVERCLAIM_REASON
+    from reality_compiler.presto_telemetry_contract import ClaimScope, ProxyDatasetKind
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "presto_overclaim_ledger.jsonl")
+    base_envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+    )
+    healthy_metrics = {
+        "latency_p99_ms": 42.0,
+        "embedding_drift_psi": 0.04,
+    }
+
+    all_non_causal_datasets = (
+        ProxyDatasetKind.TRAVIS_TORRENT,
+        ProxyDatasetKind.PERFHERDER,
+        ProxyDatasetKind.GHALOGS,
+        ProxyDatasetKind.SQUAD,
+        ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA,
+    )
+
+    # 1. Bloqueio fail-closed para os 4 proxies reais e sintético quando EvalRunRecord reivindica
+    #    PRODUCTION_UPTIME_CAUSAL.
+    for idx, dataset_kind in enumerate(all_non_causal_datasets):
+        record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-presto-overclaim-record-{dataset_kind.value}",
+            experiment_name="arkhe-presto-overclaim",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"dataset": dataset_kind.value},
+            metrics=healthy_metrics,
+            recorded_at=RECORDED_AT + idx,
+            presto_dataset_kind=dataset_kind,
+            presto_claimed_scope=ClaimScope.PRODUCTION_UPTIME_CAUSAL,
+        )
+        verdict = tracker.evaluate_drift(record, base_envelope, checked_at=RECORDED_AT + 100 + idx)
+        assert verdict.passed is False
+        assert verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+        assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in verdict.reasons
+        assert verdict.derived_epistemic_state == "UNVERIFIED"
+
+        # 2. Mesmo bloqueio quando o par dataset/scope é declarado no próprio DriftEnvelope.
+        envelope_with_overclaim = DriftEnvelope(
+            max_latency_p99_ms=95.0,
+            max_embedding_drift_psi=0.20,
+            presto_dataset_kind=dataset_kind,
+            presto_claimed_scope=ClaimScope.PRODUCTION_UPTIME_CAUSAL,
+        )
+        plain_record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-presto-overclaim-envelope-{dataset_kind.value}",
+            experiment_name="arkhe-presto-overclaim",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"dataset": dataset_kind.value},
+            metrics=healthy_metrics,
+            recorded_at=RECORDED_AT + 200 + idx,
+        )
+        env_verdict = tracker.evaluate_drift(
+            plain_record,
+            envelope_with_overclaim,
+            checked_at=RECORDED_AT + 300 + idx,
+        )
+        assert env_verdict.passed is False
+        assert env_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+        assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in env_verdict.reasons
+
+    # 3. Dataset sintético reivindicando CI_OBSERVATIONAL_TELEMETRY também é bloqueado fail-closed.
+    synth_ci_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-presto-synth-ci-overclaim",
+        experiment_name="arkhe-presto-overclaim",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"dataset": "synthetic_gaussian_copula"},
+        metrics=healthy_metrics,
+        recorded_at=RECORDED_AT + 400,
+        presto_dataset_kind=ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA,
+        presto_claimed_scope=ClaimScope.CI_OBSERVATIONAL_TELEMETRY,
+    )
+    synth_ci_verdict = tracker.evaluate_drift(
+        synth_ci_record,
+        base_envelope,
+        checked_at=RECORDED_AT + 405,
+    )
+    assert synth_ci_verdict.passed is False
+    assert synth_ci_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+    assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in synth_ci_verdict.reasons
+
+    # 4. Escopos epistêmicos válidos passam e preservam campos no ledger JSONL.
+    valid_pairs = (
+        (ProxyDatasetKind.TRAVIS_TORRENT, ClaimScope.DESCRIPTIVE_PROXY_CORRELATION),
+        (ProxyDatasetKind.PERFHERDER, ClaimScope.BENCHMARK_DIAGNOSTIC),
+        (ProxyDatasetKind.GHALOGS, ClaimScope.CI_OBSERVATIONAL_TELEMETRY),
+        (ProxyDatasetKind.SQUAD, ClaimScope.BENCHMARK_DIAGNOSTIC),
+        (ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA, ClaimScope.SYNTHETIC_STRESS_TEST),
+    )
+    for idx, (dataset_kind, valid_scope) in enumerate(valid_pairs):
+        valid_record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-presto-valid-{dataset_kind.value}",
+            experiment_name="arkhe-presto-valid",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"dataset": dataset_kind.value},
+            metrics=healthy_metrics,
+            recorded_at=RECORDED_AT + 500 + idx,
+            presto_dataset_kind=dataset_kind,
+            presto_claimed_scope=valid_scope,
+        )
+        tracker.log_run(valid_record)
+        valid_verdict = tracker.evaluate_drift(
+            valid_record,
+            base_envelope,
+            checked_at=RECORDED_AT + 600 + idx,
+        )
+        assert valid_verdict.passed is True
+        assert valid_verdict.status is DriftVerdictStatus.PASS
+        assert valid_verdict.reasons == ()
+
+    persisted_records = tracker.read_records()
+    assert len(persisted_records) == len(valid_pairs)
+    assert persisted_records[0].presto_dataset_kind == ProxyDatasetKind.TRAVIS_TORRENT.value
+    assert (
+        persisted_records[0].presto_claimed_scope == ClaimScope.DESCRIPTIVE_PROXY_CORRELATION.value
+    )
+
+    # 5. Controles negativos: declaração parcial, divergência record/envelope e enums inválidos.
+    scope_only_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-presto-scope-only",
+        experiment_name="arkhe-presto-overclaim",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={},
+        metrics=healthy_metrics,
+        recorded_at=RECORDED_AT + 700,
+        presto_claimed_scope=ClaimScope.PRODUCTION_UPTIME_CAUSAL,
+    )
+    scope_only_verdict = tracker.evaluate_drift(
+        scope_only_record,
+        base_envelope,
+        checked_at=RECORDED_AT + 705,
+    )
+    assert scope_only_verdict.passed is False
+    assert scope_only_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+    assert "missing_presto_dataset_kind" in scope_only_verdict.reasons
+    assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in scope_only_verdict.reasons
+
+    dataset_only_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-presto-dataset-only",
+        experiment_name="arkhe-presto-overclaim",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={},
+        metrics=healthy_metrics,
+        recorded_at=RECORDED_AT + 710,
+        presto_dataset_kind=ProxyDatasetKind.TRAVIS_TORRENT,
+    )
+    dataset_only_verdict = tracker.evaluate_drift(
+        dataset_only_record,
+        base_envelope,
+        checked_at=RECORDED_AT + 715,
+    )
+    assert dataset_only_verdict.passed is False
+    assert dataset_only_verdict.status is DriftVerdictStatus.REJECTED_INVALID_RECORD
+    assert "missing_presto_claimed_scope" in dataset_only_verdict.reasons
+
+    with pytest.raises(MlopsTrackingError) as exc_kind:
+        DriftEnvelope(presto_dataset_kind="unknown_dataset").to_canonical_dict()
+    assert exc_kind.value.reason == "invalid_presto_dataset_kind"
+
+    with pytest.raises(MlopsTrackingError) as exc_scope:
+        DriftEnvelope(presto_claimed_scope="UNKNOWN_SCOPE").to_canonical_dict()
+    assert exc_scope.value.reason == "invalid_presto_claimed_scope"
+
+    mismatch_envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+        presto_dataset_kind=ProxyDatasetKind.PERFHERDER,
+        presto_claimed_scope=ClaimScope.BENCHMARK_DIAGNOSTIC,
+    )
+    mismatch_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-presto-mismatch",
+        experiment_name="arkhe-presto-overclaim",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={},
+        metrics=healthy_metrics,
+        recorded_at=RECORDED_AT + 720,
+        presto_dataset_kind=ProxyDatasetKind.TRAVIS_TORRENT,
+        presto_claimed_scope=ClaimScope.PRODUCTION_UPTIME_CAUSAL,
+    )
+    mismatch_verdict = tracker.evaluate_drift(
+        mismatch_record,
+        mismatch_envelope,
+        checked_at=RECORDED_AT + 725,
+    )
+    assert mismatch_verdict.passed is False
+    assert mismatch_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+    assert "presto_dataset_kind_mismatch" in mismatch_verdict.reasons
+    assert "presto_claimed_scope_mismatch" in mismatch_verdict.reasons
+    assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in mismatch_verdict.reasons
+
+    # 6. Validação end-to-end via CLI `scripts/record_mlops_eval.py`.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    signed_receipt = sign_evaluation_receipt(
+        receipt_id="eval-presto-overclaim-cli-001",
+        checkpoint_digest=_hex64("7"),
+        parent_digest=_hex64("6"),
+        delta_norm_e6=20_000,
+        budget_ratio_e6=100_000,
+        forgetting_estimate_e6=10_000,
+        step_metrics=StepMetricsSummary(
+            loss_before_e6=500_000,
+            loss_after_e6=450_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=250_000,
+            weight_norm_e6=1_000_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"non_degradation": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("INV-ARKHE-MLOPS-01",),
+            proposed_required_invariants=("INV-ARKHE-MLOPS-01",),
+            previous_min_quorum=1,
+            proposed_min_quorum=1,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=50,
+            allowed_capability_scope=("eval",),
+            requested_capability_scope=("eval",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_hex64("9"),
+        evaluator_key_id="eval-kms-presto-overclaim",
+        private_key_hex=eval_priv_hex,
+        issued_at=RECORDED_AT + 800,
+    )
+
+    cli_receipt_path = tmp_path / "presto_overclaim_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": signed_receipt.to_dict(),
+                "receipt_hash": signed_receipt.receipt_hash(),
+                "metrics": healthy_metrics,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "presto_overclaim_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_overclaim_path = tmp_path / "presto_overclaim_envelope_blocked.json"
+    cli_envelope_overclaim_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "presto_dataset_kind": ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA.value,
+                "presto_claimed_scope": ClaimScope.PRODUCTION_UPTIME_CAUSAL.value,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    def _run_cli(
+        envelope_file: Path,
+        case_name: str,
+        extra_args: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(envelope_file),
+            "--ledger",
+            str(tmp_path / f"cli_overclaim_ledger_{case_name}.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        return subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
+
+    # 6a. CLI bloqueia overclaim via flags --presto-dataset-kind e --presto-claimed-scope -> rc=2.
+    proc_blocked_cli = _run_cli(
+        cli_envelope_path,
+        "blocked_flags",
+        extra_args=[
+            "--presto-dataset-kind",
+            ProxyDatasetKind.TRAVIS_TORRENT.value,
+            "--presto-claimed-scope",
+            ClaimScope.PRODUCTION_UPTIME_CAUSAL.value,
+        ],
+    )
+    assert proc_blocked_cli.returncode == 2, f"Esperado rc=2: {proc_blocked_cli.stderr}"
+    blocked_cli_summary = json.loads(proc_blocked_cli.stdout)
+    assert blocked_cli_summary["verdict"]["passed"] is False
+    assert (
+        blocked_cli_summary["verdict"]["status"]
+        == DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY.value
+    )
+    assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in blocked_cli_summary["verdict"]["reasons"]
+
+    # 6b. CLI bloqueia overclaim declarado no JSON de DriftEnvelope -> rc=2.
+    proc_blocked_env = _run_cli(cli_envelope_overclaim_path, "blocked_env")
+    assert proc_blocked_env.returncode == 2, f"Esperado rc=2: {proc_blocked_env.stderr}"
+    blocked_env_summary = json.loads(proc_blocked_env.stdout)
+    assert blocked_env_summary["verdict"]["passed"] is False
+    assert (
+        blocked_env_summary["verdict"]["status"]
+        == DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY.value
+    )
+    assert PRESTO_EPISTEMIC_OVERCLAIM_REASON in blocked_env_summary["verdict"]["reasons"]
+
+    # 6c. CLI aprova escopo válido -> rc=0 e PASS.
+    proc_valid_cli = _run_cli(
+        cli_envelope_path,
+        "valid_flags",
+        extra_args=[
+            "--presto-dataset-kind",
+            ProxyDatasetKind.PERFHERDER.value,
+            "--presto-claimed-scope",
+            ClaimScope.BENCHMARK_DIAGNOSTIC.value,
+        ],
+    )
+    assert proc_valid_cli.returncode == 0, f"CLI válido falhou: {proc_valid_cli.stderr}"
+    valid_cli_summary = json.loads(proc_valid_cli.stdout)
+    assert valid_cli_summary["verdict"]["passed"] is True
+    assert valid_cli_summary["verdict"]["status"] == DriftVerdictStatus.PASS.value
+
+    # 6d. CLI rejeita ClaimScope inválido com erro de contrato fail-closed -> rc=1.
+    proc_invalid_scope = _run_cli(
+        cli_envelope_path,
+        "invalid_scope",
+        extra_args=[
+            "--presto-dataset-kind",
+            ProxyDatasetKind.GHALOGS.value,
+            "--presto-claimed-scope",
+            "UNREGISTERED_SCOPE",
+        ],
+    )
+    assert proc_invalid_scope.returncode == 1
+    assert "FAIL_CLOSED:" in proc_invalid_scope.stderr
+
+
 def test_drift_envelope_blocks_presto_production_uptime_overclaim_and_missing_stat_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

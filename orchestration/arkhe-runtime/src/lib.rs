@@ -800,6 +800,8 @@ pub enum GovernedPipelineError {
     Storage(String),
     #[error("dispatch kill switch engaged: {0}")]
     DispatchKillSwitch(String),
+    #[error("warden W1 check denied or unavailable (fail-closed): {0}")]
+    WardenDenied(String),
     #[error("dispatch reservation rejected: {0}")]
     DispatchReservationRejected(String),
     #[error("dispatch reservation is UNCERTAIN; manual reconciliation required")]

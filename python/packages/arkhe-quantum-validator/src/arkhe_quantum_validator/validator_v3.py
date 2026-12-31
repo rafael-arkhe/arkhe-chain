@@ -10,13 +10,18 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from arkhe_quantum_validator.statevector_oracle import (
-    _RFC3339_RE,
+from arkhe_rf.quantum_envelope import (
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     VALID_EXECUTION_REGIMES,
+    QuantumEnvelopeError,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
+
+from arkhe_quantum_validator.statevector_oracle import (
+    _RFC3339_RE,
     StatevectorOracleError,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
+    _validate_seed,
 )
 
 try:
@@ -118,15 +123,12 @@ def _execute_aer_and_build_envelope(
             )
         noise_model_applied = True
 
-    sim_kwargs: dict[str, Any] = {}
+    validated_seed = _validate_seed(seed)
+    sim_kwargs: dict[str, Any] = {"seed_simulator": validated_seed}
     if noise_model is not None:
         sim_kwargs["noise_model"] = noise_model
-    if seed is not None:
-        sim_kwargs["seed_simulator"] = seed
 
-    run_kwargs: dict[str, Any] = {"shots": shots}
-    if seed is not None:
-        run_kwargs["seed_simulator"] = seed
+    run_kwargs: dict[str, Any] = {"shots": shots, "seed_simulator": validated_seed}
 
     counts = dict(AerSimulator(**sim_kwargs).run(qc_t, **run_kwargs).result().get_counts())
 
@@ -151,7 +153,7 @@ def _execute_aer_and_build_envelope(
         "sdk_version": sdk_version,
         "circuit_ir_format": "openqasm3",
         "circuit_hash": circuit_hash_sha256,
-        "seed": seed,
+        "seed": validated_seed,
         "shots": shots,
         "calibration_timestamp": calibration_timestamp,
         "noise_model_applied": noise_model_applied,
@@ -165,11 +167,14 @@ def _execute_aer_and_build_envelope(
         },
         "payload": dict(payload_builder(counts)),
     }
-    digest = compute_oracle_provenance_payload_sha256(envelope)
+    digest = compute_provenance_payload_sha256(envelope)
     envelope["provenance_signature"]["payload_sha256"] = digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    validated_envelope = validate_oracle_envelope(envelope)
+    try:
+        validated_envelope = validate_quantum_execution_envelope(envelope)
+    except QuantumEnvelopeError as exc:
+        raise StatevectorOracleError(str(exc)) from exc
     return counts, validated_envelope, sdk_version
 
 

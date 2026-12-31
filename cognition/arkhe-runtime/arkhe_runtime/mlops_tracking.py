@@ -50,12 +50,18 @@ from arkhe_runtime.presto_leakage_gate import (
     normalize_feature_name,
 )
 
+
+def _unwrap_enum_value(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else value
+
+
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
 DRIFT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.drift-check-verdict.v1"
 DRIFT_ENVELOPE_SCHEMA_VERSION = "arkhe.mlops.drift-envelope.v1"
 PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.presto-claim-stat-verdict.v1"
 MLOPS_LEDGER_FILENAME = "experiment_ledger.jsonl"
 MLOPS_TRACKING_INVARIANT = "INV-ARKHE-MLOPS-01"
+PRESTO_EPISTEMIC_OVERCLAIM_REASON = "presto_epistemic_overclaim"
 
 PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE = "PRODUCTION_UPTIME_CAUSAL"
 PRESTO_REASON_EPISTEMIC_OVERCLAIM = "presto_epistemic_overclaim"
@@ -395,7 +401,7 @@ def _normalize_tags(tags: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _normalize_presto_dataset_kind(value: Any, field_name: str = "presto_dataset_kind") -> str:
-    cleaned = _require_non_empty_str(value, field_name).lower()
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).lower()
     if cleaned not in PRESTO_ALLOWED_DATASET_KINDS:
         raise MlopsTrackingError(
             f"Campo '{field_name}' inválido: {value!r}. "
@@ -406,7 +412,7 @@ def _normalize_presto_dataset_kind(value: Any, field_name: str = "presto_dataset
 
 
 def _normalize_presto_claimed_scope(value: Any, field_name: str = "presto_claimed_scope") -> str:
-    cleaned = _require_non_empty_str(value, field_name).upper()
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).upper()
     if cleaned not in PRESTO_ALLOWED_CLAIM_SCOPES:
         raise MlopsTrackingError(
             f"Campo '{field_name}' inválido: {value!r}. "
@@ -417,7 +423,7 @@ def _normalize_presto_claimed_scope(value: Any, field_name: str = "presto_claime
 
 
 def _normalize_presto_data_origin(value: Any, field_name: str = "data_origin") -> str:
-    cleaned = _require_non_empty_str(value, field_name).upper()
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).upper()
     if cleaned not in PRESTO_ALLOWED_DATA_ORIGINS:
         raise MlopsTrackingError(
             f"Campo '{field_name}' inválido: {value!r}. "
@@ -704,6 +710,8 @@ class DriftEnvelope:
     sdlc_predictive_model: bool = False
     max_presto_recoverable_r2: float | None = None
     required_circular_ablation_features: tuple[str, ...] = ()
+    presto_dataset_kind: str | None = None
+    presto_claimed_scope: str | None = None
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -847,6 +855,16 @@ class DriftEnvelope:
                 for feat in self.required_circular_ablation_features
             }
         )
+        presto_dataset_kind = (
+            None
+            if self.presto_dataset_kind is None
+            else _normalize_presto_dataset_kind(self.presto_dataset_kind, "presto_dataset_kind")
+        )
+        presto_claimed_scope = (
+            None
+            if self.presto_claimed_scope is None
+            else _normalize_presto_claimed_scope(self.presto_claimed_scope, "presto_claimed_scope")
+        )
         canonical: dict[str, Any] = {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
@@ -876,6 +894,10 @@ class DriftEnvelope:
             canonical["require_presto_leakage_audit"] = self.require_presto_leakage_audit
             canonical["required_circular_ablation_features"] = normalized_circular_features
             canonical["sdlc_predictive_model"] = self.sdlc_predictive_model
+        if presto_dataset_kind is not None:
+            canonical["presto_dataset_kind"] = presto_dataset_kind
+        if presto_claimed_scope is not None:
+            canonical["presto_claimed_scope"] = presto_claimed_scope
         return canonical
 
     def compute_envelope_digest(self) -> str:
@@ -1503,7 +1525,27 @@ def evaluate_drift_envelope(
     )
     record_dataset_kind = canonical_record.get("presto_dataset_kind")
     record_claimed_scope = canonical_record.get("presto_claimed_scope")
+    envelope_dataset_kind = canonical_envelope.get("presto_dataset_kind")
+    envelope_claimed_scope = canonical_envelope.get("presto_claimed_scope")
     record_stat_digest = canonical_record.get("presto_stat_validation_receipt_digest")
+
+    if (
+        record_dataset_kind is not None
+        and envelope_dataset_kind is not None
+        and record_dataset_kind != envelope_dataset_kind
+    ):
+        if "presto_dataset_kind_mismatch" not in reasons:
+            reasons.append("presto_dataset_kind_mismatch")
+        has_missing = True
+
+    if (
+        record_claimed_scope is not None
+        and envelope_claimed_scope is not None
+        and record_claimed_scope != envelope_claimed_scope
+    ):
+        if "presto_claimed_scope_mismatch" not in reasons:
+            reasons.append("presto_claimed_scope_mismatch")
+        has_missing = True
 
     if presto_claim_verdict is not None:
         if not isinstance(presto_claim_verdict, PrestoClaimAndStatVerdict):
@@ -1546,32 +1588,51 @@ def evaluate_drift_envelope(
             if PRESTO_REASON_STAT_VALIDATION_FAILED not in reasons:
                 reasons.append(PRESTO_REASON_STAT_VALIDATION_FAILED)
 
-    if record_claimed_scope is not None:
-        claim_assessment = evaluate_presto_claim_boundary(
-            model_or_report_id=canonical_record["run_id"],
-            dataset_kind=record_dataset_kind,
-            claimed_scope=record_claimed_scope,
+    effective_dataset_kinds = tuple(
+        dict.fromkeys(
+            kind for kind in (record_dataset_kind, envelope_dataset_kind) if kind is not None
         )
-        if not claim_assessment.passed:
-            has_presto_claim_violation = True
-            for claim_reason in claim_assessment.reasons:
-                if claim_reason not in reasons:
-                    reasons.append(claim_reason)
+    )
+    effective_claimed_scopes = tuple(
+        dict.fromkeys(
+            scope for scope in (record_claimed_scope, envelope_claimed_scope) if scope is not None
+        )
+    )
+
+    if effective_dataset_kinds and not effective_claimed_scopes:
+        if "missing_presto_claimed_scope" not in reasons:
+            reasons.append("missing_presto_claimed_scope")
+        has_missing = True
+    elif effective_claimed_scopes and not effective_dataset_kinds:
+        if "missing_presto_dataset_kind" not in reasons:
+            reasons.append("missing_presto_dataset_kind")
+        has_missing = True
+        for scope_val in effective_claimed_scopes:
+            claim_assessment = evaluate_presto_claim_boundary(
+                model_or_report_id=canonical_record["run_id"],
+                dataset_kind=None,
+                claimed_scope=scope_val,
+            )
+            if not claim_assessment.passed:
+                has_presto_claim_violation = True
+                for claim_reason in claim_assessment.reasons:
+                    if claim_reason not in reasons:
+                        reasons.append(claim_reason)
+    elif effective_dataset_kinds and effective_claimed_scopes:
+        for ds_kind_val in effective_dataset_kinds:
+            for scope_val in effective_claimed_scopes:
+                claim_assessment = evaluate_presto_claim_boundary(
+                    model_or_report_id=canonical_record["run_id"],
+                    dataset_kind=ds_kind_val,
+                    claimed_scope=scope_val,
+                )
+                if not claim_assessment.passed:
+                    has_presto_claim_violation = True
+                    for claim_reason in claim_assessment.reasons:
+                        if claim_reason not in reasons:
+                            reasons.append(claim_reason)
 
     if claim_boundary_required:
-        if record_dataset_kind is not None and record_claimed_scope is None:
-            if "missing_presto_claimed_scope" not in reasons:
-                reasons.append("missing_presto_claimed_scope")
-            has_missing = True
-        if (
-            record_claimed_scope is not None
-            and record_dataset_kind is None
-            and PRESTO_REASON_EPISTEMIC_OVERCLAIM not in reasons
-        ):
-            if "missing_presto_dataset_kind" not in reasons:
-                reasons.append("missing_presto_dataset_kind")
-            has_missing = True
-
         if record_stat_digest is None:
             if PRESTO_REASON_MISSING_STAT_RECEIPT not in reasons:
                 reasons.append(PRESTO_REASON_MISSING_STAT_RECEIPT)
@@ -2452,6 +2513,7 @@ __all__ = [
     "PRESTO_ALLOWED_DATASET_KINDS",
     "PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION",
     "PRESTO_DATASET_DEFAULT_ORIGINS",
+    "PRESTO_EPISTEMIC_OVERCLAIM_REASON",
     "PRESTO_NON_PRODUCTION_CAUSAL_DATASETS",
     "PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE",
     "PRESTO_REAL_PROXY_DATASETS",
