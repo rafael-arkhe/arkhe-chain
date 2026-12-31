@@ -1178,7 +1178,7 @@ const INITIAL_COMPATIBILITY_STATE = Object.freeze({
     real_browser_verified: false,
     browser_execution_evidence_hash: null,
     note_pt_br:
-      "Validado via harness Playwright Firefox Gecko com recibo assinado Ed25519.",
+      "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
   }),
   edge: Object.freeze({
     browser: "edge",
@@ -2596,6 +2596,7 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
       const digestBytes = new Uint8Array(digestBuf);
       const canonicalPreimageSha256 = bytesToHex(digestBytes);
 
+      let ed25519Supported = true;
       let webcryptoAlgorithm = "Ed25519";
       let signatureVerified = false;
       let tamperedSignatureRejected = false;
@@ -2626,7 +2627,9 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
         );
         tamperedSignatureRejected = tamperedOk === false;
       } catch {
-        // Fallback WebCrypto ECDSA P-256 caso o motor não habilite Ed25519
+        // Fallback conservador WebCrypto ECDSA P-256 caso o motor não habilite Ed25519
+        // (registra ed25519_supported=false e impede promoção de AB-AC16 para VERIFIED_IN_REAL_BROWSER)
+        ed25519Supported = false;
         webcryptoAlgorithm = "ECDSA-P256-SHA256";
         const keyPair = await crypto.subtle.generateKey(
           { name: "ECDSA", namedCurve: "P-256" },
@@ -2672,6 +2675,7 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
         field_count: encodedFieldCount,
         preimage_byte_length: preimage.byteLength,
         canonical_preimage_sha256: canonicalPreimageSha256,
+        ed25519_supported: ed25519Supported,
         webcrypto_algorithm: webcryptoAlgorithm,
         signature_verified: signatureVerified,
         tampered_signature_rejected: tamperedSignatureRejected,
@@ -2700,6 +2704,7 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
     preimage_byte_length: browserResult.preimage_byte_length,
     canonical_preimage_sha256: browserResult.canonical_preimage_sha256,
     node_reference_sha256: nodeReferenceSha256,
+    ed25519_supported: browserResult.ed25519_supported,
     webcrypto_algorithm: browserResult.webcrypto_algorithm,
     signature_verified: browserResult.signature_verified,
     tampered_signature_rejected: browserResult.tampered_signature_rejected,
@@ -3479,8 +3484,11 @@ export function buildAcceptanceCriteriaResults(
       return false;
     }
     try {
-      validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
-      return true;
+      const validated = validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+      return (
+        validated.ed25519_supported === true &&
+        run.ab_ac16_tlv27_webcrypto.webcrypto_algorithm === "Ed25519"
+      );
     } catch {
       return false;
     }
