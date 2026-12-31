@@ -1,12 +1,13 @@
 use crate::{distribution::DistributionObservation, Error};
 use arkhe_core::Digest32;
 use arkhe_depin::{
-    adapters::validate_native_receipt_with_guard,
+    adapters::validate_native_receipt,
     attestation::AttestationVerdict,
     proof::{Checkpoint, CompositeProof, Mmr},
     types::{AttestedReceipt, HardwareAttestation, NativeReceipt},
-    ProductionGuard,
 };
+#[cfg(feature = "synthetic-adapters")]
+use arkhe_depin::{adapters::validate_native_receipt_with_guard, ProductionGuard};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +58,14 @@ impl NetworkPipeline {
         hardware: Option<HardwareAttestation>,
         mmr: &mut Mmr,
     ) -> Result<AnchoredNetworkBundle, Error> {
-        self.compose_with_guard(bundle, hardware, mmr, &ProductionGuard::production())
+        validate_native_receipt(&bundle.receipt)?;
+        self.compose_validated(bundle, hardware, |attested| {
+            CompositeProof::anchor(attested, mmr)
+        })
     }
 
+    /// Compõe sob um `ProductionGuard` explícito (restrito à feature `synthetic-adapters`).
+    #[cfg(feature = "synthetic-adapters")]
     pub fn compose_with_guard(
         &self,
         bundle: NetworkBundle,
@@ -68,6 +74,20 @@ impl NetworkPipeline {
         guard: &ProductionGuard,
     ) -> Result<AnchoredNetworkBundle, Error> {
         validate_native_receipt_with_guard(&bundle.receipt, guard)?;
+        self.compose_validated(bundle, hardware, |attested| {
+            CompositeProof::anchor_with_guard(attested, mmr, guard)
+        })
+    }
+
+    fn compose_validated<F>(
+        &self,
+        bundle: NetworkBundle,
+        hardware: Option<HardwareAttestation>,
+        anchor_fn: F,
+    ) -> Result<AnchoredNetworkBundle, Error>
+    where
+        F: FnOnce(&AttestedReceipt) -> Result<CompositeProof, arkhe_depin::Error>,
+    {
         if let Some(obs) = &bundle.distribution {
             if !obs.validate_structure() {
                 return Err(Error::Policy("invalid distribution observation"));
@@ -95,7 +115,7 @@ impl NetworkPipeline {
             receipt: bundle.receipt.clone(),
             hardware_attestation,
         };
-        let proof = CompositeProof::anchor_with_guard(&attested, mmr, guard)?;
+        let proof = anchor_fn(&attested)?;
         let bundle_digest = bundle_commitment(&bundle, &proof.mmr_leaf)?;
         Ok(AnchoredNetworkBundle {
             bundle,
@@ -109,9 +129,12 @@ impl NetworkPipeline {
         anchored: &AnchoredNetworkBundle,
         trusted: &Checkpoint,
     ) -> Result<(), Error> {
-        self.verify_with_guard(anchored, trusted, &ProductionGuard::production())
+        validate_native_receipt(&anchored.bundle.receipt)?;
+        self.verify_validated(anchored, |proof| proof.verify(trusted))
     }
 
+    /// Verifica sob um `ProductionGuard` explícito (restrito à feature `synthetic-adapters`).
+    #[cfg(feature = "synthetic-adapters")]
     pub fn verify_with_guard(
         &self,
         anchored: &AnchoredNetworkBundle,
@@ -119,6 +142,17 @@ impl NetworkPipeline {
         guard: &ProductionGuard,
     ) -> Result<(), Error> {
         validate_native_receipt_with_guard(&anchored.bundle.receipt, guard)?;
+        self.verify_validated(anchored, |proof| proof.verify_with_guard(trusted, guard))
+    }
+
+    fn verify_validated<F>(
+        &self,
+        anchored: &AnchoredNetworkBundle,
+        verify_proof_fn: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&CompositeProof) -> Result<(), arkhe_depin::Error>,
+    {
         if let Some(obs) = &anchored.bundle.distribution {
             if !obs.validate_structure() {
                 return Err(Error::InvalidBundle);
@@ -150,7 +184,7 @@ impl NetworkPipeline {
         if !receipts_equal(&anchored.proof.attested.receipt, &anchored.bundle.receipt) {
             return Err(Error::InvalidBundle);
         }
-        anchored.proof.verify_with_guard(trusted, guard)?;
+        verify_proof_fn(&anchored.proof)?;
         let expected = bundle_commitment(&anchored.bundle, &anchored.proof.mmr_leaf)?;
         if expected != anchored.bundle_digest {
             return Err(Error::InvalidBundle);

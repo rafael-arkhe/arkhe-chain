@@ -1,15 +1,18 @@
+#[cfg(any(test, feature = "synthetic-adapters"))]
 use crate::{
-    adapters::{ensure_match, ReceiptAdapter},
-    types::{DePINProvider, NativeReceipt, ReceiptKind},
-    Error, ProductionGuard, SYNTHETIC_TEST_ONLY,
+    adapters::ensure_match,
+    types::{DePINProvider, ReceiptKind},
+    ProductionGuard,
 };
+use crate::{adapters::ReceiptAdapter, types::NativeReceipt, Error, SYNTHETIC_TEST_ONLY};
+#[cfg(any(test, feature = "synthetic-adapters"))]
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
 const GENSYN_SYNTHETIC_REASON: &str =
-    "recibo Gensyn Verde sintético sem formato wire autenticado ou prova criptográfica de árbitro";
+    "recibo Gensyn Verde sintético sem formato wire autenticado ou verificação criptográfica da assinatura do árbitro";
 
-/// Recibo de arbitragem sintético proposto; não é um formato wire Verde autenticado.
+/// Recibo de arbitragem Verde sintético proposto; não é um formato wire Gensyn autenticado.
 /// Restrito exclusivamente a testes (`SYNTHETIC_TEST_ONLY`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +33,7 @@ impl VerdeReceipt {
     }
 
     /// Normaliza sob um `ProductionGuard` explícito (falha fechado se em modo produção).
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn to_native_receipt_with_guard(
         &self,
         guard: &ProductionGuard,
@@ -45,12 +49,20 @@ pub struct GensynAdapter;
 impl ReceiptAdapter for GensynAdapter {
     type Receipt = VerdeReceipt;
 
-    fn normalize(receipt: &VerdeReceipt) -> Result<NativeReceipt, Error> {
-        Self::normalize_with_guard(receipt, &ProductionGuard::production())
+    fn normalize(_receipt: &VerdeReceipt) -> Result<NativeReceipt, Error> {
+        Err(Error::SyntheticAdapterBlocked {
+            adapter: "GensynAdapter",
+            status: SYNTHETIC_TEST_ONLY,
+            reason: GENSYN_SYNTHETIC_REASON,
+        })
     }
 
-    fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        Self::validate_with_guard(receipt, &ProductionGuard::production())
+    fn validate(_receipt: &NativeReceipt) -> Result<(), Error> {
+        Err(Error::SyntheticAdapterBlocked {
+            adapter: "GensynAdapter",
+            status: SYNTHETIC_TEST_ONLY,
+            reason: GENSYN_SYNTHETIC_REASON,
+        })
     }
 }
 
@@ -58,15 +70,19 @@ impl GensynAdapter {
     /// Classificação normativa explícita do adaptador sintético.
     pub const STATUS: &'static str = SYNTHETIC_TEST_ONLY;
 
+    /// Normaliza em modo produção (default): sempre falha fechado com `Error::SyntheticAdapterBlocked`.
     pub fn normalize(receipt: &VerdeReceipt) -> Result<NativeReceipt, Error> {
         <Self as ReceiptAdapter>::normalize(receipt)
     }
 
+    /// Valida em modo produção (default): sempre falha fechado com `Error::SyntheticAdapterBlocked`.
     pub fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
         <Self as ReceiptAdapter>::validate(receipt)
     }
 
-    /// Normaliza um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    /// Validação estrutural e codificação JSON tipada apenas sob `guard` explícito `SYNTHETIC_TEST_ONLY`.
+    /// A assinatura do árbitro é preservada, não autenticada.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn normalize_with_guard(
         receipt: &VerdeReceipt,
         guard: &ProductionGuard,
@@ -99,6 +115,7 @@ impl GensynAdapter {
     }
 
     /// Valida um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn validate_with_guard(
         receipt: &NativeReceipt,
         guard: &ProductionGuard,

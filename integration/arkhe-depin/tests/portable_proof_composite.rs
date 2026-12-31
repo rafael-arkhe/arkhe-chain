@@ -1,3 +1,5 @@
+#![cfg(feature = "synthetic-adapters")]
+
 use arkhe_depin::{
     adapters::gensyn::{GensynAdapter, VerdeReceipt},
     proof::{CompositeProof, Mmr},

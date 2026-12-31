@@ -1,20 +1,37 @@
+#[cfg(feature = "synthetic-adapters")]
+use arkhe_depin::attestation::NrasChallenge;
+#[cfg(feature = "synthetic-adapters")]
 use arkhe_depin::{
     adapters::gensyn::{GensynAdapter, VerdeReceipt},
-    attestation::{AttestationVerdict, NrasAttestationPort, NrasChallenge},
-    proof::Mmr,
+    attestation::NrasAttestationPort,
     types::HardwareAttestation,
     ProductionGuard,
 };
-use arkhe_network::{DistributionObservation, NetworkBundle, NetworkPipeline, RequireAttestation};
-use arkhe_p2p::verify::{DualVerifier, ExpectedDigests};
-use arkhe_p2p::Limits;
+use arkhe_depin::{
+    attestation::AttestationVerdict,
+    proof::Mmr,
+    types::{DePINProvider, NativeReceipt, ReceiptKind},
+    Error as DepinError, SYNTHETIC_TEST_ONLY,
+};
+use arkhe_network::{
+    DistributionObservation, Error, NetworkBundle, NetworkPipeline, RequireAttestation,
+};
+use arkhe_p2p::verify::ExpectedDigests;
+#[cfg(feature = "synthetic-adapters")]
+use arkhe_p2p::{verify::DualVerifier, Limits};
+#[cfg(feature = "synthetic-adapters")]
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+#[cfg(feature = "synthetic-adapters")]
 use serde::Serialize;
+#[cfg(feature = "synthetic-adapters")]
 use std::time::Duration;
 
+#[cfg(feature = "synthetic-adapters")]
 const JWKS: &str = include_str!("../../arkhe-depin/fixtures/nras_jwks.fixture.json");
+#[cfg(feature = "synthetic-adapters")]
 const SECRET: &[u8] = b"arkhe-nras-fixture-secret-key-32b!";
 
+#[cfg(feature = "synthetic-adapters")]
 #[derive(Serialize)]
 struct FixtureClaims {
     nonce: String,
@@ -24,18 +41,16 @@ struct FixtureClaims {
     profile: String,
 }
 
-fn synthetic_guard() -> ProductionGuard {
-    ProductionGuard::synthetic_test_only()
-}
-
-fn gensyn_receipt() -> arkhe_depin::types::NativeReceipt {
+#[cfg(feature = "synthetic-adapters")]
+fn gensyn_receipt(guard: &ProductionGuard) -> NativeReceipt {
     let raw: VerdeReceipt = serde_json::from_str(include_str!(
         "../../arkhe-depin/fixtures/gensyn_verde_receipt.synthetic.json"
     ))
     .unwrap();
-    GensynAdapter::normalize_with_guard(&raw, &synthetic_guard()).unwrap()
+    GensynAdapter::normalize_with_guard(&raw, guard).unwrap()
 }
 
+#[cfg(feature = "synthetic-adapters")]
 fn mint_jwt(challenge: &NrasChallenge, now: i64) -> String {
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("arkhe-nras-fixture-1".into());
@@ -52,9 +67,39 @@ fn mint_jwt(challenge: &NrasChallenge, now: i64) -> String {
     .unwrap()
 }
 
+#[test]
+fn production_pipeline_blocks_synthetic_depin_receipts() {
+    let pipeline = NetworkPipeline {
+        require_attestation: RequireAttestation::Optional,
+    };
+    let payload = br#"{"synthetic":true}"#.to_vec();
+    let bundle = NetworkBundle {
+        receipt: NativeReceipt {
+            provider: DePINProvider::Gensyn,
+            kind: ReceiptKind::VerdeArbitration,
+            receipt_hash: arkhe_core::Digest32::blake3(b"ARKHE/DEPIN/RECEIPT/v1", &payload),
+            payload,
+            issued_at: 1_780_000_000,
+        },
+        distribution: None,
+        attestation: AttestationVerdict::Unsupported,
+    };
+    let mut mmr = Mmr::new();
+    assert!(matches!(
+        pipeline.compose(bundle, None, &mut mmr),
+        Err(Error::Depin(DepinError::SyntheticAdapterBlocked {
+            adapter: "GensynAdapter",
+            status: SYNTHETIC_TEST_ONLY,
+            ..
+        }))
+    ));
+    assert!(mmr.checkpoint().is_err());
+}
+
+#[cfg(feature = "synthetic-adapters")]
 #[tokio::test]
 async fn pipeline_roundtrip_with_p2p_and_verified_nras() {
-    let guard = synthetic_guard();
+    let guard = ProductionGuard::synthetic_test_only();
     let bytes = b"arkhe-network-fixture-blob";
     let expected = ExpectedDigests {
         sha256: {
@@ -85,7 +130,7 @@ async fn pipeline_roundtrip_with_p2p_and_verified_nras() {
     assert!(matches!(attestation, AttestationVerdict::Verified { .. }));
 
     let bundle = NetworkBundle {
-        receipt: gensyn_receipt(),
+        receipt: gensyn_receipt(&guard),
         distribution: Some(distribution),
         attestation,
     };
@@ -115,14 +160,15 @@ async fn pipeline_roundtrip_with_p2p_and_verified_nras() {
         .unwrap();
 }
 
+#[cfg(feature = "synthetic-adapters")]
 #[test]
 fn optional_attestation_anchors_without_hardware() {
-    let guard = synthetic_guard();
+    let guard = ProductionGuard::synthetic_test_only();
     let pipeline = NetworkPipeline {
         require_attestation: RequireAttestation::Optional,
     };
     let bundle = NetworkBundle {
-        receipt: gensyn_receipt(),
+        receipt: gensyn_receipt(&guard),
         distribution: None,
         attestation: AttestationVerdict::Unsupported,
     };
@@ -135,14 +181,15 @@ fn optional_attestation_anchors_without_hardware() {
         .unwrap();
 }
 
+#[cfg(feature = "synthetic-adapters")]
 #[test]
 fn verified_policy_rejects_unsupported_and_tamper_breaks_verify() {
-    let guard = synthetic_guard();
+    let guard = ProductionGuard::synthetic_test_only();
     let pipeline = NetworkPipeline {
         require_attestation: RequireAttestation::Verified,
     };
     let bundle = NetworkBundle {
-        receipt: gensyn_receipt(),
+        receipt: gensyn_receipt(&guard),
         distribution: None,
         attestation: AttestationVerdict::Unsupported,
     };
@@ -162,7 +209,7 @@ fn verified_policy_rejects_unsupported_and_tamper_breaks_verify() {
         .unwrap()
         .verify(&jwt, &challenge, now);
     let bundle = NetworkBundle {
-        receipt: gensyn_receipt(),
+        receipt: gensyn_receipt(&guard),
         distribution: Some(DistributionObservation {
             sha256: [1; 32],
             blake3: [2; 32],
