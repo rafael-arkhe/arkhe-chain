@@ -214,7 +214,7 @@ jobs:
         run: python -m unittest work/arkhe-learn-slice/test_attest.py -v
 
   reality-compiler-tests:
-    name: Reality Compiler Stdlib-Only Test Suite (Python 3.12)
+    name: Reality Compiler Stdlib-Only & Browser Bridge Test Suite (Python 3.12 + Node.js 24)
     needs: changes
     if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
@@ -229,6 +229,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
 
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
@@ -247,6 +251,9 @@ jobs:
 
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
+
+      - name: Run browser cognitive_research_bridge Reality IR v0 contract tests
+        run: node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
 
       - name: Verify Reality Compiler CLI fail-closed readiness, collect-evidence and export-evidence
         run: |
@@ -383,26 +390,6 @@ jobs:
               raise SystemExit(f"detalhes de erro 3D inesperados em RC-LAB-002: {err_obj.get('details')}")
           print("ok: CLI service_cli run-lab --lab RC-LAB-002 (2D smoke e 3D fail-closed) validado.")
           PY
-
-  reality-compiler-browser-bridge-tests:
-    name: Reality Compiler Browser Bridge Tests (Node.js 24)
-    needs: changes
-    if: needs.changes.outputs.affected == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-
-      - name: Run Reality Compiler browser bridge Node tests
-        run: node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
 
   tem-entanglement-tomography-verifier:
     name: TEM Entanglement Tomography Verifier (NumPy eigvalsh & RealityIR.Quantum)

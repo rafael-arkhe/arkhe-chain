@@ -38,6 +38,7 @@ from reality_compiler.canonical_ids import (
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
 GATE_EVIDENCE_SCHEMA_VERSION: str = "arkhe-reality-compiler-gate/v1"
+DEFAULT_MAX_REQUEST_BODY_BYTES: int = 1_048_576
 
 EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
@@ -3057,11 +3058,24 @@ class RealityCompilerService:
 # ---------------------------------------------------------------------------
 
 
+def _validate_max_body_bytes(max_body_bytes: int) -> int:
+    if (
+        isinstance(max_body_bytes, bool)
+        or not isinstance(max_body_bytes, int)
+        or max_body_bytes <= 0
+    ):
+        raise ValueError("max_body_bytes deve ser um inteiro positivo.")
+    return max_body_bytes
+
+
 def _make_request_handler(
     service: RealityCompilerService,
     *,
     quiet: bool,
+    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
 ) -> type[BaseHTTPRequestHandler]:
+    limit_bytes = _validate_max_body_bytes(max_body_bytes)
+
     class _RealityCompilerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -3100,6 +3114,40 @@ def _make_request_handler(
                                     "code": "INVALID_PAYLOAD",
                                     "message": "Cabeçalho Content-Length inválido.",
                                     "details": {},
+                                }
+                            },
+                        )
+                    )
+                    return
+                if content_length < 0:
+                    self._send_api_response(
+                        ApiResponse(
+                            status_code=400,
+                            body={
+                                "error": {
+                                    "code": "INVALID_PAYLOAD",
+                                    "message": "Cabeçalho Content-Length inválido.",
+                                    "details": {},
+                                }
+                            },
+                        )
+                    )
+                    return
+                if content_length > limit_bytes:
+                    self._send_api_response(
+                        ApiResponse(
+                            status_code=413,
+                            body={
+                                "error": {
+                                    "code": "PAYLOAD_TOO_LARGE",
+                                    "message": (
+                                        f"Corpo da requisição excede o limite máximo de "
+                                        f"{limit_bytes} bytes."
+                                    ),
+                                    "details": {
+                                        "content_length": content_length,
+                                        "max_body_bytes": limit_bytes,
+                                    },
                                 }
                             },
                         )
@@ -3164,9 +3212,15 @@ class RealityCompilerHTTPServer(ThreadingHTTPServer):
         service: RealityCompilerService | None = None,
         *,
         quiet: bool = True,
+        max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     ) -> None:
         self.service = service if service is not None else RealityCompilerService()
-        handler_cls = _make_request_handler(self.service, quiet=quiet)
+        self.max_body_bytes = _validate_max_body_bytes(max_body_bytes)
+        handler_cls = _make_request_handler(
+            self.service,
+            quiet=quiet,
+            max_body_bytes=self.max_body_bytes,
+        )
         super().__init__(server_address, handler_cls)
 
     @property
@@ -3180,8 +3234,12 @@ class RealityCompilerHTTPServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 
-def build_fastapi_app(service: RealityCompilerService) -> Any:
+def build_fastapi_app(
+    service: RealityCompilerService,
+    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+) -> Any:
     """Cria adaptador lazy FastAPI para a superfície /reality-compiler/v1."""
+    limit_bytes = _validate_max_body_bytes(max_body_bytes)
     try:
         fastapi_mod = importlib.import_module("fastapi")
         responses_mod = importlib.import_module("fastapi.responses")
@@ -3217,7 +3275,76 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
         )
 
     async def _dispatch_post(path: str, request: Any) -> Any:
+        headers = getattr(request, "headers", None)
+        if isinstance(headers, Mapping):
+            content_length_raw = next(
+                (
+                    val
+                    for key, val in headers.items()
+                    if isinstance(key, str) and key.lower() == "content-length"
+                ),
+                None,
+            )
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw)
+                except (TypeError, ValueError):
+                    return json_response_cls(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "code": "INVALID_PAYLOAD",
+                                "message": "Cabeçalho Content-Length inválido.",
+                                "details": {},
+                            }
+                        },
+                    )
+                if content_length < 0:
+                    return json_response_cls(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "code": "INVALID_PAYLOAD",
+                                "message": "Cabeçalho Content-Length inválido.",
+                                "details": {},
+                            }
+                        },
+                    )
+                if content_length > limit_bytes:
+                    return json_response_cls(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "code": "PAYLOAD_TOO_LARGE",
+                                "message": (
+                                    f"Corpo da requisição excede o limite máximo de "
+                                    f"{limit_bytes} bytes."
+                                ),
+                                "details": {
+                                    "content_length": content_length,
+                                    "max_body_bytes": limit_bytes,
+                                },
+                            }
+                        },
+                    )
+
         raw = await request.body()
+        if len(raw) > limit_bytes:
+            return json_response_cls(
+                status_code=413,
+                content={
+                    "error": {
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": (
+                            f"Corpo da requisição excede o limite máximo de {limit_bytes} bytes."
+                        ),
+                        "details": {
+                            "content_length": len(raw),
+                            "max_body_bytes": limit_bytes,
+                        },
+                    }
+                },
+            )
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
@@ -3257,6 +3384,10 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
     @app.post(f"{API_PREFIX}/lab/rc-lab-001")
     async def _lab_001(request: request_cls) -> Any:  # type: ignore[valid-type]
         return await _dispatch_post(f"{API_PREFIX}/lab/rc-lab-001", request)
+
+    @app.post(f"{API_PREFIX}/lab/rc-lab-002")
+    async def _lab_002(request: request_cls) -> Any:  # type: ignore[valid-type]
+        return await _dispatch_post(f"{API_PREFIX}/lab/rc-lab-002", request)
 
     return app
 
