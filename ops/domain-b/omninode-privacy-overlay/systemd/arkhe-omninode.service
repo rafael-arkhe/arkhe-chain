@@ -12,7 +12,9 @@ Environment=OMNINODE_STORAGE_PATH=/var/lib/omninode/chunks.sqlite3
 Environment=OMNINODE_IDENTITY_KEY_PATH=/var/lib/omninode/omninode-identity.key
 Environment=OMNINODE_LISTEN_ADDR=/ip4/127.0.0.1/tcp/9001
 Environment=OMNINODE_HEALTH_ADDR=127.0.0.1:9002
-Environment=OMNINODE_PRIVACY_MODE=tor_over_wireguard
+# O túnel WireGuard (wg0) é aplicado no nível de rede/unidade systemd (BindsTo=arkhe-omninode-wg.service);
+# o processo omninode opera em modo tor_onion e monitora o sidecar Tor SOCKS5.
+Environment=OMNINODE_PRIVACY_MODE=tor_onion
 Environment=OMNINODE_TOR_SOCKS_ADDR=127.0.0.1:9050
 Environment=OMNINODE_WG_INTERFACE=wg0
 Environment=OMNINODE_OVERLAY_PROBE_TIMEOUT_MS=2000

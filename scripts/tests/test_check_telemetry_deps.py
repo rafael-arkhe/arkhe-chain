@@ -416,17 +416,20 @@ def test_uv_lock_forbids_pypi_agi_core_dependency_confusion() -> None:
     )
 
 
-def _extract_yaml_list_items(block: str) -> list[str]:
-    """Extrai itens de lista YAML simples (`- valor`) removendo comentários e aspas."""
-    items: list[str] = []
-    for raw_line in block.splitlines():
+def _extract_workflow_trigger_paths(workflow_text: str, trigger: str) -> set[str]:
+    """Extrai a lista de filtros `paths:` de `on.<trigger>` de um workflow YAML."""
+    on_block = ctd._extract_yaml_block(workflow_text, "on", indent=0)
+    trigger_block = ctd._extract_yaml_block(on_block, trigger, indent=2)
+    paths_block = ctd._extract_yaml_block(trigger_block, "paths", indent=4)
+    paths: set[str] = set()
+    for raw_line in paths_block.splitlines():
         cleaned = ctd._strip_yaml_comment(raw_line.rstrip("\r")).strip()
         if not cleaned.startswith("-"):
             continue
-        item = cleaned[1:].strip().strip("\"'")
+        item = cleaned[1:].strip().strip("'\"")
         if item:
-            items.append(item)
-    return items
+            paths.add(item)
+    return paths
 
 
 def _parse_dependabot_cargo_ignore_rules(text: str) -> list[tuple[str, set[str]]]:
@@ -523,30 +526,30 @@ def _parse_dependabot_cargo_ignore_rules(text: str) -> list[tuple[str, set[str]]
 
 
 def test_telemetry_workflows_trigger_on_lockfile_changes() -> None:
-    """Garante que workflows de telemetria disparam em alterações de `Cargo.lock` e `uv.lock`."""
-    required_lockfiles = ("Cargo.lock", "uv.lock")
+    """Garante que os workflows de telemetria disparem em mudanças de Cargo.lock e uv.lock."""
     workflows = (
         ".github/workflows/telemetry-validation.yml",
         ".github/workflows/prometheus-config-check.yml",
     )
+    required_lockfiles = ("Cargo.lock", "uv.lock")
+    violations: list[str] = []
 
     for rel_path in workflows:
         wf_path = ctd.ROOT / rel_path
-        assert wf_path.is_file(), f"FAIL_CLOSED: workflow ausente: {rel_path}"
+        assert wf_path.is_file(), f"FAIL_CLOSED: workflow ausente em {wf_path}"
         text = wf_path.read_text(encoding="utf-8")
-        on_block = ctd._extract_yaml_block(text, "on", indent=0)
-        assert on_block, f"FAIL_CLOSED: seção `on:` ausente em {rel_path}"
-
-        for event in ("pull_request", "push"):
-            event_block = ctd._extract_yaml_block(on_block, event, indent=2)
-            assert event_block, f"FAIL_CLOSED: trigger `on.{event}:` ausente em {rel_path}"
-            paths_block = ctd._extract_yaml_block(event_block, "paths", indent=4)
-            paths = _extract_yaml_list_items(paths_block)
-            for lockfile in required_lockfiles:
-                assert lockfile in paths, (
-                    f"FAIL_CLOSED: {rel_path} não inclui {lockfile!r} em `on.{event}.paths` "
-                    f"(encontrado: {paths})"
+        for trigger in ("pull_request", "push"):
+            configured_paths = _extract_workflow_trigger_paths(text, trigger)
+            missing = [lf for lf in required_lockfiles if lf not in configured_paths]
+            if missing:
+                violations.append(
+                    f"{rel_path} (on.{trigger}.paths): lockfiles ausentes: {', '.join(missing)}"
                 )
+
+    assert not violations, (
+        "FAIL_CLOSED: workflows de telemetria permitem bypass de lockfiles em `paths:` — "
+        + "; ".join(violations)
+    )
 
 
 def test_dependabot_ignores_locked_cargo_telemetry_crates() -> None:

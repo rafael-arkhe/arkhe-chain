@@ -3,21 +3,21 @@ name: Prometheus Config Check
 on:
   pull_request:
     paths:
+      - "Cargo.lock"
+      - "uv.lock"
       - "ops/prometheus/**"
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
-      - "Cargo.lock"
-      - "uv.lock"
       - ".github/workflows/prometheus-config-check.yml"
   push:
     branches:
       - main
     paths:
+      - "Cargo.lock"
+      - "uv.lock"
       - "ops/prometheus/**"
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
-      - "Cargo.lock"
-      - "uv.lock"
       - ".github/workflows/prometheus-config-check.yml"
   workflow_dispatch:
 

@@ -3,6 +3,8 @@ name: Telemetry Config Validation
 on:
   pull_request:
     paths:
+      - "Cargo.lock"
+      - "uv.lock"
       - "ops/prometheus/**"
       - "ops/otel/**"
       - "ops/grafana/**"
@@ -13,13 +15,13 @@ on:
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
       - "scripts/full_stack.py"
-      - "Cargo.lock"
-      - "uv.lock"
       - ".github/workflows/telemetry-validation.yml"
   push:
     branches:
       - main
     paths:
+      - "Cargo.lock"
+      - "uv.lock"
       - "ops/prometheus/**"
       - "ops/otel/**"
       - "ops/grafana/**"
@@ -30,8 +32,6 @@ on:
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
       - "scripts/full_stack.py"
-      - "Cargo.lock"
-      - "uv.lock"
       - ".github/workflows/telemetry-validation.yml"
   workflow_dispatch:
 
