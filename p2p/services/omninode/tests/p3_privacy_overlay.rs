@@ -622,8 +622,17 @@ fn extract_k8s_omninode_env(deployment_yaml: &str) -> HashMap<String, String> {
 
     for line in deployment_yaml.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("- name:") {
-            let name = rest.trim().trim_matches('"').trim_matches('\'');
+            let name = rest
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
             if name.starts_with("OMNINODE_") {
                 current_name = Some(name.to_string());
             } else {
@@ -631,7 +640,14 @@ fn extract_k8s_omninode_env(deployment_yaml: &str) -> HashMap<String, String> {
             }
         } else if let Some(rest) = trimmed.strip_prefix("value:") {
             if let Some(name) = current_name.take() {
-                let value = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                let value = rest
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
                 env_vars.insert(name, value);
             }
         } else if trimmed.starts_with("valueFrom:") {
@@ -669,6 +685,18 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
         manifest_dir.display()
     );
 
+    // Valor desconhecido no enum canônico deve ser rejeitado fail-closed,
+    // enquanto tor_over_wireguard é suportado explicitamente por PrivacyMode::from_str.
+    assert!(
+        PrivacyMode::from_str("unknown_privacy_mode").is_err(),
+        "modo inexistente não pertence ao enum PrivacyMode e deve falhar em PrivacyMode::from_str"
+    );
+    assert_eq!(
+        PrivacyMode::from_str("tor_over_wireguard")
+            .expect("tor_over_wireguard deve ser aceito por PrivacyMode::from_str"),
+        PrivacyMode::TorOverWireGuard
+    );
+
     let deployment = std::fs::read_to_string(manifest_dir.join("k8s/deployment.yaml"))
         .expect("ler k8s/deployment.yaml");
     assert!(deployment.contains("arkhe.io/domain: domain-b"));
@@ -682,12 +710,15 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let k8s_mode_raw = k8s_env
         .get("OMNINODE_PRIVACY_MODE")
         .expect("k8s/deployment.yaml deve declarar OMNINODE_PRIVACY_MODE");
-    let k8s_mode = PrivacyMode::from_str(k8s_mode_raw).expect(
-        "OMNINODE_PRIVACY_MODE de k8s/deployment.yaml deve ser aceito por PrivacyMode::from_str",
+    let k8s_mode = PrivacyMode::from_str(k8s_mode_raw).unwrap_or_else(|err| {
+        panic!("OMNINODE_PRIVACY_MODE inválido em k8s/deployment.yaml ('{k8s_mode_raw}'): {err}")
+    });
+    assert_eq!(
+        k8s_mode,
+        PrivacyMode::TorOnion,
+        "k8s/deployment.yaml deve alinhar OMNINODE_PRIVACY_MODE a PrivacyMode::TorOnion"
     );
-    assert_eq!(k8s_mode, PrivacyMode::TorOverWireGuard);
     assert!(k8s_mode.requires_tor());
-    assert!(k8s_mode.requires_wireguard());
     assert!(!k8s_mode.allows_direct_clearnet());
     assert_eq!(
         k8s_env
@@ -702,16 +733,46 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
             .ok_or(std::env::VarError::NotPresent)
     })
     .expect("boot com variáveis exatas de k8s/deployment.yaml deve validar sem erro de parser");
-    assert_eq!(k8s_policy.mode, PrivacyMode::TorOverWireGuard);
+    assert_eq!(k8s_policy.mode, PrivacyMode::TorOnion);
     assert_eq!(
         k8s_policy.tor_socks_addr,
         Some("127.0.0.1:9050".parse().unwrap())
     );
-    assert_eq!(k8s_policy.wireguard_interface.as_deref(), Some("wg0"));
+    assert_eq!(k8s_policy.wireguard_interface, None);
     assert!(!k8s_policy.allow_clearnet_fallback);
     k8s_policy
         .validate()
         .expect("política carregada de k8s/deployment.yaml deve passar validate()");
+
+    // Confirma também que o perfil dual-gateway tor_over_wireguard com as mesmas variáveis de manifesto
+    // carrega e valida em modo fail-closed.
+    let mut tor_over_wg_env = k8s_env.clone();
+    tor_over_wg_env.insert(
+        "OMNINODE_PRIVACY_MODE".to_string(),
+        "tor_over_wireguard".to_string(),
+    );
+    let tor_over_wg_policy = PrivacyOverlayPolicy::from_env_with_lookup(|key| {
+        tor_over_wg_env
+            .get(key)
+            .cloned()
+            .ok_or(std::env::VarError::NotPresent)
+    })
+    .expect("boot com OMNINODE_PRIVACY_MODE=tor_over_wireguard deve validar sem erro");
+    assert_eq!(tor_over_wg_policy.mode, PrivacyMode::TorOverWireGuard);
+    assert!(tor_over_wg_policy.mode.requires_tor());
+    assert!(tor_over_wg_policy.mode.requires_wireguard());
+    assert_eq!(
+        tor_over_wg_policy.tor_socks_addr,
+        Some("127.0.0.1:9050".parse().unwrap())
+    );
+    assert_eq!(
+        tor_over_wg_policy.wireguard_interface.as_deref(),
+        Some("wg0")
+    );
+    assert!(!tor_over_wg_policy.allow_clearnet_fallback);
+    tor_over_wg_policy
+        .validate()
+        .expect("política TorOverWireGuard deve passar validate()");
 
     let netpol = std::fs::read_to_string(manifest_dir.join("k8s/network-policy.yaml"))
         .expect("ler k8s/network-policy.yaml");
@@ -738,10 +799,16 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let systemd_mode_raw = systemd_env
         .get("OMNINODE_PRIVACY_MODE")
         .expect("systemd/arkhe-omninode.service deve declarar OMNINODE_PRIVACY_MODE");
-    let systemd_mode = PrivacyMode::from_str(systemd_mode_raw).expect(
-        "OMNINODE_PRIVACY_MODE de systemd/arkhe-omninode.service deve ser aceito por PrivacyMode::from_str",
+    let systemd_mode = PrivacyMode::from_str(systemd_mode_raw).unwrap_or_else(|err| {
+        panic!(
+            "OMNINODE_PRIVACY_MODE inválido em systemd/arkhe-omninode.service ('{systemd_mode_raw}'): {err}"
+        )
+    });
+    assert_eq!(
+        systemd_mode,
+        PrivacyMode::TorOnion,
+        "systemd/arkhe-omninode.service deve alinhar OMNINODE_PRIVACY_MODE a PrivacyMode::TorOnion"
     );
-    assert_eq!(systemd_mode, PrivacyMode::TorOverWireGuard);
     assert_eq!(
         systemd_env
             .get("OMNINODE_ALLOW_CLEARNET_FALLBACK")

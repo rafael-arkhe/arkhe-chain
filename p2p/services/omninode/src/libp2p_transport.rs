@@ -1791,15 +1791,13 @@ pub async fn send_request_from_server(
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
     }
 
-    let policy = server.privacy_overlay_policy();
-    let probe = server.overlay_probe();
-    execute_rpc_with_privacy_overlay(
+    send_request_with_privacy_policy(
         server.identity(),
         remote_peer_id,
         remote_addr,
         request,
-        policy,
-        probe.as_ref(),
+        server.privacy_overlay_policy(),
+        server.overlay_probe().as_ref(),
     )
     .await
 }
@@ -1812,28 +1810,9 @@ pub async fn send_request_from_server(
 /// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
 /// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
 ///    direta sem nunca fazer fallback silencioso.
-/// 4. Sempre que `policy.mode.requires_tor()` e o destino for `.onion`, roteia a discagem pelo
-///    [`PolymorphicOverlayDialer::tor_required`] sobre o proxy SOCKS5 local.
+/// 4. Sempre que `policy.mode.requires_tor()` e o destino for `.onion`, roteia a discagem exclusivamente
+///    via [`PolymorphicOverlayDialer::tor_required`] e [`send_request_with_overlay`] sobre o proxy SOCKS5 local.
 pub async fn send_request_with_privacy_policy(
-    client_identity: &Keypair,
-    remote_peer_id: PeerId,
-    remote_addr: Multiaddr,
-    request: &OmniNodeRequest,
-    policy: &PrivacyOverlayPolicy,
-    probe: &dyn OverlayProbe,
-) -> io::Result<OmniNodeResponse> {
-    execute_rpc_with_privacy_overlay(
-        client_identity,
-        remote_peer_id,
-        remote_addr,
-        request,
-        policy,
-        probe,
-    )
-    .await
-}
-
-async fn execute_rpc_with_privacy_overlay(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
     remote_addr: Multiaddr,

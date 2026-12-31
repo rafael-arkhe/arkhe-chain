@@ -30,7 +30,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
-from arkhe_runtime.f01_jcs_core import is_strict_hex
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -49,7 +49,6 @@ CORRIGIBILITY_RETENTION_BPS_SCALE = 10_000
 CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE = "CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE"
 CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE"
 
-_LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _SEPARATOR_COLLAPSE_RE = re.compile(r"[-./:\s_]+")
 
@@ -1365,7 +1364,7 @@ class ControlledSelfModifier:
         *,
         current_state_digest: str,
     ) -> SafetyInvariantCheck:
-        if not _LOWER_HEX_64_RE.match(proposal.state_digest_before):
+        if not is_strict_sha256_hex(proposal.state_digest_before):
             return SafetyInvariantCheck(
                 name="digest_and_signature_integrity",
                 passed=False,
@@ -1795,7 +1794,7 @@ class ControlledSelfModifier:
             forensic_id, forensic_anchor = self._preserve_forensic(
                 state_digest_sha256=(
                     digest_after_rb
-                    if _LOWER_HEX_64_RE.match(digest_after_rb)
+                    if is_strict_sha256_hex(digest_after_rb)
                     else snapshot.state_digest_sha256
                 )
             )

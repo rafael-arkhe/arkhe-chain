@@ -45,6 +45,11 @@ repos:
         entry: python3 scripts/check_architecture.py
         language: system
         pass_filenames: false
+      - id: check-boundaries
+        name: Verificador de fronteiras cognitivas e allowlist de dependências
+        entry: python3 scripts/check_boundaries.py
+        language: system
+        pass_filenames: false
       - id: check-adr-epistemic
         name: Verificador de completude epistêmica de ADRs
         entry: python3 scripts/check_adr_epistemic.py
@@ -181,6 +186,12 @@ repos:
         entry: python3 scripts/check_l2_manifest_audit.py
         language: system
         files: '^(schemas/l2-model-manifest\.v1\.schema\.json|models/l2-manifests/.*\.json|scripts/check_l2_manifest_audit\.py)$'
+        pass_filenames: false
+      - id: check-boundaries
+        name: Verificador de fronteiras cognitivas e allowlist de dependências (Cargo.lock)
+        entry: python3 scripts/check_boundaries.py
+        language: system
+        files: '^(Cargo\.toml|Cargo\.lock|cognition/|config/cognition-dependencies\.json|scripts/check_boundaries\.py|scripts/cognition_dependencies\.py)'
         pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR

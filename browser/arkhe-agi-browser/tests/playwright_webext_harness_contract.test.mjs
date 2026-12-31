@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { EXTENSION_ONLY_LIMITS as TRUST_LAYER_EXTENSION_ONLY_LIMITS } from "../trust_layer.mjs";
 import {
@@ -1240,8 +1241,9 @@ test("buildAcceptanceCriteriaResults mantém AB-AC16 em NOT_TESTED quando WebCry
 
 test("AB-AC16 fail-closed rejeita downgrade ECDSA-P256-SHA256 e exige Ed25519", () => {
   assert.equal(
-    HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
-    "FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
+    "UNSUPPORTED_WEBCRYPTO_ALGORITHM" in HARNESS_REJECTION_CODES,
+    false,
+    "Constante morta UNSUPPORTED_WEBCRYPTO_ALGORITHM não deve existir em HARNESS_REJECTION_CODES",
   );
 
   const validAc16 = buildSampleAbAc16Evidence();
@@ -1385,4 +1387,71 @@ test("INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br não afirma validação ant
   } finally {
     rmSync(buildDir, { recursive: true, force: true });
   }
+});
+
+test("especificação §11 e §11.2 reflete montagem Firefox via RDP, AB-AC16, AB-AC17 e ausência de UNSUPPORTED_WEBCRYPTO_ALGORITHM", () => {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const specPath = path.resolve(
+    thisDir,
+    "../../../specs/arkhe-agi-browser/ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
+  );
+  const specContent = readFileSync(specPath, "utf8");
+
+  const section11Start = specContent.indexOf("## 11.");
+  assert.notEqual(
+    section11Start,
+    -1,
+    "Seção §11 ausente em ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
+  );
+  const section11 = specContent.slice(section11Start);
+
+  // §11 deve documentar montagem temporária da extensão Firefox via DevTools RDP e fallback fail-closed
+  assert.match(section11, /DevTools RDP/);
+  assert.match(section11, /installTemporaryAddon/);
+  assert.match(section11, /firefox_rdp_installTemporaryAddon/);
+  assert.match(section11, /extension_loaded:\s*false/);
+  assert.match(section11, /extension_runtime_id:\s*null/);
+
+  // §11.2 deve listar integralmente os 25 identificadores AB-AC01..AB-AC25 do catálogo canônico
+  const section112Start = section11.indexOf("### 11.2");
+  assert.notEqual(
+    section112Start,
+    -1,
+    "Subseção §11.2 ausente em ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
+  );
+  const section112 = section11.slice(section112Start);
+  const tableLines = section112.split(/\r?\n/);
+
+  for (const criterionId of ACCEPTANCE_CRITERIA_IDS) {
+    const row = tableLines.find((line) =>
+      line.startsWith(`| \`${criterionId}\` |`),
+    );
+    assert.ok(row, `Linha da tabela §11.2 ausente para ${criterionId}`);
+  }
+
+  // AB-AC16 não pode declarar estado obsoleto "NOT_TESTED no harness atual; coberto apenas em Node puro"
+  const abAc16Row = tableLines.find((line) => line.startsWith("| `AB-AC16` |"));
+  assert.ok(abAc16Row);
+  assert.doesNotMatch(abAc16Row, /NOT_TESTED no harness atual/i);
+  assert.doesNotMatch(abAc16Row, /coberto apenas em Node puro/i);
+  assert.match(abAc16Row, /TLV-27/);
+  assert.match(abAc16Row, /Ed25519/);
+  assert.match(abAc16Row, /ABSC_REPLAY_DETECTED/);
+  assert.match(abAc16Row, /FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA/);
+
+  // AB-AC17 não pode declarar estado obsoleto "(`NOT_TESTED`)" incondicional
+  const abAc17Row = tableLines.find((line) => line.startsWith("| `AB-AC17` |"));
+  assert.ok(abAc17Row);
+  assert.doesNotMatch(abAc17Row, /\(`NOT_TESTED`\)/);
+  assert.match(abAc17Row, /Service Worker MV3/);
+  assert.match(abAc17Row, /IndexedDB/);
+  assert.match(abAc17Row, /UNCONFIRMED/);
+  assert.match(abAc17Row, /ABSC_BLIND_RETRY_FORBIDDEN/);
+
+  // Constante morta removida não pode ser referenciada na §11
+  assert.equal(
+    section11.includes("UNSUPPORTED_WEBCRYPTO_ALGORITHM"),
+    false,
+    "§11 não deve referenciar a constante morta UNSUPPORTED_WEBCRYPTO_ALGORITHM",
+  );
 });
