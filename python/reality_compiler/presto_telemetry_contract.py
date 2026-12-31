@@ -35,6 +35,7 @@ PRESTO_CONTRACT_VERSION = "presto-telemetry-contract.v1"
 EXPECTED_SDLC_PHASE_COUNT = 8
 EXPECTED_PRESTO_METRIC_COUNT = 164
 DORA_REPORT_SCHEMA_VERSION = "dora-report.v1"
+PRESTO_MAPPING_SCHEMA_VERSION = "presto-sdlc-mapping.v1"
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +118,21 @@ PROXY_DATASET_DEFAULT_ORIGIN: Mapping[ProxyDatasetKind, DataOrigin] = MappingPro
     }
 )
 
+# Tabela explícita de tradução incremental entre `PrestoSdlcPhase` (`rafael-arkhe/arkhe`)
+# e `SdlcPhase` canônico do Reality Compiler (`rafael-arkhe/arkhe-chain`).
+ARKHE_TO_RC_PHASE_ALIAS: Mapping[str, SdlcPhase] = MappingProxyType(
+    {
+        "requirements": SdlcPhase.PLANNING,
+        "design": SdlcPhase.DESIGN,
+        "implementation": SdlcPhase.IMPLEMENTATION,
+        "build": SdlcPhase.BUILD_CI,
+        "testing": SdlcPhase.TESTING_QA,
+        "release": SdlcPhase.RELEASE_DEPLOYMENT,
+        "deployment": SdlcPhase.RELEASE_DEPLOYMENT,
+        "operations": SdlcPhase.OPERATIONS_MAINTENANCE,
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Estruturas de dados imutáveis (dataclass(frozen=True))
@@ -176,6 +192,32 @@ class DoraProjectedMetric:
 
 
 @dataclass(frozen=True)
+class TranslatedPrestoPhaseEntry:
+    """Entrada traduzida de fase SDLC (`PrestoSdlcPhase` do `arkhe` -> `SdlcPhase` canônico)."""
+
+    arkhe_phase: str
+    rc_phase: SdlcPhase
+    catalog_metric_count: int
+    mapped_dora_metrics: tuple[str, ...]
+    coverage_status: str
+    proxy_adapter: str | None
+    production_uptime_claim_allowed: bool
+
+
+@dataclass(frozen=True)
+class TranslatedPrestoPhaseMapping:
+    """Resumo imutável e validado do bloco opcional `sdlc_presto_phase_mapping` traduzido."""
+
+    schema_version: str
+    taxonomy_total_metrics: int
+    taxonomy_phases_count: int
+    evidence_origin: str
+    active_proxy_adapters: tuple[str, ...]
+    phases: tuple[TranslatedPrestoPhaseEntry, ...]
+    dora_metric_rc_phases: Mapping[str, SdlcPhase]
+
+
+@dataclass(frozen=True)
 class DoraV1BridgeProjection:
     """Resultado imutável da ponte somente leitura de `dora-report.v1` para a taxonomia PRESTO."""
 
@@ -184,6 +226,7 @@ class DoraV1BridgeProjection:
     repositories_count: int
     projected_metrics: tuple[DoraProjectedMetric, ...]
     source_digest_sha256: str
+    translated_presto_mapping: TranslatedPrestoPhaseMapping | None = None
 
 
 @runtime_checkable
@@ -2007,6 +2050,73 @@ _GHA_CONCLUSIONS: frozenset[str] = frozenset(
 _DORA_REPORT_ROOT_KEYS: frozenset[str] = frozenset(
     {"schema_version", "generated_at", "windows_days", "repositories", "summary"}
 )
+_DORA_REPORT_ROOT_OPTIONAL_KEYS: frozenset[str] = frozenset({"sdlc_presto_phase_mapping"})
+_DORA_REPORT_ROOT_ALLOWED_KEYS: frozenset[str] = (
+    _DORA_REPORT_ROOT_KEYS | _DORA_REPORT_ROOT_OPTIONAL_KEYS
+)
+_ARKHE_PRESTO_MAPPING_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "taxonomy_total_metrics",
+        "taxonomy_phases_count",
+        "registered_proxy_adapters",
+        "active_proxy_adapters",
+        "evidence_origin",
+        "epistemic_guard",
+        "phases",
+        "dora_metric_bindings",
+    }
+)
+_ARKHE_PRESTO_GUARD_KEYS: frozenset[str] = frozenset(
+    {
+        "anti_overclaim_enforced",
+        "production_uptime_supported",
+        "production_uptime_claim_status",
+        "scope_boundary",
+        "reality_compiler_invariants",
+        "forbids_origins_for_production_uptime",
+    }
+)
+_ARKHE_PRESTO_PHASE_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "phase",
+        "catalog_metric_count",
+        "mapped_dora_metrics",
+        "coverage_status",
+        "proxy_adapter",
+        "production_uptime_claim_allowed",
+    }
+)
+_ARKHE_PRESTO_BINDING_KEYS: frozenset[str] = frozenset(
+    {
+        "dora_metric",
+        "presto_phase",
+        "proxy_adapter",
+        "evidence_origin",
+        "is_proxy",
+        "allows_production_uptime_claim",
+        "repositories_observed",
+        "windows_observed",
+    }
+)
+_ARKHE_CANONICAL_PROXY_ADAPTERS: tuple[str, ...] = (
+    "GHALogs",
+    "Perfherder",
+    "SQuaD",
+    "TravisTorrent",
+)
+_ARKHE_VALID_EVIDENCE_ORIGINS: frozenset[str] = frozenset(
+    {"github_proxy", "external_proxy", "fixture", "synthetic", "production_telemetry"}
+)
+_ARKHE_FORBIDDEN_PRODUCTION_ORIGINS: tuple[str, ...] = (
+    "external_proxy",
+    "fixture",
+    "github_proxy",
+    "synthetic",
+)
+_ARKHE_VALID_UPTIME_CLAIM_STATUSES: frozenset[str] = frozenset(
+    {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
+)
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
     {"data_origin", "metric_ids"}
@@ -2374,13 +2484,25 @@ def project_dora_v1_report_readonly(
     )
 
 
+def translate_arkhe_phase_to_rc(arkhe_phase: str) -> SdlcPhase:
+    """Traduz uma fase `PrestoSdlcPhase` (`arkhe`) para `SdlcPhase` canônico (fail-closed)."""
+    if not isinstance(arkhe_phase, str) or arkhe_phase not in ARKHE_TO_RC_PHASE_ALIAS:
+        raise PrestoSchemaValidationError(
+            f"Fase SDLC desconhecida em ARKHE_TO_RC_PHASE_ALIAS: {arkhe_phase!r}; "
+            f"esperado um de {sorted(ARKHE_TO_RC_PHASE_ALIAS)}."
+        )
+    return ARKHE_TO_RC_PHASE_ALIAS[arkhe_phase]
+
+
 __all__ = [
+    "ARKHE_TO_RC_PHASE_ALIAS",
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
     "EXPECTED_PRESTO_METRIC_COUNT",
     "EXPECTED_SDLC_PHASE_COUNT",
     "NON_PRODUCTION_CAUSAL_DATASETS",
     "PRESTO_CONTRACT_VERSION",
+    "PRESTO_MAPPING_SCHEMA_VERSION",
     "PRESTO_METRICS_BY_ID",
     "PRESTO_METRIC_CATALOG",
     "PROXY_ADAPTERS",
@@ -2400,11 +2522,14 @@ __all__ = [
     "ProxyEvidenceRecord",
     "SQuaDAdapter",
     "SdlcPhase",
+    "TranslatedPrestoPhaseEntry",
+    "TranslatedPrestoPhaseMapping",
     "TravisTorrentAdapter",
     "enforce_presto_claim_boundary",
     "get_metrics_by_phase",
     "get_presto_metric_spec",
     "project_dora_v1_report_readonly",
+    "translate_arkhe_phase_to_rc",
     "validate_presto_taxonomy_catalog",
     "validate_proxy_record",
     "validate_report_epistemic_claims",
