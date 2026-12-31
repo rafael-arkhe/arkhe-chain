@@ -1511,6 +1511,37 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
             adr_path.write_text("# ADR-033\n", encoding="utf-8")
             self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
 
+    def test_rejects_all_nine_excluded_languages_without_formal_adr(self) -> None:
+        samples = (
+            ("pkg/model.jl", "Julia"),
+            ("pkg/stats.R", "R"),
+            ("pkg/report.rmd", "R"),
+            ("pkg/Service.java", "Java"),
+            ("pkg/Extra.kt", "Kotlin"),
+            ("pkg/Proof.hs", "Haskell"),
+            ("pkg/Lit.lhs", "Haskell"),
+            ("pkg/worker.erl", "Erlang"),
+            ("pkg/header.hrl", "Erlang"),
+            ("pkg/app.ex", "Elixir"),
+            ("pkg/mix.exs", "Elixir"),
+            ("pkg/core.ml", "OCaml"),
+            ("pkg/core.mli", "OCaml"),
+            ("pkg/Job.scala", "Scala"),
+            ("pkg/build.sc", "Scala"),
+        )
+        for rel_path, expected_lang in samples:
+            with self.subTest(rel_path=rel_path, language=expected_lang):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    target = root / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("// excluded language probe\n", encoding="utf-8")
+                    errors = cfl.validate_lang_inventory_and_lockfiles(root)
+                    self.assertTrue(
+                        any(expected_lang in e and rel_path in e for e in errors),
+                        msg=f"Esperada rejeição fail-closed para {expected_lang} ({rel_path}): {errors}",
+                    )
+
     def test_rejects_missing_go_sum_and_unhashed_python_requirements(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
