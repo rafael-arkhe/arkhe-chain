@@ -4146,6 +4146,97 @@ def test_drift_envelope_blocks_presto_production_uptime_overclaim_and_missing_st
     assert "FAIL_CLOSED:" in proc_tampered.stderr
 
 
+_INVALID_HTTP_TRACKING_URLS: tuple[str, ...] = (
+    "http://user:pass@mlflow.local",
+    "https://@mlflow.local",
+    "https://mlflow.local\r\nX-Injected: 1",
+    "http://mlflow.local:99999",
+    "https://mlflow.local:",
+    "http://mlflow.local/api?x=1#frag",
+    "http://",
+    "https://",
+)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_mlflow_http_tracker_rejects_malformed_http_urls(bad_url: str) -> None:
+    """Teste consumidor fail-closed: MlflowHttpTracker rejeita URLs HTTP(S) malformadas."""
+    with pytest.raises(MlopsConfigError):
+        MlflowHttpTracker(tracking_uri=bad_url)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_load_dvc_remote_config_rejects_malformed_endpoint_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: load_dvc_remote_config rejeita endpointurl malformado."""
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_endpoint_value = bad_url.replace("\n", "\n        ")
+    bad_cfg = tmp_path / "config"
+    bad_cfg.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        "    url = s3://arkhe-mlops/dvc\n"
+        f"    endpointurl = {ini_endpoint_value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(bad_cfg)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_validate_http_url_syntax_rejects_malformed_urls(bad_url: str) -> None:
+    """Validador SSOT sem DNS rejeita sintaxe inválida com HttpEgressError."""
+    from arkhe_runtime.http_egress import HttpEgressError, validate_http_url_syntax
+
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax(bad_url)
+
+
+def test_validate_http_url_syntax_accepts_valid_urls_and_respects_flags() -> None:
+    """Validador SSOT sem DNS aceita URLs válidas e respeita allow_query/allow_fragment."""
+    from arkhe_runtime.http_egress import HttpEgressError, validate_http_url_syntax
+
+    assert validate_http_url_syntax("http://127.0.0.1:5000") == "http://127.0.0.1:5000"
+    assert validate_http_url_syntax("https://mlflow.local/api") == "https://mlflow.local/api"
+    assert validate_http_url_syntax("http://[::1]:9000/v1") == "http://[::1]:9000/v1"
+    assert (
+        validate_http_url_syntax("http://mlflow.local/api?x=1", allow_query=True)
+        == "http://mlflow.local/api?x=1"
+    )
+    assert (
+        validate_http_url_syntax(
+            "http://mlflow.local/api?x=1#frag",
+            allow_query=True,
+            allow_fragment=True,
+        )
+        == "http://mlflow.local/api?x=1#frag"
+    )
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax("http://mlflow.local:0")
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax("http://[::1]:")
+
+
+def test_mlflow_or_local_tracker_log_to_mlflow_fails_closed_under_optimize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor fail-closed: _log_to_mlflow não depende de assert (ativo sob python -O)."""
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    tracker = MlflowOrLocalTracker(tmp_path / "ledger.jsonl")
+
+    with pytest.raises(MlopsTrackingError, match="FAIL_CLOSED"):
+        tracker._log_to_mlflow({}, _hex64("a"))
+
+    tracker._mlflow = _StubMlflowModule()
+    tracker._tracking_uri = None
+    with pytest.raises(MlopsTrackingError, match="FAIL_CLOSED"):
+        tracker._log_to_mlflow({}, _hex64("a"))
+
+
 _INVALID_HTTP_URL_VECTORS: tuple[tuple[str, str], ...] = (
     ("userinfo_user_only", "http://alice@127.0.0.1:5000"),
     ("userinfo_user_and_pass", "https://alice:secret@mlflow.example.com:8443"),

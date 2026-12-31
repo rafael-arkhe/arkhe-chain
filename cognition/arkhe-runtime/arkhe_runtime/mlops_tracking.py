@@ -37,7 +37,12 @@ from typing import Any, Protocol, runtime_checkable
 from arkhe_runtime.aaca_algorithm_card import EpistemicState
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.f01_jcs_core import is_strict_hex
-from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
+from arkhe_runtime.http_egress import (
+    HttpEgressError,
+    fetch_bounded_bytes,
+    read_bounded_bytes,
+    validate_http_url_syntax,
+)
 from arkhe_runtime.model_artifact_manifest import (
     HarnessArtifactBlock,
     ModelArtifactManifest,
@@ -1765,12 +1770,12 @@ class MlflowOrLocalTracker:
     def _log_to_mlflow(self, canonical_record: Mapping[str, Any], record_digest: str) -> None:
         if self._mlflow is None:
             raise MlopsTrackingError(
-                "Módulo 'mlflow' não inicializado para envio de registro.",
+                "FAIL_CLOSED: cliente MLflow não inicializado para _log_to_mlflow.",
                 reason="mlflow_unavailable",
             )
         if self._tracking_uri is None:
             raise MlopsTrackingError(
-                "MLFLOW_TRACKING_URI não definido para envio de registro ao MLflow.",
+                "FAIL_CLOSED: MLFLOW_TRACKING_URI não definido para _log_to_mlflow.",
                 reason="mlflow_tracking_uri_missing",
             )
         self._mlflow.set_tracking_uri(self._tracking_uri)
@@ -2020,105 +2025,6 @@ def _validate_hex_digest(value: str, *, length: int, field_name: str) -> str:
     return cleaned
 
 
-_ALLOWED_HTTP_URL_SCHEMES: frozenset[str] = frozenset({"http", "https"})
-
-
-def _validate_http_url_syntax(
-    raw_url: str,
-    *,
-    field_name: str,
-    strip_trailing_slash: bool = False,
-) -> str:
-    """Valida a sintaxe de uma URL HTTP(S) em modo fail-closed via `urllib.parse.urlsplit`.
-
-    Rejeita caracteres de controle (incluindo CRLF e NUL), espaços internos,
-    esquemas fora de `http`/`https`, `userinfo` embutido, host ausente/vazio,
-    porta vazia/não numérica/fora da faixa `1..65535` e componentes `query` ou
-    `fragment` (inclusive `?` ou `#` vazios).
-    """
-    if not isinstance(raw_url, str):
-        raise MlopsConfigError(f"{field_name} deve ser uma string de URL HTTP(S) válida.")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
-        raise MlopsConfigError(
-            f"{field_name} contém caracteres de controle proibidos (ex.: CRLF/NUL); recebido {raw_url!r}."
-        )
-    cleaned = raw_url.strip()
-    if not cleaned:
-        raise MlopsConfigError(f"{field_name} não pode ser vazio; recebido {raw_url!r}.")
-    if any(ch.isspace() for ch in cleaned):
-        raise MlopsConfigError(
-            f"{field_name} não pode conter espaços em branco internos; recebido {raw_url!r}."
-        )
-    if "?" in cleaned or "#" in cleaned:
-        raise MlopsConfigError(
-            f"{field_name} não pode conter query ou fragment na URL base; recebido {raw_url!r}."
-        )
-
-    try:
-        parsed = urllib.parse.urlsplit(cleaned)
-    except ValueError as exc:
-        raise MlopsConfigError(
-            f"{field_name} possui sintaxe de URL inválida ({exc}); recebido {raw_url!r}."
-        ) from exc
-
-    if parsed.scheme.lower() not in _ALLOWED_HTTP_URL_SCHEMES:
-        raise MlopsConfigError(f"{field_name} deve usar esquema HTTP(S); recebido {raw_url!r}.")
-    if parsed.query or parsed.fragment:
-        raise MlopsConfigError(
-            f"{field_name} não pode conter query ou fragment na URL base; recebido {raw_url!r}."
-        )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise MlopsConfigError(
-            f"{field_name} não pode conter credenciais/userinfo embutidos; recebido {raw_url!r}."
-        )
-    if not parsed.netloc or not parsed.hostname:
-        raise MlopsConfigError(
-            f"{field_name} deve definir um host HTTP(S) não vazio; recebido {raw_url!r}."
-        )
-
-    hostport = parsed.netloc
-    if hostport.startswith("["):
-        bracket_end = hostport.find("]")
-        if bracket_end < 0:
-            raise MlopsConfigError(
-                f"{field_name} possui literal IPv6 malformado; recebido {raw_url!r}."
-            )
-        port_part = hostport[bracket_end + 1 :]
-        if port_part:
-            if not port_part.startswith(":"):
-                raise MlopsConfigError(
-                    f"{field_name} possui sufixo de autoridade inválido; recebido {raw_url!r}."
-                )
-            port_str = port_part[1:]
-            if not port_str or not (port_str.isascii() and port_str.isdigit()):
-                raise MlopsConfigError(
-                    f"{field_name} possui porta inválida ou vazia; recebido {raw_url!r}."
-                )
-    elif ":" in hostport:
-        if hostport.count(":") > 1:
-            raise MlopsConfigError(
-                f"{field_name} possui autoridade/porta malformada; recebido {raw_url!r}."
-            )
-        _, _, port_str = hostport.partition(":")
-        if not port_str or not (port_str.isascii() and port_str.isdigit()):
-            raise MlopsConfigError(
-                f"{field_name} possui porta inválida ou vazia; recebido {raw_url!r}."
-            )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise MlopsConfigError(
-            f"{field_name} possui porta fora da faixa 1..65535 ({exc}); recebido {raw_url!r}."
-        ) from exc
-    if port is not None and not (1 <= port <= 65535):
-        raise MlopsConfigError(
-            f"{field_name} possui porta fora da faixa 1..65535 ({port}); recebido {raw_url!r}."
-        )
-
-    return cleaned.rstrip("/") if strip_trailing_slash else cleaned
-
-
 @dataclass(frozen=True)
 class DvcRemoteConfig:
     """Configuração validada de remote S3/MinIO lida de `.dvc/config`."""
@@ -2185,10 +2091,13 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
         raise MlopsConfigError(
             f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
         )
-    endpoint_url = _validate_http_url_syntax(
-        raw_endpoint_url,
-        field_name=f"Remote DVC '{remote_name}' ('endpointurl')",
-    )
+    try:
+        endpoint_url = validate_http_url_syntax(raw_endpoint_url)
+    except HttpEgressError as exc:
+        raise MlopsConfigError(
+            f"Remote DVC '{remote_name}' deve definir 'endpointurl' HTTP(S) válido; "
+            f"recebido {raw_endpoint_url!r}: {exc}"
+        ) from exc
 
     return DvcRemoteConfig(
         remote_name=remote_name,
@@ -2390,11 +2299,13 @@ class MlflowHttpTracker:
             if tracking_uri is not None
             else os.environ.get("MLFLOW_TRACKING_URI", DEFAULT_MLFLOW_TRACKING_URI)
         )
-        self.tracking_uri = _validate_http_url_syntax(
-            raw_uri,
-            field_name="MLFLOW_TRACKING_URI",
-            strip_trailing_slash=True,
-        )
+        try:
+            validated_uri = validate_http_url_syntax(raw_uri)
+        except HttpEgressError as exc:
+            raise MlopsConfigError(
+                f"MLFLOW_TRACKING_URI deve ser uma URL HTTP(S) válida; recebido {raw_uri!r}: {exc}"
+            ) from exc
+        self.tracking_uri = validated_uri.rstrip("/")
         self.timeout_seconds = float(timeout_seconds)
 
     def _request_json(

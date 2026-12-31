@@ -172,6 +172,84 @@ def _resolve_host_ips(
     return deduped
 
 
+def validate_http_url_syntax(
+    url: str,
+    *,
+    allow_query: bool = False,
+    allow_fragment: bool = False,
+) -> str:
+    """Valida a sintaxe de uma URL HTTP(S) sem resolução DNS em modo fail-closed.
+
+    Rejeita:
+    - URLs não string ou vazias;
+    - caracteres de controle (`\\r`, `\\n`, `\\x00`, etc.) e espaços em branco;
+    - esquemas fora de `http`/`https`;
+    - `userinfo` ou `@` na autoridade (`user:pass@host`, `@host`);
+    - hostname vazio (`http://`, `https://`);
+    - porta ausente após `:` (`https://host:`), não numérica ou fora de `1..65535`;
+    - query string (`?`) quando `allow_query=False` e fragmento (`#`) quando `allow_fragment=False`.
+    """
+    if not isinstance(url, str) or not url:
+        raise HttpEgressError("FAIL_CLOSED: URL HTTP(S) ausente ou vazia")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url):
+        raise HttpEgressError(
+            "FAIL_CLOSED: URL HTTP(S) contém caracteres de controle ou espaços em branco"
+        )
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise HttpEgressError(f"FAIL_CLOSED: URL HTTP(S) malformada: {exc}") from exc
+
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: esquema de URL não permitido para egress HTTP: {parsed.scheme!r}"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise HttpEgressError("FAIL_CLOSED: credenciais embutidas na URL são proibidas")
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise HttpEgressError("FAIL_CLOSED: URL HTTP(S) sem hostname válido")
+
+    host_port = parsed.netloc
+    if host_port.startswith("["):
+        _, sep, remainder = host_port.partition("]")
+        if not sep:
+            raise HttpEgressError("FAIL_CLOSED: host IPv6 malformado na URL HTTP(S)")
+        if remainder and not remainder.startswith(":"):
+            raise HttpEgressError("FAIL_CLOSED: autoridade malformada na URL HTTP(S)")
+        port_part: str | None = remainder[1:] if remainder.startswith(":") else None
+    elif ":" in host_port:
+        _, _, port_part = host_port.partition(":")
+    else:
+        port_part = None
+
+    if port_part is not None and (
+        not port_part or not port_part.isascii() or not port_part.isdigit()
+    ):
+        raise HttpEgressError(f"FAIL_CLOSED: porta inválida na URL HTTP(S): {port_part!r}")
+
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise HttpEgressError(f"FAIL_CLOSED: porta inválida na URL HTTP(S): {exc}") from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise HttpEgressError(
+            f"FAIL_CLOSED: porta fora do intervalo permitido (1..65535): {parsed_port}"
+        )
+
+    before_frag, has_frag, _ = url.partition("#")
+    _, has_query, _ = before_frag.partition("?")
+    if not allow_query and (parsed.query or has_query):
+        raise HttpEgressError("FAIL_CLOSED: query string não permitida na URL HTTP(S)")
+    if not allow_fragment and (parsed.fragment or has_frag):
+        raise HttpEgressError("FAIL_CLOSED: fragmento (#) não permitido na URL HTTP(S)")
+
+    return url
+
+
 def validate_egress_url(
     url: str,
     *,
@@ -196,29 +274,13 @@ def validate_egress_url(
     - `http://` fora de loopback (ou qualquer loopback quando
       `allow_loopback_http=False`).
     """
-    if not isinstance(url, str) or not url.strip():
-        raise HttpEgressError("FAIL_CLOSED: URL de egress ausente ou vazia")
-    if any(ch in url for ch in ("\r", "\n", "\x00")):
-        raise HttpEgressError("FAIL_CLOSED: URL de egress contém caracteres de controle")
-
-    parsed = urllib.parse.urlsplit(url)
+    validated_url = validate_http_url_syntax(url, allow_query=True, allow_fragment=False)
+    parsed = urllib.parse.urlsplit(validated_url)
     scheme = parsed.scheme.lower()
-    if scheme not in _ALLOWED_SCHEMES:
-        raise HttpEgressError(
-            f"FAIL_CLOSED: esquema de URL não permitido para egress HTTP: {parsed.scheme!r}"
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise HttpEgressError("FAIL_CLOSED: credenciais embutidas na URL são proibidas")
-
     raw_host = parsed.hostname
     if not raw_host:
         raise HttpEgressError("FAIL_CLOSED: URL de egress sem hostname válido")
-
-    try:
-        parsed_port = parsed.port
-    except ValueError as exc:
-        raise HttpEgressError(f"FAIL_CLOSED: porta inválida na URL de egress: {exc}") from exc
-    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
 
     host = raw_host.rstrip(".").lower()
     if host in _BLOCKED_METADATA_HOSTS:

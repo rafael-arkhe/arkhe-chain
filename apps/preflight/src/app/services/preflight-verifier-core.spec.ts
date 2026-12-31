@@ -8,7 +8,10 @@ import {
 } from './crypto-utils';
 import {
   computeContentHash,
+  deriveEpistemicTauSnapshot,
   formatJsonError,
+  isHex64,
+  isPlaceholderSha256Hex,
   MAX_LEDGER_JSON_BYTES,
   parseJsonRejectingDuplicates,
   PreflightVerificationCoreParams,
@@ -241,5 +244,102 @@ describe('preflight-verifier-core', () => {
     expect(checkI5Html502?.detail).not.toContain('<h1>');
     expect(report502.checks.find(c => c.id === 'I6')?.result).toBe('NOT_CHECKED');
     expect(report502.checks.find(c => c.id === 'I7')?.result).toBe('NOT_CHECKED');
+  });
+
+  it('rejeita digests SHA-256 placeholders triviais e periódicos em isPlaceholderSha256Hex e isHex64', () => {
+    const placeholders = [
+      '0'.repeat(64),
+      'a'.repeat(64),
+      'f'.repeat(64),
+      'ab'.repeat(32),
+      'deadbeef'.repeat(8),
+      '0123456789abcdef'.repeat(4)
+    ];
+
+    for (const digest of placeholders) {
+      expect(isPlaceholderSha256Hex(digest)).toBe(true);
+      expect(isHex64(digest)).toBe(false);
+    }
+
+    expect(isPlaceholderSha256Hex(`sha256:${'0'.repeat(64)}`)).toBe(true);
+
+    const validDigest = sha256Sync(new Uint8Array([1, 2, 3, 4, 5]));
+    expect(isPlaceholderSha256Hex(validDigest)).toBe(false);
+    expect(isHex64(validDigest)).toBe(true);
+    expect(isPlaceholderSha256Hex(null)).toBe(false);
+    expect(isPlaceholderSha256Hex('short')).toBe(false);
+  });
+
+  it('marca I14 e I8a como FAIL em modo release para digests placeholder e degrada epistemicTau para HOLD (HIPÓTESE)', async () => {
+    const scenario = buildSampleScenarios()[0];
+    const ledgerWithPlaceholders: ArkheLedger = {
+      ...scenario.ledger,
+      script_sha256: '0'.repeat(64),
+      anchor: scenario.ledger.anchor
+        ? {
+            ...scenario.ledger.anchor,
+            mmr_root: 'a'.repeat(64)
+          }
+        : undefined
+    };
+
+    const report = await runPreflightVerificationCore({
+      ledger: ledgerWithPlaceholders,
+      mode: 'release',
+      trustPolicy: ledgerWithPlaceholders.trust_policy,
+      audioABytes: scenario.audioABytes,
+      audioBBytes: scenario.audioBBytes,
+      c2paAVerified: scenario.c2paAVerified,
+      c2paBVerified: scenario.c2paBVerified,
+      online: false
+    });
+
+    const checkI14 = report.checks.find(c => c.id === 'I14');
+    const checkI8a = report.checks.find(c => c.id === 'I8a');
+    expect(checkI14?.result).toBe('FAIL');
+    expect(checkI14?.detail.toLowerCase()).toContain('placeholder');
+    expect(checkI8a?.result).toBe('FAIL');
+    expect(checkI8a?.detail.toLowerCase()).toContain('placeholder');
+    expect(report.overallStatus).not.toBe('PASS');
+    expect(report.overallStatus).toBe('FAIL');
+
+    const tau = deriveEpistemicTauSnapshot({report});
+    expect(tau.state).toBe('HOLD');
+    expect(tau.descriptor.canonicalTauLabel).toBe('HIPÓTESE');
+  });
+
+  it('falha I1a e I1b quando audioASha256/audioBSha256 e target_a/target_b coincidem ambos em digest placeholder', async () => {
+    const scenario = buildSampleScenarios()[0];
+    const zeroDigest = '0'.repeat(64);
+    const ledgerWithPlaceholderAudio: ArkheLedger = {
+      ...scenario.ledger,
+      target_a: {
+        ...scenario.ledger.target_a,
+        sha256: zeroDigest
+      },
+      target_b: {
+        ...scenario.ledger.target_b,
+        sha256: zeroDigest
+      }
+    };
+
+    const report = await runPreflightVerificationCore({
+      ledger: ledgerWithPlaceholderAudio,
+      mode: 'release',
+      trustPolicy: ledgerWithPlaceholderAudio.trust_policy,
+      audioASha256: zeroDigest,
+      audioBSha256: zeroDigest,
+      c2paAVerified: scenario.c2paAVerified,
+      c2paBVerified: scenario.c2paBVerified,
+      online: false
+    });
+
+    const checkI1a = report.checks.find(c => c.id === 'I1a');
+    const checkI1b = report.checks.find(c => c.id === 'I1b');
+    expect(checkI1a?.result).toBe('FAIL');
+    expect(checkI1a?.detail.toLowerCase()).toContain('placeholder');
+    expect(checkI1b?.result).toBe('FAIL');
+    expect(checkI1b?.detail.toLowerCase()).toContain('placeholder');
+    expect(report.overallStatus).toBe('FAIL');
   });
 });
