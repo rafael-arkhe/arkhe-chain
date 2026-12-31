@@ -146,6 +146,35 @@ def resolve_corpus_path(argv: Sequence[str] | None = None) -> str:
     return corpus
 
 
+def validate_serialized_lineage_manifest(
+    manifest_path: str,
+    expected_manifest: C.PipelineLineageManifest | None = None,
+) -> C.PipelineLineageManifest:
+    """Valida roundtrip fail-closed de `lineage_manifest.json` (JSON estrito + anti-placeholder)."""
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except UnicodeDecodeError as exc:
+        raise C.SchemaValidationError(
+            f"UTF-8 inválido em {os.path.basename(manifest_path)}: {exc}"
+        ) from exc
+    parsed_data = C.loads_strict_json(raw)
+    parsed_manifest = C.PipelineLineageManifest.from_dict(parsed_data)
+    roundtrip_sha256 = C._require_sha256(
+        parsed_manifest.manifest_sha256(), "roundtrip_manifest_sha256"
+    )
+    if expected_manifest is not None:
+        expected_sha256 = C._require_sha256(expected_manifest.manifest_sha256(), "manifest_sha256")
+        if (
+            parsed_manifest.to_dict() != expected_manifest.to_dict()
+            or roundtrip_sha256 != expected_sha256
+        ):
+            raise C.SchemaValidationError(
+                "falha na validação roundtrip de lineage_manifest.json: manifesto divergente"
+            )
+    return parsed_manifest
+
+
 def run_pipeline(corpus_path: str, out_dir: str) -> C.PipelineLineageManifest:
     """Executa os 6 estágios do pipeline e grava `out/lineage_manifest.json`."""
     if not os.path.isfile(corpus_path):
@@ -183,9 +212,10 @@ def run_pipeline(corpus_path: str, out_dir: str) -> C.PipelineLineageManifest:
 
     manifest = C.PipelineLineageManifest(stages=tuple(entries))
     manifest_path = os.path.join(out_dir, "lineage_manifest.json")
-    manifest_sha256 = manifest.manifest_sha256()
+    manifest_sha256 = C._require_sha256(manifest.manifest_sha256(), "manifest_sha256")
     with open(manifest_path, "w", encoding="utf-8") as fh:
         fh.write(manifest.to_canonical_json())
+    validate_serialized_lineage_manifest(manifest_path, manifest)
 
     ident = results["attest"]
     print("=" * 66)

@@ -2618,6 +2618,12 @@ class Camada0ConstitutionAnchor:
 CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
 
 
+def _is_strict_constitutional_receipt_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str) and value.startswith("sha256:") and is_strict_sha256_hex(value[7:])
+    )
+
+
 def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
     if phi_c is None:
         return None
@@ -2673,9 +2679,7 @@ class ConstitutionalReceipt:
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
             and is_strict_sha256_hex(self.constitution_sha256)
-            and isinstance(self.receipt_digest, str)
-            and self.receipt_digest.startswith("sha256:")
-            and is_strict_sha256_hex(self.receipt_digest, allow_sha256_prefix=True)
+            and _is_strict_constitutional_receipt_digest(self.receipt_digest)
         )
 
 
@@ -2751,11 +2755,7 @@ def verify_constitutional_receipt_digest(
     constitution_path: Path | None = None,
 ) -> bool:
     """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
-    if (
-        not isinstance(receipt_digest, str)
-        or not receipt_digest.startswith("sha256:")
-        or not is_strict_sha256_hex(receipt_digest, allow_sha256_prefix=True)
-    ):
+    if not _is_strict_constitutional_receipt_digest(receipt_digest):
         return False
     if not is_strict_sha256_hex(constitution_sha256):
         return False

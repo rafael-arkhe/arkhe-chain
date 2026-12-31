@@ -721,7 +721,7 @@ def test_transfer_contract_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> Non
 
 
 def test_transfer_contract_strict_hex_rejects_trailing_newline_and_whitespace() -> None:
-    """Fail-closed: `_require_sha256_hex` e `ExternalTransferAttestation` rejeitam `\\n` e whitespace."""
+    """Fail-closed: `_require_sha256_hex` e `ExternalTransferAttestation` rejeitam `\\n`, whitespace e maiúsculas."""
     import arkhe_runtime.transfer_contract as transfer_mod
 
     assert not hasattr(transfer_mod, "_HEX_64_RE")
@@ -729,7 +729,6 @@ def test_transfer_contract_strict_hex_rejects_trailing_newline_and_whitespace() 
 
     valid_hex = "a" * 64
     assert transfer_mod._require_sha256_hex(valid_hex, "prompt_digest") == valid_hex
-    assert transfer_mod._require_sha256_hex(valid_hex.upper(), "prompt_digest") == valid_hex
 
     for bad_hex in (
         f"{valid_hex}\n",
@@ -739,6 +738,7 @@ def test_transfer_contract_strict_hex_rejects_trailing_newline_and_whitespace() 
         f" {valid_hex}\n",
         f"{valid_hex[:32]} {valid_hex[32:]}",
         f"0x{valid_hex}",
+        valid_hex.upper(),
     ):
         with pytest.raises(TransferContractError) as exc_info:
             transfer_mod._require_sha256_hex(bad_hex, "prompt_digest")
@@ -792,3 +792,79 @@ def test_transfer_contract_strict_hex_rejects_trailing_newline_and_whitespace() 
             verified_by_external_quorum=True,
         )
         assert bad_sig_att.verify_with_registry(valid_hex, registry) is False
+
+
+def test_transfer_contract_rejects_trailing_newline_and_uppercase_hex() -> None:
+    """Fail-closed: validadores hex de transfer_contract rejeitam '\\n' final, whitespace e maiúsculas."""
+    from arkhe_runtime.transfer_contract import _require_sha256_hex
+
+    valid_digest = "a" * 64
+    assert _require_sha256_hex(valid_digest, "base_prompt_digest") == valid_digest
+
+    for bad_digest in (
+        f"{valid_digest}\n",
+        f" {valid_digest}",
+        f"{valid_digest} ",
+        valid_digest.upper(),
+        f"{valid_digest[:32]} {valid_digest[32:]}",
+    ):
+        with pytest.raises(TransferContractError) as exc_info:
+            _require_sha256_hex(bad_digest, "base_prompt_digest")
+        assert exc_info.value.reason == "invalid_base_prompt_digest"
+
+        with pytest.raises(TransferContractError) as exc_lesson:
+            TransferLesson(
+                lesson_id="inv-hex-strict-01",
+                lesson_type=TransferLessonType.INV,
+                source_domain="symbolic_planning",
+                summary="Lição com digest malformado deve ser rejeitada.",
+                content_digest=bad_digest,
+            )
+        assert exc_lesson.value.reason == "invalid_content_digest"
+
+    trusted_priv_hex, trusted_pub_hex = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=(trusted_pub_hex,))
+    valid_attestation = _sign_transfer_attestation(
+        attestation_id="att-hex-strict-01",
+        auditor_org="org-independent-audit",
+        verdict_digest=valid_digest,
+        private_key_hex=trusted_priv_hex,
+        pubkey_hex=trusted_pub_hex,
+    )
+    assert valid_attestation.verify_with_registry(valid_digest, registry) is True
+
+    # Trailing newline e maiúsculas em verdict_digest
+    assert valid_attestation.verify_with_registry(f"{valid_digest}\n", registry) is False
+    assert valid_attestation.verify_with_registry(valid_digest.upper(), registry) is False
+
+    # Trailing newline, whitespace e maiúsculas em auditor_pubkey_hex
+    for bad_pub in (
+        f"{trusted_pub_hex}\n",
+        f" {trusted_pub_hex} ",
+        trusted_pub_hex.upper(),
+    ):
+        bad_pub_attestation = ExternalTransferAttestation(
+            attestation_id=valid_attestation.attestation_id,
+            auditor_org=valid_attestation.auditor_org,
+            auditor_pubkey_hex=bad_pub,
+            signature_hex=valid_attestation.signature_hex,
+            verdict_digest=valid_digest,
+            verified_by_external_quorum=True,
+        )
+        assert bad_pub_attestation.verify_with_registry(valid_digest, registry) is False
+
+    # Trailing newline, whitespace e maiúsculas em signature_hex
+    for bad_sig in (
+        f"{valid_attestation.signature_hex}\n",
+        f" {valid_attestation.signature_hex} ",
+        valid_attestation.signature_hex.upper(),
+    ):
+        bad_sig_attestation = ExternalTransferAttestation(
+            attestation_id=valid_attestation.attestation_id,
+            auditor_org=valid_attestation.auditor_org,
+            auditor_pubkey_hex=trusted_pub_hex,
+            signature_hex=bad_sig,
+            verdict_digest=valid_digest,
+            verified_by_external_quorum=True,
+        )
+        assert bad_sig_attestation.verify_with_registry(valid_digest, registry) is False

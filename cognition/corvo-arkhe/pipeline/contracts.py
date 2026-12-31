@@ -329,10 +329,34 @@ def _require_str_list(data: Mapping[str, Any], field: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def is_placeholder_sha256(value: Any) -> bool:
+    """Indica se `value` é um digest SHA-256 placeholder trivial.
+
+    Reconhece digests hexadecimais de 64 caracteres (com ou sem prefixo
+    `sha256:`) compostos por um único dígito repetido (ex.: `0000...`,
+    `aaaa...`, `ffff...`) ou por padrões periódicos curtos de período divisor
+    de 64 (ex.: `ab` * 32, `abcd` * 16, `deadbeef` * 8, `0123456789abcdef` * 4).
+    """
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip().lower()
+    if candidate.startswith("sha256:"):
+        candidate = candidate[len("sha256:") :]
+    if not _SHA256_RE.fullmatch(candidate):
+        return False
+    if len(set(candidate)) == 1:
+        return True
+    return any(candidate == candidate[:period] * (64 // period) for period in (2, 4, 8, 16))
+
+
 def _require_sha256(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _SHA256_RE.match(value):
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
         raise SchemaValidationError(
             f"campo '{field}' deve ser hash SHA-256 hexadecimal de 64 chars"
+        )
+    if is_placeholder_sha256(value):
+        raise SchemaValidationError(
+            f"campo '{field}' rejeita digest SHA-256 placeholder trivial: {value!r}"
         )
     return value
 

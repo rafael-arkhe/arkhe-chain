@@ -155,6 +155,7 @@ python3 scripts/check_cargo_workspace_ci_coverage.py
 python3 scripts/check_rust_workspaces.py
 python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_architecture.py
+python3 scripts/check_boundaries.py
 python3 scripts/check_adr_epistemic.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py
@@ -174,6 +175,7 @@ python3 scripts/check_release_gates.py --check
 python3 scripts/check_eu_ai_act_gpai.py --check
 python3 scripts/check_nist_ai_rmf_matrix.py
 python3 scripts/check_l2_manifest_audit.py
+python3 scripts/check_boundaries.py
 
 # Build local do wheel PyO3 arkhe-native e execução dos testes do runtime cognitivo e conformidade humanoide
 python3 -m pip install maturin pytest numpy blake3 cryptography
