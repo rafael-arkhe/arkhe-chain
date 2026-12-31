@@ -4144,3 +4144,276 @@ def test_drift_envelope_blocks_presto_production_uptime_overclaim_and_missing_st
     )
     assert proc_tampered.returncode == 1
     assert "FAIL_CLOSED:" in proc_tampered.stderr
+
+
+_INVALID_HTTP_TRACKING_URLS: tuple[str, ...] = (
+    "http://user:pass@mlflow.local",
+    "https://@mlflow.local",
+    "https://mlflow.local\r\nX-Injected: 1",
+    "http://mlflow.local:99999",
+    "https://mlflow.local:",
+    "http://mlflow.local/api?x=1#frag",
+    "http://",
+    "https://",
+)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_mlflow_http_tracker_rejects_malformed_http_urls(bad_url: str) -> None:
+    """Teste consumidor fail-closed: MlflowHttpTracker rejeita URLs HTTP(S) malformadas."""
+    with pytest.raises(MlopsConfigError):
+        MlflowHttpTracker(tracking_uri=bad_url)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_load_dvc_remote_config_rejects_malformed_endpoint_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: load_dvc_remote_config rejeita endpointurl malformado."""
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_endpoint_value = bad_url.replace("\n", "\n        ")
+    bad_cfg = tmp_path / "config"
+    bad_cfg.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        "    url = s3://arkhe-mlops/dvc\n"
+        f"    endpointurl = {ini_endpoint_value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(bad_cfg)
+
+
+@pytest.mark.parametrize("bad_url", _INVALID_HTTP_TRACKING_URLS)
+def test_validate_http_url_syntax_rejects_malformed_urls(bad_url: str) -> None:
+    """Validador SSOT sem DNS rejeita sintaxe inválida com HttpEgressError."""
+    from arkhe_runtime.http_egress import HttpEgressError, validate_http_url_syntax
+
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax(bad_url)
+
+
+def test_validate_http_url_syntax_accepts_valid_urls_and_respects_flags() -> None:
+    """Validador SSOT sem DNS aceita URLs válidas e respeita allow_query/allow_fragment."""
+    from arkhe_runtime.http_egress import HttpEgressError, validate_http_url_syntax
+
+    assert validate_http_url_syntax("http://127.0.0.1:5000") == "http://127.0.0.1:5000"
+    assert validate_http_url_syntax("https://mlflow.local/api") == "https://mlflow.local/api"
+    assert validate_http_url_syntax("http://[::1]:9000/v1") == "http://[::1]:9000/v1"
+    assert (
+        validate_http_url_syntax("http://mlflow.local/api?x=1", allow_query=True)
+        == "http://mlflow.local/api?x=1"
+    )
+    assert (
+        validate_http_url_syntax(
+            "http://mlflow.local/api?x=1#frag",
+            allow_query=True,
+            allow_fragment=True,
+        )
+        == "http://mlflow.local/api?x=1#frag"
+    )
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax("http://mlflow.local:0")
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_http_url_syntax("http://[::1]:")
+
+
+def test_mlflow_or_local_tracker_log_to_mlflow_fails_closed_under_optimize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor fail-closed: _log_to_mlflow não depende de assert (ativo sob python -O)."""
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    tracker = MlflowOrLocalTracker(tmp_path / "ledger.jsonl")
+
+    with pytest.raises(MlopsTrackingError, match="FAIL_CLOSED"):
+        tracker._log_to_mlflow({}, _hex64("a"))
+
+    tracker._mlflow = _StubMlflowModule()
+    tracker._tracking_uri = None
+    with pytest.raises(MlopsTrackingError, match="FAIL_CLOSED"):
+        tracker._log_to_mlflow({}, _hex64("a"))
+
+
+_INVALID_HTTP_URL_VECTORS: tuple[tuple[str, str], ...] = (
+    ("userinfo_user_only", "http://alice@127.0.0.1:5000"),
+    ("userinfo_user_and_pass", "https://alice:secret@mlflow.example.com:8443"),
+    ("userinfo_empty_at", "http://@127.0.0.1:5000"),
+    ("crlf_header_injection", "http://127.0.0.1:5000\r\nX-Injected: 1"),
+    ("crlf_trailing", "http://127.0.0.1:5000\r\n"),
+    ("lf_injection", "http://127.0.0.1:5000\nfoo"),
+    ("cr_injection", "http://127.0.0.1:5000\rfoo"),
+    ("nul_byte", "http://127.0.0.1:5000\x00"),
+    ("empty_host_http", "http://"),
+    ("empty_host_https", "https://"),
+    ("empty_host_with_path", "http:///api/2.0"),
+    ("empty_host_with_port", "http://:5000"),
+    ("empty_ipv6_host", "http://[]"),
+    ("port_empty", "http://127.0.0.1:"),
+    ("port_empty_ipv6", "http://[::1]:"),
+    ("port_zero", "http://127.0.0.1:0"),
+    ("port_above_65535", "http://127.0.0.1:65536"),
+    ("port_way_above_65535", "http://127.0.0.1:99999"),
+    ("port_negative", "http://127.0.0.1:-1"),
+    ("port_non_numeric", "http://127.0.0.1:abc"),
+    ("query_param", "http://127.0.0.1:5000?token=abc"),
+    ("query_bare", "http://127.0.0.1:5000?"),
+    ("fragment_value", "http://127.0.0.1:5000#section"),
+    ("fragment_bare", "http://127.0.0.1:5000#"),
+    ("query_and_fragment", "https://mlflow.example.com/api?a=1#frag"),
+    ("disallowed_scheme_ftp", "ftp://127.0.0.1:5000"),
+    ("missing_double_slash", "http:127.0.0.1:5000"),
+    ("internal_whitespace", "http://127.0.0.1:5000 /evil"),
+)
+
+
+@pytest.mark.parametrize(
+    ("vector_name", "bad_url"),
+    _INVALID_HTTP_URL_VECTORS,
+    ids=[name for name, _ in _INVALID_HTTP_URL_VECTORS],
+)
+def test_mlflow_http_tracker_rejects_malformed_url_vectors(
+    vector_name: str,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: rejeita vetores de URL malformada em `MlflowHttpTracker.__init__`."""
+    del vector_name
+    with pytest.raises(MlopsConfigError):
+        MlflowHttpTracker(tracking_uri=bad_url)
+
+
+_DVC_INVALID_ENDPOINT_VECTORS: tuple[tuple[str, str], ...] = tuple(
+    (
+        name,
+        "http://127.0.0.1:9000\n        X-Injected: 1"
+        if name == "crlf_header_injection"
+        else ("http://127.0.0.1:9000\n        foo" if name == "lf_injection" else url),
+    )
+    for name, url in _INVALID_HTTP_URL_VECTORS
+    if name != "crlf_trailing"
+)
+
+
+@pytest.mark.parametrize(
+    ("vector_name", "bad_endpoint"),
+    _DVC_INVALID_ENDPOINT_VECTORS,
+    ids=[name for name, _ in _DVC_INVALID_ENDPOINT_VECTORS],
+)
+def test_load_dvc_remote_config_rejects_malformed_endpointurl_vectors(
+    tmp_path: Path,
+    vector_name: str,
+    bad_endpoint: str,
+) -> None:
+    """Teste consumidor fail-closed: rejeita vetores de URL malformada em `load_dvc_remote_config`."""
+    del vector_name
+    cfg_path = tmp_path / "config"
+    cfg_path.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        "    url = s3://arkhe-mlops/dvc\n"
+        f"    endpointurl = {bad_endpoint}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(cfg_path)
+
+
+def test_mlops_tracking_accepts_valid_http_urls(tmp_path: Path) -> None:
+    """Preserva URLs HTTP(S) válidas (incluindo IPv6 e prefixo de caminho) em ambos os consumidores."""
+    tracker = MlflowHttpTracker(tracking_uri="http://127.0.0.1:5000/")
+    assert tracker.tracking_uri == "http://127.0.0.1:5000"
+
+    ipv6_tracker = MlflowHttpTracker(tracking_uri="http://[::1]:5000/mlflow/")
+    assert ipv6_tracker.tracking_uri == "http://[::1]:5000/mlflow"
+
+    cfg_path = tmp_path / "config"
+    cfg_path.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        "    url = s3://arkhe-mlops/dvc\n"
+        "    endpointurl = https://minio.example.com:9000/s3\n",
+        encoding="utf-8",
+    )
+    dvc_cfg = load_dvc_remote_config(cfg_path)
+    assert dvc_cfg.endpoint_url == "https://minio.example.com:9000/s3"
+
+
+def test_mlflow_or_local_tracker_log_to_mlflow_fails_closed_under_python_o(
+    tmp_path: Path,
+) -> None:
+    """Garante checks explícitos em `_log_to_mlflow` (sem `assert`) mesmo sob `python -O`."""
+    import os
+    import subprocess
+
+    class _RecordingMlflowStub:
+        def __init__(self) -> None:
+            self.called = False
+
+        def set_tracking_uri(self, uri: Any) -> None:
+            del uri
+            self.called = True
+
+    ledger_path = tmp_path / "ledger.jsonl"
+    sample_record = {"experiment_name": "exp-python-o"}
+
+    tracker_no_mlflow = MlflowOrLocalTracker(ledger_path, tracking_uri=None)
+    with pytest.raises(MlopsTrackingError) as exc_mlflow:
+        tracker_no_mlflow._log_to_mlflow(sample_record, _hex64("a"))
+    assert exc_mlflow.value.reason == "mlflow_unavailable"
+
+    stub = _RecordingMlflowStub()
+    tracker_no_uri = MlflowOrLocalTracker(
+        ledger_path,
+        tracking_uri="http://127.0.0.1:5000",
+        mlflow_module=stub,
+    )
+    tracker_no_uri._tracking_uri = None
+    with pytest.raises(MlopsTrackingError) as exc_uri:
+        tracker_no_uri._log_to_mlflow(sample_record, _hex64("b"))
+    assert exc_uri.value.reason == "mlflow_tracking_uri_missing"
+    assert stub.called is False
+
+    runtime_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing_py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_root}{os.pathsep}{existing_py_path}" if existing_py_path else runtime_root
+    )
+    probe_script = (
+        "from pathlib import Path\n"
+        "from arkhe_runtime.mlops_tracking import MlflowOrLocalTracker, MlopsTrackingError\n"
+        "if __debug__:\n"
+        "    raise SystemExit('esperado python -O')\n"
+        "class Stub:\n"
+        "    called = False\n"
+        "    def set_tracking_uri(self, uri): self.called = True\n"
+        f"ledger = Path({str(ledger_path)!r})\n"
+        "t1 = MlflowOrLocalTracker(ledger, tracking_uri=None)\n"
+        "try:\n"
+        "    t1._log_to_mlflow({'experiment_name': 'e'}, 'a' * 64)\n"
+        "    raise SystemExit('expected MlopsTrackingError for missing _mlflow')\n"
+        "except MlopsTrackingError as exc:\n"
+        "    if exc.reason != 'mlflow_unavailable':\n"
+        "        raise SystemExit(f'unexpected reason: {exc.reason}')\n"
+        "stub = Stub()\n"
+        "t2 = MlflowOrLocalTracker(ledger, tracking_uri='http://127.0.0.1:5000', mlflow_module=stub)\n"
+        "t2._tracking_uri = None\n"
+        "try:\n"
+        "    t2._log_to_mlflow({'experiment_name': 'e'}, 'b' * 64)\n"
+        "    raise SystemExit('expected MlopsTrackingError for missing _tracking_uri')\n"
+        "except MlopsTrackingError as exc:\n"
+        "    if exc.reason != 'mlflow_tracking_uri_missing' or stub.called:\n"
+        "        raise SystemExit(f'unexpected state: {exc.reason}, called={stub.called}')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"python -O falhou: stdout={proc.stdout!r} stderr={proc.stderr!r}"

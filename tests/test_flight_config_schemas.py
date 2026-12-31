@@ -19,6 +19,7 @@ import copy
 import json
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -425,6 +426,10 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
             start, end = vec["fc_arm_range"]
             fc_profile["modes"]["arm"]["range_start"] = start
             fc_profile["modes"]["arm"]["range_end"] = end
+        if "fc_additional_mode_range" in vec:
+            start, end = vec["fc_additional_mode_range"]
+            fc_profile["modes"]["additional_modes"][0]["range_start"] = start
+            fc_profile["modes"]["additional_modes"][0]["range_end"] = end
         if "fc_source_format" in vec:
             fc_profile["source_format"] = vec["fc_source_format"]
         if "fc_serial_rx_uarts" in vec:
@@ -441,8 +446,28 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
             "bench_safety": copy.deepcopy(base_bench_safety),
         }
 
-        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
         expected = vec["expected"]
+        if expected == "parse_error":
+            raw_bundle = json.dumps(bundle_payload, ensure_ascii=False)
+            if "raw_json_prefix" in vec:
+                raw_bundle = vec["raw_json_prefix"] + raw_bundle
+            if "raw_json_replace" in vec:
+                old, new = vec["raw_json_replace"]
+                assert old in raw_bundle, f"[{vec_id}] trecho alvo ausente no JSON base: {old!r}"
+                raw_bundle = raw_bundle.replace(old, new, 1)
+            with pytest.raises(normalizer.FlightConfigValidationError) as exc_info:
+                normalizer._parse_strict_json_bundle(raw_bundle)
+            assert "FAIL_CLOSED" in str(exc_info.value), (
+                f"[{vec_id}] erro F0.1 de parsing deve ser fail-closed: {exc_info.value}"
+            )
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert needle in str(exc_info.value), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {exc_info.value}"
+                )
+            continue
+
+        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
         if expected == "valid":
             assert errors == [], f"[{vec_id}] pacote integrado válido rejeitado: {errors}"
         elif expected == "schema_error":
@@ -995,3 +1020,296 @@ def test_manual_json_betaflight_requires_serial_rx_and_dshot() -> None:
     del manual_inav["motor_protocol"]
     del manual_inav["receiver"]["serial_rx_uarts"]
     assert normalizer.validate_profile(manual_inav, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_validate_profile_rejects_float_zero_arm_coupling_and_inverted_range() -> None:
+    """Rejeita float .0 em campos inteiros (FCN-FLOAT-BYPASS-01..04 e defesa em profundidade)."""
+
+    def _make_bundle() -> dict[str, Any]:
+        return {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+            "radio": _valid_radio_profile(),
+            "bench_safety": {
+                "props_removed": True,
+                "smoke_stopper_used": True,
+                "vtx_antenna_connected": True,
+                "failsafe_bench_verified": True,
+            },
+        }
+
+    # Controle: pacote com inteiros estritos segue válido
+    assert normalizer.validate_profile(_make_bundle(), normalizer.BUNDLE_SCHEMA) == []
+
+    # FCN-FLOAT-BYPASS-01: always-armed com float .0 (range_start=900.0, range_end=2100)
+    always_armed_float = _make_bundle()
+    always_armed_float["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    always_armed_float["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    err_01 = normalizer.validate_profile(always_armed_float, normalizer.BUNDLE_SCHEMA)
+    assert err_01, "FCN-FLOAT-BYPASS-01: always-armed com float 900.0 deve ser rejeitado."
+    assert any("range_start" in err for err in err_01)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(always_armed_float, normalizer.BUNDLE_SCHEMA)
+
+    # FCN-FLOAT-BYPASS-02: chave invertida com float .0 (900.0..1300.0)
+    inverted_switch_float = _make_bundle()
+    inverted_switch_float["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    inverted_switch_float["flight_controller"]["modes"]["arm"]["range_end"] = 1300.0
+    err_02 = normalizer.validate_profile(inverted_switch_float, normalizer.BUNDLE_SCHEMA)
+    assert err_02, "FCN-FLOAT-BYPASS-02: chave ARM invertida com float .0 deve ser rejeitada."
+    assert any("range_start" in err or "range_end" in err for err in err_02)
+
+    # FCN-FLOAT-BYPASS-03: posição armada inalcançável com float .0 (1800.0..2100.0, armed_us=1700.0)
+    unreachable_float = _make_bundle()
+    unreachable_float["flight_controller"]["modes"]["arm"]["range_start"] = 1800.0
+    unreachable_float["flight_controller"]["modes"]["arm"]["range_end"] = 2100.0
+    unreachable_float["radio"]["arm_switch"]["armed_us"] = 1700.0
+    err_03 = normalizer.validate_profile(unreachable_float, normalizer.BUNDLE_SCHEMA)
+    assert err_03, (
+        "FCN-FLOAT-BYPASS-03: armed_us=1700.0 fora de [1800.0, 2100.0] deve ser rejeitado."
+    )
+    assert any("armed_us" in err for err in err_03)
+
+    # FCN-FLOAT-BYPASS-04: faixa invertida com float .0 (2000.0..1000.0) em modes.arm e additional_modes
+    inverted_arm_float = _make_bundle()
+    inverted_arm_float["flight_controller"]["modes"]["arm"]["range_start"] = 2000.0
+    inverted_arm_float["flight_controller"]["modes"]["arm"]["range_end"] = 1000.0
+    err_04_fc = normalizer.validate_profile(
+        inverted_arm_float["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_04_fc, "FCN-FLOAT-BYPASS-04: modes.arm [2000.0, 1000.0] deve falhar no perfil FC."
+    err_04_bundle = normalizer.validate_profile(inverted_arm_float, normalizer.BUNDLE_SCHEMA)
+    assert err_04_bundle, "FCN-FLOAT-BYPASS-04: modes.arm [2000.0, 1000.0] deve falhar no bundle."
+
+    inverted_add_float = _make_bundle()
+    inverted_add_float["flight_controller"]["modes"]["additional_modes"][0]["range_start"] = 2000.0
+    inverted_add_float["flight_controller"]["modes"]["additional_modes"][0]["range_end"] = 1000.0
+    err_04_add = normalizer.validate_profile(
+        inverted_add_float["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_04_add, "FCN-FLOAT-BYPASS-04: additional_modes [2000.0, 1000.0] deve ser rejeitado."
+    assert any("additional_modes.0" in err for err in err_04_add)
+
+    # Outros campos inteiros com float .0: serial_rx_uarts, tx_major/rx_major, disarmed_us
+    float_uart = _make_bundle()
+    float_uart["flight_controller"]["receiver"]["serial_rx_uarts"] = [0.0]
+    err_uart = normalizer.validate_profile(
+        float_uart["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_uart, "receiver.serial_rx_uarts=[0.0] deve ser rejeitado como inteiro estrito."
+    assert any("serial_rx_uarts" in err for err in err_uart)
+
+    float_major = _make_bundle()
+    float_major["radio"]["link"]["tx_major"] = 3.0
+    float_major["radio"]["link"]["rx_major"] = 3.0
+    err_major = normalizer.validate_profile(float_major["radio"], normalizer.RADIO_PROFILE_SCHEMA)
+    assert err_major, "radio.link.tx_major/rx_major como float 3.0 deve ser rejeitado."
+    assert any("tx_major" in err or "rx_major" in err for err in err_major)
+
+    float_disarmed = _make_bundle()
+    float_disarmed["radio"]["arm_switch"]["disarmed_us"] = 1000.0
+    err_disarmed = normalizer.validate_profile(float_disarmed, normalizer.BUNDLE_SCHEMA)
+    assert err_disarmed, "radio.arm_switch.disarmed_us=1000.0 deve ser rejeitado."
+    assert any("disarmed_us" in err for err in err_disarmed)
+
+    # Defesa em profundidade direta nos helpers de invariantes cruzados e acoplamento
+    assert normalizer._validate_crossfield_invariants(inverted_arm_float["flight_controller"])
+    assert normalizer._validate_crossfield_invariants(inverted_add_float["flight_controller"])
+    assert normalizer._validate_bundle_arm_coupling(
+        always_armed_float["flight_controller"], always_armed_float["radio"]
+    )
+    assert normalizer._validate_bundle_arm_coupling(
+        unreachable_float["flight_controller"], unreachable_float["radio"]
+    )
+    assert normalizer._validate_bundle_arm_coupling(
+        float_disarmed["flight_controller"], float_disarmed["radio"]
+    )
+
+
+def test_cli_validate_bundle_rejects_duplicate_keys_and_nfd_strings(tmp_path: Path) -> None:
+    """Impõe disciplina F0.1 em --validate-bundle (FCN-F01-DUPKEYS-05, FCN-F01-NFD-06 e float .0)."""
+    valid_bundle: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    base_json = json.dumps(valid_bundle, indent=2, ensure_ascii=False)
+
+    # Controle: bundle NFC sem chaves duplicadas passa com rc == 0
+    control_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=base_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert control_proc.returncode == 0, control_proc.stderr
+
+    # FCN-F01-DUPKEYS-05: chaves JSON duplicadas contraditórias em bench_safety, failsafe, link e arm_switch
+    duplicate_key_cases = [
+        (
+            "bench_safety",
+            '"props_removed": true',
+            '"props_removed": false, "props_removed": true',
+        ),
+        (
+            "failsafe",
+            '"procedure": "DROP"',
+            '"procedure": "HOLD", "procedure": "DROP"',
+        ),
+        (
+            "link",
+            '"tx_major": 3',
+            '"tx_major": 2, "tx_major": 3',
+        ),
+        (
+            "arm_switch",
+            '"disarmed_us": 1000',
+            '"disarmed_us": 1900, "disarmed_us": 1000',
+        ),
+    ]
+    for label, target, replacement in duplicate_key_cases:
+        assert target in base_json, f"Alvo {target!r} ausente no JSON base para {label}."
+        dup_json = base_json.replace(target, replacement, 1)
+        dup_file = tmp_path / f"dup_{label}.json"
+        dup_file.write_text(dup_json, encoding="utf-8")
+
+        proc = subprocess.run(
+            [sys.executable, str(NORMALIZER_SCRIPT), str(dup_file), "--validate-bundle"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"FCN-F01-DUPKEYS-05 ({label}): chave duplicada contraditória deveria falhar."
+        )
+        assert "FAIL_CLOSED:" in proc.stderr
+        assert "duplicada" in proc.stderr
+        with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+            normalizer._parse_strict_json_bundle(dup_json)
+
+    # Chave duplicada via stdin em modes.arm.range_start
+    dup_arm_json = base_json.replace(
+        '"range_start": 1700',
+        '"range_start": 900,\n        "range_start": 1700',
+        1,
+    )
+    dup_stdin_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=dup_arm_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dup_stdin_proc.returncode != 0, "Chave range_start duplicada deve falhar via stdin."
+    assert "FAIL_CLOSED:" in dup_stdin_proc.stderr
+    assert "duplicada" in dup_stdin_proc.stderr
+
+    # FCN-F01-NFD-06: string fora de Unicode NFC em firmware.board (literal UTF-8 e escape \uXXXX)
+    nfd_board = unicodedata.normalize("NFD", "STM32F405-é")
+    assert not unicodedata.is_normalized("NFC", nfd_board)
+
+    nfd_bundle = copy.deepcopy(valid_bundle)
+    nfd_bundle["flight_controller"]["firmware"]["board"] = nfd_board
+
+    nfd_literal_json = json.dumps(nfd_bundle, indent=2, ensure_ascii=False)
+    nfd_literal_file = tmp_path / "nfd_board_literal.json"
+    nfd_literal_file.write_text(nfd_literal_json, encoding="utf-8")
+
+    proc_nfd_literal = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(nfd_literal_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nfd_literal.returncode != 0, (
+        "FCN-F01-NFD-06: firmware.board em NFD literal deveria falhar."
+    )
+    assert "FAIL_CLOSED:" in proc_nfd_literal.stderr
+    assert "NFC" in proc_nfd_literal.stderr
+
+    # Escape JSON \u0065\u0301 também decodifica para NFD e deve falhar
+    nfd_escaped_json = json.dumps(nfd_bundle, indent=2, ensure_ascii=True)
+    proc_nfd_escaped = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nfd_escaped.returncode != 0, (
+        "FCN-F01-NFD-06: firmware.board em NFD escapado (\\uXXXX) deveria falhar."
+    )
+    assert "FAIL_CLOSED:" in proc_nfd_escaped.stderr
+    assert "NFC" in proc_nfd_escaped.stderr
+
+    # Chave JSON fora de NFC via CLI (escapada) e diretamente no parser F0.1
+    nfd_escaped_key_json = base_json.replace('"board":', '"board_e\\u0301":', 1)
+    nfd_key_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_key_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nfd_key_proc.returncode != 0, "Chave JSON NFD escapada deve falhar fechado."
+    assert "FAIL_CLOSED:" in nfd_key_proc.stderr
+    assert "NFC" in nfd_key_proc.stderr
+
+    nfd_key = unicodedata.normalize("NFD", "chave_é")
+    nfd_key_json = json.dumps({nfd_key: "valor"}, ensure_ascii=False)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer._parse_strict_json_bundle(nfd_key_json)
+
+    # Bypass float .0 via CLI --validate-bundle (always-armed, invertida, inalcançável e faixa invertida)
+    float_bypass_cases: list[tuple[str, dict[str, Any]]] = []
+
+    always_armed_f = copy.deepcopy(valid_bundle)
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    float_bypass_cases.append(("always_armed_float", always_armed_f))
+
+    inverted_switch_f = copy.deepcopy(valid_bundle)
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_end"] = 1300.0
+    float_bypass_cases.append(("inverted_switch_float", inverted_switch_f))
+
+    unreachable_f = copy.deepcopy(valid_bundle)
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_start"] = 1800.0
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100.0
+    unreachable_f["radio"]["arm_switch"]["armed_us"] = 1700.0
+    float_bypass_cases.append(("unreachable_armed_float", unreachable_f))
+
+    inverted_additional_f = copy.deepcopy(valid_bundle)
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_start"] = (
+        2000.0
+    )
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_end"] = 1000.0
+    float_bypass_cases.append(("inverted_additional_mode_float", inverted_additional_f))
+
+    for case_name, payload in float_bypass_cases:
+        proc = subprocess.run(
+            [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+            cwd=ROOT,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"[{case_name}] bypass float .0 deveria falhar na CLI."
+        assert "FAIL_CLOSED:" in proc.stderr, f"[{case_name}] stderr sem FAIL_CLOSED: {proc.stderr}"
+        assert "integer" in proc.stderr, (
+            f"[{case_name}] esperado erro de tipo integer: {proc.stderr}"
+        )

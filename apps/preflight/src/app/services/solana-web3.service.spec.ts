@@ -9,6 +9,9 @@ import {
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
+const VALID_CONTENT_HASH = 'dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986';
+const VALID_MMR_ROOT = '4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a';
+
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); });
 
 describe('Solana: real signatures and no synthetic success', () => {
@@ -38,8 +41,8 @@ describe('Solana: real signatures and no synthetic success', () => {
     });
     await service.generateNewEphemeralWallet();
     expect(service.walletState().balanceSol).toBe(0);
-    commitment = service.computeAnchorCommitment('a'.repeat(64), 'b'.repeat(64)).commitmentBase58;
-    const result = await service.anchorToSolana('a'.repeat(64), 'b'.repeat(64));
+    commitment = service.computeAnchorCommitment(VALID_CONTENT_HASH, VALID_MMR_ROOT).commitmentBase58;
+    const result = await service.anchorToSolana(VALID_CONTENT_HASH, VALID_MMR_ROOT);
     expect(result.slot).toBe(10);
     expect(submitted).toBe(1);
     expect(service.anchorProgress().step).toBe('completed');
@@ -72,7 +75,7 @@ describe('Solana: real signatures and no synthetic success', () => {
       throw new Error('Unexpected RPC call after lost response');
     });
     await service.generateNewEphemeralWallet();
-    await expect(service.anchorToSolana('a'.repeat(64), 'b'.repeat(64))).rejects.toThrow('response lost');
+    await expect(service.anchorToSolana(VALID_CONTENT_HASH, VALID_MMR_ROOT)).rejects.toThrow('response lost');
     expect(submissions).toBe(1);
     expect(service.anchorProgress().step).toBe('error');
     expect(base58Decode(service.anchorProgress().txSignature!).length).toBe(64);
@@ -83,7 +86,19 @@ describe('Solana: real signatures and no synthetic success', () => {
     const validKey = base58Encode(new Uint8Array(32).fill(1));
     const validBlockhash = base58Encode(new Uint8Array(32).fill(2));
 
-    expect(() => service.computeAnchorCommitment('short', 'b'.repeat(64))).toThrow(
+    expect(() => service.computeAnchorCommitment('short', VALID_MMR_ROOT)).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => service.computeAnchorCommitment('0'.repeat(64), VALID_MMR_ROOT)).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => service.computeAnchorCommitment(VALID_CONTENT_HASH, '0'.repeat(64))).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => service.computeAnchorCommitment('a'.repeat(64), 'b'.repeat(64))).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => service.computeAnchorCommitment('A'.repeat(64), 'B'.repeat(64))).toThrow(
       'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
     );
     expect(() => memoMessage(base58Encode(new Uint8Array(16).fill(1)), validBlockhash, 'ok')).toThrow(
