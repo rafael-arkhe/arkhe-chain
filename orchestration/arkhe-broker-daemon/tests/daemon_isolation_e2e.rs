@@ -1553,3 +1553,236 @@ async fn process_once_fails_closed_when_finish_loses_fencing_lease() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn broker_daemon_rejects_external_effect_without_verified_p8_p7_p6_envelope() {
+    use arkhe_runtime_client::agi_protocol::{
+        build_scoped_dispatch_envelope, AgiProtocolRejectionCode, IdentityLifecycleState,
+    };
+
+    let dir = temp_dir("agi-protocol-envelope-fail-closed");
+    let uid = current_effective_uid().unwrap();
+    let now = 1_700_000_000i64;
+    let qual_signer = SigningKey::from_bytes(&[31u8; 32]);
+    let broker_signer = SigningKey::from_bytes(&[32u8; 32]);
+
+    let mut cfg = build_qualified_config(&dir, StateKind::Atomic, &qual_signer, uid, now);
+    // Produção fail-closed: nenhum bypass de envelope permitido.
+    cfg.allow_insecure_no_agi_envelope_for_tests = false;
+
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&cfg.kill_switch_db_path, InitialKillSwitchMode::Open)
+            .expect("abrir kill-switch"),
+    );
+    let executor = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let driver = Arc::new(RecordingPreemptionDriver {
+        terminated: Mutex::new(Vec::new()),
+    });
+    let daemon = BrokerDaemon::new(
+        cfg,
+        store.clone(),
+        ks,
+        executor.clone(),
+        driver,
+        Arc::new(InMemoryBrokerSigner::new(broker_signer)),
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
+
+    // 1. Efeito externo SEM envelope P8->P7-HLC->P6 deve ser bloqueado fail-closed.
+    let op_missing = Digest32::blake3(b"agi-env-e2e", b"missing-envelope");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_missing,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({"amount_cents": 1500}),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("process_one deve retornar rejeição estruturada");
+    match outcome {
+        ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+            assert_eq!(code, AgiProtocolRejectionCode::UnverifiedIdentityScope);
+        }
+        other => {
+            panic!("esperado RejectedByAgiProtocol(UnverifiedIdentityScope), obtido: {other:?}")
+        }
+    }
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        0,
+        "efeito externo jamais pode executar sem envelope verificado"
+    );
+
+    // 2. Envelope com P8 fora de VERIFIED_IN_SCOPE deve ser rejeitado com UNVERIFIED_IDENTITY_SCOPE.
+    let now_ms = (now as u64) * 1_000;
+    let mut unverified_env = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-001",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        3,
+    );
+    unverified_env.identity_binding.binding_lifecycle_state = IdentityLifecycleState::Authenticated;
+    let op_unverified = Digest32::blake3(b"agi-env-e2e", b"unverified-p8");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_unverified,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({
+            "amount_cents": 1500,
+            "agi_protocol_envelope": unverified_env,
+        }),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("process_one deve rejeitar P8 não verificado");
+    match outcome {
+        ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+            assert_eq!(code, AgiProtocolRejectionCode::UnverifiedIdentityScope);
+        }
+        other => panic!("esperado UNVERIFIED_IDENTITY_SCOPE, obtido: {other:?}"),
+    }
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    // 3. Envelope canônico válido (P8 VERIFIED_IN_SCOPE + P7 HLC monotônico + P6 generation_epoch=3)
+    //    deve ser aceito e executado exatamente uma vez.
+    let valid_env = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-002",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        2,
+        3,
+    );
+    let op_valid = Digest32::blake3(b"agi-env-e2e", b"valid-envelope");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_valid,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({
+            "amount_cents": 1500,
+            "agi_protocol_envelope": valid_env,
+        }),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("envelope válido deve executar com sucesso");
+    assert!(
+        matches!(outcome, ProcessOutcome::Succeeded { .. }),
+        "esperado Succeeded para envelope válido, obtido: {outcome:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+    // 4. Envelope com HLC regressivo deve ser rejeitado com CAUSAL_FRONTIER_BROKEN.
+    let regressive_hlc_env = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-003",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        3,
+    );
+    let op_regressive = Digest32::blake3(b"agi-env-e2e", b"regressive-hlc");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_regressive,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({
+            "amount_cents": 1500,
+            "agi_protocol_envelope": regressive_hlc_env,
+        }),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("HLC regressivo deve falhar fechado");
+    match outcome {
+        ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+            assert_eq!(code, AgiProtocolRejectionCode::CausalFrontierBroken);
+        }
+        other => panic!("esperado CAUSAL_FRONTIER_BROKEN, obtido: {other:?}"),
+    }
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+    // 5. Envelope com generation_epoch antigo (2 < 3) deve ser rejeitado com INTENT_FENCE_STALE.
+    let stale_gen_env = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-004",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        5,
+        2,
+    );
+    let op_stale = Digest32::blake3(b"agi-env-e2e", b"stale-generation");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_stale,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({
+            "amount_cents": 1500,
+            "agi_protocol_envelope": stale_gen_env,
+        }),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("generation_epoch obsoleto deve falhar fechado");
+    match outcome {
+        ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+            assert_eq!(code, AgiProtocolRejectionCode::IntentFenceStale);
+        }
+        other => panic!("esperado INTENT_FENCE_STALE, obtido: {other:?}"),
+    }
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        1,
+        "nenhum efeito externo adicional pode executar após rejeições P8/P7/P6"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
