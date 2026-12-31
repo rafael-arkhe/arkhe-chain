@@ -584,3 +584,182 @@ def test_sidecar_attester_ipc_rejects_oversized_response():
             RuntimeError, match="FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo"
         ):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "oversized"})
+
+
+def _import_solidity_hex_validators():
+    pytest.importorskip("cryptography")
+    from arkhe_attestation.solidity import (
+        SidecarEd25519Attester,
+        _parse_ed25519_pubkey_hex,
+        _parse_ed25519_signature_hex,
+        verify_attestation_signature,
+    )
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    return (
+        SidecarEd25519Attester,
+        _parse_ed25519_pubkey_hex,
+        _parse_ed25519_signature_hex,
+        verify_attestation_signature,
+        Ed25519PrivateKey,
+        Encoding,
+        PublicFormat,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_sig",
+    [
+        # 128 chars no total, mas 8 espaços internos -> decodificaria 60B em vez de 64B
+        ("aa" * 30) + (" " * 8) + ("bb" * 30),
+        ("aa" * 31) + "\t\t\t\t" + ("bb" * 31),
+        ("aa" * 31) + "\n\r\x0b\x0c" + ("bb" * 31),
+        # Espaço logo após prefixo 0x (escapa de .strip() externo)
+        "0x " + ("aa" * 63) + "a",
+        # Whitespace externo
+        " " + ("aa" * 64),
+        ("aa" * 64) + "\n",
+        "\t0x" + ("aa" * 64),
+        # Comprimentos inválidos
+        "",
+        "0x",
+        "aa" * 60,
+        "aa" * 63,
+        "aa" * 65,
+        # Caracteres não-hexadecimais / não-ASCII
+        "zz" + ("aa" * 63),
+        "aa" * 63 + "çç",
+    ],
+)
+def test_parse_ed25519_signature_hex_rejects_whitespace_and_invalid_lengths(bad_sig):
+    _, _, _parse_ed25519_signature_hex, _, _, _, _ = _import_solidity_hex_validators()
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        _parse_ed25519_signature_hex(bad_sig)
+
+
+def test_parse_ed25519_signature_hex_accepts_uppercase_and_mixed_case():
+    _, _, _parse_ed25519_signature_hex, _, _, _, _ = _import_solidity_hex_validators()
+    raw = bytes(range(64))
+    mixed = "".join(c.upper() if i % 2 == 0 else c.lower() for i, c in enumerate(raw.hex()))
+    assert _parse_ed25519_signature_hex(raw.hex().upper()) == raw
+    assert _parse_ed25519_signature_hex("0x" + mixed) == raw
+    assert _parse_ed25519_signature_hex("0X" + raw.hex().upper()) == raw
+
+
+@pytest.mark.parametrize(
+    "bad_pk",
+    [
+        # 64 chars no total, mas espaços internos -> decodificaria 28B/30B em vez de 32B
+        ("11" * 14) + (" " * 8) + ("22" * 14),
+        ("11" * 15) + "\t\n\r\x0c" + ("22" * 15),
+        # Espaço logo após prefixo 0x
+        "0x " + ("11" * 31) + "1",
+        # Whitespace externo
+        " " + ("11" * 32),
+        ("11" * 32) + "\r\n",
+        # Comprimentos inválidos
+        "",
+        "0x",
+        "11" * 30,
+        "11" * 31,
+        "11" * 33,
+        # Caracteres não-hexadecimais
+        "gg" + ("11" * 31),
+    ],
+)
+def test_parse_ed25519_pubkey_hex_rejects_whitespace_and_invalid_lengths(bad_pk):
+    _, _parse_ed25519_pubkey_hex, _, _, _, _, _ = _import_solidity_hex_validators()
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        _parse_ed25519_pubkey_hex(bad_pk)
+
+
+def test_parse_ed25519_pubkey_hex_accepts_uppercase_and_mixed_case():
+    _, _parse_ed25519_pubkey_hex, _, _, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_solidity_hex_validators()
+    )
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x71] * 32))
+    raw_pk = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    mixed = "".join(c.upper() if i % 2 == 0 else c.lower() for i, c in enumerate(raw_pk.hex()))
+    assert _parse_ed25519_pubkey_hex(raw_pk.hex().upper()) == raw_pk
+    assert _parse_ed25519_pubkey_hex("0x" + mixed) == raw_pk
+    assert _parse_ed25519_pubkey_hex("0X" + raw_pk.hex().upper()) == raw_pk
+
+
+def test_verify_attestation_signature_rejects_whitespace_and_invalid_lengths():
+    (
+        SidecarEd25519Attester,
+        _,
+        _,
+        verify_attestation_signature,
+        Ed25519PrivateKey,
+        _,
+        _,
+    ) = _import_solidity_hex_validators()
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x72] * 32))
+    attester = SidecarEd25519Attester(private_key=sk)
+    att = attester.attest_transition(
+        proposal_id="strict-hex-proposal",
+        model_hash_before="0x" + ("11" * 32),
+        model_hash_after="0x" + ("22" * 32),
+        model_address="0x3333333333333333333333333333333333333333",
+    )
+
+    # Linha de base válida (inclui hex maiúsculo/misto para consumidores EVM legados)
+    assert verify_attestation_signature(att, expected_pubkey_hex=attester.pubkey_hex) is True
+    upper_att = replace(
+        att,
+        signature_hex="0X" + att.signature_hex.upper(),
+        signer_pubkey_hex="0x" + att.signer_pubkey_hex.upper(),
+    )
+    assert (
+        verify_attestation_signature(
+            upper_att, expected_pubkey_hex="0X" + attester.pubkey_hex.upper()
+        )
+        is True
+    )
+
+    # Whitespace interno/externo em signature_hex deve ser rejeitado (fail-closed)
+    sig = att.signature_hex
+    for bad_sig in (
+        sig[:64] + " " + sig[64:],
+        sig[:64] + "\t" + sig[64:],
+        sig[:64] + "\n" + sig[64:],
+        " " + sig,
+        sig + " ",
+        "0x " + sig,
+        sig[:120] + (" " * 8),
+        sig[:120],
+        sig + "00",
+    ):
+        tampered = replace(att, signature_hex=bad_sig)
+        assert (
+            verify_attestation_signature(tampered, expected_pubkey_hex=attester.pubkey_hex) is False
+        )
+        assert verify_attestation_signature(tampered) is False
+
+    # Whitespace interno/externo e comprimentos inválidos em signer_pubkey_hex
+    pk = att.signer_pubkey_hex
+    for bad_pk in (
+        pk[:32] + " " + pk[32:],
+        pk[:32] + "\n" + pk[32:],
+        " " + pk,
+        pk + "\t",
+        "0x " + pk,
+        pk[:56] + (" " * 8),
+        pk[:60],
+        pk + "00",
+    ):
+        tampered = replace(att, signer_pubkey_hex=bad_pk)
+        assert verify_attestation_signature(tampered) is False
+        assert verify_attestation_signature(tampered, expected_pubkey_hex=bad_pk) is False
+
+    # Whitespace interno/externo em expected_pubkey_hex também deve falhar
+    for bad_expected in (
+        pk[:32] + " " + pk[32:],
+        " " + pk,
+        pk + "\n",
+        "0x " + pk,
+        pk[:60],
+    ):
+        assert verify_attestation_signature(att, expected_pubkey_hex=bad_expected) is False

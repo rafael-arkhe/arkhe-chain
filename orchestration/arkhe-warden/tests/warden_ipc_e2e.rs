@@ -1,3 +1,4 @@
+use arkhe_safety_transport::UdsServerLimits;
 use arkhe_warden::{
     current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
     AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
@@ -938,7 +939,7 @@ async fn test_warden_reset_order_replay_rejected_across_daemon_restart_r_i25_r_i
         );
         let upd_err = raw
             .execute(
-                "UPDATE consumed_warden_orders SET actor = 'tampered' WHERE order_id = 'ord-reset-persist-r-i25-001'",
+                "UPDATE consumed_warden_orders SET issuer = 'tampered' WHERE order_id = 'ord-reset-persist-r-i25-001'",
                 [],
             )
             .unwrap_err();
@@ -1007,8 +1008,6 @@ async fn test_warden_reset_order_replay_rejected_across_daemon_restart_r_i25_r_i
 
 #[tokio::test]
 async fn test_warden_uds_server_enforces_connection_semaphore_limit() {
-    use arkhe_safety_transport::UdsServerLimits;
-
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("warden-uds-limits.sqlite");
     let sock_path = dir.path().join("warden-uds-limits.sock");

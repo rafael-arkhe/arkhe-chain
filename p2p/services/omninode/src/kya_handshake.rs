@@ -449,6 +449,9 @@ pub enum KyaHandshakeEnvError {
 /// operacionais e pipelines de teste fornecerem `OMNINODE_KYA_TRUSTED_PRINCIPALS`,
 /// `OMNINODE_KYA_EXPECTED_AUDIENCE` e `OMNINODE_KYA_REQUIRED_ACTION`, o padrão será invertido
 /// para `true` e o ramo permissivo será removido em definitivo (`I-13`).
+#[deprecated(
+    note = "Use KyaHandshakePolicy::from_env() com o fluxo fail-closed de main.rs; KyaHandshakeEnvConfig será removido em versão futura"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KyaHandshakeEnvConfig {
     pub require_kya_handshake: bool,
@@ -549,6 +552,7 @@ where
     Ok(raw)
 }
 
+#[allow(deprecated)]
 impl KyaHandshakeEnvConfig {
     /// Carrega e valida a configuração de handshake KYA/BSL a partir das variáveis de ambiente
     /// do processo e da flag CLI `--require-kya-handshake`.
@@ -1263,6 +1267,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn default_opt_in_is_disabled_outside_strict_profiles() {
         let cfg = KyaHandshakeEnvConfig::from_lookup(false, map_lookup(&[]))
             .expect("modo opt-in padrão não deve falhar fora de staging/production");
@@ -1272,6 +1277,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn strict_flag_and_profiles_fail_closed_when_policy_vars_missing() {
         let err_cli = KyaHandshakeEnvConfig::from_lookup(true, map_lookup(&[]))
             .expect_err("flag CLI sem política deve falhar fechado");
@@ -1313,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn strict_mode_conflict_rejects_explicit_false_in_staging_production_or_cli() {
         let err_cli = KyaHandshakeEnvConfig::from_lookup(
             true,
@@ -1339,6 +1346,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn valid_policy_env_instantiates_verifier_and_validates_dids_and_bounds() {
         let principal_a = sample_did(41);
         let principal_b = sample_did(42);

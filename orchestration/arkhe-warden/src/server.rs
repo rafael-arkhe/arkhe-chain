@@ -675,16 +675,8 @@ impl WardenService for WardenEngine {
         );
         let state = {
             let mut store = self.lock_store()?;
-            let order_digest = validated.order_digest();
-            let state = store.reset_with_consumed_order(
-                &payload.order_id,
-                &order_digest,
-                &payload.issuer,
-                &actor,
-                bound_role,
-                &payload.reason,
-                now,
-            )?;
+            let state =
+                store.reset_with_authority_and_order(&actor, bound_role, &validated, now)?;
             store.clear_halt_and_synthesized_pending_orders()?;
             state
         };

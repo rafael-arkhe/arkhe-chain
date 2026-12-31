@@ -1079,3 +1079,278 @@ def test_canonical_criteria_ids_match_spec() -> None:
             assert tuple(chk["invariant_ids"]) == expected_invs
             assert tuple(chk["test_ids"]) == expected_tests
             assert canonical_test_ids_for_criterion(cid) == expected_tests
+
+
+def test_loads_strict_json_object_fail_closed() -> None:
+    """`loads_strict_json_object` rejeita NaN/Infinity, duplicatas/NFC e raízes não-objeto."""
+    from reality_compiler.canonical_ids import loads_strict_json_object
+
+    assert loads_strict_json_object('{"ok": true, "nested": {"x": 1.5}}') == {
+        "ok": True,
+        "nested": {"x": 1.5},
+    }
+
+    for bad_non_finite in (
+        '{"v": NaN}',
+        '{"v": Infinity}',
+        '{"v": -Infinity}',
+        '{"nested": {"v": NaN}}',
+    ):
+        with pytest.raises(ValueError, match="não finito"):
+            loads_strict_json_object(bad_non_finite)
+
+    for bad_dup in (
+        '{"a": 1, "a": 2}',
+        '{"outer": {"k": 1, "k": 2}}',
+    ):
+        with pytest.raises(ValueError, match="duplicada"):
+            loads_strict_json_object(bad_dup)
+
+    # Colisão Unicode pós-NFC: U+00E9 ("é") vs "e" + U+0301
+    nfc_collision = '{"caf\u00e9": 1, "cafe\u0301": 2}'
+    with pytest.raises(ValueError, match="colisão NFC"):
+        loads_strict_json_object(nfc_collision)
+
+    for non_obj in ("[1, 2, 3]", "42", '"texto"', "true", "null"):
+        with pytest.raises(ValueError, match="objeto JSON na raiz"):
+            loads_strict_json_object(non_obj)
+
+    with pytest.raises(ValueError, match="inválido"):
+        loads_strict_json_object("{malformed")
+
+    with pytest.raises(ValueError, match="string JSON"):
+        loads_strict_json_object(123)  # type: ignore[arg-type]
+
+
+def test_service_cli_http_and_cli_reject_strict_json_violations(tmp_path: Path) -> None:
+    """HTTP, CLI --payload e CLI --evidence bloqueiam NaN/Infinity, duplicatas/NFC e chaves extras."""
+    service = RealityCompilerService()
+    with _running_http_server(service) as server:
+        for raw_payload in (
+            b'{"origin": "sensor", "x": NaN}',
+            b'{"origin": "sensor", "x": Infinity}',
+            b'{"origin": "sensor", "origin": "experiment"}',
+            '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
+            b"[1, 2, 3]",
+        ):
+            status, body = _http_json(
+                server.base_url,
+                "POST",
+                f"{API_PREFIX}/observations",
+                raw_bytes=raw_payload,
+            )
+            assert status == 400
+            assert body["error"]["code"] == "INVALID_JSON"
+
+    # CLI ingest --payload rejeita NaN, duplicatas e raízes não-objeto
+    for cli_raw in (
+        '{"origin": "sensor", "value": NaN}',
+        '{"origin": "sensor", "origin": "experiment"}',
+        '{"caf\u00e9": 1, "cafe\u0301": 2}',
+        '["not-an-object"]',
+    ):
+        err_stream = io.StringIO()
+        code = main(
+            ["ingest", "--payload", cli_raw],
+            service=service,
+            stdout=io.StringIO(),
+            stderr=err_stream,
+        )
+        assert code == EXIT_EPISTEMIC_OR_GATE_REJECTED
+        assert json.loads(err_stream.getvalue())["error"]["code"] == "INVALID_PAYLOAD"
+
+    # CLI readiness --evidence rejeita arquivo com chave duplicada ou chave desconhecida
+    for name, content in (
+        ("dup.json", '{"bundle_digest_sha256": "a", "bundle_digest_sha256": "b"}'),
+        ("nan.json", '{"rc_lab_001": {"seed": NaN}}'),
+        ("unknown.json", '{"extra_injected_key": true}'),
+    ):
+        ev_file = tmp_path / name
+        ev_file.write_text(content, encoding="utf-8")
+        err_ev = io.StringIO()
+        code_ev = main(
+            ["readiness", "--json", "--evidence", str(ev_file)],
+            service=service,
+            stdout=io.StringIO(),
+            stderr=err_ev,
+        )
+        assert code_ev == EXIT_EPISTEMIC_OR_GATE_REJECTED
+        assert json.loads(err_ev.getvalue())["error"]["code"] == "INVALID_PAYLOAD"
+
+
+def test_evidence_bundle_input_from_mapping_enforces_closed_allowlists() -> None:
+    """`EvidenceBundleInput.from_mapping` impõe schema fechado em raiz e subobjetos."""
+    from reality_compiler.service_cli import InvalidPayloadError
+
+    valid_bundle = _build_complete_evidence_bundle(include_external_review=True)
+    roundtripped = EvidenceBundleInput.from_mapping(valid_bundle.to_dict())
+    assert len(roundtripped.test_executions) == len(valid_bundle.test_executions)
+    assert roundtripped.rc_lab_001 == valid_bundle.rc_lab_001
+    assert roundtripped.external_independent_review == valid_bundle.external_independent_review
+
+    # Também aceita `test_executions` em formato Mapping com chaves válidas
+    first_test = valid_bundle.test_executions[0].to_dict()
+    tid = first_test["test_id"]
+    mapping_bundle = EvidenceBundleInput.from_mapping({"test_executions": {tid: first_test}})
+    assert len(mapping_bundle.test_executions) == 1
+
+    # Rejeita chaves desconhecidas na raiz
+    bad_top = valid_bundle.to_dict()
+    bad_top["unexpected_top_key"] = "spoof"
+    with pytest.raises(InvalidPayloadError, match="unexpected_top_key"):
+        EvidenceBundleInput.from_mapping(bad_top)
+
+    # Rejeita chaves desconhecidas em test_executions (lista)
+    bad_test_list = valid_bundle.to_dict()
+    bad_test_list["test_executions"][0]["injected"] = True
+    with pytest.raises(InvalidPayloadError, match="injected"):
+        EvidenceBundleInput.from_mapping(bad_test_list)
+
+    # Rejeita chaves desconhecidas em test_executions (mapping)
+    bad_test_entry = dict(first_test)
+    bad_test_entry["injected_map"] = 1
+    with pytest.raises(InvalidPayloadError, match="injected_map"):
+        EvidenceBundleInput.from_mapping({"test_executions": {tid: bad_test_entry}})
+
+    # Rejeita chaves desconhecidas em rc_lab_001
+    bad_lab = valid_bundle.to_dict()
+    bad_lab["rc_lab_001"]["extra_lab_field"] = 99
+    with pytest.raises(InvalidPayloadError, match="extra_lab_field"):
+        EvidenceBundleInput.from_mapping(bad_lab)
+
+    # Rejeita chaves desconhecidas em external_independent_review
+    bad_rev = valid_bundle.to_dict()
+    bad_rev["external_independent_review"]["spoofed_reviewer_flag"] = True
+    with pytest.raises(InvalidPayloadError, match="spoofed_reviewer_flag"):
+        EvidenceBundleInput.from_mapping(bad_rev)
+
+    # Rejeita chaves desconhecidas em rc_ac21_claims
+    bad_claim = valid_bundle.to_dict()
+    bad_claim["rc_ac21_claims"] = [
+        {
+            "claim_id": "c-1",
+            "proof_kind": "FORMAL_SOFTWARE_PROOF_ONLY",
+            "claimed_validity": "MATHEMATICAL_VALIDITY",
+            "provenance": "lean4",
+            "tau_status": "HOLD",
+            "attestation_digest": "a" * 64,
+            "lesion_mode": "NONE",
+            "unknown_claim_key": "x",
+        }
+    ]
+    with pytest.raises(InvalidPayloadError, match="unknown_claim_key"):
+        EvidenceBundleInput.from_mapping(bad_claim)
+
+
+def test_reality_compiler_domain_modules_reject_non_strict_jcs_json() -> None:
+    """`ir_contracts`, `hardware_rd_maturity` e `emw_thz_contracts` rejeitam JSON não estrito."""
+    from reality_compiler.emw_thz_contracts import (
+        REMON_2026_MMPA_NUMERICAL_ENVELOPE,
+        EmwAcquisitionBackend,
+        EmwOperatingMode,
+        EmwThzPcmAistArtifact,
+        PcmAistPhaseState,
+    )
+    from reality_compiler.hardware_rd_maturity import (
+        HardwareRdDomain,
+        HardwareRdEvidenceArtifact,
+        HardwareRdMaturityState,
+        HardwareRdSchemaValidationError,
+    )
+    from reality_compiler.ir_contracts import (
+        DataOrigin,
+        EpistemicCategory,
+        EpistemicLaunderingError,
+        EpistemicMaturity,
+        EpistemicNode,
+        ExperimentalNanophotonicsProfile,
+        RealityExtension,
+        RealityIRGraph,
+    )
+
+    # 1. ir_contracts: RealityIRGraph.to_canonical_dict e ExperimentalNanophotonicsProfile
+    bad_graph = RealityIRGraph(
+        graph_id="g-strict-json",
+        active_extensions=frozenset({RealityExtension.CORE}),
+        metadata_jcs='{"a": 1, "a": 2}',
+    )
+    with pytest.raises(ValueError, match="duplicada"):
+        bad_graph.to_canonical_dict()
+
+    bad_tier_node = EpistemicNode(
+        node_id="n-strict-tier",
+        category=EpistemicCategory.MODEL,
+        maturity=EpistemicMaturity.IMPLEMENTED,
+        extension=RealityExtension.PHYSICAL,
+        symbol_type="PhysicalMeasurement",
+        payload_jcs='{"x": 1}',
+        origin=DataOrigin.SIMULATION,
+        is_synthetic=True,
+        metadata_jcs='{"evidence_tier": "simulation_only", "evidence_tier": "device_experiment"}',
+    )
+    with pytest.raises(EpistemicLaunderingError, match="duplicada"):
+        ExperimentalNanophotonicsProfile().extract_node_tier(bad_tier_node)
+
+    # 2. hardware_rd_maturity: HardwareRdEvidenceArtifact rejeita NaN e duplicatas/NFC
+    for bad_meta in (
+        '{"k": NaN}',
+        '{"k": 1, "k": 2}',
+        '{"caf\u00e9": 1, "cafe\u0301": 2}',
+    ):
+        with pytest.raises(HardwareRdSchemaValidationError, match="FAIL_CLOSED"):
+            HardwareRdEvidenceArtifact(
+                artifact_id="hw-strict-1",
+                domain=HardwareRdDomain.H01,
+                target_state=HardwareRdMaturityState.H0,
+                origin=DataOrigin.SIMULATION,
+                epistemic_category=EpistemicCategory.MODEL,
+                epistemic_maturity=EpistemicMaturity.IMPLEMENTED,
+                source_id="src-hw-strict-1",
+                metadata_jcs=bad_meta,
+            )
+
+    # 3. emw_thz_contracts: EmwThzPcmAistArtifact rejeita NaN e duplicatas/NFC
+    for bad_meta in (
+        '{"k": Infinity}',
+        '{"k": 1, "k": 2}',
+        '{"caf\u00e9": 1, "cafe\u0301": 2}',
+    ):
+        with pytest.raises(ValueError, match="metadata_jcs inválido"):
+            EmwThzPcmAistArtifact(
+                artifact_id="emw-strict-1",
+                mode=EmwOperatingMode.MMPA,
+                pcm_phase=PcmAistPhaseState.CRYSTALLINE,
+                backend=EmwAcquisitionBackend.CST_FEM,
+                origin=DataOrigin.SIMULATION,
+                epistemic_category=EpistemicCategory.MODEL,
+                maturity=EpistemicMaturity.IMPLEMENTED,
+                envelope=REMON_2026_MMPA_NUMERICAL_ENVELOPE,
+                source_id="src-emw-strict-1",
+                metadata_jcs=bad_meta,
+            )
+
+
+def test_ast_guard_no_direct_json_loads_outside_canonical_ids() -> None:
+    """Guarda AST: nenhum módulo de produção em `reality_compiler` chama `json.loads`/`json.load` fora de `canonical_ids.py`."""
+    import ast
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    violations: list[str] = []
+    for py_file in sorted(pkg_root.glob("*.py")):
+        if py_file.name == "canonical_ids.py":
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"loads", "load"}
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+            ):
+                violations.append(f"{py_file.name}:{node.lineno}: json.{node.func.attr}()")
+
+    assert violations == [], (
+        "Chamadas diretas a json.loads/json.load fora de canonical_ids.py detectadas: "
+        + ", ".join(violations)
+    )
