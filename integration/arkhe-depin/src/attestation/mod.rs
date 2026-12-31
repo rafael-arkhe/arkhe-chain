@@ -7,6 +7,7 @@ use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NrasChallenge {
     pub nonce: [u8; 32],
     pub issued_at: i64,
@@ -14,7 +15,7 @@ pub struct NrasChallenge {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttestationVerdict {
     Verified {
         claims_digest: Digest32,
@@ -27,11 +28,13 @@ pub enum AttestationVerdict {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JwksDocument {
     keys: Vec<JwksKey>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JwksKey {
     kty: String,
     kid: Option<String>,
@@ -40,6 +43,7 @@ struct JwksKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FixtureClaims {
     nonce: String,
     iat: i64,
