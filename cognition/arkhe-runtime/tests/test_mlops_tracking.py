@@ -4171,8 +4171,8 @@ def test_load_dvc_remote_config_rejects_malformed_endpoint_urls(
     bad_url: str,
 ) -> None:
     """Teste consumidor fail-closed: load_dvc_remote_config rejeita endpointurl malformado."""
-    # Em formato INI, linhas de continuação indentadas preservam a quebra de linha no valor.
-    ini_endpoint_value = bad_url.replace("\n", "\n    ")
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_endpoint_value = bad_url.replace("\n", "\n        ")
     bad_cfg = tmp_path / "config"
     bad_cfg.write_text(
         "[core]\n"
