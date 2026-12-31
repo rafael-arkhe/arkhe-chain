@@ -13,7 +13,8 @@ pub trait ReceiptAdapter {
 }
 
 /// Despacha validação pelo provedor declarado no recibo em modo produção (default *fail-closed*).
-/// Adaptadores `SYNTHETIC_TEST_ONLY` (como `FilecoinAdapter`) são bloqueados automaticamente.
+/// Adaptadores `SYNTHETIC_TEST_ONLY` (`GensynAdapter`, `FilecoinAdapter`, `HeliumAdapter`, `VangridAdapter`)
+/// são bloqueados automaticamente.
 pub fn validate_native_receipt(receipt: &NativeReceipt) -> Result<(), Error> {
     validate_native_receipt_with_guard(receipt, &ProductionGuard::production())
 }
@@ -24,12 +25,18 @@ pub fn validate_native_receipt_with_guard(
     guard: &ProductionGuard,
 ) -> Result<(), Error> {
     match receipt.provider {
-        crate::types::DePINProvider::Gensyn => gensyn::GensynAdapter::validate(receipt),
+        crate::types::DePINProvider::Gensyn => {
+            gensyn::GensynAdapter::validate_with_guard(receipt, guard)
+        }
         crate::types::DePINProvider::Filecoin => {
             filecoin::FilecoinAdapter::validate_with_guard(receipt, guard)
         }
-        crate::types::DePINProvider::Helium => helium::HeliumAdapter::validate(receipt),
-        crate::types::DePINProvider::Vangrid => vangrid::VangridAdapter::validate(receipt),
+        crate::types::DePINProvider::Helium => {
+            helium::HeliumAdapter::validate_with_guard(receipt, guard)
+        }
+        crate::types::DePINProvider::Vangrid => {
+            vangrid::VangridAdapter::validate_with_guard(receipt, guard)
+        }
     }
 }
 

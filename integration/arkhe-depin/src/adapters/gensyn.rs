@@ -24,6 +24,7 @@ pub struct VerdeReceipt {
 }
 
 impl VerdeReceipt {
+    /// Normaliza em modo produção (default), falhando fechado com `Error::SyntheticAdapterBlocked`.
     pub fn to_native_receipt(&self) -> Result<NativeReceipt, Error> {
         GensynAdapter::normalize(self)
     }
@@ -38,19 +39,18 @@ impl VerdeReceipt {
 }
 
 /// Adaptador sintético de Gensyn (`SYNTHETIC_TEST_ONLY`).
+/// Qualquer chamada em modo produção (default) falha fechado.
 pub struct GensynAdapter;
 
 impl ReceiptAdapter for GensynAdapter {
     type Receipt = VerdeReceipt;
 
-    /// Structural validation and deterministic typed JSON encoding only.
-    /// The referee signature is preserved, not authenticated.
     fn normalize(receipt: &VerdeReceipt) -> Result<NativeReceipt, Error> {
-        Self::normalize_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::normalize_with_guard(receipt, &ProductionGuard::production())
     }
 
     fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        Self::validate_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::validate_with_guard(receipt, &ProductionGuard::production())
     }
 }
 

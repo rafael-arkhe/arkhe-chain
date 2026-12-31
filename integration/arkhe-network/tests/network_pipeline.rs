@@ -3,6 +3,7 @@ use arkhe_depin::{
     attestation::{AttestationVerdict, NrasAttestationPort, NrasChallenge},
     proof::Mmr,
     types::HardwareAttestation,
+    ProductionGuard,
 };
 use arkhe_network::{DistributionObservation, NetworkBundle, NetworkPipeline, RequireAttestation};
 use arkhe_p2p::verify::{DualVerifier, ExpectedDigests};
@@ -23,12 +24,16 @@ struct FixtureClaims {
     profile: String,
 }
 
+fn synthetic_guard() -> ProductionGuard {
+    ProductionGuard::synthetic_test_only()
+}
+
 fn gensyn_receipt() -> arkhe_depin::types::NativeReceipt {
     let raw: VerdeReceipt = serde_json::from_str(include_str!(
         "../../arkhe-depin/fixtures/gensyn_verde_receipt.synthetic.json"
     ))
     .unwrap();
-    GensynAdapter::normalize(&raw).unwrap()
+    GensynAdapter::normalize_with_guard(&raw, &synthetic_guard()).unwrap()
 }
 
 fn mint_jwt(challenge: &NrasChallenge, now: i64) -> String {
@@ -49,6 +54,7 @@ fn mint_jwt(challenge: &NrasChallenge, now: i64) -> String {
 
 #[tokio::test]
 async fn pipeline_roundtrip_with_p2p_and_verified_nras() {
+    let guard = synthetic_guard();
     let bytes = b"arkhe-network-fixture-blob";
     let expected = ExpectedDigests {
         sha256: {
@@ -94,17 +100,24 @@ async fn pipeline_roundtrip_with_p2p_and_verified_nras() {
         require_attestation: RequireAttestation::Verified,
     };
     let mut mmr = Mmr::new();
-    let anchored = pipeline.compose(bundle, Some(hardware), &mut mmr).unwrap();
+    let anchored = pipeline
+        .compose_with_guard(bundle, Some(hardware), &mut mmr, &guard)
+        .unwrap();
     let trusted = mmr.checkpoint().unwrap();
-    pipeline.verify(&anchored, &trusted).unwrap();
+    pipeline
+        .verify_with_guard(&anchored, &trusted, &guard)
+        .unwrap();
 
     let exported = serde_json::to_vec(&anchored).unwrap();
     let imported: arkhe_network::AnchoredNetworkBundle = serde_json::from_slice(&exported).unwrap();
-    pipeline.verify(&imported, &trusted).unwrap();
+    pipeline
+        .verify_with_guard(&imported, &trusted, &guard)
+        .unwrap();
 }
 
 #[test]
 fn optional_attestation_anchors_without_hardware() {
+    let guard = synthetic_guard();
     let pipeline = NetworkPipeline {
         require_attestation: RequireAttestation::Optional,
     };
@@ -114,14 +127,17 @@ fn optional_attestation_anchors_without_hardware() {
         attestation: AttestationVerdict::Unsupported,
     };
     let mut mmr = Mmr::new();
-    let anchored = pipeline.compose(bundle, None, &mut mmr).unwrap();
+    let anchored = pipeline
+        .compose_with_guard(bundle, None, &mut mmr, &guard)
+        .unwrap();
     pipeline
-        .verify(&anchored, &mmr.checkpoint().unwrap())
+        .verify_with_guard(&anchored, &mmr.checkpoint().unwrap(), &guard)
         .unwrap();
 }
 
 #[test]
 fn verified_policy_rejects_unsupported_and_tamper_breaks_verify() {
+    let guard = synthetic_guard();
     let pipeline = NetworkPipeline {
         require_attestation: RequireAttestation::Verified,
     };
@@ -131,7 +147,9 @@ fn verified_policy_rejects_unsupported_and_tamper_breaks_verify() {
         attestation: AttestationVerdict::Unsupported,
     };
     let mut mmr = Mmr::new();
-    assert!(pipeline.compose(bundle, None, &mut mmr).is_err());
+    assert!(pipeline
+        .compose_with_guard(bundle, None, &mut mmr, &guard)
+        .is_err());
 
     let now = 1_780_000_000i64;
     let challenge = NrasChallenge {
@@ -160,16 +178,22 @@ fn verified_policy_rejects_unsupported_and_tamper_breaks_verify() {
         nonce: challenge.nonce,
         gpu_measurement: None,
     };
-    let anchored = pipeline.compose(bundle, Some(hardware), &mut mmr).unwrap();
+    let anchored = pipeline
+        .compose_with_guard(bundle, Some(hardware), &mut mmr, &guard)
+        .unwrap();
     let trusted = mmr.checkpoint().unwrap();
 
     let mut tampered = anchored.clone();
     tampered.bundle.distribution.as_mut().unwrap().blake3[0] ^= 1;
-    assert!(pipeline.verify(&tampered, &trusted).is_err());
+    assert!(pipeline
+        .verify_with_guard(&tampered, &trusted, &guard)
+        .is_err());
 
     let mut tampered = anchored.clone();
     tampered.proof.attested.receipt.payload[0] ^= 1;
-    assert!(pipeline.verify(&tampered, &trusted).is_err());
+    assert!(pipeline
+        .verify_with_guard(&tampered, &trusted, &guard)
+        .is_err());
 }
 
 #[test]

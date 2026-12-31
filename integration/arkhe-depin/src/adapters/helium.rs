@@ -21,6 +21,7 @@ pub struct HeliumWitnessReceipt {
 }
 
 impl HeliumWitnessReceipt {
+    /// Normaliza em modo produção (default), falhando fechado com `Error::SyntheticAdapterBlocked`.
     pub fn to_native_receipt(&self) -> Result<NativeReceipt, Error> {
         HeliumAdapter::normalize(self)
     }
@@ -35,17 +36,18 @@ impl HeliumWitnessReceipt {
 }
 
 /// Adaptador sintético de Helium (`SYNTHETIC_TEST_ONLY`).
+/// Qualquer chamada em modo produção (default) falha fechado.
 pub struct HeliumAdapter;
 
 impl ReceiptAdapter for HeliumAdapter {
     type Receipt = HeliumWitnessReceipt;
 
     fn normalize(receipt: &HeliumWitnessReceipt) -> Result<NativeReceipt, Error> {
-        Self::normalize_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::normalize_with_guard(receipt, &ProductionGuard::production())
     }
 
     fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        Self::validate_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::validate_with_guard(receipt, &ProductionGuard::production())
     }
 }
 

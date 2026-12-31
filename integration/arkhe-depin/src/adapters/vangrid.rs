@@ -23,6 +23,7 @@ pub struct VangridJobReceipt {
 }
 
 impl VangridJobReceipt {
+    /// Normaliza em modo produção (default), falhando fechado com `Error::SyntheticAdapterBlocked`.
     pub fn to_native_receipt(&self) -> Result<NativeReceipt, Error> {
         VangridAdapter::normalize(self)
     }
@@ -37,17 +38,18 @@ impl VangridJobReceipt {
 }
 
 /// Adaptador sintético de Vangrid (`SYNTHETIC_TEST_ONLY`).
+/// Qualquer chamada em modo produção (default) falha fechado.
 pub struct VangridAdapter;
 
 impl ReceiptAdapter for VangridAdapter {
     type Receipt = VangridJobReceipt;
 
     fn normalize(receipt: &VangridJobReceipt) -> Result<NativeReceipt, Error> {
-        Self::normalize_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::normalize_with_guard(receipt, &ProductionGuard::production())
     }
 
     fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        Self::validate_with_guard(receipt, &ProductionGuard::synthetic_test_only())
+        Self::validate_with_guard(receipt, &ProductionGuard::production())
     }
 }
 

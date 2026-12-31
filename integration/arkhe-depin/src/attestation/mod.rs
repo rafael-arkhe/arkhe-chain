@@ -73,7 +73,9 @@ impl NrasAttestationPort {
 
     /// Load a pinned JWKS fixture. Only `oct` / HS256 keys are accepted in this slice.
     pub fn from_jwks_json(json: &str) -> Result<Self, Error> {
-        let doc: JwksDocument = serde_json::from_str(json)
+        let raw_value = arkhe_verify_core::parse_json_str_no_duplicate_keys(json)
+            .map_err(|_| Error::InvalidAttestation("invalid JWKS JSON"))?;
+        let doc: JwksDocument = serde_json::from_value(raw_value)
             .map_err(|_| Error::InvalidAttestation("invalid JWKS JSON"))?;
         let key = doc
             .keys
