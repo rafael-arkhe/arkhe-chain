@@ -1150,7 +1150,7 @@ jobs:
         run: python -m pip install --no-cache-dir pre-commit pyyaml
       - name: Validate .pre-commit-config.yaml syntax
         run: pre-commit validate-config
-      - name: Verify external pre-commit hooks use 40-char commit SHAs
+      - name: Verify external pre-commit hooks use 40-char commit SHAs and unique hook IDs
         run: |
           python3 - <<'PY'
           import re
@@ -1161,18 +1161,31 @@ jobs:
           sha_re = re.compile(r"^[0-9a-f]{40}$")
           cfg = yaml.safe_load(Path(".pre-commit-config.yaml").read_text(encoding="utf-8")) or {}
           errors = []
+          seen_hook_ids = {}
           for repo in cfg.get("repos", []):
               url = repo.get("repo", "")
-              if url in ("local", "meta"):
-                  continue
-              rev = str(repo.get("rev", ""))
-              if not sha_re.match(rev):
-                  errors.append(f"External repo {url!r} uses non-SHA rev {rev!r}; pin a 40-char commit SHA.")
+              if url not in ("local", "meta"):
+                  rev = str(repo.get("rev", ""))
+                  if not sha_re.match(rev):
+                      errors.append(f"External repo {url!r} uses non-SHA rev {rev!r}; pin a 40-char commit SHA.")
+              for hook in repo.get("hooks", []) or []:
+                  if not isinstance(hook, dict):
+                      continue
+                  hook_id = str(hook.get("id", "")).strip()
+                  if not hook_id:
+                      continue
+                  if hook_id in seen_hook_ids:
+                      errors.append(
+                          f"Duplicate pre-commit hook id {hook_id!r} in repo {url!r} "
+                          f"(already declared in {seen_hook_ids[hook_id]!r}); hook IDs must be unique."
+                      )
+                  else:
+                      seen_hook_ids[hook_id] = url
           if errors:
               for err in errors:
                   print(f"::error::{err}")
               sys.exit(1)
-          print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
+          print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs and all hook IDs are unique.")
           PY
 
   workflow-permissions-audit:

@@ -518,27 +518,32 @@ finally:
         Box::new(reader),
     );
     let started_at = std::time::Instant::now();
-    let min_ekf_window = Duration::from_millis(120);
+    let min_window = started_at + Duration::from_millis(120);
     let deadline = started_at + Duration::from_secs(2);
-    let vision_snap = loop {
-        if let Some(fused) = engine.latest_fused_snapshot() {
-            if let Some(snap) = fused.vision {
-                break snap;
+    let mut vision_snap = None;
+    loop {
+        if vision_snap.is_none() {
+            if let Some(fused) = engine.latest_fused_snapshot() {
+                if let Some(snap) = fused.vision {
+                    vision_snap = Some(snap);
+                }
             }
         }
+        let now = std::time::Instant::now();
+        if vision_snap.is_some() && now >= min_window {
+            break;
+        }
         assert!(
-            std::time::Instant::now() < deadline,
+            now < deadline,
             "VisionSnapshot não foi publicado pelo backend TensorRT no AtomicSnapshotBus dentro de 2s (falhas={:?})",
             engine.vision_fault_records()
         );
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
+    let vision_snap = vision_snap.expect("VisionSnapshot publicado antes do encerramento do loop");
     assert!(vision_snap.camera_online);
     assert_eq!(vision_snap.obstacle_count, 1);
     assert!((vision_snap.nearest_obstacle_distance_m - 2.15).abs() < 1e-2);
-    if let Some(remaining) = min_ekf_window.checked_sub(started_at.elapsed()) {
-        std::thread::sleep(remaining);
-    }
     let metrics = engine.stop();
     assert!(metrics.ekf_cycles >= 100);
     assert!(metrics.vision_frames_processed >= 1);
