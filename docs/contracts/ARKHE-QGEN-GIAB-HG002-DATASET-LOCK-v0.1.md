@@ -2,6 +2,7 @@
 
 - **contract_id:** `ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1`
 - **srq_id:** `QGEN-SRQ-001`
+- **srq_ssot:** `rafael-arkhe/arkhe-os/docs/contracts/ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1.md`
 - **programa:** `ARKHE-QGEN` — Quantum Genomics & Molecular Observatory
 - **manifesto_canonico:** `qgen_hg002_dataset_lock.json`
 - **teste_consumidor:** `tests/test_arkhe_qgen_giab_hg002_dataset_lock_contract.py`
