@@ -711,6 +711,312 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             all(inv["verification_mode"] == "REAL_PIPELINE" for inv in report["invariants"])
         )
 
+    def test_hex40_re_rejects_trailing_and_leading_newline(self) -> None:
+        self.assertIsNotNone(att.HEX40_RE.match("a" * 40))
+        self.assertIsNone(att.HEX40_RE.match("a" * 40 + "\n"))
+        self.assertIsNone(att.HEX40_RE.match("\n" + "a" * 40))
+        self.assertIsNone(att.HEX40_RE.match("A" * 40))
+
+    def test_verify_sigstore_bundle_rejects_duplicate_keys_and_non_finite_dsse_payload(
+        self,
+    ) -> None:
+        from cryptography import x509  # noqa: PLC0415
+        from cryptography.hazmat.primitives import hashes, serialization  # noqa: PLC0415
+        from cryptography.hazmat.primitives.asymmetric import ec  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fx = _build_oidc_ledger_fixture(tmp_dir)
+            policy, policy_errors = att.load_oidc_policy(tmp_dir / "oidc_policy.json")
+            self.assertEqual(policy_errors, [])
+
+            aae_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            base_bundle = json.loads(aae_path.read_text(encoding="utf-8"))
+            base_statement_str = base64.b64decode(base_bundle["dsseEnvelope"]["payload"]).decode(
+                "utf-8"
+            )
+
+            def _sign_raw_statement(raw_statement: str) -> dict:
+                leaf_key = ec.generate_private_key(ec.SECP256R1())
+                integrated_dt = att.parse_utc_iso("2026-12-13T16:00:00Z")
+                repo = "rafael-arkhe/arkhe-chain"
+                sha = fx["repo_shas"][repo]
+                workflow_uri = _workflow_uri_for(repo)
+                leaf_cert = (
+                    x509.CertificateBuilder()
+                    .subject_name(x509.Name([]))
+                    .issuer_name(fx["ca_cert"].subject)
+                    .public_key(leaf_key.public_key())
+                    .serial_number(x509.random_serial_number())
+                    .not_valid_before(integrated_dt - timedelta(minutes=5))
+                    .not_valid_after(integrated_dt + timedelta(minutes=10))
+                    .add_extension(
+                        x509.SubjectAlternativeName([x509.UniformResourceIdentifier(workflow_uri)]),
+                        critical=True,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_ISSUER_V2,
+                            att._encode_der_utf8_string(att.DEFAULT_OIDC_ISSUER),
+                        ),
+                        critical=False,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_BUILD_SIGNER_URI,
+                            att._encode_der_utf8_string(workflow_uri),
+                        ),
+                        critical=False,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_RUNNER_ENVIRONMENT,
+                            att._encode_der_utf8_string("github-hosted"),
+                        ),
+                        critical=False,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_SOURCE_REPOSITORY_URI,
+                            att._encode_der_utf8_string(f"https://github.com/{repo}"),
+                        ),
+                        critical=False,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_SOURCE_REPOSITORY_DIGEST,
+                            att._encode_der_utf8_string(sha),
+                        ),
+                        critical=False,
+                    )
+                    .add_extension(
+                        x509.UnrecognizedExtension(
+                            att.OID_FULCIO_SOURCE_REPOSITORY_REF,
+                            att._encode_der_utf8_string("refs/heads/main"),
+                        ),
+                        critical=False,
+                    )
+                    .sign(fx["ca_key"], hashes.SHA256())
+                )
+                payload_bytes = raw_statement.encode("utf-8")
+                pae = att.dsse_pae(att.DSSE_IN_TOTO_PAYLOAD_TYPE, payload_bytes)
+                sig_bytes = leaf_key.sign(pae, ec.ECDSA(hashes.SHA256()))
+                bundle = json.loads(json.dumps(base_bundle))
+                bundle["verificationMaterial"]["certificate"]["rawBytes"] = base64.b64encode(
+                    leaf_cert.public_bytes(serialization.Encoding.DER)
+                ).decode("ascii")
+                bundle["dsseEnvelope"]["payload"] = base64.b64encode(payload_bytes).decode("ascii")
+                bundle["dsseEnvelope"]["signatures"] = [
+                    {"sig": base64.b64encode(sig_bytes).decode("ascii")}
+                ]
+                return bundle
+
+            self.assertIn('"status":"PASS"', base_statement_str)
+            cases = [
+                (
+                    "duplicate_status_key",
+                    base_statement_str.replace(
+                        '"status":"PASS"', '"status":"FAIL","status":"PASS"', 1
+                    ),
+                    "duplicada",
+                ),
+                (
+                    "nan_constant",
+                    base_statement_str.replace('"status":"PASS"', '"score":NaN,"status":"PASS"', 1),
+                    "não-finita",
+                ),
+                (
+                    "infinity_constant",
+                    base_statement_str.replace(
+                        '"status":"PASS"', '"score":Infinity,"status":"PASS"', 1
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "neg_infinity_constant",
+                    base_statement_str.replace(
+                        '"status":"PASS"', '"score":-Infinity,"status":"PASS"', 1
+                    ),
+                    "não-finita",
+                ),
+            ]
+            for label, crafted_statement, expected_substr in cases:
+                with self.subTest(case=label):
+                    crafted_bundle = _sign_raw_statement(crafted_statement)
+                    predicate, _, errors = att.verify_sigstore_conformance_bundle(
+                        crafted_bundle,
+                        policy,
+                        expected_repository="rafael-arkhe/arkhe-chain",
+                        expected_component="AuthorizedActionExecutor",
+                        now_utc=att.parse_utc_iso("2026-12-13T16:05:00Z"),
+                    )
+                    self.assertIsNone(predicate)
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"Esperado erro contendo {expected_substr!r}, obtido: {errors}",
+                    )
+
+    def test_strict_json_rejects_duplicate_keys_and_non_finite_in_policy_manifest_and_bundle_files(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _build_oidc_ledger_fixture(tmp_dir)
+
+            # 1. load_oidc_policy: chave duplicada e constantes não-finitas
+            policy_raw = (tmp_dir / "oidc_policy.json").read_text(encoding="utf-8")
+            dup_policy_path = tmp_dir / "oidc_policy_dup.json"
+            dup_policy_path.write_text(
+                policy_raw.replace(
+                    '"oidc_issuer":',
+                    '"oidc_issuer": "https://evil.example", "oidc_issuer":',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            parsed_policy, errs = att.load_oidc_policy(dup_policy_path)
+            self.assertEqual(parsed_policy, {})
+            self.assertTrue(any("duplicada" in err for err in errs), errs)
+
+            for const_val in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(target="oidc_policy", constant=const_val):
+                    nf_policy_path = tmp_dir / f"oidc_policy_{const_val}.json"
+                    nf_policy_path.write_text(
+                        policy_raw.replace(
+                            '"oidc_issuer":',
+                            f'"ttl_override": {const_val}, "oidc_issuer":',
+                            1,
+                        ),
+                        encoding="utf-8",
+                    )
+                    parsed_policy, errs = att.load_oidc_policy(nf_policy_path)
+                    self.assertEqual(parsed_policy, {})
+                    self.assertTrue(any("não-finita" in err for err in errs), errs)
+
+            # 2. _load_release_manifest: chave duplicada e constantes não-finitas
+            manifest_raw = (tmp_dir / "release_manifest.json").read_text(encoding="utf-8")
+            dup_manifest_path = tmp_dir / "release_manifest_dup.json"
+            dup_manifest_path.write_text(
+                manifest_raw.replace(
+                    '"rafael-arkhe/arkhe-chain":',
+                    f'"rafael-arkhe/arkhe-chain": "{"0" * 40}", "rafael-arkhe/arkhe-chain":',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            parsed_manifest, errs = consolidator._load_release_manifest(dup_manifest_path)
+            self.assertEqual(parsed_manifest, {})
+            self.assertTrue(any("duplicada" in err for err in errs), errs)
+
+            for const_val in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(target="release_manifest", constant=const_val):
+                    nf_manifest_path = tmp_dir / f"release_manifest_{const_val}.json"
+                    nf_manifest_path.write_text(
+                        manifest_raw.replace(
+                            '"repositories":',
+                            f'"weight": {const_val}, "repositories":',
+                            1,
+                        ),
+                        encoding="utf-8",
+                    )
+                    parsed_manifest, errs = consolidator._load_release_manifest(nf_manifest_path)
+                    self.assertEqual(parsed_manifest, {})
+                    self.assertTrue(any("não-finita" in err for err in errs), errs)
+
+            # 3. _validate_sigstore_bundle_file: chave duplicada e constantes não-finitas em disco
+            valid_policy, policy_errs = att.load_oidc_policy(tmp_dir / "oidc_policy.json")
+            self.assertEqual(policy_errs, [])
+            valid_shas, manifest_errs = consolidator._load_release_manifest(
+                tmp_dir / "release_manifest.json"
+            )
+            self.assertEqual(manifest_errs, [])
+            aae_bundle_path = tmp_dir / "aae_conformance_report.sigstore.json"
+            bundle_raw = aae_bundle_path.read_text(encoding="utf-8")
+
+            dup_bundle_path = tmp_dir / "aae_dup.sigstore.json"
+            dup_bundle_path.write_text(
+                bundle_raw.replace(
+                    '"mediaType":',
+                    '"mediaType": "application/vnd.evil+json", "mediaType":',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            pred, _, errs = consolidator._validate_sigstore_bundle_file(
+                dup_bundle_path,
+                expected_component="AuthorizedActionExecutor",
+                expected_repository="rafael-arkhe/arkhe-chain",
+                expected_ids=("AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"),
+                oidc_policy=valid_policy,
+                expected_repo_shas=valid_shas,
+                max_age_seconds=att.DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
+                now_utc=att.parse_utc_iso("2026-12-13T16:05:00Z"),
+            )
+            self.assertIsNone(pred)
+            self.assertTrue(any("duplicada" in err for err in errs), errs)
+
+            for const_val in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(target="sigstore_bundle_file", constant=const_val):
+                    nf_bundle_path = tmp_dir / f"aae_{const_val}.sigstore.json"
+                    nf_bundle_path.write_text(
+                        bundle_raw.replace(
+                            '"mediaType":',
+                            f'"extra": {const_val}, "mediaType":',
+                            1,
+                        ),
+                        encoding="utf-8",
+                    )
+                    pred, _, errs = consolidator._validate_sigstore_bundle_file(
+                        nf_bundle_path,
+                        expected_component="AuthorizedActionExecutor",
+                        expected_repository="rafael-arkhe/arkhe-chain",
+                        expected_ids=("AAE-1", "AAE-2", "AAE-3", "AAE-4", "AAE-5", "AAE-6"),
+                        oidc_policy=valid_policy,
+                        expected_repo_shas=valid_shas,
+                        max_age_seconds=att.DEFAULT_MAX_ATTESTATION_AGE_SECONDS,
+                        now_utc=att.parse_utc_iso("2026-12-13T16:05:00Z"),
+                    )
+                    self.assertIsNone(pred)
+                    self.assertTrue(any("não-finita" in err for err in errs), errs)
+
+            # 4. main --check: consolidated_conformance_report.json com chave duplicada ou NaN
+            self.assertEqual(
+                consolidator.main(
+                    [
+                        "--audits-dir",
+                        str(tmp_dir),
+                        "--timestamp",
+                        "2026-12-13T16:05:00Z",
+                        "--write",
+                    ]
+                ),
+                0,
+            )
+            cons_json_path = tmp_dir / "consolidated_conformance_report.json"
+            cons_raw = cons_json_path.read_text(encoding="utf-8")
+            for label, mutated in (
+                (
+                    "duplicate_key",
+                    cons_raw.replace('"verdict":', '"verdict": "BLOCKED", "verdict":', 1),
+                ),
+                (
+                    "nan_constant",
+                    cons_raw.replace('"verdict":', '"drift": NaN, "verdict":', 1),
+                ),
+            ):
+                with self.subTest(target="consolidated_check", case=label):
+                    cons_json_path.write_text(mutated, encoding="utf-8")
+                    rc = consolidator.main(
+                        [
+                            "--audits-dir",
+                            str(tmp_dir),
+                            "--timestamp",
+                            "2026-12-13T16:05:00Z",
+                            "--check",
+                        ]
+                    )
+                    self.assertEqual(rc, 1)
+
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:

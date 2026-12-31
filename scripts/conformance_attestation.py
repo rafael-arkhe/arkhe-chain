@@ -290,8 +290,8 @@ def load_oidc_policy(path: Path) -> tuple[dict[str, Any], list[str]]:
     if not path.exists():
         return {}, [f"Registro de política OIDC ausente: {path}"]
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {}, [f"Registro de política OIDC corrompido ({path}): {exc}"]
 
     if not isinstance(raw, dict):
@@ -582,7 +582,7 @@ def verify_sigstore_conformance_bundle(
 
     # 5. Decodificação do in-toto Statement v1 e validação do predicado
     try:
-        statement = json.loads(payload_bytes.decode("utf-8"))
+        statement = loads_strict_json(payload_bytes.decode("utf-8"))
     except Exception as exc:
         errors.append(f"Statement in-toto JSON inválido no payload DSSE: {exc}")
         return None, provenance, errors
