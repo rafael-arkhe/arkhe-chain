@@ -31,7 +31,7 @@ POLYGLOT_CBOR_CORPUS_DIR = (
     REPO_ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
 )
 POLYGLOT_CBOR_SSOT_REPO = "rafael-arkhe/arkhe-os"
-POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539"
+POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
 POLYGLOT_CBOR_AOS_VECTORS_PATH = (
     "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
 )
@@ -597,7 +597,40 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
         "Conjunto de arquivos .cbor em disco diverge de manifest.json (órfãos ou faltantes)",
     )
 
-    # 4. Correção normativa obrigatória CBOR-N018 (schema_profile_validation, proibido cbor_parser_syntax).
+    # 4. Emendas normativas obrigatórias CBOR-N002 (AOS-CBOR-C14N-1 int_only) e CBOR-N018 (schema_profile_validation).
+    n002_amend = (manifest.get("normative_amendments") or {}).get("CBOR-N002")
+    _require(isinstance(n002_amend, dict), "manifest.json: normative_amendments.CBOR-N002 ausente")
+    _require(
+        n002_amend.get("subprofile") == "AOS-CBOR-C14N-1"
+        and n002_amend.get("map_key_policy") == "int_only"
+        and n002_amend.get("superset_profile") == "ARKHE-CBOR-C14N-1"
+        and n002_amend.get("superset_map_key_policy") == "int_or_tstr"
+        and n002_amend.get("expected_error_code") == "ERR_CBOR_NON_INTEGER_MAP_KEY"
+        and n002_amend.get("error_layer") == "cbor_parser_syntax",
+        "manifest.json: emenda normativa CBOR-N002 inválida",
+    )
+    n002_fx = next((fx for fx in fixtures if fx.get("id") == "CBOR-N002"), None)
+    _require(
+        isinstance(n002_fx, dict)
+        and n002_fx.get("subprofile") == "AOS-CBOR-C14N-1"
+        and n002_fx.get("map_key_policy") == "int_only",
+        "manifest.json: fixture CBOR-N002 deve declarar subprofile=AOS-CBOR-C14N-1 e map_key_policy=int_only",
+    )
+    n002_rule = next(
+        (
+            r
+            for r in (error_registry.get("normative_rules") or [])
+            if r.get("rule_id") == "CBOR-N002-AOS-SUBPROFILE-BOUNDARY"
+        ),
+        None,
+    )
+    _require(
+        isinstance(n002_rule, dict)
+        and n002_rule.get("required_subprofile") == "AOS-CBOR-C14N-1"
+        and n002_rule.get("map_key_policy") == "int_only",
+        "error-registry.json: regra normativa CBOR-N002-AOS-SUBPROFILE-BOUNDARY inválida ou ausente",
+    )
+
     n018_amend = (manifest.get("normative_amendments") or {}).get("CBOR-N018")
     _require(isinstance(n018_amend, dict), "manifest.json: normative_amendments.CBOR-N018 ausente")
     _require(
@@ -646,8 +679,16 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
         isinstance(trace_rows, list) and len(trace_rows) == 34,
         "traceability.json: fixture_traceability deve conter exatamente 34 entradas",
     )
+    traced_n002 = False
     traced_n018 = False
     for row in trace_rows:
+        if row.get("fixture_id") == "CBOR-N002":
+            traced_n002 = True
+            _require(
+                row.get("subprofile") == "AOS-CBOR-C14N-1"
+                and row.get("map_key_policy") == "int_only",
+                "traceability.json: classificação normativa de CBOR-N002 violada",
+            )
         if row.get("fixture_id") == "CBOR-N018":
             traced_n018 = True
             _require(
@@ -655,6 +696,7 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
                 and row.get("forbidden_layer_classification") == "cbor_parser_syntax",
                 "traceability.json: classificação normativa de CBOR-N018 violada",
             )
+    _require(traced_n002, "traceability.json: CBOR-N002 ausente")
     _require(traced_n018, "traceability.json: CBOR-N018 ausente")
 
     cov = traceability.get("coverage_summary") or {}
@@ -1155,6 +1197,14 @@ class VerifyVectorsContractTests(unittest.TestCase):
             target = corpus_copy / "fixtures" / "negative" / "CBOR-N018.cbor"
             target.write_bytes(b"\xa1\x01\x19\x01\x01")
 
+        def _tamper_n002_subprofile(corpus_copy: Path) -> None:
+            manifest_path = corpus_copy / "manifest.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["normative_amendments"].pop("CBOR-N002", None)
+            manifest_path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+
         def _tamper_n018_syntax_layer(corpus_copy: Path) -> None:
             manifest_path = corpus_copy / "manifest.json"
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1185,6 +1235,7 @@ class VerifyVectorsContractTests(unittest.TestCase):
         for label, mutator in (
             ("missing_fixture_cbor", _tamper_missing_fixture),
             ("corrupted_fixture_bytes", _tamper_corrupted_bytes),
+            ("cbor_n002_missing_amendment", _tamper_n002_subprofile),
             ("cbor_n018_wrong_layer", _tamper_n018_syntax_layer),
             ("parsers_lock_disabled", _tamper_unlock_parsers),
             ("simulated_parser_run", _tamper_simulated_parser_run),
