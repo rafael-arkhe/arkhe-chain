@@ -550,3 +550,28 @@ def test_canonical_nfc_jcs_sha256_delegates_fail_closed_to_experiment_contract()
     audit_digest = payload.pop("audit_digest")
     assert audit_digest == hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
     assert assessment.verify_audit_digest() is True
+
+
+def test_human_parity_runner_strict_sha256_rejects_newline_and_whitespace() -> None:
+    """Fail-closed: `_require_sha256_hex` rejeita `\\n` e espaços nas bordas sem `.strip()` silencioso."""
+    import arkhe_runtime.human_parity_runner as runner_mod
+
+    assert not hasattr(runner_mod, "_SHA256_HEX_RE")
+
+    valid_hex = "b" * 64
+    assert runner_mod._require_sha256_hex(valid_hex, "content_hash") == valid_hex
+    assert runner_mod._require_sha256_hex(valid_hex.upper(), "content_hash") == valid_hex
+
+    for bad_hex in (
+        f"{valid_hex}\n",
+        f"\n{valid_hex}",
+        f" {valid_hex}",
+        f"{valid_hex} ",
+        f" {valid_hex} ",
+        f" {valid_hex}\n",
+        f"{valid_hex[:32]} {valid_hex[32:]}",
+        f"0x{valid_hex}",
+    ):
+        with pytest.raises(HumanParityRunnerError) as exc_info:
+            runner_mod._require_sha256_hex(bad_hex, "content_hash")
+        assert exc_info.value.reason == "invalid_content_hash_digest"

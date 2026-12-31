@@ -1576,3 +1576,38 @@ def test_verify_ed25519_proposal_signature_rejects_non_strict_hex() -> None:
         )
         assert ok_bad is False
         assert reason_bad == "invalid_trusted_proposer_pubkey_hex"
+
+
+def test_self_modification_state_digest_rejects_trailing_newline_and_whitespace() -> None:
+    """Fail-closed: `_check_digest_and_signature` e preservação forense rejeitam `\\n` e whitespace em digests."""
+    assert not hasattr(self_modification_module, "_LOWER_HEX_64_RE")
+
+    cycle = AgenticCognitiveCycle(
+        identity="b4-strict-hex-node",
+        allow_simulation_fallback=True,
+    )
+    modifier: ControlledSelfModifier = cycle.self_modifier
+    current_digest = canonical_state_digest(cycle.capture_modifiable_state())
+
+    for bad_digest in (
+        f"{current_digest}\n",
+        f"\n{current_digest}",
+        f" {current_digest}",
+        f"{current_digest} ",
+        current_digest.upper(),
+    ):
+        proposal = SelfModificationProposal(
+            proposal_id="b4-strict-hex-newline",
+            target_domain="runtime.operational_parameters",
+            parameter_updates={"meta.alpha": 45.0},
+            skill_updates={},
+            state_digest_before=bad_digest,
+            rationale="Teste negativo de digest com newline/whitespace.",
+            proposal_digest="0" * 64,
+        )
+        check = modifier._check_digest_and_signature(
+            proposal,
+            current_state_digest=bad_digest,
+        )
+        assert check.passed is False
+        assert check.reason_code == "INVALID_STATE_DIGEST_BEFORE"

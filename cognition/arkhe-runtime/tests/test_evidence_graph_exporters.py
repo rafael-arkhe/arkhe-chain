@@ -528,3 +528,44 @@ def test_canonical_json_rejects_nan_infinity_and_lone_surrogates() -> None:
             )
         assert strict_surrogate_exc.value.code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
         assert "invalid_utf8_surrogate" in str(strict_surrogate_exc.value)
+
+
+def test_evidence_graph_exporters_strict_sha256_rejects_newline_and_whitespace() -> None:
+    """Fail-closed: `_validate_optional_sha256` rejeita `\\n` e espaços nas bordas sem `.strip()` silencioso."""
+    import arkhe_runtime.evidence_graph_exporters as exporters_mod
+
+    assert not hasattr(exporters_mod, "_SHA256_HEX_RE")
+
+    valid_hex = "a" * 64
+    assert (
+        exporters_mod._validate_optional_sha256(valid_hex, field_name="digest_sha256") == valid_hex
+    )
+    assert (
+        exporters_mod._validate_optional_sha256(valid_hex.upper(), field_name="digest_sha256")
+        == valid_hex
+    )
+    assert exporters_mod._validate_optional_sha256(None, field_name="digest_sha256") is None
+
+    for bad_hex in (
+        f"{valid_hex}\n",
+        f"\n{valid_hex}",
+        f" {valid_hex}",
+        f"{valid_hex} ",
+        f" {valid_hex} ",
+        f" {valid_hex}\n",
+        f"{valid_hex[:32]} {valid_hex[32:]}",
+        f"0x{valid_hex}",
+    ):
+        with pytest.raises(EvidenceGraphExportError) as exc_info:
+            exporters_mod._validate_optional_sha256(bad_hex, field_name="digest_sha256")
+        assert exc_info.value.code is EvidenceGraphRejectionCode.INVALID_DIGEST
+
+        bad_node = EvidenceGraphNode(
+            node_id="node-bad-digest",
+            kind="artifact",
+            label="Nó com digest malformado",
+            digest_sha256=bad_hex,
+        )
+        with pytest.raises(EvidenceGraphExportError) as node_exc:
+            bad_node.canonicalized()
+        assert node_exc.value.code is EvidenceGraphRejectionCode.INVALID_DIGEST
