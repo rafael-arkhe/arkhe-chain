@@ -761,6 +761,45 @@ mod tests {
     }
 
     #[test]
+    fn parse_workload_identity_rejects_duplicate_keys_inline_and_file() {
+        let wi = sample_workload_identity();
+        let base_json = serde_json::to_string(&wi).expect("serializar WorkloadIdentity");
+        let dup_inline = base_json.replacen(
+            "{",
+            r#"{"workload_id":"spiffe://arkhe.local/ns/attacker/sa/spoof","#,
+            1,
+        );
+
+        let inline_err = parse_workload_identity(Some(dup_inline.clone()))
+            .expect_err("JSON inline com chave duplicada deve falhar fechado (F0.1)");
+        let inline_msg = inline_err.to_string();
+        assert!(
+            inline_msg.contains("FAIL_CLOSED") && inline_msg.contains("F0.1"),
+            "erro inline deve indicar rejeição F0.1, obteve: {inline_msg}"
+        );
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-cli-wi-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, dup_inline.as_bytes()).expect("gravar JSON com chave duplicada");
+        let file_err = parse_workload_identity(Some(path.to_string_lossy().into_owned()))
+            .expect_err(
+                "arquivo JSON com chave duplicada deve falhar fechado via arkhe_flow::read_json",
+            );
+        let _ = std::fs::remove_file(&path);
+        let file_msg = file_err.to_string();
+        assert!(
+            file_msg.contains("FAIL_CLOSED") && file_msg.contains("F0.1"),
+            "erro em arquivo deve indicar rejeição F0.1, obteve: {file_msg}"
+        );
+    }
+
+    #[test]
     fn cli_verify_zkagent_parses_bundle_trust_and_mmr_flags() {
         let cli = Cli::try_parse_from([
             "arkhe-provenance-mcp",
@@ -820,6 +859,33 @@ mod tests {
         assert!(
             msg.contains("excede o limite"),
             "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn pricing_boot_config_rejects_duplicate_keys() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-pricing-boot-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        // Em BTreeMap, `serde_json::from_slice` aceitaria a última chave silenciosamente;
+        // `parse_strict_json_slice` (F0.1) deve rejeitar fail-closed.
+        let payload =
+            br#"{"current_plan_entitlements":{"starter":["verify"],"starter":["admin"]}}"#;
+        std::fs::write(&path, payload).expect("gravar pricing boot config com chave duplicada");
+
+        let err = load_pricing_boot_config(&path).expect_err(
+            "ARKHE_PRICING_BOOT_CONFIG com chave duplicada em mapa deve falhar fechado (F0.1)",
+        );
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("F0.1"),
+            "erro deve indicar rejeição F0.1 por chave duplicada, obteve: {msg}"
         );
     }
 

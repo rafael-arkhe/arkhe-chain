@@ -15,7 +15,7 @@ from arkhe_arm_bc import isolate_untrusted_context, native_call
 from generality_pilot import digest
 from ollama_arm_a import SAMPLING_SEED, SAMPLING_TEMPERATURE, check_matches_manifest, generate
 from prompt_firewall import build_structured_messages
-from python_citation_crosscheck import UnsupportedProfile, check_export
+from python_citation_crosscheck import UnsupportedProfile, check_export, strict_json
 from tool_broker import BudgetExceeded, ToolBroker
 
 RETRIEVAL_SYSTEM_INSTRUCTION = (
@@ -35,9 +35,10 @@ def verify_pinned_nli_model(nli_model):
     if (
         not isinstance(expected, str)
         or len(expected) != 64
+        or expected == "0" * 64
         or any(c not in "0123456789abcdef" for c in expected)
     ):
-        raise ValueError("nli_model.sha256 must be 64-char lowercase hex")
+        raise ValueError("nli_model.sha256 must be non-zero 64-char lowercase hex")
     path = nli_model.get("path")
     if path is not None:
         resolved = Path(path).resolve(strict=True)
@@ -58,7 +59,7 @@ def retrieval_call(executable, payload, broker):
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     broker.remaining_seconds()
-    return json.loads(process.stdout)
+    return strict_json(process.stdout)
 
 
 def seal_evidence(executable, output, evidence, broker):
@@ -100,7 +101,7 @@ def seal_evidence(executable, output, evidence, broker):
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     broker.remaining_seconds()
-    return json.loads(process.stdout)
+    return strict_json(process.stdout)
 
 
 def run(
@@ -487,11 +488,11 @@ if __name__ == "__main__":
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--worm-replica", type=Path, action="append")
     args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8"))
+    config = strict_json(args.config.read_text(encoding="utf-8"))
     if args.n_threads is not None:
         config["n_threads"] = args.n_threads
     if args.tee_profile is not None:
-        config["tee_profile"] = json.loads(args.tee_profile.read_text(encoding="utf-8"))
+        config["tee_profile"] = strict_json(args.tee_profile.read_text(encoding="utf-8"))
     evidence = None
     if args.worm_replica:
         if not (args.evidence_exe and args.wer_trust and config.get("tee_profile")):
@@ -528,7 +529,7 @@ if __name__ == "__main__":
                 journal=args.journal,
             )
         )
-    corpus = json.loads(args.corpus.read_text(encoding="utf-8"))
+    corpus = strict_json(args.corpus.read_text(encoding="utf-8"))
     wall_clock = config.get("max_wall_clock", args.max_wall_clock)
     result = run(
         config,
