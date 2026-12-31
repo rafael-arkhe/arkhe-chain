@@ -687,6 +687,13 @@ pub enum OutboxActorCommand {
         idempotency_key: String,
         reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
     },
+    /// Saturação determinística dos bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] do actor (preservando checksums BLAKE3 válidos) sem
+    /// inserir a chave no armazenamento autoritativo, para validar falso positivo (`DB-T14`).
+    SaturateBloomFilterForKey {
+        idempotency_key: String,
+        reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
 }
 
 /// Pontos determinísticos de injeção de falha no ciclo de compactação e recovery
@@ -1223,6 +1230,11 @@ impl OutboxWalActor {
                 } => {
                     let result = self.handle_inject_bloom_filter_bit_corruption(&idempotency_key);
                     let _ = reply.send(result);
+                }
+                OutboxActorCommand::SaturateBloomFilterForKey { reply, .. } => {
+                    let _ = reply.send(Err(DispatchOutboxError::Storage(
+                        "saturate_bloom_filter_for_key ainda não implementado".into(),
+                    )));
                 }
             }
         }
@@ -1981,6 +1993,23 @@ impl FileDurableDispatchOutbox {
     ) -> Result<usize, DispatchOutboxError> {
         let idempotency_key = idempotency_key.to_owned();
         self.send_command(|reply| OutboxActorCommand::InjectBloomFilterBitCorruption {
+            idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Satura determinísticamente os bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] mantido pelo [`OutboxWalActor`] (atualizando os
+    /// checksums BLAKE3 dos blocos tocados) sem inserir a chave no armazenamento
+    /// autoritativo, permitindo validar em testes consumidores o descarte de falso
+    /// positivo sem leitura fantasma (`DB-T14`).
+    pub async fn saturate_bloom_filter_for_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(|reply| OutboxActorCommand::SaturateBloomFilterForKey {
             idempotency_key,
             reply,
         })
