@@ -66,12 +66,14 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
 from arkhe_runtime.f01_jcs_core import strict_json_loads  # noqa: E402
 from arkhe_runtime.mlops_tracking import (  # noqa: E402
     DRIFT_ENVELOPE_SCHEMA_VERSION,
+    ClaimScope,
     DriftCheckVerdict,
     DriftEnvelope,
     EvalRunRecord,
     MlflowOrLocalTracker,
     MlopsConfigError,
     MlopsTrackingError,
+    ProxyDatasetKind,
     compute_dvc_manifest_sha256,
     evaluate_drift_envelope,
 )
@@ -107,6 +109,8 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "sdlc_predictive_model",
         "max_presto_recoverable_r2",
         "required_circular_ablation_features",
+        "presto_dataset_kind",
+        "presto_claimed_scope",
         "schema_version",
     }
 )
@@ -290,6 +294,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Caminho opcional de JSON de auditoria PRESTO (same-row diff_k/pct_change_k "
             "e ablação obrigatória de features circulares SDLC)."
+        ),
+    )
+    parser.add_argument(
+        "--presto-dataset-kind",
+        default=None,
+        help=(
+            "Tipo de dataset PRESTO (travis_torrent, perfherder, ghalogs, squad ou "
+            "synthetic_gaussian_copula) para trava epistêmica anti-overclaim."
+        ),
+    )
+    parser.add_argument(
+        "--presto-claimed-scope",
+        default=None,
+        help=(
+            "Escopo epistêmico reivindicado PRESTO (DESCRIPTIVE_PROXY_CORRELATION, "
+            "BENCHMARK_DIAGNOSTIC, SYNTHETIC_STRESS_TEST, CI_OBSERVATIONAL_TELEMETRY "
+            "ou PRODUCTION_UPTIME_CAUSAL)."
         ),
     )
     parser.add_argument(
@@ -825,6 +846,8 @@ def build_eval_run_record_from_receipt(
     algorithm_card_digest: str | None = None,
     calibration_shift_evidence_digest: str | None = None,
     presto_audit_receipt_digest: str | None = None,
+    presto_dataset_kind: str | ProxyDatasetKind | None = None,
+    presto_claimed_scope: str | ClaimScope | None = None,
     extra_artifact_digests: Mapping[str, str] | None = None,
 ) -> EvalRunRecord:
     """Converte `EvaluationReceipt` verificado em `EvalRunRecord` canônico."""
@@ -905,6 +928,8 @@ def build_eval_run_record_from_receipt(
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         presto_audit_receipt_digest=presto_audit_receipt_digest,
+        presto_dataset_kind=presto_dataset_kind,
+        presto_claimed_scope=presto_claimed_scope,
         artifact_digests=artifact_digests,
         tags=tags,
     )
@@ -929,6 +954,8 @@ def ingest_eval_receipt(
     algorithm_card_json_path: Path | None = None,
     calibration_evidence_json_path: Path | None = None,
     presto_audit_json_path: Path | None = None,
+    presto_dataset_kind: str | ProxyDatasetKind | None = None,
+    presto_claimed_scope: str | ClaimScope | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
     checked_at: int | None = None,
@@ -1009,6 +1036,16 @@ def ingest_eval_receipt(
         if isinstance(wrapper_meta.get("model_version"), str)
         else None
     )
+    resolved_presto_dataset_kind = (
+        presto_dataset_kind
+        if presto_dataset_kind is not None
+        else wrapper_meta.get("presto_dataset_kind")
+    )
+    resolved_presto_claimed_scope = (
+        presto_claimed_scope
+        if presto_claimed_scope is not None
+        else wrapper_meta.get("presto_claimed_scope")
+    )
 
     record = build_eval_run_record_from_receipt(
         receipt,
@@ -1021,6 +1058,8 @@ def ingest_eval_receipt(
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         presto_audit_receipt_digest=presto_audit_receipt_digest,
+        presto_dataset_kind=resolved_presto_dataset_kind,
+        presto_claimed_scope=resolved_presto_claimed_scope,
         extra_artifact_digests=extra_artifact_digests,
     )
 
@@ -1081,6 +1120,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             algorithm_card_json_path=args.algorithm_card_json,
             calibration_evidence_json_path=args.calibration_evidence_json,
             presto_audit_json_path=args.presto_audit_json,
+            presto_dataset_kind=args.presto_dataset_kind,
+            presto_claimed_scope=args.presto_claimed_scope,
             tracking_uri=args.tracking_uri,
             require_mlflow=args.require_mlflow,
         )

@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import unicodedata
 import urllib.error
@@ -49,11 +50,34 @@ from arkhe_runtime.presto_leakage_gate import (
     normalize_feature_name,
 )
 
+
+def _ensure_canonical_reality_compiler_on_path() -> None:
+    """Garante resolução determinística de `python/reality_compiler/` no monorepo."""
+    try:
+        import reality_compiler.presto_telemetry_contract  # noqa: F401
+
+        return
+    except ModuleNotFoundError:
+        python_root = Path(__file__).resolve().parents[3] / "python"
+        if (python_root / "reality_compiler").is_dir():
+            root_str = str(python_root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+
+
+_ensure_canonical_reality_compiler_on_path()
+
+from reality_compiler.presto_telemetry_contract import (  # noqa: E402
+    ClaimScope,
+    ProxyDatasetKind,
+)
+
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
 DRIFT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.drift-check-verdict.v1"
 DRIFT_ENVELOPE_SCHEMA_VERSION = "arkhe.mlops.drift-envelope.v1"
 MLOPS_LEDGER_FILENAME = "experiment_ledger.jsonl"
 MLOPS_TRACKING_INVARIANT = "INV-ARKHE-MLOPS-01"
+PRESTO_EPISTEMIC_OVERCLAIM_REASON = "presto_epistemic_overclaim"
 
 DEFAULT_MAX_LATENCY_P99_MS: float = 100.0
 DEFAULT_MAX_LATENCY_REGRESSION_PCT: float = 15.0
@@ -87,6 +111,7 @@ class DriftVerdictStatus(str, Enum):
     REJECTED_LATENCY_REGRESSION = "REJECTED_LATENCY_REGRESSION"
     REJECTED_QUALITY_REGRESSION = "REJECTED_QUALITY_REGRESSION"
     REJECTED_PRESTO_LEAKAGE = "REJECTED_PRESTO_LEAKAGE"
+    REJECTED_PRESTO_EPISTEMIC_OVERCLAIM = "REJECTED_PRESTO_EPISTEMIC_OVERCLAIM"
     REJECTED_INVALID_RECORD = "REJECTED_INVALID_RECORD"
 
 
@@ -341,6 +366,54 @@ def _normalize_tags(tags: Mapping[str, Any]) -> dict[str, str]:
     return normalized
 
 
+def _normalize_presto_dataset_kind(
+    value: str | ProxyDatasetKind | None,
+    *,
+    field_name: str = "presto_dataset_kind",
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, ProxyDatasetKind):
+        return value.value
+    if not isinstance(value, str) or not value.strip():
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' deve ser ProxyDatasetKind válido; recebido {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    try:
+        return ProxyDatasetKind(value.strip()).value
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in ProxyDatasetKind)
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' inválido: {value!r}. Permitidos: {allowed}.",
+            reason=f"invalid_{field_name}",
+        ) from exc
+
+
+def _normalize_presto_claimed_scope(
+    value: str | ClaimScope | None,
+    *,
+    field_name: str = "presto_claimed_scope",
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, ClaimScope):
+        return value.value
+    if not isinstance(value, str) or not value.strip():
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' deve ser ClaimScope válido; recebido {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    try:
+        return ClaimScope(value.strip()).value
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in ClaimScope)
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' inválido: {value!r}. Permitidos: {allowed}.",
+            reason=f"invalid_{field_name}",
+        ) from exc
+
+
 @dataclass(frozen=True)
 class DriftEnvelope:
     """Envelope operacional fail-closed para detecção de regressão de latência, drift e RAG."""
@@ -360,6 +433,8 @@ class DriftEnvelope:
     sdlc_predictive_model: bool = False
     max_presto_recoverable_r2: float | None = None
     required_circular_ablation_features: tuple[str, ...] = ()
+    presto_dataset_kind: str | ProxyDatasetKind | None = None
+    presto_claimed_scope: str | ClaimScope | None = None
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -497,6 +572,8 @@ class DriftEnvelope:
                 for feat in self.required_circular_ablation_features
             }
         )
+        presto_dataset_kind = _normalize_presto_dataset_kind(self.presto_dataset_kind)
+        presto_claimed_scope = _normalize_presto_claimed_scope(self.presto_claimed_scope)
         canonical: dict[str, Any] = {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
@@ -521,6 +598,10 @@ class DriftEnvelope:
             canonical["require_presto_leakage_audit"] = self.require_presto_leakage_audit
             canonical["required_circular_ablation_features"] = normalized_circular_features
             canonical["sdlc_predictive_model"] = self.sdlc_predictive_model
+        if presto_dataset_kind is not None:
+            canonical["presto_dataset_kind"] = presto_dataset_kind
+        if presto_claimed_scope is not None:
+            canonical["presto_claimed_scope"] = presto_claimed_scope
         return canonical
 
     def compute_envelope_digest(self) -> str:
@@ -547,6 +628,8 @@ class EvalRunRecord:
     algorithm_card_digest: str | None = None
     calibration_shift_evidence_digest: str | None = None
     presto_audit_receipt_digest: str | None = None
+    presto_dataset_kind: str | ProxyDatasetKind | None = None
+    presto_claimed_scope: str | ClaimScope | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -569,6 +652,8 @@ class EvalRunRecord:
         algorithm_card_digest: str | None = None,
         calibration_shift_evidence_digest: str | None = None,
         presto_audit_receipt_digest: str | None = None,
+        presto_dataset_kind: str | ProxyDatasetKind | None = None,
+        presto_claimed_scope: str | ClaimScope | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -659,6 +744,8 @@ class EvalRunRecord:
             algorithm_card_digest=algorithm_card_digest,
             calibration_shift_evidence_digest=calibration_shift_evidence_digest,
             presto_audit_receipt_digest=presto_audit_receipt_digest,
+            presto_dataset_kind=presto_dataset_kind,
+            presto_claimed_scope=presto_claimed_scope,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -715,6 +802,8 @@ class EvalRunRecord:
                 "presto_audit_receipt_digest",
             )
         )
+        presto_dataset_kind = _normalize_presto_dataset_kind(self.presto_dataset_kind)
+        presto_claimed_scope = _normalize_presto_claimed_scope(self.presto_claimed_scope)
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
         canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
@@ -740,6 +829,10 @@ class EvalRunRecord:
             canonical["calibration_shift_evidence_digest"] = calibration_shift_evidence_digest
         if presto_audit_receipt_digest is not None:
             canonical["presto_audit_receipt_digest"] = presto_audit_receipt_digest
+        if presto_dataset_kind is not None:
+            canonical["presto_dataset_kind"] = presto_dataset_kind
+        if presto_claimed_scope is not None:
+            canonical["presto_claimed_scope"] = presto_claimed_scope
         return canonical
 
     def compute_record_digest(self) -> str:
@@ -1256,6 +1349,12 @@ class MlflowOrLocalTracker:
             mlflow_tags["arkhe.presto_audit_receipt_digest"] = canonical_record[
                 "presto_audit_receipt_digest"
             ]
+        if canonical_record.get("presto_dataset_kind") is not None:
+            mlflow_params["presto_dataset_kind"] = canonical_record["presto_dataset_kind"]
+            mlflow_tags["arkhe.presto_dataset_kind"] = canonical_record["presto_dataset_kind"]
+        if canonical_record.get("presto_claimed_scope") is not None:
+            mlflow_params["presto_claimed_scope"] = canonical_record["presto_claimed_scope"]
+            mlflow_tags["arkhe.presto_claimed_scope"] = canonical_record["presto_claimed_scope"]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -1368,6 +1467,8 @@ class MlflowOrLocalTracker:
                 algorithm_card_digest=payload.get("algorithm_card_digest"),
                 calibration_shift_evidence_digest=payload.get("calibration_shift_evidence_digest"),
                 presto_audit_receipt_digest=payload.get("presto_audit_receipt_digest"),
+                presto_dataset_kind=payload.get("presto_dataset_kind"),
+                presto_claimed_scope=payload.get("presto_claimed_scope"),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
                 recorded_at=payload["recorded_at"],
@@ -1937,7 +2038,9 @@ __all__ = [
     "MLOPS_LEDGER_FILENAME",
     "MLOPS_TRACKING_INVARIANT",
     "MLOPS_TRACKING_SCHEMA_VERSION",
+    "PRESTO_EPISTEMIC_OVERCLAIM_REASON",
     "REQUIRED_MLFLOW_TAG_KEYS",
+    "ClaimScope",
     "DriftCheckVerdict",
     "DriftEnvelope",
     "DriftVerdictStatus",
@@ -1951,6 +2054,7 @@ __all__ = [
     "MlflowTrackingError",
     "MlopsConfigError",
     "MlopsTrackingError",
+    "ProxyDatasetKind",
     "build_tracking_client_for_repo",
     "compute_dvc_manifest_sha256",
     "evaluate_drift_envelope",
