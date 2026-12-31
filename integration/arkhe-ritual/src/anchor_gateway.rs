@@ -47,6 +47,7 @@ struct GatewayCosignRequestPayload {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GatewayCosignResponsePayload {
     timestamp_proof: AnchorTimestampProof,
     witness_signatures: Vec<AttestationWitness>,

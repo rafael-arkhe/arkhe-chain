@@ -97,15 +97,16 @@ impl StripeHttps {
         header.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, header);
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .https_only(https_only)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .user_agent("arkhe-ritual-stripe-test/0.1")
-            .build()
-            .map_err(|_| StripeError::Transport)
+        arkhe_core::egress::hardened_http_client_builder(
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            !https_only,
+        )
+        .default_headers(headers)
+        .https_only(https_only)
+        .user_agent("arkhe-ritual-stripe-test/0.1")
+        .build()
+        .map_err(|_| StripeError::Transport)
     }
 
     pub fn new(test_key: &str) -> StripeResult<Self> {
