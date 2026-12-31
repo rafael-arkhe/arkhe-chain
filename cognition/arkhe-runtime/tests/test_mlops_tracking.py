@@ -2859,6 +2859,7 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
         required_circular_ablation_features=("tr_log_testduration", "mean_n_steps"),
     )
 
+    healthy_stat_digest = _hex64("c")
     healthy_record = EvalRunRecord.from_model_manifest(
         run_id="eval-sdlc-presto-clean-001",
         experiment_name="arkhe-sdlc-predictive",
@@ -2874,7 +2875,13 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
         },
         recorded_at=RECORDED_AT,
         presto_audit_receipt_digest=clean_presto_digest,
-        artifact_digests={"presto_audit_receipt_sha256": clean_presto_digest},
+        presto_dataset_kind="travis_torrent",
+        presto_claimed_scope="BENCHMARK_DIAGNOSTIC",
+        presto_stat_validation_receipt_digest=healthy_stat_digest,
+        artifact_digests={
+            "presto_audit_receipt_sha256": clean_presto_digest,
+            "presto_stat_validation_receipt_sha256": healthy_stat_digest,
+        },
     )
     tracker.log_run(healthy_record)
     healthy_verdict = tracker.evaluate_drift(
@@ -3142,6 +3149,43 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
         encoding="utf-8",
     )
 
+    cli_presto_stat_receipt_path = tmp_path / "presto_stat_receipt_clean.json"
+    cli_presto_stat_receipt_path.write_text(
+        json.dumps(
+            {
+                "dataset_name": "travis_torrent",
+                "seed": 42,
+                "outer_folds": 5,
+                "inner_folds": 3,
+                "fixed_mean_r2": 0.41,
+                "nested_mean_r2": 0.44,
+                "reversal_detected": False,
+                "paired_bootstrap_ci": {
+                    "method": "paired_difference",
+                    "n_resamples": 200,
+                    "confidence_level": 0.95,
+                    "point_estimate": 0.03,
+                    "ci_lower": 0.01,
+                    "ci_upper": 0.05,
+                    "statistically_significant": True,
+                },
+                "moving_block_bootstrap_ci": {
+                    "method": "moving_block",
+                    "block_size": 2,
+                    "n_resamples": 200,
+                    "confidence_level": 0.95,
+                    "point_estimate": 0.44,
+                    "ci_lower": 0.36,
+                    "ci_upper": 0.51,
+                    "statistically_significant": True,
+                },
+                "passed": True,
+                "reason_codes": ["OK"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     cli_env = dict(os.environ)
     cli_env.pop("MLFLOW_TRACKING_URI", None)
 
@@ -3171,7 +3215,18 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
         return subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
 
     # 8a. CLI saudável -> rc=0 e PASS.
-    proc_clean = _run_presto_cli(cli_presto_clean_path, "clean")
+    proc_clean = _run_presto_cli(
+        cli_presto_clean_path,
+        "clean",
+        extra_args=[
+            "--presto-dataset-kind",
+            "travis_torrent",
+            "--presto-claim-scope",
+            "BENCHMARK_DIAGNOSTIC",
+            "--presto-stat-receipt-json",
+            str(cli_presto_stat_receipt_path),
+        ],
+    )
     assert proc_clean.returncode == 0, f"CLI PRESTO limpo falhou: {proc_clean.stderr}"
     clean_summary = json.loads(proc_clean.stdout)
     assert clean_summary["verdict"]["passed"] is True
@@ -3263,3 +3318,445 @@ def test_record_mlops_eval_read_json_object_and_conformal_scores_fail_closed(
         with pytest.raises(MlopsTrackingError) as exc_info:
             record_mlops_eval._load_and_audit_calibration_evidence(cal_file, envelope=envelope)
         assert exc_info.value.reason == "missing_conformal_scores"
+
+
+def test_drift_envelope_blocks_presto_production_uptime_overclaim_and_missing_stat_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: bloqueia overclaim PRODUCTION_UPTIME_CAUSAL e ausência/divergência de recibo estatístico PRESTO."""
+    import os
+    import subprocess
+
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+    from arkhe_runtime.mlops_tracking import (
+        PRESTO_NON_PRODUCTION_CAUSAL_DATASETS,
+        PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE,
+        PRESTO_REASON_EPISTEMIC_OVERCLAIM,
+        PRESTO_REASON_MISSING_STAT_RECEIPT,
+        PRESTO_REASON_STAT_RECEIPT_MISMATCH,
+        PrestoClaimAndStatVerdict,
+        evaluate_drift_envelope,
+        evaluate_presto_claim_boundary,
+    )
+    from arkhe_runtime.presto_leakage_gate import (
+        CircularAblationRecord,
+        DefaultPrestoLeakageAuditor,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "presto_claim_boundary_ledger.jsonl")
+
+    # 1. Envelope com `require_presto_claim_boundary=True` (sem precisar de leakage audit).
+    claim_envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+        require_presto_claim_boundary=True,
+    )
+    valid_stat_digest = _hex64("c")
+
+    # 1a. Todos os 5 datasets proxy/sintéticos reivindicando PRODUCTION_UPTIME_CAUSAL -> bloqueio fail-closed.
+    assert PRESTO_NON_PRODUCTION_CAUSAL_DATASETS == frozenset(
+        {"travis_torrent", "perfherder", "ghalogs", "squad", "synthetic_gaussian_copula"}
+    )
+    for dataset_kind in sorted(PRESTO_NON_PRODUCTION_CAUSAL_DATASETS):
+        overclaim_record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-overclaim-{dataset_kind}",
+            experiment_name="arkhe-presto-claim-boundary",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"dataset_kind": dataset_kind},
+            metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.04},
+            recorded_at=RECORDED_AT,
+            presto_dataset_kind=dataset_kind,
+            presto_claimed_scope=PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE,
+            presto_stat_validation_receipt_digest=valid_stat_digest,
+            artifact_digests={"presto_stat_validation_receipt_sha256": valid_stat_digest},
+        )
+        verdict = evaluate_drift_envelope(
+            overclaim_record,
+            claim_envelope,
+            checked_at=RECORDED_AT + 10,
+        )
+        assert verdict.passed is False
+        assert verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+        assert PRESTO_REASON_EPISTEMIC_OVERCLAIM in verdict.reasons
+
+    # 1b. Dataset sintético reivindicando CI_OBSERVATIONAL_TELEMETRY -> bloqueio fail-closed.
+    synth_ci_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-synth-ci-overclaim",
+        experiment_name="arkhe-presto-claim-boundary",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"dataset_kind": "synthetic_gaussian_copula"},
+        metrics={"latency_p99_ms": 42.0, "embedding_drift_psi": 0.04},
+        recorded_at=RECORDED_AT + 1,
+        presto_dataset_kind="synthetic_gaussian_copula",
+        presto_claimed_scope="CI_OBSERVATIONAL_TELEMETRY",
+        presto_stat_validation_receipt_digest=valid_stat_digest,
+    )
+    synth_ci_verdict = evaluate_drift_envelope(
+        synth_ci_record,
+        claim_envelope,
+        checked_at=RECORDED_AT + 11,
+    )
+    assert synth_ci_verdict.passed is False
+    assert synth_ci_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+    assert PRESTO_REASON_EPISTEMIC_OVERCLAIM in synth_ci_verdict.reasons
+
+    # 2. Ausência de `presto_stat_validation_receipt_digest` quando `sdlc_predictive_model=True`.
+    auditor = DefaultPrestoLeakageAuditor()
+    clean_features = ["commit_churn_log", "author_experience_days", "files_touched_count"]
+    clean_rows = [
+        [1.2, 42.0, 3.0],
+        [2.7, 15.0, 9.0],
+        [0.4, 120.0, 1.0],
+        [3.1, 8.0, 14.0],
+        [1.8, 67.0, 5.0],
+        [2.2, 31.0, 7.0],
+        [0.9, 95.0, 2.0],
+        [2.9, 19.0, 11.0],
+    ]
+    clean_targets = [18.5, 41.0, 11.2, 29.4, 36.8, 15.0, 24.3, 52.1]
+    valid_ablations = (
+        CircularAblationRecord(
+            feature_name="tr_log_testduration",
+            metric_name="f1",
+            baseline_metric=0.91,
+            ablated_metric=0.81,
+            ablation_applied_to_candidate=True,
+        ),
+        CircularAblationRecord(
+            feature_name="mean_n_steps",
+            metric_name="f1",
+            baseline_metric=0.89,
+            ablated_metric=0.82,
+            ablation_applied_to_candidate=True,
+        ),
+    )
+    clean_leakage_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=clean_features,
+        rows=clean_rows,
+        targets=clean_targets,
+        circular_ablations=valid_ablations,
+        candidate_feature_names=clean_features,
+    )
+    clean_leakage_digest = clean_leakage_receipt.compute_receipt_digest()
+
+    sdlc_envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+        sdlc_predictive_model=True,
+    )
+    # `sdlc_predictive_model=True` ativa automaticamente `require_presto_claim_boundary=True`.
+    assert sdlc_envelope.to_canonical_dict()["require_presto_claim_boundary"] is True
+
+    missing_stat_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-sdlc-missing-stat-receipt",
+        experiment_name="arkhe-sdlc-predictive",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"model_family": "gbdt-sdlc"},
+        metrics={
+            "latency_p99_ms": 48.0,
+            "embedding_drift_psi": 0.04,
+            "presto_same_row_leakage_count": 0.0,
+            "presto_circular_ablation_verified": 1.0,
+            "presto_max_recoverable_r2": clean_leakage_receipt.max_recoverable_r2,
+        },
+        recorded_at=RECORDED_AT + 20,
+        presto_audit_receipt_digest=clean_leakage_digest,
+        presto_dataset_kind="perfherder",
+        presto_claimed_scope="BENCHMARK_DIAGNOSTIC",
+    )
+    missing_stat_verdict = evaluate_drift_envelope(
+        missing_stat_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 25,
+        presto_verdict=clean_leakage_receipt,
+    )
+    assert missing_stat_verdict.passed is False
+    assert missing_stat_verdict.status is DriftVerdictStatus.REJECTED_INVALID_RECORD
+    assert PRESTO_REASON_MISSING_STAT_RECEIPT in missing_stat_verdict.reasons
+
+    # 3. Divergência de `presto_stat_validation_receipt_digest` -> REJECTED_PRESTO_CLAIM_BOUNDARY.
+    claim_verdict = evaluate_presto_claim_boundary(
+        model_or_report_id="eval-sdlc-valid",
+        dataset_kind="perfherder",
+        claimed_scope="BENCHMARK_DIAGNOSTIC",
+        stat_validation_passed=True,
+        stat_receipt_digest=valid_stat_digest,
+    )
+    assert isinstance(claim_verdict, PrestoClaimAndStatVerdict)
+    assert claim_verdict.passed is True
+
+    mismatched_stat_record = replace(
+        missing_stat_record,
+        run_id="eval-sdlc-mismatched-stat",
+        presto_stat_validation_receipt_digest=_hex64("d"),
+    )
+    mismatch_verdict = evaluate_drift_envelope(
+        mismatched_stat_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 30,
+        presto_verdict=clean_leakage_receipt,
+        presto_claim_verdict=claim_verdict,
+    )
+    assert mismatch_verdict.passed is False
+    assert mismatch_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+    assert PRESTO_REASON_STAT_RECEIPT_MISMATCH in mismatch_verdict.reasons
+
+    # 4. Caminho saudável completo: escopo proxy permitido + recibo estatístico coerente -> PASS e persistência no ledger.
+    healthy_record = replace(
+        missing_stat_record,
+        run_id="eval-sdlc-valid",
+        presto_stat_validation_receipt_digest=valid_stat_digest,
+        artifact_digests={
+            **dict(missing_stat_record.artifact_digests),
+            "presto_audit_receipt_sha256": clean_leakage_digest,
+            "presto_stat_validation_receipt_sha256": valid_stat_digest,
+        },
+    )
+    tracker.log_run(healthy_record)
+    healthy_verdict = tracker.evaluate_drift(
+        healthy_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 35,
+        presto_verdict=clean_leakage_receipt,
+        presto_claim_verdict=claim_verdict,
+    )
+    assert healthy_verdict.passed is True
+    assert healthy_verdict.status is DriftVerdictStatus.PASS
+    persisted = tracker.read_records()[0]
+    assert persisted.presto_dataset_kind == "perfherder"
+    assert persisted.presto_claimed_scope == "BENCHMARK_DIAGNOSTIC"
+    assert persisted.presto_stat_validation_receipt_digest == valid_stat_digest
+
+    # 5. Validação end-to-end via CLI `scripts/record_mlops_eval.py` com as novas flags.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    eval_receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-presto-claim-cli-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-presto-claim",
+        receipt_id="eval-presto-claim-cli-2026-001",
+        issued_at=RECORDED_AT + 40,
+    )
+    cli_receipt_path = tmp_path / "claim_cli_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": eval_receipt.to_dict(),
+                "receipt_hash": eval_receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 45.0, "embedding_drift_psi": 0.04},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "claim_cli_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "sdlc_predictive_model": True,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_presto_audit_path = tmp_path / "claim_cli_presto_audit.json"
+    cli_presto_audit_path.write_text(
+        json.dumps(
+            {
+                "feature_names": clean_features,
+                "rows": clean_rows,
+                "targets": clean_targets,
+                "candidate_feature_names": clean_features,
+                "circular_ablations": [
+                    {
+                        "feature_name": "tr_log_testduration",
+                        "metric_name": "f1",
+                        "baseline_metric": 0.91,
+                        "ablated_metric": 0.81,
+                        "ablation_applied_to_candidate": True,
+                    },
+                    {
+                        "feature_name": "mean_n_steps",
+                        "metric_name": "f1",
+                        "baseline_metric": 0.89,
+                        "ablated_metric": 0.82,
+                        "ablation_applied_to_candidate": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Entrada bruta de nested-CV + moving-block/paired-difference bootstrap (recomputada via reality_compiler.presto_stat_validation).
+    x1 = [float(i) * 0.5 for i in range(1, 31)]
+    x2 = [float((i * 7) % 11) * 0.3 for i in range(1, 31)]
+    y = [
+        2.0 * a - 0.8 * b + 1.5 + (0.15 if i % 2 == 0 else -0.15)
+        for i, (a, b) in enumerate(zip(x1, x2, strict=True))
+    ]
+    cli_stat_input_path = tmp_path / "claim_cli_stat_input.json"
+    cli_stat_input_path.write_text(
+        json.dumps(
+            {
+                "dataset_name": "perfherder",
+                "features": {"x1": x1, "x2": x2},
+                "target": y,
+                "fixed_param": 0.1,
+                "candidate_params": [0.01, 0.1, 1.0],
+                "outer_folds": 5,
+                "inner_folds": 3,
+                "seed": 42,
+                "bootstrap_resamples": 100,
+                "bootstrap_block_size": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    def _run_claim_cli(case_name: str, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / f"claim_cli_ledger_{case_name}.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--presto-audit-json",
+            str(cli_presto_audit_path),
+            *extra_args,
+        ]
+        return subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
+
+    # 5a. CLI válido com nested-CV/bootstrap + BENCHMARK_DIAGNOSTIC -> rc=0 e PASS.
+    proc_ok = _run_claim_cli(
+        "ok",
+        [
+            "--presto-dataset-kind",
+            "perfherder",
+            "--presto-claim-scope",
+            "BENCHMARK_DIAGNOSTIC",
+            "--presto-stat-receipt-json",
+            str(cli_stat_input_path),
+        ],
+    )
+    assert proc_ok.returncode == 0, f"CLI PRESTO claim válido falhou: {proc_ok.stderr}"
+    ok_summary = json.loads(proc_ok.stdout)
+    assert ok_summary["verdict"]["passed"] is True
+    assert ok_summary["verdict"]["status"] == DriftVerdictStatus.PASS.value
+
+    # 5b. CLI com overclaim PRODUCTION_UPTIME_CAUSAL sobre travis_torrent -> rc=2 e presto_epistemic_overclaim.
+    proc_overclaim = _run_claim_cli(
+        "overclaim",
+        [
+            "--presto-dataset-kind",
+            "travis_torrent",
+            "--presto-claim-scope",
+            "PRODUCTION_UPTIME_CAUSAL",
+            "--presto-stat-receipt-json",
+            str(cli_stat_input_path),
+        ],
+    )
+    assert proc_overclaim.returncode == 2
+    overclaim_summary = json.loads(proc_overclaim.stdout)
+    assert overclaim_summary["verdict"]["passed"] is False
+    assert (
+        overclaim_summary["verdict"]["status"]
+        == DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY.value
+    )
+    assert PRESTO_REASON_EPISTEMIC_OVERCLAIM in overclaim_summary["verdict"]["reasons"]
+
+    # 5c. CLI com sdlc_predictive_model=True sem --presto-stat-receipt-json -> rc=2 e missing_presto_stat_validation_receipt_digest.
+    proc_no_stat = _run_claim_cli(
+        "no_stat",
+        [
+            "--presto-dataset-kind",
+            "perfherder",
+            "--presto-claim-scope",
+            "BENCHMARK_DIAGNOSTIC",
+        ],
+    )
+    assert proc_no_stat.returncode == 2
+    no_stat_summary = json.loads(proc_no_stat.stdout)
+    assert no_stat_summary["verdict"]["passed"] is False
+    assert PRESTO_REASON_MISSING_STAT_RECEIPT in no_stat_summary["verdict"]["reasons"]
+
+    # 5d. CLI com recibo estatístico adulterado (`receipt_digest` divergente) -> rc=1 (FAIL_CLOSED).
+    tampered_stat_path = tmp_path / "claim_cli_stat_tampered.json"
+    tampered_stat_path.write_text(
+        json.dumps(
+            {
+                "dataset_name": "perfherder",
+                "seed": 42,
+                "outer_folds": 5,
+                "inner_folds": 3,
+                "fixed_mean_r2": 0.40,
+                "nested_mean_r2": 0.42,
+                "reversal_detected": False,
+                "paired_bootstrap_ci": {
+                    "method": "paired_difference",
+                    "n_resamples": 100,
+                    "confidence_level": 0.95,
+                    "point_estimate": 0.02,
+                    "ci_lower": 0.005,
+                    "ci_upper": 0.035,
+                    "statistically_significant": True,
+                },
+                "moving_block_bootstrap_ci": {
+                    "method": "moving_block",
+                    "block_size": 2,
+                    "n_resamples": 100,
+                    "confidence_level": 0.95,
+                    "point_estimate": 0.42,
+                    "ci_lower": 0.35,
+                    "ci_upper": 0.49,
+                    "statistically_significant": True,
+                },
+                "passed": True,
+                "reason_codes": ["OK"],
+                "receipt_digest": _hex64("e"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc_tampered = _run_claim_cli(
+        "tampered_stat",
+        [
+            "--presto-dataset-kind",
+            "perfherder",
+            "--presto-claim-scope",
+            "BENCHMARK_DIAGNOSTIC",
+            "--presto-stat-receipt-json",
+            str(tampered_stat_path),
+        ],
+    )
+    assert proc_tampered.returncode == 1
+    assert "FAIL_CLOSED:" in proc_tampered.stderr
