@@ -2579,7 +2579,7 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
       const digestBytes = new Uint8Array(digestBuf);
       const canonicalPreimageSha256 = bytesToHex(digestBytes);
 
-      let webcryptoAlgorithm = "Ed25519";
+      const webcryptoAlgorithm = "Ed25519";
       let signatureVerified = false;
       let tamperedSignatureRejected = false;
 
@@ -2608,34 +2608,12 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
           digestBytes,
         );
         tamperedSignatureRejected = tamperedOk === false;
-      } catch {
-        // Fallback WebCrypto ECDSA P-256 caso o motor não habilite Ed25519
-        webcryptoAlgorithm = "ECDSA-P256-SHA256";
-        const keyPair = await crypto.subtle.generateKey(
-          { name: "ECDSA", namedCurve: "P-256" },
-          true,
-          ["sign", "verify"],
-        );
-        const sigBuf = await crypto.subtle.sign(
-          { name: "ECDSA", hash: "SHA-256" },
-          keyPair.privateKey,
-          preimage,
-        );
-        signatureVerified = await crypto.subtle.verify(
-          { name: "ECDSA", hash: "SHA-256" },
-          keyPair.publicKey,
-          sigBuf,
-          preimage,
-        );
-        const tamperedSig = new Uint8Array(sigBuf.slice(0));
-        tamperedSig[0] ^= 0x01;
-        const tamperedOk = await crypto.subtle.verify(
-          { name: "ECDSA", hash: "SHA-256" },
-          keyPair.publicKey,
-          tamperedSig,
-          preimage,
-        );
-        tamperedSignatureRejected = tamperedOk === false;
+      } catch (err) {
+        return {
+          webcrypto_unsupported: true,
+          webcrypto_error: String(err?.message ?? err),
+          webcrypto_algorithm: null,
+        };
       }
 
       // Verificação anti-replay no contexto do browser (max_uses = 1)
@@ -2652,6 +2630,8 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
       const secondUse = consumeCapability(fields.token_id, fields.nonce);
 
       return {
+        webcrypto_unsupported: false,
+        webcrypto_error: null,
         field_count: encodedFieldCount,
         preimage_byte_length: preimage.byteLength,
         canonical_preimage_sha256: canonicalPreimageSha256,
@@ -2670,10 +2650,18 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
     },
   );
 
+  if (browserResult.webcrypto_unsupported === true) {
+    throw new HarnessExecutionError(
+      `FAIL_CLOSED: WebCrypto Ed25519 indisponível em ${browserName} (${browserResult.webcrypto_error ?? "NotSupportedError"}). Fallback para ECDSA-P256-SHA256 é proibido em AB-AC16.`,
+      HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+    );
+  }
+
   const evidence = {
     passed:
       browserResult.field_count === 27 &&
       browserResult.canonical_preimage_sha256 === nodeReferenceSha256 &&
+      browserResult.webcrypto_algorithm === "Ed25519" &&
       browserResult.signature_verified === true &&
       browserResult.tampered_signature_rejected === true &&
       browserResult.first_use_allowed === true &&
