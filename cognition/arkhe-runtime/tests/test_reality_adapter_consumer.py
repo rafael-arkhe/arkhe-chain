@@ -315,3 +315,43 @@ def test_action_gate_client_decoupled_from_operational_governance_eager_import()
         assert proc.returncode == 0, (
             f"Falha no isolamento de import ({label}): {proc.stderr or proc.stdout}"
         )
+
+
+def test_fleet_quarantine_lazy_reexport_and_action_gate_client_isolation() -> None:
+    """`import arkhe_runtime.action_gate_client` não deve carregar `fleet_quarantine`, preservando PEP 562."""
+    import os
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys; "
+        "import arkhe_runtime; "
+        "import arkhe_runtime.action_gate_client as agc; "
+        "assert 'arkhe_runtime.fleet_quarantine' not in sys.modules, "
+        "'fleet_quarantine importado ansiosamente'; "
+        "assert 'arkhe_runtime.operational_governance' not in sys.modules, "
+        "'operational_governance importado ansiosamente'; "
+        "client = agc.ActionGateClient(); "
+        "assert client.human_escalation_tracker is None; "
+        "assert 'arkhe_runtime.fleet_quarantine' not in sys.modules, "
+        "'ActionGateClient() sem budget carregou fleet_quarantine'; "
+        "tracker_cls = arkhe_runtime.HumanEscalationWindowTracker; "
+        "assert 'arkhe_runtime.fleet_quarantine' in sys.modules; "
+        "assert agc.HumanEscalationWindowTracker is tracker_cls"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Falha no lazy loading de fleet_quarantine: {proc.stderr or proc.stdout}"
+    )
+
+    with pytest.raises(AttributeError):
+        getattr(
+            __import__("arkhe_runtime"),
+            "__nonexistent_lazy_symbol_for_pep562_check__",
+        )

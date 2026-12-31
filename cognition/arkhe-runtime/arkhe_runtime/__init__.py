@@ -12,6 +12,45 @@ Plans are proposals. The ethics weights cannot be rewritten by the learner.
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_APPROVED_CODE as HUMAN_ESCALATION_APPROVED_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_BUDGET_DOMAIN as HUMAN_ESCALATION_BUDGET_DOMAIN,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE as HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_CLOCK_REGRESSION_CODE as HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_DECISION_DOMAIN as HUMAN_ESCALATION_DECISION_DOMAIN,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE as HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_SLA_EXCEEDED_CODE as HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget as HumanEscalationBudget,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudgetError as HumanEscalationBudgetError,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationDecision as HumanEscalationDecision,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationRecord as HumanEscalationRecord,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationWindowTracker as HumanEscalationWindowTracker,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        coerce_human_escalation_tracker as coerce_human_escalation_tracker,
+    )
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
     from arkhe_runtime.softspace2_governance import (
         M7GovernanceGate,
@@ -628,24 +667,6 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only imports
     pass
 
-try:
-    from arkhe_runtime.fleet_quarantine import (
-        HUMAN_ESCALATION_APPROVED_CODE,
-        HUMAN_ESCALATION_BUDGET_DOMAIN,
-        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
-        HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
-        HUMAN_ESCALATION_DECISION_DOMAIN,
-        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-        HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
-        HumanEscalationBudget,
-        HumanEscalationBudgetError,
-        HumanEscalationDecision,
-        HumanEscalationRecord,
-        HumanEscalationWindowTracker,
-        coerce_human_escalation_tracker,
-    )
-except ImportError:  # pragma: no cover - allows stdlib-only imports without cryptography
-    pass
 from arkhe_runtime.xu_tgr_normative_generality import (
     XU_TGR_CHECKLIST_ITEM,
     XU_TGR_DEFAULT_SEED,
@@ -1215,6 +1236,23 @@ __all__ = [
     "RealityCompilerAdapterError",
 ]
 
+_LAZY_FLEET_QUARANTINE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "HUMAN_ESCALATION_APPROVED_CODE",
+        "HUMAN_ESCALATION_BUDGET_DOMAIN",
+        "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
+        "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+        "HUMAN_ESCALATION_DECISION_DOMAIN",
+        "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
+        "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
+        "HumanEscalationBudget",
+        "HumanEscalationBudgetError",
+        "HumanEscalationDecision",
+        "HumanEscalationRecord",
+        "HumanEscalationWindowTracker",
+        "coerce_human_escalation_tracker",
+    }
+)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AgenticCognitiveCycle": ("arkhe_runtime.orchestrator", "AgenticCognitiveCycle"),
@@ -1228,6 +1266,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 def __getattr__(name: str) -> Any:
     """Resolve re-exports pesados sob demanda (PEP 562) sem carregar `operational_governance`."""
+    if name in _LAZY_FLEET_QUARANTINE_EXPORTS:
+        from arkhe_runtime import fleet_quarantine as _fleet_quarantine
+
+        value = getattr(_fleet_quarantine, name)
+        globals()[name] = value
+        return value
     target = _LAZY_EXPORTS.get(name)
     if target is not None:
         module_name, attr_name = target
