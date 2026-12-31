@@ -638,6 +638,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cognition_orchestrator: None,
         trusted_evaluator_keys,
         acal_monitor,
+        agi_protocol_verifier: Some(Arc::new(
+            arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+        )),
     });
     let app = build_router(state).merge(control_plane_routes);
 

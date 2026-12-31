@@ -250,6 +250,7 @@ fn build_live_state(
         cognitive_surface: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: monitor,
+        agi_protocol_verifier: None,
     })
 }
 
