@@ -38,6 +38,7 @@ from reality_compiler.canonical_ids import (
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
 GATE_EVIDENCE_SCHEMA_VERSION: str = "arkhe-reality-compiler-gate/v1"
+DEFAULT_MAX_BODY_BYTES: int = 1 * 1024 * 1024
 
 EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
@@ -3057,11 +3058,81 @@ class RealityCompilerService:
 # ---------------------------------------------------------------------------
 
 
+def _validate_max_body_bytes(max_body_bytes: int) -> int:
+    if (
+        isinstance(max_body_bytes, bool)
+        or not isinstance(max_body_bytes, int)
+        or max_body_bytes <= 0
+    ):
+        raise ValueError("max_body_bytes deve ser um inteiro estritamente positivo.")
+    return max_body_bytes
+
+
+def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> ApiResponse:
+    return ApiResponse(
+        status_code=413,
+        body={
+            "error": {
+                "code": "PAYLOAD_TOO_LARGE",
+                "message": (
+                    f"Corpo da requisição excede o limite máximo de {max_body_bytes} bytes."
+                ),
+                "details": {
+                    "content_length": received_bytes,
+                    "max_body_bytes": max_body_bytes,
+                },
+            }
+        },
+    )
+
+
+def _validate_content_length_header(
+    content_length_raw: str | None,
+    *,
+    max_body_bytes: int,
+) -> tuple[int | None, ApiResponse | None]:
+    if content_length_raw is None:
+        return None, None
+    try:
+        content_length = int(content_length_raw)
+    except ValueError:
+        return None, ApiResponse(
+            status_code=400,
+            body={
+                "error": {
+                    "code": "INVALID_PAYLOAD",
+                    "message": "Cabeçalho Content-Length inválido.",
+                    "details": {},
+                }
+            },
+        )
+    if content_length < 0:
+        return None, ApiResponse(
+            status_code=400,
+            body={
+                "error": {
+                    "code": "INVALID_PAYLOAD",
+                    "message": "Cabeçalho Content-Length inválido.",
+                    "details": {},
+                }
+            },
+        )
+    if content_length > max_body_bytes:
+        return None, _payload_too_large_response(
+            received_bytes=content_length,
+            max_body_bytes=max_body_bytes,
+        )
+    return content_length, None
+
+
 def _make_request_handler(
     service: RealityCompilerService,
     *,
     quiet: bool,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> type[BaseHTTPRequestHandler]:
+    validated_max_body_bytes = _validate_max_body_bytes(max_body_bytes)
+
     class _RealityCompilerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -3087,45 +3158,34 @@ def _make_request_handler(
         def _dispatch(self, method: str) -> None:
             parsed = urlsplit(self.path)
             body_obj: Mapping[str, Any] | None = None
-            content_length_raw = self.headers.get("Content-Length")
-            if content_length_raw is not None:
+            content_length, content_length_error = _validate_content_length_header(
+                self.headers.get("Content-Length"),
+                max_body_bytes=validated_max_body_bytes,
+            )
+            if content_length_error is not None:
+                self._send_api_response(content_length_error)
+                return
+            if content_length is not None and content_length > 0:
+                raw_body = self.rfile.read(content_length)
                 try:
-                    content_length = int(content_length_raw)
-                except ValueError:
+                    decoded = loads_strict_json_object(
+                        raw_body.decode("utf-8"), context="Corpo JSON"
+                    )
+                except (UnicodeDecodeError, ValueError) as exc:
                     self._send_api_response(
                         ApiResponse(
                             status_code=400,
                             body={
                                 "error": {
-                                    "code": "INVALID_PAYLOAD",
-                                    "message": "Cabeçalho Content-Length inválido.",
+                                    "code": "INVALID_JSON",
+                                    "message": f"Corpo JSON inválido: {exc}",
                                     "details": {},
                                 }
                             },
                         )
                     )
                     return
-                if content_length > 0:
-                    raw_body = self.rfile.read(content_length)
-                    try:
-                        decoded = loads_strict_json_object(
-                            raw_body.decode("utf-8"), context="Corpo JSON"
-                        )
-                    except (UnicodeDecodeError, ValueError) as exc:
-                        self._send_api_response(
-                            ApiResponse(
-                                status_code=400,
-                                body={
-                                    "error": {
-                                        "code": "INVALID_JSON",
-                                        "message": f"Corpo JSON inválido: {exc}",
-                                        "details": {},
-                                    }
-                                },
-                            )
-                        )
-                        return
-                    body_obj = decoded
+                body_obj = decoded
 
             req = ApiRequest(
                 method=method,
@@ -3164,9 +3224,15 @@ class RealityCompilerHTTPServer(ThreadingHTTPServer):
         service: RealityCompilerService | None = None,
         *,
         quiet: bool = True,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
         self.service = service if service is not None else RealityCompilerService()
-        handler_cls = _make_request_handler(self.service, quiet=quiet)
+        self.max_body_bytes = _validate_max_body_bytes(max_body_bytes)
+        handler_cls = _make_request_handler(
+            self.service,
+            quiet=quiet,
+            max_body_bytes=self.max_body_bytes,
+        )
         super().__init__(server_address, handler_cls)
 
     @property
@@ -3180,8 +3246,13 @@ class RealityCompilerHTTPServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 
-def build_fastapi_app(service: RealityCompilerService) -> Any:
+def build_fastapi_app(
+    service: RealityCompilerService,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+) -> Any:
     """Cria adaptador lazy FastAPI para a superfície /reality-compiler/v1."""
+    validated_max_body_bytes = _validate_max_body_bytes(max_body_bytes)
     try:
         fastapi_mod = importlib.import_module("fastapi")
         responses_mod = importlib.import_module("fastapi.responses")
@@ -3216,8 +3287,30 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
             service.handle(ApiRequest(method="GET", path=f"{API_PREFIX}/readiness"))
         )
 
-    async def _dispatch_post(path: str, request: Any) -> Any:
-        raw = await request.body()
+    async def _dispatch_post(subpath: str, request: Any) -> Any:
+        _, content_length_error = _validate_content_length_header(
+            request.headers.get("content-length"),
+            max_body_bytes=validated_max_body_bytes,
+        )
+        if content_length_error is not None:
+            return _to_json_response(content_length_error)
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > validated_max_body_bytes:
+                return _to_json_response(
+                    _payload_too_large_response(
+                        received_bytes=total_bytes,
+                        max_body_bytes=validated_max_body_bytes,
+                    )
+                )
+            chunks.append(chunk)
+
+        raw = b"".join(chunks)
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
@@ -3234,29 +3327,23 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
                     },
                 )
             body_obj = decoded
+
         return _to_json_response(
-            service.handle(ApiRequest(method="POST", path=path, body=body_obj))
+            service.handle(
+                ApiRequest(
+                    method="POST",
+                    path=f"{API_PREFIX}/{subpath}",
+                    body=body_obj,
+                    headers=tuple(request.headers.items()),
+                    query_params=tuple(request.query_params.multi_items()),
+                )
+            )
         )
 
-    @app.post(f"{API_PREFIX}/observations")
-    async def _observations(request: request_cls) -> Any:  # type: ignore[valid-type]
-        return await _dispatch_post(f"{API_PREFIX}/observations", request)
-
-    @app.post(f"{API_PREFIX}/hypotheses/validate")
-    async def _hypotheses_validate(request: request_cls) -> Any:  # type: ignore[valid-type]
-        return await _dispatch_post(f"{API_PREFIX}/hypotheses/validate", request)
-
-    @app.post(f"{API_PREFIX}/compile")
-    async def _compile(request: request_cls) -> Any:  # type: ignore[valid-type]
-        return await _dispatch_post(f"{API_PREFIX}/compile", request)
-
-    @app.post(f"{API_PREFIX}/evaluate")
-    async def _evaluate(request: request_cls) -> Any:  # type: ignore[valid-type]
-        return await _dispatch_post(f"{API_PREFIX}/evaluate", request)
-
-    @app.post(f"{API_PREFIX}/lab/rc-lab-001")
-    async def _lab_001(request: request_cls) -> Any:  # type: ignore[valid-type]
-        return await _dispatch_post(f"{API_PREFIX}/lab/rc-lab-001", request)
+    _dispatch_post.__annotations__["subpath"] = str
+    _dispatch_post.__annotations__["request"] = request_cls
+    _dispatch_post.__annotations__["return"] = Any
+    app.post(f"{API_PREFIX}/{{subpath:path}}")(_dispatch_post)
 
     return app
 
