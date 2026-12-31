@@ -482,10 +482,12 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         contracts.AtomRecord.from_dict({**valid_atom, "salience": True})
 
     # 3) Semântica fechada em StageLineageEntry.from_dict()
+    valid_input_sha = hashlib.sha256(b"corvo-arkhe:test_integrity:normalize:input").hexdigest()
+    valid_output_sha = hashlib.sha256(b"corvo-arkhe:test_integrity:normalize:output").hexdigest()
     valid_stage = {
         "stage": "normalize",
-        "input_sha256": "a" * 64,
-        "output_sha256": "b" * 64,
+        "input_sha256": valid_input_sha,
+        "output_sha256": valid_output_sha,
         "parent_stage_sha256": None,
         "row_count": 5,
         "pii_redacted_count": 1,
@@ -524,8 +526,8 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         stages=(
             contracts.StageLineageEntry(
                 stage="normaliza\u00e7\u00e3o",
-                input_sha256="a" * 64,
-                output_sha256="b" * 64,
+                input_sha256=valid_input_sha,
+                output_sha256=valid_output_sha,
                 parent_stage_sha256=None,
                 row_count=2,
                 pii_redacted_count=0,
@@ -537,8 +539,8 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         stages=(
             contracts.StageLineageEntry(
                 stage="normalizac\u0327a\u0303o",
-                input_sha256="a" * 64,
-                output_sha256="b" * 64,
+                input_sha256=valid_input_sha,
+                output_sha256=valid_output_sha,
                 parent_stage_sha256=None,
                 row_count=2,
                 pii_redacted_count=0,
