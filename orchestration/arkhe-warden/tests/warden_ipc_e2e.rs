@@ -849,3 +849,250 @@ fn test_warden_startup_rejects_zero_zombie_w_max_ms_fail_closed() {
     );
     assert!(!sock3.exists());
 }
+
+#[tokio::test]
+async fn test_warden_reset_order_replay_rejected_across_daemon_restart_r_i25_r_i40() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-order-replay.sqlite");
+    let sock_path = dir.path().join("warden-order-replay.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let safety_officer_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "safety-officer-replay".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+
+    // 1. Sobe instância #1 do daemon Warden com UID atual autorizado como ResetAuthority.
+    let policy1 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine1 = Arc::new(
+        WardenEngine::open_halted(&db_path, policy1)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone()),
+    );
+    let (tx1, rx1) = watch::channel(false);
+    let sock1 = sock_path.clone();
+    let server1 = tokio::spawn(async move { serve_unix_socket(&sock1, engine1, rx1).await });
+    wait_for_socket(&sock_path).await;
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+    assert!(client.status().await.unwrap().halted);
+
+    // 2. Consome uma ordem W4 assinada válida (ResetLatchOrder) pela primeira vez.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signed_order = ResetLatchOrder {
+        order_id: "ord-reset-persist-r-i25-001".into(),
+        issuer: "safety-officer-replay".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset_legitimo_antes_do_restart".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+
+    let state_after_first = client
+        .reset_with_signed_order(&signed_order)
+        .await
+        .expect("primeira execução da ordem assinada W4 deve limpar o latch");
+    assert!(!state_after_first.halted);
+
+    // 3. Reativa halt (W3) e encerra completamente a instância #1 do daemon.
+    let rehalted = client
+        .engage_halt("novo_incidente_antes_do_restart")
+        .await
+        .unwrap();
+    assert!(rehalted.halted);
+
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    // 4. Verifica que `consumed_warden_orders` é persistente e protegida por triggers append-only.
+    {
+        let store_check = SqliteWardenStore::open_halted(&db_path).unwrap();
+        assert!(store_check
+            .is_order_consumed("ord-reset-persist-r-i25-001")
+            .unwrap());
+    }
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let del_err = raw
+            .execute(
+                "DELETE FROM consumed_warden_orders WHERE order_id = 'ord-reset-persist-r-i25-001'",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            del_err
+                .to_string()
+                .contains("consumed_warden_orders is append-only"),
+            "DELETE em consumed_warden_orders deve ser bloqueado por trigger: {del_err}"
+        );
+        let upd_err = raw
+            .execute(
+                "UPDATE consumed_warden_orders SET actor = 'tampered' WHERE order_id = 'ord-reset-persist-r-i25-001'",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            upd_err
+                .to_string()
+                .contains("consumed_warden_orders is append-only"),
+            "UPDATE em consumed_warden_orders deve ser bloqueado por trigger: {upd_err}"
+        );
+    }
+
+    // 5. Reinicia instância #2 do daemon sobre o mesmo SQLite WAL (seen_order_ids em RAM zerado).
+    let policy2 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine2 = Arc::new(
+        WardenEngine::open_halted(&db_path, policy2)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
+    );
+    let (tx2, rx2) = watch::channel(false);
+    let sock2 = sock_path.clone();
+    let server2 = tokio::spawn(async move { serve_unix_socket(&sock2, engine2, rx2).await });
+    wait_for_socket(&sock_path).await;
+
+    // 6. Replay da mesma ordem ainda dentro do TTL DEVE falhar fechado com ReplayedOrder e manter halt ativo!
+    let replay_err = client
+        .reset_with_signed_order(&signed_order)
+        .await
+        .expect_err("replay de ordem W4 após reinício do daemon deve falhar fechado (R-I25/R-I40)");
+    assert!(
+        matches!(
+            replay_err,
+            WardenError::ReplayedOrder { ref order_id }
+                if order_id.contains("ord-reset-persist-r-i25-001")
+        ),
+        "esperado WardenError::ReplayedOrder após restart, obtido: {replay_err:?}"
+    );
+    assert!(
+        client.status().await.unwrap().halted,
+        "latch de halt deve permanecer ativo após rejeição de replay"
+    );
+
+    // 7. Nova ordem com order_id inédito deve funcionar normalmente após o restart.
+    let fresh_order = ResetLatchOrder {
+        order_id: "ord-reset-persist-r-i25-002".into(),
+        issuer: "safety-officer-replay".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset_inedito_apos_restart".into(),
+        issued_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    let recovered = client
+        .reset_with_signed_order(&fresh_order)
+        .await
+        .expect("nova ordem assinada com order_id inédito deve limpar latch");
+    assert!(!recovered.halted);
+
+    let _ = tx2.send(true);
+    server2.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_warden_uds_server_enforces_connection_semaphore_limit() {
+    use arkhe_safety_transport::UdsServerLimits;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-uds-limits.sqlite");
+    let sock_path = dir.path().join("warden-uds-limits.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+    let engine =
+        Arc::new(WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open).unwrap());
+
+    // 1. Limites inválidos (max_concurrent_clients = 0) falham fechado antes de abrir socket.
+    let (_invalid_tx, invalid_rx) = watch::channel(false);
+    let invalid_limits = UdsServerLimits {
+        max_concurrent_clients: 0,
+        idle_read_timeout: Duration::from_millis(200),
+        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
+    };
+    let invalid_err = arkhe_warden::server::serve_unix_socket_with_limits(
+        &sock_path,
+        Arc::clone(&engine),
+        invalid_rx,
+        Duration::from_millis(50),
+        invalid_limits,
+    )
+    .await
+    .expect_err("UdsServerLimits com max_concurrent_clients=0 deve falhar fechado");
+    assert!(matches!(invalid_err, WardenError::Protocol(_)));
+    assert!(!sock_path.exists());
+
+    // 2. Sobe servidor UDS com teto estrito de 2 conexões simultâneas e timeout ocioso curto.
+    let limits = UdsServerLimits {
+        max_concurrent_clients: 2,
+        idle_read_timeout: Duration::from_millis(220),
+        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
+    };
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = sock_path.clone();
+    let server = tokio::spawn(async move {
+        arkhe_warden::server::serve_unix_socket_with_limits(
+            &sock_clone,
+            engine,
+            rx,
+            Duration::from_millis(50),
+            limits,
+        )
+        .await
+    });
+    wait_for_socket(&sock_path).await;
+
+    // 3. Ocupa os 2 permits do semáforo com conexões ociosas (sem delimitador `\n`).
+    let mut stalled_1 = UnixStream::connect(&sock_path).await.unwrap();
+    stalled_1.write_all(b"{").await.unwrap();
+    let mut stalled_2 = UnixStream::connect(&sock_path).await.unwrap();
+    stalled_2.write_all(b"{").await.unwrap();
+
+    // Aguarda o loop accept() adquirir os 2 permits antes de abrir a 3ª conexão.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 4. A 3ª conexão simultânea excede o semáforo (2) e deve ser descartada fail-closed.
+    let excess_client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_millis(120));
+    let excess_err = excess_client
+        .status()
+        .await
+        .expect_err("3ª conexão simultânea acima de max_concurrent_clients=2 deve ser rejeitada");
+    assert!(
+        matches!(
+            excess_err,
+            WardenError::Protocol(_) | WardenError::Transport(_)
+        ),
+        "esperado fechamento fail-closed na 3ª conexão, obtido: {excess_err:?}"
+    );
+
+    // 5. Após expirar `idle_read_timeout` das 2 conexões ociosas, os permits são liberados
+    //    e um novo cliente legítimo volta a ser atendido normalmente.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    drop(stalled_1);
+    drop(stalled_2);
+
+    let healthy_client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+    let state = healthy_client
+        .status()
+        .await
+        .expect("após liberação dos permits por idle_read_timeout, cliente legítimo deve passar");
+    assert!(!state.halted);
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+}
