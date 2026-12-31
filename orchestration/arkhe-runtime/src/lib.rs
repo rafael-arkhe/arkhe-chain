@@ -11,12 +11,10 @@ use arkhe_core::{
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
-    broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
-    AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
-    KIND_EXECUTION_RECEIPT, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
+    AgiPipelineReceiptBundle, KIND_COGNITIVE_PROPOSAL, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
 };
 use arkhe_wormgraph::WormGraph;
 
@@ -491,9 +489,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(WorkCommitError::Rejected(reason));
             }
         };
-        let analysis_parent = intent
-            .analysis_record()
-            .unwrap_or_else(|_| record.digest());
+        let analysis_parent = intent.analysis_record().unwrap_or_else(|_| record.digest());
         let mut causal_parents = vec![analysis_parent];
         if let Some(human) = human_review {
             let h = human.attestation.digest();
@@ -513,21 +509,23 @@ impl<R: PolicyResolver> Runtime<R> {
             .map_err(WorkCommitError::Storage)
     }
 
-    /// Executes the canonical 5-layer AGI pipeline end-to-end:
+    /// Executes the canonical 4-layer governed AGI authorization pipeline end-to-end:
     /// 1. Cognition (`PythonCognitionBridge` via `evaluate_cognitive_proposal_async`, optional when a pre-admitted worker record is supplied)
     /// 2. Formal Verification (signature-verified host telemetry + Lean 4 `AgiVerdictCode::Ok` contract)
     /// 3. Containment (`Gate::decide` + `ContainmentGate`)
     /// 4. Provenance (causally linked `EvidenceEnvelope`s atomically persisted via `ProtectedWorkStore`)
-    /// 5. Execution (optional `AsyncDispatchJournal` + `AsyncCapabilityExecutor` + `WardenClient` W1 / `arkhe-exec-adapter`)
+    ///
+    /// External effect execution (Layer 5) is exclusively delegated to `AsyncDaemon`
+    /// (`arkhe-broker-daemon`, where Warden W1 is fail-closed) or `GovernedGateway`;
+    /// synchronous in-process dispatch is permanently removed by construction.
     ///
     /// Always operates fail-closed: any formal rejection, verifier unavailability, or
-    /// containment/capability/warden denial records a denial envelope in the evidence store and
-    /// blocks dispatch completely.
+    /// containment/capability denial records a denial envelope in the evidence store and
+    /// blocks authorization completely.
     #[allow(clippy::too_many_arguments)]
-    pub async fn execute_governed_agi_pipeline<S, J, X>(
+    pub async fn execute_governed_agi_pipeline<S>(
         &self,
         store: &S,
-        dispatch: Option<(&J, &X, &dyn arkhe_warden::WardenClient)>,
         bridge: Option<PythonCognitionBridge>,
         acal_monitor: &crate::acal_monitor::AcalMonitorService,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
@@ -543,8 +541,6 @@ impl<R: PolicyResolver> Runtime<R> {
     ) -> Result<GovernedPipelineOutcome, GovernedPipelineError>
     where
         S: ProtectedWorkStore,
-        J: AsyncDispatchJournal + ?Sized,
-        X: AsyncCapabilityExecutor + ?Sized,
     {
         // Layer 1: Optional bounded cognitive proposal (never holds execution authority).
         let (proposal, cognitive_envelope, effective_record) = if let Some(telemetry) = telemetry {
@@ -641,7 +637,7 @@ impl<R: PolicyResolver> Runtime<R> {
         }
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
-        let authorization_ref = match self
+        let _authorization_ref = match self
             .authorize_protected_work_with_attestation(
                 store,
                 intent,
@@ -713,106 +709,10 @@ impl<R: PolicyResolver> Runtime<R> {
             violations: verified_metrics.transition.next_violations,
         };
 
-        // Layer 5: Optional host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor + WardenClient (W1).
-        let (execution_receipt_hash, execution_receipt_bytes, exec_envelope) =
-            if let Some((journal, executor, warden)) = dispatch {
-                journal
-                    .check_global_kill_switch()
-                    .await
-                    .map_err(GovernedPipelineError::DispatchKillSwitch)?;
-
-                // Fail-closed Warden W1 check (`check_grant`) before `journal.reserve` / `executor.execute`.
-                let warden_action = format!("{:?}", intent.intent_type);
-                let warden_scope = intent.target.to_hex();
-                let warden_req = arkhe_warden::CheckGrantRequest {
-                    grant_id: arkhe_warden::canonical_grant_id(
-                        &intent.requested_by,
-                        &warden_action,
-                        &warden_scope,
-                    ),
-                    principal: intent.requested_by.clone(),
-                    action: warden_action,
-                    scope: warden_scope,
-                    now_unix: now,
-                };
-                match warden.check_grant(&warden_req).await {
-                    Ok(arkhe_warden::GrantCheckDecision::Allow { .. }) => {}
-                    Ok(arkhe_warden::GrantCheckDecision::Deny { reason, detail, .. }) => {
-                        return Err(GovernedPipelineError::WardenDenied(format!(
-                            "FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}"
-                        )));
-                    }
-                    Err(err) => {
-                        return Err(GovernedPipelineError::WardenDenied(format!(
-                            "FAIL_CLOSED: arkhe-warden IPC unavailable: {err}"
-                        )));
-                    }
-                }
-
-                let mut binding_bytes = intent.parameters_digest.0.to_vec();
-                binding_bytes.extend_from_slice(&authorization_ref.0);
-                binding_bytes.extend_from_slice(&policy.policy_digest.0);
-                let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
-                let op_id = intent.operation_id();
-
-                let reservation = journal
-                    .reserve(&intent.requested_by, op_id, binding)
-                    .await
-                    .map_err(GovernedPipelineError::DispatchReservationRejected)?;
-
-                let exec_receipt_bytes = match reservation {
-                    Reservation::Replay(existing) => existing,
-                    Reservation::Uncertain => {
-                        return Err(GovernedPipelineError::DispatchUncertain);
-                    }
-                    Reservation::Acquired => {
-                        let out = executor
-                            .execute(intent)
-                            .await
-                            .map_err(GovernedPipelineError::DispatchExternalUncertain)?;
-                        journal
-                            .complete(&intent.requested_by, op_id, binding, &out)
-                            .await
-                            .map_err(GovernedPipelineError::DispatchReceiptCommitFailed)?;
-                        out
-                    }
-                };
-
-                let exec_payload_digest =
-                    Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
-                let exec_envelope = WormGraph::build_canonical_envelope(
-                    KIND_EXECUTION_RECEIPT,
-                    intent.digest(),
-                    exec_payload_digest,
-                    Some(policy.policy_digest),
-                    vec![work_authorization_hash],
-                );
-                let exec_receipt_hash = store
-                    .append_verified(exec_envelope.clone())
-                    .await
-                    .map_err(GovernedPipelineError::Storage)?;
-
-                (
-                    Some(exec_receipt_hash),
-                    Some(exec_receipt_bytes),
-                    Some(exec_envelope),
-                )
-            } else {
-                (None, None, None)
-            };
-
-        let receipt_bundle = match (cognitive_envelope, exec_envelope) {
-            (Some(cognitive_proposal), Some(execution_receipt)) => Some(AgiPipelineReceiptBundle {
-                intent_digest: intent.digest(),
-                policy_digest: policy.policy_digest,
-                formal_verdict_code: verdict.to_string(),
-                cognitive_proposal,
-                formal_verdict: formal_envelope,
-                work_authorization: authz_envelope,
-                execution_receipt,
-            }),
-            _ => None,
-        };
+        // Layer 5: External effect execution is never performed synchronously in-process.
+        // Protected effects are enqueued exclusively via `AsyncDaemon -> arkhe-broker-daemon`
+        // (with fail-closed Warden W1 enforcement) or `GovernedGateway`.
+        let _ = (cognitive_envelope, formal_envelope, authz_envelope);
 
         Ok(GovernedPipelineOutcome {
             proposal,
@@ -822,9 +722,9 @@ impl<R: PolicyResolver> Runtime<R> {
             committed_formal_state,
             work_authorization_hash,
             worker_record_digest: effective_record.digest(),
-            execution_receipt_hash,
-            execution_receipt_bytes,
-            receipt_bundle,
+            execution_receipt_hash: None,
+            execution_receipt_bytes: None,
+            receipt_bundle: None,
         })
     }
 }

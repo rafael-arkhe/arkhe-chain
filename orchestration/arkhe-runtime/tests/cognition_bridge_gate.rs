@@ -723,13 +723,8 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     intent_3.target = Digest32::blake3(b"TEST:COG:TARGET", b"doc-44");
     let pipeline_err = state
         .runtime
-        .execute_governed_agi_pipeline::<
-            _,
-            dyn arkhe_kernel::broker::AsyncDispatchJournal,
-            dyn arkhe_kernel::broker::AsyncCapabilityExecutor,
-        >(
+        .execute_governed_agi_pipeline(
             &TestEvidenceStore,
-            None,
             Some(sidecar.bridge()),
             state.acal_monitor.as_ref(),
             None,

@@ -15,24 +15,20 @@ use arkhe_core::{
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     agi_gate::{AgiGateBinding, AgiInvariantGate},
-    broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
     Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_runtime::{
-    exec_dispatch::{ExternalProviderClient, ExternalProviderReceipt, ExternalProviderRequest},
     lean_bridge::{
         AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
         HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
     },
     GovernedPipelineError, Runtime,
 };
-use arkhe_verify_core::pipeline_receipt::verify_agi_pipeline_receipt;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
-    collections::HashMap,
     process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -395,126 +391,6 @@ impl PolicyResolver for AllowAnalysisResolver {
     }
 }
 
-#[derive(Default)]
-struct InMemoryDispatchJournal {
-    kill_switch_engaged: bool,
-    slots: Mutex<HashMap<(String, Digest32), (Digest32, Option<Vec<u8>>)>>,
-}
-
-#[async_trait]
-impl AsyncDispatchJournal for InMemoryDispatchJournal {
-    async fn check_global_kill_switch(&self) -> Result<(), String> {
-        if self.kill_switch_engaged {
-            Err("kill_switch_engaged".into())
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn reserve(
-        &self,
-        caller: &str,
-        operation: Digest32,
-        binding: Digest32,
-    ) -> Result<Reservation, String> {
-        self.check_global_kill_switch().await?;
-        let mut guard = self.slots.lock().unwrap();
-        let key = (caller.to_string(), operation);
-        if let Some((existing_binding, receipt)) = guard.get(&key) {
-            if *existing_binding != binding {
-                return Err("binding mismatch".into());
-            }
-            return Ok(match receipt {
-                Some(bytes) => Reservation::Replay(bytes.clone()),
-                None => Reservation::Uncertain,
-            });
-        }
-        guard.insert(key, (binding, None));
-        Ok(Reservation::Acquired)
-    }
-
-    async fn complete(
-        &self,
-        caller: &str,
-        operation: Digest32,
-        binding: Digest32,
-        receipt: &[u8],
-    ) -> Result<(), String> {
-        let mut guard = self.slots.lock().unwrap();
-        let key = (caller.to_string(), operation);
-        match guard.get_mut(&key) {
-            Some((existing_binding, slot)) if *existing_binding == binding => {
-                *slot = Some(receipt.to_vec());
-                Ok(())
-            }
-            _ => Err("missing or mismatched reservation".into()),
-        }
-    }
-}
-
-struct StubExternalProvider;
-
-#[async_trait]
-impl ExternalProviderClient for StubExternalProvider {
-    async fn dispatch(
-        &self,
-        request: &ExternalProviderRequest,
-    ) -> Result<ExternalProviderReceipt, String> {
-        Ok(ExternalProviderReceipt {
-            provider_id: "stub-canonical-provider".into(),
-            receipt_id: format!("rcpt-{}", request.idempotency_key),
-            status: Some("accepted".into()),
-            raw: serde_json::json!({ "ok": true }),
-        })
-    }
-}
-
-struct CountingExecAdapterExecutor {
-    provider: Arc<dyn ExternalProviderClient>,
-    calls: Arc<AtomicUsize>,
-}
-
-impl CountingExecAdapterExecutor {
-    fn new(calls: Arc<AtomicUsize>) -> Self {
-        Self {
-            provider: Arc::new(StubExternalProvider),
-            calls,
-        }
-    }
-}
-
-#[async_trait]
-impl AsyncCapabilityExecutor for CountingExecAdapterExecutor {
-    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let op_hex = intent.operation_id().to_hex();
-        let req = ExternalProviderRequest {
-            intent_digest: intent.digest().to_hex(),
-            operation_id: op_hex.clone(),
-            idempotency_key: op_hex,
-            requested_by: intent.requested_by.clone(),
-            intent_type: format!("{:?}", intent.intent_type),
-            target: intent.target.to_hex(),
-            parameters_digest: intent.parameters_digest.to_hex(),
-            analysis_digest: intent
-                .analysis_record()
-                .map(|d| d.to_hex())
-                .unwrap_or_default(),
-            source_digest: intent
-                .context
-                .iter()
-                .find(|c| c.kind == ContextKind::SourceReport)
-                .map(|c| c.hash.to_hex())
-                .unwrap_or_default(),
-            output_digest: intent.parameters_digest.to_hex(),
-            invariant_id: "invariant.no-direct-identifier".into(),
-            module_id: "analyzer-v1".into(),
-        };
-        let receipt = self.provider.dispatch(&req).await?;
-        serde_json::to_vec(&receipt).map_err(|e| e.to_string())
-    }
-}
-
 async fn setup_admitted_work(
     store: &WormGraph,
     now: i64,
@@ -586,91 +462,6 @@ fn sample_telemetry() -> TelemetryInput {
     }
 }
 
-struct AllowAllTestWarden;
-
-#[async_trait::async_trait]
-impl arkhe_warden::WardenClient for AllowAllTestWarden {
-    async fn check_grant(
-        &self,
-        request: &arkhe_warden::CheckGrantRequest,
-    ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
-        Ok(arkhe_warden::GrantCheckDecision::Allow {
-            epoch: 1,
-            checked_at_unix: request.now_unix,
-        })
-    }
-
-    async fn revoke_grant(
-        &self,
-        _grant_id: &str,
-        _principal: &str,
-        _reason: &str,
-    ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn engage_halt(
-        &self,
-        _reason: &str,
-    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn reset_with_signed_order(
-        &self,
-        _signed_order: &arkhe_warden::SignedWardenOrder,
-    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn record_outcome(
-        &self,
-        _order_id: &str,
-        _target_address: &str,
-        _outcome: arkhe_warden::KillHookOutcome,
-        _detail: &str,
-    ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn check_zombie_bound(
-        &self,
-        _order_id: &str,
-        _target_address: &str,
-        _age_ms: u64,
-    ) -> Result<(), arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-
-    async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-        Err(arkhe_warden::WardenError::Protocol(
-            "unused in test fixture".into(),
-        ))
-    }
-}
-
 #[tokio::test]
 async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt() {
     let now = 1_700_000_000i64;
@@ -698,10 +489,6 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
         .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
     };
 
-    let journal = InMemoryDispatchJournal::default();
-    let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
-    let warden = AllowAllTestWarden;
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
@@ -710,7 +497,6 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     let outcome = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor, &warden)),
             Some(bridge),
             &acal_monitor,
             Some(&verifier),
@@ -725,27 +511,23 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             now,
         )
         .await
-        .expect("five-layer canonical AGI pipeline must succeed");
+        .expect("four-layer canonical AGI authorization pipeline must succeed");
 
     assert_eq!(outcome.formal_verdict, AgiVerdictCode::Ok);
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        outcome.execution_receipt_hash.is_none()
+            && outcome.execution_receipt_bytes.is_none()
+            && outcome.receipt_bundle.is_none(),
+        "synchronous Layer 5 execution bypass must never occur in execute_governed_agi_pipeline"
+    );
 
-    // Offline independent audit via arkhe-verify-core.
-    let bundle = outcome
-        .receipt_bundle
-        .as_ref()
-        .expect("five-layer pipeline with dispatch must produce a receipt bundle");
-    let verified = verify_agi_pipeline_receipt(bundle)
-        .expect("arkhe-verify-core must validate the 5-layer receipt bundle");
-    assert_eq!(verified.intent_digest, intent.digest());
-    assert_eq!(verified.policy_digest, policy.policy_digest);
-
-    // Confirm every stage envelope is persisted in the evidence store.
+    // Confirm every authorization stage envelope is persisted in the evidence store.
     for hash in [
-        verified.cognitive_proposal_hash,
-        verified.formal_verdict_hash,
-        verified.authorization_hash,
-        verified.execution_receipt_hash,
+        outcome
+            .cognitive_proposal_hash
+            .expect("cognitive proposal envelope must be persisted"),
+        outcome.formal_verdict_hash,
+        outcome.work_authorization_hash,
     ] {
         assert!(
             store.get(hash).await.unwrap().is_some(),
@@ -778,10 +560,6 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         .with_agi_gate_binding(binding.clone()),
     };
 
-    let journal = InMemoryDispatchJournal::default();
-    let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
-    let warden = AllowAllTestWarden;
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let (sk, vk) = telemetry_keys();
 
@@ -803,7 +581,6 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         let err = runtime
             .execute_governed_agi_pipeline(
                 store.as_ref(),
-                Some((&journal, &executor, &warden)),
                 Some(PythonCognitionBridge::new(BridgeConfig::default())),
                 &acal_monitor,
                 Some(&verifier),
@@ -836,12 +613,6 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
             other => panic!("expected FormalRejected, got {other:?}"),
         }
     }
-
-    assert_eq!(
-        exec_calls.load(Ordering::SeqCst),
-        0,
-        "executor must never be invoked when Lean 4 rejects"
-    );
 }
 
 #[tokio::test]
@@ -864,10 +635,6 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
             EStopState::Nominal,
         ),
     };
-    let journal = InMemoryDispatchJournal::default();
-    let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
-    let warden = AllowAllTestWarden;
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
@@ -876,7 +643,6 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     let err = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&offline),
@@ -897,7 +663,6 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
         err,
         GovernedPipelineError::FormalVerifierUnavailable(_)
     ));
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -910,10 +675,6 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let verifier = ConstitutionalLeanVerifier::from_binding(binding.clone());
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 700_000);
-    let journal = InMemoryDispatchJournal::default();
-    let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
-    let warden = AllowAllTestWarden;
 
     // Case 1: Empty capability list -> Gate::decide returns Deny(NoCapability)
     let runtime_no_cap = Runtime {
@@ -930,7 +691,6 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&verifier),
@@ -979,7 +739,6 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_expired = runtime_expired
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&verifier),
@@ -1005,12 +764,6 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
         }
         other => panic!("expected ContainmentRejected, got {other:?}"),
     }
-
-    assert_eq!(
-        exec_calls.load(Ordering::SeqCst),
-        0,
-        "executor must never be invoked when Gate::decide denies"
-    );
 }
 
 #[tokio::test]
@@ -1050,10 +803,6 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
         .with_telemetry_verifying_key(vk)
         .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
     });
-    let journal = Arc::new(InMemoryDispatchJournal::default());
-    let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = Arc::new(CountingExecAdapterExecutor::new(exec_calls.clone()));
-    let warden = Arc::new(AllowAllTestWarden);
     let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
         Arc::new(ConstitutionalLeanVerifier::from_binding(binding));
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
@@ -1062,9 +811,6 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
 
     let st_store = store.clone();
     let st_runtime = runtime.clone();
-    let st_journal = journal.clone();
-    let st_executor = executor.clone();
-    let st_warden = warden.clone();
     let st_verifier = verifier.clone();
     let st_latest = latest_formal_state.clone();
     let st_policy = policy.clone();
@@ -1077,9 +823,6 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
             post(move |Json(work): Json<ProposedWork>| {
                 let store = st_store.clone();
                 let runtime = st_runtime.clone();
-                let journal = st_journal.clone();
-                let executor = st_executor.clone();
-                let warden = st_warden.clone();
                 let verifier = st_verifier.clone();
                 let latest = st_latest.clone();
                 let policy = st_policy.clone();
@@ -1088,7 +831,6 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
                     let res = commit_protected_via_canonical_pipeline(
                         &runtime,
                         store.as_ref(),
-                        Some((journal.as_ref(), executor.as_ref(), warden.as_ref())),
                         Some(PythonCognitionBridge::new(BridgeConfig::default())),
                         acal_monitor.as_ref(),
                         Some(verifier.as_ref()),
@@ -1145,8 +887,10 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert!(body["record_hash"].as_str().is_some());
     assert!(body["formal_verdict_hash"].as_str().is_some());
     assert!(body["cognitive_proposal_hash"].as_str().is_some());
-    assert!(body["execution_receipt_digest"].as_str().is_some());
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        body.get("execution_receipt_digest").is_none(),
+        "synchronous execution receipt must never be emitted by canonical pipeline"
+    );
 
     // Verify latest_formal_state was updated from GovernedPipelineOutcome.
     let updated = latest_formal_state
@@ -1163,12 +907,11 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert_eq!(acal_snapshot.step_index, 1);
     assert!(acal_snapshot.previous_focus.is_some());
 
-    // Verify all 4 causal envelopes exist in WormGraph.
+    // Verify all 3 causal authorization envelopes exist in WormGraph.
     for key in [
         "cognitive_proposal_hash",
         "formal_verdict_hash",
         "record_hash",
-        "execution_receipt_digest",
     ] {
         let hex_hash = body[key].as_str().unwrap();
         let digest = Digest32::from_hex(hex_hash).unwrap();
@@ -1234,7 +977,6 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
         "unexpected response_2 body: {}",
         String::from_utf8_lossy(&body_2)
     );
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
 
     let snap_2_resp = app
         .oneshot(

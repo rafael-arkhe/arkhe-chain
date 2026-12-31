@@ -9,10 +9,8 @@ use arkhe_runtime::{
         self, load_trust_store_from_json_with_options, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    exec_dispatch::ExecAdapterCapabilityExecutor,
     federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
-    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env, TrustStoreLoadOptions},
     server::{build_router, LiveDispatchPipeline, LiveState},
     Runtime,
@@ -415,72 +413,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let legacy_sync_enabled = matches!(
-        env::var("ARKHE_LEGACY_SYNC_DISPATCH")
-            .ok()
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1") | Some("true")
-    );
-    let dispatch_pipeline = if legacy_sync_enabled {
-        let initial_kill_switch_mode = match env::var("ARKHE_DISPATCH_INITIAL_MODE")
-            .ok()
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("open") => PgInitialKillSwitchMode::Open,
-            _ => PgInitialKillSwitchMode::Halted,
-        };
-        let dispatch_journal = Arc::new(
-            PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch_mode)
-                .await
-                .map_err(std::io::Error::other)?,
-        );
-        let dispatch_executor = Arc::new(
-            ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
-                .map_err(std::io::Error::other)?,
-        );
-        let dispatch_warden_socket = env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                std::io::Error::other(format!(
-                    "FAIL_CLOSED: {} must be set when ARKHE_LEGACY_SYNC_DISPATCH is enabled",
-                    arkhe_kernel::warden_client::WARDEN_SOCKET_ENV
-                ))
-            })?;
-        let dispatch_warden_timeout_ms =
-            env::var(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&ms| ms > 0)
-                .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
-        let dispatch_warden: Arc<dyn arkhe_warden::WardenClient> =
-            Arc::new(arkhe_warden::UnixSocketWardenClient::new(
-                dispatch_warden_socket,
-                std::time::Duration::from_millis(dispatch_warden_timeout_ms),
-            ));
-        let outbox_reconciliation = dispatch_executor.reconciliation_source();
-        Arc::new(
-            LiveDispatchPipeline::dual_rollout(
-                tenant_id.clone(),
-                dispatch_queue.clone(),
-                dispatch_journal,
-                dispatch_executor,
-                dispatch_warden,
-            )
-            .with_outbox_reconciliation(outbox_reconciliation),
+    if arkhe_runtime::server::legacy_sync_dispatch_env_configured() {
+        return Err(std::io::Error::other(
+            "ARKHE_LEGACY_SYNC_DISPATCH foi removido definitivamente (fail-closed): opere exclusivamente em modo AsyncDaemon -> arkhe-broker-daemon",
         )
-    } else {
-        Arc::new(LiveDispatchPipeline::async_daemon(
-            tenant_id.clone(),
-            dispatch_queue.clone(),
-        ))
-    };
+        .into());
+    }
+    let dispatch_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
+        tenant_id.clone(),
+        dispatch_queue.clone(),
+    ));
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
 

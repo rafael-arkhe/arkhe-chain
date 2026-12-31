@@ -415,102 +415,12 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     assert!(!active_ks.engaged);
     assert_eq!(active_ks.epoch, 1);
 
-    // 3. Wire live HTTP /v1/work router with signed policy + PgDispatchJournal + executor.
-    struct CountingExecutor(Arc<AtomicUsize>);
-    #[async_trait::async_trait]
-    impl AsyncCapabilityExecutor for CountingExecutor {
-        async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
-        }
-    }
-
-    struct AllowAllTestWarden;
-
-    #[async_trait::async_trait]
-    impl arkhe_warden::WardenClient for AllowAllTestWarden {
-        async fn check_grant(
-            &self,
-            request: &arkhe_warden::CheckGrantRequest,
-        ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
-            Ok(arkhe_warden::GrantCheckDecision::Allow {
-                epoch: 1,
-                checked_at_unix: request.now_unix,
-            })
-        }
-
-        async fn revoke_grant(
-            &self,
-            _grant_id: &str,
-            _principal: &str,
-            _reason: &str,
-        ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn engage_halt(
-            &self,
-            _reason: &str,
-        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn reset_with_signed_order(
-            &self,
-            _signed_order: &arkhe_warden::SignedWardenOrder,
-        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn record_outcome(
-            &self,
-            _order_id: &str,
-            _target_address: &str,
-            _outcome: arkhe_warden::KillHookOutcome,
-            _detail: &str,
-        ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn check_zombie_bound(
-            &self,
-            _order_id: &str,
-            _target_address: &str,
-            _age_ms: u64,
-        ) -> Result<(), arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-
-        async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
-            Err(arkhe_warden::WardenError::Protocol(
-                "unused in test fixture".into(),
-            ))
-        }
-    }
-
-    let exec_calls = Arc::new(AtomicUsize::new(0));
+    // 3. Wire live HTTP /v1/work router with signed policy + AsyncDaemon queue.
+    let dispatch_queue = Arc::new(
+        arkhe_runtime::control_plane::PgBrokerDispatchEnqueue::connect(&url, &tenant)
+            .await
+            .unwrap(),
+    );
     let token = "0123456789abcdef0123456789abcdef".to_string();
     let app = build_router(Arc::new(LiveState {
         runtime: Runtime {
@@ -523,10 +433,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         delegation_key: None,
         allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
-        dispatch: Some(Arc::new(LiveDispatchPipeline::legacy_sync(
-            Arc::new(journal),
-            Arc::new(CountingExecutor(exec_calls.clone())),
-            Arc::new(AllowAllTestWarden),
+        dispatch: Some(Arc::new(LiveDispatchPipeline::async_daemon(
+            tenant.clone(),
+            dispatch_queue,
         ))),
         cognition_bridge: None,
         formal_verifier: None,
@@ -643,7 +552,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         }
     });
 
-    // Submit protected Publish intent via /v1/work -> 200 OK with authorization & execution receipt.
+    // Submit protected Publish intent via /v1/work -> 200 OK with authorization & async enqueue.
     let resp = app
         .clone()
         .oneshot(
@@ -661,13 +570,10 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     let resp_bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
     assert!(resp_json["record_hash"].as_str().is_some());
-    let first_receipt = resp_json["execution_receipt_digest"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resp_json["dispatch_mode"], "async");
+    let first_operation_id = resp_json["operation_id"].as_str().unwrap().to_string();
 
-    // Replay identical WorkIntent -> returns persisted receipt without calling executor again.
+    // Replay identical WorkIntent -> returns same enqueued operation_id idempotently.
     let resp2 = app
         .clone()
         .oneshot(
@@ -686,11 +592,11 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         .await
         .unwrap();
     let resp2_json: Value = serde_json::from_slice(&resp2_bytes).unwrap();
+    assert_eq!(resp2_json["dispatch_mode"], "async");
     assert_eq!(
-        resp2_json["execution_receipt_digest"].as_str().unwrap(),
-        first_receipt
+        resp2_json["operation_id"].as_str().unwrap(),
+        first_operation_id
     );
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
     // Unlisted protected intent (SignContract) -> HTTP 403.
     let mut unlisted_intent = publish_intent.clone();

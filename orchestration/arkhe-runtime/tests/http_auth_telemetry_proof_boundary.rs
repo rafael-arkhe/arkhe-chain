@@ -535,11 +535,6 @@ async fn canonical_work_release_software_enforces_strict_inv_arkhe_17_phi_c_and_
                 let res = commit_protected_via_canonical_pipeline(
                     &runtime,
                     store.as_ref(),
-                    None::<(
-                        &dyn arkhe_kernel::broker::AsyncDispatchJournal,
-                        &dyn arkhe_kernel::broker::AsyncCapabilityExecutor,
-                        &dyn arkhe_warden::WardenClient,
-                    )>,
                     Some(deterministic_fallback_bridge()),
                     acal.as_ref(),
                     Some(verifier.as_ref()),
