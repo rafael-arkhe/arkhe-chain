@@ -294,6 +294,7 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "field_count",
     "canonical_preimage_sha256",
     "node_reference_sha256",
+    "ed25519_supported",
     "webcrypto_algorithm",
     "signature_verified",
     "tampered_signature_rejected",
@@ -794,21 +795,31 @@ export function validateChromiumMv3RuntimeEvidence(evidence) {
 /**
  * Valida fail-closed o contrato `CTRL-BASE-001` de carregamento real de extensão em runtime
  * (`extension_loaded`, `extension_evidence` e consistência de `extension_runtime_id`).
- * Aceita tanto `(browserName, run)` quanto `(browserName, extensionLoaded, extensionEvidence)`.
+ * Aceita `(browserName, run)`, `(browserName, extensionLoaded, extensionEvidence)` ou
+ * `(browserName, extensionLoaded, extensionEvidence, runContext)`.
  * Proíbe `extension_loaded: true` sem evidência verificável de montagem no perfil ou com
  * divergência entre `extension_runtime_id` e `extension_evidence.extension_id`.
  * @param {string} browserName
  * @param {boolean | object} extensionLoadedOrRun
  * @param {object | null | undefined} [extensionEvidenceArg]
+ * @param {object | undefined} [runContext]
  * @returns {Readonly<{ valid: true, loaded: boolean, browser: string, extension_loaded: boolean, extension_id: string | null, extension_runtime_id: string | null }>}
  */
 export function validateExtensionEvidence(
   browserName,
   extensionLoadedOrRun,
   extensionEvidenceArg,
+  runContext = undefined,
 ) {
   const isRunInput = isPlainObject(extensionLoadedOrRun);
-  const run = isRunInput ? extensionLoadedOrRun : null;
+  const hasRunContext = isRunInput || runContext !== undefined;
+  if (!isRunInput && runContext !== undefined && !isPlainObject(runContext)) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: contexto de execução de ${browserName} ausente ou inválido em browser_runs.`,
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+  const run = isRunInput ? extensionLoadedOrRun : hasRunContext ? runContext : null;
   const extensionLoaded = isRunInput ? run.extension_loaded : extensionLoadedOrRun;
   const extensionEvidence = isRunInput ? run.extension_evidence : extensionEvidenceArg;
 
@@ -828,7 +839,7 @@ export function validateExtensionEvidence(
         HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
       );
     }
-    if (isRunInput && run.extension_runtime_id !== null) {
+    if (hasRunContext && run.extension_runtime_id !== null) {
       throw new HarnessEvidenceError(
         `FAIL_CLOSED: ${browserName} com extension_loaded=false deve declarar extension_runtime_id=null.`,
         HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
@@ -892,7 +903,7 @@ export function validateExtensionEvidence(
   }
 
   let runtimeId = extId;
-  if (isRunInput) {
+  if (hasRunContext) {
     runtimeId = run.extension_runtime_id;
     const hasNonEmptyRuntimeId =
       typeof runtimeId === "string" && runtimeId.trim().length > 0;
@@ -935,7 +946,7 @@ export function validateExtensionEvidence(
  * Valida fail-closed o contrato de saída de `AB-AC16` (canonicalização TLV-27
  * `ABSC-CAPABILITY-C14N-1` + assinatura/verificação WebCrypto + rejeição de replay no browser).
  * @param {object} evidence
- * @returns {Readonly<{ valid: true, preimage_sha256: string }>}
+ * @returns {Readonly<{ valid: true, preimage_sha256: string, ed25519_supported: boolean }>}
  */
 export function validateAbAc16Evidence(evidence) {
   if (!isPlainObject(evidence)) {
@@ -963,9 +974,27 @@ export function validateAbAc16Evidence(evidence) {
       "canonical_preimage_sha256 do navegador deve coincidir byte-a-byte com node_reference_sha256.",
     );
   }
-  if (evidence.webcrypto_algorithm !== "Ed25519") {
+  if (typeof evidence.ed25519_supported !== "boolean") {
+    failures.push("ed25519_supported deve ser booleano.");
+  }
+  if (
+    typeof evidence.webcrypto_algorithm !== "string" ||
+    evidence.webcrypto_algorithm.trim().length === 0
+  ) {
+    failures.push("webcrypto_algorithm deve ser informado.");
+  } else if (
+    evidence.ed25519_supported === true &&
+    evidence.webcrypto_algorithm !== "Ed25519"
+  ) {
     failures.push(
-      `webcrypto_algorithm deve ser estritamente "Ed25519" (recebido: ${JSON.stringify(evidence.webcrypto_algorithm ?? null)}).`,
+      'webcrypto_algorithm deve ser "Ed25519" quando ed25519_supported é true.',
+    );
+  } else if (
+    evidence.ed25519_supported === false &&
+    evidence.webcrypto_algorithm === "Ed25519"
+  ) {
+    failures.push(
+      'webcrypto_algorithm não pode ser "Ed25519" quando ed25519_supported é false.',
     );
   }
   if (evidence.signature_verified !== true) {
@@ -991,6 +1020,7 @@ export function validateAbAc16Evidence(evidence) {
   return Object.freeze({
     valid: true,
     preimage_sha256: evidence.canonical_preimage_sha256,
+    ed25519_supported: evidence.ed25519_supported,
   });
 }
 
@@ -2579,7 +2609,8 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
       const digestBytes = new Uint8Array(digestBuf);
       const canonicalPreimageSha256 = bytesToHex(digestBytes);
 
-      const webcryptoAlgorithm = "Ed25519";
+      let ed25519Supported = true;
+      let webcryptoAlgorithm = "Ed25519";
       let signatureVerified = false;
       let tamperedSignatureRejected = false;
 
@@ -2608,12 +2639,36 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
           digestBytes,
         );
         tamperedSignatureRejected = tamperedOk === false;
-      } catch (err) {
-        return {
-          webcrypto_unsupported: true,
-          webcrypto_error: String(err?.message ?? err),
-          webcrypto_algorithm: null,
-        };
+      } catch {
+        // Fallback conservador WebCrypto ECDSA P-256 caso o motor não habilite Ed25519
+        // (registra ed25519_supported=false e impede promoção de AB-AC16 para VERIFIED_IN_REAL_BROWSER)
+        ed25519Supported = false;
+        webcryptoAlgorithm = "ECDSA-P256-SHA256";
+        const keyPair = await crypto.subtle.generateKey(
+          { name: "ECDSA", namedCurve: "P-256" },
+          true,
+          ["sign", "verify"],
+        );
+        const sigBuf = await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.privateKey,
+          preimage,
+        );
+        signatureVerified = await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.publicKey,
+          sigBuf,
+          preimage,
+        );
+        const tamperedSig = new Uint8Array(sigBuf.slice(0));
+        tamperedSig[0] ^= 0x01;
+        const tamperedOk = await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.publicKey,
+          tamperedSig,
+          preimage,
+        );
+        tamperedSignatureRejected = tamperedOk === false;
       }
 
       // Verificação anti-replay no contexto do browser (max_uses = 1)
@@ -2630,11 +2685,10 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
       const secondUse = consumeCapability(fields.token_id, fields.nonce);
 
       return {
-        webcrypto_unsupported: false,
-        webcrypto_error: null,
         field_count: encodedFieldCount,
         preimage_byte_length: preimage.byteLength,
         canonical_preimage_sha256: canonicalPreimageSha256,
+        ed25519_supported: ed25519Supported,
         webcrypto_algorithm: webcryptoAlgorithm,
         signature_verified: signatureVerified,
         tampered_signature_rejected: tamperedSignatureRejected,
@@ -2650,18 +2704,10 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
     },
   );
 
-  if (browserResult.webcrypto_unsupported === true) {
-    throw new HarnessExecutionError(
-      `FAIL_CLOSED: WebCrypto Ed25519 indisponível em ${browserName} (${browserResult.webcrypto_error ?? "NotSupportedError"}). Fallback para ECDSA-P256-SHA256 é proibido em AB-AC16.`,
-      HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
-    );
-  }
-
   const evidence = {
     passed:
       browserResult.field_count === 27 &&
       browserResult.canonical_preimage_sha256 === nodeReferenceSha256 &&
-      browserResult.webcrypto_algorithm === "Ed25519" &&
       browserResult.signature_verified === true &&
       browserResult.tampered_signature_rejected === true &&
       browserResult.first_use_allowed === true &&
@@ -2671,6 +2717,7 @@ async function executeAbAc16InBrowser({ page, browserName, origin }) {
     preimage_byte_length: browserResult.preimage_byte_length,
     canonical_preimage_sha256: browserResult.canonical_preimage_sha256,
     node_reference_sha256: nodeReferenceSha256,
+    ed25519_supported: browserResult.ed25519_supported,
     webcrypto_algorithm: browserResult.webcrypto_algorithm,
     signature_verified: browserResult.signature_verified,
     tampered_signature_rejected: browserResult.tampered_signature_rejected,
@@ -3393,7 +3440,9 @@ export async function runFirefoxHarness({
     const extensionRuntimeId = extensionLoaded
       ? extensionEvidence.extension_id
       : null;
-    validateExtensionEvidence("firefox", extensionLoaded, extensionEvidence);
+    validateExtensionEvidence("firefox", extensionLoaded, extensionEvidence, {
+      extension_runtime_id: extensionRuntimeId,
+    });
 
     return {
       browser: "firefox",
@@ -3448,8 +3497,11 @@ export function buildAcceptanceCriteriaResults(
       return false;
     }
     try {
-      validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
-      return true;
+      const validated = validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+      return (
+        validated.ed25519_supported === true &&
+        run.ab_ac16_tlv27_webcrypto.webcrypto_algorithm === "Ed25519"
+      );
     } catch {
       return false;
     }

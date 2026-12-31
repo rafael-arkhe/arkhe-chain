@@ -41,6 +41,7 @@ import {
   validateExtensionEvidence,
   validateAbAc16Evidence,
   validateAbAc17Evidence,
+  buildAcceptanceCriteriaResults,
   issueSignedBrowserEvidenceReceipt,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
@@ -95,6 +96,7 @@ function buildSampleAbAc16Evidence(overrides = {}) {
     field_count: 27,
     canonical_preimage_sha256: SAMPLE_VALID_SHA256,
     node_reference_sha256: SAMPLE_VALID_SHA256,
+    ed25519_supported: true,
     webcrypto_algorithm: "Ed25519",
     signature_verified: true,
     tampered_signature_rejected: true,
@@ -811,6 +813,8 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
     () =>
       validateExtensionEvidence(
         "firefox",
+        false,
+        null,
         buildSampleBrowserRun("firefox", {
           extension_loaded: false,
           extension_evidence: null,
@@ -996,13 +1000,33 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
 });
 
 test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash recovery IndexedDB P0-01)", () => {
+  assert.ok(
+    HARNESS_EVIDENCE_SCHEMA.required_ab_ac16_fields.includes("ed25519_supported"),
+    "HARNESS_EVIDENCE_SCHEMA deve exigir ed25519_supported em ab_ac16_tlv27_webcrypto",
+  );
+
   const validAc16 = buildSampleAbAc16Evidence();
-  assert.equal(validateAbAc16Evidence(validAc16).valid, true);
+  const validatedAc16 = validateAbAc16Evidence(validAc16);
+  assert.equal(validatedAc16.valid, true);
+  assert.equal(validatedAc16.ed25519_supported, true);
+
+  // Evidência de fallback ECDSA-P256-SHA256 com ed25519_supported=false é estruturalmente aceita sem abortar
+  const fallbackAc16 = buildSampleAbAc16Evidence({
+    ed25519_supported: false,
+    webcrypto_algorithm: "ECDSA-P256-SHA256",
+  });
+  const validatedFallbackAc16 = validateAbAc16Evidence(fallbackAc16);
+  assert.equal(validatedFallbackAc16.valid, true);
+  assert.equal(validatedFallbackAc16.ed25519_supported, false);
 
   for (const mutation of [
     { passed: false },
     { field_count: 26 },
     { canonical_preimage_sha256: "f".repeat(64) },
+    { ed25519_supported: undefined },
+    { ed25519_supported: "true" },
+    { ed25519_supported: true, webcrypto_algorithm: "ECDSA-P256-SHA256" },
+    { ed25519_supported: false, webcrypto_algorithm: "Ed25519" },
     { signature_verified: false },
     { tampered_signature_rejected: false },
     { replay_rejected: false },
@@ -1065,6 +1089,152 @@ test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash r
   assert.deepEqual(
     receiptWithAc16Ac17.acceptance_criteria_results["AB-AC17"].verified_browsers,
     ["chromium"],
+  );
+});
+
+test("validateExtensionEvidence exige coerência com extension_runtime_id", () => {
+  const coherentChromiumRun = buildSampleBrowserRun("chromium");
+  const validatedChromium = validateExtensionEvidence(
+    "chromium",
+    coherentChromiumRun.extension_loaded,
+    coherentChromiumRun.extension_evidence,
+    coherentChromiumRun,
+  );
+  assert.equal(validatedChromium.valid, true);
+  assert.equal(validatedChromium.loaded, true);
+  assert.equal(validatedChromium.extension_id, SAMPLE_EXTENSION_ID);
+  assert.equal(validatedChromium.extension_runtime_id, SAMPLE_EXTENSION_ID);
+
+  // Divergência entre extension_runtime_id e extension_evidence.extension_id falha fechado
+  assert.throws(
+    () =>
+      validateExtensionEvidence(
+        "firefox",
+        true,
+        buildSampleExtensionEvidence("firefox"),
+        buildSampleBrowserRun("firefox", {
+          extension_runtime_id: "outro-addon@arkhe.network",
+        }),
+      ),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  // Divergência entre extension_runtime_id e chromium_mv3_runtime.extension_id falha fechado
+  assert.throws(
+    () =>
+      validateExtensionEvidence(
+        "chromium",
+        true,
+        buildSampleExtensionEvidence("chromium"),
+        buildSampleBrowserRun("chromium", {
+          chromium_mv3_runtime: buildSampleChromiumMv3Runtime({
+            extension_id: "ponmlkjihgfedcbaponmlkjihgfedcba",
+          }),
+        }),
+      ),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  // extension_loaded=true com extension_runtime_id ausente/vazio falha fechado
+  for (const invalidRuntimeId of [null, undefined, "", "   "]) {
+    assert.throws(
+      () =>
+        validateExtensionEvidence(
+          "firefox",
+          true,
+          buildSampleExtensionEvidence("firefox"),
+          buildSampleBrowserRun("firefox", {
+            extension_runtime_id: invalidRuntimeId,
+          }),
+        ),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+    );
+  }
+
+  // extension_loaded=false com extension_runtime_id preenchido falha fechado
+  assert.throws(
+    () =>
+      validateExtensionEvidence(
+        "firefox",
+        false,
+        null,
+        buildSampleBrowserRun("firefox", {
+          extension_loaded: false,
+          extension_evidence: null,
+          extension_runtime_id: "arkhe-agi-browser@arkhe.network",
+        }),
+      ),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+  );
+});
+
+test("buildAcceptanceCriteriaResults mantém AB-AC16 em NOT_TESTED quando WebCrypto faz fallback para ECDSA-P256-SHA256", () => {
+  const fallbackAc16 = buildSampleAbAc16Evidence({
+    ed25519_supported: false,
+    webcrypto_algorithm: "ECDSA-P256-SHA256",
+  });
+
+  const browserRuns = {
+    chromium: buildSampleBrowserRun("chromium", {
+      ab_ac16_tlv27_webcrypto: fallbackAc16,
+    }),
+    firefox: buildSampleBrowserRun("firefox", {
+      ab_ac16_tlv27_webcrypto: fallbackAc16,
+    }),
+  };
+
+  const matrix = {
+    chromium: BROWSER_COMPATIBILITY_STATUS.TESTED,
+    firefox: BROWSER_COMPATIBILITY_STATUS.TESTED,
+    edge: BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+    opera: BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+  };
+
+  const acResults = buildAcceptanceCriteriaResults(browserRuns, matrix);
+  assert.equal(
+    acResults["AB-AC16"].status,
+    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  );
+  assert.deepEqual(acResults["AB-AC16"].verified_browsers, []);
+  assert.equal(acResults["AB-AC16"].evidence_source, null);
+
+  // Recibo assinado emitido com fallback ECDSA mantém AB-AC16 em NOT_TESTED e valida sem abortar
+  const receipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns,
+    verifiedAt: "2026-12-30T00:00:00.000Z",
+  });
+  assert.equal(verifySignedBrowserEvidenceReceipt(receipt).valid, true);
+  assert.equal(
+    receipt.acceptance_criteria_results["AB-AC16"].status,
+    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  );
+
+  // Tentativa de forjar promoção de AB-AC16 para VERIFIED_IN_REAL_BROWSER com fallback ECDSA falha fechado
+  const forgedReceipt = {
+    ...receipt,
+    acceptance_criteria_results: {
+      ...receipt.acceptance_criteria_results,
+      "AB-AC16": {
+        ...receipt.acceptance_criteria_results["AB-AC16"],
+        status: ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+        verified_browsers: ["chromium"],
+        evidence_source: "playwright:absc_capability_c14n_tlv27_webcrypto_and_replay",
+      },
+    },
+  };
+  assert.throws(
+    () => verifySignedBrowserEvidenceReceipt(forgedReceipt),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
   );
 });
 
