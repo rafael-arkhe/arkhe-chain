@@ -10,8 +10,7 @@ use crate::barrier::SafeStopMode;
 #[cfg(not(feature = "sim-test-only"))]
 use crate::ipc::IPC_ERR_FAULT_INJECTION_DISABLED;
 use crate::ipc::{
-    decode_ethercat_ipc_json, AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary,
-    MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "sim-test-only"))]
@@ -27,11 +26,13 @@ use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
 pub use arkhe_safety_transport::UdsServerLimits;
+use arkhe_safety_transport::{
+    read_peer_credentials, read_strict_json_line_with_timeout, TransportError,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::cell::UnsafeCell;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -39,6 +40,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::{AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener as TokioUnixListener, UnixStream as TokioUnixStream};
+use tokio::sync::{watch, Semaphore};
 
 /// Capacidade fixa de slots pré-alocados do pool IPC entre clientes e o laço RT de 1 kHz.
 pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
@@ -334,21 +339,14 @@ impl FixedIpcCommandPool {
         }
     }
 
-    /// Reivindica um slot livre, publica o comando e aguarda a resposta `Copy` do laço RT.
-    pub(crate) fn submit_and_wait(
+    /// Preenche o slot exclusivo em estado `SLOT_WRITING` e publica `SLOT_PENDING`.
+    fn publish_slot_command(
         &self,
+        slot: &CommandSlot,
         command: RtCommand,
         auth_payload: Option<Box<AuthorizationRequest>>,
         cause: Option<&str>,
-        timeout: Duration,
-    ) -> Result<RtReply, &'static str> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err("daemon_unavailable");
-        }
-        let deadline = Instant::now() + timeout;
-        let slot_idx = self.claim_free_slot(deadline)?;
-        let slot = &self.slots[slot_idx];
-
+    ) {
         // SAFETY: Este produtor detém propriedade exclusiva do slot no estado `SLOT_WRITING`.
         unsafe {
             *slot.command.get() = command;
@@ -374,6 +372,24 @@ impl FixedIpcCommandPool {
 
         self.total_enqueued.fetch_add(1, Ordering::Relaxed);
         slot.state.store(SLOT_PENDING, Ordering::Release);
+    }
+
+    /// Reivindica um slot livre, publica o comando e aguarda a resposta `Copy` do laço RT.
+    #[cfg(any(test, feature = "sim-test-only"))]
+    pub(crate) fn submit_and_wait(
+        &self,
+        command: RtCommand,
+        auth_payload: Option<Box<AuthorizationRequest>>,
+        cause: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RtReply, &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon_unavailable");
+        }
+        let deadline = Instant::now() + timeout;
+        let slot_idx = self.claim_free_slot(deadline)?;
+        let slot = &self.slots[slot_idx];
+        self.publish_slot_command(slot, command, auth_payload, cause);
 
         let mut spins = 0u32;
         loop {
@@ -411,6 +427,86 @@ impl FixedIpcCommandPool {
         }
     }
 
+    /// Versão assíncrona e cancellation-safe de `submit_and_wait` para o runtime
+    /// `current_thread` da thread `arkhe-ethercat-ipc`, cedendo ao agendador Tokio
+    /// sem bloquear o laço de `accept()` nem criar threads de SO adicionais.
+    pub(crate) async fn submit_and_wait_async(
+        &self,
+        command: RtCommand,
+        auth_payload: Option<Box<AuthorizationRequest>>,
+        cause: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RtReply, &'static str> {
+        struct AsyncSlotGuard<'a> {
+            pool: &'a FixedIpcCommandPool,
+            slot_idx: usize,
+            active: bool,
+        }
+
+        impl Drop for AsyncSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = FixedIpcCommandPool::cancel_or_collect_slot(
+                        &self.pool.slots[self.slot_idx],
+                        "daemon_unavailable",
+                    );
+                }
+            }
+        }
+
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon_unavailable");
+        }
+        let deadline = Instant::now() + timeout;
+        let slot_idx = self.claim_free_slot_async(deadline).await?;
+        self.publish_slot_command(&self.slots[slot_idx], command, auth_payload, cause);
+
+        let mut guard = AsyncSlotGuard {
+            pool: self,
+            slot_idx,
+            active: true,
+        };
+        let mut yields = 0u32;
+        loop {
+            let st = self.slots[slot_idx].state.load(Ordering::Acquire);
+            if st == SLOT_DONE {
+                let slot = &self.slots[slot_idx];
+                // SAFETY: RT publicou `reply` com `Ordering::Release` antes de gravar `SLOT_DONE`.
+                let reply = unsafe { *slot.reply.get() };
+                unsafe {
+                    *slot.auth_staging.get() = None;
+                }
+                let res = slot.state.compare_exchange(
+                    SLOT_DONE,
+                    SLOT_FREE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                debug_assert!(
+                    res.is_ok(),
+                    "estado inesperado ao reciclar SLOT_DONE no caminho normal assíncrono: {res:?}"
+                );
+                guard.active = false;
+                return Ok(reply);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                guard.active = false;
+                return Self::cancel_or_collect_slot(&self.slots[slot_idx], "daemon_unavailable");
+            }
+            if Instant::now() >= deadline {
+                guard.active = false;
+                return Self::cancel_or_collect_slot(&self.slots[slot_idx], "rt_timeout");
+            }
+            if yields < 4 {
+                yields += 1;
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "sim-test-only"))]
     fn claim_free_slot(&self, deadline: Instant) -> Result<usize, &'static str> {
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -431,6 +527,29 @@ impl FixedIpcCommandPool {
                 return Err("rt_pool_full");
             }
             thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    async fn claim_free_slot_async(&self, deadline: Instant) -> Result<usize, &'static str> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("daemon_unavailable");
+            }
+            let start = self.alloc_cursor.fetch_add(1, Ordering::Relaxed) % IPC_COMMAND_POOL_SLOTS;
+            for offset in 0..IPC_COMMAND_POOL_SLOTS {
+                let idx = (start + offset) % IPC_COMMAND_POOL_SLOTS;
+                if self.slots[idx]
+                    .state
+                    .compare_exchange(SLOT_FREE, SLOT_WRITING, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(idx);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("rt_pool_full");
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -843,6 +962,7 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    ipc_shutdown_tx: watch::Sender<bool>,
     command_pool: Arc<FixedIpcCommandPool>,
     telemetry: Arc<TelemetrySeqlock>,
     rt_os_tid: Arc<AtomicU64>,
@@ -930,6 +1050,11 @@ impl EtherCatDaemonHandle {
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
+        let ipc_limits = config.ipc_limits;
+        let ipc_semaphore = ipc_limits
+            .connection_semaphore()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
+
         let socket_path = config.socket_path.clone();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1061,24 +1186,90 @@ impl EtherCatDaemonHandle {
         let ipc_command_pool = Arc::clone(&command_pool);
         let ipc_telemetry = Arc::clone(&telemetry);
         let expected_peer_uid = config.expected_peer_uid;
-        let ipc_thread = thread::Builder::new()
+        let (ipc_shutdown_tx, ipc_shutdown_rx) = watch::channel(false);
+        let (ipc_ready_tx, ipc_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let ipc_socket_path = socket_path.clone();
+        let ipc_thread = match thread::Builder::new()
             .name("arkhe-ethercat-ipc".into())
             .spawn(move || {
-                run_ipc_accept_loop(
-                    listener,
-                    ipc_command_pool,
-                    ipc_telemetry,
-                    transport_kind,
-                    ipc_client_link,
-                    ipc_shutdown,
-                    expected_peer_uid,
-                );
-            })
-            .map_err(DaemonError::ThreadSpawn)?;
+                // Runtime `current_thread` dedicado exclusivamente à thread IPC (nunca `multi_thread`,
+                // evitando contenção de workers de SO com as threads `SCHED_FIFO` de 1 kHz).
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ipc_ready_tx.send(Err(DaemonError::ThreadSpawn(err)));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let tokio_listener = match TokioUnixListener::from_std(listener) {
+                        Ok(l) => l,
+                        Err(source) => {
+                            let _ = ipc_ready_tx.send(Err(DaemonError::SocketBind {
+                                path: ipc_socket_path,
+                                source,
+                            }));
+                            return;
+                        }
+                    };
+                    let _ = ipc_ready_tx.send(Ok(()));
+                    run_ipc_accept_loop(
+                        tokio_listener,
+                        ipc_command_pool,
+                        ipc_telemetry,
+                        transport_kind,
+                        ipc_client_link,
+                        ipc_shutdown,
+                        ipc_shutdown_rx,
+                        expected_peer_uid,
+                        ipc_limits,
+                        ipc_semaphore,
+                    )
+                    .await;
+                });
+                rt.shutdown_timeout(Duration::from_millis(200));
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_upper_thread.join();
+                let _ = rt_lower_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(DaemonError::ThreadSpawn(err));
+            }
+        };
+
+        match ipc_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                let _ = rt_upper_thread.join();
+                let _ = rt_lower_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(err);
+            }
+            Err(_) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                let _ = rt_upper_thread.join();
+                let _ = rt_lower_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
+                    "thread IPC 'arkhe-ethercat-ipc' encerrou antes do handshake de inicialização",
+                )));
+            }
+        }
 
         Ok(Self {
             socket_path,
             shutdown,
+            ipc_shutdown_tx,
             command_pool,
             telemetry,
             rt_os_tid,
@@ -1115,6 +1306,7 @@ impl EtherCatDaemonHandle {
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.ipc_shutdown_tx.send(true);
         self.command_pool.close();
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
@@ -1201,36 +1393,6 @@ fn sleep_until_monotonic_abstime(target: libc::timespec) {
             break;
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    use std::os::unix::io::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Some(cred.uid)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(_stream: &UnixStream) -> Option<u32> {
-    None
 }
 
 #[cfg(unix)]
@@ -1487,145 +1649,150 @@ fn run_rt_loop<T: DaemonTransportOps>(
     command_pool.close();
 }
 
-fn run_ipc_accept_loop(
-    listener: UnixListener,
+#[allow(clippy::too_many_arguments)]
+async fn run_ipc_accept_loop(
+    listener: TokioUnixListener,
     command_pool: Arc<FixedIpcCommandPool>,
     telemetry: Arc<TelemetrySeqlock>,
     transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
     expected_peer_uid: Option<u32>,
+    ipc_limits: UdsServerLimits,
+    semaphore: Arc<Semaphore>,
 ) {
-    while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                if let Some(expected_uid) = expected_peer_uid {
-                    if peer_uid(&stream) != Some(expected_uid) {
-                        continue;
-                    }
-                }
-                let pool = Arc::clone(&command_pool);
-                let telem = Arc::clone(&telemetry);
-                let kind = Arc::clone(&transport_kind);
-                let link = Arc::clone(&client_link);
-                let sd = Arc::clone(&shutdown);
-                let _ = thread::Builder::new()
-                    .name("arkhe-ethercat-client".into())
-                    .spawn(move || handle_ipc_client(stream, pool, telem, kind, link, sd));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(10));
-            }
+    loop {
+        if shutdown.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            break;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoundedLineRead {
-    Eof,
-    Line,
-    FrameTooLarge,
-}
-
-fn read_bounded_ipc_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<BoundedLineRead> {
-    line.clear();
-    let mut buf = std::mem::take(line).into_bytes();
-    let limit = (max_bytes as u64).saturating_add(1);
-    match reader.take(limit).read_until(b'\n', &mut buf) {
-        Ok(0) => {
-            buf.clear();
-            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
-            Ok(BoundedLineRead::Eof)
-        }
-        Ok(n) if n > max_bytes => Ok(BoundedLineRead::FrameTooLarge),
-        Ok(_) => {
-            *line = String::from_utf8(buf)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-            Ok(BoundedLineRead::Line)
-        }
-        Err(err) => {
-            buf.clear();
-            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
-            Err(err)
-        }
-    }
-}
-
-fn handle_ipc_client(
-    stream: UnixStream,
-    command_pool: Arc<FixedIpcCommandPool>,
-    telemetry: Arc<TelemetrySeqlock>,
-    transport_kind: Arc<str>,
-    client_link: Arc<ClientLinkState>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut client_authorized_or_stepped = false;
-
-    while !shutdown.load(Ordering::Acquire) {
-        match read_bounded_ipc_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) {
-            Ok(BoundedLineRead::Eof) => {
-                // Cliente fechou a conexão ou caiu (EOF).
-                break;
-            }
-            Ok(BoundedLineRead::FrameTooLarge) => {
-                let err = IpcResponse::Error {
-                    code: "frame_too_large".into(),
-                    message: format!("quadro IPC excede {MAX_IPC_FRAME_BYTES} bytes"),
-                };
-                let _ = write_response(&mut writer, &err);
-                break;
-            }
-            Ok(BoundedLineRead::Line) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let response = match decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
-                    Ok(req) => {
-                        if matches!(
-                            req,
-                            IpcRequest::Authorize { .. }
-                                | IpcRequest::StepAction { .. }
-                                | IpcRequest::Heartbeat
-                        ) {
-                            client_authorized_or_stepped = true;
-                        }
-                        dispatch_request(&command_pool, &telemetry, &transport_kind, req)
-                    }
-                    Err(err) => IpcResponse::Error {
-                        code: "invalid_request".into(),
-                        message: format!("requisição IPC inválida: {err}"),
-                    },
-                };
-                if write_response(&mut writer, &response).is_err() {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _addr)) => {
+                        if let Some(expected_uid) = expected_peer_uid {
+                            match read_peer_credentials(&stream) {
+                                Ok(creds) if creds.uid == expected_uid => {}
+                                _ => continue,
+                            }
+                        }
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let pool = Arc::clone(&command_pool);
+                        let telem = Arc::clone(&telemetry);
+                        let kind = Arc::clone(&transport_kind);
+                        let link = Arc::clone(&client_link);
+                        let sd = Arc::clone(&shutdown);
+                        let sd_rx = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_ipc_client(
+                                stream,
+                                pool,
+                                telem,
+                                kind,
+                                link,
+                                sd,
+                                sd_rx,
+                                ipc_limits,
+                            )
+                            .await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ipc_client(
+    stream: TokioUnixStream,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
+    transport_kind: Arc<str>,
+    client_link: Arc<ClientLinkState>,
+    shutdown: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ipc_limits: UdsServerLimits,
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = AsyncBufReader::new(read_half);
+    let mut line = String::new();
+    let mut client_authorized_or_stepped = false;
+
+    while !shutdown.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
+        let read_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
                 continue;
             }
-            Err(_) => break,
+            res = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut reader,
+                &mut line,
+                ipc_limits.max_line_bytes,
+                ipc_limits.idle_read_timeout,
+            ) => res,
+        };
+
+        match read_res {
+            Ok(None) => {
+                // Cliente fechou a conexão ou caiu (EOF).
+                break;
+            }
+            Ok(Some(req)) => {
+                if matches!(
+                    req,
+                    IpcRequest::Authorize { .. }
+                        | IpcRequest::StepAction { .. }
+                        | IpcRequest::Heartbeat
+                ) {
+                    client_authorized_or_stepped = true;
+                }
+                let response =
+                    dispatch_request_async(&command_pool, &telemetry, &transport_kind, req).await;
+                if write_response_async(&mut write_half, &response)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(TransportError::LineTooLargeOrUnterminated { max_bytes }) => {
+                let err = IpcResponse::Error {
+                    code: "frame_too_large".into(),
+                    message: format!("quadro IPC excede {max_bytes} bytes"),
+                };
+                let _ = write_response_async(&mut write_half, &err).await;
+                break;
+            }
+            Err(TransportError::InvalidJsonLine(reason)) => {
+                let err = IpcResponse::Error {
+                    code: "invalid_request".into(),
+                    message: format!("requisição IPC inválida: {reason}"),
+                };
+                if write_response_async(&mut write_half, &err).await.is_err() {
+                    break;
+                }
+            }
+            Err(TransportError::ReadTimeout { .. })
+            | Err(TransportError::Disconnected(_))
+            | Err(_) => {
+                // Conexão ociosa colhida fail-closed ou erro de transporte/EOF abrupto.
+                break;
+            }
         }
     }
 
@@ -1634,7 +1801,29 @@ fn handle_ipc_client(
     }
 }
 
-fn dispatch_request(
+fn map_rt_pool_result(
+    res: Result<RtReply, &'static str>,
+    transport_kind: &str,
+    fallback_cause: &str,
+) -> IpcResponse {
+    match res {
+        Ok(reply) => reply.into_ipc_response(transport_kind, fallback_cause),
+        Err("daemon_unavailable") => IpcResponse::Error {
+            code: "daemon_unavailable".into(),
+            message: "laço RT do daemon encerrado".into(),
+        },
+        Err("rt_pool_full") => IpcResponse::Error {
+            code: "rt_pool_full".into(),
+            message: "pool fixo de comandos RT saturado".into(),
+        },
+        Err(_) => IpcResponse::Error {
+            code: "rt_timeout".into(),
+            message: "tempo esgotado aguardando resposta do laço RT".into(),
+        },
+    }
+}
+
+async fn dispatch_request_async(
     command_pool: &FixedIpcCommandPool,
     telemetry: &TelemetrySeqlock,
     transport_kind: &str,
@@ -1645,6 +1834,141 @@ fn dispatch_request(
     match req {
         IpcRequest::GetSnapshot => {
             // Servido diretamente pelo seqlock lock-free sem consumir ciclos da thread RT.
+            let state = telemetry.read();
+            IpcResponse::Telemetry {
+                telemetry: Box::new(state.into_snapshot()),
+            }
+        }
+        IpcRequest::Authorize { payload } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::Authorize,
+                Some(payload),
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::StepAction { request } => {
+            let (frame, commands) = match request.into_mcu_frame_and_commands() {
+                Ok(decoded) => decoded,
+                Err(message) => {
+                    return IpcResponse::Error {
+                        code: "unauthorized_step_action".into(),
+                        message,
+                    };
+                }
+            };
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::StepAction { frame, commands },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::Heartbeat => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::Heartbeat,
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::TriggerPreemption { cause, mode } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::TriggerPreemption {
+                    mode: mode.unwrap_or(SafeStopMode::QuickStop),
+                },
+                None,
+                Some(&cause),
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        IpcRequest::AcknowledgeReconciliation => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::AcknowledgeReconciliation,
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(feature = "sim-test-only")]
+        IpcRequest::InjectCableBreak { domain, segment } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::InjectCableBreak { domain, segment },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(feature = "sim-test-only")]
+        IpcRequest::RepairCable { domain, segment } => {
+            submit_to_rt_pool_async(
+                command_pool,
+                transport_kind,
+                RtCommand::RepairCable { domain, segment },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(not(feature = "sim-test-only"))]
+        IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. } => {
+            IpcResponse::Error {
+                code: IPC_ERR_FAULT_INJECTION_DISABLED.into(),
+                message: "injeção de falhas desabilitada em build de produção".into(),
+            }
+        }
+        _ => IpcResponse::Error {
+            code: "unsupported_request".into(),
+            message: "requisição IPC não suportada pelo daemon".into(),
+        },
+    }
+}
+
+async fn submit_to_rt_pool_async(
+    command_pool: &FixedIpcCommandPool,
+    transport_kind: &str,
+    command: RtCommand,
+    auth_payload: Option<Box<AuthorizationRequest>>,
+    cause: Option<&str>,
+    timeout: Duration,
+) -> IpcResponse {
+    let fallback_cause = cause.unwrap_or("ipc-preempt");
+    let res = command_pool
+        .submit_and_wait_async(command, auth_payload, cause, timeout)
+        .await;
+    map_rt_pool_result(res, transport_kind, fallback_cause)
+}
+
+#[cfg(all(test, not(feature = "sim-test-only")))]
+fn dispatch_request(
+    command_pool: &FixedIpcCommandPool,
+    telemetry: &TelemetrySeqlock,
+    transport_kind: &str,
+    req: IpcRequest,
+) -> IpcResponse {
+    const RT_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    match req {
+        IpcRequest::GetSnapshot => {
             let state = telemetry.read();
             IpcResponse::Telemetry {
                 telemetry: Box::new(state.into_snapshot()),
@@ -1703,25 +2027,6 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
-        #[cfg(feature = "sim-test-only")]
-        IpcRequest::InjectCableBreak { domain, segment } => submit_to_rt_pool(
-            command_pool,
-            transport_kind,
-            RtCommand::InjectCableBreak { domain, segment },
-            None,
-            None,
-            RT_REPLY_TIMEOUT,
-        ),
-        #[cfg(feature = "sim-test-only")]
-        IpcRequest::RepairCable { domain, segment } => submit_to_rt_pool(
-            command_pool,
-            transport_kind,
-            RtCommand::RepairCable { domain, segment },
-            None,
-            None,
-            RT_REPLY_TIMEOUT,
-        ),
-        #[cfg(not(feature = "sim-test-only"))]
         IpcRequest::InjectCableBreak { .. } | IpcRequest::RepairCable { .. } => {
             IpcResponse::Error {
                 code: IPC_ERR_FAULT_INJECTION_DISABLED.into(),
@@ -1735,6 +2040,7 @@ fn dispatch_request(
     }
 }
 
+#[cfg(all(test, not(feature = "sim-test-only")))]
 fn submit_to_rt_pool(
     command_pool: &FixedIpcCommandPool,
     transport_kind: &str,
@@ -1744,29 +2050,24 @@ fn submit_to_rt_pool(
     timeout: Duration,
 ) -> IpcResponse {
     let fallback_cause = cause.unwrap_or("ipc-preempt");
-    match command_pool.submit_and_wait(command, auth_payload, cause, timeout) {
-        Ok(reply) => reply.into_ipc_response(transport_kind, fallback_cause),
-        Err("daemon_unavailable") => IpcResponse::Error {
-            code: "daemon_unavailable".into(),
-            message: "laço RT do daemon encerrado".into(),
-        },
-        Err("rt_pool_full") => IpcResponse::Error {
-            code: "rt_pool_full".into(),
-            message: "pool fixo de comandos RT saturado".into(),
-        },
-        Err(_) => IpcResponse::Error {
-            code: "rt_timeout".into(),
-            message: "tempo esgotado aguardando resposta do laço RT".into(),
-        },
-    }
+    let res = command_pool.submit_and_wait(command, auth_payload, cause, timeout);
+    map_rt_pool_result(res, transport_kind, fallback_cause)
 }
 
-fn write_response(writer: &mut UnixStream, response: &IpcResponse) -> std::io::Result<()> {
+async fn write_response_async(
+    writer: &mut OwnedWriteHalf,
+    response: &IpcResponse,
+) -> std::io::Result<()> {
+    const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
     let mut bytes = serde_json::to_vec(response)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     bytes.push(b'\n');
-    writer.write_all(&bytes)?;
-    writer.flush()
+    tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        writer.write_all(&bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout de escrita IPC"))?
 }
 
 #[cfg(test)]
@@ -1996,42 +2297,73 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_ipc_line_enforces_limit_without_unbounded_read() {
-        let mut line = String::new();
+    fn read_strict_ipc_line_enforces_limit_timeout_and_utf8_without_unbounded_read() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut line = String::new();
 
-        // 1. EOF imediato
-        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
-        assert_eq!(
-            read_bounded_ipc_line(&mut empty, &mut line, 16).unwrap(),
-            BoundedLineRead::Eof
-        );
-        assert!(line.is_empty());
+            // 1. EOF imediato
+            let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+            assert!(matches!(
+                read_strict_json_line_with_timeout::<_, IpcRequest>(
+                    &mut empty,
+                    &mut line,
+                    64,
+                    Duration::from_secs(1),
+                )
+                .await,
+                Ok(None)
+            ));
 
-        // 2. Linha exatamente no limite `max_bytes` (incluindo '\n')
-        let exact = b"0123456789abcde\n";
-        assert_eq!(exact.len(), 16);
-        let mut exact_reader = std::io::Cursor::new(exact.as_slice());
-        assert_eq!(
-            read_bounded_ipc_line(&mut exact_reader, &mut line, 16).unwrap(),
-            BoundedLineRead::Line
-        );
-        assert_eq!(line, "0123456789abcde\n");
+            // 2. Linha válida exatamente no limite `max_bytes` (incluindo '\n')
+            let exact = br#"{"op":"heartbeat"}
+"#;
+            let mut exact_reader = std::io::Cursor::new(exact.as_slice());
+            assert!(matches!(
+                read_strict_json_line_with_timeout::<_, IpcRequest>(
+                    &mut exact_reader,
+                    &mut line,
+                    exact.len(),
+                    Duration::from_secs(1),
+                )
+                .await,
+                Ok(Some(IpcRequest::Heartbeat))
+            ));
 
-        // 3. Quadro excedente sem '\n' interrompe leitura em `max_bytes + 1`
-        let oversized = vec![b'x'; 64];
-        let mut oversized_reader = std::io::Cursor::new(oversized);
-        assert_eq!(
-            read_bounded_ipc_line(&mut oversized_reader, &mut line, 16).unwrap(),
-            BoundedLineRead::FrameTooLarge
-        );
-        assert_eq!(oversized_reader.position(), 17);
-        assert!(line.is_empty());
+            // 3. Quadro excedente sem '\n' interrompe leitura em `max_bytes + 1`
+            let oversized = vec![b'x'; 64];
+            let mut oversized_reader = std::io::Cursor::new(oversized);
+            let err = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut oversized_reader,
+                &mut line,
+                16,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                TransportError::LineTooLargeOrUnterminated { max_bytes: 16 }
+            );
+            assert_eq!(oversized_reader.position(), 17);
+            assert!(line.is_empty());
 
-        // 4. UTF-8 inválido dentro do limite falha fechado com InvalidData
-        let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
-        let err = read_bounded_ipc_line(&mut bad_utf8, &mut line, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(line.is_empty());
+            // 4. UTF-8 inválido dentro do limite falha fechado
+            let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+            let err = read_strict_json_line_with_timeout::<_, IpcRequest>(
+                &mut bad_utf8,
+                &mut line,
+                16,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, TransportError::Io(_)));
+            assert!(line.is_empty());
+        });
     }
 
     #[cfg(not(feature = "sim-test-only"))]
@@ -2081,6 +2413,10 @@ mod tests {
     #[cfg(not(feature = "sim-test-only"))]
     #[test]
     fn production_build_rejects_fault_injection_fail_closed_under_feature_unification() {
+        use crate::ipc::decode_ethercat_ipc_json;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
         let pool = FixedIpcCommandPool::new();
 
         let dir = tempfile::tempdir().unwrap();
