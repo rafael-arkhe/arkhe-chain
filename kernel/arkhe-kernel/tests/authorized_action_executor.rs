@@ -1726,6 +1726,138 @@ mod cross_process_consumers {
         let _ = server_handle.join();
         let _ = std::fs::remove_file(&sock_path);
     }
+
+    /// Teste consumidor `ADR-001` / `CG-7`: valida que `UnixSocketMcuServer` aplica timeout
+    /// fail-closed de escrita (`write_all` + `flush` com `Duration::from_secs(2)`), encerrando
+    /// um peer slow-reader que satura o buffer de envio do socket e liberando o permit do
+    /// semáforo muito antes do `idle_read_timeout` (30 s).
+    #[test]
+    fn mcu_server_reaps_slow_reader_on_write_timeout_and_releases_semaphore_permit() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("adr001-mcu-write-timeout", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xE1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xE2u8; 32]);
+        // `max_concurrent_clients = 1` e `idle_read_timeout = 30s` garantem que somente o
+        // timeout de escrita (2s) pode liberar o único slot do semáforo dentro da janela de teste.
+        let server = UnixSocketMcuServer::new(
+            &sock_path,
+            current_uid_policy(),
+            test_joint_limits(),
+            mcu_sk,
+            gov_sk.verifying_key(),
+            true,
+        )
+        .with_server_limits(1, Duration::from_secs(30));
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("falha ao criar runtime Tokio para teste de write timeout UDS");
+            rt.block_on(async move {
+                tokio::select! {
+                    _ = server.serve() => {}
+                    _ = shutdown_rx => {}
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket UDS do servidor MCU"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Conecta um cliente slow-reader que nunca lê respostas e dispara centenas de
+        // requisições `JointLimits` (~3 KiB cada resposta) para saturar o buffer do socket
+        // no servidor e bloquear `write_all`.
+        let mut slow_reader =
+            UnixStream::connect(&sock_path).expect("falha ao conectar slow-reader UDS");
+        slow_reader
+            .set_write_timeout(Some(Duration::from_millis(200)))
+            .expect("falha ao configurar write_timeout no slow-reader");
+        let burst_req = b"\"JointLimits\"\n";
+        for _ in 0..512 {
+            match slow_reader.write_all(burst_req) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("erro inesperado ao enfileirar rajada no slow-reader: {err}"),
+            }
+        }
+        let saturated_at = Instant::now();
+
+        // Enquanto o slow-reader segura o único permit, uma conexão extra imediata deve falhar.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut probe =
+            UnixStream::connect(&sock_path).expect("falha ao abrir conexão probe simultânea");
+        probe
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("falha ao configurar read_timeout no probe");
+        probe
+            .set_write_timeout(Some(Duration::from_millis(300)))
+            .expect("falha ao configurar write_timeout no probe");
+        let probe_write = probe.write_all(b"\"HealthCheck\"\n");
+        let mut probe_buf = Vec::new();
+        let probe_rejected = match probe_write {
+            Err(_) => true,
+            Ok(()) => match probe.read_to_end(&mut probe_buf) {
+                Ok(0) | Err(_) => true,
+                Ok(_) => false,
+            },
+        };
+        assert!(
+            probe_rejected,
+            "conexão simultânea acima de max_concurrent_clients=1 deve ser rejeitada enquanto slow-reader ocupa o permit"
+        );
+        drop(probe);
+
+        // Sem fechar `slow_reader`, aguarda o servidor encerrá-lo pelo timeout de escrita (2s)
+        // e liberar o permit do semáforo para um novo cliente legítimo muito antes dos 30s de idle.
+        let recovery_deadline = Instant::now() + Duration::from_secs(7);
+        let mut recovered = false;
+        while Instant::now() < recovery_deadline {
+            if let Ok(client) = UnixSocketMcuTransport::new(
+                &sock_path,
+                Duration::from_millis(500),
+                current_uid_policy(),
+            ) {
+                if client.health_check().is_ok() {
+                    recovered = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let recovery_elapsed = saturated_at.elapsed();
+        assert!(
+            recovered,
+            "servidor MCU deve encerrar slow-reader no write timeout (2s) e liberar permit do semáforo (elapsed={recovery_elapsed:?})"
+        );
+        assert!(
+            recovery_elapsed < Duration::from_secs(10),
+            "liberação do permit deve ocorrer pelo write timeout (~2s), muito antes do idle_read_timeout (30s); elapsed={recovery_elapsed:?}"
+        );
+
+        drop(slow_reader);
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }
 
 #[cfg(feature = "test-utils")]

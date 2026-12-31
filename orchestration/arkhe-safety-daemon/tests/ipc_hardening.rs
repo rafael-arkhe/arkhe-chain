@@ -15,11 +15,13 @@ use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
     audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     ipc::{
-        send_health_probe, send_ipc_command, serve_unix_socket, SafetyIpcCommand,
-        SafetyIpcResponse, SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT,
+        send_health_probe, send_ipc_command, serve_unix_socket, serve_unix_socket_with_limits,
+        SafetyIpcCommand, SafetyIpcResponse, SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES,
+        SAFETY_IPC_READ_TIMEOUT, SAFETY_IPC_WRITE_TIMEOUT,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_transport::UdsServerLimits;
 use ed25519_dalek::SigningKey;
 use opentelemetry::{
     global,
@@ -1603,5 +1605,140 @@ fn safety_plane_cached_metrics_increment_without_rebuilding_per_tick() {
 
     let _ = provider_a.shutdown();
     let _ = provider_b.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_unix_socket_with_limits_enforces_max_concurrent_clients_and_write_timeout_fail_closed(
+) {
+    use tokio::io::AsyncReadExt;
+
+    assert_eq!(
+        SAFETY_IPC_WRITE_TIMEOUT,
+        Duration::from_secs(2),
+        "SAFETY_IPC_WRITE_TIMEOUT deve ser fixado em 2s (fail-closed)"
+    );
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-uds-limits-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+    let socket_path = dir.join("safety.sock");
+
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x74u8; 32]);
+    let (journal, _audit_writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+
+    let engine = {
+        let _provider_guard = METER_PROVIDER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::new(
+            common::build_test_engine(
+                SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![uid],
+                    limits: HashMap::new(),
+                    initial_joints: vec![],
+                    verifying_key: None,
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: None,
+                    capabilities: vec![],
+                },
+                Arc::new(SystemMonotonicClock::new()),
+                key,
+                journal,
+            )
+            .expect("construir engine de segurança"),
+        )
+    };
+
+    // 1. Limites inválidos (max_concurrent_clients = 0) devem falhar fechado na inicialização.
+    let invalid_limits = UdsServerLimits {
+        max_concurrent_clients: 0,
+        idle_read_timeout: Duration::from_millis(250),
+        max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
+    };
+    let invalid_res =
+        serve_unix_socket_with_limits(&socket_path, Arc::clone(&engine), invalid_limits).await;
+    assert!(
+        invalid_res.is_err(),
+        "serve_unix_socket_with_limits deve rejeitar max_concurrent_clients=0 fail-closed"
+    );
+
+    // 2. Servidor com teto estrito de 2 clientes simultâneos e idle_read_timeout curto (250 ms).
+    let limits = UdsServerLimits {
+        max_concurrent_clients: 2,
+        idle_read_timeout: Duration::from_millis(250),
+        max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
+    };
+    let handle = serve_unix_socket_with_limits(&socket_path, Arc::clone(&engine), limits)
+        .await
+        .expect("subir servidor Unix IPC com limites");
+
+    // 2 clientes conectados sem enviar '\n' seguram ambos os permits do semáforo.
+    let mut c1 = UnixStream::connect(&socket_path)
+        .await
+        .expect("conectar cliente 1");
+    let mut c2 = UnixStream::connect(&socket_path)
+        .await
+        .expect("conectar cliente 2");
+    c1.write_all(b"{\"command\":\"health\"")
+        .await
+        .expect("enviar prefixo parcial c1");
+    c2.write_all(b"{\"command\":\"health\"")
+        .await
+        .expect("enviar prefixo parcial c2");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 3ª conexão simultânea excede max_concurrent_clients=2 e deve ser encerrada fail-closed.
+    let mut c3 = UnixStream::connect(&socket_path)
+        .await
+        .expect("iniciar conexão 3");
+    let write_res = c3.write_all(b"{\"command\":\"health\"}\n").await;
+    let mut c3_buf = Vec::new();
+    let c3_rejected = match write_res {
+        Err(_) => true,
+        Ok(()) => {
+            match tokio::time::timeout(Duration::from_millis(500), c3.read_to_end(&mut c3_buf))
+                .await
+            {
+                Ok(Ok(0)) => true,
+                Ok(Err(_)) => true,
+                _ => false,
+            }
+        }
+    };
+    assert!(
+        c3_rejected,
+        "3ª conexão acima de max_concurrent_clients=2 deve ser encerrada fail-closed; resposta={:?}",
+        String::from_utf8_lossy(&c3_buf)
+    );
+    drop(c3);
+
+    // 3. Após expiração do idle_read_timeout (250 ms), os permits são liberados e novo cliente passa.
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    drop(c1);
+    drop(c2);
+
+    let health = tokio::time::timeout(Duration::from_secs(2), send_health_probe(&socket_path))
+        .await
+        .expect("health probe após liberação de permits não deve expirar")
+        .expect("health probe após liberação de permits deve ser atendido");
+    assert!(
+        health.alive,
+        "safety daemon deve permanecer vivo e funcional"
+    );
+
+    handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

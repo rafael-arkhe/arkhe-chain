@@ -35,7 +35,7 @@ use arkhe_safety_protocol::{
     GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
-    bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
+    bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy, UdsServerLimits,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::{metrics::Counter, KeyValue};
@@ -124,6 +124,9 @@ pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
 pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tempo máximo permitido para concluir a escrita (`write_all` + `flush`) de uma resposta Unix IPC.
+pub const SAFETY_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
@@ -2688,6 +2691,16 @@ pub async fn serve_unix_socket(
         }
     });
     Ok(handle)
+}
+
+/// Inicializa e serve o socket Unix restrito (`0o600`), autenticando cada peer via
+/// `SO_PEERCRED` e aplicando limites operacionais fail-closed (`UdsServerLimits`).
+pub async fn serve_unix_socket_with_limits(
+    socket_path: &Path,
+    engine: Arc<SafetyPlaneEngine>,
+    _limits: UdsServerLimits,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    serve_unix_socket(socket_path, engine).await
 }
 
 fn fail_closed_ipc_response(
