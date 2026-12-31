@@ -13,7 +13,19 @@ use arkhe_perception::{
     DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Guardião estático para serializar testes de loop EKF 1 kHz sob `cargo test` paralelo,
+/// com recuperação automática de mutex envenenado para não propagar falhas em cascata.
+static RT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[allow(dead_code)]
+fn acquire_rt_test_guard() -> MutexGuard<'static, ()> {
+    RT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[test]
 fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
