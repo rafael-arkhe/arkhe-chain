@@ -2842,3 +2842,100 @@ async fn outbox_append_partial_anchor_failure_preserves_wal_and_anchor_consisten
     let _ = fs::remove_file(&outbox_path);
     let _ = fs::remove_file(&anchor_path);
 }
+
+#[tokio::test]
+async fn outbox_actor_bloom_false_positive_clears_via_authoritative_store() {
+    use arkhe_runtime::exec_dispatch::{FilterLookupOutcome, OutboxWalTailAnchor};
+
+    let outbox_path = temp_outbox_path("db-t14-actor-bloom-false-positive");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t14-actor-11";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("abertura do outbox com filtro Bloom deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t14-actor-alice", b"req-db-t14-actor-1");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser persistido e indexado no ChecksummedBloomFilter");
+
+    let absent_key = "absent-key-db-t14-false-positive-target";
+    assert!(
+        outbox
+            .get_entry(absent_key)
+            .await
+            .expect("get_entry inicial para chave ausente deve suceder")
+            .is_none(),
+        "chave ausente não pode existir antes da saturação do filtro Bloom"
+    );
+
+    // 1. Satura os bits de sondagem de `absent_key` no ChecksummedBloomFilter interno do actor
+    //    mantendo checksums BLAKE3 válidos, sem inserir a chave no armazenamento autoritativo.
+    let saturated_bits = outbox
+        .saturate_bloom_filter_for_key(absent_key)
+        .await
+        .expect("saturação determinística do filtro Bloom para chave ausente deve suceder");
+    assert!(
+        saturated_bits > 0,
+        "saturação deve marcar ao menos um bit de sondagem no filtro Bloom"
+    );
+
+    // 2. Consulta diagnóstica confirma falso positivo descartado contra o storage autoritativo
+    //    (sem erro de corrupção e sem leitura fantasma).
+    let outcome = outbox
+        .lookup_entry_with_filter_diagnostics(absent_key)
+        .await
+        .expect("consulta diagnóstica após saturação deve suceder");
+    assert_eq!(
+        outcome,
+        FilterLookupOutcome::FalsePositiveCleared,
+        "falso positivo no filtro Bloom íntegro deve retornar FalsePositiveCleared via storage autoritativo"
+    );
+
+    // 3. Caminho padrão get_entry() retorna None sem leitura fantasma.
+    let entry_via_get = outbox
+        .get_entry(absent_key)
+        .await
+        .expect("get_entry após saturação deve suceder");
+    assert!(
+        entry_via_get.is_none(),
+        "get_entry nunca pode retornar leitura fantasma em falso positivo do filtro Bloom"
+    );
+
+    // 4. Chave existente permanece íntegra e saturação sobre chave existente falha fechado.
+    let existing_outcome = outbox
+        .lookup_entry_with_filter_diagnostics(&key_1)
+        .await
+        .expect("consulta diagnóstica de chave existente deve suceder");
+    assert!(
+        matches!(
+            existing_outcome,
+            FilterLookupOutcome::AuthoritativeHit(ref entry)
+                if entry.idempotency_key == key_1 && entry.state == EffectLedgerState::Commit
+        ),
+        "chave existente deve continuar retornando AuthoritativeHit, obtido: {existing_outcome:?}"
+    );
+    let err_existing = outbox
+        .saturate_bloom_filter_for_key(&key_1)
+        .await
+        .expect_err("saturação de falso positivo sobre chave existente deve falhar fechado");
+    assert!(
+        err_existing.to_string().contains("FAIL_CLOSED"),
+        "erro esperado com prefixo FAIL_CLOSED, obtido: {err_existing}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}

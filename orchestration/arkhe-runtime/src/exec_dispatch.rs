@@ -1231,10 +1231,12 @@ impl OutboxWalActor {
                     let result = self.handle_inject_bloom_filter_bit_corruption(&idempotency_key);
                     let _ = reply.send(result);
                 }
-                OutboxActorCommand::SaturateBloomFilterForKey { reply, .. } => {
-                    let _ = reply.send(Err(DispatchOutboxError::Storage(
-                        "saturate_bloom_filter_for_key ainda não implementado".into(),
-                    )));
+                OutboxActorCommand::SaturateBloomFilterForKey {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let result = self.handle_saturate_bloom_filter_for_key(&idempotency_key);
+                    let _ = reply.send(result);
                 }
             }
         }
@@ -1275,6 +1277,20 @@ impl OutboxWalActor {
         let bit_index = self.bloom_filter.probe_positions(idempotency_key)[0];
         self.bloom_filter.flip_bit_without_rechecksum(bit_index);
         Ok(bit_index)
+    }
+
+    fn handle_saturate_bloom_filter_for_key(
+        &mut self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        if self.entries.contains_key(idempotency_key) {
+            return Err(DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: chave {idempotency_key} já existe no armazenamento autoritativo; saturação de falso positivo exige chave ausente"
+            )));
+        }
+        let saturated_bits = self.bloom_filter.probe_positions(idempotency_key).len();
+        self.bloom_filter.insert(idempotency_key);
+        Ok(saturated_bits)
     }
 
     fn rollback_entry(

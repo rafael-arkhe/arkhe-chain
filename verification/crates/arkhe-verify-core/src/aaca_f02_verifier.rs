@@ -3128,6 +3128,56 @@ mod tests {
     }
 
     #[test]
+    fn rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions() {
+        for raw in [
+            br#"{"v":NaN}"#.as_slice(),
+            br#"{"v":Infinity}"#.as_slice(),
+            br#"{"v":-Infinity}"#.as_slice(),
+            br#"{"v":+Infinity}"#.as_slice(),
+        ] {
+            let res = canonicalize_json_bytes(raw, false);
+            assert!(
+                !res.ok,
+                "payload não finito deve ser rejeitado em JCS estrito: {:?}",
+                std::str::from_utf8(raw)
+            );
+            assert_eq!(res.canonical_jcs_utf8, None);
+            assert_eq!(res.sha256_hex, None);
+            assert_eq!(
+                res.rejection_code.as_deref(),
+                Some("ERR_B22_P06_NON_FINITE")
+            );
+        }
+
+        let utf8_nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
+        for raw in [
+            br#"{"caf\u00e9":1,"cafe\u0301":2}"#.as_slice(),
+            utf8_nfc_collision.as_bytes(),
+        ] {
+            let res = canonicalize_json_bytes(raw, false);
+            assert!(
+                !res.ok,
+                "colisão NFC de chaves deve ser rejeitada em JCS estrito"
+            );
+            assert_eq!(res.canonical_jcs_utf8, None);
+            assert_eq!(res.sha256_hex, None);
+            assert_eq!(
+                res.rejection_code.as_deref(),
+                Some("ERR_B22_P03_DUPLICATE_KEY")
+            );
+        }
+
+        let valid = canonicalize_json_bytes(br#"{"b":2,"caf\u00e9":1}"#, false);
+        assert!(valid.ok);
+        assert_eq!(
+            valid.canonical_jcs_utf8.as_deref(),
+            Some("{\"b\":2,\"caf\u{00e9}\":1}")
+        );
+        assert!(valid.sha256_hex.is_some());
+        assert_eq!(valid.rejection_code, None);
+    }
+
+    #[test]
     fn rust_b22_p8_p13_boundary_floats_1e16_to_1e20_fail_closed() {
         for raw in [
             br#"{"v": 1e16}"#.as_slice(),
