@@ -344,8 +344,10 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
     base_diff = bundle["base_valid_diff_all"]
     diff_vectors = bundle["diff_all_vectors"]
     radio_vectors = bundle["radio_profile_vectors"]
+    bundle_vectors = bundle["bundle_vectors"]
     assert diff_vectors, "Contrato canônico deve conter vetores de diff all."
     assert radio_vectors, "Contrato canônico deve conter vetores de perfil de rádio ELRS."
+    assert bundle_vectors, "Contrato canônico deve conter vetores de acoplamento FC↔Rádio."
 
     for vec in diff_vectors:
         vec_id = vec["id"]
@@ -401,6 +403,54 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
                 forged_errors = normalizer.validate_profile(forged, normalizer.RADIO_PROFILE_SCHEMA)
                 assert forged_errors, (
                     f"[{vec_id}] schema deve rejeitar mesmo com major_version_match adulterado."
+                )
+        else:
+            pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
+
+    base_fc_profile = normalizer.normalize_diff_all(base_diff)
+    base_radio_profile = _valid_radio_profile()
+    base_bench_safety = {
+        "props_removed": True,
+        "smoke_stopper_used": True,
+        "vtx_antenna_connected": True,
+        "failsafe_bench_verified": True,
+    }
+
+    for vec in bundle_vectors:
+        vec_id = vec["id"]
+        fc_profile = copy.deepcopy(base_fc_profile)
+        radio_profile = copy.deepcopy(base_radio_profile)
+
+        if "fc_arm_range" in vec:
+            start, end = vec["fc_arm_range"]
+            fc_profile["modes"]["arm"]["range_start"] = start
+            fc_profile["modes"]["arm"]["range_end"] = end
+        if "fc_source_format" in vec:
+            fc_profile["source_format"] = vec["fc_source_format"]
+        if "fc_serial_rx_uarts" in vec:
+            fc_profile["receiver"]["serial_rx_uarts"] = vec["fc_serial_rx_uarts"]
+        for field_name in vec.get("fc_delete_fields", []):
+            fc_profile.pop(field_name, None)
+        if "radio_arm_switch" in vec:
+            radio_profile["arm_switch"].update(vec["radio_arm_switch"])
+
+        bundle_payload = {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": fc_profile,
+            "radio": radio_profile,
+            "bench_safety": copy.deepcopy(base_bench_safety),
+        }
+
+        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
+        expected = vec["expected"]
+        if expected == "valid":
+            assert errors == [], f"[{vec_id}] pacote integrado válido rejeitado: {errors}"
+        elif expected == "schema_error":
+            assert errors, f"[{vec_id}] pacote integrado inseguro aceito com errors=[]."
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert any(needle in err for err in errors), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {errors}"
                 )
         else:
             pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
@@ -668,3 +718,111 @@ def test_validate_profile_rejects_inverted_lipo_thresholds_and_arm_range() -> No
     bundle_errors = normalizer.validate_profile(bundle_inverted, normalizer.BUNDLE_SCHEMA)
     assert bundle_errors
     assert any("flight_controller.battery.warning_cell_voltage" in err for err in bundle_errors)
+
+
+def test_cli_validate_bundle_fails_closed_on_arm_coupling_mismatch(tmp_path: Path) -> None:
+    valid_bundle: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    valid_file = tmp_path / "valid_bundle.json"
+    valid_file.write_text(json.dumps(valid_bundle, indent=2), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(valid_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    parsed = json.loads(ok_proc.stdout)
+    assert parsed["schema_version"] == "arkhe.flight-config.bundle.v1"
+
+    stdin_ok = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=json.dumps(valid_bundle),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stdin_ok.returncode == 0, stdin_ok.stderr
+
+    # 1. armed_us fora da faixa ativa do FC ([1800, 2100] vs armed_us=1750)
+    mismatch_armed = copy.deepcopy(valid_bundle)
+    mismatch_armed["flight_controller"]["modes"]["arm"]["range_start"] = 1800
+    mismatch_armed["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    mismatch_armed["radio"]["arm_switch"]["armed_us"] = 1750
+    mismatch_armed_file = tmp_path / "mismatch_armed_bundle.json"
+    mismatch_armed_file.write_text(json.dumps(mismatch_armed, indent=2), encoding="utf-8")
+
+    fail_armed = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(mismatch_armed_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_armed.returncode != 0
+    assert "FAIL_CLOSED:" in fail_armed.stderr
+    assert "bundle.arm_coupling" in fail_armed.stderr
+
+    # 2. disarmed_us dentro da faixa ativa do FC ([900, 2100] vs disarmed_us=1000)
+    mismatch_disarmed = copy.deepcopy(valid_bundle)
+    mismatch_disarmed["flight_controller"]["modes"]["arm"]["range_start"] = 900
+    mismatch_disarmed["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    mismatch_disarmed["radio"]["arm_switch"]["disarmed_us"] = 1000
+    mismatch_disarmed_file = tmp_path / "mismatch_disarmed_bundle.json"
+    mismatch_disarmed_file.write_text(json.dumps(mismatch_disarmed, indent=2), encoding="utf-8")
+
+    fail_disarmed = subprocess.run(
+        [
+            sys.executable,
+            str(NORMALIZER_SCRIPT),
+            str(mismatch_disarmed_file),
+            "--validate-bundle",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_disarmed.returncode != 0
+    assert "FAIL_CLOSED:" in fail_disarmed.stderr
+    assert "bundle.arm_coupling" in fail_disarmed.stderr
+
+    # 3. JSON malformado e flags mutuamente exclusivas devem falhar fechado
+    bad_json_file = tmp_path / "bad_bundle.json"
+    bad_json_file.write_text("{not-json", encoding="utf-8")
+    fail_json = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(bad_json_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_json.returncode != 0
+    assert "FAIL_CLOSED:" in fail_json.stderr
+
+    conflict_flags = subprocess.run(
+        [
+            sys.executable,
+            str(NORMALIZER_SCRIPT),
+            str(valid_file),
+            "--validate",
+            "--validate-bundle",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict_flags.returncode != 0
