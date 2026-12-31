@@ -12,7 +12,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMAS_DIR = REPO_ROOT / "schemas" / "flight-config"
@@ -28,6 +28,7 @@ _HEADER_RE = re.compile(
 )
 _SEMVER_MAJOR_RE = re.compile(r"^(?P<major>[1-9]\d*)\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?$")
 _SET_RE = re.compile(r"^set\s+(?P<key>[A-Za-z0-9_]+)\s*=\s*(?P<value>\S+)\s*$")
+_FEATURE_RE = re.compile(r"^feature\s+(?P<flag>-?[A-Za-z0-9_]+)\s*$")
 _MAP_RE = re.compile(r"^map\s+(?P<value>[A-Za-z0-9]+)\s*$")
 _AUX_RE = re.compile(
     r"^aux\s+(?P<slot>\d+)\s+(?P<mode_id>\d+)\s+(?P<aux_index>\d+)\s+"
@@ -53,6 +54,8 @@ _AUX_MODE_NAMES: dict[int, str] = {
     28: "PREARM",
     35: "FLIP_OVER_AFTER_CRASH",
 }
+
+_SERIAL_RX_FUNCTION_MASK = 64
 
 
 class FlightConfigNormalizationError(ValueError):
@@ -96,6 +99,10 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     failsafe: dict[str, Any] = {}
     modes: dict[str, Any] = {}
     aux_slots: dict[int, tuple[int, str, int, int]] = {}
+    serial_ports: dict[int, int] = {}
+    features_enabled: set[str] = set()
+    features_disabled: set[str] = set()
+    motor_protocol: str | None = None
     battery: dict[str, Any] = {}
 
     for line_no, line in enumerate(raw_text.splitlines(), start=1):
@@ -119,6 +126,22 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
 
         command = stripped.split(None, 1)[0].lower()
 
+        if command == "feature":
+            feature_match = _FEATURE_RE.match(stripped)
+            if feature_match is None:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: linha `feature` malformada na linha {line_no}: {stripped!r}"
+                )
+            raw_flag = feature_match.group("flag").upper()
+            if raw_flag.startswith("-"):
+                flag_name = raw_flag[1:]
+                features_enabled.discard(flag_name)
+                features_disabled.add(flag_name)
+            else:
+                features_disabled.discard(raw_flag)
+                features_enabled.add(raw_flag)
+            continue
+
         if command == "map":
             map_match = _MAP_RE.match(stripped)
             if map_match is None:
@@ -127,6 +150,7 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                 )
             raw_map = map_match.group("value").upper()
             receiver["channel_map"] = raw_map[:4]
+            receiver["aux_channel_order"] = raw_map[4:]
             continue
 
         if command == "set":
@@ -140,6 +164,8 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
 
             if key in {"serialrx_provider", "rx_serial_provider"}:
                 receiver["protocol"] = value.upper()
+            elif key == "motor_pwm_protocol":
+                motor_protocol = value.upper()
             elif key == "failsafe_procedure":
                 failsafe["procedure"] = value.upper()
             elif key == "failsafe_delay":
@@ -155,10 +181,17 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             continue
 
         if command == "serial":
-            if _SERIAL_RE.match(stripped) is None:
+            serial_match = _SERIAL_RE.match(stripped)
+            if serial_match is None:
                 raise FlightConfigNormalizationError(
                     f"FAIL_CLOSED: linha `serial` malformada na linha {line_no}: {stripped!r}"
                 )
+            port_id = _parse_int(serial_match.group("port_id"), "serial.port_id")
+            function_mask = _parse_int(
+                serial_match.group("function_mask"),
+                "serial.function_mask",
+            )
+            serial_ports[port_id] = function_mask
             continue
 
         if command == "aux":
@@ -186,6 +219,19 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
         )
 
+    if "RX_SERIAL" in features_disabled:
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: feature `RX_SERIAL` desabilitada explicitamente (`feature -RX_SERIAL`)."
+        )
+
+    serial_rx_uarts = sorted(
+        port_id
+        for port_id, function_mask in serial_ports.items()
+        if (function_mask & _SERIAL_RX_FUNCTION_MASK) != 0
+    )
+    if serial_rx_uarts or firmware["family"] == "Betaflight":
+        receiver["serial_rx_uarts"] = serial_rx_uarts
+
     additional_modes: list[dict[str, Any]] = []
     for slot in sorted(aux_slots):
         mode_id, aux_channel, range_start, range_end = aux_slots[slot]
@@ -212,14 +258,17 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     if additional_modes:
         modes["additional_modes"] = additional_modes
 
+    source_format = "betaflight_diff_all" if firmware["family"] == "Betaflight" else "diff_all"
     profile: dict[str, Any] = {
         "schema_version": "arkhe.flight-config.fc-profile.v1",
-        "source_format": "diff_all",
+        "source_format": source_format,
         "firmware": firmware,
         "receiver": receiver,
         "failsafe": failsafe,
         "modes": modes,
     }
+    if motor_protocol is not None:
+        profile["motor_protocol"] = motor_protocol
     if battery:
         profile["battery"] = battery
 
@@ -305,6 +354,59 @@ def load_offline_schema_registry(
     return schemas_by_file, registry
 
 
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_strict_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[str]:
+    """Valida invariantes cruzados de segurança não expressos diretamente em JSON Schema."""
+    if not isinstance(fc_payload, dict):
+        return []
+
+    violations: list[str] = []
+
+    battery = fc_payload.get("battery")
+    if isinstance(battery, dict):
+        min_v = battery.get("min_cell_voltage")
+        warn_v = battery.get("warning_cell_voltage")
+        if _is_number(min_v) and _is_number(warn_v) and warn_v < min_v:
+            violations.append(
+                f"{prefix}battery.warning_cell_voltage: "
+                f"warning_cell_voltage ({warn_v}) deve ser >= min_cell_voltage ({min_v})"
+            )
+
+    modes = fc_payload.get("modes")
+    if isinstance(modes, dict):
+        arm = modes.get("arm")
+        if isinstance(arm, dict):
+            start = arm.get("range_start")
+            end = arm.get("range_end")
+            if _is_strict_int(start) and _is_strict_int(end) and start >= end:
+                violations.append(
+                    f"{prefix}modes.arm.range_start: "
+                    f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
+                )
+
+        additional = modes.get("additional_modes")
+        if isinstance(additional, list):
+            for idx, entry in enumerate(additional):
+                if not isinstance(entry, dict):
+                    continue
+                start = entry.get("range_start")
+                end = entry.get("range_end")
+                if _is_strict_int(start) and _is_strict_int(end) and start >= end:
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_start: "
+                        f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
+                    )
+
+    return violations
+
+
 def validate_profile(
     payload: dict[str, Any],
     schema_filename: str = FC_PROFILE_SCHEMA,
@@ -325,6 +427,17 @@ def validate_profile(
     for err in errors:
         path = ".".join(str(part) for part in err.absolute_path) or "$"
         formatted.append(f"{path}: {err.message}")
+
+    if schema_filename == FC_PROFILE_SCHEMA:
+        formatted.extend(_validate_crossfield_invariants(payload))
+    elif schema_filename == BUNDLE_SCHEMA and isinstance(payload, dict):
+        formatted.extend(
+            _validate_crossfield_invariants(
+                payload.get("flight_controller"),
+                prefix="flight_controller.",
+            )
+        )
+
     return formatted
 
 

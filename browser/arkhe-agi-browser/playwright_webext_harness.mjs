@@ -54,6 +54,7 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   UNVERIFIED_EXTENSION_LOAD: "FAIL_CLOSED:UNVERIFIED_EXTENSION_LOAD",
   UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
   INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
+  UNSUPPORTED_WEBCRYPTO_ALGORITHM: "FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
   INVALID_SIGNATURE: "FAIL_CLOSED:INVALID_SIGNATURE",
   INVALID_RECEIPT_SCHEMA: "FAIL_CLOSED:INVALID_RECEIPT_SCHEMA",
@@ -792,35 +793,42 @@ export function validateChromiumMv3RuntimeEvidence(evidence) {
 }
 
 /**
- * Valida fail-closed a evidência de carregamento real de extensão em runtime
- * (`extension_evidence`: ID da extensão + `manifest_version` observados em runtime)
- * e, quando `runContext` é fornecido, exige coerência com `extension_runtime_id`
- * e `chromium_mv3_runtime.extension_id` (`CTRL-BASE-001`).
- * Proíbe `extension_loaded: true` sem evidência verificável de montagem no perfil.
+ * Valida fail-closed o contrato `CTRL-BASE-001` de carregamento real de extensão em runtime
+ * (`extension_loaded`, `extension_evidence` e consistência de `extension_runtime_id`).
+ * Aceita `(browserName, run)`, `(browserName, extensionLoaded, extensionEvidence)` ou
+ * `(browserName, extensionLoaded, extensionEvidence, runContext)`.
+ * Proíbe `extension_loaded: true` sem evidência verificável de montagem no perfil ou com
+ * divergência entre `extension_runtime_id` e `extension_evidence.extension_id`.
  * @param {string} browserName
- * @param {boolean} extensionLoaded
- * @param {object | null | undefined} extensionEvidence
+ * @param {boolean | object} extensionLoadedOrRun
+ * @param {object | null | undefined} [extensionEvidenceArg]
  * @param {object | undefined} [runContext]
- * @returns {Readonly<{ valid: true, loaded: boolean, extension_id: string | null, extension_runtime_id?: string | null }>}
+ * @returns {Readonly<{ valid: true, loaded: boolean, browser: string, extension_loaded: boolean, extension_id: string | null, extension_runtime_id: string | null }>}
  */
 export function validateExtensionEvidence(
   browserName,
-  extensionLoaded,
-  extensionEvidence,
+  extensionLoadedOrRun,
+  extensionEvidenceArg,
   runContext = undefined,
 ) {
-  const hasRunContext = runContext !== undefined;
-  if (hasRunContext && !isPlainObject(runContext)) {
+  const isRunInput = isPlainObject(extensionLoadedOrRun);
+  const hasRunContext = isRunInput || runContext !== undefined;
+  if (!isRunInput && runContext !== undefined && !isPlainObject(runContext)) {
     throw new HarnessEvidenceError(
       `FAIL_CLOSED: contexto de execução de ${browserName} ausente ou inválido em browser_runs.`,
       HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
     );
   }
+  const run = isRunInput ? extensionLoadedOrRun : hasRunContext ? runContext : null;
+  const extensionLoaded = isRunInput ? run.extension_loaded : extensionLoadedOrRun;
+  const extensionEvidence = isRunInput ? run.extension_evidence : extensionEvidenceArg;
 
   if (typeof extensionLoaded !== "boolean") {
     throw new HarnessEvidenceError(
-      `FAIL_CLOSED: extension_loaded deve ser booleano para ${browserName}.`,
-      HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+      `FAIL_CLOSED: ${browserName} deve declarar extension_loaded como booleano.`,
+      isRunInput
+        ? HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA
+        : HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
     );
   }
 
@@ -831,7 +839,7 @@ export function validateExtensionEvidence(
         HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
       );
     }
-    if (hasRunContext && runContext.extension_runtime_id !== null) {
+    if (hasRunContext && run.extension_runtime_id !== null) {
       throw new HarnessEvidenceError(
         `FAIL_CLOSED: ${browserName} com extension_loaded=false deve declarar extension_runtime_id=null.`,
         HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
@@ -840,8 +848,10 @@ export function validateExtensionEvidence(
     return Object.freeze({
       valid: true,
       loaded: false,
+      browser: browserName,
+      extension_loaded: false,
       extension_id: null,
-      ...(hasRunContext ? { extension_runtime_id: null } : {}),
+      extension_runtime_id: null,
     });
   }
 
@@ -892,8 +902,9 @@ export function validateExtensionEvidence(
     );
   }
 
+  let runtimeId = extId;
   if (hasRunContext) {
-    const runtimeId = runContext.extension_runtime_id;
+    runtimeId = run.extension_runtime_id;
     const hasNonEmptyRuntimeId =
       typeof runtimeId === "string" && runtimeId.trim().length > 0;
     if (!hasNonEmptyRuntimeId) {
@@ -904,15 +915,15 @@ export function validateExtensionEvidence(
     }
     if (runtimeId !== extId) {
       throw new HarnessEvidenceError(
-        `FAIL_CLOSED: extension_runtime_id de ${browserName} diverge de extension_evidence.extension_id.`,
+        `FAIL_CLOSED: extension_runtime_id de ${browserName} (${runtimeId}) diverge de extension_evidence.extension_id (${extId}).`,
         HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
       );
     }
     if (
       browserName === "chromium" &&
-      isPlainObject(runContext.chromium_mv3_runtime) &&
-      typeof runContext.chromium_mv3_runtime.extension_id === "string" &&
-      runContext.chromium_mv3_runtime.extension_id !== runtimeId
+      isPlainObject(run.chromium_mv3_runtime) &&
+      typeof run.chromium_mv3_runtime.extension_id === "string" &&
+      run.chromium_mv3_runtime.extension_id !== runtimeId
     ) {
       throw new HarnessEvidenceError(
         "FAIL_CLOSED: extension_runtime_id de chromium diverge de chromium_mv3_runtime.extension_id.",
@@ -924,8 +935,10 @@ export function validateExtensionEvidence(
   return Object.freeze({
     valid: true,
     loaded: true,
+    browser: browserName,
+    extension_loaded: true,
     extension_id: extId,
-    ...(hasRunContext ? { extension_runtime_id: runContext.extension_runtime_id } : {}),
+    extension_runtime_id: runtimeId,
   });
 }
 
@@ -1178,7 +1191,7 @@ const INITIAL_COMPATIBILITY_STATE = Object.freeze({
     real_browser_verified: false,
     browser_execution_evidence_hash: null,
     note_pt_br:
-      "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
+      "Inicializado em SUPPORTED_BY_DOCUMENTATION; promovido somente após validação em Firefox Gecko real com extensão montada e recibo assinado Ed25519.",
   }),
   edge: Object.freeze({
     browser: "edge",
@@ -3472,7 +3485,7 @@ export function buildAcceptanceCriteriaResults(
       return false;
     }
     try {
-      validateExtensionEvidence(browserName, true, run.extension_evidence, run);
+      validateExtensionEvidence(browserName, run);
       return true;
     } catch {
       return false;
@@ -3806,12 +3819,7 @@ export function issueSignedBrowserEvidenceReceipt(params) {
         HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
       );
     }
-    validateExtensionEvidence(
-      browserName,
-      run.extension_loaded,
-      run.extension_evidence,
-      run,
-    );
+    validateExtensionEvidence(browserName, run);
   }
 
   const matrix = {};
@@ -3992,12 +4000,7 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     const run = receipt.browser_runs?.[browserName];
 
     if (wasExecuted && isPlainObject(run)) {
-      validateExtensionEvidence(
-        browserName,
-        run.extension_loaded,
-        run.extension_evidence,
-        run,
-      );
+      validateExtensionEvidence(browserName, run);
     }
 
     if (status === BROWSER_COMPATIBILITY_STATUS.TESTED) {

@@ -1,8 +1,15 @@
+#![cfg(feature = "synthetic-adapters")]
+
 use arkhe_depin::{
     adapters::gensyn::{GensynAdapter, VerdeReceipt},
     proof::{CompositeProof, Mmr},
     types::{AttestedReceipt, HardwareAttestation},
+    ProductionGuard,
 };
+
+fn synthetic_guard() -> ProductionGuard {
+    ProductionGuard::synthetic_test_only()
+}
 
 fn receipt() -> AttestedReceipt {
     let raw: VerdeReceipt = serde_json::from_str(include_str!(
@@ -10,29 +17,33 @@ fn receipt() -> AttestedReceipt {
     ))
     .unwrap();
     AttestedReceipt {
-        receipt: GensynAdapter::normalize(&raw).unwrap(),
+        receipt: GensynAdapter::normalize_with_guard(&raw, &synthetic_guard()).unwrap(),
         hardware_attestation: None,
     }
 }
 
 #[test]
 fn normalization_is_deterministic_and_rejects_invalid_fields() {
+    let guard = synthetic_guard();
     let receipt = receipt().receipt;
-    GensynAdapter::validate(&receipt).unwrap();
+    GensynAdapter::validate_with_guard(&receipt, &guard).unwrap();
     let mut raw: VerdeReceipt = serde_json::from_slice(&receipt.payload).unwrap();
     assert_eq!(
-        raw.to_native_receipt().unwrap().receipt_hash,
+        raw.to_native_receipt_with_guard(&guard)
+            .unwrap()
+            .receipt_hash,
         receipt.receipt_hash
     );
     raw.providers.push(raw.providers[0].clone());
-    assert!(raw.to_native_receipt().is_err());
+    assert!(raw.to_native_receipt_with_guard(&guard).is_err());
     raw.providers.pop();
     raw.referee_signature.clear();
-    assert!(raw.to_native_receipt().is_err());
+    assert!(raw.to_native_receipt_with_guard(&guard).is_err());
 }
 
 #[test]
 fn offline_roundtrip_across_mmr_peak_boundaries() {
+    let guard = synthetic_guard();
     let mut mmr = Mmr::new();
     assert!(mmr.checkpoint().is_err());
     for i in 0..9 {
@@ -45,26 +56,27 @@ fn offline_roundtrip_across_mmr_peak_boundaries() {
                 gpu_measurement: None,
             });
         }
-        let proof = CompositeProof::anchor(&attested, &mut mmr).unwrap();
+        let proof = CompositeProof::anchor_with_guard(&attested, &mut mmr, &guard).unwrap();
         let trusted = mmr.checkpoint().unwrap();
         let exported = serde_json::to_vec(&proof).unwrap();
         let imported: CompositeProof = serde_json::from_slice(&exported).unwrap();
-        imported.verify(&trusted).unwrap();
+        imported.verify_with_guard(&trusted, &guard).unwrap();
     }
 }
 
 #[test]
 fn rejects_content_hardware_checkpoint_and_path_tampering() {
+    let guard = synthetic_guard();
     let mut mmr = Mmr::new();
-    CompositeProof::anchor(&receipt(), &mut mmr).unwrap();
-    let proof = CompositeProof::anchor(&receipt(), &mut mmr).unwrap();
+    CompositeProof::anchor_with_guard(&receipt(), &mut mmr, &guard).unwrap();
+    let proof = CompositeProof::anchor_with_guard(&receipt(), &mut mmr, &guard).unwrap();
     let trusted = mmr.checkpoint().unwrap();
     let mut changed = proof.clone();
     changed.attested.receipt.payload[0] ^= 1;
-    assert!(changed.verify(&trusted).is_err());
+    assert!(changed.verify_with_guard(&trusted, &guard).is_err());
     let mut changed = proof.clone();
     changed.attested.receipt.issued_at += 1;
-    assert!(changed.verify(&trusted).is_err());
+    assert!(changed.verify_with_guard(&trusted, &guard).is_err());
     let mut changed = proof.clone();
     changed.attested.hardware_attestation = Some(HardwareAttestation {
         nras_jwt: None,
@@ -72,25 +84,26 @@ fn rejects_content_hardware_checkpoint_and_path_tampering() {
         nonce: [0; 32],
         gpu_measurement: None,
     });
-    assert!(changed.verify(&trusted).is_err());
+    assert!(changed.verify_with_guard(&trusted, &guard).is_err());
     let mut changed = proof.clone();
-    changed.inclusion_proof.steps[0].hash[0] ^= 1;
-    assert!(changed.verify(&trusted).is_err());
+    changed.inclusion_proof.proof.hashes[0][0] ^= 1;
+    assert!(changed.verify_with_guard(&trusted, &guard).is_err());
     let mut changed = trusted.clone();
     changed.root[0] ^= 1;
-    assert!(proof.verify(&changed).is_err());
+    assert!(proof.verify_with_guard(&changed, &guard).is_err());
     let mut changed = proof.clone();
     changed.inclusion_proof.checkpoint.leaf_count += 1;
-    assert!(changed.verify(&trusted).is_err());
+    assert!(changed.verify_with_guard(&trusted, &guard).is_err());
 }
 
 #[test]
 fn invalid_receipt_does_not_mutate_mmr() {
+    let guard = synthetic_guard();
     let mut mmr = Mmr::new();
-    CompositeProof::anchor(&receipt(), &mut mmr).unwrap();
+    CompositeProof::anchor_with_guard(&receipt(), &mut mmr, &guard).unwrap();
     let before = mmr.checkpoint().unwrap();
     let mut invalid = receipt();
     invalid.receipt.receipt_hash.0[0] ^= 1;
-    assert!(CompositeProof::anchor(&invalid, &mut mmr).is_err());
+    assert!(CompositeProof::anchor_with_guard(&invalid, &mut mmr, &guard).is_err());
     assert_eq!(before, mmr.checkpoint().unwrap());
 }

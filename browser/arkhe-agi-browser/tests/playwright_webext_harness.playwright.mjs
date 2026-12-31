@@ -15,7 +15,7 @@
  *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
  */
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -42,17 +42,35 @@ const SELECTED_BROWSERS = (
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 
+let sharedBuildDir = null;
+let sharedHarnessPromise = null;
+let harnessRunCount = 0;
+
+function getSharedHarnessRun() {
+  if (!sharedHarnessPromise) {
+    sharedBuildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-live-"));
+    harnessRunCount += 1;
+    sharedHarnessPromise = runPlaywrightWebExtHarness({
+      browsers: SELECTED_BROWSERS,
+      buildDir: sharedBuildDir,
+      screenshotPath: process.env.ARKHE_HARNESS_SCREENSHOT_PATH || undefined,
+      receiptOutputPath: process.env.ARKHE_HARNESS_RECEIPT_OUT || undefined,
+    });
+  }
+  return sharedHarnessPromise;
+}
+
+after(() => {
+  if (sharedBuildDir) {
+    rmSync(sharedBuildDir, { recursive: true, force: true });
+    sharedBuildDir = null;
+  }
+});
+
 test(
   `1. Harness Playwright real (${SELECTED_BROWSERS.join(" + ")}) valida Fixtures 1–4, runtime MV3 (--load-extension), emite recibo assinado Ed25519 com AB-AC01..AB-AC25 e promove exclusivamente navegadores executados`,
   async () => {
-    const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-live-"));
-    try {
-      const { packaged, receipt } = await runPlaywrightWebExtHarness({
-        browsers: SELECTED_BROWSERS,
-        buildDir,
-        screenshotPath: process.env.ARKHE_HARNESS_SCREENSHOT_PATH || undefined,
-        receiptOutputPath: process.env.ARKHE_HARNESS_RECEIPT_OUT || undefined,
-      });
+    const { packaged, receipt } = await getSharedHarnessRun();
 
       // Verificação criptográfica e estrutural do recibo assinado
       const verified = verifySignedBrowserEvidenceReceipt(receipt);
@@ -231,68 +249,6 @@ test(
           ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
         );
       }
-      // AB-AC16: valida evidência TLV-27 + WebCrypto + replay em todos os navegadores selecionados
-      // e garante promoção para VERIFIED_IN_REAL_BROWSER apenas quando Ed25519 nativo foi usado
-      const ac16 = receipt.acceptance_criteria_results["AB-AC16"];
-      const ed25519Browsers = [];
-      for (const browserName of SELECTED_BROWSERS) {
-        const runAc16 = receipt.browser_runs[browserName]?.ab_ac16_tlv27_webcrypto;
-        assert.ok(runAc16, `ab_ac16_tlv27_webcrypto obrigatório em ${browserName}`);
-        assert.equal(runAc16.passed, true);
-        assert.equal(runAc16.field_count, 27);
-        assert.equal(
-          runAc16.canonical_preimage_sha256,
-          runAc16.node_reference_sha256,
-          "Digest TLV-27 no navegador deve coincidir byte-a-byte com absc_c14n_recovery.mjs",
-        );
-        assert.equal(typeof runAc16.ed25519_supported, "boolean");
-        assert.equal(runAc16.signature_verified, true);
-        assert.equal(runAc16.tampered_signature_rejected, true);
-        assert.equal(runAc16.replay_rejected, true);
-        assert.equal(runAc16.replay_rejection_code, "ABSC_REPLAY_DETECTED");
-        if (runAc16.ed25519_supported === true) {
-          assert.equal(runAc16.webcrypto_algorithm, "Ed25519");
-          ed25519Browsers.push(browserName);
-        } else {
-          assert.notEqual(runAc16.webcrypto_algorithm, "Ed25519");
-        }
-      }
-      assert.equal(
-        ac16.status,
-        ed25519Browsers.length > 0
-          ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
-          : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
-      );
-      assert.deepEqual(ac16.verified_browsers, [...ed25519Browsers].sort());
-
-      // AB-AC17: quando Chromium é executado, deve estar VERIFIED_IN_REAL_BROWSER com crash/restart real de SW MV3 + IndexedDB P0-01
-      const ac17 = receipt.acceptance_criteria_results["AB-AC17"];
-      if (SELECTED_BROWSERS.includes("chromium")) {
-        assert.equal(
-          ac17.status,
-          ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
-          "AB-AC17 não pode regredir para NOT_TESTED em Chromium MV3",
-        );
-        assert.deepEqual(ac17.verified_browsers, ["chromium"]);
-        const runAc17 = receipt.browser_runs.chromium?.ab_ac17_sw_crash_recovery;
-        assert.ok(runAc17, "ab_ac17_sw_crash_recovery obrigatório em Chromium");
-        assert.equal(runAc17.passed, true);
-        assert.equal(runAc17.storage_backend, "indexeddb");
-        assert.equal(runAc17.pre_crash_state, "DISPATCHED");
-        assert.equal(runAc17.sw_terminated_and_restarted, true);
-        assert.notEqual(
-          runAc17.sw_instance_id_before,
-          runAc17.sw_instance_id_after,
-        );
-        assert.equal(runAc17.recovered_state, "UNCONFIRMED");
-        assert.equal(runAc17.blind_retry_rejected, true);
-        assert.equal(
-          runAc17.blind_retry_rejection_code,
-          "ABSC_BLIND_RETRY_FORBIDDEN",
-        );
-      } else {
-        assert.equal(ac17.status, ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED);
-      }
       for (const id of [
         "AB-AC14",
         "AB-AC15",
@@ -425,8 +381,76 @@ test(
           return true;
         },
       );
-    } finally {
-      rmSync(buildDir, { recursive: true, force: true });
-    }
   },
 );
+
+test("ab_ac16_tlv27_webcrypto_and_ab_ac17_sw_crash_recovery", async () => {
+  const { receipt } = await getSharedHarnessRun();
+  assert.equal(
+    harnessRunCount,
+    1,
+    "runPlaywrightWebExtHarness deve ser executado exatamente uma vez por job (reutilizando o recibo)",
+  );
+
+  assert.equal(verifySignedBrowserEvidenceReceipt(receipt).valid, true);
+
+  // AB-AC16: valida evidência TLV-27 + WebCrypto + replay em todos os navegadores selecionados
+  // e garante promoção para VERIFIED_IN_REAL_BROWSER apenas quando Ed25519 nativo foi usado
+  const ac16 = receipt.acceptance_criteria_results["AB-AC16"];
+  const ed25519Browsers = [];
+  for (const browserName of SELECTED_BROWSERS) {
+    const runAc16 = receipt.browser_runs[browserName]?.ab_ac16_tlv27_webcrypto;
+    assert.ok(runAc16, `ab_ac16_tlv27_webcrypto obrigatório em ${browserName}`);
+    assert.equal(runAc16.passed, true);
+    assert.equal(runAc16.field_count, 27);
+    assert.equal(
+      runAc16.canonical_preimage_sha256,
+      runAc16.node_reference_sha256,
+      "Digest TLV-27 no navegador deve coincidir byte-a-byte com absc_c14n_recovery.mjs",
+    );
+    assert.equal(typeof runAc16.ed25519_supported, "boolean");
+    assert.equal(runAc16.signature_verified, true);
+    assert.equal(runAc16.tampered_signature_rejected, true);
+    assert.equal(runAc16.replay_rejected, true);
+    assert.equal(runAc16.replay_rejection_code, "ABSC_REPLAY_DETECTED");
+    if (runAc16.ed25519_supported === true) {
+      assert.equal(runAc16.webcrypto_algorithm, "Ed25519");
+      ed25519Browsers.push(browserName);
+    } else {
+      assert.notEqual(runAc16.webcrypto_algorithm, "Ed25519");
+    }
+  }
+  assert.equal(
+    ac16.status,
+    ed25519Browsers.length > 0
+      ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+      : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  );
+  assert.deepEqual(ac16.verified_browsers, [...ed25519Browsers].sort());
+
+  // AB-AC17: quando Chromium é executado, deve estar VERIFIED_IN_REAL_BROWSER com crash/restart real de SW MV3 + IndexedDB P0-01
+  const ac17 = receipt.acceptance_criteria_results["AB-AC17"];
+  if (SELECTED_BROWSERS.includes("chromium")) {
+    assert.equal(
+      ac17.status,
+      ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+      "AB-AC17 não pode regredir para NOT_TESTED em Chromium MV3",
+    );
+    assert.deepEqual(ac17.verified_browsers, ["chromium"]);
+    const runAc17 = receipt.browser_runs.chromium?.ab_ac17_sw_crash_recovery;
+    assert.ok(runAc17, "ab_ac17_sw_crash_recovery obrigatório em Chromium");
+    assert.equal(runAc17.passed, true);
+    assert.equal(runAc17.storage_backend, "indexeddb");
+    assert.equal(runAc17.pre_crash_state, "DISPATCHED");
+    assert.equal(runAc17.sw_terminated_and_restarted, true);
+    assert.notEqual(runAc17.sw_instance_id_before, runAc17.sw_instance_id_after);
+    assert.equal(runAc17.recovered_state, "UNCONFIRMED");
+    assert.equal(runAc17.blind_retry_rejected, true);
+    assert.equal(
+      runAc17.blind_retry_rejection_code,
+      "ABSC_BLIND_RETRY_FORBIDDEN",
+    );
+  } else {
+    assert.equal(ac17.status, ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED);
+  }
+});
