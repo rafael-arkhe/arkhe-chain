@@ -2156,7 +2156,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
