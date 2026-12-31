@@ -42,6 +42,15 @@ struct JwksKey {
     k: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureJwtHeader {
+    alg: String,
+    #[serde(default)]
+    typ: Option<String>,
+    kid: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixtureClaims {
@@ -74,7 +83,9 @@ impl NrasAttestationPort {
 
     /// Load a pinned JWKS fixture. Only `oct` / HS256 keys are accepted in this slice.
     pub fn from_jwks_json(json: &str) -> Result<Self, Error> {
-        let doc: JwksDocument = serde_json::from_str(json)
+        let value = arkhe_verify_core::parse_json_str_no_duplicate_keys(json)
+            .map_err(|_| Error::InvalidAttestation("invalid or duplicate-key JWKS JSON"))?;
+        let doc: JwksDocument = serde_json::from_value(value)
             .map_err(|_| Error::InvalidAttestation("invalid JWKS JSON"))?;
         let key = doc
             .keys
@@ -129,6 +140,74 @@ impl NrasAttestationPort {
         if age > challenge.max_age_secs {
             return AttestationVerdict::Denied {
                 reason: "challenge expired".into(),
+            };
+        }
+
+        // F0.1: valida segmentos header e payload do JWT contra chaves JSON duplicadas
+        // e campos desconhecidos antes de invocar `jsonwebtoken::decode`.
+        let mut segments = jwt.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(_sig_b64), None) = (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT malformed segments".into(),
+            };
+        };
+        let Some(header_bytes) = b64url_decode(header_b64) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT header base64url invalid".into(),
+            };
+        };
+        let Ok(header_str) = std::str::from_utf8(&header_bytes) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT header is not valid UTF-8".into(),
+            };
+        };
+        let Ok(header_value) = arkhe_verify_core::parse_json_str_no_duplicate_keys(header_str)
+        else {
+            return AttestationVerdict::Denied {
+                reason: "JWT header JSON invalid or contains duplicate keys".into(),
+            };
+        };
+        let Ok(strict_header) = serde_json::from_value::<FixtureJwtHeader>(header_value) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT header contains unknown or invalid fields".into(),
+            };
+        };
+        if strict_header.alg != "HS256" {
+            return AttestationVerdict::Denied {
+                reason: "unexpected JWT algorithm".into(),
+            };
+        }
+        if let Some(typ) = strict_header.typ.as_deref() {
+            if typ != "JWT" {
+                return AttestationVerdict::Denied {
+                    reason: "unexpected JWT typ".into(),
+                };
+            }
+        }
+        if strict_header.kid.as_deref() != Some(expected_kid) {
+            return AttestationVerdict::Denied {
+                reason: "JWT kid does not match pinned JWKS".into(),
+            };
+        }
+
+        let Some(payload_bytes) = b64url_decode(payload_b64) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT payload base64url invalid".into(),
+            };
+        };
+        let Ok(payload_str) = std::str::from_utf8(&payload_bytes) else {
+            return AttestationVerdict::Denied {
+                reason: "JWT payload is not valid UTF-8".into(),
+            };
+        };
+        if arkhe_verify_core::parse_json_str_no_duplicate_keys(payload_str).is_err() {
+            return AttestationVerdict::Denied {
+                reason: "JWT payload JSON invalid or contains duplicate keys".into(),
             };
         }
 
