@@ -180,6 +180,104 @@ class CrosscheckTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.check_export(self.root)
 
+    def test_strict_json_enforces_f01_nonfinite_overflow_nfc_and_surrogates(self):
+        for bad_payload in (
+            '{"x": 1e309}',
+            '{"x": NaN}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"a": "\\ud800"}',
+            b'{"a": "\xff"}',
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    checker.strict_json(bad_payload)
+
+    def test_nli_v2_rejects_all_zero_digest_and_non_false_raw_prompt(self):
+        def write_v2_export(nli_digest, manifest_obj):
+            v2_report = {
+                "phase": "structured_citation_diagnostic",
+                "verifier": "arkhe_rag::citation::NliEntailmentVerifier",
+                "nli_model_digest": nli_digest,
+                "status": "FAIL_ENTAILMENT",
+                "scope": "EXPLICIT_CLAIMS_VS_AUTHORIZED_TEXT_CHUNKS",
+                "claims": [
+                    {
+                        "status": "FAIL_ENTAILMENT",
+                        "evidence_id": "provider",
+                        "entailment_label": "contradiction",
+                        "entailment_bps": 100,
+                        "contradiction_bps": 9700,
+                        "neutral_bps": 200,
+                        "reason": 'SemanticContradiction { claim: "..." }',
+                    }
+                ],
+                "authorized_chunks": ["provider"],
+                "authorized_content_digests": 2,
+                "semantic_entailment": "FAIL_ENTAILMENT",
+                "source_factual_validity": "NOT_VERIFIED",
+                "host_supplied_acl_and_digest_trust": True,
+                "capability_demonstrated": False,
+            }
+            report_digest = checker.b3(
+                b"AKG:PILOT:CITATION-REPORT:v1\0" + checker.cbor(v2_report)
+            ).hex()
+            (self.root / "citation-report.json").write_text(json.dumps(v2_report), encoding="utf-8")
+            (self.root / "manifest.json").write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+            def update_native(native):
+                native["citation_report"] = v2_report
+                native["citation_report_digest"] = report_digest
+                worker = native["worker_record"]
+                worker["uncertainty_note"] = (
+                    f"unsigned host observation; lexical_citation_report={report_digest}"
+                )
+                projection = {
+                    k: worker[k]
+                    for k in (
+                        "module_id",
+                        "module_version",
+                        "input_digest",
+                        "output_digest",
+                        "evidence_refs",
+                        "confidence_bps",
+                        "uncertainty_note",
+                        "execution_id",
+                    )
+                }
+                projection["input_digest"] = bytes(worker["input_digest"])
+                projection["output_digest"] = bytes(worker["output_digest"])
+                projection["evidence_refs"] = [bytes(v) for v in worker["evidence_refs"]]
+                if worker.get("operation") is not None:
+                    projection["operation"] = worker["operation"]
+                encoded = checker.cbor(projection)
+                native["worker_cbor_hex"] = encoded.hex()
+                native["worker_digest"] = checker.b3(b"AKG:WER:v1\0" + encoded).hex()
+
+            self.edit("native-evidence.json", update_native)
+
+        zero_digest = "0" * 64
+        write_v2_export(
+            zero_digest,
+            {"nli_model_digest": zero_digest, "sampling": {"raw_prompt": False}},
+        )
+        with self.assertRaises(ValueError):
+            checker.check_export(self.root)
+
+        valid_digest = "b" * 64
+        for bad_manifest in (
+            {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": True}},
+            {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": None}},
+            {"nli_model_digest": valid_digest, "sampling": {}},
+            {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": 0}},
+            {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": "false"}},
+            {"nli_model_digest": valid_digest},
+            {"nli_model_digest": valid_digest, "sampling": None},
+        ):
+            with self.subTest(manifest=bad_manifest):
+                write_v2_export(valid_digest, bad_manifest)
+                with self.assertRaises(ValueError):
+                    checker.check_export(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
