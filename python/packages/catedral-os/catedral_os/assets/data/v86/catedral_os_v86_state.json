@@ -459,6 +459,14 @@
     "polarization": "y",
     "kink_nonlinearity": 0.05,
     "modulation_count": 25,
-    "total_modulation_applied": 7.000000000000004
+    "total_modulation_applied": 7.000000000000004,
+    "evidence_tier": "ANALYTICAL_MODEL",
+    "epistemic_layer": "ANALYTICAL_MODEL",
+    "simulation_only": true,
+    "fdtd_fem_validated": false,
+    "device_fabricated": false,
+    "hardware_backed": false,
+    "simulation_fidelity": "analytical_spinor_toy_model",
+    "authority_eligible": false
   }
 }
