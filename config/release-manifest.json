@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "91cd4b74fc71a66e937c1ac07d37871a1804775cb0fcfe742574fb5c8cc65bbd"
+    "manifest_content_sha256": "2efc2056b8a0f73ba733b684c74f52f33e68073e2122cf0e3ef919e724152e01"
   },
   "interfaces": [
     {
@@ -382,7 +382,7 @@
           "id": "runtime-client-rust-sdk",
           "path": "orchestration/arkhe-runtime-client/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "f553e2d74231a7e45c49fd9e2755d723786a1dc8a22367a56ba028a54ab94133",
+          "sha256": "90155f7e8cd6163fc4fadb2ea6afc5691b27f19e64380661e9c824cbfb931636",
           "size_bytes": 770
         },
         {

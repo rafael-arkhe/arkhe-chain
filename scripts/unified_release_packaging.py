@@ -758,8 +758,10 @@ def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
     from_match = _DOCKERFILE_FROM_RE.match(final_from)
     if from_match is None:
         return [f"Dockerfile inválido (FROM malformado '{final_from}'): {rel_path}"]
-    base_image = from_match.group(1)
-    is_distroless = base_image.lower().startswith("gcr.io/distroless/")
+    base_image = from_match.group(1).strip().strip("\"'")
+    base_lower = base_image.lower()
+    is_distroless = base_lower.startswith("gcr.io/distroless/") or "distroless" in base_lower
+    is_distroless_or_scratch = base_lower == "scratch" or is_distroless
 
     # 1. Todos os Dockerfiles devem declarar USER não-root no estágio final.
     final_user = ""
@@ -767,18 +769,41 @@ def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
         user_match = _DOCKERFILE_USER_RE.match(line)
         if user_match is not None:
             final_user = user_match.group(1)
-    primary_user = final_user.split(":", 1)[0].strip().lower()
-    if not primary_user or primary_user in ("root", "0"):
+    primary_user = final_user.split(":", 1)[0].strip().strip("\"'").lower()
+    if not primary_user:
         errors.append(
             f"FAIL_CLOSED: Dockerfile '{rel_path}' não declara USER não-root no estágio final "
-            f"(encontrado: '{final_user or '<ausente>'}')."
+            "(encontrado: '<ausente>')."
+        )
+    elif primary_user == "root" or (primary_user.isdigit() and int(primary_user) == 0):
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile '{rel_path}' proibido com USER root/0 (exige USER não-root) "
+            f"no estágio final (encontrado: '{final_user}')."
         )
 
-    # 2. Extrair última instrução HEALTHCHECK do estágio final.
-    final_healthcheck = ""
-    for line in final_stage[1:]:
-        if re.match(r"^HEALTHCHECK\s+", line, re.IGNORECASE):
-            final_healthcheck = line
+    # 2. Extrair instruções HEALTHCHECK do estágio final.
+    final_healthchecks = [
+        line for line in final_stage[1:] if re.match(r"^HEALTHCHECK\s+", line, re.IGNORECASE)
+    ]
+    final_healthcheck = final_healthchecks[-1] if final_healthchecks else ""
+
+    if final_healthcheck and _DOCKERFILE_HEALTHCHECK_NONE_RE.match(final_healthcheck):
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile '{rel_path}' não pode desabilitar sonda com "
+            "`HEALTHCHECK NONE` no estágio final."
+        )
+
+    if is_distroless_or_scratch:
+        for hc_line in final_healthchecks:
+            hc_args = re.sub(r"^HEALTHCHECK\s+", "", hc_line, count=1, flags=re.IGNORECASE).strip()
+            if "cmd-shell" in hc_args.lower() or re.search(
+                r"\bCMD\s+(?!\[)", hc_args, re.IGNORECASE
+            ):
+                errors.append(
+                    f"FAIL_CLOSED: Dockerfile distroless/scratch '{rel_path}' sem shell não pode "
+                    f"declarar HEALTHCHECK baseado em CMD-SHELL/shell (encontrado: '{hc_line}')."
+                )
+
     healthcheck_cmd = (
         None
         if not final_healthcheck or _DOCKERFILE_HEALTHCHECK_NONE_RE.match(final_healthcheck)
@@ -786,7 +811,7 @@ def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
     )
 
     # 3. Dockerfiles não-distroless exigem HEALTHCHECK ativo em forma exec JSON.
-    if not is_distroless and healthcheck_cmd is None:
+    if not is_distroless_or_scratch and healthcheck_cmd is None:
         errors.append(
             f"FAIL_CLOSED: Dockerfile não-distroless '{rel_path}' deve declarar HEALTHCHECK "
             f"ativo em forma exec JSON (CMD [...]) no estágio final "
@@ -796,7 +821,7 @@ def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
     # 4. Dockerfiles de runtime/federação migrados para distroless + --probe-readyz.
     if rel_path in _DISTROLESS_RUNTIME_DOCKERFILES:
         expected_bin = _DISTROLESS_RUNTIME_DOCKERFILES[rel_path]
-        if base_image.lower() != "gcr.io/distroless/cc-debian12:nonroot":
+        if base_lower != "gcr.io/distroless/cc-debian12:nonroot":
             errors.append(
                 f"FAIL_CLOSED: '{rel_path}' deve usar 'gcr.io/distroless/cc-debian12:nonroot' "
                 f"no estágio final (encontrado: '{base_image}')."
@@ -834,6 +859,12 @@ def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
     return errors
 
 
+def _validate_dockerfile_prod_hardening(rel: str, text: str) -> None:
+    """Valida endurecimento de produção no estágio final de um Dockerfile (fail-closed)."""
+    errors = _validate_dockerfile_hardening(rel, text)
+    if errors:
+        raise RuntimeError("\n".join(errors))
+
 def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
     compose_files = (
         "docker-compose.yml",
@@ -859,9 +890,7 @@ def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
         checked.append(rel)
     for rel in dockerfiles:
         text = (root / rel).read_text(encoding="utf-8")
-        errors = _validate_dockerfile_hardening(rel, text)
-        if errors:
-            raise RuntimeError("\n".join(errors))
+        _validate_dockerfile_prod_hardening(rel, text)
         checked.append(rel)
     return ReleaseSmokeStatus(
         command="python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
