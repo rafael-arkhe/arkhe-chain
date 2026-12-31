@@ -73,10 +73,41 @@ pub enum StripeCall {
         id: String,
     },
 }
+/// Metadados Arkhe observados em um `PaymentIntent` da API Stripe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePaymentIntentMetadata {
+    #[serde(default)]
+    pub arkhe_effect_id: Option<String>,
+    #[serde(default)]
+    pub arkhe_payload_digest: Option<String>,
+}
+
+/// Subconjunto mínimo observado de um `PaymentIntent` da API Stripe.
+///
+/// Campos sensíveis ou não observados (como `client_secret`) são descartados
+/// durante a desserialização e nunca retidos em memória em [`StripeResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePaymentIntentSubset {
+    pub id: String,
+    pub object: String,
+    #[serde(default)]
+    pub livemode: Option<bool>,
+    #[serde(default)]
+    pub amount: Option<u64>,
+    #[serde(default)]
+    pub amount_received: Option<u64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub metadata: StripePaymentIntentMetadata,
+}
+
+#[derive(Debug, Clone)]
 pub struct StripeResponse {
     pub status: u16,
     pub request_id: Option<String>,
-    pub body: Value,
+    pub body: StripePaymentIntentSubset,
 }
 #[async_trait]
 pub trait StripeTransport: Send + Sync {
@@ -361,27 +392,30 @@ impl<T: StripeTransport> StripeTestDestination<T> {
             return Err(StripeError::Http(response.status));
         }
         let b = &response.body;
-        let id = b["id"]
-            .as_str()
-            .ok_or(StripeError::Protocol("missing PaymentIntent ID"))?;
+        let id = b.id.as_str();
+        if id.is_empty() {
+            return Err(StripeError::Protocol("missing PaymentIntent ID"));
+        }
+        let expected_effect = hex::encode(effect);
+        let expected_payload = hex::encode(payload);
         if !valid_id(id)
-            || b["object"] != "payment_intent"
-            || b["livemode"] != false
-            || b["amount"].as_u64() != Some(payment.amount_minor as u64)
-            || b["currency"] != payment.currency
-            || b["metadata"]["arkhe_effect_id"] != hex::encode(effect)
-            || b["metadata"]["arkhe_payload_digest"] != hex::encode(payload)
+            || b.object != "payment_intent"
+            || b.livemode != Some(false)
+            || b.amount != Some(u64::from(payment.amount_minor))
+            || b.currency.as_deref() != Some(payment.currency.as_str())
+            || b.metadata.arkhe_effect_id.as_deref() != Some(expected_effect.as_str())
+            || b.metadata.arkhe_payload_digest.as_deref() != Some(expected_payload.as_str())
         {
             return Err(StripeError::Protocol(
                 "provider identity, mode or payload mismatch",
             ));
         }
-        let status = b["status"]
-            .as_str()
-            .ok_or(StripeError::Protocol("missing status"))?
-            .to_owned();
-        let success = status == "succeeded"
-            && b["amount_received"].as_u64() == Some(payment.amount_minor as u64);
+        if b.status.is_empty() {
+            return Err(StripeError::Protocol("missing status"));
+        }
+        let status = b.status.clone();
+        let success =
+            status == "succeeded" && b.amount_received == Some(u64::from(payment.amount_minor));
         let evidence = if success {
             let result = digest(
                 b"AKG:RITUAL:STRIPE-TEST-RESULT:v1\0",

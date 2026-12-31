@@ -1,7 +1,7 @@
 use arkhe_ritual::{crypto::*, protocol::Request, store::Acquired, stripe_test::*};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -11,7 +11,7 @@ struct Remote {
     gets: usize,
     executions: usize,
     key: Option<String>,
-    body: Option<Value>,
+    body: Option<StripePaymentIntentSubset>,
     lose_first: bool,
     live: bool,
     pending: bool,
@@ -36,9 +36,23 @@ impl StripeTransport for Fake {
                 } else {
                     s.key = Some(key);
                     s.executions += 1;
-                    s.body = Some(
-                        json!({"id":"pi_local_test_1","object":"payment_intent","livemode":s.live,"amount":amount,"amount_received":if s.pending{0}else{amount},"currency":currency,"status":if s.pending{"processing"}else{"succeeded"},"metadata":{"arkhe_effect_id":effect,"arkhe_payload_digest":payload}}),
-                    );
+                    s.body = Some(StripePaymentIntentSubset {
+                        id: "pi_local_test_1".into(),
+                        object: "payment_intent".into(),
+                        livemode: Some(s.live),
+                        amount: Some(u64::from(amount)),
+                        amount_received: Some(if s.pending { 0 } else { u64::from(amount) }),
+                        currency: Some(currency),
+                        status: if s.pending {
+                            "processing".into()
+                        } else {
+                            "succeeded".into()
+                        },
+                        metadata: StripePaymentIntentMetadata {
+                            arkhe_effect_id: Some(effect),
+                            arkhe_payload_digest: Some(payload),
+                        },
+                    });
                 }
                 if s.lose_first && s.posts == 1 {
                     return Err(StripeError::Transport);
@@ -220,6 +234,13 @@ async fn mismatched_provider_metadata_is_rejected(pool: PgPool) {
     let fake = Fake::default();
     let d = adapter(pool.clone(), fake.clone());
     d.deliver(&a).await.unwrap();
-    fake.0.lock().unwrap().body.as_mut().unwrap()["metadata"]["arkhe_effect_id"] = json!("wrong");
+    fake.0
+        .lock()
+        .unwrap()
+        .body
+        .as_mut()
+        .unwrap()
+        .metadata
+        .arkhe_effect_id = Some("wrong".into());
     assert!(matches!(d.lookup(&a).await, Err(StripeError::Protocol(_))));
 }
