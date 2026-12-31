@@ -496,8 +496,6 @@ def main() -> int:
             "-p",
             "arkhe-world-model",
             "-p",
-            "arkhe-perception",
-            "-p",
             "arkhe-perception-posix",
             "-p",
             "arkhe-rag",
@@ -505,6 +503,14 @@ def main() -> int:
             "arkhe-agent",
             "--locked",
         ],
+        cwd=root,
+        env=bridge_env,
+    )
+    _validate_perception_test_command(
+        [cargo, "test", "-p", "arkhe-perception", "--locked", "--", "--test-threads=1"]
+    )
+    subprocess.check_call(
+        [cargo, "test", "-p", "arkhe-perception", "--locked", "--", "--test-threads=1"],
         cwd=root,
         env=bridge_env,
     )

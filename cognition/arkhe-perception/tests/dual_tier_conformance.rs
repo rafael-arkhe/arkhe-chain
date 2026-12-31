@@ -20,7 +20,6 @@ use std::time::Duration;
 /// com recuperação automática de mutex envenenado para não propagar falhas em cascata.
 static RT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-#[allow(dead_code)]
 fn acquire_rt_test_guard() -> MutexGuard<'static, ()> {
     RT_TEST_LOCK
         .lock()
@@ -29,6 +28,7 @@ fn acquire_rt_test_guard() -> MutexGuard<'static, ()> {
 
 #[test]
 fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
+    let _rt_guard = acquire_rt_test_guard();
     let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
     let ok = validator.validate_pair(100_000_000, 102_500_000);
     assert_eq!(ok, Ok(2_500_000));
@@ -97,6 +97,7 @@ fn pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria() {
 
 #[test]
 fn pc2_timestamp_no_ponto_de_captura_dentro_de_0_2_ms_e_propagado_ao_observation() {
+    let _rt_guard = acquire_rt_test_guard();
     let clock = MonotonicClock::new();
     let mut imu_adapter = ImuCaptureAdapter::new();
     let mut cam_adapter = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
@@ -134,6 +135,7 @@ fn pc2_timestamp_no_ponto_de_captura_dentro_de_0_2_ms_e_propagado_ao_observation
 
 #[test]
 fn pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz() {
+    let _rt_guard = acquire_rt_test_guard();
     let config = DualTierConfig::default();
     let camera = Box::new(StereoCameraCaptureAdapter::new(
         config.frame_width,
@@ -166,6 +168,7 @@ fn pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz() {
 
 #[test]
 fn pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier() {
+    let _rt_guard = acquire_rt_test_guard();
     let config = DualTierConfig::default();
     let camera = Box::new(StereoCameraCaptureAdapter::new(
         config.frame_width,
@@ -245,6 +248,7 @@ fn pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier() {
 
 #[test]
 fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record() {
+    let _rt_guard = acquire_rt_test_guard();
     let config = DualTierConfig::default();
     let engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Offline);
     std::thread::sleep(Duration::from_millis(200));
@@ -283,6 +287,7 @@ fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record()
 
 #[test]
 fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
+    let _rt_guard = acquire_rt_test_guard();
     let options = AuditOptions {
         pacer_profile: PacerProfile::HybridSpinNonRt,
         ..AuditOptions::from_env()
@@ -373,6 +378,7 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
 #[cfg(feature = "real-vision")]
 #[test]
 fn real_vision_onnx_yolov8_stereo_processa_quadro_640x480_em_milissegundos() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::VerificationMode;
 
     let clock = MonotonicClock::new();
@@ -400,6 +406,7 @@ fn real_vision_onnx_yolov8_stereo_processa_quadro_640x480_em_milissegundos() {
 
 #[test]
 fn tensorrt_yolov8_backend_falha_fechado_sem_engine_e_publica_no_atomic_snapshot_bus() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CalibratedStereoDatasetReader, StereoCalibration, TensorRtYoloV8Config,
         TensorRtYoloV8GpuStereoBackend, VisionBackendError,
@@ -510,7 +517,9 @@ finally:
         pipeline,
         Box::new(reader),
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let started_at = std::time::Instant::now();
+    let min_ekf_window = Duration::from_millis(120);
+    let deadline = started_at + Duration::from_secs(2);
     let vision_snap = loop {
         if let Some(fused) = engine.latest_fused_snapshot() {
             if let Some(snap) = fused.vision {
@@ -527,6 +536,9 @@ finally:
     assert!(vision_snap.camera_online);
     assert_eq!(vision_snap.obstacle_count, 1);
     assert!((vision_snap.nearest_obstacle_distance_m - 2.15).abs() < 1e-2);
+    if let Some(remaining) = min_ekf_window.checked_sub(started_at.elapsed()) {
+        std::thread::sleep(remaining);
+    }
     let metrics = engine.stop();
     assert!(metrics.ekf_cycles >= 100);
     assert!(metrics.vision_frames_processed >= 1);
@@ -534,6 +546,7 @@ finally:
 
 #[test]
 fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -674,6 +687,7 @@ impl FixedWords<4> for StressPacket {
 
 #[test]
 fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
+    let _rt_guard = acquire_rt_test_guard();
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -756,6 +770,7 @@ fn lockfree_seqlock_e_mcu_ring_sem_leituras_rasgadas_nem_descarte_indevido() {
 
 #[test]
 fn vision_pipeline_rejeita_hardware_accelerated_false_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
 
     let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-nohw-test");
@@ -818,6 +833,7 @@ while True:
 
 #[test]
 fn tensorrt_worker_propaga_expected_engine_sha256_e_falha_fechado_em_divergencia() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -929,6 +945,7 @@ while True:
 
 #[test]
 fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         compute_file_sha256_hex, sha256_hex, VisionBackendError, MAX_TENSORRT_ENGINE_BYTES,
         SHA256_STREAM_CHUNK_BYTES,
@@ -1001,6 +1018,7 @@ fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
 #[cfg(feature = "real-vision")]
 #[test]
 fn onnx_backend_rejeita_symlink_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::OnnxYolov8StereoBackend;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1041,6 +1059,7 @@ fn onnx_backend_rejeita_symlink_fail_closed() {
 
 #[test]
 fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{FusedProprioceptiveState, McuStateRing, FUSED_STATE_WORDS};
     use std::sync::Arc;
 
@@ -1098,6 +1117,7 @@ fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
 
 #[test]
 fn ekf_e_fusao_rejeitam_imu_nan_infinito_ou_fora_de_limites_com_flag_imu_invalid() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::FLAG_IMU_INVALID;
 
     let clock = MonotonicClock::new();
@@ -1148,6 +1168,7 @@ fn ekf_e_fusao_rejeitam_imu_nan_infinito_ou_fora_de_limites_com_flag_imu_invalid
 
 #[test]
 fn visao_assincrona_causal_30hz_aceita_sem_flag_skew_rejected() {
+    let _rt_guard = acquire_rt_test_guard();
     let clock = MonotonicClock::new();
     let mut imu_adapter = ImuCaptureAdapter::new();
     let mut cam_adapter = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
@@ -1191,6 +1212,7 @@ fn visao_assincrona_causal_30hz_aceita_sem_flag_skew_rejected() {
 
 #[test]
 fn auditoria_hil_orin_executa_ekf_1khz_concorrente_com_worker_shm() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::audit::{run_conformance_audit_with_options, AuditOptions};
 
     let test_dir = PathBuf::from("/tmp/arkhe-perception-hil-audit-test");
@@ -1265,6 +1287,7 @@ finally:
 
 #[test]
 fn auditoria_hil_orin_rejeita_hybrid_spin_non_rt_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     let invalid_options = AuditOptions {
         hil_orin: true,
         pacer_profile: PacerProfile::HybridSpinNonRt,
@@ -1295,6 +1318,7 @@ fn auditoria_hil_orin_rejeita_hybrid_spin_non_rt_fail_closed() {
 
 #[test]
 fn loop_proprioceptivo_reporta_deadline_overruns_sem_reset_silencioso() {
+    let _rt_guard = acquire_rt_test_guard();
     use std::sync::atomic::AtomicBool;
 
     struct SlowTestPacer {
@@ -1340,6 +1364,7 @@ fn loop_proprioceptivo_reporta_deadline_overruns_sem_reset_silencioso() {
 
 #[test]
 fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{ImuFrameSource, RecordedImuFrameSource};
 
     let clock = MonotonicClock::new();
@@ -1379,6 +1404,7 @@ fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
 
 #[test]
 fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::RecordedImuFrameSource;
 
     let config = DualTierConfig::default();
@@ -1417,6 +1443,7 @@ fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
 
 #[test]
 fn imu_frame_source_contrato_exige_amostras_finitas_e_timestamps_monotonicos() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{ImuFrameSource, MonotonicClock, RecordedImuFrameSource};
 
     assert!(
@@ -1450,6 +1477,7 @@ fn imu_frame_source_contrato_exige_amostras_finitas_e_timestamps_monotonicos() {
 
 #[test]
 fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CameraFaultMode, DualTierConfig, DualTierPerceptionEngine, RecordedImuFrameSource,
         StereoCameraCaptureAdapter, VisionPipeline,
@@ -1907,6 +1935,7 @@ mod perception_acal_ablation {
 
     #[test]
     fn ekf_1khz_and_vision_25ms_preserve_budget_under_metacognitive_lesion() {
+        let _rt_guard = super::acquire_rt_test_guard();
         let config = BaselineCalibrationConfig::canonical();
         assert_eq!(config.seed_count, CANONICAL_BASELINE_SEEDS);
         assert!(config.seed_count >= MIN_BASELINE_SEEDS);
@@ -2076,6 +2105,7 @@ mod perception_acal_ablation {
 
 #[test]
 fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::CalibratedStereoDatasetReader;
 
     let base_dir = std::env::temp_dir().join(format!(
@@ -2173,6 +2203,7 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
 
 #[test]
 fn consumidor_fusao_sensorial_deterministica_imu_encoder_depth_preserva_psd() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         is_symmetric_psd, CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
         JointEncoderSample, SensorFreshnessPolicy, SensorFusionFilter,
@@ -2302,6 +2333,7 @@ fn consumidor_fusao_sensorial_deterministica_imu_encoder_depth_preserva_psd() {
 
 #[test]
 fn consumidor_fusao_rejeita_fail_closed_regressivo_atrasado_corrompido_e_dimensao_invalida() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
         JointEncoderSample, SensorFreshnessPolicy, SensorFusionError, SensorFusionFilter,
@@ -2470,6 +2502,7 @@ fn consumidor_fusao_rejeita_fail_closed_regressivo_atrasado_corrompido_e_dimensa
 
 #[test]
 fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         parse_json_str_strict, DefaultPc5ContractVerifier, Pc5AcceleratorContract,
         Pc5ContractVerifier, Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation,
@@ -2596,6 +2629,7 @@ fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() 
 
 #[test]
 fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blocking_1khz() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33,
         ProprioceptiveJointEncoderSample, SensorFusionError, JOINT_DOF_COUNT,
@@ -2791,6 +2825,7 @@ fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blockin
 
 #[test]
 fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33,
         ProprioceptiveJointEncoderSample, SensorFusionError, FLAG_ENCODERS_AVAILABLE,
@@ -3001,6 +3036,7 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
 
 #[test]
 fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_5ms() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CaptureTiming, ImuSample, JointEncoderVector33, ProprioceptiveJointEncoderSample,
         SensorFusionError, SensorModality, DEFAULT_ENCODER_MAX_STALE_NS,
@@ -3149,6 +3185,7 @@ fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_
 
 #[test]
 fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflow() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, SensorFusionError,
         SensorModality, DEPTH_CLOUD_SUMMARY_WORDS, MIN_VOXEL_SIZE_M,
@@ -3379,6 +3416,7 @@ fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflo
 
 #[test]
 fn calibrated_stereo_dataset_reader_emite_erro_tipado_em_traversal_oom_e_pgm_invalido() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CalibratedStereoDatasetReader, StereoCalibration, StereoDatasetError,
         MAX_STEREO_DATASET_FRAMES, MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
@@ -3597,6 +3635,7 @@ fn calibrated_stereo_dataset_reader_emite_erro_tipado_em_traversal_oom_e_pgm_inv
 
 #[test]
 fn dual_tier_vision_loop_respeita_teto_de_amostras_e_nao_panica_em_mutex_envenenado() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CameraCaptureError, DepthFrame, DepthIntrinsics, SensorFusionError, StereoFrame,
         StereoFrameSource, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
@@ -3806,6 +3845,7 @@ fn dual_tier_vision_loop_respeita_teto_de_amostras_e_nao_panica_em_mutex_envenen
 
 #[test]
 fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_envenenado() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CameraCaptureError, CaptureTiming, DepthFrame, DepthIntrinsics, SensorFusionError,
         StereoFrame, StereoFrameSource, VerificationMode, VisionBackend, VisionBackendError,
@@ -4090,6 +4130,7 @@ fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_e
 
 #[test]
 fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ilimitada() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         CalibratedStereoDatasetReader, StereoCalibration, MAX_STEREO_DATASET_FRAMES,
         MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
@@ -4287,6 +4328,7 @@ fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ili
 
 #[test]
 fn arkr_protocolo_rejeita_count_or_len_acima_do_limite_e_recicla_worker() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         StereoFrame, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VisionBackend,
         VisionBackendError, MAX_IPC_ERROR_BYTES, MAX_OBSTACLES,
@@ -4484,6 +4526,7 @@ finally:
 
 #[test]
 fn vision_pipeline_descarta_obstaculos_invalidos_nan_e_nao_positivos_fail_closed() {
+    let _rt_guard = acquire_rt_test_guard();
     use arkhe_perception::{
         Obstacle, StereoFrame, VerificationMode, VisionBackend, VisionBackendError,
         VisionInferenceOutput,
