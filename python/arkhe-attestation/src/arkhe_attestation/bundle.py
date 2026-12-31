@@ -6,9 +6,10 @@ Compartilhados por pipelines de atestação de memória e progresso (`corvo-arkh
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
+
+from .contract import decode_strict_hex
 
 try:
     from arkhe_native import (
@@ -201,16 +202,14 @@ def _require_verify_mldsa65():
     return verify_mldsa65
 
 
-_HEX_RE = re.compile(r"[0-9a-fA-F]+")
-
-
 def _decode_bytes_field(value: Any) -> bytes | None:
     if isinstance(value, bytes):
         return value
     if isinstance(value, str):
-        if len(value) % 2 != 0 or _HEX_RE.fullmatch(value) is None:
+        try:
+            return decode_strict_hex(value, field_name="hex")
+        except ValueError:
             return None
-        return bytes.fromhex(value)
     return None
 
 

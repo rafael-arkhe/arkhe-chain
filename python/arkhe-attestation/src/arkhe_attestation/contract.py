@@ -79,16 +79,33 @@ _HYBRID_BYTES_FIELDS = (
 )
 
 _AttestationT = TypeVar("_AttestationT", bound="Attestation")
-_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+_STRICT_LOWER_HEX_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 
-def _decode_hex_bytes(raw: str, *, field_name: str) -> bytes:
-    if len(raw) % 2 != 0 or _HEX_RE.fullmatch(raw) is None:
+def decode_strict_hex(
+    raw: str,
+    *,
+    field_name: str,
+    expected_bytes: int | None = None,
+) -> bytes:
+    """Decodifica hexadecimal ASCII minúsculo estrito (sem whitespace ou maiúsculas)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"campo '{field_name}' deve ser hex não vazio")
+    if not raw or len(raw) % 2 != 0:
         raise ValueError(
-            f"campo '{field_name}' inválido (hex): deve conter apenas dígitos "
-            "hexadecimais ASCII ([0-9a-fA-F]) com comprimento par e sem espaços"
+            f"campo '{field_name}' inválido (hex): esperado hexadecimal não vazio de comprimento par"
         )
-    return bytes.fromhex(raw)
+    if _STRICT_LOWER_HEX_RE.fullmatch(raw) is None:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): esperado hexadecimal ASCII minúsculo estrito"
+        )
+    decoded = bytes.fromhex(raw)
+    if expected_bytes is not None and len(decoded) != expected_bytes:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): esperado {expected_bytes} bytes, "
+            f"recebido {len(decoded)}"
+        )
+    return decoded
 
 
 def _require_native():
@@ -601,9 +618,7 @@ class SignedAttestation:
             raw_val = att_data.get(field_name)
             if raw_val is None:
                 continue
-            if not isinstance(raw_val, str) or not raw_val.strip():
-                raise ValueError(f"campo '{field_name}' da atestação deve ser hex não vazio")
-            hybrid_kwargs[field_name] = _decode_hex_bytes(raw_val, field_name=field_name)
+            hybrid_kwargs[field_name] = decode_strict_hex(raw_val, field_name=field_name)
 
         extension_kwargs: dict[str, str] = {}
         for field_name in (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS):
@@ -622,15 +637,8 @@ class SignedAttestation:
         if not isinstance(digest, str) or not digest.strip():
             raise ValueError("campo 'digest' do envelope deve ser string não vazia")
 
-        public_key_hex = data["public_key"]
-        signature_hex = data["signature"]
-        if not isinstance(public_key_hex, str) or not public_key_hex.strip():
-            raise ValueError("campo 'public_key' do envelope deve ser hex não vazio")
-        if not isinstance(signature_hex, str) or not signature_hex.strip():
-            raise ValueError("campo 'signature' do envelope deve ser hex não vazio")
-
-        public_key = _decode_hex_bytes(public_key_hex, field_name="public_key")
-        signature = _decode_hex_bytes(signature_hex, field_name="signature")
+        public_key = decode_strict_hex(data["public_key"], field_name="public_key")
+        signature = decode_strict_hex(data["signature"], field_name="signature")
 
         attestation = attestation_cls(
             **{f: att_data[f] for f in _ATTESTATION_FIELDS},
