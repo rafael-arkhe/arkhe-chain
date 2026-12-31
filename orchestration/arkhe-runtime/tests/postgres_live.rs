@@ -425,6 +425,91 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         }
     }
 
+    struct AllowAllTestWarden;
+
+    #[async_trait::async_trait]
+    impl arkhe_warden::WardenClient for AllowAllTestWarden {
+        async fn check_grant(
+            &self,
+            request: &arkhe_warden::CheckGrantRequest,
+        ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+            Ok(arkhe_warden::GrantCheckDecision::Allow {
+                epoch: 1,
+                checked_at_unix: request.now_unix,
+            })
+        }
+
+        async fn revoke_grant(
+            &self,
+            _grant_id: &str,
+            _principal: &str,
+            _reason: &str,
+        ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn engage_halt(
+            &self,
+            _reason: &str,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn reset_with_signed_order(
+            &self,
+            _signed_order: &arkhe_warden::SignedWardenOrder,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn record_outcome(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _outcome: arkhe_warden::KillHookOutcome,
+            _detail: &str,
+        ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn check_zombie_bound(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _age_ms: u64,
+        ) -> Result<(), arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+    }
+
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let token = "0123456789abcdef0123456789abcdef".to_string();
     let app = build_router(Arc::new(LiveState {
@@ -441,6 +526,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         dispatch: Some(Arc::new(LiveDispatchPipeline::legacy_sync(
             Arc::new(journal),
             Arc::new(CountingExecutor(exec_calls.clone())),
+            Arc::new(AllowAllTestWarden),
         ))),
         cognition_bridge: None,
         formal_verifier: None,
