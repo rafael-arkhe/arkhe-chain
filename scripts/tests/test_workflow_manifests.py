@@ -249,6 +249,111 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             pw_runs,
         )
 
+    def test_reality_compiler_ci_python_and_browser_bridge_split_contract(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "python-monorepo-ci.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        jobs = doc.get("jobs", {})
+        self.assertIn("changes", jobs)
+        self.assertIn("reality-compiler-tests", jobs)
+        self.assertIn("reality-compiler-browser-bridge-tests", jobs)
+
+        detect_steps = [
+            step
+            for step in jobs["changes"].get("steps", [])
+            if isinstance(step, dict) and step.get("id") == "detect"
+        ]
+        self.assertEqual(len(detect_steps), 1)
+        extra_paths = str(detect_steps[0].get("with", {}).get("extra-paths", ""))
+        self.assertIn("browser/arkhe-agi-browser/cognitive_research_bridge.mjs", extra_paths)
+        self.assertIn(
+            "browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs",
+            extra_paths,
+        )
+
+        sha40_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+
+        py_job = jobs["reality-compiler-tests"]
+        self.assertEqual(py_job.get("permissions"), {"contents": "read"})
+        self.assertEqual(py_job.get("needs"), "changes")
+        self.assertIn("needs.changes.outputs.affected == 'true'", str(py_job.get("if", "")))
+        py_steps = py_job.get("steps", [])
+        self.assertIsInstance(py_steps, list)
+        py_setup_python = [
+            step
+            for step in py_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-python@")
+        ]
+        py_setup_node = [
+            step
+            for step in py_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-node@")
+        ]
+        self.assertEqual(len(py_setup_python), 1)
+        self.assertRegex(str(py_setup_python[0].get("uses", "")), sha40_re)
+        self.assertEqual(
+            py_setup_node,
+            [],
+            "reality-compiler-tests deve permanecer apenas Python (sem actions/setup-node)",
+        )
+        py_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in py_steps
+            if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn("run-lab --lab RC-LAB-002 --seed 42", py_runs)
+        self.assertIn("run-lab --lab RC-LAB-002 --seed 42 --dimensions 3", py_runs)
+
+        bridge_job = jobs["reality-compiler-browser-bridge-tests"]
+        self.assertEqual(bridge_job.get("permissions"), {"contents": "read"})
+        self.assertEqual(bridge_job.get("needs"), "changes")
+        self.assertIn("needs.changes.outputs.affected == 'true'", str(bridge_job.get("if", "")))
+        self.assertEqual(bridge_job.get("runs-on"), "ubuntu-latest")
+        self.assertGreater(int(str(bridge_job.get("timeout-minutes", 0))), 0)
+        self.assertNotEqual(bridge_job.get("continue-on-error"), True)
+
+        bridge_steps = bridge_job.get("steps", [])
+        self.assertIsInstance(bridge_steps, list)
+        bridge_checkout = [
+            step
+            for step in bridge_steps
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        bridge_setup_node = [
+            step
+            for step in bridge_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-node@")
+        ]
+        bridge_setup_python = [
+            step
+            for step in bridge_steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-python@")
+        ]
+        self.assertEqual(len(bridge_checkout), 1)
+        self.assertRegex(str(bridge_checkout[0].get("uses", "")), sha40_re)
+        self.assertIs(bridge_checkout[0].get("with", {}).get("persist-credentials"), False)
+        self.assertEqual(len(bridge_setup_node), 1)
+        self.assertRegex(str(bridge_setup_node[0].get("uses", "")), sha40_re)
+        self.assertEqual(str(bridge_setup_node[0].get("with", {}).get("node-version")), "24")
+        self.assertEqual(bridge_setup_python, [])
+
+        bridge_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in bridge_steps
+            if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn(
+            "node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs",
+            bridge_runs,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
