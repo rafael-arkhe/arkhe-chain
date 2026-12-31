@@ -14,6 +14,24 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
 import verify_cognition_benchmarks as bench  # noqa: E402
 
+PERCEPTION_ISOLATED_TEST_CONTRACT: tuple[str, ...] = (
+    "test",
+    "-p",
+    "arkhe-perception",
+    "--locked",
+    "--",
+    "--test-threads=1",
+)
+
+
+def _validate_perception_test_command(cmd: list[str]) -> None:
+    """Garante fail-closed que arkhe-perception execute isolado com --test-threads=1."""
+    if len(cmd) < 2 or tuple(cmd[1:]) != PERCEPTION_ISOLATED_TEST_CONTRACT:
+        raise ValueError(
+            "Contrato de isolamento RT violado para arkhe-perception: "
+            f"esperado {PERCEPTION_ISOLATED_TEST_CONTRACT!r}, obtido {tuple(cmd[1:])!r}"
+        )
+
 
 def _http_json(
     base_url: str,
@@ -507,6 +525,8 @@ def main() -> int:
     subprocess.check_call([sys.executable, str(root / "scripts/check_boundaries.py")])
 
     for cmd in build_cargo_test_commands(cargo):
+        if "arkhe-perception" in cmd:
+            _validate_perception_test_command(cmd)
         subprocess.check_call(cmd, cwd=root, env=bridge_env)
 
     py_runtime_dir = root / "cognition/arkhe-runtime"
