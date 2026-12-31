@@ -26,6 +26,7 @@ use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
+pub use arkhe_safety_transport::UdsServerLimits;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::cell::UnsafeCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -648,6 +649,8 @@ impl SimIpcCommandPool {
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
+    #[error("limites do servidor IPC UDS inválidos: {0}")]
+    InvalidIpcLimits(String),
     #[error(
         "modo de simulação indisponível em build de produção (habilite feature `sim-test-only`)"
     )]
@@ -693,9 +696,18 @@ pub struct DaemonConfig {
     pub lower_primary_interface: String,
     pub lower_secondary_interface: String,
     pub realtime: bool,
+    pub ipc_limits: UdsServerLimits,
 }
 
 impl DaemonConfig {
+    /// Limites operacionais fail-closed padrão do servidor IPC UDS do daemon EtherCAT.
+    pub fn default_ipc_limits() -> UdsServerLimits {
+        UdsServerLimits {
+            max_line_bytes: MAX_IPC_FRAME_BYTES,
+            ..UdsServerLimits::default()
+        }
+    }
+
     /// Cria configuração padrão de produção (hardware real EtherCrab em grupos duplos 18 + 15 DOF, fail-closed).
     pub fn hardware(
         socket_path: PathBuf,
@@ -721,6 +733,7 @@ impl DaemonConfig {
             lower_primary_interface,
             lower_secondary_interface,
             realtime: true,
+            ipc_limits: Self::default_ipc_limits(),
         }
     }
 
@@ -743,6 +756,7 @@ impl DaemonConfig {
             lower_primary_interface: String::new(),
             lower_secondary_interface: String::new(),
             realtime: false,
+            ipc_limits: Self::default_ipc_limits(),
         }
     }
 }
@@ -845,6 +859,10 @@ impl EtherCatDaemonHandle {
         }
         let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+        config
+            .ipc_limits
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
 
         if config.simulate {
             #[cfg(any(test, feature = "sim-test-only"))]
@@ -895,6 +913,10 @@ impl EtherCatDaemonHandle {
         }
         let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+        config
+            .ipc_limits
+            .validate()
+            .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
         let master = EtherCatMaster::with_transport_metadata(
             ring,
             EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
