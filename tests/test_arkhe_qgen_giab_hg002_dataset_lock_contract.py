@@ -30,19 +30,27 @@ SCHEMA_PATH = (
 DEEPVARIANT_DOCUMENTARY_DIGEST_HEX = (
     "962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
 )
-SAMTOOLS_SECONDARY_DIGEST_HEX = "d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1"
+SAMTOOLS_REGISTRY_API_DIGEST_HEX = (
+    "d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1"
+)
+TRIO_SEQUENCE_INDEX_SHA256_HEX = "217cc110c3e1fe5170c8af4c69523fffc75c6745603a717776cba290fe71aee2"
+HG002_SEQUENCE_INDEX_SHA256_HEX = "347040966e16a6c29b07336a8caefd43584fe24c1cee39459bbc9302769d1585"
 TRUTH_VCF_SECONDARY_MD5_HEX = "dc750b3807d4af1f7ffec852e9c2f771"
 
 ALLOWED_SHA256_HEX: frozenset[str] = frozenset(
     {
         DEEPVARIANT_DOCUMENTARY_DIGEST_HEX,
-        SAMTOOLS_SECONDARY_DIGEST_HEX,
+        SAMTOOLS_REGISTRY_API_DIGEST_HEX,
+        TRIO_SEQUENCE_INDEX_SHA256_HEX,
+        HG002_SEQUENCE_INDEX_SHA256_HEX,
     }
 )
 ALLOWED_SHA256_PREFIXED: frozenset[str] = frozenset(
     {
         f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}",
-        f"sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}",
+        f"sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}",
+        f"sha256:{TRIO_SEQUENCE_INDEX_SHA256_HEX}",
+        f"sha256:{HG002_SEQUENCE_INDEX_SHA256_HEX}",
     }
 )
 ALLOWED_MD5_HEX: frozenset[str] = frozenset({TRUTH_VCF_SECONDARY_MD5_HEX})
@@ -55,7 +63,7 @@ FINAL_STATE_FLAGS: dict[str, str] = {
     "READ_DATASET": "ILLUMINA_WGS_2X250",
     "EXPECTED_READ_PAIRS": "34",
     "EXPECTED_FASTQ_FILES": "68",
-    "FASTQ_INVENTORY": "PARTIALLY_IDENTIFIED",
+    "FASTQ_INVENTORY": "MULTI_CHANNEL_COUNT_REPRODUCED",
     "FASTQ_SIZES": "NOT_OBSERVED",
     "FASTQ_SHA256": "NOT_COMPUTED",
     "REFERENCE": "GRCH38",
@@ -70,7 +78,7 @@ FINAL_STATE_FLAGS: dict[str, str] = {
     "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
     "GATK_OCI_DIGEST": "INCOMPLETE",
     "BWA_MEM2_OCI_DIGEST": "NOT_PINNED",
-    "SAMTOOLS_OCI_DIGEST": "SECONDARY_EVIDENCE_PENDING_CONFIRMATION",
+    "SAMTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "BCFTOOLS_OCI_DIGEST": "NOT_PINNED",
     "HTSLIB_OCI_DIGEST": "NOT_PINNED",
     "MODEL_SHA256": "NOT_COMPUTED",
@@ -102,7 +110,15 @@ EPISTEMIC_LEVEL_TOKENS: tuple[str, ...] = (
 
 MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "QGEN-SRQ-001",
+    "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated",
     "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002",
+    TRIO_SEQUENCE_INDEX_SHA256_HEX,
+    HG002_SEQUENCE_INDEX_SHA256_HEX,
+    "004to016corrected.md5sum",
+    "md5_orig",
+    "csv.DictReader",
+    "Thu, 06 Apr 2023 19:08:29 GMT",
+    "Thu, 06 Apr 2023 19:10:19 GMT",
     "NIST_Illumina_2x250bps/reads/",
     "GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz",
     "ALT_CONTIGS=EXCLUDED",
@@ -124,13 +140,24 @@ MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "HTSJDK 5.0.0",
     "Picard 3.5.0",
     "BWA-MEM2 2.3",
+    "bwa-mem2/bwa-mem2",
+    "Bwa-mem2-v2.3",
+    "2025-06-30T08:18:36Z",
+    "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3",
+    "bwa-mem2-2.3_x64-linux.tar.bz2",
+    "3707862",
     "OCI_IMAGE=NOT_SELECTED",
     "OCI_DIGEST=NOT_PINNED",
     "EXECUTABLE_SHA256=NOT_COMPUTED",
     "CANDIDATE_IMAGE=quay.io/biocontainers/samtools:1.25--h9dcdb79_0",
-    f"CANDIDATE_DIGEST=sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}",
-    "DIGEST_EVIDENCE=SECONDARY_DOCUMENTATION",
-    "DIRECT_REGISTRY_VERIFICATION=NOT_PERFORMED",
+    f"CANDIDATE_DIGEST=sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}",
+    "DIGEST_EVIDENCE=QUAY_REGISTRY_API_DIRECT",
+    "DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_QUAY_API",
+    "https://quay.io/api/v1/repository/biocontainers/samtools/tag/?specificTag=1.25--h9dcdb79_0",
+    "https://quay.io/v2/biocontainers/samtools/manifests/1.25--h9dcdb79_0",
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "size=50790766",
+    "Content-Length: 752",
     "BCFtools 1.25",
     "HTSlib 1.25",
     "hap.py 0.3.15",
@@ -256,6 +283,48 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
     if scope.get("expected_read_pairs") != 34 or scope.get("expected_fastq_files") != 68:
         raise ValueError("Cardinalidade paired-end deve ser 34 pares e 68 arquivos FASTQ.")
 
+    doc_idx = scope.get("documentary_index_verification")
+    if not isinstance(doc_idx, dict):
+        raise ValueError("Seção scope.documentary_index_verification ausente no manifesto JSON.")
+    if doc_idx.get("verification_date_utc") != "2026-12-31":
+        raise ValueError("Data de verificação documental multi-canal deve ser 2026-12-31.")
+    if doc_idx.get("epistemic_level") != "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL":
+        raise ValueError("Verificação documental multi-canal deve permanecer no Nível 2.")
+    if (
+        doc_idx.get("reads_directory_flat_files") != 70
+        or doc_idx.get("reads_directory_fastq_files") != 68
+    ):
+        raise ValueError("Listing de reads/ deve declarar 70 arquivos planos e 68 FASTQs.")
+    if doc_idx.get("reads_directory_auxiliary_files") != ["004to016corrected.md5sum", "md5_orig"]:
+        raise ValueError("Arquivos auxiliares de reads/ divergem da verificação multi-canal.")
+    trio_idx = doc_idx.get("trio_index", {})
+    hg002_idx = doc_idx.get("hg002_index", {})
+    if (
+        trio_idx.get("size_bytes") != 32571
+        or trio_idx.get("sha256") != TRIO_SEQUENCE_INDEX_SHA256_HEX
+        or trio_idx.get("total_pairs") != 87
+        or trio_idx.get("hg002_pairs") != 34
+        or trio_idx.get("hg003_pairs") != 18
+        or trio_idx.get("hg004_pairs") != 35
+    ):
+        raise ValueError(
+            "Metadados do sequence.index do trio divergem da verificação de 2026-12-31."
+        )
+    if (
+        hg002_idx.get("size_bytes") != 12643
+        or hg002_idx.get("sha256") != HG002_SEQUENCE_INDEX_SHA256_HEX
+        or hg002_idx.get("read_pairs") != 34
+        or hg002_idx.get("fastq_files") != 68
+        or hg002_idx.get("published_valid_md5_count") != 68
+    ):
+        raise ValueError("Metadados do sequence.index HG002 divergem da verificação de 2026-12-31.")
+    if (
+        doc_idx.get("independent_dual_parse_match") is not True
+        or doc_idx.get("trio_hg002_subset_exact_match") is not True
+        or doc_idx.get("reads_vs_index_symmetric_diff_count") != 0
+    ):
+        raise ValueError("Reconciliação multi-canal do índice HG002 deve ter 0 divergências.")
+
     ref = scope.get("reference")
     truth = scope.get("truth_set")
     if not isinstance(ref, dict) or not isinstance(truth, dict):
@@ -329,15 +398,42 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
         raise ValueError(
             "containers.gatk.oci_digest deve permanecer INCOMPLETE_IN_AVAILABLE_DOCUMENTATION."
         )
-    if containers.get("bwa_mem2", {}).get("oci_digest") != "NOT_PINNED":
+    bwa_mem2 = containers.get("bwa_mem2", {})
+    if bwa_mem2.get("oci_digest") != "NOT_PINNED":
         raise ValueError("containers.bwa_mem2.oci_digest deve permanecer NOT_PINNED.")
-    if containers.get("bwa_mem2", {}).get("executable_sha256") != "NOT_COMPUTED":
+    if bwa_mem2.get("executable_sha256") != "NOT_COMPUTED":
         raise ValueError("containers.bwa_mem2.executable_sha256 deve permanecer NOT_COMPUTED.")
     if (
-        containers.get("samtools", {}).get("candidate_digest")
-        != f"sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}"
+        bwa_mem2.get("release_tag") != "v2.3"
+        or bwa_mem2.get("release_name") != "Bwa-mem2-v2.3"
+        or bwa_mem2.get("release_published_utc") != "2025-06-30T08:18:36Z"
+        or bwa_mem2.get("release_asset") != "bwa-mem2-2.3_x64-linux.tar.bz2"
+        or bwa_mem2.get("release_asset_size_bytes") != 3707862
     ):
-        raise ValueError("Digest candidato secundário de SAMtools 1.25 divergente no manifesto.")
+        raise ValueError("Metadados documentais de release bwa-mem2/bwa-mem2 v2.3 divergentes.")
+    samtools = containers.get("samtools", {})
+    if samtools.get("candidate_digest") != f"sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}":
+        raise ValueError("Digest OCI de SAMtools 1.25 divergente no manifesto.")
+    if (
+        samtools.get("registry_source") != "QUAY_IO"
+        or samtools.get("digest_evidence") != "QUAY_REGISTRY_API_DIRECT"
+        or samtools.get("direct_registry_verification") != "VERIFIED_VIA_QUAY_API"
+        or samtools.get("quay_api_v1_size_bytes") != 50790766
+        or samtools.get("quay_api_v1_is_manifest_list") is not False
+        or samtools.get("oci_manifest_media_type")
+        != "application/vnd.docker.distribution.manifest.v2+json"
+        or samtools.get("oci_manifest_content_length") != 752
+    ):
+        raise ValueError(
+            "Metadados de verificação via API direta do Quay para SAMtools 1.25 divergentes."
+        )
+    if (
+        samtools.get("local_pull") != "NOT_PERFORMED"
+        or samtools.get("local_digest_verification") != "NOT_PERFORMED"
+    ):
+        raise ValueError(
+            "SAMtools 1.25 deve manter local_pull e local_digest_verification como NOT_PERFORMED."
+        )
     for unpinned_tool in ("bcftools", "htslib", "happy"):
         if containers.get(unpinned_tool, {}).get("oci_digest") != "NOT_PINNED":
             raise ValueError(f"containers.{unpinned_tool}.oci_digest deve permanecer NOT_PINNED.")
@@ -482,6 +578,8 @@ def test_contract_document_exists_and_passes_full_fail_closed_validation() -> No
     content = _load_contract_text()
     manifest = validate_contract_document(content)
     assert manifest["manifest_name"] == "qgen_hg002_dataset_lock.json"
+    assert len(ALLOWED_SHA256_HEX) == 4
+    assert len(ALLOWED_MD5_HEX) == 1
     assert len(FINAL_STATE_FLAGS) == 38
     assert len(EPISTEMIC_LEVEL_TOKENS) == 4
     assert len(EXPECTED_INVARIANT_IDS) == 10
@@ -507,6 +605,8 @@ def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
         ("EXECUTION", "AUTHORIZED"),
         ("DATASET_LOCK", "ESTABLISHED"),
         ("HOMOLOGATION", "ESTABLISHED"),
+        ("FASTQ_INVENTORY", "COMPLETE_LOCAL"),
+        ("SAMTOOLS_OCI_DIGEST", "LOCAL_VERIFIED"),
         ("BWA_MEM2_OCI_DIGEST", "PINNED"),
         ("GATK_OCI_DIGEST", "PINNED"),
         ("CPU_GPU_ALLOCATION", "ALLOCATED"),
@@ -704,6 +804,9 @@ def test_embedded_dataset_lock_manifest_passes_draft_2020_12_schema() -> None:
         (),
         ("final_state_flags",),
         ("scope",),
+        ("scope", "documentary_index_verification"),
+        ("scope", "documentary_index_verification", "trio_index"),
+        ("scope", "documentary_index_verification", "hg002_index"),
         ("scope", "reference"),
         ("scope", "truth_set"),
         ("scope", "isolated_alternate_track"),
@@ -713,6 +816,7 @@ def test_embedded_dataset_lock_manifest_passes_draft_2020_12_schema() -> None:
         ("compatibility", "pipelines", "PIPELINE_B"),
         ("containers",),
         ("containers", "deepvariant"),
+        ("containers", "bwa_mem2"),
         ("containers", "samtools"),
         ("artifacts",),
         ("artifacts", "DL-001"),
@@ -747,6 +851,10 @@ def test_dataset_lock_schema_rejects_additional_properties_everywhere(
         (("final_state_flags", "EXECUTION"), "AUTHORIZED"),
         (("final_state_flags", "FREEZE"), "AUTHORIZED"),
         (("final_state_flags", "HOMOLOGATION"), "ESTABLISHED"),
+        (("final_state_flags", "FASTQ_INVENTORY"), "COMPLETE_LOCAL"),
+        (("final_state_flags", "SAMTOOLS_OCI_DIGEST"), "LOCAL_VERIFIED"),
+        (("scope", "documentary_index_verification", "reads_vs_index_symmetric_diff_count"), 1),
+        (("scope", "documentary_index_verification", "hg002_index", "sha256"), "7" * 64),
         (("scope", "reference", "assembly"), "T2T_HG002_V1.1"),
         (("scope", "reference", "local_sha256"), "a" * 64),
         (("scope", "truth_set", "version"), "GIAB_V5.0Q"),
@@ -756,6 +864,8 @@ def test_dataset_lock_schema_rejects_additional_properties_everywhere(
         (("containers", "deepvariant", "oci_manifest_digest"), f"sha256:{'1' * 64}"),
         (("containers", "deepvariant", "model_sha256"), "2" * 64),
         (("containers", "samtools", "candidate_digest"), f"sha256:{'3' * 64}"),
+        (("containers", "samtools", "local_pull"), "PERFORMED"),
+        (("containers", "samtools", "local_digest_verification"), "VERIFIED"),
         (("containers", "gatk", "oci_digest"), f"sha256:{'4' * 64}"),
         (("artifacts", "DL-004", "sha256"), "5" * 64),
         (("fastq_entries_example", 0, "computed_sha256"), "6" * 64),
