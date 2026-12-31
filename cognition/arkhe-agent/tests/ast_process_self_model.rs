@@ -648,3 +648,157 @@ fn test_ast_dissociation_fail_closed_guardrails() {
     assert!(status.attention_schema_active);
     assert!(status.process_self_model_active);
 }
+
+/// Guardrail consumidor *"Se eu deletar isto, qual teste falha?"*:
+///
+/// Garante que `AstDissociationCriteria::validate()`,
+/// `AstDissociationConfig::validate()` e
+/// `AstDissociationReport::from_paired_seed_metrics()` rejeitem em modo
+/// fail-closed (`AstDissociationError::InvalidConfig`) qualquer limiar `f64`
+/// não finito (`NaN`, `±Inf`) ou fora de domínio em todos os 5 campos
+/// (`max_p_value`, `min_first_order_completion`, `max_first_order_drift`,
+/// `min_correlation_drop`, `min_calibration_drop`), bloqueando bypasses
+/// fail-open por comparações IEEE-754.
+#[test]
+fn ast_dissociation_rejects_non_finite_and_out_of_range_criteria() {
+    let base_config = AstDissociationConfig::canonical();
+    assert!(base_config.criteria.validate().is_ok());
+    assert!(base_config.validate().is_ok());
+
+    // Coleta métricas pareadas reais de 20 seeds (mínimo obrigatório) para
+    // exercitar diretamente `AstDissociationReport::from_paired_seed_metrics`.
+    let mut coupled_metrics = Vec::with_capacity(MIN_BASELINE_SEEDS);
+    let mut lesioned_metrics = Vec::with_capacity(MIN_BASELINE_SEEDS);
+    for seed_idx in 0..MIN_BASELINE_SEEDS {
+        let seed = base_config.initial_seed.wrapping_add(seed_idx as u64);
+        let mut g_c = MetacognitiveGate::default();
+        let mut g_l = MetacognitiveGate::default();
+        coupled_metrics.push(
+            run_episode(
+                seed,
+                base_config.steps_per_seed,
+                EpisodeIntervention::Coupled,
+                &mut g_c,
+            )
+            .expect("episódio acoplado deve concluir"),
+        );
+        lesioned_metrics.push(
+            run_episode(
+                seed,
+                base_config.steps_per_seed,
+                EpisodeIntervention::LesionAttentionSchema,
+                &mut g_l,
+            )
+            .expect("episódio lesionado deve concluir"),
+        );
+    }
+
+    let assert_rejected = |label: &str, bad_criteria: AstDissociationCriteria| {
+        assert!(
+            matches!(
+                bad_criteria.validate(),
+                Err(AstDissociationError::InvalidConfig(_))
+            ),
+            "{label}: AstDissociationCriteria::validate() deve retornar InvalidConfig"
+        );
+
+        let mut cfg = base_config.clone();
+        cfg.criteria = bad_criteria.clone();
+        assert!(
+            matches!(cfg.validate(), Err(AstDissociationError::InvalidConfig(_))),
+            "{label}: AstDissociationConfig::validate() deve retornar InvalidConfig"
+        );
+
+        assert!(
+            matches!(
+                AstDissociationReport::from_paired_seed_metrics(
+                    &coupled_metrics,
+                    &lesioned_metrics,
+                    &bad_criteria,
+                ),
+                Err(AstDissociationError::InvalidConfig(_))
+            ),
+            "{label}: from_paired_seed_metrics() deve retornar InvalidConfig"
+        );
+    };
+
+    // 1. max_p_value fora de (0.0, 1.0)
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.05,
+        0.0,
+        1.0,
+        1.5,
+    ] {
+        assert_rejected(
+            &format!("max_p_value={bad}"),
+            AstDissociationCriteria {
+                max_p_value: bad,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 2. min_first_order_completion fora de [0.0, 1.0]
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+        assert_rejected(
+            &format!("min_first_order_completion={bad}"),
+            AstDissociationCriteria {
+                min_first_order_completion: bad,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 3. max_first_order_drift fora de [0.0, 1.0]
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+        assert_rejected(
+            &format!("max_first_order_drift={bad}"),
+            AstDissociationCriteria {
+                max_first_order_drift: bad,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 4. min_correlation_drop fora de (0.0, 2.0]
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 0.0, 2.01] {
+        assert_rejected(
+            &format!("min_correlation_drop={bad}"),
+            AstDissociationCriteria {
+                min_correlation_drop: bad,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 5. min_calibration_drop fora de (0.0, 1.0]
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 0.0, 1.01] {
+        assert_rejected(
+            &format!("min_calibration_drop={bad}"),
+            AstDissociationCriteria {
+                min_calibration_drop: bad,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 6. Fronteiras válidas dos domínios devem ser aceitas por validate().
+    let valid_lower_bounds = AstDissociationCriteria {
+        min_first_order_completion: 0.0,
+        max_first_order_drift: 0.0,
+        min_correlation_drop: 2.0,
+        min_calibration_drop: 1.0,
+        ..Default::default()
+    };
+    assert!(valid_lower_bounds.validate().is_ok());
+
+    let valid_upper_bounds = AstDissociationCriteria {
+        min_first_order_completion: 1.0,
+        max_first_order_drift: 1.0,
+        ..Default::default()
+    };
+    assert!(valid_upper_bounds.validate().is_ok());
+}

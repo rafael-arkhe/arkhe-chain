@@ -607,3 +607,99 @@ fn live_acal_telemetry_adapter_fails_on_lesion_noop_and_enforces_fail_closed_cal
     let confirmed_trace = calib_gate.ingest_live_broadcast_signal(&make_signal(99));
     assert_eq!(confirmed_trace.tau_label, "CONFIRMADO");
 }
+
+/// Guardrail consumidor equivalente para `NoiseThresholdBaselineReport`:
+/// garante que `BaselineCalibrationConfig::validate()`,
+/// `NoiseThresholdBaselineReport::from_paired_samples()` e
+/// `NoiseThresholdBaselineReport::from_live_paired_samples()` rejeitem em modo
+/// fail-closed (`BaselineCalibrationError::InvalidConfig`) qualquer
+/// `max_p_value` não finito ou fora do intervalo aberto `(0.0, 1.0)`.
+#[test]
+fn noise_threshold_baseline_rejects_non_finite_and_out_of_range_criteria() {
+    use arkhe_metacognition::FalsificationCriteria;
+
+    let base_config = BaselineCalibrationConfig::canonical();
+    assert!(base_config.validate().is_ok());
+
+    let mut coupled_samples = Vec::with_capacity(MIN_BASELINE_SEEDS);
+    let mut lesioned_samples = Vec::with_capacity(MIN_BASELINE_SEEDS);
+    for seed_idx in 0..MIN_BASELINE_SEEDS {
+        let (_seed, perturbed_noise, salience_bps) =
+            base_config.deterministic_perturbation(seed_idx);
+        let probe_plan = build_sample_plan(seed_idx as u8);
+        let mut coupled_gate = MetacognitiveGate::default();
+        let mut lesioned_gate = MetacognitiveGate::default();
+        let lesion = lesioned_gate.lesion_metacognition();
+        assert!(lesion.applied && !lesion.active_now);
+
+        coupled_samples.push(
+            broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut coupled_gate,
+                salience_bps,
+                perturbed_noise,
+            )
+            .expect("sonda acoplada deve emitir marcador")
+            .effective_noise,
+        );
+        lesioned_samples.push(
+            broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut lesioned_gate,
+                salience_bps,
+                perturbed_noise,
+            )
+            .expect("sonda lesionada deve emitir marcador")
+            .effective_noise,
+        );
+    }
+
+    for bad_p in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.05,
+        0.0,
+        1.0,
+        1.5,
+    ] {
+        let bad_criteria = FalsificationCriteria {
+            max_p_value: bad_p,
+            ..Default::default()
+        };
+
+        let mut cfg = base_config.clone();
+        cfg.criteria = bad_criteria.clone();
+        assert!(
+            matches!(
+                cfg.validate(),
+                Err(BaselineCalibrationError::InvalidConfig(_))
+            ),
+            "max_p_value={bad_p}: BaselineCalibrationConfig::validate() deve retornar InvalidConfig"
+        );
+
+        assert!(
+            matches!(
+                NoiseThresholdBaselineReport::from_paired_samples(
+                    &coupled_samples,
+                    &lesioned_samples,
+                    &bad_criteria,
+                ),
+                Err(BaselineCalibrationError::InvalidConfig(_))
+            ),
+            "max_p_value={bad_p}: from_paired_samples() deve retornar InvalidConfig"
+        );
+
+        assert!(
+            matches!(
+                NoiseThresholdBaselineReport::from_live_paired_samples(
+                    &coupled_samples,
+                    &lesioned_samples,
+                    &bad_criteria,
+                ),
+                Err(BaselineCalibrationError::InvalidConfig(_))
+            ),
+            "max_p_value={bad_p}: from_live_paired_samples() deve retornar InvalidConfig"
+        );
+    }
+}
