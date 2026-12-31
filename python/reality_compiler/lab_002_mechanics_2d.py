@@ -4,7 +4,7 @@ Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
 Escopo: Benchmark reproduzível ponta-a-ponta para mecânica 2D de materiais não-fixos
 comparando modelos especialista vs. unificado contra baselines cinemático e aleatório
 sobre holdout selado (`RC-M11`, `RC-I08`, `RC-I10`, `RC-I15`), com rejeição fail-closed
-de entradas 3D via `DimensionalScopeEnvelope`.
+de entradas 3D via `Mechanics2DScopeEnvelope`.
 Módulo autocontido usando exclusivamente a biblioteca padrão do Python 3.11+.
 """
 
@@ -20,16 +20,14 @@ from enum import Enum
 from typing import Any
 
 from reality_compiler.evaluation_revision import (
-    BaselineComparisonRecord,
-    DimensionalScopeEnvelope,
     EmpiricalValidityStatus,
-    HoldoutFailureRateReport,
     NegativeEvidenceLedger,
     ObservationRecord,
     RealityCompilerEvaluationError,
     ScopeBoundaryError,
     SealedHoldoutVault,
     _canonical_sha256,
+    _is_valid_sha256_hex,
     _normalize_float_for_hash,
     _solve_linear_system,
 )
@@ -39,6 +37,291 @@ RC_LAB_002_DOMAIN_ID: str = "rc-lab-002-2d-non-fixed-material-mechanics"
 DEFAULT_FAILURE_THRESHOLD: float = 0.08
 DEFAULT_VERIFICATION_FAILURE_RATE_MAX: float = 0.10
 DEFAULT_FALSIFICATION_FAILURE_RATE_MIN: float = 0.50
+
+_ALLOWED_MODEL_ROLES: frozenset[str] = frozenset(
+    {
+        "specialist",
+        "unified",
+        "kinematic_baseline",
+        "random_baseline",
+    }
+)
+_ALLOWED_BASELINE_KINDS: frozenset[str] = frozenset({"kinematic", "random"})
+
+
+@dataclass(frozen=True)
+class Mechanics2DScopeEnvelope:
+    """Envelope dimensional fail-closed para escopo de modelos físicos 2D (RC-M11 / RC-I15)."""
+
+    domain_id: str
+    allowed_dimensions: int = 2
+    coordinate_axes: tuple[str, ...] = ("x", "y")
+    material_regime: str = "non_fixed_2d_mechanics"
+    rejects_higher_dimensions: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.domain_id, str) or not self.domain_id.strip():
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: domain_id do Mechanics2DScopeEnvelope deve ser string não vazia."
+            )
+        if (
+            isinstance(self.allowed_dimensions, bool)
+            or not isinstance(self.allowed_dimensions, int)
+            or self.allowed_dimensions <= 0
+        ):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: allowed_dimensions deve ser inteiro positivo no Mechanics2DScopeEnvelope."
+            )
+        if len(self.coordinate_axes) != self.allowed_dimensions or any(
+            not isinstance(ax, str) or not ax.strip() for ax in self.coordinate_axes
+        ):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: coordinate_axes deve corresponder exatamente a allowed_dimensions."
+            )
+        if len(set(self.coordinate_axes)) != len(self.coordinate_axes):
+            raise ScopeBoundaryError(
+                "FAIL_CLOSED: coordinate_axes não pode conter eixos duplicados."
+            )
+        if not isinstance(self.material_regime, str) or not self.material_regime.strip():
+            raise ScopeBoundaryError("FAIL_CLOSED: material_regime deve ser string não vazia.")
+
+    def validate_dimensions(
+        self,
+        dimensions: int,
+        *,
+        axes: Sequence[str] | None = None,
+        context: str = "",
+    ) -> None:
+        """Valida dimensionalidade de entrada em modo fail-closed (rejeita 3D em escopo 2D)."""
+        ctx_suffix = f" ({context})" if context else ""
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
+            raise ScopeBoundaryError(
+                f"FAIL_CLOSED: dimensionalidade inválida {dimensions!r} para envelope "
+                f"'{self.domain_id}'{ctx_suffix}."
+            )
+        if dimensions != self.allowed_dimensions:
+            raise ScopeBoundaryError(
+                f"FAIL_CLOSED: escopo dimensional rejeitado (RC-I15/RC-T015){ctx_suffix}: "
+                f"recebido {dimensions}D, mas o envelope '{self.domain_id}' permite apenas "
+                f"{self.allowed_dimensions}D ({', '.join(self.coordinate_axes)})."
+            )
+        if axes is not None:
+            normalized_axes = tuple(str(ax).strip() for ax in axes)
+            if len(normalized_axes) != self.allowed_dimensions or set(normalized_axes) != set(
+                self.coordinate_axes
+            ):
+                raise ScopeBoundaryError(
+                    f"FAIL_CLOSED: eixos {normalized_axes!r} violam o envelope dimensional "
+                    f"{self.coordinate_axes!r} em '{self.domain_id}'{ctx_suffix}."
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o envelope dimensional para dicionário JSON-safe."""
+        return {
+            "domain_id": self.domain_id,
+            "allowed_dimensions": self.allowed_dimensions,
+            "coordinate_axes": list(self.coordinate_axes),
+            "material_regime": self.material_regime,
+            "rejects_higher_dimensions": self.rejects_higher_dimensions,
+        }
+
+
+@dataclass(frozen=True)
+class Mechanics2DHoldoutFailureReport:
+    """Relatório auditável de taxa de falha em holdout selado para mecânica 2D (RC-M11 / RC-I08)."""
+
+    model_id: str
+    model_family: str
+    model_role: str
+    total_samples: int
+    failed_samples: int
+    failure_rate: float
+    failure_threshold: float
+    rmse: float
+    mae: float
+    max_abs_error: float
+    holdout_commitment_sha256: str
+    audit_token_hash: str
+    status: EmpiricalValidityStatus
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_id, str) or not self.model_id.strip():
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: model_id deve ser string não vazia em Mechanics2DHoldoutFailureReport."
+            )
+        if not isinstance(self.model_family, str) or not self.model_family.strip():
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: model_family deve ser string não vazia em Mechanics2DHoldoutFailureReport."
+            )
+        if self.model_role not in _ALLOWED_MODEL_ROLES:
+            raise RealityCompilerEvaluationError(
+                f"FAIL_CLOSED: model_role inválido {self.model_role!r} em Mechanics2DHoldoutFailureReport."
+            )
+        if (
+            isinstance(self.total_samples, bool)
+            or not isinstance(self.total_samples, int)
+            or self.total_samples <= 0
+        ):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: total_samples deve ser inteiro positivo em Mechanics2DHoldoutFailureReport."
+            )
+        if (
+            isinstance(self.failed_samples, bool)
+            or not isinstance(self.failed_samples, int)
+            or self.failed_samples < 0
+            or self.failed_samples > self.total_samples
+        ):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: failed_samples deve estar em [0, total_samples]."
+            )
+        for field_name, val in (
+            ("failure_rate", self.failure_rate),
+            ("failure_threshold", self.failure_threshold),
+            ("rmse", self.rmse),
+            ("mae", self.mae),
+            ("max_abs_error", self.max_abs_error),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise RealityCompilerEvaluationError(
+                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em Mechanics2DHoldoutFailureReport."
+                )
+        if not (0.0 <= self.failure_rate <= 1.0):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: failure_rate deve estar em [0.0, 1.0]."
+            )
+        expected_rate = self.failed_samples / self.total_samples
+        if abs(self.failure_rate - expected_rate) > 1e-9:
+            raise RealityCompilerEvaluationError(
+                f"FAIL_CLOSED: failure_rate ({self.failure_rate}) inconsistente com "
+                f"failed_samples/total_samples ({expected_rate})."
+            )
+        if self.failure_threshold <= 0.0:
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: failure_threshold deve ser estritamente positivo."
+            )
+        if self.rmse < 0.0 or self.mae < 0.0 or self.max_abs_error < 0.0:
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: métricas de erro (rmse, mae, max_abs_error) devem ser >= 0."
+            )
+        if not _is_valid_sha256_hex(self.holdout_commitment_sha256):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: holdout_commitment_sha256 inválido em Mechanics2DHoldoutFailureReport."
+            )
+        if not _is_valid_sha256_hex(self.audit_token_hash):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: audit_token_hash inválido em Mechanics2DHoldoutFailureReport."
+            )
+        if not isinstance(self.status, EmpiricalValidityStatus):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: status deve ser EmpiricalValidityStatus em Mechanics2DHoldoutFailureReport."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório de taxa de falha em holdout para dicionário JSON-safe."""
+        return {
+            "model_id": self.model_id,
+            "model_family": self.model_family,
+            "model_role": self.model_role,
+            "total_samples": self.total_samples,
+            "failed_samples": self.failed_samples,
+            "failure_rate": round(float(self.failure_rate), 6),
+            "failure_threshold": round(float(self.failure_threshold), 6),
+            "rmse": round(float(self.rmse), 6),
+            "mae": round(float(self.mae), 6),
+            "max_abs_error": round(float(self.max_abs_error), 6),
+            "holdout_commitment_sha256": self.holdout_commitment_sha256,
+            "audit_token_hash": self.audit_token_hash,
+            "status": self.status.value,
+        }
+
+
+@dataclass(frozen=True)
+class Mechanics2DBaselineComparison:
+    """Registro auditável de comparação direta entre modelo candidato e baseline em 2D (RC-M11)."""
+
+    candidate_model_id: str
+    candidate_role: str
+    baseline_model_id: str
+    baseline_kind: str
+    candidate_rmse: float
+    baseline_rmse: float
+    candidate_failure_rate: float
+    baseline_failure_rate: float
+    rmse_reduction_ratio: float
+    failure_rate_delta: float
+    beats_baseline: bool
+    holdout_commitment_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.candidate_model_id, str) or not self.candidate_model_id.strip():
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: candidate_model_id deve ser string não vazia."
+            )
+        if self.candidate_role not in {"specialist", "unified"}:
+            raise RealityCompilerEvaluationError(
+                f"FAIL_CLOSED: candidate_role inválido {self.candidate_role!r} "
+                "(esperado 'specialist' ou 'unified')."
+            )
+        if not isinstance(self.baseline_model_id, str) or not self.baseline_model_id.strip():
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: baseline_model_id deve ser string não vazia."
+            )
+        if self.baseline_kind not in _ALLOWED_BASELINE_KINDS:
+            raise RealityCompilerEvaluationError(
+                f"FAIL_CLOSED: baseline_kind inválido {self.baseline_kind!r} "
+                "(esperado 'kinematic' ou 'random')."
+            )
+        for field_name, val in (
+            ("candidate_rmse", self.candidate_rmse),
+            ("baseline_rmse", self.baseline_rmse),
+            ("candidate_failure_rate", self.candidate_failure_rate),
+            ("baseline_failure_rate", self.baseline_failure_rate),
+            ("rmse_reduction_ratio", self.rmse_reduction_ratio),
+            ("failure_rate_delta", self.failure_rate_delta),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise RealityCompilerEvaluationError(
+                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em Mechanics2DBaselineComparison."
+                )
+        if self.candidate_rmse < 0.0 or self.baseline_rmse < 0.0:
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: valores de RMSE devem ser >= 0 em Mechanics2DBaselineComparison."
+            )
+        if not (0.0 <= self.candidate_failure_rate <= 1.0) or not (
+            0.0 <= self.baseline_failure_rate <= 1.0
+        ):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: taxas de falha devem estar em [0.0, 1.0]."
+            )
+        expected_beats = (
+            self.candidate_rmse < self.baseline_rmse
+            and self.candidate_failure_rate <= self.baseline_failure_rate
+        )
+        if self.beats_baseline != expected_beats:
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: beats_baseline inconsistente com métricas de RMSE e failure_rate."
+            )
+        if not _is_valid_sha256_hex(self.holdout_commitment_sha256):
+            raise RealityCompilerEvaluationError(
+                "FAIL_CLOSED: holdout_commitment_sha256 inválido em Mechanics2DBaselineComparison."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a comparação de baseline para dicionário JSON-safe."""
+        return {
+            "candidate_model_id": self.candidate_model_id,
+            "candidate_role": self.candidate_role,
+            "baseline_model_id": self.baseline_model_id,
+            "baseline_kind": self.baseline_kind,
+            "candidate_rmse": round(float(self.candidate_rmse), 6),
+            "baseline_rmse": round(float(self.baseline_rmse), 6),
+            "candidate_failure_rate": round(float(self.candidate_failure_rate), 6),
+            "baseline_failure_rate": round(float(self.baseline_failure_rate), 6),
+            "rmse_reduction_ratio": round(float(self.rmse_reduction_ratio), 6),
+            "failure_rate_delta": round(float(self.failure_rate_delta), 6),
+            "beats_baseline": self.beats_baseline,
+            "holdout_commitment_sha256": self.holdout_commitment_sha256,
+        }
 
 
 class MaterialRegime2D(str, Enum):
@@ -149,17 +432,17 @@ class RcLab002Report:
 
     lab_id: str
     seed: int
-    dimensional_scope_envelope: DimensionalScopeEnvelope
+    dimensional_scope_envelope: Mechanics2DScopeEnvelope
     material_regimes: tuple[MaterialRegime2D, ...]
     train_count: int
     holdout_count: int
     failure_threshold: float
     holdout_commitment_sha256: str
-    specialist_report: HoldoutFailureRateReport
-    unified_report: HoldoutFailureRateReport
-    kinematic_baseline_report: HoldoutFailureRateReport
-    random_baseline_report: HoldoutFailureRateReport
-    baseline_comparisons: tuple[BaselineComparisonRecord, ...]
+    specialist_report: Mechanics2DHoldoutFailureReport
+    unified_report: Mechanics2DHoldoutFailureReport
+    kinematic_baseline_report: Mechanics2DHoldoutFailureReport
+    random_baseline_report: Mechanics2DHoldoutFailureReport
+    baseline_comparisons: tuple[Mechanics2DBaselineComparison, ...]
     specialist_beats_unified: bool
     specialist_vs_unified_rmse_ratio: float
     specialist_vs_unified_failure_rate_delta: float
@@ -169,7 +452,7 @@ class RcLab002Report:
     report_sha256: str
 
     @property
-    def holdout_failure_rates(self) -> dict[str, HoldoutFailureRateReport]:
+    def holdout_failure_rates(self) -> dict[str, Mechanics2DHoldoutFailureReport]:
         """Mapa indexado por papel do modelo para os relatórios de taxa de falha em holdout."""
         return {
             "specialist": self.specialist_report,
@@ -211,9 +494,9 @@ class RcLab002Report:
         }
 
 
-def default_2d_scope_envelope() -> DimensionalScopeEnvelope:
+def default_2d_scope_envelope() -> Mechanics2DScopeEnvelope:
     """Retorna o envelope dimensional canônico 2D do RC-LAB-002."""
-    return DimensionalScopeEnvelope(
+    return Mechanics2DScopeEnvelope(
         domain_id=RC_LAB_002_DOMAIN_ID,
         allowed_dimensions=2,
         coordinate_axes=("x", "y"),
@@ -441,7 +724,7 @@ def _evaluate_model_on_sealed_holdout(
     failure_threshold: float,
     ledger: NegativeEvidenceLedger,
     theory_version: int,
-) -> HoldoutFailureRateReport:
+) -> Mechanics2DHoldoutFailureReport:
     """Avalia um modelo 2D sobre o holdout selado com abertura auditada e taxa de falha."""
     records, receipt = vault.open_for_evaluation(audit_token)
     if len(records) != len(holdout_samples):
@@ -491,7 +774,7 @@ def _evaluate_model_on_sealed_holdout(
     else:
         status = EmpiricalValidityStatus.UNDERDETERMINED
 
-    return HoldoutFailureRateReport(
+    return Mechanics2DHoldoutFailureReport(
         model_id=model_id,
         model_family=model_family,
         model_role=model_role,
@@ -509,12 +792,12 @@ def _evaluate_model_on_sealed_holdout(
 
 
 def _compare_candidate_to_baseline(
-    candidate: HoldoutFailureRateReport,
-    baseline: HoldoutFailureRateReport,
+    candidate: Mechanics2DHoldoutFailureReport,
+    baseline: Mechanics2DHoldoutFailureReport,
     *,
     baseline_kind: str,
-) -> BaselineComparisonRecord:
-    """Constrói BaselineComparisonRecord auditável entre modelo candidato e baseline."""
+) -> Mechanics2DBaselineComparison:
+    """Constrói Mechanics2DBaselineComparison auditável entre modelo candidato e baseline."""
     rmse_reduction_ratio = (
         (baseline.rmse - candidate.rmse) / baseline.rmse if baseline.rmse > 0.0 else 0.0
     )
@@ -522,7 +805,7 @@ def _compare_candidate_to_baseline(
     beats_baseline = (
         candidate.rmse < baseline.rmse and candidate.failure_rate <= baseline.failure_rate
     )
-    return BaselineComparisonRecord(
+    return Mechanics2DBaselineComparison(
         candidate_model_id=candidate.model_id,
         candidate_role=candidate.model_role,
         baseline_model_id=baseline.model_id,
@@ -538,7 +821,7 @@ def _compare_candidate_to_baseline(
     )
 
 
-def _run_3d_rejection_probe(envelope: DimensionalScopeEnvelope) -> Rejection3DProbeResult:
+def _run_3d_rejection_probe(envelope: Mechanics2DScopeEnvelope) -> Rejection3DProbeResult:
     """Executa probe negativo comprovando rejeição fail-closed de entradas 3D."""
     try:
         envelope.validate_dimensions(3, axes=("x", "y", "z"), context="RC-LAB-002:probe_3d")
@@ -551,7 +834,7 @@ def _run_3d_rejection_probe(envelope: DimensionalScopeEnvelope) -> Rejection3DPr
             error_message=str(exc),
         )
     raise ScopeBoundaryError(
-        "FAIL_CLOSED: probe negativo 3D não foi rejeitado pelo DimensionalScopeEnvelope."
+        "FAIL_CLOSED: probe negativo 3D não foi rejeitado pelo Mechanics2DScopeEnvelope."
     )
 
 
@@ -747,10 +1030,10 @@ __all__ = [
     "DEFAULT_FAILURE_THRESHOLD",
     "RC_LAB_002_DOMAIN_ID",
     "RC_LAB_002_ID",
-    "BaselineComparisonRecord",
-    "DimensionalScopeEnvelope",
-    "HoldoutFailureRateReport",
     "MaterialRegime2D",
+    "Mechanics2DBaselineComparison",
+    "Mechanics2DHoldoutFailureReport",
+    "Mechanics2DScopeEnvelope",
     "MechanicsSample2D",
     "RcLab002Report",
     "Rejection3DProbeResult",
