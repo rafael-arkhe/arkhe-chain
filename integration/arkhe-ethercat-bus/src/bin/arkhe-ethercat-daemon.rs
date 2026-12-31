@@ -2,7 +2,9 @@
 //! (`EtherCatMaster<EtherCrabRedundantRing>`, 18 DOF superior + 15 DOF inferior) em thread RT
 //! de 1 kHz com `clock_nanosleep`, `SCHED_FIFO` fail-closed e supervisão `SafetyMcuEtherCatBridge`.
 
-use arkhe_ethercat_bus::daemon::{DaemonConfig, EtherCatDaemonHandle};
+use arkhe_ethercat_bus::daemon::{
+    DaemonConfig, EtherCatDaemonHandle, DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS, DEFAULT_MAX_IPC_CLIENTS,
+};
 use arkhe_ethercat_bus::ipc::DEFAULT_SOCKET_PATH;
 use arkhe_ethercat_bus::{DEFAULT_PDU_TIMEOUT_US, NOMINAL_CYCLE_PERIOD_US};
 use clap::Parser;
@@ -57,6 +59,14 @@ struct Cli {
     /// Timeout explícito de troca PDU por porta em microssegundos (padrão: 400 µs).
     #[arg(long, default_value_t = DEFAULT_PDU_TIMEOUT_US)]
     pdu_timeout_us: u64,
+
+    /// Limite máximo de clientes IPC simultâneos aceitos pelo servidor UDS (padrão: 64).
+    #[arg(long)]
+    max_ipc_clients: Option<usize>,
+
+    /// Timeout de ociosidade por conexão IPC em milissegundos (padrão: 5000 ms).
+    #[arg(long)]
+    ipc_client_idle_timeout_ms: Option<u64>,
 
     /// Opt-in explícito para executar com `InMemoryRedundantRing` (somente com feature `sim-test-only`).
     #[cfg(feature = "sim-test-only")]
@@ -144,6 +154,22 @@ fn main() {
                 .and_then(|v| v.parse::<u64>().ok())
         })
         .unwrap_or(2_000);
+    let max_ipc_clients = cli
+        .max_ipc_clients
+        .or_else(|| {
+            std::env::var("ARKHE_ETHERCAT_MAX_IPC_CLIENTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+        .unwrap_or(DEFAULT_MAX_IPC_CLIENTS);
+    let ipc_client_idle_timeout_ms = cli
+        .ipc_client_idle_timeout_ms
+        .or_else(|| {
+            std::env::var("ARKHE_ETHERCAT_IPC_CLIENT_IDLE_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS);
 
     #[cfg(feature = "sim-test-only")]
     let simulate = cli.simulate;
@@ -161,6 +187,8 @@ fn main() {
             .max(arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS),
         cycle_period_us: cli.cycle_period_us,
         pdu_timeout_us: cli.pdu_timeout_us,
+        max_ipc_clients,
+        ipc_client_idle_timeout_ms,
         simulate,
         upper_primary_interface,
         upper_secondary_interface,

@@ -38,8 +38,9 @@ pub use barrier::{
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use daemon::{
-    DaemonConfig, DaemonError, EtherCatDaemonHandle, IPC_COMMAND_POOL_SLOTS,
-    MAX_CONTROL_SLOTS_PER_TICK, MAX_STEP_ACTIONS_PER_TICK,
+    DaemonConfig, DaemonError, EtherCatDaemonHandle, DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS,
+    DEFAULT_MAX_IPC_CLIENTS, IPC_COMMAND_POOL_SLOTS, MAX_CONTROL_SLOTS_PER_TICK,
+    MAX_STEP_ACTIONS_PER_TICK,
 };
 pub use ipc::{
     decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse,

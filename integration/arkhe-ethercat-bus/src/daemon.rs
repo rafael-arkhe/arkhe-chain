@@ -45,6 +45,10 @@ pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
 pub const MAX_STEP_ACTIONS_PER_TICK: usize = 1;
 /// Limite máximo de slots de controle consumidos por tick de 1 ms no laço RT.
 pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
+/// Limite padrão de clientes IPC simultâneos aceitos pelo servidor UDS do daemon.
+pub const DEFAULT_MAX_IPC_CLIENTS: usize = 64;
+/// Timeout padrão de ociosidade por conexão IPC em milissegundos.
+pub const DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS: u64 = 5_000;
 
 // Máquina de estados fechada de cada `CommandSlot` (todas as transições concorrentes via CAS):
 // - `SLOT_FREE -> SLOT_WRITING`: produtor reivindica slot livre (`CAS AcqRel/Relaxed`).
@@ -670,6 +674,8 @@ pub enum DaemonError {
         #[source]
         source: std::io::Error,
     },
+    #[error("configuração IPC inválida: {0}")]
+    InvalidIpcConfig(String),
 }
 
 /// Identificador canônico de transporte de hardware em anel duplo.
@@ -687,6 +693,8 @@ pub struct DaemonConfig {
     pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
+    pub max_ipc_clients: usize,
+    pub ipc_client_idle_timeout_ms: u64,
     pub simulate: bool,
     pub upper_primary_interface: String,
     pub upper_secondary_interface: String,
@@ -696,6 +704,21 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// Valida fail-closed os limites de concorrência e ociosidade do servidor IPC.
+    pub fn validate_ipc_limits(&self) -> Result<(), DaemonError> {
+        if self.max_ipc_clients == 0 {
+            return Err(DaemonError::InvalidIpcConfig(
+                "max_ipc_clients deve ser maior que zero".into(),
+            ));
+        }
+        if self.ipc_client_idle_timeout_ms == 0 {
+            return Err(DaemonError::InvalidIpcConfig(
+                "ipc_client_idle_timeout_ms deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Cria configuração padrão de produção (hardware real EtherCrab em grupos duplos 18 + 15 DOF, fail-closed).
     pub fn hardware(
         socket_path: PathBuf,
@@ -715,6 +738,8 @@ impl DaemonConfig {
             watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+            max_ipc_clients: DEFAULT_MAX_IPC_CLIENTS,
+            ipc_client_idle_timeout_ms: DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS,
             simulate: false,
             upper_primary_interface,
             upper_secondary_interface,
@@ -737,6 +762,8 @@ impl DaemonConfig {
             watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+            max_ipc_clients: DEFAULT_MAX_IPC_CLIENTS,
+            ipc_client_idle_timeout_ms: DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS,
             simulate: true,
             upper_primary_interface: String::new(),
             upper_secondary_interface: String::new(),
@@ -840,6 +867,7 @@ pub struct EtherCatDaemonHandle {
 impl EtherCatDaemonHandle {
     /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `sim-test-only`).
     pub fn spawn(config: DaemonConfig) -> Result<Self, DaemonError> {
+        config.validate_ipc_limits()?;
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
         }
@@ -890,6 +918,7 @@ impl EtherCatDaemonHandle {
         config: DaemonConfig,
         ring: InMemoryRedundantRing,
     ) -> Result<Self, DaemonError> {
+        config.validate_ipc_limits()?;
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
         }
