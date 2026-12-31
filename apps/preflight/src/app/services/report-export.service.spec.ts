@@ -8,6 +8,9 @@ import {
 } from '../models/epistemic-tau.contract';
 import {ReportExportContext, ReportExportService} from './report-export.service';
 
+const TARGET_A_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const TARGET_B_SHA256 = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
+
 describe('ReportExportService', () => {
   let service: ReportExportService;
 
@@ -189,13 +192,13 @@ describe('ReportExportService', () => {
             title: '<b>Alvo A</b>',
             artist: 'Artista A',
             year: 2026,
-            sha256: 'a'.repeat(64),
+            sha256: TARGET_A_SHA256,
           },
           target_b: {
             title: 'Alvo B',
             artist: 'Artista B',
             year: 2026,
-            sha256: 'b'.repeat(64),
+            sha256: TARGET_B_SHA256,
           },
         } as never,
         audioMetrics: {
@@ -240,13 +243,13 @@ describe('ReportExportService', () => {
         title: 'Alvo A',
         artist: 'Artista A',
         year: 2026,
-        sha256: 'a'.repeat(64),
+        sha256: TARGET_A_SHA256,
       },
       target_b: {
         title: 'Alvo B',
         artist: 'Artista B',
         year: 2026,
-        sha256: 'b'.repeat(64),
+        sha256: TARGET_B_SHA256,
       },
     } as never,
     audioMetrics: {
