@@ -413,6 +413,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
+    if arkhe_runtime::server::legacy_sync_dispatch_env_configured() {
+        return Err(std::io::Error::other(
+            "ARKHE_LEGACY_SYNC_DISPATCH foi removido definitivamente (fail-closed): opere exclusivamente em modo AsyncDaemon -> arkhe-broker-daemon",
+        )
+        .into());
+    }
     let dispatch_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
         tenant_id.clone(),
         dispatch_queue.clone(),

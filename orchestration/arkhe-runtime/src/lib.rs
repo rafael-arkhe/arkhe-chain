@@ -14,8 +14,7 @@ use arkhe_kernel::{
     classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
-    AgiPipelineReceiptBundle, KIND_COGNITIVE_PROPOSAL, KIND_FORMAL_VERDICT,
-    KIND_WORK_AUTHORIZATION,
+    AgiPipelineReceiptBundle, KIND_COGNITIVE_PROPOSAL, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
 };
 use arkhe_wormgraph::WormGraph;
 
@@ -490,9 +489,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(WorkCommitError::Rejected(reason));
             }
         };
-        let analysis_parent = intent
-            .analysis_record()
-            .unwrap_or_else(|_| record.digest());
+        let analysis_parent = intent.analysis_record().unwrap_or_else(|_| record.digest());
         let mut causal_parents = vec![analysis_parent];
         if let Some(human) = human_review {
             let h = human.attestation.digest();
