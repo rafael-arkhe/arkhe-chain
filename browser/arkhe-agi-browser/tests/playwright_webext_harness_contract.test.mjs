@@ -39,7 +39,6 @@ import {
   resolveValidatedCompatibilityStatus,
   validateChromiumMv3RuntimeEvidence,
   validateExtensionEvidence,
-  validateBrowserRunExtensionEvidence,
   validateAbAc16Evidence,
   validateAbAc17Evidence,
   issueSignedBrowserEvidenceReceipt,
@@ -810,7 +809,7 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
   // Negativo 4: inconsistência extension_loaded=false com extension_runtime_id preenchido falha fechado
   assert.throws(
     () =>
-      validateBrowserRunExtensionEvidence(
+      validateExtensionEvidence(
         "firefox",
         buildSampleBrowserRun("firefox", {
           extension_loaded: false,
@@ -1067,4 +1066,153 @@ test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash r
     receiptWithAc16Ac17.acceptance_criteria_results["AB-AC17"].verified_browsers,
     ["chromium"],
   );
+});
+
+test("AB-AC16 fail-closed rejeita downgrade ECDSA-P256-SHA256 e exige Ed25519", () => {
+  assert.equal(
+    HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+    "FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
+  );
+
+  const validAc16 = buildSampleAbAc16Evidence();
+  assert.equal(validateAbAc16Evidence(validAc16).valid, true);
+
+  for (const downgradedAlgorithm of [
+    "ECDSA-P256-SHA256",
+    "RSASSA-PKCS1-v1_5",
+    "ed25519",
+    "",
+    null,
+    undefined,
+  ]) {
+    assert.throws(
+      () =>
+        validateAbAc16Evidence({
+          ...validAc16,
+          webcrypto_algorithm: downgradedAlgorithm,
+        }),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+      `AB-AC16 deve rejeitar fail-closed webcrypto_algorithm=${JSON.stringify(downgradedAlgorithm)}`,
+    );
+  }
+
+  // Recibo contendo downgrade ECDSA-P256-SHA256 NÃO pode promover AB-AC16 para VERIFIED_IN_REAL_BROWSER
+  const downgradedReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      chromium: buildSampleBrowserRun("chromium", {
+        ab_ac16_tlv27_webcrypto: buildSampleAbAc16Evidence({
+          webcrypto_algorithm: "ECDSA-P256-SHA256",
+        }),
+      }),
+    },
+    verifiedAt: "2026-12-30T00:00:00.000Z",
+  });
+  assert.equal(
+    downgradedReceipt.acceptance_criteria_results["AB-AC16"].status,
+    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  );
+  assert.deepEqual(
+    downgradedReceipt.acceptance_criteria_results["AB-AC16"].verified_browsers,
+    [],
+  );
+});
+
+test("issueSignedBrowserEvidenceReceipt e verifySignedBrowserEvidenceReceipt rejeitam divergência entre extension_evidence e extension_runtime_id", () => {
+  const divergentChromiumRun = buildSampleBrowserRun("chromium", {
+    extension_runtime_id: "ponmlkjihgfedcbaponmlkjihgfedcba",
+  });
+
+  assert.throws(
+    () => validateExtensionEvidence("chromium", divergentChromiumRun),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  assert.throws(
+    () =>
+      issueSignedBrowserEvidenceReceipt({
+        browserRuns: { chromium: divergentChromiumRun },
+        verifiedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  const divergentFirefoxRun = buildSampleBrowserRun("firefox", {
+    extension_runtime_id: "forged-addon@evil.example",
+  });
+
+  assert.throws(
+    () =>
+      issueSignedBrowserEvidenceReceipt({
+        browserRuns: { firefox: divergentFirefoxRun },
+        verifiedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  // Recibo originalmente válido adulterado para criar divergência falha fechado na verificação
+  const validReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      firefox: buildSampleBrowserRun("firefox"),
+    },
+    verifiedAt: "2026-12-30T00:00:00.000Z",
+  });
+  const forgedDivergentReceipt = {
+    ...validReceipt,
+    browser_runs: {
+      ...validReceipt.browser_runs,
+      firefox: {
+        ...validReceipt.browser_runs.firefox,
+        extension_runtime_id: "forged-addon@evil.example",
+      },
+    },
+  };
+  assert.throws(
+    () => verifySignedBrowserEvidenceReceipt(forgedDivergentReceipt),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+});
+
+test("INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br não afirma validação antes de evidência real (CTRL-BASE-001)", async () => {
+  const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-init-note-"));
+  try {
+    const packaged = await packageWebExtArtifacts({ buildDir });
+    const swPath = path.join(
+      packaged.artifacts.chromium.dir,
+      "background",
+      "service_worker.js",
+    );
+    const swSource = readFileSync(swPath, "utf8");
+    const firefoxBlockMatch = swSource.match(
+      /const INITIAL_COMPATIBILITY_STATE = Object\.freeze\(\{[\s\S]*?firefox:\s*Object\.freeze\(\{([\s\S]*?)\}\),/,
+    );
+    assert.ok(
+      firefoxBlockMatch,
+      "INITIAL_COMPATIBILITY_STATE.firefox deve existir no service worker gerado",
+    );
+    const firefoxBlock = firefoxBlockMatch[1];
+    assert.match(firefoxBlock, /evidence_status:\s*"SUPPORTED_BY_DOCUMENTATION"/);
+    assert.match(firefoxBlock, /real_browser_verified:\s*false/);
+    assert.doesNotMatch(
+      firefoxBlock,
+      /note_pt_br:\s*\n?\s*"Validado\b/i,
+      "INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br não pode afirmar 'Validado' enquanto real_browser_verified=false",
+    );
+    assert.match(
+      firefoxBlock,
+      /SUPPORTED_BY_DOCUMENTATION/,
+      "INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br deve refletir estado inicial SUPPORTED_BY_DOCUMENTATION",
+    );
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
 });
