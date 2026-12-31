@@ -27,6 +27,7 @@ from reality_compiler.ir_contracts import (  # noqa: E402
     EpistemicLaunderingError,
 )
 from reality_compiler.presto_telemetry_contract import (  # noqa: E402
+    ARKHE_TO_RC_PHASE_ALIAS,
     CANONICAL_SDLC_PHASES,
     DORA_TO_PRESTO_METRIC_ID,
     DORA_TO_PRESTO_PHASE_MAP,
@@ -58,6 +59,7 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     get_metrics_by_phase,
     get_presto_metric_spec,
     project_dora_v1_report_readonly,
+    translate_arkhe_phase_to_rc,
     validate_presto_taxonomy_catalog,
     validate_proxy_record,
     validate_report_epistemic_claims,
@@ -537,6 +539,233 @@ def test_dora_v1_readonly_bridge_accepts_and_validates_presto_phase_mapping_bloc
     )
     with pytest.raises(PrestoSchemaValidationError):
         project_dora_v1_report_readonly(wrong_dora_phase)
+
+
+def _sample_arkhe_presto_phase_mapping() -> dict[str, Any]:
+    """Payload equivalente ao bloco `sdlc_presto_phase_mapping` emitido por `arkhe/scripts/dora_metrics.py --include-presto-mapping`."""
+    return {
+        "schema_version": PRESTO_MAPPING_SCHEMA_VERSION,
+        "taxonomy_total_metrics": 164,
+        "taxonomy_phases_count": 8,
+        "registered_proxy_adapters": ["GHALogs", "Perfherder", "SQuaD", "TravisTorrent"],
+        "active_proxy_adapters": ["GHALogs"],
+        "evidence_origin": "github_proxy",
+        "epistemic_guard": {
+            "anti_overclaim_enforced": True,
+            "production_uptime_supported": False,
+            "production_uptime_claim_status": "forbidden_proxy_only",
+            "scope_boundary": "ci_delivery_proxy_only",
+            "reality_compiler_invariants": ["RC-I01", "RC-I15"],
+            "forbids_origins_for_production_uptime": [
+                "external_proxy",
+                "fixture",
+                "github_proxy",
+                "synthetic",
+            ],
+        },
+        "phases": [
+            {
+                "phase": "requirements",
+                "catalog_metric_count": 18,
+                "mapped_dora_metrics": [],
+                "coverage_status": "unmapped_in_dora",
+                "proxy_adapter": None,
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "design",
+                "catalog_metric_count": 16,
+                "mapped_dora_metrics": [],
+                "coverage_status": "unmapped_in_dora",
+                "proxy_adapter": None,
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "implementation",
+                "catalog_metric_count": 24,
+                "mapped_dora_metrics": ["lead_time"],
+                "coverage_status": "proxy_mapped",
+                "proxy_adapter": "GHALogs",
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "build",
+                "catalog_metric_count": 22,
+                "mapped_dora_metrics": [],
+                "coverage_status": "unmapped_in_dora",
+                "proxy_adapter": None,
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "testing",
+                "catalog_metric_count": 26,
+                "mapped_dora_metrics": ["change_failure_rate"],
+                "coverage_status": "proxy_mapped",
+                "proxy_adapter": "GHALogs",
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "release",
+                "catalog_metric_count": 18,
+                "mapped_dora_metrics": [],
+                "coverage_status": "unmapped_in_dora",
+                "proxy_adapter": None,
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "deployment",
+                "catalog_metric_count": 18,
+                "mapped_dora_metrics": ["deployment_frequency"],
+                "coverage_status": "proxy_mapped",
+                "proxy_adapter": "GHALogs",
+                "production_uptime_claim_allowed": False,
+            },
+            {
+                "phase": "operations",
+                "catalog_metric_count": 22,
+                "mapped_dora_metrics": ["mttr"],
+                "coverage_status": "proxy_mapped",
+                "proxy_adapter": "GHALogs",
+                "production_uptime_claim_allowed": False,
+            },
+        ],
+        "dora_metric_bindings": [
+            {
+                "dora_metric": "lead_time",
+                "presto_phase": "implementation",
+                "proxy_adapter": "GHALogs",
+                "evidence_origin": "github_proxy",
+                "is_proxy": True,
+                "allows_production_uptime_claim": False,
+                "repositories_observed": 1,
+                "windows_observed": ["7d", "30d"],
+            },
+            {
+                "dora_metric": "change_failure_rate",
+                "presto_phase": "testing",
+                "proxy_adapter": "GHALogs",
+                "evidence_origin": "github_proxy",
+                "is_proxy": True,
+                "allows_production_uptime_claim": False,
+                "repositories_observed": 1,
+                "windows_observed": ["7d", "30d"],
+            },
+            {
+                "dora_metric": "deployment_frequency",
+                "presto_phase": "deployment",
+                "proxy_adapter": "GHALogs",
+                "evidence_origin": "github_proxy",
+                "is_proxy": True,
+                "allows_production_uptime_claim": False,
+                "repositories_observed": 1,
+                "windows_observed": ["7d", "30d"],
+            },
+            {
+                "dora_metric": "mttr",
+                "presto_phase": "operations",
+                "proxy_adapter": "GHALogs",
+                "evidence_origin": "github_proxy",
+                "is_proxy": True,
+                "allows_production_uptime_claim": False,
+                "repositories_observed": 1,
+                "windows_observed": ["7d", "30d"],
+            },
+        ],
+    }
+
+
+def test_dora_v1_readonly_bridge_translates_arkhe_presto_mapping() -> None:
+    """Ponte somente leitura aceita `sdlc_presto_phase_mapping` do `arkhe`, traduz via `ARKHE_TO_RC_PHASE_ALIAS` e falha fechado em violações."""
+    assert len(ARKHE_TO_RC_PHASE_ALIAS) == EXPECTED_SDLC_PHASE_COUNT == 8
+    assert translate_arkhe_phase_to_rc("requirements") is SdlcPhase.PLANNING
+    assert translate_arkhe_phase_to_rc("build") is SdlcPhase.BUILD_CI
+    assert translate_arkhe_phase_to_rc("testing") is SdlcPhase.TESTING_QA
+    assert translate_arkhe_phase_to_rc("release") is SdlcPhase.RELEASE_DEPLOYMENT
+    assert translate_arkhe_phase_to_rc("deployment") is SdlcPhase.RELEASE_DEPLOYMENT
+    assert translate_arkhe_phase_to_rc("operations") is SdlcPhase.OPERATIONS_MAINTENANCE
+
+    with pytest.raises(PrestoSchemaValidationError):
+        translate_arkhe_phase_to_rc("fase_inexistente")
+
+    # 1) Retrocompatibilidade: sem o bloco opcional, translated_presto_mapping é None
+    legacy_projection = project_dora_v1_report_readonly(_sample_dora_v1_report())
+    assert legacy_projection.translated_presto_mapping is None
+    assert legacy_projection.presto_phase_mapping_validated is False
+
+    # 2) Payload com --include-presto-mapping é aceito e traduzido sem mutação
+    payload = _sample_dora_v1_report()
+    payload["sdlc_presto_phase_mapping"] = _sample_arkhe_presto_phase_mapping()
+    snapshot_before = copy.deepcopy(payload)
+
+    projection = project_dora_v1_report_readonly(payload)
+    assert payload == snapshot_before
+    assert projection.presto_phase_mapping_validated is True
+    assert len(projection.projected_metrics) == 4
+    translated = projection.translated_presto_mapping
+    assert translated is not None
+    assert translated.schema_version == PRESTO_MAPPING_SCHEMA_VERSION
+    assert translated.taxonomy_total_metrics == 164
+    assert translated.taxonomy_phases_count == 8
+    assert translated.evidence_origin == "github_proxy"
+    assert translated.active_proxy_adapters == ("GHALogs",)
+    assert len(translated.phases) == 8
+    assert sum(p.catalog_metric_count for p in translated.phases) == 164
+
+    translated_by_arkhe = {p.arkhe_phase: p.rc_phase for p in translated.phases}
+    assert translated_by_arkhe == dict(ARKHE_TO_RC_PHASE_ALIAS)
+    assert dict(translated.dora_metric_rc_phases) == {
+        "lead_time": SdlcPhase.IMPLEMENTATION,
+        "change_failure_rate": SdlcPhase.TESTING_QA,
+        "deployment_frequency": SdlcPhase.RELEASE_DEPLOYMENT,
+        "mttr": SdlcPhase.OPERATIONS_MAINTENANCE,
+    }
+
+    # 3) Falha fechada de schema: fase desconhecida ou chave extra em sdlc_presto_phase_mapping
+    bad_phase = copy.deepcopy(payload)
+    bad_phase["sdlc_presto_phase_mapping"]["phases"][0]["phase"] = "unknown_phase"
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(bad_phase)
+
+    bad_extra = copy.deepcopy(payload)
+    bad_extra["sdlc_presto_phase_mapping"]["unexpected_field"] = True
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(bad_extra)
+
+    # 4) Falha fechada anti-overclaim: promoção a uptime em produção ou lavagem de origem
+    overclaim_guard = copy.deepcopy(payload)
+    overclaim_guard["sdlc_presto_phase_mapping"]["epistemic_guard"][
+        "production_uptime_supported"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_guard)
+
+    overclaim_status = copy.deepcopy(payload)
+    overclaim_status["sdlc_presto_phase_mapping"]["epistemic_guard"][
+        "production_uptime_claim_status"
+    ] = "production_uptime_claimed"
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_status)
+
+    overclaim_phase = copy.deepcopy(payload)
+    overclaim_phase["sdlc_presto_phase_mapping"]["phases"][-1][
+        "production_uptime_claim_allowed"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_phase)
+
+    overclaim_binding = copy.deepcopy(payload)
+    overclaim_binding["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0][
+        "allows_production_uptime_claim"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_binding)
+
+    launder_origin = copy.deepcopy(payload)
+    launder_origin["sdlc_presto_phase_mapping"]["evidence_origin"] = "production_telemetry"
+    for binding in launder_origin["sdlc_presto_phase_mapping"]["dora_metric_bindings"]:
+        binding["evidence_origin"] = "production_telemetry"
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(launder_origin)
 
 
 # ---------------------------------------------------------------------------
