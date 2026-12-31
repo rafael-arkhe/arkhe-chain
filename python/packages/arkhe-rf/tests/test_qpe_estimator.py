@@ -292,3 +292,31 @@ def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
 
     with pytest.raises(ValueError, match="authority_eligible"):
         assert_non_authority_envelope({**noisy_env, "authority_eligible": True})
+
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
+    """Teste consumidor fail-closed: density_perturb > 0 promove o envelope canônico para local_aer_noisy."""
+    from arkhe_rf.quantum_envelope import validate_quantum_execution_envelope
+
+    res = run_qpe_with_plasma_noise(
+        unitary_phase=0.25,
+        n_est=3,
+        shots=256,
+        density_perturb=0.1,
+        seed=42,
+        simulation_mode="ideal_statevector",
+    )
+
+    assert "execution_envelope" not in res
+    env = validate_quantum_execution_envelope(res["quantum_execution_envelope"])
+    assert env["execution_regime"] == "local_aer_noisy"
+    assert env["provider"] == "qiskit_aer_simulator"
+    assert env["noise_model_applied"] is True
+    assert env["authority_eligible"] is False
+    assert isinstance(env["calibration_timestamp"], str) and len(env["calibration_timestamp"]) > 0
+    assert env["payload"]["plasma_noise"] is True
+    assert env["payload"]["density_perturb"] == pytest.approx(0.1)
+    assert env["payload"]["phi_estimated"] == pytest.approx(res["phi_estimated"])
+    assert res["execution_regime"] == "local_aer_noisy"
+    assert res["authority_eligible"] is False

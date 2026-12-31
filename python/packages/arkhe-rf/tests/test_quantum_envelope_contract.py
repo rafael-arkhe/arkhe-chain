@@ -309,3 +309,49 @@ def test_qiskit_and_aer_adapters_emit_validated_envelopes() -> None:
     assert noisy_env["execution_regime"] == "local_aer_noisy"
     assert noisy_env["noise_model_applied"] is True
     assert noisy_env["authority_eligible"] is False
+
+
+def test_python_validator_enforces_plasma_noise_metadata_fail_closed() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        build_quantum_execution_envelope,
+        validate_quantum_execution_envelope,
+    )
+
+    circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[1] q; h q[0];").hexdigest()
+    noisy_plasma = build_quantum_execution_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        backend_name="statevector_sampler",
+        sdk_version="qiskit==2.0.0",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=256,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+        noise_model_applied=True,
+        authority_eligible=False,
+        plasma_noise=True,
+        density_perturb=0.1,
+        payload={"phi_estimated": 0.2506},
+    )
+    validate_quantum_execution_envelope(noisy_plasma)
+    assert noisy_plasma["payload"]["plasma_noise"] is True
+    assert noisy_plasma["payload"]["density_perturb"] == pytest.approx(0.1)
+
+    with pytest.raises(QuantumEnvelopeError, match="local_aer_noisy"):
+        build_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_sampler",
+            sdk_version="qiskit==2.0.0",
+            circuit_ir_format="openqasm3",
+            circuit_hash=circuit_hash,
+            seed=42,
+            shots=256,
+            calibration_timestamp=None,
+            noise_model_applied=False,
+            authority_eligible=False,
+            plasma_noise=True,
+            density_perturb=0.1,
+        )
