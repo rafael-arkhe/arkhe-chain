@@ -20,6 +20,7 @@ Cobre:
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -709,6 +710,268 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
         )
         self.assertTrue(
             all(inv["verification_mode"] == "REAL_PIPELINE" for inv in report["invariants"])
+        )
+
+    def test_hex40_and_iso_utc_regex_reject_trailing_newline_fail_closed(self) -> None:
+        valid_sha = "a" * 40
+        self.assertIsNotNone(att.HEX40_RE.match(valid_sha))
+        self.assertIsNone(att.HEX40_RE.match(f"{valid_sha}\n"))
+        self.assertIsNone(att.HEX40_RE.match(f"\n{valid_sha}"))
+
+        valid_ts = "2026-12-13T16:00:00Z"
+        self.assertIsNotNone(att.ISO_UTC_RE.match(valid_ts))
+        self.assertIsNone(att.ISO_UTC_RE.match(f"{valid_ts}\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fx = _build_oidc_ledger_fixture(tmp_dir, arkhe_chain_sha=valid_sha)
+            policy, policy_errors = att.load_oidc_policy(tmp_dir / "oidc_policy.json")
+            self.assertEqual(policy_errors, [])
+            pred = _decode_bundle_predicate(tmp_dir / "aae_conformance_report.sigstore.json")
+            bundle_with_newline_sha = att.build_sigstore_bundle_for_testing(
+                pred,
+                ca_key=fx["ca_key"],
+                ca_cert=fx["ca_cert"],
+                repository="rafael-arkhe/arkhe-chain",
+                commit_sha=f"{valid_sha}\n",
+                workflow_uri=_workflow_uri_for("rafael-arkhe/arkhe-chain"),
+                integrated_time_utc=valid_ts,
+            )
+            _, _, verify_errors = att.verify_sigstore_conformance_bundle(
+                bundle_with_newline_sha,
+                policy,
+                expected_repository="rafael-arkhe/arkhe-chain",
+                expected_component="AuthorizedActionExecutor",
+                now_utc=att.parse_utc_iso("2026-12-13T16:05:00Z"),
+            )
+            self.assertTrue(
+                any("source_repository_digest" in err for err in verify_errors),
+                verify_errors,
+            )
+
+    def test_load_oidc_policy_rejects_duplicate_keys_nfc_collisions_and_non_finite_json(
+        self,
+    ) -> None:
+        base_policy = (REPO_ROOT / "audits" / "humanoid" / "oidc_policy.json").read_text(
+            encoding="utf-8"
+        )
+        # Garante que a política canônica do repositório continua válida em modo estrito.
+        self.assertIsInstance(att.loads_strict_json(base_policy), dict)
+
+        malicious_cases = [
+            (
+                "duplicate_top_level_key",
+                '{"schema_version":"humanoid-oidc-policy/v1","schema_version":"humanoid-oidc-policy/v1","policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "chave JSON duplicada",
+            ),
+            (
+                "nfc_key_collision",
+                '{"schema_version":"humanoid-oidc-policy/v1","e\\u0301":1,"\\u00e9":2,"policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "normalização NFC",
+            ),
+            (
+                "nan_constant",
+                '{"schema_version":"humanoid-oidc-policy/v1","max_skew":NaN,"policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "não-finita",
+            ),
+            (
+                "infinity_constant",
+                '{"schema_version":"humanoid-oidc-policy/v1","max_skew":Infinity,"policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "não-finita",
+            ),
+            (
+                "float_overflow",
+                '{"schema_version":"humanoid-oidc-policy/v1","max_skew":1e309,"policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "overflow IEEE-754",
+            ),
+            (
+                "unpaired_surrogate",
+                '{"schema_version":"humanoid-oidc-policy/v1","description":"\\uD800","policies":{"rafael-arkhe/arkhe-chain":{}}}',
+                "surrogate/UTF-8 inválido",
+            ),
+        ]
+        for label, raw_json, expected_substr in malicious_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                policy_path = Path(tmp) / "oidc_policy.json"
+                policy_path.write_text(raw_json, encoding="utf-8")
+                loaded, errors = att.load_oidc_policy(policy_path)
+                self.assertEqual(loaded, {})
+                self.assertTrue(
+                    any(expected_substr in err for err in errors),
+                    f"{label}: erros={errors}",
+                )
+
+    def test_verify_sigstore_bundle_rejects_duplicate_keys_and_non_finite_in_signed_dsse_payload(
+        self,
+    ) -> None:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fx = _build_oidc_ledger_fixture(tmp_dir)
+            policy, policy_errors = att.load_oidc_policy(tmp_dir / "oidc_policy.json")
+            self.assertEqual(policy_errors, [])
+            base_bundle = json.loads(
+                (tmp_dir / "aae_conformance_report.sigstore.json").read_text(encoding="utf-8")
+            )
+            base_statement_raw = base64.b64decode(base_bundle["dsseEnvelope"]["payload"]).decode(
+                "utf-8"
+            )
+
+            cases = [
+                (
+                    "duplicate_key_in_dsse_statement",
+                    base_statement_raw[:-1] + ',"_type":"https://in-toto.io/Statement/v1"}',
+                    "chave JSON duplicada",
+                ),
+                (
+                    "nan_in_dsse_statement",
+                    base_statement_raw[:-1] + ',"score":NaN}',
+                    "não-finita",
+                ),
+                (
+                    "float_overflow_in_dsse_statement",
+                    base_statement_raw[:-1] + ',"score":1e309}',
+                    "overflow IEEE-754",
+                ),
+            ]
+            for label, mutated_statement_json, expected_substr in cases:
+                with self.subTest(case=label):
+                    # Assina criptograficamente o payload DSSE malformado com um certificado
+                    # Fulcio válido emitido pela CA de teste, provando que o bloqueio ocorre
+                    # no parser JSON estrito do payload DSSE (e não por assinatura inválida).
+                    pred = _decode_bundle_predicate(
+                        tmp_dir / "aae_conformance_report.sigstore.json"
+                    )
+                    leaf_key = ec.generate_private_key(ec.SECP256R1())
+                    from cryptography import x509
+
+                    integrated_dt = att.parse_utc_iso("2026-12-13T16:00:00Z")
+                    leaf_cert = (
+                        x509.CertificateBuilder()
+                        .subject_name(x509.Name([]))
+                        .issuer_name(fx["ca_cert"].subject)
+                        .public_key(leaf_key.public_key())
+                        .serial_number(x509.random_serial_number())
+                        .not_valid_before(integrated_dt - timedelta(minutes=5))
+                        .not_valid_after(integrated_dt + timedelta(minutes=10))
+                        .add_extension(
+                            x509.SubjectAlternativeName(
+                                [
+                                    x509.UniformResourceIdentifier(
+                                        _workflow_uri_for("rafael-arkhe/arkhe-chain")
+                                    )
+                                ]
+                            ),
+                            critical=True,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_ISSUER_V2,
+                                att._encode_der_utf8_string(att.DEFAULT_OIDC_ISSUER),
+                            ),
+                            critical=False,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_BUILD_SIGNER_URI,
+                                att._encode_der_utf8_string(
+                                    _workflow_uri_for("rafael-arkhe/arkhe-chain")
+                                ),
+                            ),
+                            critical=False,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_RUNNER_ENVIRONMENT,
+                                att._encode_der_utf8_string("github-hosted"),
+                            ),
+                            critical=False,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_SOURCE_REPOSITORY_URI,
+                                att._encode_der_utf8_string(
+                                    "https://github.com/rafael-arkhe/arkhe-chain"
+                                ),
+                            ),
+                            critical=False,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_SOURCE_REPOSITORY_DIGEST,
+                                att._encode_der_utf8_string(pred["target"]["commit_sha"]),
+                            ),
+                            critical=False,
+                        )
+                        .add_extension(
+                            x509.UnrecognizedExtension(
+                                att.OID_FULCIO_SOURCE_REPOSITORY_REF,
+                                att._encode_der_utf8_string("refs/heads/main"),
+                            ),
+                            critical=False,
+                        )
+                        .sign(fx["ca_key"], hashes.SHA256())
+                    )
+                    payload_bytes = mutated_statement_json.encode("utf-8")
+                    pae = att.dsse_pae(att.DSSE_IN_TOTO_PAYLOAD_TYPE, payload_bytes)
+                    sig_bytes = leaf_key.sign(pae, ec.ECDSA(hashes.SHA256()))
+
+                    signed_malicious_bundle = json.loads(json.dumps(base_bundle))
+                    signed_malicious_bundle["verificationMaterial"]["certificate"]["rawBytes"] = (
+                        base64.b64encode(leaf_cert.public_bytes(serialization.Encoding.DER)).decode(
+                            "ascii"
+                        )
+                    )
+                    signed_malicious_bundle["dsseEnvelope"]["payload"] = base64.b64encode(
+                        payload_bytes
+                    ).decode("ascii")
+                    signed_malicious_bundle["dsseEnvelope"]["signatures"][0]["sig"] = (
+                        base64.b64encode(sig_bytes).decode("ascii")
+                    )
+
+                    parsed_pred, _, verify_errors = att.verify_sigstore_conformance_bundle(
+                        signed_malicious_bundle,
+                        policy,
+                        expected_repository="rafael-arkhe/arkhe-chain",
+                        expected_component="AuthorizedActionExecutor",
+                        now_utc=att.parse_utc_iso("2026-12-13T16:05:00Z"),
+                    )
+                    self.assertIsNone(parsed_pred)
+                    self.assertTrue(
+                        any(expected_substr in err for err in verify_errors),
+                        f"{label}: verify_errors={verify_errors}",
+                    )
+                    self.assertFalse(
+                        any("Assinatura DSSE Sigstore INVÁLIDA" in err for err in verify_errors),
+                        f"{label}: assinatura deveria ser válida para exercitar o parser estrito: {verify_errors}",
+                    )
+
+    def test_conformance_attestation_uses_only_strict_json_loads(self) -> None:
+        source_path = REPO_ROOT / "scripts" / "conformance_attestation.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        json_load_calls: list[ast.Call] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "json"
+                and func.attr in {"loads", "load"}
+            ):
+                json_load_calls.append(node)
+        self.assertEqual(
+            len(json_load_calls),
+            1,
+            "Esperada exatamente 1 chamada canônica json.loads em scripts/conformance_attestation.py",
+        )
+        kw_names = {kw.arg for kw in json_load_calls[0].keywords if kw.arg is not None}
+        self.assertTrue(
+            {"object_pairs_hook", "parse_constant", "parse_float"}.issubset(kw_names),
+            f"json.loads em conformance_attestation.py deve passar hooks estritos; encontrado {kw_names}",
         )
 
 

@@ -280,7 +280,7 @@
         "DB-ASI-I15"
       ],
       "threat_id": "TM-DB-19",
-      "description": "Rejeição fail-closed CODE_WRITE_BACKPRESSURE sob lock WAL externo com offload do lock e âncora FIFO no daemon evidencial (evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs).",
+      "description": "Backpressure fail-closed (CODE_WRITE_BACKPRESSURE) sob rajada concorrente acima da cota de escritas e rejeição fail-closed de payload IPC excedendo MAX_EVIDENTIAL_IPC_LINE_BYTES mantendo estabilidade do daemon (evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs).",
       "cargo_test": {
         "package": "arkhe-evidential-daemon",
         "test_kind": "integration",
@@ -508,7 +508,7 @@
         "DB-ASI-I15"
       ],
       "threat_id": "TM-DB-21",
-      "description": "Rollback atômico sem resíduo no WormGraph acionado após τ=HOLD e rejeição do ContainmentGate no orquestrador cognitivo (orchestration/arkhe-runtime/src/cognition_orchestrator.rs).",
+      "description": "Rollback atômico pós-DENY do ContainmentGate e sob τ=HOLD restaurando estado inicial (mmr_len e mmr_root intactos) com emissão explícita de recibo de rollback/denial vinculado a rollback_ref e zero resíduo no WormGraph (orchestration/arkhe-runtime/src/cognition_orchestrator.rs).",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "lib",

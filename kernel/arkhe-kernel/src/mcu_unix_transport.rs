@@ -38,8 +38,13 @@ pub const MCU_VERIFYING_KEY_HEX_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_HEX";
 pub const MCU_VERIFYING_KEY_FILE_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_FILE";
 /// Limite máximo de bytes por frame NDJSON no transporte IPC UDS da MCU (64 KiB).
 pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
+/// Limite padrão de clientes UDS simultâneos aceitos pelo servidor da MCU (fail-closed).
+pub const MAX_CONCURRENT_MCU_CLIENTS: usize = 16;
+/// Timeout padrão de ociosidade por conexão UDS no servidor da MCU (fail-closed).
+pub const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireSafetyLimits {
     max_torque_nm: f64,
     max_velocity_radps: f64,
@@ -70,6 +75,7 @@ impl From<WireSafetyLimits> for SafetyLimits {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireProceedToken {
     intent_digest: [u8; 32],
     policy_digest: [u8; 32],
@@ -111,6 +117,7 @@ impl TryFrom<WireProceedToken> for ProceedToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireCanFdIntentFrame {
     kind: u8,
     sequence: u64,
@@ -154,6 +161,7 @@ impl TryFrom<WireCanFdIntentFrame> for CanFdIntentFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireJointCommand {
     joint_index: u8,
     torque_nm: f64,
@@ -162,6 +170,7 @@ struct WireJointCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireClampedJoint {
     joint_index: u8,
     torque_nm: f64,
@@ -172,6 +181,7 @@ struct WireClampedJoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireReceipt {
     cycle_seq: u64,
     mcu_uptime_ms: u64,
@@ -223,6 +233,7 @@ impl TryFrom<WireReceipt> for EtherCatMailboxReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireCycleOutcome {
     cycle_seq: u64,
     mcu_uptime_ms: u64,
@@ -273,6 +284,7 @@ fn stage_from_u8(raw: u8) -> Result<WatchdogStage, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireTorqueChannelReading {
     kind: u8,
     torque_nm: f64,
@@ -281,6 +293,7 @@ struct WireTorqueChannelReading {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelTorqueSample {
     joint_index: u8,
     topology: u8,
@@ -290,6 +303,7 @@ struct WireDualChannelTorqueSample {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelCycleInput {
     brake_state: u8,
     torque_samples: Vec<WireDualChannelTorqueSample>,
@@ -297,6 +311,7 @@ struct WireDualChannelCycleInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelAdmitReceipt {
     receipt_hash: [u8; 32],
     verified_joints: usize,
@@ -306,6 +321,7 @@ struct WireDualChannelAdmitReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum WireSafetyLayerViolation {
     BrakeOrEStopBlocked {
         estop: u8,
@@ -337,6 +353,7 @@ enum WireSafetyLayerViolation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum WireMcuError {
     AuthorityViolation,
     HardwareEStopActive,
@@ -645,6 +662,7 @@ impl From<WireMcuError> for McuTransportError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum McuRpcRequest {
     HealthCheck,
     JointLimits,
@@ -683,6 +701,7 @@ enum McuRpcRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum McuRpcResponse {
     Ok,
     JointLimits(Vec<WireSafetyLimits>),
@@ -844,7 +863,7 @@ impl UnixSocketMcuTransport {
                         "resposta RPC MCU excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
                     )));
                 }
-                serde_json::from_str::<McuRpcResponse>(line.trim()).map_err(|e| {
+                arkhe_safety_protocol::decode_json_line::<McuRpcResponse>(&line).map_err(|e| {
                     *guard = None;
                     McuTransportError::BusError(format!("resposta RPC MCU inválida: {e}"))
                 })
@@ -1240,6 +1259,8 @@ pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
     mcu: Arc<Mutex<ServerMcuState>>,
+    max_concurrent_clients: usize,
+    idle_timeout: Duration,
 }
 
 #[cfg(unix)]
@@ -1268,7 +1289,33 @@ impl UnixSocketMcuServer {
                 controller,
                 last_tick: std::time::Instant::now(),
             })),
+            max_concurrent_clients: MAX_CONCURRENT_MCU_CLIENTS,
+            idle_timeout: DEFAULT_SERVER_IDLE_TIMEOUT,
         }
+    }
+
+    /// Configura os limites fail-closed de concorrência e timeout de ociosidade do servidor UDS.
+    ///
+    /// Valores inferiores ao piso mínimo são ajustados de forma conservadora (`>= 1` cliente e
+    /// `>= 5 ms` de timeout de ociosidade).
+    pub fn with_server_limits(
+        mut self,
+        max_concurrent_clients: usize,
+        idle_timeout: Duration,
+    ) -> Self {
+        self.max_concurrent_clients = max_concurrent_clients.max(1);
+        self.idle_timeout = idle_timeout.max(Duration::from_millis(5));
+        self
+    }
+
+    /// Retorna o limite máximo de clientes UDS simultâneos configurado neste servidor.
+    pub fn max_concurrent_clients(&self) -> usize {
+        self.max_concurrent_clients
+    }
+
+    /// Retorna o timeout de ociosidade por conexão configurado neste servidor.
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via `SO_PEERCRED`.
@@ -1276,6 +1323,8 @@ impl UnixSocketMcuServer {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_clients));
+        let idle_timeout = self.idle_timeout;
         let ticker_mcu = Arc::clone(&self.mcu);
         let _ticker_guard = AbortOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(1));
@@ -1299,20 +1348,28 @@ impl UnixSocketMcuServer {
             if self.peer_uid_policy.classify(creds.uid).is_err() {
                 continue;
             }
+            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let mcu = Arc::clone(&self.mcu);
             tokio::spawn(async move {
+                let _permit = permit;
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    let read_res = (&mut reader)
-                        .take((MAX_RPC_LINE_BYTES + 1) as u64)
-                        .read_line(&mut line)
-                        .await;
+                    let read_res = tokio::time::timeout(
+                        idle_timeout,
+                        (&mut reader)
+                            .take((MAX_RPC_LINE_BYTES + 1) as u64)
+                            .read_line(&mut line),
+                    )
+                    .await;
                     match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(bytes_read) => {
+                        Err(_) | Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(bytes_read)) => {
                             if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
                                 let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
                                     "requisição RPC excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
@@ -1323,7 +1380,9 @@ impl UnixSocketMcuServer {
                                 }
                                 break;
                             }
-                            let resp = match serde_json::from_str::<McuRpcRequest>(line.trim()) {
+                            let resp = match arkhe_safety_protocol::decode_json_line::<McuRpcRequest>(
+                                &line,
+                            ) {
                                 Ok(req) => handle_rpc(&mcu, req),
                                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(format!(
                                     "requisição RPC inválida: {e}"

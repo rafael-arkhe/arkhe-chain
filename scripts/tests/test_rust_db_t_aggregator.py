@@ -35,8 +35,8 @@ MAPPED_FILES: tuple[str, ...] = (
     "evidence/arkhe-wormgraph/src/anchor.rs",
     "apps/arkhe-custody/tests/postgres_rls_isolation.rs",
     "evidence/arkhe-wormgraph/src/detection.rs",
-    "evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs",
     "orchestration/arkhe-runtime/tests/federation_e2e.rs",
+    "evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs",
     "orchestration/arkhe-runtime/src/cognition_orchestrator.rs",
 )
 

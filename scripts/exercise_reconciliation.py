@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from delegated_audit import digest, read_json, source_identity, write_json
+from verify_federation_contract import loads_strict_json_object
 
 
 def artifact_hashes(bundle):
@@ -73,7 +74,10 @@ def main():
         result = subprocess.run(command, cwd=output, capture_output=True, timeout=60)
         if result.returncode:
             raise ValueError("reconciliation failed: " + result.stderr.decode(errors="replace"))
-        verified = json.loads(result.stdout)
+        verified = loads_strict_json_object(
+            result.stdout.decode("utf-8", errors="strict"),
+            context=f"reconcile-{name} stdout",
+        )
         write_json(output / f"reconcile-{name}.json", verified)
         results.append(verified)
     after = reservation(state)
