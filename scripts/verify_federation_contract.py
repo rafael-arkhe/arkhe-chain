@@ -19,6 +19,15 @@ from typing import Any, NoReturn
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
 CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
+CANONICAL_PROTO_CONTRACT_PATHS: tuple[str, ...] = (
+    "integration/arkhe-federation-proto/proto",
+    "integration/arkhe-federation-proto/src",
+)
+CANONICAL_PROTO_MANIFEST_PATHS: tuple[str, ...] = (
+    "integration/arkhe-federation-proto/Cargo.toml",
+)
+PIN_DRIFT_REASON_PROTO_CONTRACT = "proto_contract_pin_drift"
+PIN_DRIFT_REASON_MANIFEST = "manifest_dependency_pin_drift"
 CANONICAL_PROTO_RELPATH = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
 )
@@ -814,14 +823,42 @@ class FederationProtoPinPolicy:
     expected_repo_url: str = CANONICAL_CHAIN_REPO_URL
     min_canonical_sha: str = DEFAULT_MIN_CANONICAL_PROTO_SHA
     consumers: tuple[FederationProtoConsumer, ...] = DEFAULT_FEDERATION_PROTO_CONSUMERS
+    proto_contract_paths: tuple[str, ...] = CANONICAL_PROTO_CONTRACT_PATHS
+    manifest_paths: tuple[str, ...] = CANONICAL_PROTO_MANIFEST_PATHS
+    min_proto_contract_sha: str | None = None
+    min_manifest_sha: str | None = None
+    strict_manifest_pins: bool = True
 
     def __post_init__(self) -> None:
         if not HEX_SHA_RE.match(self.min_canonical_sha):
             raise ValueError(
                 f"invalid min_canonical_sha in FederationProtoPinPolicy: {self.min_canonical_sha!r}"
             )
+        if self.min_proto_contract_sha is not None and not HEX_SHA_RE.match(
+            self.min_proto_contract_sha
+        ):
+            raise ValueError(
+                "invalid min_proto_contract_sha in FederationProtoPinPolicy: "
+                f"{self.min_proto_contract_sha!r}"
+            )
+        if self.min_manifest_sha is not None and not HEX_SHA_RE.match(self.min_manifest_sha):
+            raise ValueError(
+                f"invalid min_manifest_sha in FederationProtoPinPolicy: {self.min_manifest_sha!r}"
+            )
         if not self.consumers:
             raise ValueError("FederationProtoPinPolicy requires at least one expected consumer")
+        if not self.proto_contract_paths:
+            raise ValueError("FederationProtoPinPolicy requires at least one proto_contract_paths entry")
+        if not self.manifest_paths:
+            raise ValueError("FederationProtoPinPolicy requires at least one manifest_paths entry")
+
+    @property
+    def effective_min_proto_contract_sha(self) -> str:
+        return (self.min_proto_contract_sha or self.min_canonical_sha).lower()
+
+    @property
+    def effective_min_manifest_sha(self) -> str:
+        return (self.min_manifest_sha or self.min_canonical_sha).lower()
 
     @classmethod
     def for_chain_repo(
@@ -830,6 +867,9 @@ class FederationProtoPinPolicy:
         *,
         min_canonical_sha: str | None = None,
         consumers: tuple[FederationProtoConsumer, ...] = DEFAULT_FEDERATION_PROTO_CONSUMERS,
+        proto_contract_paths: tuple[str, ...] = CANONICAL_PROTO_CONTRACT_PATHS,
+        manifest_paths: tuple[str, ...] = CANONICAL_PROTO_MANIFEST_PATHS,
+        strict_manifest_pins: bool = True,
     ) -> FederationProtoPinPolicy:
         resolved_sha = (
             min_canonical_sha.strip().lower()
@@ -840,6 +880,9 @@ class FederationProtoPinPolicy:
             expected_repo_url=CANONICAL_CHAIN_REPO_URL,
             min_canonical_sha=resolved_sha,
             consumers=consumers,
+            proto_contract_paths=proto_contract_paths,
+            manifest_paths=manifest_paths,
+            strict_manifest_pins=strict_manifest_pins,
         )
 
     def consumers_for_repo(self, repo: str) -> tuple[FederationProtoConsumer, ...]:
@@ -2000,6 +2043,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--min-canonical-sha",
         default=None,
         help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
+    )
+    parser.add_argument(
+        "--strict-manifest-pins",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Treat manifest/dependency-only pin drift in integration/arkhe-federation-proto/Cargo.toml "
+            "as a blocking error (default: enabled for release CI; pass --no-strict-manifest-pins "
+            "to downgrade manifest-only drift to a warning while keeping proto/API contract drift blocking)."
+        ),
     )
     parser.add_argument(
         "--harness-manifest",

@@ -1937,6 +1937,113 @@ class VerifyFederationContractTests(unittest.TestCase):
                     self.assertFalse(report[domain]["match"])
                     quad_vec.write_bytes(original_bytes)
 
+    def test_distinguishes_proto_contract_vs_manifest_pin_drift(self) -> None:
+        """Separa deriva de contrato protobuf/API (`proto/` e `src/`) de deriva de manifesto (`Cargo.toml`)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_dir = workspace / "arkhe-chain"
+            _write_file(chain_dir, str(PROTO_REL), CANONICAL_PROTO_FIXTURE + "\n")
+            _write_file(chain_dir, str(LIB_RS_REL), "pub use OodHoldState;\n")
+            _write_file(
+                chain_dir,
+                "integration/arkhe-federation-proto/Cargo.toml",
+                '[package]\nname = "arkhe-federation-proto"\nversion = "0.1.0"\n',
+            )
+            _write_file(chain_dir, str(COMPOSE_REL), "services: {}\n")
+            _git(chain_dir, "init")
+            _git(chain_dir, "config", "user.name", "Arkhe Test")
+            _git(chain_dir, "config", "user.email", "test@arkhe.local")
+            _git(chain_dir, "add", ".")
+            _git(chain_dir, "commit", "-m", "chore: initial federation proto crate")
+            initial_sha = _git(chain_dir, "rev-parse", "HEAD")
+
+            # Commit 2 altera o contrato protobuf/API (`proto/`).
+            _write_file(
+                chain_dir,
+                str(PROTO_REL),
+                CANONICAL_PROTO_FIXTURE + "\n// additive proto comment\n",
+            )
+            _git(chain_dir, "add", str(PROTO_REL))
+            _git(chain_dir, "commit", "-m", "feat: update canonical proto contract")
+            contract_sha = _git(chain_dir, "rev-parse", "HEAD")
+
+            # Commit 3 altera apenas `integration/arkhe-federation-proto/Cargo.toml` (Dependabot).
+            _write_file(
+                chain_dir,
+                "integration/arkhe-federation-proto/Cargo.toml",
+                '[package]\nname = "arkhe-federation-proto"\nversion = "0.1.1"\n',
+            )
+            _git(chain_dir, "add", "integration/arkhe-federation-proto/Cargo.toml")
+            _git(chain_dir, "commit", "-m", "chore(deps): bump x509-parser in Cargo.toml")
+            manifest_sha = _git(chain_dir, "rev-parse", "HEAD")
+
+            policy = contract.FederationProtoPinPolicy.for_chain_repo(chain_dir)
+            self.assertEqual(policy.proto_contract_paths, contract.CANONICAL_PROTO_CONTRACT_PATHS)
+            self.assertEqual(policy.manifest_paths, contract.CANONICAL_PROTO_MANIFEST_PATHS)
+            self.assertEqual(policy.effective_min_proto_contract_sha, contract_sha)
+            self.assertEqual(policy.effective_min_manifest_sha, manifest_sha)
+
+            # Caso 1: Consumidores em `contract_sha` -> deriva apenas de manifesto (`Cargo.toml`).
+            arkhe_dir, quadratic_dir = _write_consumer_repos(
+                workspace,
+                arkhe_rev=contract_sha,
+                integration_tests_rev=contract_sha,
+                jules_daemon_rev=contract_sha,
+            )
+
+            # 1a. Com `--strict-manifest-pins` (padrão CI de release): falha bloqueante com razão distinta.
+            rc_strict, _stdout_strict, stderr_strict = _run_main(
+                [str(arkhe_dir), str(chain_dir), str(quadratic_dir), "--strict-manifest-pins"]
+            )
+            self.assertEqual(rc_strict, 1)
+            self.assertIn(contract.PIN_DRIFT_REASON_MANIFEST, stderr_strict)
+            self.assertNotIn(contract.PIN_DRIFT_REASON_PROTO_CONTRACT, stderr_strict)
+            self.assertIn(manifest_sha, stderr_strict)
+
+            # 1b. Com `--no-strict-manifest-pins`: sinaliza aviso distinto sem bloquear.
+            rc_relaxed, stdout_relaxed, stderr_relaxed = _run_main(
+                [str(arkhe_dir), str(chain_dir), str(quadratic_dir), "--no-strict-manifest-pins"]
+            )
+            self.assertEqual(rc_relaxed, 0, msg=stderr_relaxed)
+            self.assertIn(contract.PIN_DRIFT_REASON_MANIFEST, stderr_relaxed)
+            relaxed_payload = json.loads(stdout_relaxed)
+            self.assertEqual(relaxed_payload["status"], "ok")
+            self.assertFalse(relaxed_payload["strict_manifest_pins"])
+            self.assertEqual(relaxed_payload["min_canonical_proto_contract_sha"], contract_sha)
+            self.assertEqual(relaxed_payload["min_canonical_manifest_sha"], manifest_sha)
+            self.assertEqual(len(relaxed_payload["manifest_pin_warnings"]), 3)
+
+            # Caso 2: Consumidores em `initial_sha` -> deriva de contrato protobuf/API.
+            # Deve permanecer bloqueante imediato MESMO com `--no-strict-manifest-pins`.
+            arkhe_dir, quadratic_dir = _write_consumer_repos(
+                workspace,
+                arkhe_rev=initial_sha,
+                integration_tests_rev=initial_sha,
+                jules_daemon_rev=initial_sha,
+            )
+            rc_contract, _stdout_contract, stderr_contract = _run_main(
+                [str(arkhe_dir), str(chain_dir), str(quadratic_dir), "--no-strict-manifest-pins"]
+            )
+            self.assertEqual(rc_contract, 1)
+            self.assertIn(contract.PIN_DRIFT_REASON_PROTO_CONTRACT, stderr_contract)
+            self.assertIn(contract_sha, stderr_contract)
+
+            # Caso 3: Consumidores convergidos em `manifest_sha` -> sucesso sem avisos em modo estrito.
+            arkhe_dir, quadratic_dir = _write_consumer_repos(
+                workspace,
+                arkhe_rev=manifest_sha,
+                integration_tests_rev=manifest_sha,
+                jules_daemon_rev=manifest_sha,
+            )
+            rc_ok, stdout_ok, stderr_ok = _run_main(
+                [str(arkhe_dir), str(chain_dir), str(quadratic_dir), "--strict-manifest-pins"]
+            )
+            self.assertEqual(rc_ok, 0, msg=stderr_ok)
+            ok_payload = json.loads(stdout_ok)
+            self.assertEqual(ok_payload["status"], "ok")
+            self.assertTrue(ok_payload["strict_manifest_pins"])
+            self.assertEqual(ok_payload["manifest_pin_warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
