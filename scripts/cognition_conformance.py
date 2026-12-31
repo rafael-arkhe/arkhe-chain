@@ -444,8 +444,6 @@ def build_cargo_test_commands(cargo: str) -> list[list[str]]:
             "-p",
             "arkhe-world-model",
             "-p",
-            "arkhe-perception",
-            "-p",
             "arkhe-perception-posix",
             "-p",
             "arkhe-rag",
@@ -453,6 +451,7 @@ def build_cargo_test_commands(cargo: str) -> list[list[str]]:
             "arkhe-agent",
             "--locked",
         ],
+        [cargo, "test", "-p", "arkhe-perception", "--locked", "--", "--test-threads=1"],
         [cargo, "test", "-p", "arkhe-cognition-bridge", "--locked"],
         [cargo, "build", "-p", "arkhe-python-bridge", "--locked"],
         [
