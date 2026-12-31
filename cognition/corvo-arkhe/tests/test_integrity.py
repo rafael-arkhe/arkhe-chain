@@ -374,6 +374,27 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     for prev_stage, curr_stage in zip(parsed_manifest.stages, parsed_manifest.stages[1:]):
         assert curr_stage.parent_stage_sha256 == prev_stage.output_sha256
 
+    # 4b. Validação anti-placeholder de MANIFEST.sha256 (attest.py) e roundtrip de lineage_manifest.json (run_all.py)
+    attest_manifest_path = out_dir / "attest" / "MANIFEST.sha256"
+    assert attest_manifest_path.is_file()
+    manifest_lines = attest_manifest_path.read_text(encoding="utf-8").splitlines()
+    validated_entries = attest.validate_manifest_sha256_lines(manifest_lines)
+    assert len(validated_entries) == len(manifest_lines)
+    for bad_digest in ("0" * 64, "a" * 64, "deadbeef" * 8):
+        with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+            attest.validate_manifest_sha256_lines([f"{bad_digest}  attest/ovb.json"])
+    with pytest.raises(contracts.SchemaValidationError):
+        attest.validate_manifest_sha256_lines(["linha_sem_separador"])
+
+    roundtripped = run_all.validate_serialized_lineage_manifest(str(manifest_path), manifest)
+    assert roundtripped.to_dict() == manifest.to_dict()
+    tampered_manifest_path = tmp_path / "tampered_lineage_manifest.json"
+    tampered_data = copy.deepcopy(manifest_data)
+    tampered_data["stages"][0]["input_sha256"] = "0" * 64
+    tampered_manifest_path.write_text(contracts.dumps_strict_json(tampered_data), encoding="utf-8")
+    with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+        run_all.validate_serialized_lineage_manifest(str(tampered_manifest_path))
+
     # 5. Validar fail-closed em attest.run() para registro malformado, chave duplicada e NaN/Infinity em salience
     bad_out = tmp_path / "bad_out"
     bad_mem = bad_out / "memory"
