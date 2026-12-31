@@ -2195,10 +2195,11 @@ export function assertPreregisteredManifest(manifest) {
   return result;
 }
 function requireSha256(value,field) {
-  if(typeof value!=='string'||!isValidRawSha256Hex(value.trim())) {
+  const trimmed=typeof value==='string'?value.trim():'';
+  if(!isValidRawSha256Hex(trimmed)) {
     throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
   }
-  return value.trim();
+  return trimmed;
 }
 export function normalizeComputeAccounting(input) {
   if(!input||typeof input!=='object'||Array.isArray(input)) {

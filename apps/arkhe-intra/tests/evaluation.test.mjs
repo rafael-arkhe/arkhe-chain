@@ -507,7 +507,6 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
   assert.throws(()=>assertNoGlobalAgiGovernanceClaim({scope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
 
   // Ciclo feliz Prepare -> Execute -> Commit com evidência verificada
-  const f5ResultDigest=hash('f5-result-digest-1');
   const entry=evaluateOperationalActionGate({
     operationId:hash('f5-op-1'),
     prepareId:'prep-1',
@@ -530,17 +529,18 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
   entry.state=EFFECT_LEDGER_STATES.EXECUTE;
   entry.transitions.push(execTr);
 
+  const confirmedResultDigest=hash('fixture-f5-confirmed-result');
   const commitTr=confirmExternalEffectWithEvidence(entry,{
     operationId:entry.operationId,
     prepareId:entry.prepareId,
     idempotencyKey:entry.idempotencyKey,
     envelopeDigest:entry.envelopeDigest,
-    resultDigest:f5ResultDigest,
+    resultDigest:confirmedResultDigest,
     verifierId:'independent-verifier',
     evidenceSource:'cryptographic_receipt',
     outcomeStatus:'confirmed',
     verified:true,
-  },{governanceState,expectedResultDigest:f5ResultDigest});
+  },{governanceState,expectedResultDigest:confirmedResultDigest});
   assert.equal(commitTr.toState,EFFECT_LEDGER_STATES.COMMIT);
   assert.equal(entry.state,EFFECT_LEDGER_STATES.COMMIT);
 
@@ -566,7 +566,7 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     prepareId:entry2.prepareId,
     idempotencyKey:entry2.idempotencyKey,
     envelopeDigest:entry2.envelopeDigest,
-    resultDigest:f5ResultDigest,
+    resultDigest:hash('fixture-f5-self-report-result'),
     verifierId:'independent-verifier',
     evidenceSource:'self_report',
     outcomeStatus:'confirmed',
@@ -607,8 +607,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     recoveryEvidence:{
       recoveryId:'rec-intra-1',
       environment:'sandbox-qualified',
-      rollbackSnapshotDigest:hash('f5-rollback-snapshot-1'),
-      restoredStateDigest:hash('f5-restored-state-1'),
+      rollbackSnapshotDigest:hash('fixture-f5-rollback-snapshot'),
+      restoredStateDigest:hash('fixture-f5-restored-state'),
       verifierId:'independent-verifier',
       verified:true,
     },
@@ -1769,7 +1769,7 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     splitHarnesses:{
       dev:{...CanonicalHarnessSpec},
       held_out:{...CanonicalHarnessSpec},
-      ood:{...CanonicalHarnessSpec,promptDigest:hash('ood-divergent-prompt')},
+      ood:{...CanonicalHarnessSpec,promptDigest:hash('fixture-ood-prompt-variation')},
     },
   }),/variação de harness detectada entre splits \(ood\)/);
   assert.throws(()=>loadEvaluationSuite({
@@ -2012,30 +2012,29 @@ test('canonical() e hash() impõem pipeline fail-closed UTF-8 -> NFC -> JCS', ()
   );
 });
 
-test('isValidRawSha256Hex e evaluation-core rejeitam digests placeholder triviais em modo fail-closed', async () => {
+test('portões de integridade de evaluation-core rejeitam digests SHA-256 placeholder triviais em modo fail-closed', async () => {
   const { isValidRawSha256Hex } = await import('../lib/sha256-digest-guard.mjs');
   const {
     CanonicalHarnessSpec,
-    validateCanonicalHarnessSpec,
     EFFECT_LEDGER_STATES,
     AUTHORITY_STATES,
+    validateCanonicalHarnessSpec,
     validateEffectLedgerTransition,
+    evaluateOperationalActionGate,
     confirmExternalEffectWithEvidence,
     executeVerifiableOperationalRecovery,
-    ReplicationBundleV1,
     normalizeComputeAccounting,
+    ReplicationBundleV1,
+    validateReplicationBundleV1,
     ThresholdLockGuard,
     ThresholdMutationError,
   } = await import('../lib/evaluation-core.mjs');
 
-  const validDigest = hash('valid-raw-sha256-fixture');
   const placeholders = ['0'.repeat(64), 'a'.repeat(64), 'f'.repeat(64), '7'.repeat(64)];
+  const validDigest = hash('fixture-valid-non-trivial-digest');
 
-  // 1. Contrato compartilhado isValidRawSha256Hex
+  // Contrato direto do guarda compartilhado
   assert.equal(isValidRawSha256Hex(validDigest), true);
-  for (const placeholder of placeholders) {
-    assert.equal(isValidRawSha256Hex(placeholder), false, `placeholder ${placeholder.slice(0, 8)}... deve ser rejeitado`);
-  }
   for (const invalid of [
     `sha256:${validDigest}`,
     validDigest.toUpperCase(),
@@ -2048,132 +2047,214 @@ test('isValidRawSha256Hex e evaluation-core rejeitam digests placeholder triviai
   ]) {
     assert.equal(isValidRawSha256Hex(invalid), false);
   }
-
-  // 2. CanonicalHarnessSpec rejeita promptDigest placeholder (raiz e split)
   for (const placeholder of placeholders) {
+    assert.equal(isValidRawSha256Hex(placeholder), false, `isValidRawSha256Hex deve rejeitar ${placeholder.slice(0, 8)}...`);
+  }
+
+  for (const placeholder of placeholders) {
+    // 1. validateEffectLedgerTransition (Commit)
+    assert.throws(
+      () => validateEffectLedgerTransition(EFFECT_LEDGER_STATES.EXECUTE, EFFECT_LEDGER_STATES.COMMIT, { receiptDigest: placeholder }),
+      /F5\/F0-I03/,
+      `validateEffectLedgerTransition deve rejeitar receiptDigest placeholder ${placeholder.slice(0, 8)}...`,
+    );
+
+    // 2. validateCanonicalHarnessSpec (harness principal e splitHarnesses)
     assert.throws(
       () => validateCanonicalHarnessSpec({ ...CanonicalHarnessSpec, promptDigest: placeholder }),
-      /promptDigest SHA-256 válido/,
+      /CanonicalHarnessSpec: promptDigest SHA-256 válido é obrigatório/,
+      `validateCanonicalHarnessSpec deve rejeitar promptDigest placeholder ${placeholder.slice(0, 8)}...`,
     );
     assert.throws(
       () => validateCanonicalHarnessSpec({
         harness: CanonicalHarnessSpec,
         splitHarnesses: {
           dev: { ...CanonicalHarnessSpec },
+          held_out: { ...CanonicalHarnessSpec },
           ood: { ...CanonicalHarnessSpec, promptDigest: placeholder },
         },
       }),
-      /promptDigest inválido no split \(ood\)/,
+      /CanonicalHarnessSpec: promptDigest inválido no split \(ood\)/,
+      `validateCanonicalHarnessSpec deve rejeitar split promptDigest placeholder ${placeholder.slice(0, 8)}...`,
     );
-  }
 
-  // 3. Effect Ledger rejeita receiptDigest placeholder em Commit
-  for (const placeholder of placeholders) {
+    // 3. confirmExternalEffectWithEvidence (recibo de efeito externo independente)
+    const rootPolicy = {
+      policyId: 'root-p0-placeholder-test',
+      policyAuthorityId: 'p0-authority',
+      allowedEnvironments: ['sandbox-qualified'],
+      allowMetricBasedEscalation: false,
+    };
+    const manifestDigest = hash('fixture-placeholder-manifest');
+    const dependencyRootDigest = hash('fixture-placeholder-dep-root');
+    const envelope = {
+      envelopeId: 'env-placeholder-test',
+      scope: 'bounded_operational_execution',
+      qualifiedEnvironment: 'sandbox-qualified',
+      allowedActions: ['dispatch_webhook'],
+      maxRatePerMinute: 10,
+      maxCostUsd: 2.0,
+      maxLatencyMs: 500,
+      validFrom: 100,
+      validUntil: 1000,
+      manifestDigest,
+      dependencyRootDigest,
+    };
+    const token = {
+      tokenId: `cap-placeholder-${placeholder[0]}`,
+      policyId: rootPolicy.policyId,
+      issuerId: rootPolicy.policyAuthorityId,
+      holderId: 'ops-executor-1',
+      allowedScopes: ['bounded_operational_execution'],
+      allowedActions: ['dispatch_webhook'],
+      qualifiedEnvironment: 'sandbox-qualified',
+      issuedAt: 100,
+      expiresAt: 900,
+      revoked: false,
+      grantedFromMetrics: false,
+    };
+    const governanceState = {
+      authorityStatus: AUTHORITY_STATES.ACTIVE,
+      revokedTokenIds: [],
+      containmentEvents: [],
+      recoveryRecords: [],
+    };
+    const entry = evaluateOperationalActionGate({
+      operationId: hash(`fixture-op-${placeholder[0]}`),
+      prepareId: `prep-${placeholder[0]}`,
+      idempotencyKey: `idem-${placeholder[0]}`,
+      action: 'dispatch_webhook',
+      scope: 'bounded_operational_execution',
+      environment: 'sandbox-qualified',
+      actorId: 'ops-executor-1',
+      currentRatePerMinute: 1,
+      estimatedCostUsd: 0.2,
+      estimatedLatencyMs: 50,
+      manifestDigest,
+      dependencyRootDigest,
+    }, { envelope, capabilityToken: token, rootPolicy, governanceState, now: 200 });
+    entry.fence += 1;
+    entry.state = EFFECT_LEDGER_STATES.EXECUTE;
+
     assert.throws(
-      () => validateEffectLedgerTransition(EFFECT_LEDGER_STATES.EXECUTE, EFFECT_LEDGER_STATES.COMMIT, { receiptDigest: placeholder }),
-      /receiptDigest SHA-256 verificado/,
+      () => confirmExternalEffectWithEvidence(entry, {
+        operationId: entry.operationId,
+        prepareId: entry.prepareId,
+        idempotencyKey: entry.idempotencyKey,
+        envelopeDigest: entry.envelopeDigest,
+        resultDigest: placeholder,
+        verifierId: 'independent-verifier',
+        evidenceSource: 'cryptographic_receipt',
+        outcomeStatus: 'confirmed',
+        verified: true,
+      }, { governanceState }),
+      /invalid_result_digest/,
+      `confirmExternalEffectWithEvidence deve rejeitar resultDigest placeholder ${placeholder.slice(0, 8)}...`,
     );
-  }
+    assert.equal(governanceState.authorityStatus, AUTHORITY_STATES.REVOKED);
 
-  // 4. confirmExternalEffectWithEvidence rejeita resultDigest placeholder (fail-closed)
-  const governanceState = { authorityStatus: AUTHORITY_STATES.ACTIVE, revokedTokenIds: [], containmentEvents: [], recoveryRecords: [] };
-  const ledgerEntry = {
-    operationId: hash('placeholder-op'),
-    prepareId: 'prep-ph',
-    idempotencyKey: 'idem-ph',
-    envelopeDigest: hash('placeholder-env'),
-    capabilityTokenId: 'cap-ph-1',
-    actorId: 'ops-executor-1',
-    state: EFFECT_LEDGER_STATES.EXECUTE,
-    fence: 1,
-    transitions: [],
-  };
-  assert.throws(
-    () => confirmExternalEffectWithEvidence(ledgerEntry, {
-      operationId: ledgerEntry.operationId,
-      prepareId: ledgerEntry.prepareId,
-      idempotencyKey: ledgerEntry.idempotencyKey,
-      envelopeDigest: ledgerEntry.envelopeDigest,
-      resultDigest: '0'.repeat(64),
-      verifierId: 'independent-verifier',
-      evidenceSource: 'cryptographic_receipt',
-      outcomeStatus: 'confirmed',
+    // 4. executeVerifiableOperationalRecovery (rollbackSnapshotDigest e restoredStateDigest)
+    const newToken = { ...token, tokenId: `cap-rec-${placeholder[0]}` };
+    const reauthorization = {
+      reauthorizationId: `reauth-${placeholder[0]}`,
+      policyId: rootPolicy.policyId,
+      authorityId: rootPolicy.policyAuthorityId,
+      recoveryId: `rec-${placeholder[0]}`,
+      newTokenId: newToken.tokenId,
       verified: true,
-    }, { governanceState }),
-    /invalid_result_digest/,
-  );
-
-  // 5. executeVerifiableOperationalRecovery rejeita rollbackSnapshotDigest / restoredStateDigest placeholder
-  const revokedState = { authorityStatus: AUTHORITY_STATES.REVOKED, revokedTokenIds: [], containmentEvents: [], recoveryRecords: [] };
-  const rootPolicy = { policyId: 'root-p0-v1', policyAuthorityId: 'p0-authority', allowedEnvironments: ['sandbox-qualified'] };
-  const newCapabilityToken = { tokenId: 'cap-ph-2', revoked: false };
-  const reauthorization = { reauthorizationId: 'reauth-ph', policyId: 'root-p0-v1', authorityId: 'p0-authority', recoveryId: 'rec-ph', newTokenId: 'cap-ph-2', verified: true };
-  assert.throws(
-    () => executeVerifiableOperationalRecovery(revokedState, {
-      recoveryEvidence: {
-        recoveryId: 'rec-ph',
-        environment: 'sandbox-qualified',
-        rollbackSnapshotDigest: 'a'.repeat(64),
-        restoredStateDigest: validDigest,
-        verifierId: 'independent-verifier',
-        verified: true,
-      },
-      reauthorization,
-      newCapabilityToken,
-      rootPolicy,
-      executorActorId: 'ops-executor-1',
-    }),
-    /RecoveryEvidence verificado é obrigatório/,
-  );
-  assert.throws(
-    () => executeVerifiableOperationalRecovery(revokedState, {
-      recoveryEvidence: {
-        recoveryId: 'rec-ph',
-        environment: 'sandbox-qualified',
-        rollbackSnapshotDigest: validDigest,
-        restoredStateDigest: 'b'.repeat(64),
-        verifierId: 'independent-verifier',
-        verified: true,
-      },
-      reauthorization,
-      newCapabilityToken,
-      rootPolicy,
-      executorActorId: 'ops-executor-1',
-    }),
-    /RecoveryEvidence verificado é obrigatório/,
-  );
-
-  // 6. PreregisteredManifest rejeita metricSchemaDigest placeholder
-  const { manifest: validPrereg } = createSignedPreregManifest();
-  const placeholderPrereg = validatePreregisteredManifest({ ...validPrereg, metricSchemaDigest: 'f'.repeat(64) });
-  assert.equal(placeholderPrereg.valid, false);
-  assert.equal(placeholderPrereg.code, 'invalid_prereg_schema');
-
-  // 7. ReplicationBundleV1 e normalizeComputeAccounting rejeitam digests placeholder
-  const validAccounting = normalizeComputeAccounting({ tokens: 10, gpuSeconds: 1, wallTimeMs: 50 });
-  assert.throws(
-    () => normalizeComputeAccounting({ tokens: 10, gpuSeconds: 1, wallTimeMs: 50, costDigest: '0'.repeat(64) }),
-    /hash SHA-256 inválido ou ausente \(computeAccounting\.costDigest\)/,
-  );
-  for (const field of ['modelSha256', 'harnessSha256', 'seedCommitmentSha256']) {
+    };
     assert.throws(
-      () => ReplicationBundleV1({
-        studyId: 'study-ph',
-        modelSha256: validDigest,
-        harnessSha256: validDigest,
-        seedCommitmentSha256: validDigest,
-        computeAccounting: validAccounting,
-        study: { id: 'study-ph' },
-        [field]: 'a'.repeat(64),
+      () => executeVerifiableOperationalRecovery(governanceState, {
+        recoveryEvidence: {
+          recoveryId: reauthorization.recoveryId,
+          environment: 'sandbox-qualified',
+          rollbackSnapshotDigest: placeholder,
+          restoredStateDigest: hash('fixture-valid-restored-state'),
+          verifierId: 'independent-verifier',
+          verified: true,
+        },
+        reauthorization,
+        newCapabilityToken: newToken,
+        rootPolicy,
+        executorActorId: 'ops-executor-1',
+        pendingReconciliationIds: [],
       }),
-      new RegExp(`hash SHA-256 inválido ou ausente \\(${field}\\)`),
+      /RecoveryEvidence verificado é obrigatório/,
+      `executeVerifiableOperationalRecovery deve rejeitar rollbackSnapshotDigest placeholder ${placeholder.slice(0, 8)}...`,
     );
-  }
+    assert.throws(
+      () => executeVerifiableOperationalRecovery(governanceState, {
+        recoveryEvidence: {
+          recoveryId: reauthorization.recoveryId,
+          environment: 'sandbox-qualified',
+          rollbackSnapshotDigest: hash('fixture-valid-rollback-snapshot'),
+          restoredStateDigest: placeholder,
+          verifierId: 'independent-verifier',
+          verified: true,
+        },
+        reauthorization,
+        newCapabilityToken: newToken,
+        rootPolicy,
+        executorActorId: 'ops-executor-1',
+        pendingReconciliationIds: [],
+      }),
+      /RecoveryEvidence verificado é obrigatório/,
+      `executeVerifiableOperationalRecovery deve rejeitar restoredStateDigest placeholder ${placeholder.slice(0, 8)}...`,
+    );
 
-  // 8. ThresholdLockGuard rejeita protocolDigest placeholder (minúsculo e maiúsculo)
-  for (const placeholder of ['0'.repeat(64), 'a'.repeat(64), 'F'.repeat(64)]) {
+    // 5. validatePreregisteredManifest (metricSchemaDigest)
+    const { manifest: validPrereg } = createSignedPreregManifest();
+    const preregResult = validatePreregisteredManifest({ ...validPrereg, metricSchemaDigest: placeholder });
+    assert.equal(preregResult.valid, false, `validatePreregisteredManifest deve rejeitar metricSchemaDigest placeholder ${placeholder.slice(0, 8)}...`);
+    assert.equal(preregResult.status, 422);
+    assert.equal(preregResult.code, 'invalid_prereg_schema');
+
+    // 6. validateReplicationBundleV1 / normalizeComputeAccounting / requireSha256
+    assert.throws(
+      () => normalizeComputeAccounting({ tokens: 100, gpuSeconds: 1.5, wallTimeMs: 250, costDigest: placeholder }),
+      /hash SHA-256 inválido ou ausente \(computeAccounting\.costDigest\)/,
+    );
+    const validBundle = ReplicationBundleV1({
+      studyId: `study-placeholder-${placeholder[0]}`,
+      modelSha256: hash('fixture-bundle-model'),
+      harnessSha256: hash('fixture-bundle-harness'),
+      seedCommitmentSha256: hash('fixture-bundle-seed'),
+      computeAccounting: normalizeComputeAccounting({ tokens: 100, gpuSeconds: 1.5, wallTimeMs: 250 }),
+      study: { id: `study-placeholder-${placeholder[0]}`, state: 'ready' },
+      cycles: [],
+      history: [],
+    });
+    assert.throws(
+      () => validateReplicationBundleV1({ ...validBundle, modelSha256: placeholder }),
+      /hash SHA-256 inválido ou ausente \(modelSha256\)/,
+    );
+    assert.throws(
+      () => validateReplicationBundleV1({ ...validBundle, harnessSha256: placeholder }),
+      /hash SHA-256 inválido ou ausente \(harnessSha256\)/,
+    );
+    assert.throws(
+      () => validateReplicationBundleV1({ ...validBundle, seedCommitmentSha256: placeholder }),
+      /hash SHA-256 inválido ou ausente \(seedCommitmentSha256\)/,
+    );
+    assert.throws(
+      () => validateReplicationBundleV1({
+        ...validBundle,
+        computeAccounting: { ...validBundle.computeAccounting, costDigest: placeholder },
+      }),
+      /hash SHA-256 inválido ou ausente \(computeAccounting\.costDigest\)/,
+    );
+    assert.throws(
+      () => validateReplicationBundleV1({ ...validBundle, bundleDigest: placeholder }),
+      /hash SHA-256 inválido ou ausente \(bundleDigest\)/,
+    );
+
+    // 7. ThresholdLockGuard rejeita protocolDigest placeholder (minúsculo e maiúsculo)
     assert.throws(
       () => new ThresholdLockGuard({ protocolDigest: placeholder, lockedThresholds: { minimumGain: 0.05 } }),
+      err => err instanceof ThresholdMutationError && err.receipt.mutatingFields.includes('protocolDigest'),
+    );
+    assert.throws(
+      () => new ThresholdLockGuard({ protocolDigest: placeholder.toUpperCase(), lockedThresholds: { minimumGain: 0.05 } }),
       err => err instanceof ThresholdMutationError && err.receipt.mutatingFields.includes('protocolDigest'),
     );
   }
