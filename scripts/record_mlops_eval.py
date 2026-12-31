@@ -14,7 +14,6 @@ Códigos de saída canônicos:
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import subprocess
@@ -64,6 +63,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import strict_json_loads  # noqa: E402
 from arkhe_runtime.mlops_tracking import (  # noqa: E402
     DRIFT_ENVELOPE_SCHEMA_VERSION,
     DriftCheckVerdict,
@@ -305,10 +305,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise ValueError(f"Constante JSON não finita proibida sob JCS (RFC 8785): {constant!r}")
-
-
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise MlopsTrackingError(
@@ -316,10 +312,7 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
             reason=f"missing_{label}_file",
         )
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
+        parsed = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise MlopsTrackingError(
             f"Falha ao ler JSON de {label} em '{path}': {exc}",
@@ -721,7 +714,12 @@ def _load_and_audit_calibration_evidence(
         raw.get("eval_nonconformity_scores", []),
         field_name="eval_nonconformity_scores",
     )
-    assert cal_scores is not None and eval_scores is not None
+    if cal_scores is None or eval_scores is None:
+        raise MlopsTrackingError(
+            "CalibrationShiftEvidence exige listas 'calibration_nonconformity_scores' e "
+            "'eval_nonconformity_scores' não nulas.",
+            reason="invalid_calibration_nonconformity_scores",
+        )
 
     evidence = CalibrationShiftEvidence(
         confidences=tuple(raw_confidences),
