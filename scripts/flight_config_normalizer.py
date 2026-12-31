@@ -458,6 +458,23 @@ def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+try:
+    from jsonschema import Draft202012Validator as _Draft202012Validator
+    from jsonschema import validators as _jsonschema_validators
+
+    STRICT_INT_TYPE_CHECKER: Any = _Draft202012Validator.TYPE_CHECKER.redefine(
+        "integer",
+        lambda _checker, instance: isinstance(instance, int) and not isinstance(instance, bool),
+    )
+    StrictDraft202012Validator: Any = _jsonschema_validators.extend(
+        _Draft202012Validator,
+        type_checker=STRICT_INT_TYPE_CHECKER,
+    )
+except ImportError:  # pragma: no cover - permite uso sem jsonschema na normalização pura
+    STRICT_INT_TYPE_CHECKER = None
+    StrictDraft202012Validator = None
+
+
 def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[str]:
     """Valida invariantes cruzados de segurança não expressos diretamente em JSON Schema."""
     if not isinstance(fc_payload, dict):
@@ -481,6 +498,16 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
         if isinstance(arm, dict):
             start = arm.get("range_start")
             end = arm.get("range_end")
+            if isinstance(start, float):
+                violations.append(
+                    f"{prefix}modes.arm.range_start: "
+                    f"range_start ({start}) deve ser inteiro estrito (float proibido)"
+                )
+            if isinstance(end, float):
+                violations.append(
+                    f"{prefix}modes.arm.range_end: "
+                    f"range_end ({end}) deve ser inteiro estrito (float proibido)"
+                )
             if _is_strict_int(start) and _is_strict_int(end) and start >= end:
                 violations.append(
                     f"{prefix}modes.arm.range_start: "
@@ -494,6 +521,16 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
                     continue
                 start = entry.get("range_start")
                 end = entry.get("range_end")
+                if isinstance(start, float):
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_start: "
+                        f"range_start ({start}) deve ser inteiro estrito (float proibido)"
+                    )
+                if isinstance(end, float):
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_end: "
+                        f"range_end ({end}) deve ser inteiro estrito (float proibido)"
+                    )
                 if _is_strict_int(start) and _is_strict_int(end) and start >= end:
                     violations.append(
                         f"{prefix}modes.additional_modes.{idx}.range_start: "
@@ -530,6 +567,17 @@ def _validate_bundle_arm_coupling(fc_payload: Any, radio_payload: Any) -> list[s
     disarmed_us = arm_switch.get("disarmed_us")
     armed_us = arm_switch.get("armed_us")
 
+    for field_path, value in (
+        ("flight_controller.modes.arm.range_start", range_start),
+        ("flight_controller.modes.arm.range_end", range_end),
+        ("radio.arm_switch.disarmed_us", disarmed_us),
+        ("radio.arm_switch.armed_us", armed_us),
+    ):
+        if isinstance(value, float):
+            violations.append(
+                f"bundle.arm_coupling: {field_path} ({value}) deve ser inteiro estrito (float proibido)"
+            )
+
     if _is_strict_int(range_start) and _is_strict_int(range_end) and range_start < range_end:
         if _is_strict_int(disarmed_us) and range_start <= disarmed_us <= range_end:
             violations.append(
@@ -553,7 +601,16 @@ def validate_profile(
     schemas_dir: Path = DEFAULT_SCHEMAS_DIR,
 ) -> list[str]:
     """Valida um payload JSON contra um schema fechado local e retorna lista de erros."""
-    from jsonschema import Draft202012Validator
+    if StrictDraft202012Validator is None:
+        from jsonschema import Draft202012Validator, validators
+
+        strict_checker = Draft202012Validator.TYPE_CHECKER.redefine(
+            "integer",
+            lambda _checker, instance: isinstance(instance, int) and not isinstance(instance, bool),
+        )
+        validator_cls: Any = validators.extend(Draft202012Validator, type_checker=strict_checker)
+    else:
+        validator_cls = StrictDraft202012Validator
 
     schemas_by_file, registry = load_offline_schema_registry(schemas_dir)
     if schema_filename not in schemas_by_file:
@@ -561,7 +618,7 @@ def validate_profile(
             f"FAIL_CLOSED: schema `{schema_filename}` não encontrado em {schemas_dir}"
         )
 
-    validator = Draft202012Validator(schemas_by_file[schema_filename], registry=registry)
+    validator = validator_cls(schemas_by_file[schema_filename], registry=registry)
     errors = sorted(validator.iter_errors(payload), key=lambda err: list(err.absolute_path))
     formatted: list[str] = []
     for err in errors:
@@ -605,6 +662,38 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise FlightConfigValidationError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida no pacote de configuração de voo: {key!r}"
+            )
+        obj[key] = value
+    return obj
+
+
+def _assert_unicode_nfc(value: Any, path: str = "$") -> None:
+    if isinstance(value, str):
+        if not unicodedata.is_normalized("NFC", value):
+            raise FlightConfigValidationError(
+                f"FAIL_CLOSED: string fora da forma normal Unicode NFC em `{path}`."
+            )
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_path = f"{path}.{key}"
+            if not unicodedata.is_normalized("NFC", key):
+                raise FlightConfigValidationError(
+                    f"FAIL_CLOSED: chave JSON fora da forma normal Unicode NFC em `{key_path}`."
+                )
+            _assert_unicode_nfc(item, key_path)
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_unicode_nfc(item, f"{path}[{idx}]")
+
+
 def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
     if raw_text.startswith("\ufeff"):
         raise FlightConfigValidationError(
@@ -613,7 +702,11 @@ def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
     if not raw_text or not raw_text.strip():
         raise FlightConfigValidationError("FAIL_CLOSED: entrada de pacote JSON vazia.")
     try:
-        parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except json.JSONDecodeError as exc:
         raise FlightConfigValidationError(
             f"FAIL_CLOSED: JSON inválido no pacote de configuração de voo: {exc}"
@@ -622,6 +715,7 @@ def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
         raise FlightConfigValidationError(
             "FAIL_CLOSED: pacote de configuração de voo deve ser um objeto JSON."
         )
+    _assert_unicode_nfc(parsed)
     return parsed
 
 
