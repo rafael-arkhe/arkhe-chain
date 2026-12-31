@@ -693,6 +693,16 @@ fn ast_dissociation_rejects_non_finite_and_out_of_range_criteria() {
         );
     }
 
+    assert!(
+        AstDissociationReport::from_paired_seed_metrics(
+            &coupled_metrics,
+            &lesioned_metrics,
+            &base_config.criteria,
+        )
+        .is_ok(),
+        "métricas pareadas de controle devem satisfazer os critérios padrão"
+    );
+
     let assert_rejected = |label: &str, bad_criteria: AstDissociationCriteria| {
         assert!(
             matches!(

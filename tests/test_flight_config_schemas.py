@@ -27,6 +27,7 @@ from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS_DIR = ROOT / "schemas" / "flight-config"
+PARITY_VECTORS_PATH = SCHEMAS_DIR / "fpv-gate-parity-vectors.v1.json"
 NORMALIZER_SCRIPT = ROOT / "scripts" / "flight_config_normalizer.py"
 
 sys.path.insert(0, str(ROOT))
@@ -322,6 +323,89 @@ def test_cli_accepts_safe_diff_all_and_fails_closed_on_unsafe_input(tmp_path: Pa
     assert "FAIL_CLOSED:" in fail_proc.stderr
 
 
+def test_normalizer_parity_with_canonical_vectors() -> None:
+    """Valida paridade estrita do normalizador e schemas contra o contrato pinado de arkhe-fpv-gate."""
+    assert PARITY_VECTORS_PATH.is_file(), f"Fixture canônico pinado ausente: {PARITY_VECTORS_PATH}"
+    bundle = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    assert bundle["schema_version"] == "arkhe.flight-config.fpv-gate-parity-vectors.v1"
+
+    authority = bundle["canonical_authority"]
+    assert authority["repository"] == "rafael-arkhe/arkhe-os"
+    assert authority["crate"] == "arkhe-fpv-gate"
+    pinned_commit = authority["pinned_commit"]
+    assert isinstance(pinned_commit, str) and len(pinned_commit) == 40
+    assert all(ch in "0123456789abcdef" for ch in pinned_commit)
+
+    policy = bundle["policy"]
+    assert policy["min_elrs_major_version"] == 3
+    assert policy["aux_conflict_resolution"] == "last_write_wins_by_slot_index"
+    assert policy["aux_active_range_us"] == [900, 2100]
+
+    base_diff = bundle["base_valid_diff_all"]
+    diff_vectors = bundle["diff_all_vectors"]
+    radio_vectors = bundle["radio_profile_vectors"]
+    assert diff_vectors, "Contrato canônico deve conter vetores de diff all."
+    assert radio_vectors, "Contrato canônico deve conter vetores de perfil de rádio ELRS."
+
+    for vec in diff_vectors:
+        vec_id = vec["id"]
+        raw_diff = base_diff
+        if "prefix" in vec:
+            raw_diff = vec["prefix"] + raw_diff
+        if "append_lines" in vec:
+            raw_diff = raw_diff.rstrip("\n") + "\n" + "\n".join(vec["append_lines"]) + "\n"
+
+        expected = vec["expected"]
+        if expected == "parse_error":
+            with pytest.raises(normalizer.FlightConfigNormalizationError) as exc_info:
+                normalizer.normalize_diff_all(raw_diff)
+            assert "FAIL_CLOSED" in str(exc_info.value), (
+                f"[{vec_id}] erro de parsing deve ser fail-closed: {exc_info.value}"
+            )
+        elif expected == "schema_error":
+            profile = normalizer.normalize_diff_all(raw_diff)
+            errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+            assert errors, f"[{vec_id}] esperado erro de schema fail-closed, obtido errors=[]."
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert any(needle in err for err in errors), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {errors}"
+                )
+        elif expected == "valid":
+            profile = normalizer.normalize_diff_all(raw_diff)
+            errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+            assert errors == [], f"[{vec_id}] vetor válido rejeitado indevidamente: {errors}"
+        else:
+            pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
+
+    for vec in radio_vectors:
+        vec_id = vec["id"]
+        radio = normalizer.normalize_radio_profile(
+            edgetx_version=vec["edgetx_version"],
+            elrs_tx_version=vec["elrs_tx_version"],
+            elrs_rx_version=vec["elrs_rx_version"],
+        )
+        assert radio["link"]["major_version_match"] is vec["expected_major_version_match"], (
+            f"[{vec_id}] major_version_match divergente: {radio['link']}"
+        )
+
+        errors = normalizer.validate_profile(radio, normalizer.RADIO_PROFILE_SCHEMA)
+        expected = vec["expected"]
+        if expected == "valid":
+            assert errors == [], f"[{vec_id}] perfil de rádio válido rejeitado: {errors}"
+        elif expected == "schema_error":
+            assert errors, f"[{vec_id}] perfil de rádio inseguro aceito com errors=[]."
+            if vec.get("test_forged_match_flag"):
+                forged = copy.deepcopy(radio)
+                forged["link"]["major_version_match"] = True
+                forged_errors = normalizer.validate_profile(forged, normalizer.RADIO_PROFILE_SCHEMA)
+                assert forged_errors, (
+                    f"[{vec_id}] schema deve rejeitar mesmo com major_version_match adulterado."
+                )
+        else:
+            pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
+
+
 def test_aux_slot_clear_and_overwrite_fail_closed() -> None:
     # 1. Limpar slot 0 de ARM com faixa inativa (900 900) deve remover ARM (last-write-wins)
     diff_cleared_arm = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 0 0 0 900 900 0 0\n"
@@ -521,10 +605,17 @@ def test_radio_profile_rejects_elrs_below_v3(tx_version: str, rx_version: str) -
         elrs_tx_version=tx_version,
         elrs_rx_version=rx_version,
     )
-    assert legacy_radio["link"]["major_version_match"] is True
+    assert legacy_radio["link"]["major_version_match"] is False
     errors = normalizer.validate_profile(legacy_radio, normalizer.RADIO_PROFILE_SCHEMA)
     assert errors, f"ELRS {tx_version}/{rx_version} (< 3.x) deveria ser rejeitado."
     assert any("tx_major" in err or "rx_major" in err or "oneOf" in err for err in errors)
+
+    forged = copy.deepcopy(legacy_radio)
+    forged["link"]["major_version_match"] = True
+    forged_errors = normalizer.validate_profile(forged, normalizer.RADIO_PROFILE_SCHEMA)
+    assert forged_errors, (
+        f"ELRS {tx_version}/{rx_version} (< 3.x) deve falhar mesmo com major_version_match adulterado."
+    )
 
 
 def test_validate_profile_rejects_inverted_lipo_thresholds_and_arm_range() -> None:
