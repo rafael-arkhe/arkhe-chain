@@ -953,6 +953,7 @@ dependencies = [
  "arkhe-mcu-audit-adapter",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-transport",
  "arkhe-wormgraph",
  "blake3",
  "clap",
