@@ -1,5 +1,6 @@
 import hmac
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
@@ -78,6 +79,33 @@ _HYBRID_BYTES_FIELDS = (
 )
 
 _AttestationT = TypeVar("_AttestationT", bound="Attestation")
+_STRICT_LOWER_HEX_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
+
+
+def decode_strict_hex(
+    raw: str,
+    *,
+    field_name: str,
+    expected_bytes: int | None = None,
+) -> bytes:
+    """Decodifica hexadecimal ASCII minúsculo estrito (sem whitespace ou maiúsculas)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"campo '{field_name}' deve ser hex não vazio")
+    if not raw or len(raw) % 2 != 0:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): esperado hexadecimal não vazio de comprimento par"
+        )
+    if _STRICT_LOWER_HEX_RE.fullmatch(raw) is None:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): esperado hexadecimal ASCII minúsculo estrito"
+        )
+    decoded = bytes.fromhex(raw)
+    if expected_bytes is not None and len(decoded) != expected_bytes:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): esperado {expected_bytes} bytes, "
+            f"recebido {len(decoded)}"
+        )
+    return decoded
 
 
 def _require_native():
