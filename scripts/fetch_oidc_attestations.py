@@ -155,15 +155,19 @@ def fetch_pinned_attestations(
             )
             continue
 
+        dest = output_dir / out_filename
         try:
             serialized_bundle = (
                 json.dumps(matched_bundle, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             )
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
+            errors.append(
+                f"Bundle OIDC de '{repo}' contém valor JSON não-finito proibido pela disciplina AACA/F0.1: {exc}"
+            )
+            continue
+        except TypeError as exc:
             errors.append(f"Falha ao serializar bundle OIDC Sigstore estrito para '{repo}': {exc}")
             continue
-
-        dest = output_dir / out_filename
         dest.write_text(serialized_bundle, encoding="utf-8")
         fetched[repo] = dest
 
