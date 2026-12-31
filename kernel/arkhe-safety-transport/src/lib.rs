@@ -16,6 +16,14 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::Semaphore;
 
+pub mod hardened_listener;
+#[cfg(unix)]
+pub use hardened_listener::{current_effective_uid, HardenedUnixConnection};
+pub use hardened_listener::{
+    HardenedConnectionGuard, HardenedUnixListener, HardenedUnixListenerConfig,
+    DEFAULT_HARDENED_SOCKET_MODE,
+};
+
 /// Limite padrão de clientes simultâneos aceitos por um servidor UDS do plano de segurança.
 pub const DEFAULT_UDS_MAX_CONCURRENT_CLIENTS: usize = 64;
 
@@ -401,7 +409,7 @@ fn validate_read_bounds(max_line_bytes: usize, timeout: Duration) -> Result<(), 
     Ok(())
 }
 
-fn classify_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
+pub(crate) fn classify_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
     match err.kind() {
         ErrorKind::TimedOut | ErrorKind::WouldBlock => TransportError::ReadTimeout {
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),

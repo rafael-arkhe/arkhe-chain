@@ -1547,3 +1547,109 @@ fn concurrent_daemon_step_budget_and_heartbeat_never_leaks_slots() {
 
     daemon.shutdown();
 }
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn ipc_daemon_enforces_max_concurrent_clients_and_reaps_idle_connections_fail_closed() {
+    use arkhe_ethercat_bus::UdsServerLimits;
+
+    let dir = tempfile::tempdir().unwrap();
+    let signing_key = SigningKey::from_bytes(&[96u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    // 1. Limites inválidos devem falhar fechado em EtherCatDaemonHandle::spawn.
+    for invalid_limits in [
+        UdsServerLimits {
+            max_concurrent_clients: 0,
+            ..DaemonConfig::default_ipc_limits()
+        },
+        UdsServerLimits {
+            idle_read_timeout: Duration::ZERO,
+            ..DaemonConfig::default_ipc_limits()
+        },
+        UdsServerLimits {
+            max_line_bytes: 0,
+            ..DaemonConfig::default_ipc_limits()
+        },
+    ] {
+        let mut bad_cfg =
+            DaemonConfig::simulation(dir.path().join("invalid_limits.sock"), verifying_key);
+        bad_cfg.ipc_limits = invalid_limits;
+        match EtherCatDaemonHandle::spawn(bad_cfg) {
+            Ok(handle) => {
+                handle.shutdown();
+                panic!("spawn deve rejeitar fail-closed limites IPC inválidos: {invalid_limits:?}");
+            }
+            Err(DaemonError::InvalidIpcLimits(_)) => {}
+            Err(other) => {
+                panic!("esperado DaemonError::InvalidIpcLimits, obtido {other:?}");
+            }
+        }
+    }
+
+    // 2. Configura daemon com teto de 2 clientes simultâneos e idle_read_timeout curto (250 ms).
+    let sock = dir.path().join("ipc_uds_limits.sock");
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.ipc_limits = UdsServerLimits {
+        max_concurrent_clients: 2,
+        idle_read_timeout: Duration::from_millis(250),
+        max_line_bytes: MAX_IPC_FRAME_BYTES,
+    };
+    let daemon =
+        EtherCatDaemonHandle::spawn(cfg).expect("daemon com ipc_limits válidos deve iniciar");
+
+    // Abre 2 conexões ociosas (sem enviar '\n'), ocupando os 2 permits do semáforo.
+    let _idle1 = UnixStream::connect(&sock).unwrap();
+    let _idle2 = UnixStream::connect(&sock).unwrap();
+    thread::sleep(Duration::from_millis(40));
+
+    // 3. A 3ª conexão simultânea excede max_concurrent_clients = 2 e deve ser rejeitada fail-closed.
+    {
+        let mut excess = UnixStream::connect(&sock).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        excess
+            .set_write_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let _ = excess.write_all(b"{\"op\":\"get_snapshot\"}\n");
+        let _ = excess.flush();
+
+        let mut reader = BufReader::new(excess);
+        let mut line = String::new();
+        let rejected = match reader.read_line(&mut line) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+        };
+        assert!(
+            rejected,
+            "3ª conexão simultânea com max_concurrent_clients=2 deve ser rejeitada fail-closed (line={line:?})"
+        );
+    }
+
+    // 4. Sem fechar _idle1/_idle2 no lado cliente, aguarda idle_read_timeout para o daemon
+    //    colher (reap) as conexões ociosas e liberar os permits do semáforo.
+    thread::sleep(Duration::from_millis(400));
+
+    let mut healthy = UnixStream::connect(&sock).unwrap();
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    match send_req(&mut healthy, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(telemetry.transport_mode, TransportMode::InMemorySimulation);
+            assert_eq!(telemetry.joints.len(), DOF_COUNT);
+        }
+        other => panic!(
+            "após coleta das conexões ociosas por idle_read_timeout, cliente válido deve receber Telemetry, obtido {other:?}"
+        ),
+    }
+
+    daemon.shutdown();
+}

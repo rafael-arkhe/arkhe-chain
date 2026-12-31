@@ -2842,3 +2842,114 @@ async fn outbox_append_partial_anchor_failure_preserves_wal_and_anchor_consisten
     let _ = fs::remove_file(&outbox_path);
     let _ = fs::remove_file(&anchor_path);
 }
+
+#[tokio::test]
+async fn outbox_bloom_filter_false_positive_clears_against_authoritative_storage() {
+    use arkhe_runtime::exec_dispatch::{
+        ChecksummedBloomFilter, FilterLookupOutcome, OutboxWalTailAnchor,
+    };
+
+    // DB-T14 (DB-ASI-I14, DB-ASI-I10 / TM-DB-10):
+    // 1. Persiste uma entrada real no storage autoritativo do outbox (FileDurableDispatchOutbox).
+    let outbox_path = temp_outbox_path("db-t14-bloom-false-positive");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t14-fp-14";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("abertura do outbox durável para DB-T14 deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let persisted_intent = local_intent("db-t14-alice", b"req-db-t14-persisted-1");
+    let persisted_key = deterministic_idempotency_key(&persisted_intent);
+    executor
+        .execute(&persisted_intent)
+        .await
+        .expect("entrada persistida deve confirmar Commit no outbox autoritativo");
+
+    let absent_key = "db-t14-absent-key-never-persisted";
+    assert!(
+        outbox
+            .get_entry(absent_key)
+            .await
+            .expect("consulta autoritativa no outbox deve suceder")
+            .is_none(),
+        "chave ausente não pode existir no storage autoritativo do outbox"
+    );
+
+    // 2. Satura deterministicamente um ChecksummedBloomFilter compacto (64 bits, k=4)
+    //    inserindo chaves distintas (incluindo persisted_key, nunca absent_key) até
+    //    forçar um falso positivo genuíno: may_contain(absent_key) == Ok(true).
+    let mut compact_filter =
+        ChecksummedBloomFilter::new(64, 4).expect("construção do filtro compacto de 64 bits");
+    compact_filter.insert(&persisted_key);
+
+    let mut saturated = false;
+    for idx in 0..512usize {
+        let filler_key = format!("db-t14-saturate-key-{idx}");
+        assert_ne!(filler_key, absent_key);
+        compact_filter.insert(&filler_key);
+        if compact_filter
+            .may_contain(absent_key)
+            .expect("filtro íntegro não deve reportar corrupção")
+        {
+            saturated = true;
+            break;
+        }
+    }
+    assert!(
+        saturated,
+        "filtro compacto de 64 bits deve saturar deterministicamente para produzir falso positivo"
+    );
+    compact_filter.verify_integrity().expect(
+        "filtro saturado deve manter integridade de checksum intacta (falso positivo puro)",
+    );
+    assert_eq!(compact_filter.may_contain(absent_key), Ok(true));
+
+    // 3. Carrega o snapshot autoritativo do outbox em disco e confirma que
+    //    lookup_with_authoritative_fallback(absent_key, ...) consulta o storage autoritativo
+    //    e limpa o falso positivo retornando FilterLookupOutcome::FalsePositiveCleared (zero leitura fantasma).
+    let authoritative_entries = load_outbox_file(&outbox_path)
+        .expect("storage autoritativo do outbox deve ser legível")
+        .entries;
+    assert!(authoritative_entries.contains_key(&persisted_key));
+    assert!(!authoritative_entries.contains_key(absent_key));
+
+    let mut authoritative_lookups = 0usize;
+    let fp_outcome = compact_filter.lookup_with_authoritative_fallback(absent_key, |k| {
+        authoritative_lookups += 1;
+        authoritative_entries.get(k).cloned()
+    });
+    assert_eq!(
+        authoritative_lookups, 1,
+        "falso positivo do filtro Bloom deve obrigatoriamente disparar consulta ao storage autoritativo"
+    );
+    assert!(
+        matches!(fp_outcome, FilterLookupOutcome::FalsePositiveCleared),
+        "esperado FilterLookupOutcome::FalsePositiveCleared (zero leitura fantasma), obtido: {fp_outcome:?}"
+    );
+
+    // 4. Controle positivo no mesmo filtro saturado: chave realmente persistida retorna AuthoritativeHit.
+    let hit_outcome = compact_filter.lookup_with_authoritative_fallback(&persisted_key, |k| {
+        authoritative_entries.get(k).cloned()
+    });
+    assert!(
+        matches!(
+            hit_outcome,
+            FilterLookupOutcome::AuthoritativeHit(ref entry)
+                if entry.idempotency_key == persisted_key && entry.state == EffectLedgerState::Commit
+        ),
+        "chave realmente persistida deve retornar AuthoritativeHit, obtido: {hit_outcome:?}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}

@@ -1,4 +1,10 @@
-"""Testes de contrato para healthchecks de containers, hardening não-root e toolchain Rust."""
+"""Testes de contrato para healthchecks de containers, hardening não-root e toolchain Rust.
+
+Contrato canônico de healthcheck (`--probe-readyz`, sem `curl` nem `fetch(` inline):
+- `mcp` (`ops/mcp/Dockerfile`): `["CMD", "node", "src/index.js", "--probe-readyz"]`
+- `runtime` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
+- `runtime-gpu` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
+"""
 
 from __future__ import annotations
 
@@ -34,6 +40,21 @@ DEPENDABOT_EXCLUDED_DIR_PARTS = frozenset(
 )
 DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
 MAX_DEPENDABOT_OPEN_PRS = 5
+
+# Contrato canônico de healthcheck `--probe-readyz` entre `docker-compose.yml`
+# e os Dockerfiles finais (`ops/mcp/Dockerfile` e `ops/runtime/Dockerfile`),
+# sem dependência de `curl` nem `fetch(` inline.
+CANONICAL_PROBE_READYZ_HEALTHCHECKS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "mcp": ("ops/mcp/Dockerfile", ("CMD", "node", "src/index.js", "--probe-readyz")),
+    "runtime": (
+        "ops/runtime/Dockerfile",
+        ("CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"),
+    ),
+    "runtime-gpu": (
+        "ops/runtime/Dockerfile",
+        ("CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"),
+    ),
+}
 
 
 def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
@@ -174,6 +195,15 @@ def _final_stage_user(stage_lines: list[str]) -> str | None:
     return user_value
 
 
+def _final_stage_healthcheck(stage_lines: list[str]) -> str | None:
+    """Retorna a última instrução HEALTHCHECK declarada no estágio final."""
+    healthcheck_line: str | None = None
+    for line in stage_lines:
+        if re.match(r"^HEALTHCHECK\s+", line, flags=re.IGNORECASE):
+            healthcheck_line = line.strip()
+    return healthcheck_line
+
+
 def _is_nonroot_user(user_spec: str | None) -> bool:
     """Valida que USER está definido e não aponta para root nem UID 0."""
     if not user_spec:
@@ -292,7 +322,11 @@ def _discover_repo_ecosystems(root: Path = ROOT) -> set[str]:
                 ecosystems.add("pip")
             elif name == "package.json":
                 ecosystems.add("npm")
-            elif name == "Dockerfile" or name.startswith("Dockerfile.") or name.endswith(".Dockerfile"):
+            elif (
+                name == "Dockerfile"
+                or name.startswith("Dockerfile.")
+                or name.endswith(".Dockerfile")
+            ):
                 ecosystems.add("docker")
             elif name == "go.mod":
                 ecosystems.add("gomod")
@@ -363,9 +397,7 @@ def _audit_dependabot_multi_ecosystem(
             if isinstance(entry.get("directory"), str) and str(entry["directory"]).strip():
                 raw_dirs.append(str(entry["directory"]).strip())
             if isinstance(entry.get("directories"), list):
-                raw_dirs.extend(
-                    str(d).strip() for d in entry["directories"] if str(d).strip()
-                )
+                raw_dirs.extend(str(d).strip() for d in entry["directories"] if str(d).strip())
             if not raw_dirs:
                 violations.append(
                     f"dependabot-missing-directory: entrada `{eco}` sem `directory` ou `directories`."
@@ -394,7 +426,7 @@ def _audit_dependabot_multi_ecosystem(
             if interval != "weekly":
                 violations.append(
                     f"dependabot-schedule-not-weekly: entrada `{eco}` deve declarar "
-                    f"`schedule.interval: \"weekly\"` (encontrado: {interval!r})."
+                    f'`schedule.interval: "weekly"` (encontrado: {interval!r}).'
                 )
 
             pr_limit = entry.get("open-pull-requests-limit")
@@ -447,6 +479,7 @@ class ContainerHardeningTests(unittest.TestCase):
         services = _parse_compose_services(compose_text)
 
         self.assertIn("runtime", services)
+        self.assertIn("runtime-gpu", services)
         self.assertIn("mcp", services)
 
         for service_name, meta in services.items():
@@ -476,11 +509,86 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertNotIn(
             "curl",
             mcp_hc,
-            "Serviço 'mcp' deve usar probe nativo Node em vez de curl em node:24-alpine.",
+            "Serviço 'mcp' deve usar probe nativo Node (--probe-readyz) em vez de curl em node:24-alpine.",
+        )
+        self.assertNotIn(
+            "fetch(",
+            mcp_hc,
+            "Serviço 'mcp' não deve usar fetch( inline no healthcheck; use --probe-readyz.",
         )
         self.assertIn("node", mcp_hc)
-        self.assertIn("fetch(", mcp_hc)
-        self.assertIn("http://127.0.0.1:8787/readyz", mcp_hc)
+        self.assertIn("src/index.js", mcp_hc)
+        self.assertIn("--probe-readyz", mcp_hc)
+
+        for runtime_service in ("runtime", "runtime-gpu"):
+            runtime_hc = services[runtime_service].get("healthcheck_test", "")
+            self.assertNotIn(
+                "curl",
+                runtime_hc,
+                f"Serviço '{runtime_service}' deve usar probe nativo --probe-readyz em vez de curl.",
+            )
+            self.assertNotIn(
+                "fetch(",
+                runtime_hc,
+                f"Serviço '{runtime_service}' não deve usar fetch( inline no healthcheck.",
+            )
+            self.assertIn("/usr/local/bin/arkhe-runtime", runtime_hc)
+            self.assertIn("--probe-readyz", runtime_hc)
+
+        for service_name, (
+            expected_dockerfile,
+            expected_compose_cmd,
+        ) in CANONICAL_PROBE_READYZ_HEALTHCHECKS.items():
+            with self.subTest(service=service_name, dockerfile=expected_dockerfile):
+                service_meta = services[service_name]
+                self.assertEqual(
+                    service_meta.get("dockerfile"),
+                    expected_dockerfile,
+                    f"Serviço '{service_name}' deve referenciar {expected_dockerfile}.",
+                )
+                hc_test = service_meta.get("healthcheck_test", "")
+                self.assertEqual(
+                    json.loads(hc_test),
+                    list(expected_compose_cmd),
+                    f"Serviço '{service_name}' divergiu do contrato canônico --probe-readyz "
+                    f"em docker-compose.yml (encontrado: {hc_test!r}).",
+                )
+
+                df_path = ROOT / expected_dockerfile
+                self.assertTrue(
+                    df_path.is_file(), f"Dockerfile esperado não encontrado: {expected_dockerfile}"
+                )
+                stages = _split_dockerfile_stages(df_path.read_text(encoding="utf-8"))
+                self.assertTrue(stages, f"Dockerfile sem instrução FROM: {expected_dockerfile}")
+                df_hc = _final_stage_healthcheck(stages[-1])
+                self.assertIsNotNone(
+                    df_hc,
+                    f"{expected_dockerfile} deve declarar HEALTHCHECK usando --probe-readyz.",
+                )
+                assert df_hc is not None
+                self.assertNotIn(
+                    "curl",
+                    df_hc,
+                    f"{expected_dockerfile} não deve depender de curl no HEALTHCHECK.",
+                )
+                self.assertNotIn(
+                    "fetch(",
+                    df_hc,
+                    f"{expected_dockerfile} não deve usar fetch( inline no HEALTHCHECK.",
+                )
+                self.assertIn("--probe-readyz", df_hc)
+                cmd_match = re.search(r"\bCMD\s+(\[.*\])\s*$", df_hc)
+                self.assertIsNotNone(
+                    cmd_match,
+                    f"{expected_dockerfile} deve declarar HEALTHCHECK em formato exec JSON CMD [...]: {df_hc!r}",
+                )
+                assert cmd_match is not None
+                self.assertEqual(
+                    json.loads(cmd_match.group(1)),
+                    list(expected_compose_cmd[1:]),
+                    f"HEALTHCHECK em {expected_dockerfile} deve manter paridade exata com "
+                    f"docker-compose.yml para o serviço '{service_name}'.",
+                )
 
         dockerfiles = _discover_dockerfiles()
         self.assertTrue(dockerfiles, "Nenhum Dockerfile descoberto no repositório.")
@@ -810,9 +918,7 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
                 self.assertIn("ALL", svc.get("cap_drop", []))
                 self.assertIs(svc.get("read_only"), True)
-                rendered_tmpfs = dict(
-                    _parse_tmpfs_spec(str(item)) for item in svc.get("tmpfs", [])
-                )
+                rendered_tmpfs = dict(_parse_tmpfs_spec(str(item)) for item in svc.get("tmpfs", []))
                 self.assertIn("/tmp", rendered_tmpfs)
                 self.assertIn("nosuid", rendered_tmpfs["/tmp"])
                 self.assertIn("nodev", rendered_tmpfs["/tmp"])
@@ -1955,7 +2061,7 @@ class ContainerHardeningTests(unittest.TestCase):
             (tmp_root / ".github" / "workflows" / "ci.yml").write_text(
                 "name: CI\non: [push]\n", encoding="utf-8"
             )
-            (tmp_root / "Cargo.toml").write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            (tmp_root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
             (tmp_root / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
             (tmp_root / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
             (tmp_root / "ops" / "app").mkdir(parents=True, exist_ok=True)
