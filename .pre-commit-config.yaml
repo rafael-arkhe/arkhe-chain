@@ -182,6 +182,12 @@ repos:
         language: system
         files: '^(schemas/l2-model-manifest\.v1\.schema\.json|models/l2-manifests/.*\.json|scripts/check_l2_manifest_audit\.py)$'
         pass_filenames: false
+      - id: check-boundaries
+        name: Verificador de fronteiras cognitivas e allowlist de dependências (Cargo.lock)
+        entry: python3 scripts/check_boundaries.py
+        language: system
+        files: '^(Cargo\.toml|Cargo\.lock|cognition/|config/cognition-dependencies\.json|scripts/check_boundaries\.py|scripts/cognition_dependencies\.py)'
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
