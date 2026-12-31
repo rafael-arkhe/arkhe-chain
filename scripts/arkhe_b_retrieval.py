@@ -35,8 +35,8 @@ def verify_pinned_nli_model(nli_model):
     if (
         not isinstance(expected, str)
         or len(expected) != 64
-        or any(c not in "0123456789abcdef" for c in expected)
         or expected == "0" * 64
+        or any(c not in "0123456789abcdef" for c in expected)
     ):
         raise ValueError("nli_model.sha256 must be non-zero 64-char lowercase hex")
     path = nli_model.get("path")

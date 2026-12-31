@@ -7,6 +7,7 @@ Never calls Rust/FFI to compute lexical outcomes. Not semantic verification.
 import argparse
 import hashlib
 import json
+import math
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -151,10 +152,17 @@ def matches_native(expected, observed, claim):
         match = re.fullmatch(
             r'InsufficientSupport \{ claim: ("(?:[^"\\]|\\.)*"), score: ([0-9.eE+-]+) \}', reason
         )
-        return bool(
-            match
-            and strict_json(match[1]) == claim["text"]
-            and float(match[2]) == expected["jaccard_score"]
+        if not match:
+            return False
+        try:
+            parsed_claim = strict_json(match[1])
+            score = float(match[2])
+        except ValueError:
+            return False
+        return (
+            math.isfinite(score)
+            and parsed_claim == claim["text"]
+            and score == expected["jaccard_score"]
         )
     return False
 
@@ -211,8 +219,8 @@ def _is_sha256_hex(value):
     return (
         isinstance(value, str)
         and len(value) == 64
-        and all(c in "0123456789abcdef" for c in value)
         and value != "0" * 64
+        and all(c in "0123456789abcdef" for c in value)
     )
 
 
@@ -286,6 +294,8 @@ def check_export(directory):
         manifest_path = directory / "manifest.json"
         if manifest_path.is_file():
             manifest = load(manifest_path)
+            if not isinstance(manifest, dict):
+                raise ValueError("frozen manifest must be a JSON object")
             if manifest.get("nli_model_digest") != nli_digest:
                 raise ValueError("citation report nli_model_digest differs from frozen manifest")
             sampling = manifest.get("sampling")
