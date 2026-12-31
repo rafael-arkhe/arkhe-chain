@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -873,6 +874,246 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_syn, 1)
+
+    def test_export_ledger_bundle_rejects_non_strict_json_and_non_finite_dump(self) -> None:
+        """Contrato AACA/F0.1: rejeita key shadowing, colisão NFC, NaN/Infinity/1e309 e dump não-finito."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            sf_cases = {
+                "key_shadowing": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": true, "synthetic": false, "apex_coverage_percent": 88.2}'
+                ),
+                "nfc_collision": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, '
+                    '"caf\\u00e9": 1, "cafe\\u0301": 2}'
+                ),
+                "nan": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, "latency_ms": NaN}'
+                ),
+                "infinity": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, "latency_ms": Infinity}'
+                ),
+                "neg_infinity": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, "latency_ms": -Infinity}'
+                ),
+                "float_overflow": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, "latency_ms": 1e309}'
+                ),
+                "neg_float_overflow": (
+                    '{"sandbox_org_id": "00D000000000062EAA", "is_sandbox": true, '
+                    '"salesforce_compilation_verified": true, "passed": true, '
+                    '"synthetic": false, "apex_coverage_percent": 88.2, "latency_ms": -1e309}'
+                ),
+                "non_object_root": "[]",
+            }
+            for label, raw_json in sf_cases.items():
+                sf_path = root / f"sf-{label}.json"
+                sf_path.write_text(raw_json, encoding="utf-8")
+                sf_out = root / f"ledger-sf-{label}.json"
+                with self.subTest(kind="salesforce", case=label):
+                    with self.assertRaises(ValueError):
+                        exporter.export_salesforce_bundle(
+                            validation_json_path=sf_path,
+                            commit_sha=COMMIT_SHA,
+                            workload_id=VALID_WORKLOAD_ID,
+                            trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                            ci_run_id="99887766",
+                            signer_identity="github-actions@arkhe-chain",
+                            oidc_issuer="https://token.actions.githubusercontent.com",
+                            certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                            executed_at_utc="2026-12-13T09:00:00Z",
+                        )
+                    rc = exporter.main(
+                        [
+                            "salesforce",
+                            "--validation-json",
+                            str(sf_path),
+                            "--commit-sha",
+                            COMMIT_SHA,
+                            "--workload-id",
+                            VALID_WORKLOAD_ID,
+                            "--trusted-base-manifest-sha256",
+                            VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                            "--ci-run-id",
+                            "99887766",
+                            "--signer-identity",
+                            "github-actions@arkhe-chain",
+                            "--certificate-identity",
+                            "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                            "--executed-at-utc",
+                            "2026-12-13T09:00:00Z",
+                            "--out",
+                            str(sf_out),
+                        ]
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(sf_out.exists())
+
+            pod_vectors = json.dumps([{"id": f"v-{i}", "status": "PASS"} for i in range(22)])
+            pod_base = (
+                f'"engine": "podman", "rootless": true, "synthetic": false, '
+                f'"vectors": {pod_vectors}, '
+                f'"seccomp": {{"actual_sha256": "{ev.PODMAN_PINNED_SECCOMP_SHA256}"}}, '
+                f'"teardown": {{"clean": true}}'
+            )
+            pod_cases = {
+                "key_shadowing": (
+                    f'{{"runtime_verified": false, "runtime_verified": true, {pod_base}}}'
+                ),
+                "nfc_collision": (
+                    f'{{"runtime_verified": true, {pod_base}, "caf\\u00e9": 1, "cafe\\u0301": 2}}'
+                ),
+                "nan": f'{{"runtime_verified": true, {pod_base}, "metric": NaN}}',
+                "infinity": f'{{"runtime_verified": true, {pod_base}, "metric": Infinity}}',
+                "neg_infinity": f'{{"runtime_verified": true, {pod_base}, "metric": -Infinity}}',
+                "float_overflow": f'{{"runtime_verified": true, {pod_base}, "metric": 1e309}}',
+                "neg_float_overflow": f'{{"runtime_verified": true, {pod_base}, "metric": -1e309}}',
+                "non_object_root": "[]",
+            }
+            for label, raw_json in pod_cases.items():
+                pod_path = root / f"pod-{label}.json"
+                pod_path.write_text(raw_json, encoding="utf-8")
+                pod_out = root / f"ledger-pod-{label}.json"
+                with self.subTest(kind="podman", case=label):
+                    with self.assertRaises(ValueError):
+                        exporter.export_podman_bundle(
+                            report_json_path=pod_path,
+                            commit_sha=COMMIT_SHA,
+                            workload_id=VALID_WORKLOAD_ID,
+                            trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                            host_os_arch="Ubuntu 24.04 x86_64",
+                            signer_identity="ops@acme.org",
+                            oidc_issuer="https://token.actions.githubusercontent.com",
+                            certificate_identity="https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                            executed_at_utc="2026-12-13T09:10:00Z",
+                        )
+                    rc = exporter.main(
+                        [
+                            "podman",
+                            "--report-json",
+                            str(pod_path),
+                            "--host-os-arch",
+                            "Ubuntu 24.04 x86_64",
+                            "--commit-sha",
+                            COMMIT_SHA,
+                            "--workload-id",
+                            VALID_WORKLOAD_ID,
+                            "--trusted-base-manifest-sha256",
+                            VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                            "--signer-identity",
+                            "ops@acme.org",
+                            "--certificate-identity",
+                            "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                            "--executed-at-utc",
+                            "2026-12-13T09:10:00Z",
+                            "--out",
+                            str(pod_out),
+                        ]
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(pod_out.exists())
+
+            # Serialização final em exporter.main(): rejeita float não-finito (allow_nan=False)
+            sf_dummy = root / "sf-valid-dummy.json"
+            sf_dummy.write_text('{"sandbox_org_id": "00D000000000062EAA"}', encoding="utf-8")
+            for non_finite in (float("nan"), float("inf"), float("-inf")):
+                out_nf = root / f"ledger-dump-{non_finite}.json"
+                bad_bundle = {
+                    "schema": ev.SCHEMA_SALESFORCE,
+                    "apex_coverage_percent": non_finite,
+                }
+                with (
+                    self.subTest(kind="dump_allow_nan_false", value=non_finite),
+                    mock.patch.object(
+                        exporter, "export_salesforce_bundle", return_value=bad_bundle
+                    ),
+                    mock.patch.object(
+                        ev,
+                        "verify_evidence_bundle",
+                        return_value={"ok": True, "payload_sha256": "0" * 64},
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    exporter.main(
+                        [
+                            "salesforce",
+                            "--validation-json",
+                            str(sf_dummy),
+                            "--commit-sha",
+                            COMMIT_SHA,
+                            "--workload-id",
+                            VALID_WORKLOAD_ID,
+                            "--trusted-base-manifest-sha256",
+                            VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                            "--ci-run-id",
+                            "99887766",
+                            "--signer-identity",
+                            "github-actions@arkhe-chain",
+                            "--certificate-identity",
+                            "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                            "--out",
+                            str(out_nf),
+                        ]
+                    )
+                self.assertFalse(out_nf.exists())
+
+    def test_export_ledger_bundle_ast_forbids_bare_json_loads_and_unsafe_dumps(self) -> None:
+        """Guarda AST AACA/F0.1: bloqueia json.loads/load diretos e json.dumps/dump sem allow_nan=False."""
+        target = ROOT / "scripts/export_ledger_bundle.py"
+        tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
+        json_aliases = {"json"}
+        violations: list[str] = []
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json" and alias.asname:
+                        json_aliases.add(alias.asname)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in {"loads", "load", "dumps", "dump", "*"}:
+                        violations.append(
+                            f"{target.name}:{node.lineno}: from json import {alias.name}"
+                        )
+
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            owner = node.func.value
+            if not (isinstance(owner, ast.Name) and owner.id in json_aliases):
+                continue
+            if node.func.attr in {"loads", "load"}:
+                violations.append(f"{target.name}:{node.lineno}: {owner.id}.{node.func.attr}(")
+            elif node.func.attr in {"dumps", "dump"}:
+                has_allow_nan_false = any(
+                    kw.arg == "allow_nan"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False
+                    for kw in node.keywords
+                )
+                if not has_allow_nan_false:
+                    violations.append(
+                        f"{target.name}:{node.lineno}: {owner.id}.{node.func.attr}() sem allow_nan=False"
+                    )
+
+        self.assertEqual(
+            violations,
+            [],
+            f"Violações de disciplina JSON estrita AACA/F0.1 em {target.name}: {violations}",
+        )
 
 
 class SourceManifestMetadataTests(unittest.TestCase):
