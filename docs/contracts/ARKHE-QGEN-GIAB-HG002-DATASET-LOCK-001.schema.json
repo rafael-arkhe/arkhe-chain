@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:arkhe:schema:arkhe-qgen-giab-hg002-dataset-lock-001:v0.1",
-  "title": "ArkheQgenGiabHg002DatasetLockManifest",
-  "description": "Schema JSON Draft 2020-12 fechado (additionalProperties: false, fail-closed) para qgen_hg002_dataset_lock.json do contrato ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1 (QGEN-SRQ-001). Impõe os 4 níveis epistêmicos, as 38 flags literais de estado final, o schema de 13 campos por entrada FASTQ, os 7 estados de integridade incluindo QUARANTINED e a allowlist estrita de evidência documental/secundária sem hashes locais fabricados.",
+  "title": "QgenHg002DatasetLockManifest",
+  "description": "Schema fechado (JSON Schema Draft 2020-12, fail-closed) para o manifesto qgen_hg002_dataset_lock.json do contrato ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1 (QGEN-SRQ-001).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -22,19 +22,24 @@
   ],
   "properties": {
     "manifest_name": {
-      "const": "qgen_hg002_dataset_lock.json"
+      "const": "qgen_hg002_dataset_lock.json",
+      "description": "Nome canônico do manifesto de trava de dataset GIAB HG002."
     },
     "contract_id": {
-      "const": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1"
+      "const": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1",
+      "description": "Identificador normativo do contrato de trava de dataset."
     },
     "srq_id": {
-      "const": "QGEN-SRQ-001"
+      "const": "QGEN-SRQ-001",
+      "description": "Identificador da questão de pesquisa científica associada."
     },
     "veredito": {
-      "const": "SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED"
+      "const": "SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED",
+      "description": "Veredito normativo literal de rascunho especificado sem lock criptográfico ou autorização de execução."
     },
     "epistemic_levels": {
       "type": "array",
+      "description": "Separação epistêmica obrigatória em 4 níveis canônicos sem promoção implícita (QGEN-DL-I03).",
       "minItems": 4,
       "maxItems": 4,
       "uniqueItems": true,
@@ -52,11 +57,11 @@
           "const": "LOCK_CRIPTOGRAFICO"
         }
       ],
-      "items": false,
-      "description": "Os 4 níveis epistêmicos obrigatórios em ordem crescente sem promoção implícita."
+      "items": false
     },
     "final_state_flags": {
       "type": "object",
+      "description": "Travas de estado final obrigatórias (38 flags literais imutáveis em SPECIFIED_DRAFT).",
       "additionalProperties": false,
       "required": [
         "DOCUMENT",
@@ -213,11 +218,11 @@
         "FREEZE": {
           "const": "NOT_AUTHORIZED"
         }
-      },
-      "description": "Todas as 38 flags literais de estado final imutáveis neste rascunho normativo."
+      }
     },
     "scope": {
       "type": "object",
+      "description": "Escopo normativo do dataset HG002, referência GRCh38 sem contigs ALT, truth set GIAB_V4.2.1 e isolamento da trilha GIAB_V5.0Q.",
       "additionalProperties": false,
       "required": [
         "sample",
@@ -450,12 +455,12 @@
               "type": "array",
               "minItems": 1,
               "uniqueItems": true,
-              "contains": {
-                "const": "GRCh38_full_analysis_set_plus_decoy_hla.fa"
-              },
               "items": {
                 "type": "string",
                 "minLength": 1
+              },
+              "contains": {
+                "const": "GRCh38_full_analysis_set_plus_decoy_hla.fa"
               }
             },
             "local_sha256": {
@@ -487,8 +492,7 @@
               "const": "DEPRECATED_FOR_HG002"
             },
             "truth_vcf_source_md5_reported": {
-              "const": "dc750b3807d4af1f7ffec852e9c2f771",
-              "description": "Evidência MD5 secundária na allowlist estrita (Nível 2; nunca substitui SHA-256 local)."
+              "const": "dc750b3807d4af1f7ffec852e9c2f771"
             },
             "truth_vcf_source_md5_evidence_level": {
               "const": "SECONDARY_REFERENCE_CROSS_CHECK_ONLY"
@@ -528,6 +532,7 @@
     },
     "compatibility": {
       "type": "object",
+      "description": "Matriz documental de compatibilidade e separação rígida entre PIPELINE_A (DeepVariant) e PIPELINE_B (GATK).",
       "additionalProperties": false,
       "required": [
         "status",
@@ -634,6 +639,7 @@
     },
     "containers": {
       "type": "object",
+      "description": "Estado documental e de verificação local dos containers OCI das ferramentas candidatas.",
       "additionalProperties": false,
       "required": [
         "deepvariant",
@@ -670,8 +676,7 @@
               "const": "linux/amd64"
             },
             "oci_manifest_digest": {
-              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
-              "description": "Digest OCI documental na allowlist estrita (Nível 2; sem pull local)."
+              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
             },
             "registry_source": {
               "const": "DOCKER_HUB"
@@ -903,6 +908,7 @@
     },
     "artifacts": {
       "type": "object",
+      "description": "Matriz normativa de artefatos DL-001..DL-013 sem hashes locais fabricados.",
       "additionalProperties": false,
       "required": [
         "DL-001",
@@ -921,82 +927,202 @@
       ],
       "properties": {
         "DL-001": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "read_index"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-002": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "fastq_L001_001_to_017"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-003": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "fastq_L002_001_to_017"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-004": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "reference_grch38_no_alt_fasta"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-005": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "reference_fai"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-006": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "reference_dict"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-007": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "bwa_mem2_indexes"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-008": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "truth_vcf_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-009": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "truth_tbi_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
         "DL-010": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "truth_bed_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
@@ -1021,10 +1147,22 @@
           }
         },
         "DL-012": {
-          "$ref": "#/$defs/unacquired_sha256_artifact",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
           "properties": {
             "role": {
               "const": "deepvariant_wgs_model_weights"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
             }
           }
         },
@@ -1048,6 +1186,7 @@
     },
     "fastq_entry_schema_fields": {
       "type": "array",
+      "description": "Lista ordenada dos 13 campos obrigatórios por entrada FASTQ.",
       "minItems": 13,
       "maxItems": 13,
       "uniqueItems": true,
@@ -1092,11 +1231,11 @@
           "const": "integrity_status"
         }
       ],
-      "items": false,
-      "description": "Os 13 campos obrigatórios por entrada FASTQ."
+      "items": false
     },
     "fastq_integrity_states": {
       "type": "array",
+      "description": "Lista ordenada dos 7 estados exatos da máquina de integridade por entrada FASTQ.",
       "minItems": 7,
       "maxItems": 7,
       "uniqueItems": true,
@@ -1123,43 +1262,55 @@
           "const": "QUARANTINED"
         }
       ],
-      "items": false,
-      "description": "Os 7 estados obrigatórios da máquina de integridade FASTQ incluindo QUARANTINED."
+      "items": false
     },
     "fastq_entries_example": {
       "type": "array",
+      "description": "Entradas ilustrativas de 13 campos FASTQ travadas no estado SPECIFIED_DRAFT (NOT_ACQUIRED / NOT_OBSERVED / NOT_COMPUTED).",
       "minItems": 1,
       "maxItems": 68,
       "items": {
-        "$ref": "#/$defs/fastq_entry"
-      },
-      "description": "Entradas FASTQ ilustrativas em conformidade com o schema fechado de 13 campos."
+        "allOf": [
+          {
+            "$ref": "#/$defs/fastq_entry"
+          },
+          {
+            "properties": {
+              "file_size_bytes": {
+                "const": "NOT_OBSERVED"
+              },
+              "computed_md5": {
+                "const": "NOT_COMPUTED"
+              },
+              "computed_sha256": {
+                "const": "NOT_COMPUTED"
+              },
+              "acquisition_timestamp_utc": {
+                "const": "NOT_ACQUIRED"
+              },
+              "integrity_status": {
+                "const": "NOT_ACQUIRED"
+              }
+            }
+          }
+        ]
+      }
     }
   },
   "$defs": {
-    "unacquired_sha256_artifact": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "role",
-        "sha256",
-        "status"
-      ],
-      "properties": {
-        "role": {
-          "type": "string",
-          "minLength": 1
-        },
-        "sha256": {
-          "const": "NOT_COMPUTED"
-        },
-        "status": {
-          "const": "NOT_ACQUIRED"
-        }
-      }
+    "epistemic_level": {
+      "type": "string",
+      "description": "Um dos 4 níveis epistêmicos obrigatórios do contrato QGEN-SRQ-001 (QGEN-DL-I03).",
+      "enum": [
+        "IDENTIDADE_SELECIONADA",
+        "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL",
+        "INTEGRIDADE_VERIFICADA_LOCALMENTE",
+        "LOCK_CRIPTOGRAFICO"
+      ]
     },
     "fastq_integrity_state": {
       "type": "string",
+      "description": "Um dos 7 estados exatos da máquina de integridade por entrada FASTQ.",
       "enum": [
         "NOT_ACQUIRED",
         "ACQUIRED",
@@ -1168,11 +1319,11 @@
         "SHA256_COMPUTED",
         "SHA256_VERIFIED",
         "QUARANTINED"
-      ],
-      "description": "Enum estrito dos 7 estados da máquina de integridade por entrada FASTQ."
+      ]
     },
     "fastq_entry": {
       "type": "object",
+      "description": "Entrada canônica de 13 campos FASTQ para o dataset ILLUMINA_WGS_2X250 da amostra HG002_NA24385 com invariantes fail-closed por estado de integridade.",
       "additionalProperties": false,
       "required": [
         "file_id",
@@ -1192,56 +1343,218 @@
       "properties": {
         "file_id": {
           "type": "string",
-          "pattern": "^HG002_L00[12]_(00[1-9]|01[0-7])_R[12]$"
+          "pattern": "^HG002_L00[12]_(00[1-9]|01[0-7])_R[12]$",
+          "description": "Identificador lógico determinístico e único da entrada FASTQ."
         },
         "sample_id": {
-          "const": "HG002_NA24385"
+          "const": "HG002_NA24385",
+          "description": "Identificador literal da amostra GIAB HG002."
         },
         "lane": {
           "type": "string",
           "enum": [
             "L001",
             "L002"
-          ]
+          ],
+          "description": "Lane Illumina permitida (L001 ou L002)."
         },
         "chunk": {
           "type": "string",
-          "pattern": "^(00[1-9]|01[0-7])$"
+          "pattern": "^(00[1-9]|01[0-7])$",
+          "description": "Número do chunk de 3 dígitos de 001 até 017."
         },
         "read_direction": {
           "type": "string",
           "enum": [
             "R1",
             "R2"
-          ]
+          ],
+          "description": "Direção da leitura paired-end (R1 ou R2)."
         },
         "source_url": {
           "type": "string",
-          "minLength": 1
+          "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|(https?|ftp)://[^\\s]+NIST_Illumina_2x250bps/reads/[^\\s]+)$",
+          "description": "URL oficial sob NIST_Illumina_2x250bps/reads/ ou marcador PENDING_FROM_SEQUENCE_INDEX."
         },
         "file_name": {
           "type": "string",
-          "minLength": 1
+          "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|[A-Za-z0-9._-]+\\.(fastq|fq)(\\.gz)?)$",
+          "description": "Nome exato do arquivo FASTQ oficial ou marcador PENDING_FROM_SEQUENCE_INDEX."
         },
         "file_size_bytes": {
-          "const": "NOT_OBSERVED"
+          "description": "Tamanho observado localmente em bytes (inteiro >= 1) ou NOT_OBSERVED.",
+          "oneOf": [
+            {
+              "const": "NOT_OBSERVED"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
         },
         "source_md5": {
-          "const": "NOT_OBSERVED"
+          "description": "MD5 de 32 hexadecimais do índice upstream ou NOT_OBSERVED.",
+          "oneOf": [
+            {
+              "const": "NOT_OBSERVED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          ]
         },
         "computed_md5": {
-          "const": "NOT_COMPUTED"
+          "description": "MD5 computado localmente (32 hexadecimais) ou NOT_COMPUTED.",
+          "oneOf": [
+            {
+              "const": "NOT_COMPUTED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          ]
         },
         "computed_sha256": {
-          "const": "NOT_COMPUTED"
+          "description": "SHA-256 computado localmente (64 hexadecimais) ou NOT_COMPUTED (QGEN-DL-I01).",
+          "oneOf": [
+            {
+              "const": "NOT_COMPUTED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          ]
         },
         "acquisition_timestamp_utc": {
-          "const": "NOT_ACQUIRED"
+          "description": "Timestamp ISO-8601 UTC da aquisição local ou NOT_ACQUIRED.",
+          "oneOf": [
+            {
+              "const": "NOT_ACQUIRED"
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+            }
+          ]
         },
         "integrity_status": {
-          "const": "NOT_ACQUIRED"
+          "$ref": "#/$defs/fastq_integrity_state"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "const": "NOT_ACQUIRED"
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "file_size_bytes": {
+                "const": "NOT_OBSERVED"
+              },
+              "computed_md5": {
+                "const": "NOT_COMPUTED"
+              },
+              "computed_sha256": {
+                "const": "NOT_COMPUTED"
+              },
+              "acquisition_timestamp_utc": {
+                "const": "NOT_ACQUIRED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "ACQUIRED",
+                  "SOURCE_MD5_MATCH",
+                  "SOURCE_MD5_MISMATCH",
+                  "SHA256_COMPUTED",
+                  "SHA256_VERIFIED"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "file_size_bytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "acquisition_timestamp_utc": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "SOURCE_MD5_MATCH",
+                  "SOURCE_MD5_MISMATCH"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "source_md5": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              },
+              "computed_md5": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "SHA256_COMPUTED",
+                  "SHA256_VERIFIED"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "computed_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
