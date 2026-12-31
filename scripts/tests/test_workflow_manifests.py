@@ -354,6 +354,32 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             bridge_runs,
         )
 
+    def test_reality_compiler_ci_enforces_python_o_gate_for_emw_suites(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "python-monorepo-ci.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        py_job = doc.get("jobs", {}).get("reality-compiler-tests", {})
+        py_steps = py_job.get("steps", [])
+        self.assertIsInstance(py_steps, list)
+
+        expected_cmd = (
+            "PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py"
+        )
+        matching_steps = [
+            step
+            for step in py_steps
+            if isinstance(step, dict) and expected_cmd in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(matching_steps),
+            1,
+            "Job `reality-compiler-tests` deve manter passo dedicado com `python -O` "
+            "para as suítes `python/reality_compiler/tests/test_emw_*.py`.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
