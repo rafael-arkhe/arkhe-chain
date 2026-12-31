@@ -1576,3 +1576,57 @@ def test_verify_ed25519_proposal_signature_rejects_non_strict_hex() -> None:
         )
         assert ok_bad is False
         assert reason_bad == "invalid_trusted_proposer_pubkey_hex"
+
+
+def test_self_modification_rejects_trailing_newline_digest() -> None:
+    """Fail-closed: state_digest_before com '\\n' final ou maiúsculas falha com INVALID_STATE_DIGEST_BEFORE."""
+    cycle = AgenticCognitiveCycle(
+        identity="b4-trailing-nl-node",
+        allow_simulation_fallback=True,
+    )
+    modifier: ControlledSelfModifier = cycle.self_modifier
+    state_before = cycle.capture_modifiable_state()
+    digest_before = self_modification_module.canonical_state_digest(state_before)
+
+    base_proposal = modifier.propose(
+        proposal_id="b4-trailing-nl-base",
+        target_domain="runtime.operational_parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        rationale="Proposta válida base para testar rejeição de '\\n' final em digest.",
+    )
+
+    for suffix, bad_digest in (
+        ("trailing-nl", f"{digest_before}\n"),
+        ("uppercase", digest_before.upper()),
+    ):
+        forged_proposal = self_modification_module.SelfModificationProposal(
+            proposal_id=f"b4-digest-{suffix}",
+            target_domain=base_proposal.target_domain,
+            parameter_updates=base_proposal.parameter_updates,
+            skill_updates=base_proposal.skill_updates,
+            state_digest_before=bad_digest,
+            proposal_digest=base_proposal.proposal_digest,
+            rationale=base_proposal.rationale,
+            metadata=base_proposal.metadata,
+        )
+        direct_check = modifier._check_digest_and_signature(
+            forged_proposal,
+            current_state_digest=digest_before,
+        )
+        assert direct_check.passed is False
+        assert direct_check.reason_code == "INVALID_STATE_DIGEST_BEFORE"
+
+        outcome = modifier.apply_proposal(forged_proposal)
+        assert outcome.applied is False
+        assert (
+            outcome.status
+            == self_modification_module.SelfModificationStatus.REJECTED_INVARIANT_VIOLATION
+        )
+        digest_checks = [
+            check
+            for check in outcome.invariant_checks
+            if check.name == "digest_and_signature_integrity"
+        ]
+        assert len(digest_checks) == 1
+        assert digest_checks[0].passed is False
+        assert digest_checks[0].reason_code == "INVALID_STATE_DIGEST_BEFORE"

@@ -19,6 +19,7 @@ arkhe-heartbeat-bridge = { path = "../../../orchestration/arkhe-heartbeat-bridge
 arkhe-metacognition = { path = "../../../cognition/arkhe-metacognition" }
 arkhe-observability = { workspace = true, features = ["tokio-server"] }
 arkhe-openclaw.workspace = true
+arkhe-safety-transport.workspace = true
 arkhe-telemetry.workspace = true
 arkhe-warden.workspace = true
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }

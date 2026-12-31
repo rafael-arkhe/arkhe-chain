@@ -27,35 +27,30 @@ from typing import Any, Optional
 
 import numpy as np
 
+from catedral_os.substrates.epistemic_boundary import (
+    AUTHORITY_ELIGIBLE,
+    EPISTEMIC_LAYER,
+    HARDWARE_BACKED,
+    assert_non_authority_analytical_payload,
+    build_analytical_epistemic_metadata,
+)
 from catedral_os.substrates.v86.substrate_spinor_cayley import PauliSpinor
 
 logger = logging.getLogger("substrate.metasurface_modulator")
 
-EPISTEMIC_LAYER = "ANALYTICAL_MODEL"
 SIMULATION_FIDELITY = "analytical_spinor_toy_model"
-AUTHORITY_ELIGIBLE = False
-HARDWARE_BACKED = False
+assert_non_authority_metasurface_payload = assert_non_authority_analytical_payload
 
-
-def assert_non_authority_metasurface_payload(payload: dict[str, Any]) -> None:
-    """Valida em modo fail-closed que o payload da metasuperfície não eleva autoridade."""
-    if not isinstance(payload, dict):
-        raise ValueError("FAIL_CLOSED: payload da metasuperfície deve ser um dicionário")
-    if payload.get("authority_eligible") is not False:
-        raise ValueError(
-            "FAIL_CLOSED: authority_eligible deve ser estritamente False "
-            "(modelo analítico não-autoritativo)"
-        )
-    if payload.get("epistemic_layer") != EPISTEMIC_LAYER:
-        raise ValueError(
-            f"FAIL_CLOSED: epistemic_layer deve ser {EPISTEMIC_LAYER!r}, "
-            f"recebido {payload.get('epistemic_layer')!r}"
-        )
-    if payload.get("hardware_backed") is not False:
-        raise ValueError(
-            "FAIL_CLOSED: hardware_backed deve ser estritamente False "
-            "(sem fabricação ou caracterização experimental)"
-        )
+__all__ = [
+    "AUTHORITY_ELIGIBLE",
+    "EPISTEMIC_LAYER",
+    "HARDWARE_BACKED",
+    "SIMULATION_FIDELITY",
+    "MetasurfaceConfig",
+    "SiliconMetasurface",
+    "assert_non_authority_analytical_payload",
+    "assert_non_authority_metasurface_payload",
+]
 
 
 @dataclass
@@ -133,16 +128,7 @@ class SiliconMetasurface:
     @staticmethod
     def _epistemic_metadata() -> dict[str, Any]:
         """Retorna travas epistêmicas fail-closed do modelo analítico."""
-        return {
-            "evidence_tier": EPISTEMIC_LAYER,
-            "epistemic_layer": EPISTEMIC_LAYER,
-            "simulation_only": True,
-            "fdtd_fem_validated": False,
-            "device_fabricated": False,
-            "hardware_backed": HARDWARE_BACKED,
-            "simulation_fidelity": SIMULATION_FIDELITY,
-            "authority_eligible": AUTHORITY_ELIGIBLE,
-        }
+        return build_analytical_epistemic_metadata(simulation_fidelity=SIMULATION_FIDELITY)
 
     def estimate_throughput(self, cycles_per_second: float = 1e9) -> dict:
         """
@@ -151,17 +137,19 @@ class SiliconMetasurface:
         """
         max_rate = 1.0 / (self.config.speed_ps * 1e-12)  # Hz
         effective_rate = min(cycles_per_second, max_rate)
-        return {
+        payload = {
             "max_rate_hz": float(max_rate),
             "effective_rate_hz": float(effective_rate),
             "modulation_depth": self.config.modulation_depth,
             "bandwidth_nm": self.config.bandwidth_nm,
             **self._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(payload)
+        return payload
 
     def get_status(self) -> dict:
         """Retorna o estado da metasuperfície."""
-        return {
+        payload = {
             "modulation_depth": self.config.modulation_depth,
             "speed_ps": self.config.speed_ps,
             "bandwidth_nm": self.config.bandwidth_nm,
@@ -171,3 +159,5 @@ class SiliconMetasurface:
             "total_modulation_applied": self.total_modulation_applied,
             **self._epistemic_metadata(),
         }
+        assert_non_authority_analytical_payload(payload)
+        return payload

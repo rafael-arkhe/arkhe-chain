@@ -2,6 +2,7 @@
 
 - **contract_id:** `ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1`
 - **research_question_id:** `QGEN-SRQ-001`
+- **srq_ssot:** `rafael-arkhe/arkhe-os/docs/contracts/ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1.md`
 - **teste_consumidor:** `tests/test_arkhe_qgen_classical_baseline_contract.py`
 - **idioma:** `pt-BR`
 - **proximo_artefato_recomendado:** `ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1`
