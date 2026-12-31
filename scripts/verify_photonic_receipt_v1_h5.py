@@ -17,13 +17,13 @@ from __future__ import annotations
 import argparse
 import copy
 import io
-import itertools
 import json
 import os
-import secrets
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -42,12 +42,10 @@ VERIFIER_TIMEOUT_SECS = 30.0
 CARGO_BUILD_TIMEOUT_SECS = 180.0
 REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
 REJECTION_INPUT_TOO_LARGE = "INPUT_TOO_LARGE"
-REJECTION_INPUT_IO_ERROR = "INPUT_IO_ERROR"
-REJECTION_INPUT_INVALID_UTF8 = "INPUT_INVALID_UTF8"
 REJECTION_VERIFIER_TIMEOUT = "VERIFIER_TIMEOUT"
 REJECTION_VERIFIER_NONZERO_EXIT = "VERIFIER_NONZERO_EXIT"
-
-_ATOMIC_TMP_COUNTER = itertools.count()
+REJECTION_INVALID_UTF8 = "INVALID_UTF8"
+REJECTION_INPUT_IO_ERROR = "INPUT_IO_ERROR"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -223,49 +221,21 @@ def _read_bounded_text(
     return text
 
 
-def _atomic_tmp_path(path: Path) -> Path:
-    """Gera caminho temporário único intra-processo (pid + contador atômico + nonce)."""
-    seq = next(_ATOMIC_TMP_COUNTER)
-    nonce = secrets.token_hex(8)
-    return Path(f"{path}.tmp.{os.getpid()}.{seq}.{nonce}")
-
-
-def _sync_parent_dir(path: Path) -> None:
-    """Sincroniza o diretório pai em sistemas POSIX para durabilidade de `os.replace`."""
-    if os.name != "posix":
-        return
-    parent = path.parent if str(path.parent) else Path(".")
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    dir_fd = os.open(parent, dir_flags)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
-def _write_atomic_text(path: Path, content: str) -> None:
-    """Grava arquivo de veredito atomicamente via `O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` + `os.replace`."""
-    tmp_path = _atomic_tmp_path(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_path, flags, 0o600)
-    try:
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                fd = -1
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-        finally:
-            if fd != -1:
-                os.close(fd)
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    _sync_parent_dir(path)
+def _read_bounded_stdin_bytes(
+    stream: Any,
+    max_bytes: int = MAX_H5_BUNDLE_BYTES,
+) -> bytes:
+    """Lê bytes de stdin com limite estrito em O(min(N, MAX)) tempo e espaço."""
+    if hasattr(stream, "buffer"):
+        raw_bytes = stream.buffer.read(max_bytes + 1)
+    else:
+        chunk = stream.read(max_bytes + 1)
+        raw_bytes = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+    if len(raw_bytes) > max_bytes:
+        raise InputTooLargeError(
+            f"FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: stdin excede o limite de {max_bytes} bytes"
+        )
+    return raw_bytes
 
 
 def _fail_closed_verdict(message: str, rejection_code: str) -> dict[str, Any]:
@@ -277,6 +247,100 @@ def _fail_closed_verdict(message: str, rejection_code: str) -> dict[str, Any]:
         "rejection_codes": [rejection_code],
         "errors": [message],
     }
+
+
+def _invoke_verifier(
+    *,
+    bundle_source: str,
+    stdin_bytes: bytes | None = None,
+    trusted_pubkey_hex: str | None = None,
+    trusted_pubkey_file: str | Path | None = None,
+    max_freshness_window_ns: int | None = None,
+    verdict_json_path: str | Path | None = None,
+    timeout_secs: float = VERIFIER_TIMEOUT_SECS,
+) -> tuple[dict[str, Any], str]:
+    """Invoca o binário canônico `photonic-h5-verifier` e valida o veredito fail-closed."""
+    try:
+        verifier_bin = resolve_verifier_binary()
+    except RuntimeError as exc:
+        return _fail_closed_verdict(str(exc), "VERIFIER_UNAVAILABLE"), ""
+
+    cmd = [str(verifier_bin), "--bundle", bundle_source, "--verdict-json"]
+    if verdict_json_path is not None:
+        out_path = str(verdict_json_path)
+        if out_path.startswith("-"):
+            out_path = f"./{out_path}"
+        cmd.append(out_path)
+    if trusted_pubkey_hex is not None:
+        cmd.extend(["--trusted-pubkey-hex", trusted_pubkey_hex])
+    if trusted_pubkey_file is not None:
+        cmd.extend(["--trusted-pubkey-file", str(trusted_pubkey_file)])
+    if max_freshness_window_ns is not None:
+        cmd.extend(["--max-freshness-window-ns", str(max_freshness_window_ns)])
+
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "check": False,
+        "timeout": timeout_secs,
+    }
+    if stdin_bytes is not None:
+        run_kwargs["input"] = stdin_bytes
+
+    try:
+        proc = subprocess.run(cmd, **run_kwargs)
+    except subprocess.TimeoutExpired:
+        return (
+            _fail_closed_verdict(
+                f"FAIL_CLOSED [{REJECTION_VERIFIER_TIMEOUT}]: tempo limite de {timeout_secs}s "
+                "excedido ao executar photonic-h5-verifier",
+                REJECTION_VERIFIER_TIMEOUT,
+            ),
+            "",
+        )
+    except OSError as exc:
+        return (
+            _fail_closed_verdict(
+                f"FAIL_CLOSED: falha ao executar photonic-h5-verifier: {exc}",
+                "VERIFIER_UNAVAILABLE",
+            ),
+            "",
+        )
+
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not stdout:
+        return (
+            _fail_closed_verdict(
+                f"FAIL_CLOSED: photonic-h5-verifier não emitiu veredito JSON ({stderr})",
+                "VERIFIER_EMPTY_OUTPUT",
+            ),
+            stderr,
+        )
+    try:
+        verdict = loads_strict_json_object(
+            stdout,
+            context="veredito do photonic-h5-verifier",
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        return (
+            _fail_closed_verdict(
+                f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
+                "VERIFIER_INVALID_OUTPUT",
+            ),
+            stderr,
+        )
+    if proc.returncode != 0 and verdict.get("status") != "FAIL_CLOSED":
+        detail = f" ({stderr})" if stderr else ""
+        return (
+            _fail_closed_verdict(
+                f"FAIL_CLOSED [{REJECTION_VERIFIER_NONZERO_EXIT}]: photonic-h5-verifier "
+                f"encerrou com código {proc.returncode} apesar do status "
+                f"{verdict.get('status')!r}{detail}",
+                REJECTION_VERIFIER_NONZERO_EXIT,
+            ),
+            stderr,
+        )
+    return verdict, stderr
 
 
 def verify_bundle_json_text(
@@ -296,56 +360,14 @@ def verify_bundle_json_text(
             REJECTION_INPUT_TOO_LARGE,
         )
 
-    try:
-        verifier_bin = resolve_verifier_binary()
-    except RuntimeError as exc:
-        return _fail_closed_verdict(str(exc), "VERIFIER_UNAVAILABLE")
-
-    cmd = [str(verifier_bin), "--bundle", "-", "--verdict-json"]
-    if trusted_pubkey_hex is not None:
-        cmd.extend(["--trusted-pubkey-hex", trusted_pubkey_hex])
-    if trusted_pubkey_file is not None:
-        cmd.extend(["--trusted-pubkey-file", str(trusted_pubkey_file)])
-    if max_freshness_window_ns is not None:
-        cmd.extend(["--max-freshness-window-ns", str(max_freshness_window_ns)])
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=raw_bytes,
-            capture_output=True,
-            check=False,
-            timeout=timeout_secs,
-        )
-    except subprocess.TimeoutExpired:
-        return _fail_closed_verdict(
-            f"FAIL_CLOSED [{REJECTION_VERIFIER_TIMEOUT}]: tempo limite de {timeout_secs}s "
-            "excedido ao executar photonic-h5-verifier",
-            REJECTION_VERIFIER_TIMEOUT,
-        )
-    stdout = proc.stdout.decode("utf-8", errors="replace").strip()
-    if not stdout:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        return _fail_closed_verdict(
-            f"FAIL_CLOSED: photonic-h5-verifier não emitiu veredito JSON ({stderr})",
-            "VERIFIER_EMPTY_OUTPUT",
-        )
-    try:
-        verdict = loads_strict_json_object(
-            stdout,
-            context="veredito do photonic-h5-verifier",
-        )
-    except (ValueError, json.JSONDecodeError) as exc:
-        return _fail_closed_verdict(
-            f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
-            "VERIFIER_INVALID_OUTPUT",
-        )
-    if verdict.get("status") == "PASS" and proc.returncode != 0:
-        return _fail_closed_verdict(
-            f"FAIL_CLOSED [{REJECTION_VERIFIER_NONZERO_EXIT}]: photonic-h5-verifier "
-            f"emitiu status PASS com código de saída {proc.returncode}",
-            REJECTION_VERIFIER_NONZERO_EXIT,
-        )
+    verdict, _ = _invoke_verifier(
+        bundle_source="-",
+        stdin_bytes=raw_bytes,
+        trusted_pubkey_hex=trusted_pubkey_hex,
+        trusted_pubkey_file=trusted_pubkey_file,
+        max_freshness_window_ns=max_freshness_window_ns,
+        timeout_secs=timeout_secs,
+    )
     return verdict
 
 
@@ -483,6 +505,46 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_VERIFIER_TIMEOUT, timeout_verdict["rejection_codes"])
         self.assertEqual(mock_run.call_args.kwargs.get("timeout"), VERIFIER_TIMEOUT_SECS)
 
+    def test_cli_fails_closed_on_missing_file_invalid_utf8_and_nonzero_exit(self) -> None:
+        trusted_pk = _SELF_TEST_FIXTURE["public_key_hex"]
+
+        # 1. `proc.returncode != 0` mesmo com `status == "PASS"` em stdout deve falhar fechado.
+        fake_proc = subprocess.CompletedProcess(
+            args=["photonic-h5-verifier"],
+            returncode=1,
+            stdout=b'{"schema":"arkhe-photonic-h5-verification-verdict/v1","status":"PASS"}',
+            stderr=b"erro simulado",
+        )
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            nonzero_verdict = verify_bundle_json_text(
+                '{"schema":"v1"}', trusted_pubkey_hex=trusted_pk
+            )
+        self.assertEqual(nonzero_verdict["status"], "FAIL_CLOSED", nonzero_verdict)
+        self.assertIn("VERIFIER_NONZERO_EXIT", nonzero_verdict["rejection_codes"])
+
+        # 2. Arquivo inexistente no CLI deve retornar código 2 com veredito JSON FAIL_CLOSED.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            missing_file = Path(tmp_dir) / "ausente.json"
+            buf_missing = io.StringIO()
+            with redirect_stdout(buf_missing):
+                rc_missing = main(
+                    ["--bundle", str(missing_file), "--trusted-pubkey-hex", trusted_pk]
+                )
+        self.assertEqual(rc_missing, 2)
+        verdict_missing = loads_strict_json_object(buf_missing.getvalue().strip())
+        self.assertEqual(verdict_missing["schema"], VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_missing["status"], "FAIL_CLOSED")
+
+        # 3. Stdin com UTF-8 inválido no CLI deve retornar código 2 com veredito JSON FAIL_CLOSED.
+        bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00"), encoding="utf-8")
+        buf_stdin = io.StringIO()
+        with mock.patch.object(sys, "stdin", bad_stdin), redirect_stdout(buf_stdin):
+            rc_stdin = main(["--bundle", "-", "--trusted-pubkey-hex", trusted_pk])
+        self.assertEqual(rc_stdin, 2)
+        verdict_stdin = loads_strict_json_object(buf_stdin.getvalue().strip())
+        self.assertEqual(verdict_stdin["schema"], VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_stdin["status"], "FAIL_CLOSED")
+
 
 def _run_self_test() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestVerifyPhotonicReceiptV1H5)
@@ -545,51 +607,48 @@ def main(argv: list[str] | None = None) -> int:
     if not bundle_source:
         parser.error("Informe --bundle <arquivo|-> ou use --self-test.")
 
-    try:
-        if bundle_source == "-":
-            raw_text = _read_bounded_text(sys.stdin, MAX_H5_BUNDLE_BYTES, source="stdin")
-        else:
-            with Path(bundle_source).open("rb") as handle:
-                raw_text = _read_bounded_text(
-                    handle,
-                    MAX_H5_BUNDLE_BYTES,
-                    source=f"arquivo '{bundle_source}'",
-                )
-    except (InputTooLargeError, OSError, UnicodeDecodeError) as exc:
-        if isinstance(exc, InputTooLargeError):
+    verdict_json_path: str | None = None if args.verdict_json == "-" else args.verdict_json
+    stderr = ""
+    if bundle_source == "-":
+        try:
+            stdin_bytes = _read_bounded_stdin_bytes(sys.stdin, MAX_H5_BUNDLE_BYTES)
+        except InputTooLargeError as exc:
             verdict = _fail_closed_verdict(str(exc), REJECTION_INPUT_TOO_LARGE)
-        elif isinstance(exc, UnicodeDecodeError):
-            source_desc = "stdin" if bundle_source == "-" else f"arquivo '{bundle_source}'"
+        except UnicodeDecodeError as exc:
             verdict = _fail_closed_verdict(
-                f"FAIL_CLOSED [{REJECTION_INPUT_INVALID_UTF8}]: {source_desc} não é UTF-8 válido: {exc}",
-                REJECTION_INPUT_INVALID_UTF8,
+                f"FAIL_CLOSED [{REJECTION_INVALID_UTF8}]: entrada via stdin não é UTF-8 válido: {exc}",
+                REJECTION_INVALID_UTF8,
             )
-        else:
-            source_desc = "stdin" if bundle_source == "-" else f"arquivo '{bundle_source}'"
+        except OSError as exc:
             verdict = _fail_closed_verdict(
-                f"FAIL_CLOSED [{REJECTION_INPUT_IO_ERROR}]: falha ao ler {source_desc}: {exc}",
+                f"FAIL_CLOSED [{REJECTION_INPUT_IO_ERROR}]: falha de I/O ao ler stdin: {exc}",
                 REJECTION_INPUT_IO_ERROR,
             )
+        else:
+            verdict, stderr = _invoke_verifier(
+                bundle_source="-",
+                stdin_bytes=stdin_bytes,
+                trusted_pubkey_hex=args.trusted_pubkey_hex,
+                trusted_pubkey_file=args.trusted_pubkey_file,
+                max_freshness_window_ns=args.max_freshness_window_ns,
+                verdict_json_path=verdict_json_path,
+            )
     else:
-        verdict = verify_bundle_json_text(
-            raw_text,
+        verdict, stderr = _invoke_verifier(
+            bundle_source=bundle_source,
             trusted_pubkey_hex=args.trusted_pubkey_hex,
             trusted_pubkey_file=args.trusted_pubkey_file,
             max_freshness_window_ns=args.max_freshness_window_ns,
+            verdict_json_path=verdict_json_path,
         )
 
     rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False)
-    if args.verdict_json == "-":
+    if stderr:
+        print(stderr, file=sys.stderr)
+    if verdict_json_path is None:
         print(rendered)
-    else:
-        try:
-            _write_atomic_text(Path(args.verdict_json), rendered + "\n")
-        except OSError as exc:
-            print(
-                f"FAIL_CLOSED: falha ao gravar --verdict-json em '{args.verdict_json}': {exc}",
-                file=sys.stderr,
-            )
-            return 2
+    elif verdict.get("status") != "PASS" and not stderr:
+        print(rendered, file=sys.stderr)
     return 0 if verdict.get("status") == "PASS" else 2
 
 

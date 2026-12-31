@@ -7,7 +7,9 @@ Never calls Rust/FFI to compute lexical outcomes. Not semantic verification.
 import argparse
 import hashlib
 import json
+import math
 import re
+import unicodedata
 from fractions import Fraction
 from pathlib import Path
 
@@ -150,10 +152,17 @@ def matches_native(expected, observed, claim):
         match = re.fullmatch(
             r'InsufficientSupport \{ claim: ("(?:[^"\\]|\\.)*"), score: ([0-9.eE+-]+) \}', reason
         )
-        return bool(
-            match
-            and json.loads(match[1]) == claim["text"]
-            and float(match[2]) == expected["jaccard_score"]
+        if not match:
+            return False
+        try:
+            parsed_claim = strict_json(match[1])
+            score = float(match[2])
+        except ValueError:
+            return False
+        return (
+            math.isfinite(score)
+            and parsed_claim == claim["text"]
+            and score == expected["jaccard_score"]
         )
     return False
 
@@ -196,19 +205,48 @@ def cbor(value):
 
 
 def strict_json(text):
+    if isinstance(text, (bytes, bytearray)):
+        raw = text.decode("utf-8", errors="strict")
+    elif isinstance(text, str):
+        raw = text
+        raw.encode("utf-8", errors="strict")
+    else:
+        raise ValueError("JSON input must be str or UTF-8 bytes")
+
+    def finite_float(token):
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError("nonfinite JSON float")
+        return val
+
     def unique(pairs):
         result = {}
+        seen_nfc = set()
         for key, value in pairs:
-            if key in result:
+            key.encode("utf-8", errors="strict")
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result or nfc_key in seen_nfc:
                 raise ValueError("duplicate JSON key")
+            seen_nfc.add(nfc_key)
             result[key] = value
         return result
 
-    return json.loads(
-        text,
+    parsed = json.loads(
+        raw,
         object_pairs_hook=unique,
         parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
+        parse_float=finite_float,
     )
+    stack = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            current.encode("utf-8", errors="strict")
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
 
 
 def load(path):
@@ -220,7 +258,10 @@ def load(path):
 
 def _is_sha256_hex(value):
     return (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        isinstance(value, str)
+        and len(value) == 64
+        and value != "0" * 64
+        and all(c in "0123456789abcdef" for c in value)
     )
 
 
@@ -294,10 +335,14 @@ def check_export(directory):
         manifest_path = directory / "manifest.json"
         if manifest_path.is_file():
             manifest = load(manifest_path)
+            if not isinstance(manifest, dict):
+                raise ValueError("frozen manifest must be a JSON object")
             if manifest.get("nli_model_digest") != nli_digest:
                 raise ValueError("citation report nli_model_digest differs from frozen manifest")
-            if manifest.get("sampling", {}).get("raw_prompt") is True:
-                raise ValueError("frozen manifest must not enable raw_prompt")
+            if "sampling" in manifest:
+                sampling = manifest["sampling"]
+                if not isinstance(sampling, dict) or sampling.get("raw_prompt") is not False:
+                    raise ValueError("frozen manifest must explicitly disable raw_prompt")
         _validate_nli_v2_claims(predictions, observed, answer["claims"])
         expected_status = (
             "PASS_ENTAILMENT"

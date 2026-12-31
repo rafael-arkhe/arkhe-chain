@@ -8,9 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-import ollama as launcher
+import ollama
 import ollama_arm_a as adapter
 from tool_broker import BudgetExceeded, ToolBroker
+
+launcher = ollama
 
 
 class AdapterTests(unittest.TestCase):
@@ -437,6 +439,62 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(bool_field=label):
                 with self.assertRaises(adapter.ManifestMismatch):
                     adapter.check_matches_manifest(result_case, manifest_case)
+
+    def test_ollama_launcher_rejects_crlf_userinfo_path_and_non_strict_json(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "ollama.json"
+
+            # Valid loopback endpoint is normalized and returns matching SplitResult.
+            config_path.write_text(
+                json.dumps({"base_url": "http://127.0.0.1:11434/"}),
+                encoding="utf-8",
+            )
+            endpoint, parsed = ollama.load_endpoint(config_path)
+            self.assertEqual(endpoint, "http://127.0.0.1:11434")
+            self.assertEqual(parsed.netloc, "127.0.0.1:11434")
+
+            bad_urls = (
+                "http://127.0.0.1:11434\r\nX-Injected: 1",
+                "http://@127.0.0.1:11434",
+                "http://user:pass@127.0.0.1:11434",
+                "http://127.0.0.1:11434/evil?q=1",
+            )
+            for bad_url in bad_urls:
+                with self.subTest(bad_url=bad_url):
+                    config_path.write_text(
+                        json.dumps({"base_url": bad_url}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError):
+                        ollama.load_endpoint(config_path)
+
+            bad_json_payloads = (
+                (
+                    "duplicate_keys",
+                    '{"base_url": "http://127.0.0.1:11434", "base_url": "http://127.0.0.1:11434"}',
+                ),
+                (
+                    "nfc_key_collision",
+                    '{"base_url": "http://127.0.0.1:11434", "\\u00e9": 1, "e\\u0301": 2}',
+                ),
+                (
+                    "float_overflow_1e309",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": 1e309}',
+                ),
+                (
+                    "nan_constant",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": NaN}',
+                ),
+                (
+                    "infinity_constant",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": Infinity}',
+                ),
+            )
+            for label, payload in bad_json_payloads:
+                with self.subTest(bad_json=label):
+                    config_path.write_text(payload, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        ollama.load_endpoint(config_path)
 
 
 class LauncherTests(unittest.TestCase):
