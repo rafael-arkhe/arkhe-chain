@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 17 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T11, DB-T12, DB-T14b, DB-T15, DB-T17, DB-T20, DB-T21, DB-T23, DB-T26, DB-T27, DB-T28, DB-T29 e DB-T30 possuem testes Rust dedicados e semanticamente alinhados; os demais 15 cenários (incluindo DB-T08 e DB-T13) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 19 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T11, DB-T12, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T20, DB-T21, DB-T23, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 13 cenários (incluindo DB-T08 e DB-T13) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -273,10 +273,25 @@
     },
     {
       "protocol_id": "DB-T18",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I09",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-19",
+      "description": "Rejeição fail-closed CODE_WRITE_BACKPRESSURE sob lock WAL externo com offload do lock e âncora FIFO no daemon evidencial (evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs).",
+      "cargo_test": {
+        "package": "arkhe-evidential-daemon",
+        "test_kind": "integration",
+        "test_target": "evidential_daemon_e2e",
+        "source_file": "evidence/arkhe-evidential-daemon/tests/evidential_daemon_e2e.rs",
+        "test_functions": [
+          "daemon_offloads_wal_lock_and_fifo_anchor_with_write_backpressure"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T19",
@@ -486,10 +501,25 @@
     },
     {
       "protocol_id": "DB-T31",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-21",
+      "description": "Rollback atômico sem resíduo no WormGraph acionado após τ=HOLD e rejeição do ContainmentGate no orquestrador cognitivo (orchestration/arkhe-runtime/src/cognition_orchestrator.rs).",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "orchestration/arkhe-runtime/src/cognition_orchestrator.rs",
+        "test_functions": [
+          "cognition_orchestrator::tests::shadow_rsi_atomic_rollback_triggers_on_tau_hold_and_containment_rejection"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     }
   ]
 }
