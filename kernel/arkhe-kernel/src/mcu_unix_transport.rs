@@ -817,7 +817,7 @@ impl UnixSocketMcuTransport {
 
     #[cfg(unix)]
     fn rpc(&self, req: &McuRpcRequest) -> Result<McuRpcResponse, McuTransportError> {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufReader, Write};
 
         let mut payload = serde_json::to_vec(req).map_err(|e| {
             McuTransportError::BusError(format!("falha ao serializar RPC MCU: {e}"))
@@ -841,33 +841,50 @@ impl UnixSocketMcuTransport {
         let mut line = String::new();
         let read_res = {
             let mut reader = BufReader::new(&*stream);
-            reader
-                .by_ref()
-                .take((MAX_RPC_LINE_BYTES + 1) as u64)
-                .read_line(&mut line)
+            arkhe_safety_transport::read_strict_json_line_std::<_, McuRpcResponse>(
+                &mut reader,
+                &mut line,
+                MAX_RPC_LINE_BYTES,
+                self.timeout,
+            )
         };
         match read_res {
-            Ok(0) => {
+            Ok(None) => {
                 *guard = None;
                 Err(McuTransportError::Disconnected(
                     "daemon MCU encerrou conexão UDS inesperadamente".into(),
                 ))
             }
-            Ok(bytes_read) => {
-                if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
-                    *guard = None;
-                    return Err(McuTransportError::BusError(format!(
-                        "resposta RPC MCU excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
-                    )));
-                }
-                serde_json::from_str::<McuRpcResponse>(line.trim()).map_err(|e| {
-                    *guard = None;
-                    McuTransportError::BusError(format!("resposta RPC MCU inválida: {e}"))
-                })
-            }
-            Err(err) => {
+            Ok(Some(resp)) => Ok(resp),
+            Err(TransportError::ReadTimeout { timeout_ms }) => {
                 *guard = None;
-                Err(map_io_err(err, "leitura do socket Unix MCU"))
+                Err(McuTransportError::Timeout(format!(
+                    "timeout em leitura do socket Unix MCU após {timeout_ms} ms"
+                )))
+            }
+            Err(TransportError::Disconnected(msg)) => {
+                *guard = None;
+                Err(McuTransportError::Disconnected(format!(
+                    "desconectado em leitura do socket Unix MCU: {msg}"
+                )))
+            }
+            Err(TransportError::LineTooLargeOrUnterminated { max_bytes }) => {
+                *guard = None;
+                Err(McuTransportError::BusError(format!(
+                    "resposta RPC MCU excede limite máximo de {max_bytes} bytes ou não possui delimitador de linha"
+                )))
+            }
+            Err(TransportError::InvalidJsonLine(reason)) => {
+                *guard = None;
+                Err(McuTransportError::BusError(format!(
+                    "resposta RPC MCU inválida: {reason}"
+                )))
+            }
+            Err(other) => {
+                *guard = None;
+                Err(McuTransportError::BusError(format!(
+                    "erro de I/O em leitura do socket Unix MCU: {other}"
+                )))
             }
         }
     }
@@ -1303,9 +1320,15 @@ impl UnixSocketMcuServer {
         self.limits
     }
 
-    /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via `SO_PEERCRED`.
+    /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via
+    /// `SO_PEERCRED`, aplicando semáforo de concorrência (`UdsServerLimits`) e leitura estrita
+    /// delimitada com timeout via `arkhe_safety_transport::read_strict_json_line_with_timeout`.
     pub async fn serve(self) -> Result<(), TransportError> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let semaphore = self.limits.connection_semaphore()?;
+        let idle_read_timeout = self.limits.idle_read_timeout;
+        let max_line_bytes = self.limits.max_line_bytes;
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
         let ticker_mcu = Arc::clone(&self.mcu);
@@ -1331,36 +1354,28 @@ impl UnixSocketMcuServer {
             if self.peer_uid_policy.classify(creds.uid).is_err() {
                 continue;
             }
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let mcu = Arc::clone(&self.mcu);
             tokio::spawn(async move {
+                let _permit = permit;
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    let read_res = (&mut reader)
-                        .take((MAX_RPC_LINE_BYTES + 1) as u64)
-                        .read_line(&mut line)
-                        .await;
+                    let read_res = arkhe_safety_transport::read_strict_json_line_with_timeout::<
+                        _,
+                        McuRpcRequest,
+                    >(
+                        &mut reader, &mut line, max_line_bytes, idle_read_timeout
+                    )
+                    .await;
                     match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(bytes_read) => {
-                            if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
-                                let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
-                                    "requisição RPC excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
-                                )));
-                                if let Ok(mut out) = serde_json::to_vec(&resp) {
-                                    out.push(b'\n');
-                                    let _ = write_half.write_all(&out).await;
-                                }
-                                break;
-                            }
-                            let resp = match serde_json::from_str::<McuRpcRequest>(line.trim()) {
-                                Ok(req) => handle_rpc(&mcu, req),
-                                Err(e) => McuRpcResponse::Err(WireMcuError::BusError(format!(
-                                    "requisição RPC inválida: {e}"
-                                ))),
-                            };
+                        Ok(None) => break,
+                        Ok(Some(req)) => {
+                            let resp = handle_rpc(&mcu, req);
                             let Ok(mut out) = serde_json::to_vec(&resp) else {
                                 break;
                             };
@@ -1369,6 +1384,27 @@ impl UnixSocketMcuServer {
                                 break;
                             }
                         }
+                        Err(TransportError::LineTooLargeOrUnterminated { max_bytes }) => {
+                            let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
+                                "requisição RPC excede limite máximo de {max_bytes} bytes ou não possui delimitador de linha"
+                            )));
+                            if let Ok(mut out) = serde_json::to_vec(&resp) {
+                                out.push(b'\n');
+                                let _ = write_half.write_all(&out).await;
+                            }
+                            break;
+                        }
+                        Err(TransportError::InvalidJsonLine(reason)) => {
+                            let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
+                                "requisição RPC inválida: {reason}"
+                            )));
+                            if let Ok(mut out) = serde_json::to_vec(&resp) {
+                                out.push(b'\n');
+                                let _ = write_half.write_all(&out).await;
+                            }
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             });

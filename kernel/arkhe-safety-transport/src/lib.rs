@@ -8,12 +8,12 @@
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
-use std::io::BufRead;
+use std::io::{BufRead, ErrorKind, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::Semaphore;
 
 /// Limite padrão de clientes simultâneos aceitos por um servidor UDS do plano de segurança.
@@ -386,6 +386,36 @@ pub fn read_std_peer_credentials(
     }
 }
 
+fn validate_read_bounds(max_line_bytes: usize, timeout: Duration) -> Result<(), TransportError> {
+    if timeout.is_zero() {
+        return Err(TransportError::InvalidLimits(
+            "timeout de leitura UDS deve ser maior que zero".into(),
+        ));
+    }
+    if max_line_bytes == 0 || max_line_bytes > arkhe_safety_protocol::MAX_CANONICAL_LINE_BYTES {
+        return Err(TransportError::InvalidLimits(format!(
+            "max_line_bytes deve estar entre 1 e {} bytes (recebido {max_line_bytes})",
+            arkhe_safety_protocol::MAX_CANONICAL_LINE_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn classify_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => TransportError::ReadTimeout {
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        },
+        ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::NotConnected
+        | ErrorKind::UnexpectedEof => TransportError::Disconnected(err.to_string()),
+        _ => TransportError::Io(err.to_string()),
+    }
+}
+
 /// Lê e decodifica estritamente uma única linha JSON delimitada por `\n` em leitor assíncrono,
 /// aplicando teto de bytes (`max_line_bytes`), timeout de leitura (`timeout`) e rejeição
 /// fail-closed de chaves JSON duplicadas via [`arkhe_safety_protocol::decode_json_line`].
@@ -406,10 +436,34 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let _ = (reader, line_buf, max_line_bytes, timeout);
-    Err(TransportError::Io(
-        "read_strict_json_line_with_timeout ainda não implementado (contrato Commit 1)".into(),
-    ))
+    validate_read_bounds(max_line_bytes, timeout)?;
+    line_buf.clear();
+    let limit = (max_line_bytes as u64).saturating_add(1);
+    let read_res = tokio::time::timeout(timeout, reader.take(limit).read_line(line_buf)).await;
+    match read_res {
+        Err(_elapsed) => {
+            line_buf.clear();
+            Err(TransportError::ReadTimeout {
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            })
+        }
+        Ok(Err(err)) => {
+            line_buf.clear();
+            Err(classify_io_error(err, timeout))
+        }
+        Ok(Ok(0)) => Ok(None),
+        Ok(Ok(bytes_read)) => {
+            if bytes_read > max_line_bytes || !line_buf.ends_with('\n') {
+                line_buf.clear();
+                return Err(TransportError::LineTooLargeOrUnterminated {
+                    max_bytes: max_line_bytes,
+                });
+            }
+            arkhe_safety_protocol::decode_json_line::<T>(line_buf)
+                .map(Some)
+                .map_err(|e| TransportError::InvalidJsonLine(e.to_string()))
+        }
+    }
 }
 
 /// Lê e decodifica estritamente uma única linha JSON delimitada por `\n` em leitor síncrono
@@ -426,10 +480,27 @@ where
     R: BufRead,
     T: DeserializeOwned,
 {
-    let _ = (reader, line_buf, max_line_bytes, timeout);
-    Err(TransportError::Io(
-        "read_strict_json_line_std ainda não implementado (contrato Commit 1)".into(),
-    ))
+    validate_read_bounds(max_line_bytes, timeout)?;
+    line_buf.clear();
+    let limit = (max_line_bytes as u64).saturating_add(1);
+    match reader.by_ref().take(limit).read_line(line_buf) {
+        Ok(0) => Ok(None),
+        Ok(bytes_read) => {
+            if bytes_read > max_line_bytes || !line_buf.ends_with('\n') {
+                line_buf.clear();
+                return Err(TransportError::LineTooLargeOrUnterminated {
+                    max_bytes: max_line_bytes,
+                });
+            }
+            arkhe_safety_protocol::decode_json_line::<T>(line_buf)
+                .map(Some)
+                .map_err(|e| TransportError::InvalidJsonLine(e.to_string()))
+        }
+        Err(err) => {
+            line_buf.clear();
+            Err(classify_io_error(err, timeout))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -528,5 +599,174 @@ mod tests {
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
         let creds = read_std_peer_credentials(&a).unwrap();
         assert_eq!(creds.pid, Some(std::process::id() as i32));
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictSampleFrame {
+        seq: u64,
+    }
+
+    #[test]
+    fn uds_server_limits_validate_and_build_semaphore_fail_closed() {
+        let default_limits = UdsServerLimits::default();
+        let sem = default_limits.connection_semaphore().unwrap();
+        assert_eq!(sem.available_permits(), DEFAULT_UDS_MAX_CONCURRENT_CLIENTS);
+
+        let zero_clients = UdsServerLimits {
+            max_concurrent_clients: 0,
+            ..default_limits
+        };
+        assert!(matches!(
+            zero_clients.connection_semaphore(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+
+        let zero_timeout = UdsServerLimits {
+            idle_read_timeout: Duration::ZERO,
+            ..default_limits
+        };
+        assert!(matches!(
+            zero_timeout.validate(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+
+        let zero_line = UdsServerLimits {
+            max_line_bytes: 0,
+            ..default_limits
+        };
+        assert!(matches!(
+            zero_line.validate(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_strict_json_line_with_timeout_enforces_bounds_timeout_and_duplicate_keys() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let mut buf = String::new();
+
+        // 1. Frame válido + EOF limpo.
+        let (mut writer, reader_half) = tokio::io::duplex(256);
+        writer.write_all(b"{\"seq\":42}\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader_half);
+        let parsed: Option<StrictSampleFrame> =
+            read_strict_json_line_with_timeout(&mut reader, &mut buf, 128, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert_eq!(parsed, Some(StrictSampleFrame { seq: 42 }));
+        let eof: Option<StrictSampleFrame> =
+            read_strict_json_line_with_timeout(&mut reader, &mut buf, 128, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert_eq!(eof, None);
+
+        // 2. Chave JSON duplicada falha fechado via decode_json_line.
+        let (mut writer, reader_half) = tokio::io::duplex(256);
+        writer.write_all(b"{\"seq\":1,\"seq\":2}\n").await.unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader_half);
+        let dup_err = read_strict_json_line_with_timeout::<_, StrictSampleFrame>(
+            &mut reader,
+            &mut buf,
+            128,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&dup_err, TransportError::InvalidJsonLine(msg) if msg.contains("chave JSON duplicada")),
+            "esperado InvalidJsonLine por chave duplicada, obtido: {dup_err:?}"
+        );
+
+        // 3. Campo desconhecido falha fechado com deny_unknown_fields.
+        let (mut writer, reader_half) = tokio::io::duplex(256);
+        writer
+            .write_all(b"{\"seq\":1,\"extra\":true}\n")
+            .await
+            .unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader_half);
+        let unknown_err = read_strict_json_line_with_timeout::<_, StrictSampleFrame>(
+            &mut reader,
+            &mut buf,
+            128,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(unknown_err, TransportError::InvalidJsonLine(_)));
+
+        // 4. Linha acima de max_line_bytes falha fechado.
+        let (mut writer, reader_half) = tokio::io::duplex(256);
+        writer
+            .write_all(b"{\"seq\":1234567890123456789}\n")
+            .await
+            .unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader_half);
+        let over_err = read_strict_json_line_with_timeout::<_, StrictSampleFrame>(
+            &mut reader,
+            &mut buf,
+            8,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            over_err,
+            TransportError::LineTooLargeOrUnterminated { max_bytes: 8 }
+        );
+
+        // 5. Timeout de leitura ociosa sem `\n` retorna ReadTimeout.
+        let (_writer_held_open, reader_half) = tokio::io::duplex(256);
+        let mut reader = BufReader::new(reader_half);
+        let timeout_err = read_strict_json_line_with_timeout::<_, StrictSampleFrame>(
+            &mut reader,
+            &mut buf,
+            128,
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(timeout_err, TransportError::ReadTimeout { .. }));
+    }
+
+    #[test]
+    fn read_strict_json_line_std_rejects_duplicate_keys_and_oversized_lines() {
+        let mut buf = String::new();
+        let mut ok_reader = std::io::Cursor::new(b"{\"seq\":7}\n".as_slice());
+        let parsed: Option<StrictSampleFrame> =
+            read_strict_json_line_std(&mut ok_reader, &mut buf, 64, Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(parsed, Some(StrictSampleFrame { seq: 7 }));
+
+        let mut dup_reader = std::io::Cursor::new(b"{\"seq\":7,\"seq\":8}\n".as_slice());
+        let dup_err = read_strict_json_line_std::<_, StrictSampleFrame>(
+            &mut dup_reader,
+            &mut buf,
+            64,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&dup_err, TransportError::InvalidJsonLine(msg) if msg.contains("chave JSON duplicada")),
+            "esperado InvalidJsonLine por chave duplicada, obtido: {dup_err:?}"
+        );
+
+        let mut over_reader = std::io::Cursor::new(b"{\"seq\":1234567890}\n".as_slice());
+        let over_err = read_strict_json_line_std::<_, StrictSampleFrame>(
+            &mut over_reader,
+            &mut buf,
+            8,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            over_err,
+            TransportError::LineTooLargeOrUnterminated { max_bytes: 8 }
+        );
     }
 }
