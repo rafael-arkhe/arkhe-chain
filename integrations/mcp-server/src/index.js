@@ -258,7 +258,7 @@ export function createMcpServer(options = {}) {
   return http.createServer(async (req, res) => {
     requests++;
 
-    if (req.url === "/health") {
+    if (req.url === "/health" || req.url === "/readyz") {
       if (req.method !== "GET") {
         res.writeHead(405, { "content-type": "application/json", allow: "GET" });
         res.end(JSON.stringify({ error: "method_not_allowed" }));
@@ -402,12 +402,38 @@ export function createHealthServer(options = {}) {
   return createMcpServer(options);
 }
 
+export async function probeReadyz(port = Number(process.env.MCP_PORT || 8787), options = {}) {
+  const host = options.host ?? "127.0.0.1";
+  const timeoutMs = options.timeoutMs ?? 2000;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`porta MCP_PORT inválida para --probe-readyz: ${port}`);
+  }
+  const res = await fetchImpl(`http://${host}:${port}/readyz`, {
+    method: "GET",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status !== 200) {
+    throw new Error(`sonda /readyz retornou status inválido: HTTP ${res.status}`);
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.MCP_PORT || 8787);
-  createMcpServer().listen(port, "0.0.0.0", () =>
-    console.log(
-      `arkhe-agi-mcp (authority=${MCP_AUTHORITY_MODE}, mediation=${MCP_MEDIATION_POLICY}) listening on ${port}`,
-    ),
-  );
+  if (process.argv.slice(2).includes("--probe-readyz")) {
+    probeReadyz(port).then(
+      () => process.exit(0),
+      (err) => {
+        console.error(`arkhe-agi-mcp: erro: ${err?.message ?? err}`);
+        process.exit(1);
+      },
+    );
+  } else {
+    createMcpServer().listen(port, "0.0.0.0", () =>
+      console.log(
+        `arkhe-agi-mcp (authority=${MCP_AUTHORITY_MODE}, mediation=${MCP_MEDIATION_POLICY}) listening on ${port}`,
+      ),
+    );
+  }
 }
 

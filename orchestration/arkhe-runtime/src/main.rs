@@ -22,7 +22,69 @@ use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
 use serde_json::{json, Value};
-use std::{env, sync::Arc};
+use std::{env, sync::Arc, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8788";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PROBE_RESPONSE_BYTES: u64 = 64 * 1024;
+
+fn resolve_listen_addr() -> String {
+    env::var("ARKHE_LISTEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_string())
+}
+
+fn resolve_probe_addr(bind_addr: &str) -> String {
+    if let Some(port) = bind_addr.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = bind_addr.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else if let Some(port) = bind_addr.strip_prefix(":::") {
+        format!("[::1]:{port}")
+    } else {
+        bind_addr.to_string()
+    }
+}
+
+async fn probe_readyz(addr: &str) -> Result<(), String> {
+    let target = resolve_probe_addr(addr);
+    tokio::time::timeout(PROBE_TIMEOUT, async move {
+        let mut stream = tokio::net::TcpStream::connect(&target)
+            .await
+            .map_err(|e| format!("falha ao conectar em {target}/readyz: {e}"))?;
+        let req = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("falha ao enviar sonda /readyz: {e}"))?;
+        let mut buf = Vec::new();
+        stream
+            .take(MAX_PROBE_RESPONSE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("falha ao ler resposta /readyz: {e}"))?;
+        if buf.len() as u64 > MAX_PROBE_RESPONSE_BYTES {
+            return Err(format!(
+                "resposta /readyz excedeu o limite máximo de {MAX_PROBE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        let resp = String::from_utf8(buf)
+            .map_err(|e| format!("falha ao decodificar resposta /readyz como UTF-8: {e}"))?;
+        let status_line = resp.lines().next().unwrap_or_default();
+        if status_line.split_whitespace().nth(1) == Some("200") {
+            Ok(())
+        } else {
+            Err(format!(
+                "sonda /readyz retornou status inválido: {status_line}"
+            ))
+        }
+    })
+    .await
+    .map_err(|_| format!("tempo limite excedido na sonda /readyz em {addr}"))?
+}
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
 /// outcome; the caller keeps `next_window` and schedules the next pass.
@@ -255,6 +317,11 @@ async fn run_acal_loopback() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().skip(1).any(|arg| arg == "--probe-readyz") {
+        return probe_readyz(&resolve_listen_addr())
+            .await
+            .map_err(|err| format!("arkhe-runtime: erro: {err}").into());
+    }
     if env::args().nth(1).as_deref() == Some("acal-loopback") {
         return run_acal_loopback().await;
     }
@@ -648,10 +715,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = api_token_for_mount;
 
     let app = arkhe_telemetry::http::trace_layer(app);
-    let listener = tokio::net::TcpListener::bind(
-        env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
-    )
-    .await?;
+    let listener = tokio::net::TcpListener::bind(resolve_listen_addr()).await?;
     tracing::info!(
         listen = %listener.local_addr()?,
         service = "arkhe-runtime",
@@ -913,5 +977,89 @@ mod shutdown_tests {
         assert_eq!(wal_len_or_zero(&swap_db), 0, "swap WAL must be truncated");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod probe_readyz_tests {
+    use super::{probe_readyz, resolve_probe_addr, MAX_PROBE_RESPONSE_BYTES};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_probe_addr_maps_wildcards_to_loopback() {
+        assert_eq!(resolve_probe_addr("0.0.0.0:8080"), "127.0.0.1:8080");
+        assert_eq!(resolve_probe_addr("[::]:8788"), "[::1]:8788");
+        assert_eq!(resolve_probe_addr(":::8788"), "[::1]:8788");
+        assert_eq!(resolve_probe_addr("127.0.0.1:8788"), "127.0.0.1:8788");
+    }
+
+    async fn spawn_mock_readyz_server(response: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock readyz listener");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probe_readyz_succeeds_on_http_200_and_fails_closed_on_503_or_oversize() {
+        let ok_addr = spawn_mock_readyz_server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ready\":true}"
+                .to_vec(),
+        )
+        .await;
+        probe_readyz(&ok_addr)
+            .await
+            .expect("probe_readyz deve aceitar HTTP 200");
+
+        let unready_addr = spawn_mock_readyz_server(
+            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n{\"ready\":false}"
+                .to_vec(),
+        )
+        .await;
+        let err = probe_readyz(&unready_addr)
+            .await
+            .expect_err("probe_readyz deve falhar fechado para HTTP 503");
+        assert!(
+            err.contains("503"),
+            "mensagem de erro deve reportar status inválido: {err}"
+        );
+
+        let mut oversized = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        oversized.resize(MAX_PROBE_RESPONSE_BYTES as usize + 64, b'a');
+        let oversized_addr = spawn_mock_readyz_server(oversized).await;
+        let err = probe_readyz(&oversized_addr)
+            .await
+            .expect_err("probe_readyz deve rejeitar resposta acima do limite de 64 KiB");
+        assert!(
+            err.contains("limite máximo"),
+            "mensagem de erro deve indicar limite de tamanho: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_readyz_fails_closed_when_listener_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        drop(listener);
+
+        let err = probe_readyz(&addr)
+            .await
+            .expect_err("probe_readyz deve falhar fechado em porta sem listener");
+        assert!(
+            err.contains("falha ao conectar"),
+            "mensagem de erro inesperada: {err}"
+        );
     }
 }
