@@ -172,6 +172,26 @@ def _resolve_host_ips(
     return deduped
 
 
+def validate_http_url_syntax(
+    url: str,
+    *,
+    allow_query: bool = False,
+    allow_fragment: bool = False,
+) -> str:
+    """Valida a sintaxe de uma URL HTTP(S) sem resolução DNS em modo fail-closed.
+
+    Rejeita:
+    - URLs não string ou vazias;
+    - caracteres de controle (`\\r`, `\\n`, `\\x00`, etc.) e espaços em branco;
+    - esquemas fora de `http`/`https`;
+    - `userinfo` ou `@` na autoridade (`user:pass@host`, `@host`);
+    - hostname vazio (`http://`, `https://`);
+    - porta ausente após `:` (`https://host:`), não numérica ou fora de `1..65535`;
+    - query string (`?`) quando `allow_query=False` e fragmento (`#`) quando `allow_fragment=False`.
+    """
+    raise NotImplementedError("validate_http_url_syntax ainda não implementada")
+
+
 def validate_egress_url(
     url: str,
     *,
