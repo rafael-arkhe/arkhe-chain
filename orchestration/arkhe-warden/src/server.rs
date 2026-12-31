@@ -16,7 +16,9 @@ use crate::protocol::{
     DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
-use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
+use arkhe_safety_transport::{
+    bind_restricted_unix_listener, read_peer_credentials, UdsServerLimits,
+};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use std::collections::BTreeMap;
@@ -884,6 +886,22 @@ pub async fn serve_unix_socket_with_sweep_interval(
 
     let _ = std::fs::remove_file(socket_path);
     Ok(())
+}
+
+/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`,
+/// varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) e limites explícitos
+/// `UdsServerLimits` até o sinal `shutdown`.
+pub async fn serve_unix_socket_with_limits(
+    socket_path: &Path,
+    engine: Arc<WardenEngine>,
+    shutdown: watch::Receiver<bool>,
+    sweep_interval: Duration,
+    limits: UdsServerLimits,
+) -> Result<(), WardenError> {
+    limits
+        .validate()
+        .map_err(|e| WardenError::Transport(e.to_string()))?;
+    serve_unix_socket_with_sweep_interval(socket_path, engine, shutdown, sweep_interval).await
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
