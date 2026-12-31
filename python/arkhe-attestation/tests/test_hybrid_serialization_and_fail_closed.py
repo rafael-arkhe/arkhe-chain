@@ -2,14 +2,21 @@ from dataclasses import replace
 
 import pytest
 from arkhe_attestation import (
+    BUNDLE_VERSION,
     Attestation,
     GateDecision,
     SignedAttestation,
     _native,
+    build_wormgraph_node,
+    canonical_agent_identity,
+    compute_ovb_mmr_root,
     evaluate,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
+    sign_ovb_bundle,
+    verify_ovb_bundle,
 )
+from arkhe_native import blake3_hex
 
 
 def _sample_base_attestation() -> Attestation:
@@ -181,9 +188,13 @@ def test_evaluate_hybrid_catches_verification_exceptions_fail_closed(monkeypatch
     "mutator",
     [
         pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value} ", id="trailing-space"),
         pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
         pytest.param(lambda value: f"\t{value}", id="tab"),
         pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: f"{value[:4]}\r{value[4:]}", id="carriage-return"),
+        pytest.param(lambda value: f"0x{value}", id="0x-prefix"),
+        pytest.param(lambda value: value[:-1], id="odd-length"),
         pytest.param(lambda value: value.upper(), id="uppercase"),
     ],
 )
@@ -211,22 +222,16 @@ def test_signed_attestation_from_dict_rejects_non_strict_hex(location, field_nam
     "mutator",
     [
         pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value} ", id="trailing-space"),
         pytest.param(lambda value: f"{value[:4]}\t{value[4:]}", id="internal-tab"),
         pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: f"{value[:4]}\r{value[4:]}", id="carriage-return"),
+        pytest.param(lambda value: f"0x{value}", id="0x-prefix"),
+        pytest.param(lambda value: value[:-1], id="odd-length"),
         pytest.param(lambda value: value.upper(), id="uppercase"),
     ],
 )
 def test_verify_ovb_bundle_rejects_non_strict_hex_signatures(field_name, mutator):
-    from arkhe_attestation import (
-        BUNDLE_VERSION,
-        build_wormgraph_node,
-        canonical_agent_identity,
-        compute_ovb_mmr_root,
-        sign_ovb_bundle,
-        verify_ovb_bundle,
-    )
-    from arkhe_native import blake3_hex
-
     ed_pk, ed_sk = generate_ed25519_keypair()
     content = "strict-hex-ovb"
     node = build_wormgraph_node(

@@ -1,0 +1,193 @@
+{
+  "schema_version": "arkhe.flight-config.fpv-gate-parity-vectors.v1",
+  "description": "Vetores canônicos pinados de paridade fail-closed entre arkhe-chain (schemas/flight-config + scripts/flight_config_normalizer.py) e arkhe-os (crates/arkhe-fpv-gate/src/betaflight_elrs.rs).",
+  "canonical_authority": {
+    "repository": "rafael-arkhe/arkhe-os",
+    "crate": "arkhe-fpv-gate",
+    "source_file": "crates/arkhe-fpv-gate/src/betaflight_elrs.rs",
+    "pinned_commit": "3bd17674b19bca559a95190f75d56c90d8dc3d7a"
+  },
+  "policy": {
+    "min_elrs_major_version": 3,
+    "aux_conflict_resolution": "last_write_wins_by_slot_index",
+    "aux_active_range_us": [900, 2100],
+    "strict_directives": ["set", "feature", "serial", "map", "aux"],
+    "forbid_utf8_bom": true,
+    "require_unicode_nfc": true
+  },
+  "base_valid_diff_all": "# diff all\n\n# version\n# Betaflight / STM32F405 (S405) 4.5.1 Jun 10 2024 / 12:00:00 (abc1234) MSP API: 1.46\n\n# feature\nfeature RX_SERIAL\n\n# serial\nserial 1 64 115200 57600 0 115200\n\n# map\nmap AETR1234\n\n# aux\naux 0 0 0 1700 2100 0 0\naux 1 1 1 1300 1700 0 0\n\n# master\nset serialrx_provider = CRSF\nset motor_pwm_protocol = DSHOT600\nset failsafe_procedure = DROP\nset failsafe_delay = 15\nset failsafe_throttle_low_delay = 100\nset vbat_min_cell_voltage = 330\nset vbat_warning_cell_voltage = 350\nset force_battery_cell_count = 6\n",
+  "diff_all_vectors": [
+    {
+      "id": "valid_betaflight_baseline",
+      "description": "Configuração Betaflight segura de referência deve normalizar e passar no schema fechado.",
+      "expected": "valid"
+    },
+    {
+      "id": "bf_bypass_aux_arm_cleared_by_900_900",
+      "description": "BF-BYPASS-02: aux 0 0 0 900 900 0 0 sobrescreve slot 0 por last-write-wins e remove ARM ativo.",
+      "append_lines": ["aux 0 0 0 900 900 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "arm",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_aux_slot0_overwritten_by_angle",
+      "description": "BF-BYPASS-02: colisão de slot aux 0 sobrescrevendo ARM com ANGLE deve remover ARM ativo.",
+      "append_lines": ["aux 0 1 1 1300 1700 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "arm",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_aux_arm_redefined_in_later_slot_survives",
+      "description": "Last-write-wins por slot_index: limpar slot 0 mantém ARM válido se slot 3 definir ARM ativo em AUX1.",
+      "append_lines": [
+        "aux 0 0 0 900 900 0 0",
+        "aux 3 0 0 1700 2100 0 0"
+      ],
+      "expected": "valid"
+    },
+    {
+      "id": "bf_bypass_aux_arm_out_of_pwm_bounds",
+      "description": "Faixa PWM fora de [900, 2100] não pode ser tratada como ARM ativo.",
+      "append_lines": ["aux 0 0 0 1700 2200 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "arm",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_malformed_aux_missing_tokens",
+      "description": "BF-BYPASS-03: diretiva aux truncada deve falhar fechado em parsing.",
+      "append_lines": ["aux 0 0 0 1700"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_aux_non_int",
+      "description": "BF-BYPASS-03: diretiva aux com token não inteiro deve falhar fechado em parsing.",
+      "append_lines": ["aux 0 NAO_INT 0 1700 2100 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_aux_negative",
+      "description": "BF-BYPASS-03: diretiva aux com valor negativo deve falhar fechado em parsing.",
+      "append_lines": ["aux 0 0 -1 1700 2100 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_set_missing_equals",
+      "description": "BF-BYPASS-03: diretiva set sem '=' deve falhar fechado em parsing.",
+      "append_lines": ["set failsafe_procedure DROP"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_set_empty_value",
+      "description": "BF-BYPASS-03: diretiva set com valor vazio deve falhar fechado em parsing.",
+      "append_lines": ["set failsafe_procedure ="],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_map_extra_tokens",
+      "description": "BF-BYPASS-03: diretiva map com tokens extras deve falhar fechado em parsing.",
+      "append_lines": ["map AETR1234 EXTRA"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_serial_non_int",
+      "description": "BF-BYPASS-03: diretiva serial com máscara não inteira deve falhar fechado em parsing.",
+      "append_lines": ["serial 1 NAO_INT 115200 57600 0 115200"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_malformed_feature_extra_tokens",
+      "description": "BF-BYPASS-03: diretiva feature com tokens extras deve falhar fechado em parsing.",
+      "append_lines": ["feature RX_SERIAL EXTRA"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_utf8_bom_forbidden",
+      "description": "Perfil F0.1: BOM UTF-8 no início do diff all deve falhar fechado em parsing.",
+      "prefix": "\ufeff",
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_non_nfc_unicode_forbidden",
+      "description": "Perfil F0.1: entrada diff all fora da forma normal Unicode NFC (NFD) deve falhar fechado.",
+      "append_lines": ["# perfil-e\u0301-nfd"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    }
+  ],
+  "radio_profile_vectors": [
+    {
+      "id": "elrs_3x_matching_valid",
+      "description": "ExpressLRS 3.x com tx_major == rx_major >= 3 deve ser aprovado.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "3.4.3",
+      "elrs_rx_version": "3.3.2",
+      "expected": "valid",
+      "expected_major_version_match": true
+    },
+    {
+      "id": "elrs_4x_matching_valid",
+      "description": "ExpressLRS 4.x com tx_major == rx_major >= 3 deve ser aprovado.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "4.0.0",
+      "elrs_rx_version": "4.1.2",
+      "expected": "valid",
+      "expected_major_version_match": true
+    },
+    {
+      "id": "elrs_legacy_2x_250_251_rejected",
+      "description": "ExpressLRS legado 2.5.0/2.5.1 abaixo do piso >= 3.x deve ser rejeitado mesmo com major idêntico.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "2.5.0",
+      "elrs_rx_version": "2.5.1",
+      "expected": "schema_error",
+      "expected_major_version_match": false,
+      "test_forged_match_flag": true,
+      "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MATCH"
+    },
+    {
+      "id": "elrs_legacy_2x_identical_rejected",
+      "description": "ExpressLRS legado 2.5.0/2.5.0 abaixo do piso >= 3.x deve ser rejeitado.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "2.5.0",
+      "elrs_rx_version": "2.5.0",
+      "expected": "schema_error",
+      "expected_major_version_match": false,
+      "test_forged_match_flag": true,
+      "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MATCH"
+    },
+    {
+      "id": "elrs_legacy_1x_rejected",
+      "description": "ExpressLRS legado 1.2.1/1.2.1 abaixo do piso >= 3.x deve ser rejeitado.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "1.2.1",
+      "elrs_rx_version": "1.2.1",
+      "expected": "schema_error",
+      "expected_major_version_match": false,
+      "test_forged_match_flag": true,
+      "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MATCH"
+    },
+    {
+      "id": "elrs_major_mismatch_3x_vs_4x_rejected",
+      "description": "Mismatch major ExpressLRS 3.x vs 4.x deve ser rejeitado mesmo com sinalizador adulterado.",
+      "edgetx_version": "2.10.4",
+      "elrs_tx_version": "3.4.3",
+      "elrs_rx_version": "4.0.0",
+      "expected": "schema_error",
+      "expected_major_version_match": false,
+      "test_forged_match_flag": true,
+      "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MATCH"
+    }
+  ]
+}
