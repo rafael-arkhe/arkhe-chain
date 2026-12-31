@@ -2388,7 +2388,7 @@ export class ThresholdMutationError extends Error {
 export class ThresholdLockGuard {
   constructor({ protocolDigest, lockedThresholds } = {}) {
     const normalizedDigest = typeof protocolDigest === 'string' ? protocolDigest.trim().toLowerCase() : '';
-    if (!/^[a-f0-9]{64}$/.test(normalizedDigest)) {
+    if (!isValidRawSha256Hex(normalizedDigest)) {
       throw new ThresholdMutationError(
         'REJECTED_THRESHOLD_MUTATION: protocolDigest SHA-256 inválido ou ausente para trava de limiares.',
         { protocolDigest: normalizedDigest || null, checkpoint: 'lock_init', mutatingFields: ['protocolDigest'] },
