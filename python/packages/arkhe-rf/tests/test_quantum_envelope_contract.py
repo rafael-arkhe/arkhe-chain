@@ -457,3 +457,41 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
     missing_flag["payload"]["historical_archive"] = False
     with pytest.raises(QuantumEnvelopeError, match="historical_archive"):
         validate_historical_quantum_envelope(json.dumps(missing_flag), schema_path=SCHEMA_PATH)
+
+
+def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
+    """Teste consumidor: todos os artefatos históricos em arkhe-chain obedecem ao schema e sanitização."""
+    from arkhe_rf.quantum_envelope import validate_historical_quantum_envelope
+
+    historical_dir = REPO_ROOT / "python" / "packages" / "arkhe-quantum-validator" / "historical"
+    assert historical_dir.is_dir(), f"Diretório histórico ausente em {historical_dir}"
+
+    envelope_files = sorted(historical_dir.glob("*.envelope.json"))
+    expected_names = {
+        "circuit_513_encoding.envelope.json",
+        "grover_6_011001.envelope.json",
+        "grover_6_011001_nisq_noisy_archive.envelope.json",
+    }
+    found_names = {path.name for path in envelope_files}
+    assert expected_names.issubset(found_names), (
+        f"Envelopes históricos ausentes: {sorted(expected_names - found_names)}"
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    validated_by_name: dict[str, dict] = {}
+    for path in envelope_files:
+        raw_text = path.read_text(encoding="utf-8")
+        env = validate_historical_quantum_envelope(raw_text, schema_path=SCHEMA_PATH)
+        schema_validator.validate(env)
+        assert env["authority_eligible"] is False
+        assert env["provenance_signature"]["payload_sha256"] == _canonical_provenance_sha256(env)
+        validated_by_name[path.name] = env
+
+    noisy_archive = validated_by_name["grover_6_011001_nisq_noisy_archive.envelope.json"]
+    assert noisy_archive["execution_regime"] == "local_aer_noisy"
+    assert noisy_archive["provider"] == "qiskit_aer_simulator"
+    assert noisy_archive["noise_model_applied"] is True
+    assert noisy_archive["authority_eligible"] is False
+    assert noisy_archive["shots"] == 128
+    assert noisy_archive["payload"]["sanitized"] is True
+    assert sum(noisy_archive["payload"]["counts"].values()) == 128
