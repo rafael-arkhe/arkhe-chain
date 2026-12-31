@@ -36,6 +36,7 @@ HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 logger = logging.getLogger("cathedral.substrate_257_v5")
 
 SIMULATION_FIDELITY = "analytical_stc_beam_steering_model"
+assert_non_authority_stc_payload = assert_non_authority_analytical_payload
 
 
 class SSVEPFrequency(Enum):

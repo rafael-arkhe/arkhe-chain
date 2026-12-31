@@ -18,6 +18,7 @@ from catedral_os.substrates.v98.substrate_257_v5_bstcm import (
     STCCommandMapping,
     STCMetasurface,
     Substrate257BSTCM,
+    assert_non_authority_stc_payload,
 )
 
 
@@ -168,8 +169,20 @@ def test_full_substrate_pipeline():
     assert status["confidence_threshold"] == 0.3
 
 
-def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority():
+EXPECTED_STC_EPISTEMIC_LOCKS = {
+    "evidence_tier": "ANALYTICAL_MODEL",
+    "epistemic_layer": "ANALYTICAL_MODEL",
+    "simulation_only": True,
+    "fdtd_fem_validated": False,
+    "device_fabricated": False,
+    "hardware_backed": False,
+    "authority_eligible": False,
+}
+
+
+def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority(monkeypatch):
     """Teste consumidor fail-closed: feixes STC v5 e commits no wormgraph não elevam autoridade."""
+    assert assert_non_authority_stc_payload is assert_non_authority_analytical_payload
 
     class RecordingWormGraph:
         def __init__(self):
@@ -184,12 +197,9 @@ def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority():
         assert beam["valid"] is True
         assert_non_authority_analytical_payload(beam)
         assert beam["evidence_tier"] == EPISTEMIC_LAYER
-        assert beam["epistemic_layer"] == EPISTEMIC_LAYER
-        assert beam["authority_eligible"] is False
-        assert beam["hardware_backed"] is False
-        assert beam["simulation_only"] is True
-        assert beam["fdtd_fem_validated"] is False
-        assert beam["device_fabricated"] is False
+        for key, expected in EXPECTED_STC_EPISTEMIC_LOCKS.items():
+            assert beam[key] == expected
+            assert type(beam[key]) is type(expected)
 
     # Garante cópia defensiva: mutar o feixe retornado não contamina chamadas futuras.
     tampered_beam = ms.generate_harmonic_beam(HarmonicChannel.PLUS_1ST)
@@ -202,8 +212,7 @@ def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority():
     sub = Substrate257BSTCM(wormgraph=wormgraph)
 
     # Sinal válido (gera feixe + grava no wormgraph)
-    valid_sig = make_signal(8.5, snr=5.0)
-    valid_out = sub.process_signal(valid_sig)
+    valid_out = sub.process_signal(make_signal(8.5, snr=5.0))
     assert_non_authority_analytical_payload(valid_out)
     assert valid_out["beam"] is not None
     assert_non_authority_analytical_payload(valid_out["beam"])
@@ -223,17 +232,34 @@ def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority():
 
     assert_non_authority_analytical_payload(wormgraph.commits[0]["beam"])
 
-    # Rejeição fail-closed de payloads adulterados
-    with pytest.raises(ValueError, match="authority_eligible"):
-        assert_non_authority_analytical_payload(
-            {**wormgraph.commits[0], "authority_eligible": True}
-        )
-    with pytest.raises(ValueError, match="evidence_tier"):
-        assert_non_authority_analytical_payload(
-            {**fresh_beam, "evidence_tier": "FABRICATED_DEVICE"}
-        )
-    with pytest.raises(ValueError, match="hardware_backed"):
-        assert_non_authority_analytical_payload({**fresh_beam, "hardware_backed": True})
+    # Negativos fail-closed no validador compartilhado (incluindo sub-payload aninhado)
+    for tampered in (
+        {**fresh_beam, "authority_eligible": True},
+        {**fresh_beam, "authority_eligible": 0},
+        {k: v for k, v in fresh_beam.items() if k != "evidence_tier"},
+        {**fresh_beam, "evidence_tier": "FABRICATED_DEVICE"},
+        {**fresh_beam, "epistemic_layer": "EXPERIMENTAL"},
+        {**fresh_beam, "simulation_only": False},
+        {**fresh_beam, "fdtd_fem_validated": True},
+        {**fresh_beam, "device_fabricated": True},
+        {**fresh_beam, "hardware_backed": True},
+        {**fresh_beam, "simulation_fidelity": ""},
+        {**wormgraph.commits[0], "beam": {**fresh_beam, "authority_eligible": True}},
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            assert_non_authority_analytical_payload(tampered)
+
+    # Negativo de consumidor: beam adulterado deve bloquear commit no wormgraph (fail-closed)
+    blocked_wg = RecordingWormGraph()
+    tampered_sub = Substrate257BSTCM(wormgraph=blocked_wg)
+    monkeypatch.setattr(
+        tampered_sub.metasurface,
+        "generate_harmonic_beam",
+        lambda _harmonic: {**fresh_beam, "authority_eligible": True},
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        tampered_sub.process_signal(make_signal(8.5, snr=5.0))
+    assert blocked_wg.commits == []
 
 
 if __name__ == "__main__":

@@ -87,3 +87,7 @@ def assert_non_authority_analytical_payload(payload: dict[str, Any]) -> None:
     simulation_fidelity = payload.get("simulation_fidelity")
     if type(simulation_fidelity) is not str or not simulation_fidelity.strip():
         raise ValueError("FAIL_CLOSED: simulation_fidelity deve ser uma string não vazia")
+
+    for nested_key in ("beam", "rsi"):
+        if nested_key in payload and payload[nested_key] is not None:
+            assert_non_authority_analytical_payload(payload[nested_key])

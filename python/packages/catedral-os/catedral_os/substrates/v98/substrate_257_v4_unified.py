@@ -34,6 +34,7 @@ HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 logger = logging.getLogger("catedral.substrate_257_v4")
 
 SIMULATION_FIDELITY = "analytical_stc_harmonic_table_model"
+assert_non_authority_stc_payload = assert_non_authority_analytical_payload
 
 
 # ============================================================================
@@ -381,7 +382,7 @@ class Substrate257Unified:
         if self.di_meter:
             coherence = self.di_meter.measure_communication_coherence(22.0, 18.0)
 
-        # 6. Registro no WormGraph
+        # 6. Registro no WormGraph (fail-closed contra elevação de autoridade)
         if self.wormgraph:
             wormgraph_payload = {
                 "event": "bstcm_unified",
