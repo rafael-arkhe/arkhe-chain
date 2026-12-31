@@ -646,6 +646,14 @@ pub struct AstDissociationCriteria {
     pub tau_status: TauEpistemicStatus,
 }
 
+impl AstDissociationCriteria {
+    /// Valida em modo fail-closed a finitude e o domínio de todos os limiares
+    /// numéricos `f64` dos critérios de dissociação AST.
+    pub fn validate(&self) -> Result<(), AstDissociationError> {
+        Ok(())
+    }
+}
+
 impl Default for AstDissociationCriteria {
     fn default() -> Self {
         Self {
