@@ -12,6 +12,7 @@ import {
 } from '../models/solana.types';
 import {base58Decode, base58Encode, hexToBytes, sha256Sync} from './crypto-utils';
 import {tPreflight} from './preflight-i18n';
+import {isHex64} from './preflight-verifier-core';
 import {
   readSessionItem,
   removeSessionItem,
@@ -461,7 +462,13 @@ export class SolanaWeb3Service {
   // --- Cryptographic Anchor Computation (Exact Arkhe Protocol) ---
 
   computeAnchorCommitment(contentHash: string, mmrRoot: string): { commitmentBytes: Uint8Array; commitmentBase58: string; memoText: string } {
-    if (!/^[a-f0-9]{64}$/i.test(contentHash) || !/^[a-f0-9]{64}$/i.test(mmrRoot)) throw new Error(tPreflight('error.invalidAnchorDigests'));
+    if (
+      typeof contentHash !== 'string' ||
+      typeof mmrRoot !== 'string' ||
+      !(isHex64(contentHash.toLowerCase()) && isHex64(mmrRoot.toLowerCase()))
+    ) {
+      throw new Error(tPreflight('error.invalidAnchorDigests'));
+    }
     const domainBytes = new TextEncoder().encode(ARKHE_COMMITMENT_DOMAIN);
     const contentBytes = hexToBytes(contentHash);
     const mmrBytes = hexToBytes(mmrRoot);

@@ -251,6 +251,7 @@ describe('preflight-verifier-core', () => {
       '0'.repeat(64),
       'a'.repeat(64),
       'f'.repeat(64),
+      'A'.repeat(64),
       'ab'.repeat(32),
       'deadbeef'.repeat(8),
       '0123456789abcdef'.repeat(4)
@@ -259,6 +260,7 @@ describe('preflight-verifier-core', () => {
     for (const digest of placeholders) {
       expect(isPlaceholderSha256Hex(digest)).toBe(true);
       expect(isHex64(digest)).toBe(false);
+      expect(isHex64(digest.toLowerCase())).toBe(false);
     }
 
     expect(isPlaceholderSha256Hex(`sha256:${'0'.repeat(64)}`)).toBe(true);
@@ -267,6 +269,7 @@ describe('preflight-verifier-core', () => {
     expect(isPlaceholderSha256Hex(validDigest)).toBe(false);
     expect(isHex64(validDigest)).toBe(true);
     expect(isPlaceholderSha256Hex(null)).toBe(false);
+    expect(isPlaceholderSha256Hex('not-a-hex-digest')).toBe(false);
     expect(isPlaceholderSha256Hex('short')).toBe(false);
   });
 
@@ -311,6 +314,7 @@ describe('preflight-verifier-core', () => {
   it('falha I1a e I1b quando audioASha256/audioBSha256 e target_a/target_b coincidem ambos em digest placeholder', async () => {
     const scenario = buildSampleScenarios()[0];
     const zeroDigest = '0'.repeat(64);
+    const repeatADigest = 'a'.repeat(64);
     const ledgerWithPlaceholderAudio: ArkheLedger = {
       ...scenario.ledger,
       target_a: {
@@ -319,7 +323,7 @@ describe('preflight-verifier-core', () => {
       },
       target_b: {
         ...scenario.ledger.target_b,
-        sha256: zeroDigest
+        sha256: repeatADigest
       }
     };
 
@@ -328,7 +332,7 @@ describe('preflight-verifier-core', () => {
       mode: 'release',
       trustPolicy: ledgerWithPlaceholderAudio.trust_policy,
       audioASha256: zeroDigest,
-      audioBSha256: zeroDigest,
+      audioBSha256: repeatADigest,
       c2paAVerified: scenario.c2paAVerified,
       c2paBVerified: scenario.c2paBVerified,
       online: false

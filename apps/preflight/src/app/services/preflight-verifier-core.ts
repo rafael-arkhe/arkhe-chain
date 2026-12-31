@@ -1461,7 +1461,7 @@ export async function runPreflightVerificationCore(
         });
 
         const memos = extractMemos(txResp);
-        if (computedContentHash && ledger.anchor.mmr_root) {
+        if (computedContentHash && ledger.anchor.mmr_root && isHex64(ledger.anchor.mmr_root)) {
           const expMemo = expectedMemo(computedContentHash, ledger.anchor.mmr_root);
           const found = memos.some(m => m === expMemo);
           checks.push({
@@ -2003,19 +2003,17 @@ export async function runPreflightVerificationCore(
   // 12. Script Integrity (I14)
   if (!ledger.script_sha256) {
     checks.push({id: 'I14', name: 'script_sha256', result: 'NOT_CHECKED', detail: 'ausente', severity: 'external', category: 'system'});
+  } else if (isHex64(ledger.script_sha256)) {
+    checks.push({id: 'I14', name: 'script_sha256', result: 'PASS', detail: `${ledger.script_sha256.slice(0, 16)}…`, severity: 'hard', category: 'system'});
   } else {
-    if (isHex64(ledger.script_sha256)) {
-      checks.push({id: 'I14', name: 'script_sha256', result: 'PASS', detail: `${ledger.script_sha256.slice(0, 16)}…`, severity: 'hard', category: 'system'});
-    } else {
-      checks.push({
-        id: 'I14',
-        name: 'script_sha256',
-        result: 'FAIL',
-        detail: isPlaceholderSha256Hex(ledger.script_sha256) ? 'digest placeholder trivial rejeitado' : 'formato inválido',
-        severity: 'hard',
-        category: 'system'
-      });
-    }
+    checks.push({
+      id: 'I14',
+      name: 'script_sha256',
+      result: 'FAIL',
+      detail: isPlaceholderSha256Hex(ledger.script_sha256) ? 'digest placeholder trivial rejeitado' : 'formato inválido',
+      severity: 'hard',
+      category: 'system'
+    });
   }
 
   // 13. Derived Hashes (I15a & I15b)
