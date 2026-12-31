@@ -1115,6 +1115,249 @@ class EvidenceHarnessesTests(unittest.TestCase):
             f"Violações de disciplina JSON estrita AACA/F0.1 em {target.name}: {violations}",
         )
 
+    def test_export_ledger_bundle_rejects_duplicate_keys_nfc_and_non_finite_json(self) -> None:
+        """Rejeita key shadowing, colisão NFC e números não-finitos em export_ledger_bundle."""
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            sf_common_kwargs = {
+                "commit_sha": COMMIT_SHA,
+                "workload_id": VALID_WORKLOAD_ID,
+                "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                "ci_run_id": "99887766",
+                "signer_identity": "github-actions@arkhe-chain",
+                "oidc_issuer": "https://token.actions.githubusercontent.com",
+                "certificate_identity": (
+                    "https://github.com/rafael-arkhe/arkhe-chain/"
+                    ".github/workflows/salesforce-crm-bridge.yml@refs/heads/main"
+                ),
+                "cosign_bundle_path": "ledger-sf.json.sigstore.json",
+                "executed_at_utc": "2026-12-13T09:00:00Z",
+            }
+            sf_base = (
+                '{"sandbox_org_id": "00D000000000062EAA", '
+                '"is_sandbox": true, '
+                '"salesforce_compilation_verified": true, '
+                '"passed": true, '
+                '"synthetic": false, '
+                '"check_only": true, '
+                '"apex_coverage_percent": 88.2}'
+            )
+            sf_malicious_cases = [
+                (
+                    "sf_dup_passed",
+                    sf_base.replace('"passed": true', '"passed": false, "passed": true', 1),
+                ),
+                (
+                    "sf_dup_synthetic",
+                    sf_base.replace(
+                        '"synthetic": false', '"synthetic": true, "synthetic": false', 1
+                    ),
+                ),
+                (
+                    "sf_dup_is_sandbox",
+                    sf_base.replace(
+                        '"is_sandbox": true', '"is_sandbox": false, "is_sandbox": true', 1
+                    ),
+                ),
+                (
+                    "sf_nfc_collision",
+                    sf_base[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                ),
+                ("sf_nan", sf_base[:-1] + ', "extra_metric": NaN}'),
+                ("sf_pos_inf", sf_base[:-1] + ', "extra_metric": Infinity}'),
+                ("sf_neg_inf", sf_base[:-1] + ', "extra_metric": -Infinity}'),
+                ("sf_overflow_1e309", sf_base[:-1] + ', "extra_metric": 1e309}'),
+            ]
+            for label, raw_json in sf_malicious_cases:
+                with self.subTest(case=label):
+                    sf_path = root / f"{label}.json"
+                    sf_path.write_text(raw_json, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        exporter.export_salesforce_bundle(
+                            validation_json_path=sf_path,
+                            **sf_common_kwargs,
+                        )
+                    out_path = root / f"out-{label}.json"
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        rc = exporter.main(
+                            [
+                                "salesforce",
+                                "--validation-json",
+                                str(sf_path),
+                                "--commit-sha",
+                                COMMIT_SHA,
+                                "--workload-id",
+                                VALID_WORKLOAD_ID,
+                                "--trusted-base-manifest-sha256",
+                                VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                                "--ci-run-id",
+                                "99887766",
+                                "--signer-identity",
+                                "github-actions@arkhe-chain",
+                                "--certificate-identity",
+                                sf_common_kwargs["certificate_identity"],
+                                "--cosign-bundle-path",
+                                "ledger-sf.json.sigstore.json",
+                                "--executed-at-utc",
+                                "2026-12-13T09:00:00Z",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(out_path.exists())
+                    self.assertIn("FAIL_CLOSED", err_buf.getvalue())
+
+            pod_common_kwargs = {
+                "commit_sha": COMMIT_SHA,
+                "workload_id": VALID_WORKLOAD_ID,
+                "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                "host_os_arch": "Ubuntu 24.04 x86_64",
+                "signer_identity": "ops@acme.org",
+                "oidc_issuer": "https://token.actions.githubusercontent.com",
+                "certificate_identity": (
+                    "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main"
+                ),
+                "cosign_bundle_path": "ledger-podman.json.sigstore.json",
+                "executed_at_utc": "2026-12-13T09:10:00Z",
+            }
+            pod_base = json.dumps(
+                {
+                    "engine": "podman",
+                    "rootless": True,
+                    "runtime_verified": True,
+                    "synthetic": False,
+                    "cleanup_confirmed": True,
+                    "vectors_total": 22,
+                    "vectors_passed": 22,
+                    "seccomp_profile_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256,
+                }
+            )
+            pod_malicious_cases = [
+                (
+                    "pod_dup_runtime_verified",
+                    pod_base.replace(
+                        '"runtime_verified": true',
+                        '"runtime_verified": false, "runtime_verified": true',
+                        1,
+                    ),
+                ),
+                (
+                    "pod_dup_synthetic",
+                    pod_base.replace(
+                        '"synthetic": false',
+                        '"synthetic": true, "synthetic": false',
+                        1,
+                    ),
+                ),
+                (
+                    "pod_dup_cleanup_confirmed",
+                    pod_base.replace(
+                        '"cleanup_confirmed": true',
+                        '"cleanup_confirmed": false, "cleanup_confirmed": true',
+                        1,
+                    ),
+                ),
+                (
+                    "pod_nfc_collision",
+                    pod_base[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                ),
+                ("pod_nan", pod_base[:-1] + ', "extra_metric": NaN}'),
+                ("pod_pos_inf", pod_base[:-1] + ', "extra_metric": Infinity}'),
+                ("pod_neg_inf", pod_base[:-1] + ', "extra_metric": -Infinity}'),
+                ("pod_overflow_1e309", pod_base[:-1] + ', "extra_metric": 1e309}'),
+            ]
+            for label, raw_json in pod_malicious_cases:
+                with self.subTest(case=label):
+                    pod_path = root / f"{label}.json"
+                    pod_path.write_text(raw_json, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        exporter.export_podman_bundle(
+                            report_json_path=pod_path,
+                            **pod_common_kwargs,
+                        )
+                    out_path = root / f"out-{label}.json"
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        rc = exporter.main(
+                            [
+                                "podman",
+                                "--report-json",
+                                str(pod_path),
+                                "--host-os-arch",
+                                "Ubuntu 24.04 x86_64",
+                                "--commit-sha",
+                                COMMIT_SHA,
+                                "--workload-id",
+                                VALID_WORKLOAD_ID,
+                                "--trusted-base-manifest-sha256",
+                                VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                                "--signer-identity",
+                                "ops@acme.org",
+                                "--certificate-identity",
+                                pod_common_kwargs["certificate_identity"],
+                                "--cosign-bundle-path",
+                                "ledger-podman.json.sigstore.json",
+                                "--executed-at-utc",
+                                "2026-12-13T09:10:00Z",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(out_path.exists())
+                    self.assertIn("FAIL_CLOSED", err_buf.getvalue())
+
+            # Serialização final em main(): deve rejeitar NaN/Infinity com allow_nan=False
+            sf_valid = root / "sf-valid-for-dump.json"
+            sf_valid.write_text(sf_base, encoding="utf-8")
+            for idx, non_finite in enumerate((float("nan"), float("inf"), float("-inf"))):
+                with self.subTest(non_finite_dump=non_finite):
+                    out_nan = root / f"out-nan-{idx}.json"
+                    nan_bundle = {
+                        "schema": ev.SCHEMA_SALESFORCE,
+                        "authority": False,
+                        "apex_coverage_percent": non_finite,
+                    }
+                    with (
+                        mock.patch.object(
+                            exporter, "export_salesforce_bundle", return_value=nan_bundle
+                        ),
+                        mock.patch.object(
+                            ev,
+                            "verify_evidence_bundle",
+                            return_value={"ok": True, "payload_sha256": "0" * 64, "errors": []},
+                        ),
+                    ):
+                        with self.assertRaises(ValueError):
+                            exporter.main(
+                                [
+                                    "salesforce",
+                                    "--validation-json",
+                                    str(sf_valid),
+                                    "--commit-sha",
+                                    COMMIT_SHA,
+                                    "--workload-id",
+                                    VALID_WORKLOAD_ID,
+                                    "--trusted-base-manifest-sha256",
+                                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                                    "--ci-run-id",
+                                    "99887766",
+                                    "--signer-identity",
+                                    "github-actions@arkhe-chain",
+                                    "--certificate-identity",
+                                    sf_common_kwargs["certificate_identity"],
+                                    "--out",
+                                    str(out_nan),
+                                ]
+                            )
+                    self.assertFalse(out_nan.exists())
+
 
 class SourceManifestMetadataTests(unittest.TestCase):
     """Testes stdlib-only para `scripts/source_manifest.py --emit-metadata` (`SS-I18`)."""

@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from tool_broker import parse_strict_json
+
 
 def sha_file(path):
     hashed = hashlib.sha256()
@@ -15,18 +17,7 @@ def sha_file(path):
 
 
 def parse(text):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def nonfinite(_):
-        raise ValueError("nonfinite JSON")
-
-    return json.loads(text, object_pairs_hook=unique, parse_constant=nonfinite)
+    return parse_strict_json(text)
 
 
 def read(path):

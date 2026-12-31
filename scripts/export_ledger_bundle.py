@@ -137,7 +137,7 @@ def export_salesforce_bundle(
 ) -> dict[str, Any]:
     raw = ev.loads_strict_json_object(
         validation_json_path.read_text(encoding="utf-8"),
-        context="Salesforce validation.json",
+        context=str(validation_json_path),
     )
     assessment = raw.get("assessment", {}) if isinstance(raw.get("assessment"), dict) else {}
 
@@ -260,7 +260,7 @@ def export_podman_bundle(
 ) -> dict[str, Any]:
     raw = ev.loads_strict_json_object(
         report_json_path.read_text(encoding="utf-8"),
-        context="Podman verification report",
+        context=str(report_json_path),
     )
 
     vectors = raw.get("vectors", [])

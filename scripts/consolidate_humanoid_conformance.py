@@ -1041,7 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write:
         args.audits_dir.mkdir(parents=True, exist_ok=True)
         json_path.write_text(
-            json.dumps(consolidated, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(consolidated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         md_path.write_text(markdown, encoding="utf-8")
