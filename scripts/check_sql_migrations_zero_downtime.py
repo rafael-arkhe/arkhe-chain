@@ -492,7 +492,8 @@ POLYMORPHIC_TARGET_PREFIXES: frozenset[str] = frozenset(
 )
 CHECK_CLAUSE_START_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
 COLUMN_TYPE_TIMESTAMP_WITHOUT_TZ_RE = re.compile(
-    r"^\s*(?:pg_catalog\s*\.\s*)?TIMESTAMP\b"
+    r"^\s*(?:(?:\"pg_catalog\"|pg_catalog)\s*\.\s*)?"
+    r"(?:\"TIMESTAMP\"|TIMESTAMP\b)"
     r"(?!\s*(?:\(\s*\d+\s*\)\s*)?WITH\s+TIME\s+ZONE\b)",
     re.IGNORECASE,
 )
