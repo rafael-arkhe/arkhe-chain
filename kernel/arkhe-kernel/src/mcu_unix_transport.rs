@@ -863,7 +863,7 @@ impl UnixSocketMcuTransport {
                         "resposta RPC MCU excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
                     )));
                 }
-                serde_json::from_str::<McuRpcResponse>(line.trim()).map_err(|e| {
+                arkhe_safety_protocol::decode_json_line::<McuRpcResponse>(&line).map_err(|e| {
                     *guard = None;
                     McuTransportError::BusError(format!("resposta RPC MCU inválida: {e}"))
                 })
@@ -1323,6 +1323,8 @@ impl UnixSocketMcuServer {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_clients));
+        let idle_timeout = self.idle_timeout;
         let ticker_mcu = Arc::clone(&self.mcu);
         let _ticker_guard = AbortOnDrop(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(1));
@@ -1346,20 +1348,28 @@ impl UnixSocketMcuServer {
             if self.peer_uid_policy.classify(creds.uid).is_err() {
                 continue;
             }
+            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let mcu = Arc::clone(&self.mcu);
             tokio::spawn(async move {
+                let _permit = permit;
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    let read_res = (&mut reader)
-                        .take((MAX_RPC_LINE_BYTES + 1) as u64)
-                        .read_line(&mut line)
-                        .await;
+                    let read_res = tokio::time::timeout(
+                        idle_timeout,
+                        (&mut reader)
+                            .take((MAX_RPC_LINE_BYTES + 1) as u64)
+                            .read_line(&mut line),
+                    )
+                    .await;
                     match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(bytes_read) => {
+                        Err(_) | Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(bytes_read)) => {
                             if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
                                 let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
                                     "requisição RPC excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
@@ -1370,7 +1380,9 @@ impl UnixSocketMcuServer {
                                 }
                                 break;
                             }
-                            let resp = match serde_json::from_str::<McuRpcRequest>(line.trim()) {
+                            let resp = match arkhe_safety_protocol::decode_json_line::<McuRpcRequest>(
+                                &line,
+                            ) {
                                 Ok(req) => handle_rpc(&mcu, req),
                                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(format!(
                                     "requisição RPC inválida: {e}"
