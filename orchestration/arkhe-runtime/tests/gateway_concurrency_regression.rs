@@ -524,12 +524,87 @@ fn percentile_ms(samples: &mut [Duration], pct: f64) -> f64 {
     samples[idx.min(samples.len() - 1)].as_secs_f64() * 1000.0
 }
 
+struct AllowAllTestWarden;
+
+#[async_trait::async_trait]
+impl arkhe_warden::WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &arkhe_warden::CheckGrantRequest,
+    ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+        Ok(arkhe_warden::GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn engage_halt(
+        &self,
+        _reason: &str,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &arkhe_warden::SignedWardenOrder,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: arkhe_warden::KillHookOutcome,
+        _detail: &str,
+    ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_slow_webhooks_do_not_starve_cohosted_health_or_checkpoint() {
     let tmp = TestTempDir::new("nonblocking");
     let webhook_url = spawn_slow_webhook(Duration::from_millis(500)).await;
     let cfg = write_governed_mount_files(tmp.path(), &webhook_url);
-    let (_gov_state, gov_router) = build_mounted_router(&cfg, None).unwrap();
+    let (_gov_state, gov_router) = build_mounted_router(
+        &cfg,
+        None,
+        Arc::new(arkhe_wormgraph::WormGraph::new()),
+        Arc::new(AllowAllTestWarden),
+    )
+    .unwrap();
 
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -690,7 +765,13 @@ async fn benchmark_mixed_concurrent_swaps_and_webhooks() {
     let tmp = TestTempDir::new("benchmark");
     let webhook_url = spawn_slow_webhook(Duration::from_millis(500)).await;
     let cfg = write_governed_mount_files(tmp.path(), &webhook_url);
-    let (_gov_state, gov_router) = build_mounted_router(&cfg, None).unwrap();
+    let (_gov_state, gov_router) = build_mounted_router(
+        &cfg,
+        None,
+        Arc::new(arkhe_wormgraph::WormGraph::new()),
+        Arc::new(AllowAllTestWarden),
+    )
+    .unwrap();
 
     let swap_fixture = Arc::new(SwapFixture::new());
     let swap_store = SqliteSolanaSwapStore::open(tmp.path().join("swap.sqlite")).unwrap();

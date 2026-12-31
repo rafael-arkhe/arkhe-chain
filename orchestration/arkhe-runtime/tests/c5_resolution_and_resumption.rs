@@ -175,6 +175,75 @@ async fn post_json(
     (status, val)
 }
 
+struct AllowAllTestWarden;
+
+#[async_trait::async_trait]
+impl arkhe_warden::WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &arkhe_warden::CheckGrantRequest,
+    ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+        Ok(arkhe_warden::GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn engage_halt(
+        &self,
+        _reason: &str,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &arkhe_warden::SignedWardenOrder,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: arkhe_warden::KillHookOutcome,
+        _detail: &str,
+    ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+
+    async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol("unused in test".into()))
+    }
+}
+
 async fn setup_gateway_with_trusts(
     dir: &Path,
     nonce: u8,
@@ -213,6 +282,8 @@ async fn setup_gateway_with_trusts(
                 f.sync_all().map_err(|e| e.to_string())?;
                 Ok(output)
             }),
+            Arc::new(arkhe_wormgraph::WormGraph::new()),
+            Arc::new(AllowAllTestWarden),
         )
         .with_contester_trust(contester_trust)
         .with_corrector_trust(corrector_trust)

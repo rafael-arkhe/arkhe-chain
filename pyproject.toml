@@ -33,12 +33,14 @@ quantum = ["arkhe-rf[quantum]", "arkhe-quantum-validator[quantum]"]
 rsi-jax = ["arkhe-rsi-jax[jax]"]
 cpsat = ["quadratic-agi[cpsat]"]
 ml = ["torch>=2.0"]
+sql-ast = ["pglast>=7.0"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
     "httpx>=0.27",
     "fastapi>=0.115",
     "jsonschema>=4.23,<5",
+    "pglast>=7.0",
 ]
 
 [dependency-groups]
@@ -48,6 +50,7 @@ dev = [
     "httpx>=0.27",
     "fastapi>=0.115",
     "jsonschema>=4.23,<5",
+    "pglast>=7.0",
 ]
 
 [tool.setuptools]

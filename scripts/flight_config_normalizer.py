@@ -14,7 +14,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMAS_DIR = REPO_ROOT / "schemas" / "flight-config"
@@ -45,6 +45,11 @@ _AUX_MODE_NAMES: dict[int, str] = {
     28: "PREARM",
     35: "FLIP_OVER_AFTER_CRASH",
 }
+
+_SERIAL_RX_FUNCTION_MASK = 64
+_ALLOWED_MOTOR_PWM_PROTOCOLS: frozenset[str] = frozenset(
+    {"DSHOT150", "DSHOT300", "DSHOT600", "DSHOT1200"}
+)
 
 
 class FlightConfigNormalizationError(ValueError):
@@ -143,7 +148,7 @@ def _parse_feature_directive(tokens: list[str], line_no: int) -> None:
         )
 
 
-def _parse_serial_directive(tokens: list[str], line_no: int) -> None:
+def _parse_serial_directive(tokens: list[str], line_no: int) -> tuple[int, int]:
     if len(tokens) != 7:
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `serial` malformada "
@@ -157,8 +162,11 @@ def _parse_serial_directive(tokens: list[str], line_no: int) -> None:
         "telemetry_baud",
         "blackbox_baud",
     )
-    for idx, field_name in enumerate(field_names, start=1):
+    parsed = [
         _parse_non_negative_int(tokens[idx], line_no, "serial", field_name)
+        for idx, field_name in enumerate(field_names, start=1)
+    ]
+    return parsed[0], parsed[1]
 
 
 def _parse_map_directive(tokens: list[str], line_no: int) -> str:
@@ -172,7 +180,15 @@ def _parse_map_directive(tokens: list[str], line_no: int) -> str:
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: ordem de canais inválida em `map`: `{map_val}`."
         )
-    return map_val
+    if len(map_val) == 4 and map_val.isalpha():
+        return map_val
+    if len(map_val) == 8 and map_val[:4].isalpha() and map_val[4:] == "1234":
+        return map_val[:4]
+    raise FlightConfigNormalizationError(
+        f"FAIL_CLOSED: [BF_PARSE_ERROR] remapeamento de canais/AUX não permitido na linha "
+        f"{line_no}: {map_val!r} (permitido apenas sufixo AUX canônico `1234` ou forma curta "
+        "de 4 canais)."
+    )
 
 
 def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int]:
@@ -232,6 +248,8 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     failsafe: dict[str, Any] = {}
     modes: dict[str, Any] = {}
     aux_slots: dict[int, tuple[int, int, int, int]] = {}
+    serial_ports: dict[int, int] = {}
+    motor_pwm_protocol: str | None = None
     battery: dict[str, Any] = {}
 
     for line_no, line in enumerate(raw_text.splitlines(), start=1):
@@ -257,8 +275,7 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         directive = tokens[0].lower()
 
         if directive == "map":
-            raw_map = _parse_map_directive(tokens, line_no)
-            receiver["channel_map"] = raw_map[:4]
+            receiver["channel_map"] = _parse_map_directive(tokens, line_no)
         elif directive == "set":
             key, value = _parse_set_directive(stripped, line_no)
             if key in {"serialrx_provider", "rx_serial_provider"}:
@@ -275,6 +292,8 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                 battery["warning_cell_voltage"] = _normalize_cell_voltage(value, key)
             elif key == "force_battery_cell_count":
                 battery["cell_count"] = _parse_int(value, key)
+            elif key == "motor_pwm_protocol":
+                motor_pwm_protocol = value.upper()
         elif directive == "aux":
             slot_index, mode_id, aux_index, range_start, range_end = _parse_aux_directive(
                 tokens, line_no
@@ -284,11 +303,25 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         elif directive == "feature":
             _parse_feature_directive(tokens, line_no)
         elif directive == "serial":
-            _parse_serial_directive(tokens, line_no)
+            port_id, function_mask = _parse_serial_directive(tokens, line_no)
+            serial_ports[port_id] = function_mask
 
     if firmware is None:
         raise FlightConfigNormalizationError(
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
+        )
+
+    if serial_ports and not any(mask & _SERIAL_RX_FUNCTION_MASK for mask in serial_ports.values()):
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: nenhuma UART possui o bit Serial RX (function_mask & 64) ativo "
+            "nas linhas `serial`."
+        )
+
+    if motor_pwm_protocol is not None and motor_pwm_protocol not in _ALLOWED_MOTOR_PWM_PROTOCOLS:
+        allowed = ", ".join(sorted(_ALLOWED_MOTOR_PWM_PROTOCOLS))
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: `motor_pwm_protocol` inseguro ou legado: {motor_pwm_protocol!r} "
+            f"(permitidos: {allowed})."
         )
 
     additional_modes: list[dict[str, Any]] = []
@@ -413,6 +446,73 @@ def load_offline_schema_registry(
     return schemas_by_file, registry
 
 
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_fc_profile_invariants(
+    fc_payload: Any,
+    prefix: str = "",
+) -> list[str]:
+    """Valida invariantes cruzados de segurança do perfil de controlador de voo."""
+    if not isinstance(fc_payload, dict):
+        return []
+
+    errors: list[str] = []
+
+    battery = fc_payload.get("battery")
+    if isinstance(battery, dict):
+        min_voltage = battery.get("min_cell_voltage")
+        warning_voltage = battery.get("warning_cell_voltage")
+        if (
+            _is_number(min_voltage)
+            and _is_number(warning_voltage)
+            and warning_voltage < min_voltage
+        ):
+            errors.append(
+                f"{prefix}battery.warning_cell_voltage: {warning_voltage} deve ser >= "
+                f"battery.min_cell_voltage ({min_voltage})"
+            )
+
+    modes = fc_payload.get("modes")
+    if isinstance(modes, dict):
+        arm = modes.get("arm")
+        if isinstance(arm, dict):
+            arm_start = arm.get("range_start")
+            arm_end = arm.get("range_end")
+            if (
+                isinstance(arm_start, int)
+                and not isinstance(arm_start, bool)
+                and isinstance(arm_end, int)
+                and not isinstance(arm_end, bool)
+                and arm_start >= arm_end
+            ):
+                errors.append(
+                    f"{prefix}modes.arm: range_start ({arm_start}) deve ser < range_end ({arm_end})"
+                )
+
+        additional_modes = modes.get("additional_modes")
+        if isinstance(additional_modes, list):
+            for idx, entry in enumerate(additional_modes):
+                if not isinstance(entry, dict):
+                    continue
+                start = entry.get("range_start")
+                end = entry.get("range_end")
+                if (
+                    isinstance(start, int)
+                    and not isinstance(start, bool)
+                    and isinstance(end, int)
+                    and not isinstance(end, bool)
+                    and start >= end
+                ):
+                    errors.append(
+                        f"{prefix}modes.additional_modes.{idx}: range_start ({start}) "
+                        f"deve ser < range_end ({end})"
+                    )
+
+    return errors
+
+
 def validate_profile(
     payload: dict[str, Any],
     schema_filename: str = FC_PROFILE_SCHEMA,
@@ -433,6 +533,17 @@ def validate_profile(
     for err in errors:
         path = ".".join(str(part) for part in err.absolute_path) or "$"
         formatted.append(f"{path}: {err.message}")
+
+    if schema_filename == FC_PROFILE_SCHEMA:
+        formatted.extend(_validate_fc_profile_invariants(payload))
+    elif schema_filename == BUNDLE_SCHEMA and isinstance(payload, dict):
+        formatted.extend(
+            _validate_fc_profile_invariants(
+                payload.get("flight_controller"),
+                prefix="flight_controller.",
+            )
+        )
+
     return formatted
 
 

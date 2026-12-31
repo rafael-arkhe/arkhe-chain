@@ -413,6 +413,7 @@ async fn webtransport_certhash_ed25519_rotation_invalidates_stale_hash() {
         Keypair::generate_ed25519(),
         allowlist,
     )
+    .with_insecure_no_kya_handshake()
     .with_webtransport_addr(Some("127.0.0.1:0".parse().unwrap()));
 
     let (info, shutdown_tx, task) = spawn_omninode_with_transport(server.clone(), None).await;
@@ -492,7 +493,8 @@ async fn circuit_relay_v2_authenticated_route_exposes_honest_relayed_telemetry()
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
         relay_kp,
         Arc::new(PeerAllowlist::new([target_peer, client_peer])),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let (relay_info, relay_shutdown_tx, relay_task) =
         spawn_omninode_with_transport(relay_server, None).await;
 
@@ -506,7 +508,8 @@ async fn circuit_relay_v2_authenticated_route_exposes_honest_relayed_telemetry()
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
         target_kp,
         Arc::new(PeerAllowlist::new([relay_peer, client_peer])),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let (target_info, target_shutdown_tx, target_task) =
         spawn_omninode_with_transport(target_server.clone(), Some(circuit_listen_addr)).await;
 

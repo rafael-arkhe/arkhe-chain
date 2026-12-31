@@ -17,8 +17,10 @@ from typing import Any
 import qiskit.qasm2 as qasm2
 from qiskit import QuantumCircuit
 from qiskit.circuit.library import grover_operator
-from qiskit.providers.basic_provider import BasicSimulator
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+
+from arkhe_quantum_validator.statevector_oracle import StatevectorOracleError
+from arkhe_quantum_validator.validator_v3 import _execute_aer_and_build_envelope
 
 N = 6
 MARKED = "011001"
@@ -26,6 +28,7 @@ ITERS = 6
 SHOTS = 8192
 DEFAULT_SEED = 42
 BASIS = ["cx", "t", "tdg", "p", "h", "rz", "x", "ccx", "measure"]
+_GROVER_SIGNER_ID = "arkhe-quantum-validator-grover-corrected"
 
 
 def _validate_marked(marked: str, n: int) -> str:
@@ -97,10 +100,27 @@ def run_grover(
     shots: int = SHOTS,
     seed: int | None = DEFAULT_SEED,
     qasm_output_path: str | Path | None = None,
+    execution_regime: str = "local_aer_ideal",
+    noise_model: Any | None = None,
+    calibration_timestamp: str | None = None,
+    signed_at: str | None = None,
 ) -> dict[str, Any]:
-    """Transpila, simula deterministicamente e opcionalmente grava o QASM."""
+    """Transpila, simula deterministicamente e opcionalmente grava o QASM.
+
+    Contrato:
+    - ``execution_regime`` aceita ``local_aer_ideal`` (padrão) e ``local_aer_noisy`` (exige
+      ``noise_model`` do ``qiskit_aer`` e ``calibration_timestamp`` RFC 3339); regimes QPU
+      (``ibm_quantum_qpu``, ``azure_quantum_qpu``) falham fechado sem credenciais.
+    - Retorna ``execution_regime``, ``sdk_version``, ``noise_model_applied``,
+      ``authority_eligible: False``, ``quantum_execution_envelope`` (e alias compatível
+      ``execution_envelope``) validado contra ``schemas/quantum-execution-envelope.schema.json``.
+    """
     if shots <= 0:
         raise ValueError(f"shots deve ser positivo, obtido {shots}.")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise StatevectorOracleError(
+            f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
+        )
 
     qc = build_grover_circuit(n=n, marked=marked, iters=iters)
     pm = generate_preset_pass_manager(
@@ -109,11 +129,30 @@ def run_grover(
         seed_transpiler=seed,
     )
     qc_t = pm.run(qc)
-    counts = (
-        BasicSimulator()
-        .run(qc_t, shots=shots, seed_simulator=seed)
-        .result()
-        .get_counts()
+    ops = dict(qc_t.count_ops())
+
+    def _build_payload(sim_counts: dict[str, int]) -> dict[str, Any]:
+        sim_marked_count = sim_counts.get(marked, 0)
+        return {
+            "n": n,
+            "marked": marked,
+            "iters": iters,
+            "marked_count": sim_marked_count,
+            "fidelity": sim_marked_count / shots,
+            "counts_total": len(sim_counts),
+            "ops": ops,
+        }
+
+    counts, envelope, sdk_version = _execute_aer_and_build_envelope(
+        qc_t,
+        shots=shots,
+        seed=seed,
+        execution_regime=execution_regime,
+        noise_model=noise_model,
+        calibration_timestamp=calibration_timestamp,
+        signed_at=signed_at,
+        signer_id=_GROVER_SIGNER_ID,
+        payload_builder=_build_payload,
     )
     marked_count = counts.get(marked, 0)
     fidelity = marked_count / shots
@@ -136,10 +175,15 @@ def run_grover(
         "marked_count": marked_count,
         "fidelity": fidelity,
         "counts": dict(counts),
-        "ops": dict(qc_t.count_ops()),
+        "ops": ops,
         "qasm": qasm_str,
         "qasm_path": str(saved_path) if saved_path is not None else None,
-        "backend": "basic_simulator",
+        "execution_regime": execution_regime,
+        "sdk_version": sdk_version,
+        "noise_model_applied": envelope["noise_model_applied"],
+        "authority_eligible": False,
+        "quantum_execution_envelope": envelope,
+        "execution_envelope": envelope,
     }
 
 

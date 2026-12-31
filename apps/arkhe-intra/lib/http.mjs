@@ -26,6 +26,7 @@ import { existsSync } from 'node:fs';
 import { appendEvent, events, readiness } from './store.mjs';
 import { askOllama } from './ollama.mjs';
 import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
+import { parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
@@ -242,16 +243,85 @@ function recordUsfAccessDenied({ request, status, code, reason, user = null }) {
   return auditEvent;
 }
 
-function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
-async function body(request, maxBytes = 262144) {
-  demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
-  const reader = request.body?.getReader(); demand(reader, 400, 'Corpo ausente.');
-  const chunks = []; let length = 0;
-  for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.length; if (length > maxBytes) { await reader.cancel(); throw new Fault(413, `Requisição maior que ${Math.round(maxBytes / 1024)} KiB.`); } chunks.push(value); }
+/**
+ * Lê o corpo JSON de uma requisição HTTP em streaming com limite rígido de bytes,
+ * checagem prévia de Content-Length e parsing estrito F0.1 (rejeitando chaves
+ * duplicadas, colisões NFC/NFD, UTF-8 inválido e conteúdo excedente).
+ *
+ * @param {Request} request
+ * @param {number} [maxBytes=262144]
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export async function readBoundedJsonBody(request, maxBytes = 262144) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw Object.assign(new Fault(400, 'Limite de bytes inválido.'), {
+      code: 'INVALID_BODY_LIMIT',
+    });
+  }
+  const contentType = request?.headers?.get?.('content-type')?.split(';')[0]?.trim().toLowerCase();
+  demand(contentType === 'application/json', 415, 'Envie JSON.');
+  const maxKib = Math.max(1, Math.round(maxBytes / 1024));
+  const declaredLength = request?.headers?.get?.('content-length');
+  if (typeof declaredLength === 'string') {
+    const trimmed = declaredLength.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+      await request.body?.cancel?.().catch(() => {});
+      throw Object.assign(new Fault(413, `Requisição maior que ${maxKib} KiB.`), {
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+  }
+  const reader = request?.body?.getReader?.();
+  if (!reader) {
+    throw Object.assign(new Fault(400, 'Corpo ausente.'), {
+      code: 'MISSING_BODY',
+    });
+  }
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const chunk = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw Object.assign(new Fault(413, `Requisição maior que ${maxKib} KiB.`), {
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
+      chunks.push(chunk);
+    }
+  } catch (cause) {
+    if (cause instanceof Fault) throw cause;
+    await reader.cancel().catch(() => {});
+    throw Object.assign(new Fault(400, 'JSON inválido.'), {
+      code: 'INVALID_JSON',
+    });
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignora caso o reader já tenha sido liberado/cancelado
+    }
+  }
   let value;
-  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Fault(400, 'JSON inválido.'); }
+  try {
+    value = parseStrictUsfAgiJson(Buffer.concat(chunks));
+  } catch {
+    throw Object.assign(new Fault(400, 'JSON inválido.'), {
+      code: 'INVALID_JSON',
+    });
+  }
   demand(value && typeof value === 'object' && !Array.isArray(value), 400, 'Envie um objeto JSON.');
   return value;
+}
+
+function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
+async function body(request, maxBytes = 262144) {
+  return readBoundedJsonBody(request, maxBytes);
 }
 async function dispatch(request, segments = []) {
   try {

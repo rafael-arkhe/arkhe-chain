@@ -24,6 +24,10 @@ use arkhe_runtime::governed_gateway::{
     KillSwitchToggleRequest, ReconcileUncertainRequest, ReconciliationVerdictOutcome,
     SignedReconciliationVerdict, TrustAnchorEntry, DISPATCH_RECONCILIATION_SCHEMA,
 };
+use arkhe_warden::{
+    CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+    RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
+};
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
@@ -252,6 +256,90 @@ fn write_mount_files(
     }
 }
 
+struct AllowAllTestWarden;
+
+#[async_trait]
+impl WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        Ok(GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &SignedWardenOrder,
+    ) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+}
+
+async fn seed_causal_parent(worm: &WormGraph, label: &[u8]) -> Vec<String> {
+    let payload_digest = Digest32::blake3(b"TEST:MOUNT:CAUSAL:PARENT:v1\0", label);
+    let mut env = EvidenceEnvelope {
+        record_hash: Digest32([0u8; 32]),
+        kind: "test-causal-parent".into(),
+        subject: Digest32([0x11; 32]),
+        payload_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    env.record_hash = WormGraph::compute_record_hash(&env);
+    let parent = worm
+        .append_verified(env)
+        .await
+        .expect("seed causal parent in WormGraph");
+    vec![format!("blake3:{}", parent.to_hex())]
+}
+
 #[tokio::test]
 async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_activation() {
     // Verify build_router_from_env returns Ok(None) when unset.
@@ -263,11 +351,16 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
     ] {
         std::env::remove_var(key);
     }
-    assert!(build_router_from_env(TOKEN, ACTOR, None).unwrap().is_none());
+    let env_reader: Arc<dyn EvidenceReader> = Arc::new(WormGraph::new());
+    assert!(
+        build_router_from_env(TOKEN, ACTOR, None, Arc::clone(&env_reader))
+            .unwrap()
+            .is_none()
+    );
 
     // Partial configuration must fail closed.
     std::env::set_var("ARKHE_GOVERNED_ACTIVATION_DB", "/tmp/only-one.sqlite");
-    assert!(build_router_from_env(TOKEN, ACTOR, None).is_err());
+    assert!(build_router_from_env(TOKEN, ACTOR, None, env_reader).is_err());
     std::env::remove_var("ARKHE_GOVERNED_ACTIVATION_DB");
 
     // Full configuration mounts halted gateway with PgWormGraph mirror.
@@ -280,7 +373,14 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
     };
     let cfg = write_mount_files(dir.path(), &caps);
     let worm = Arc::new(WormGraph::new());
-    let (state, app) = build_mounted_router(&cfg, Some(worm.clone())).unwrap();
+    let causal_refs = seed_causal_parent(&worm, b"startup-lifecycle").await;
+    let (state, app) = build_mounted_router(
+        &cfg,
+        Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+        Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+        Arc::new(AllowAllTestWarden),
+    )
+    .unwrap();
 
     // 1. Starts fail-closed (kill switch engaged).
     assert!(state.is_kill_switch_engaged().unwrap());
@@ -314,7 +414,7 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
         request_key: "req-while-halted".into(),
         claimed_created_at: now,
         action_input_hex: hex::encode(b"hello-halted"),
-        context_refs_hex: vec![],
+        context_refs_hex: causal_refs.clone(),
         approval: None,
     };
     let (halted_status, halted_val) = request_json(
@@ -390,7 +490,7 @@ async fn startup_mounting_refuses_when_halted_then_executes_and_mirrors_after_ac
         request_key: "req-after-activate".into(),
         claimed_created_at: now,
         action_input_hex: hex::encode(b"protected-payload"),
-        context_refs_hex: vec![],
+        context_refs_hex: causal_refs,
         approval: None,
     };
     let (ok_status, ok_val) = request_json(
@@ -431,6 +531,7 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
     let clock_val = Arc::new(AtomicI64::new(1_795_270_000));
     let effect_calls = Arc::new(AtomicUsize::new(0));
     let mirror = Arc::new(FaultyWormGraph::new());
+    let causal_refs = seed_causal_parent(&mirror.inner, b"mirror-replay").await;
 
     let store =
         SqliteActivationStore::open(&dir.path().join("act.sqlite"), BUSY_TIMEOUT_MS).unwrap();
@@ -452,6 +553,8 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 Ok(format!("RAN:{}", String::from_utf8_lossy(input)).into_bytes())
             }),
+            Arc::clone(&mirror.inner) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
         )
         .with_evidence_mirror(mirror.clone()),
     );
@@ -496,7 +599,7 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
                 request_key: "req-review".into(),
                 claimed_created_at: now,
                 action_input_hex: hex::encode(b"needs-review"),
-                context_refs_hex: vec![],
+                context_refs_hex: causal_refs.clone(),
                 approval: None,
             })
             .unwrap(),
@@ -526,7 +629,7 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
                 request_key: "req-rejected".into(),
                 claimed_created_at: now,
                 action_input_hex: hex::encode(b"denied"),
-                context_refs_hex: vec![],
+                context_refs_hex: causal_refs.clone(),
                 approval: None,
             })
             .unwrap(),
@@ -558,7 +661,7 @@ async fn mirroring_covers_all_outcomes_and_replays_after_outage_without_reexecut
                 request_key: "req-outage".into(),
                 claimed_created_at: now,
                 action_input_hex: hex::encode(b"exec-during-outage"),
-                context_refs_hex: vec![],
+                context_refs_hex: causal_refs.clone(),
                 approval: None,
             })
             .unwrap(),
@@ -607,6 +710,7 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
     let act_db = dir.path().join("act.sqlite");
     let disp_db = dir.path().join("disp.sqlite");
     let worm = Arc::new(WormGraph::new());
+    let causal_refs = seed_causal_parent(&worm, b"uncertain-reconcile").await;
     let now: i64 = 1_795_270_000;
     let effect_calls = Arc::new(AtomicUsize::new(0));
 
@@ -651,6 +755,8 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
                         Ok(input.to_vec())
                     }
                 }),
+                Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+                Arc::new(AllowAllTestWarden),
             )
             .with_operator_trust(trust_store(OPERATOR_KEY_ID, &operator_signer()))
             .with_operator_credentials(OPERATOR_TOKEN, "operator:oncall-1")
@@ -706,7 +812,7 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             request_key: "timeout-op-1".into(),
             claimed_created_at: now,
             action_input_hex: hex::encode(b"payload-1"),
-            context_refs_hex: vec![],
+            context_refs_hex: causal_refs.clone(),
             approval: None,
         };
         let (s1, v1) = request_json(
@@ -742,7 +848,7 @@ async fn uncertain_dispatch_persists_across_restart_and_resolves_via_signed_admi
             request_key: "timeout-op-2".into(),
             claimed_created_at: now,
             action_input_hex: hex::encode(b"payload-2"),
-            context_refs_hex: vec![],
+            context_refs_hex: causal_refs.clone(),
             approval: None,
         };
         let (s2, _) = request_json(
@@ -1224,4 +1330,157 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn reconcile_dispatch_records_non_empty_causal_parents_in_mirror_envelope() {
+    let dir = TestTempDir::new("reconcile-causal-parents");
+    let act_db = dir.path().join("act.sqlite");
+    let disp_db = dir.path().join("disp.sqlite");
+    let worm = Arc::new(WormGraph::new());
+    let now: i64 = 1_795_270_000;
+
+    // Semeia o envelope causal da operação no WormGraph e um slot UNCERTAIN correspondente
+    // no SqliteDispatchJournal para exercitar reconcile_dispatch ponta a ponta.
+    let mut op_env = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
+        kind: "governed-dispatch-operation".into(),
+        subject: Digest32::blake3(b"TEST:RECONCILE:SUBJECT\0", b"reconcile-causal-op-1"),
+        payload_digest: Digest32::blake3(b"TEST:RECONCILE:OP\0", b"reconcile-causal-op-1"),
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    op_env.record_hash = WormGraph::compute_record_hash(&op_env);
+    let seeded_operation = worm
+        .append_verified(op_env)
+        .await
+        .expect("seed operation envelope in WormGraph");
+    let seeded_binding =
+        Digest32::blake3(b"TEST:RECONCILE:BINDING\0", b"reconcile-causal-binding-1");
+    {
+        let mut journal =
+            arkhe_kernel::broker_sqlite::SqliteDispatchJournal::open(&disp_db).unwrap();
+        let _ = arkhe_kernel::broker::DispatchJournal::reserve(
+            &mut journal,
+            "caller:reconcile-causal-test",
+            seeded_operation,
+            seeded_binding,
+        )
+        .unwrap();
+    }
+
+    let store = SqliteActivationStore::open(&act_db, BUSY_TIMEOUT_MS).unwrap();
+    let broker_ctx = arkhe_verify_core::policy::Context {
+        policy: arkhe_verify_core::policy::Policy {
+            policy_id: "test".into(),
+            max_amount_cents: 0,
+            allowed: std::collections::BTreeSet::new(),
+        },
+        principal_keys: std::collections::BTreeMap::new(),
+        worker_keys: std::collections::BTreeMap::new(),
+        audience: "test".into(),
+        now: 0,
+    };
+    let broker = authenticated_dispatch::open(
+        DevPolicyResolver,
+        broker_ctx,
+        &disp_db,
+        AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig::default()).unwrap(),
+    )
+    .unwrap();
+
+    let state = Arc::new(
+        GovernedGatewayState::new(
+            store,
+            TOKEN,
+            ACTOR,
+            trust_store(POLICY_KEY_ID, &policy_signer()),
+            trust_store(REVIEWER_KEY_ID, &reviewer_signer()),
+            RECEIPT_KEY_ID,
+            receipt_signer(),
+            CHECKPOINT_KEY_ID,
+            checkpoint_signer(),
+            Arc::new(move || now),
+            Arc::new(|_intent, _input| Err("upstream provider timeout".into())),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
+        )
+        .with_operator_trust(trust_store(OPERATOR_KEY_ID, &operator_signer()))
+        .with_operator_credentials(OPERATOR_TOKEN, "operator:oncall-1")
+        .with_evidence_mirror(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>)
+        .with_dispatch_broker(broker),
+    );
+    let app = router(Arc::clone(&state));
+
+    let (list_s, list_v) = request_json(
+        &app,
+        "GET",
+        "/v1/governed/admin/reconciliations/uncertain",
+        Some(OPERATOR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(list_s, StatusCode::OK);
+    let row = &list_v["uncertain"].as_array().unwrap()[0];
+    let operation_hex = row["operation_hex"].as_str().unwrap().to_string();
+    let expected_operation_bytes: [u8; 32] = hex::decode(&operation_hex)
+        .unwrap()
+        .try_into()
+        .expect("operation_hex must be 32 bytes");
+    let expected_operation = Digest32(expected_operation_bytes);
+
+    let mut verdict = SignedReconciliationVerdict {
+        schema: DISPATCH_RECONCILIATION_SCHEMA.into(),
+        caller: row["caller"].as_str().unwrap().into(),
+        operation_hex: operation_hex.clone(),
+        binding_hex: row["binding_hex"].as_str().unwrap().into(),
+        outcome: ReconciliationVerdictOutcome::Completed {
+            external_reference: "ext-tx-causal-1".into(),
+            output_hex: hex::encode(b"verified-causal-output"),
+        },
+        reconciled_at: now + 15,
+        operator_key_id: OPERATOR_KEY_ID.into(),
+        signature_hex: String::new(),
+    };
+    verdict.sign(&operator_signer());
+    let expected_digest = verdict.object_digest();
+
+    let (rec_s, rec_v) = request_json(
+        &app,
+        "POST",
+        "/v1/governed/admin/reconciliations/resolve",
+        Some(OPERATOR_TOKEN),
+        Some(&serde_json::to_value(&ReconcileUncertainRequest { verdict }).unwrap()),
+    )
+    .await;
+    assert_eq!(rec_s, StatusCode::OK, "reconcile body={rec_v}");
+    assert_eq!(rec_v["decision"], "RECONCILED");
+
+    let expected_env = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
+        kind: "governed-dispatch-reconciliation".into(),
+        subject: expected_operation,
+        payload_digest: expected_digest,
+        policy_digest: None,
+        causal_parents: vec![expected_operation],
+    };
+    let expected_env_hash = WormGraph::compute_record_hash(&expected_env);
+    let env = worm
+        .get(expected_env_hash)
+        .await
+        .unwrap()
+        .expect("envelope de reconciliação deve ser espelhado no WormGraph");
+    assert_eq!(env.kind, "governed-dispatch-reconciliation");
+    assert_eq!(env.subject, expected_operation);
+    assert!(
+        !env.causal_parents.is_empty(),
+        "reconcile_dispatch deve registrar causal_parents não vazio no envelope espelhado"
+    );
+    assert_eq!(
+        env.causal_parents,
+        vec![expected_operation],
+        "causal_parents deve referenciar o digest da operação reconciliada"
+    );
+
+    state.shutdown().await;
 }

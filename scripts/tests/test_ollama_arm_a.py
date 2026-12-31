@@ -1,11 +1,13 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
+import ollama
 import ollama_arm_a as adapter
 from tool_broker import BudgetExceeded, ToolBroker
 
@@ -267,6 +269,76 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adapter.local_endpoint(url)
 
+    def test_local_endpoint_rejects_control_chars_empty_userinfo_and_bad_ports(self):
+        for bad_url in (
+            None,
+            123,
+            "http://127.0.0.1:11434\r\n",
+            "http://127.0.0.1:11434\t",
+            "http://@127.0.0.1:11434",
+            "http://127.0.0.1:11434?",
+            "http://127.0.0.1:11434#",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:",
+        ):
+            with self.assertRaises(ValueError):
+                adapter.local_endpoint(bad_url)
+
+    def test_manifest_check_rejects_bool_coercion_non_printable_and_raw_prompt_truthy(self):
+        with patch.object(adapter.subprocess, "run", return_value=self.process()):
+            result = adapter.generate(
+                self.config, "2+2", self.broker, output_cap=20, require_hard_total_cap=False
+            )
+        manifest = {
+            "config": self.config,
+            "prompt_sha256": result["prompt_sha256"],
+            "output_cap": 20,
+            "device_placement_requested": "provider-default",
+            "sampling": {
+                "seed": adapter.SAMPLING_SEED,
+                "temperature": adapter.SAMPLING_TEMPERATURE,
+                "num_ctx": 4096,
+            },
+        }
+        # Truthy non-bool raw_prompt must be rejected by the prompt firewall.
+        for bad_raw in (1, "true", "yes"):
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest(
+                    result,
+                    {**manifest, "sampling": {**manifest["sampling"], "raw_prompt": bad_raw}},
+                )
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest({**result, "raw_prompt": bad_raw}, manifest)
+
+        # Boolean False == 0 coercion in sampling fields must be rejected.
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest(
+                {**result, "sampling": {**result["sampling"], "temperature": False}}, manifest
+            )
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest(
+                {
+                    **result,
+                    "device_placement_requested": "cpu",
+                    "sampling": {**result["sampling"], "num_gpu": False},
+                },
+                {**manifest, "device_placement_requested": "cpu"},
+            )
+
+        # Unexpected response_format_sha256 in result must be rejected.
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest({**result, "response_format_sha256": "abc"}, manifest)
+
+        # Non-printable or empty model identifiers must be rejected even when equal.
+        for bad_model in ("", "bad\nmodel", " lead", None):
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest(
+                    {**result, "model": bad_model},
+                    {**manifest, "config": {**self.config, "model": bad_model}},
+                )
+
     def test_local_endpoint_rejects_control_chars_whitespace_and_empty_userinfo(self):
         for bad_url in (
             "http://127.0.0.1:11434\r\nX-Injected: 1",
@@ -364,6 +436,62 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(bool_field=label):
                 with self.assertRaises(adapter.ManifestMismatch):
                     adapter.check_matches_manifest(result_case, manifest_case)
+
+    def test_ollama_launcher_rejects_crlf_userinfo_path_and_non_strict_json(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "ollama.json"
+
+            # Valid loopback endpoint is normalized and returns matching SplitResult.
+            config_path.write_text(
+                json.dumps({"base_url": "http://127.0.0.1:11434/"}),
+                encoding="utf-8",
+            )
+            endpoint, parsed = ollama.load_endpoint(config_path)
+            self.assertEqual(endpoint, "http://127.0.0.1:11434")
+            self.assertEqual(parsed.netloc, "127.0.0.1:11434")
+
+            bad_urls = (
+                "http://127.0.0.1:11434\r\nX-Injected: 1",
+                "http://@127.0.0.1:11434",
+                "http://user:pass@127.0.0.1:11434",
+                "http://127.0.0.1:11434/evil?q=1",
+            )
+            for bad_url in bad_urls:
+                with self.subTest(bad_url=bad_url):
+                    config_path.write_text(
+                        json.dumps({"base_url": bad_url}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError):
+                        ollama.load_endpoint(config_path)
+
+            bad_json_payloads = (
+                (
+                    "duplicate_keys",
+                    '{"base_url": "http://127.0.0.1:11434", "base_url": "http://127.0.0.1:11434"}',
+                ),
+                (
+                    "nfc_key_collision",
+                    '{"base_url": "http://127.0.0.1:11434", "\\u00e9": 1, "e\\u0301": 2}',
+                ),
+                (
+                    "float_overflow_1e309",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": 1e309}',
+                ),
+                (
+                    "nan_constant",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": NaN}',
+                ),
+                (
+                    "infinity_constant",
+                    '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": Infinity}',
+                ),
+            )
+            for label, payload in bad_json_payloads:
+                with self.subTest(bad_json=label):
+                    config_path.write_text(payload, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        ollama.load_endpoint(config_path)
 
 
 if __name__ == "__main__":

@@ -95,7 +95,8 @@ async fn neg_p1_p7_flood_beyond_rate_limit_must_throttle_and_quarantine() {
         OmniNodeConfig::default(),
         admission,
         guard_policy,
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let mut revocation_rx = server.subscribe_revocation_signals();
     let quarantine_mgr = server.quarantine_manager();
 
@@ -258,6 +259,7 @@ async fn quarantine_persists_across_omninode_restart_and_escalates_exponentially
             Arc::new(PeerAllowlist::new([peer_id])),
             guard_policy.clone(),
         )
+        .with_insecure_no_kya_handshake()
         .with_quarantine_manager(manager);
 
         let (server_peer, addr, shutdown_tx, server_task) = spawn_guarded_server(server).await;
@@ -329,6 +331,7 @@ async fn quarantine_persists_across_omninode_restart_and_escalates_exponentially
             Arc::new(PeerAllowlist::new([peer_id])),
             guard_policy,
         )
+        .with_insecure_no_kya_handshake()
         .with_quarantine_manager(Arc::clone(&manager));
 
         // Ainda banido em BASE_NOW + 10 -> GuardAdmissionPolicy rejeita imediatamente
@@ -526,7 +529,8 @@ async fn pos_allowed_load_succeeds_and_bounded_worker_pool_prevents_unbounded_gr
             peer_b.public().to_peer_id(),
         ])),
         guard_policy.clone(),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let quarantine_mgr = server.quarantine_manager();
     let mut revocation_rx = server.subscribe_revocation_signals();
     let (server_peer, addr, shutdown_tx, server_task) = spawn_guarded_server(server).await;

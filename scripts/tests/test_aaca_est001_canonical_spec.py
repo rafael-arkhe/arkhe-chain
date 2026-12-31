@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import importlib.util
 import json
 import math
@@ -31,7 +32,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1797,8 +1800,106 @@ def test_verify_handoff_f01_parity_with_federation_contract() -> None:
         )
 
 
+def test_aaca_calibration_and_mlops_import_without_numpy() -> None:
+    """Garante importação stdlib limpa sem `numpy` e rejeição fail-closed no auditor matricial.
+
+    Valida em modo fail-closed:
+    1. Com `numpy` bloqueado via `unittest.mock.patch.dict(sys.modules, {"numpy": None})`,
+       `presto_leakage_gate`, `mlops_tracking` e `aaca_calibration_conformal` importam sem erro;
+    2. Chamar o auditor matricial (`audit_same_row_algebraic_recoverability` ou
+       `DefaultPrestoLeakageAuditor.audit_dataset_and_ablation`) sem `numpy` levanta
+       `PrestoLeakageGateError(reason="numpy_unavailable")`;
+    3. A importação de `presto_leakage_gate` é preguiçosa (lazy): mesmo quando `numpy` existe
+       em `sys.modules` no momento do import, o módulo não captura `numpy` ansiosamente e
+       continua falhando fechado sob `patch.dict(sys.modules, {"numpy": None})`.
+    """
+    target_modules = (
+        "arkhe_runtime.aaca_calibration_conformal",
+        "arkhe_runtime.mlops_tracking",
+        "arkhe_runtime.presto_leakage_gate",
+    )
+    saved_modules = {name: sys.modules.pop(name) for name in target_modules if name in sys.modules}
+    rows = [
+        [1.0, 2.0],
+        [2.0, 3.0],
+        [3.0, 5.0],
+        [4.0, 7.0],
+        [5.0, 11.0],
+    ]
+    targets = [3.0, 5.0, 8.0, 11.0, 16.0]
+
+    try:
+        # 1. Importação limpa sem numpy + rejeição fail-closed no auditor matricial
+        with unittest.mock.patch.dict(sys.modules, {"numpy": None}):
+            presto_mod = importlib.import_module("arkhe_runtime.presto_leakage_gate")
+            mlops_mod = importlib.import_module("arkhe_runtime.mlops_tracking")
+            cal_mod = importlib.import_module("arkhe_runtime.aaca_calibration_conformal")
+
+            assert hasattr(mlops_mod, "DriftEnvelope")
+            assert hasattr(cal_mod, "evaluate_ece")
+            assert (
+                presto_mod.normalize_feature_name("  Tr_Log_TestDuration ") == "tr_log_testduration"
+            )
+
+            try:
+                presto_mod.audit_same_row_algebraic_recoverability(
+                    feature_names=["a", "b"],
+                    rows=rows,
+                    targets=targets,
+                )
+            except presto_mod.PrestoLeakageGateError as exc:
+                assert exc.reason == "numpy_unavailable"
+            else:
+                raise AssertionError(
+                    "Esperado PrestoLeakageGateError(reason='numpy_unavailable') sem numpy"
+                )
+
+            auditor = presto_mod.DefaultPrestoLeakageAuditor()
+            try:
+                auditor.audit_dataset_and_ablation(
+                    feature_names=["a", "b"],
+                    rows=rows,
+                    targets=targets,
+                )
+            except presto_mod.PrestoLeakageGateError as exc:
+                assert exc.reason == "numpy_unavailable"
+            else:
+                raise AssertionError(
+                    "Esperado PrestoLeakageGateError(reason='numpy_unavailable') no auditor sem numpy"
+                )
+
+        # 2. Importação lazy: presença de numpy no momento do import não deve gerar binding eager
+        for name in target_modules:
+            sys.modules.pop(name, None)
+
+        sentinel_numpy = types.ModuleType("numpy")
+        with unittest.mock.patch.dict(sys.modules, {"numpy": sentinel_numpy}):
+            lazy_presto_mod = importlib.import_module("arkhe_runtime.presto_leakage_gate")
+
+        with unittest.mock.patch.dict(sys.modules, {"numpy": None}):
+            try:
+                lazy_presto_mod.audit_same_row_algebraic_recoverability(
+                    feature_names=["a", "b"],
+                    rows=rows,
+                    targets=targets,
+                )
+            except lazy_presto_mod.PrestoLeakageGateError as exc:
+                assert exc.reason == "numpy_unavailable"
+            else:
+                raise AssertionError(
+                    "presto_leakage_gate capturou numpy de forma eager no topo do módulo"
+                )
+    finally:
+        for name in target_modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
+
+    def test_aaca_calibration_and_mlops_import_without_numpy(self) -> None:
+        test_aaca_calibration_and_mlops_import_without_numpy()
 
     def test_completeness_and_no_gaps(self) -> None:
         test_aaca_est001_completeness_and_no_gaps()

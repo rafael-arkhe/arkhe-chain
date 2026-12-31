@@ -621,7 +621,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = match arkhe_runtime::governed_gateway::build_router_from_env(
         &api_token_for_mount,
         &actor_for_mount,
-        Some(store_for_mount as Arc<dyn arkhe_core::evidence::EvidenceCommitter>),
+        Some(Arc::clone(&store_for_mount) as Arc<dyn arkhe_core::evidence::EvidenceCommitter>),
+        store_for_mount as Arc<dyn arkhe_core::evidence::EvidenceReader>,
     )
     .map_err(std::io::Error::other)?
     {
@@ -816,6 +817,11 @@ mod shutdown_tests {
             completed: Arc::clone(&completed),
         });
 
+        let evidence_reader: Arc<dyn arkhe_core::evidence::EvidenceReader> =
+            Arc::new(arkhe_wormgraph::WormGraph::new());
+        let warden: Arc<dyn arkhe_warden::WardenClient> = Arc::new(
+            arkhe_warden::UnixSocketWardenClient::with_default_timeout(dir.join("warden.sock")),
+        );
         let gov_state = Arc::new(
             GovernedGatewayState::new(
                 gov_store,
@@ -829,6 +835,8 @@ mod shutdown_tests {
                 SigningKey::from_bytes(&[12; 32]),
                 Arc::new(|| 1_796_000_000),
                 Arc::new(|_, _| Ok(b"ok".to_vec())),
+                evidence_reader,
+                warden,
             )
             .with_evidence_mirror(committer),
         );

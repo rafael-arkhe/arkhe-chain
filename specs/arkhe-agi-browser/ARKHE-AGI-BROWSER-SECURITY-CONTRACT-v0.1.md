@@ -58,7 +58,7 @@ Este contrato define os 34 invariantes normativos de segurança (`ABSC-I01..ABSC
 
 | Módulo | Componente | Contrato Normativo Fail-Closed |
 |---|---|---|
-| `AB-M20` | `CapabilityRegistry` | Emite e valida tokens de capacidade com 17 campos obrigatórios (`CAPABILITY_SCHEMA_FIELDS`), comparação em tempo constante (`timingSafeEqual`), TTL estrito (`REJECTED_EXPIRED_CAPABILITY`), limite `max_uses` (`REJECTED_MAX_USES_EXCEEDED`), anti-replay (`REJECTED_REPLAY`) e revogação imediata (`REJECTED_REVOKED_CAPABILITY`). |
+| `AB-M20` | `CapabilityRegistry` | Emite e valida tokens de capacidade com 27 campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1) (`CAPABILITY_SCHEMA_FIELDS`), comparação em tempo constante (`timingSafeEqual`), TTL estrito (`REJECTED_EXPIRED_CAPABILITY`), limite `max_uses` (`REJECTED_MAX_USES_EXCEEDED`), anti-replay (`REJECTED_REPLAY`) e revogação imediata (`REJECTED_REVOKED_CAPABILITY`). |
 | `AB-M21` | `ScopeValidator` | Valida o *binding* de alvo de 8 campos (`browser_family`, `profile_id`, `window_id`, `tab_id`, `frame_id`, `origin`, `resource_url`, `navigation_generation`). Bloqueia origens opacas ou esquemas perigosos (`javascript:`, `data:`, `vbscript:`, `blob:`, `about:`) com `REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN` e rejeita deriva de origem (`REJECTED_ORIGIN_MISMATCH`), escopo (`REJECTED_SCOPE_MISMATCH`) ou geração de navegação (`REJECTED_NAVIGATION_GENERATION_DRIFT`). |
 | `AB-M22` | `PolicyEngine` | Opera em modo *deny-by-default* (`ALLOW`, `DENY`, `REQUIRE_APPROVAL`). Ausência de regra ou erro interno resulta em `DENY` (`REJECTED_POLICY_DENY`). Diretivas oriundas de `UNTRUSTED_EXTERNAL_CONTENT` nunca elevam privilégios e são bloqueadas com `REJECTED_UNTRUSTED_DIRECTIVE`. |
 | `AB-M23` | `HumanApprovalGateway` | Vincula `approval_ref` ao par `(action_hash, target_binding)` com assinatura verificável. Mutação de 1 byte no payload ou alvo falha com `REJECTED_PAYLOAD_MISMATCH`; aprovação ausente ou inválida falha com `REJECTED_INVALID_APPROVAL`. |
@@ -293,7 +293,7 @@ Implementado em `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` (`
 
 ## 11. Matriz Executável de Critérios de Aceitação (`AB-AC01..AB-AC25`) e Recibo Playwright Assinado
 
-O harness canônico unificado `browser/arkhe-agi-browser/playwright_webext_harness.mjs` (executado via `browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs` em Chromium MV3 + Firefox Gecko no job `playwright-e2e` de `.github/workflows/ci.yml`) emite um recibo JSON assinado em **Ed25519 + SHA-256** conforme `HARNESS_EVIDENCE_SCHEMA` (`ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1`).
+O harness canônico unificado `browser/arkhe-agi-browser/playwright_webext_harness.mjs` (executado via `browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs` em Chromium MV3 + Firefox Gecko no job dedicado `arkhe-agi-browser-playwright` de `.github/workflows/arkhe-agi-browser.yml`) emite um recibo JSON assinado em **Ed25519 + SHA-256** conforme `HARNESS_EVIDENCE_SCHEMA` (`ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1`). Em conformidade com `CTRL-BASE-001`, cada entrada de `browser_runs` exige `extension_runtime_id` não-vazio sempre que `extension_loaded: true` (em modo Firefox sem carregamento de extensão Gecko, o recibo declara `extension_loaded: false` e `extension_runtime_id: null`).
 
 ### 11.1 Disciplina Epistêmica do Campo `acceptance_criteria_results`
 

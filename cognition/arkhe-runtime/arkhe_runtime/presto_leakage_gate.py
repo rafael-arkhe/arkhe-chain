@@ -9,6 +9,15 @@ Controles normativos:
    `pct_change_k` multiplicativo/percentual, afinidade direta e combinação linear OLS);
 2. Ablação obrigatória de features circulares SDLC (`tr_log_testduration`, `mean_n_steps`
    e features circulares adicionais declaradas pelo envelope).
+
+Contrato de dependência opcional (`numpy`):
+- Os tipos leves e protocolos (`PrestoLeakageVerdict`, `PrestoLeakageGateError`,
+  `PrestoVerdictStatus`, `SameRowRecoveryKind`, `SameRowLeakageFinding`,
+  `CircularAblationRecord`, `PrestoAuditReceipt`, `normalize_feature_name` e
+  `audit_circular_feature_ablation`) permanecem 100% stdlib-only.
+- Operações numéricas OLS / álgebra linear da fronteira `PrestoLeakageAuditor` falham
+  fechado levantando `PrestoLeakageGateError(..., reason=REASON_NUMPY_UNAVAILABLE)` quando
+  `numpy` não está disponível no ambiente.
 """
 
 from __future__ import annotations
@@ -17,14 +26,20 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
+_NUMPY_UNLOADED: Any = object()
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np: Any = _NUMPY_UNLOADED
+
 PRESTO_GATE_SCHEMA_VERSION = "arkhe.mlops.presto-audit-receipt.v1"
 PRESTO_GATE_INVARIANT = "INV-ARKHE-PRESTO-01"
+REASON_NUMPY_UNAVAILABLE = "numpy_unavailable"
 
 DEFAULT_CIRCULAR_SDLC_FEATURES: tuple[str, ...] = (
     "tr_log_testduration",
@@ -38,7 +53,11 @@ MIN_AUDIT_ROWS: int = 5
 
 
 class PrestoLeakageGateError(ValueError):
-    """Erro fail-closed na validação ou auditoria PRESTO anti-leakage / ablação circular."""
+    """Erro fail-closed na validação ou auditoria PRESTO anti-leakage / ablação circular.
+
+    Também sinaliza indisponibilidade da dependência numérica opcional `numpy`
+    (`reason=REASON_NUMPY_UNAVAILABLE`) no ponto de execução de auditorias OLS / álgebra linear.
+    """
 
     def __init__(
         self,
@@ -50,6 +69,25 @@ class PrestoLeakageGateError(ValueError):
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+
+
+def _require_numpy(operation: str = "presto_numeric_audit") -> Any:
+    """Importa `numpy` sob demanda em modo fail-closed antes de executar álgebra linear / OLS."""
+    if np is None:
+        raise PrestoLeakageGateError(
+            f"FAIL_CLOSED: operação numérica PRESTO '{operation}' exige o pacote `numpy` instalado.",
+            reason=REASON_NUMPY_UNAVAILABLE,
+        )
+    if np is not _NUMPY_UNLOADED:
+        return np
+    try:
+        import numpy as numpy_mod
+    except ModuleNotFoundError as exc:
+        raise PrestoLeakageGateError(
+            f"FAIL_CLOSED: operação numérica PRESTO '{operation}' exige o pacote `numpy` instalado.",
+            reason=REASON_NUMPY_UNAVAILABLE,
+        ) from exc
+    return numpy_mod
 
 
 class PrestoVerdictStatus(str, Enum):
@@ -365,7 +403,13 @@ class PrestoAuditReceipt:
 
 @runtime_checkable
 class PrestoLeakageAuditor(Protocol):
-    """Protocolo do auditor PRESTO (recuperabilidade algébrica same-row + ablação circular)."""
+    """Protocolo do auditor PRESTO (recuperabilidade algébrica same-row + ablação circular).
+
+    Contrato fail-closed: implementações que dependem de backend numérico (`numpy`) para
+    auditoria OLS / álgebra linear devem levantar `PrestoLeakageGateError` com
+    `reason=REASON_NUMPY_UNAVAILABLE` quando a dependência estiver ausente, sem bloquear a
+    importação dos tipos leves e protocolos stdlib deste módulo.
+    """
 
     def audit_dataset_and_ablation(
         self,
@@ -381,7 +425,11 @@ class PrestoLeakageAuditor(Protocol):
         abs_tol: float = DEFAULT_ALGEBRAIC_ABS_TOL,
         min_ablated_metric: float | None = None,
     ) -> PrestoAuditReceipt:
-        """Audita recuperabilidade algébrica same-row e ablação obrigatória de features circulares."""
+        """Audita recuperabilidade algébrica same-row e ablação obrigatória de features circulares.
+
+        Levanta `PrestoLeakageGateError(reason=REASON_NUMPY_UNAVAILABLE)` em modo fail-closed
+        quando o backend numérico `numpy` não está disponível.
+        """
         ...
 
     def audit_payload(
@@ -391,7 +439,11 @@ class PrestoLeakageAuditor(Protocol):
         required_circular_features: Sequence[str] = (),
         max_recoverable_r2: float | None = None,
     ) -> PrestoAuditReceipt:
-        """Valida e audita um payload JSON estruturado de evidência PRESTO SDLC."""
+        """Valida e audita um payload JSON estruturado de evidência PRESTO SDLC.
+
+        Levanta `PrestoLeakageGateError(reason=REASON_NUMPY_UNAVAILABLE)` em modo fail-closed
+        quando o backend numérico `numpy` não está disponível.
+        """
         ...
 
 
@@ -424,11 +476,12 @@ _ALLOWED_CIRCULAR_ABLATION_FIELDS: frozenset[str] = frozenset(
 
 def _compute_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Calcula coeficiente de determinação R² limitado a [0.0, 1.0] em modo determinístico."""
-    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+    numpy_mod = _require_numpy("_compute_r2")
+    ss_tot = float(numpy_mod.sum((y_true - numpy_mod.mean(y_true)) ** 2))
     if ss_tot <= 1e-15:
-        max_err = float(np.max(np.abs(y_true - y_pred)))
+        max_err = float(numpy_mod.max(numpy_mod.abs(y_true - y_pred)))
         return 1.0 if max_err <= DEFAULT_ALGEBRAIC_ABS_TOL else 0.0
-    ss_res = float(np.sum((y_true - y_pred) ** 2))
+    ss_res = float(numpy_mod.sum((y_true - y_pred) ** 2))
     if not math.isfinite(ss_res):
         return 0.0
     r2 = 1.0 - (ss_res / ss_tot)
@@ -443,6 +496,7 @@ def _validate_numeric_matrix(
     targets: Sequence[float],
 ) -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
     """Valida em modo fail-closed nomes de features, matriz tabular e vetor alvo."""
+    numpy_mod = _require_numpy("_validate_numeric_matrix")
     if isinstance(feature_names, (str, bytes)) or not isinstance(feature_names, Sequence):
         raise PrestoLeakageGateError(
             "feature_names deve ser sequência não vazia de strings.",
@@ -511,8 +565,8 @@ def _validate_numeric_matrix(
     ]
     return (
         clean_names,
-        np.asarray(parsed_rows, dtype=np.float64),
-        np.asarray(parsed_targets, dtype=np.float64),
+        numpy_mod.asarray(parsed_rows, dtype=numpy_mod.float64),
+        numpy_mod.asarray(parsed_targets, dtype=numpy_mod.float64),
     )
 
 
@@ -529,6 +583,7 @@ def audit_same_row_algebraic_recoverability(
 
     Retorna `(findings, max_recoverable_r2_observed)`.
     """
+    numpy_mod = _require_numpy("audit_same_row_algebraic_recoverability")
     r2_threshold = _require_finite_float(
         max_recoverable_r2, "max_recoverable_r2", min_value=0.0, max_value=1.0
     )
@@ -537,7 +592,7 @@ def audit_same_row_algebraic_recoverability(
 
     names, x_mat, y_vec = _validate_numeric_matrix(feature_names, rows, targets)
     n_rows, n_cols = x_mat.shape
-    ss_tot = float(np.sum((y_vec - np.mean(y_vec)) ** 2))
+    ss_tot = float(numpy_mod.sum((y_vec - numpy_mod.mean(y_vec)) ** 2))
     target_non_constant = ss_tot > 1e-15
 
     findings: list[SameRowLeakageFinding] = []
@@ -547,15 +602,15 @@ def audit_same_row_algebraic_recoverability(
     if target_non_constant:
         for j in range(n_cols):
             col = x_mat[:, j]
-            if float(np.sum((col - np.mean(col)) ** 2)) <= 1e-15:
+            if float(numpy_mod.sum((col - numpy_mod.mean(col)) ** 2)) <= 1e-15:
                 continue
-            design = np.column_stack((col, np.ones(n_rows, dtype=np.float64)))
-            coeffs, *_ = np.linalg.lstsq(design, y_vec, rcond=None)
+            design = numpy_mod.column_stack((col, numpy_mod.ones(n_rows, dtype=numpy_mod.float64)))
+            coeffs, *_ = numpy_mod.linalg.lstsq(design, y_vec, rcond=None)
             pred = design @ coeffs
             r2 = _compute_r2(y_vec, pred)
             max_r2_observed = max(max_r2_observed, r2)
-            max_err = float(np.max(np.abs(y_vec - pred)))
-            if r2 >= r2_threshold or np.allclose(pred, y_vec, rtol=rtol, atol=atol):
+            max_err = float(numpy_mod.max(numpy_mod.abs(y_vec - pred)))
+            if r2 >= r2_threshold or numpy_mod.allclose(pred, y_vec, rtol=rtol, atol=atol):
                 findings.append(
                     SameRowLeakageFinding(
                         kind=SameRowRecoveryKind.DIRECT_AFFINE,
@@ -571,16 +626,16 @@ def audit_same_row_algebraic_recoverability(
         col_j = x_mat[:, j]
         for k in range(j + 1, n_cols):
             col_k = x_mat[:, k]
-            col_j_nonzero = bool(np.any(np.abs(col_j) > atol))
-            col_k_nonzero = bool(np.any(np.abs(col_k) > atol))
+            col_j_nonzero = bool(numpy_mod.any(numpy_mod.abs(col_j) > atol))
+            col_k_nonzero = bool(numpy_mod.any(numpy_mod.abs(col_k) > atol))
             if not (col_j_nonzero and col_k_nonzero):
                 continue
 
             # Aditiva: y ≈ f_j + f_k (ex.: lag_k + diff_k)
             pred_add = col_j + col_k
             r2_add = _compute_r2(y_vec, pred_add)
-            max_err_add = float(np.max(np.abs(y_vec - pred_add)))
-            if np.allclose(pred_add, y_vec, rtol=rtol, atol=atol) or (
+            max_err_add = float(numpy_mod.max(numpy_mod.abs(y_vec - pred_add)))
+            if numpy_mod.allclose(pred_add, y_vec, rtol=rtol, atol=atol) or (
                 target_non_constant and r2_add >= r2_threshold
             ):
                 max_r2_observed = max(max_r2_observed, r2_add)
@@ -598,8 +653,8 @@ def audit_same_row_algebraic_recoverability(
             for left_idx, right_idx in ((j, k), (k, j)):
                 pred_sub = x_mat[:, left_idx] - x_mat[:, right_idx]
                 r2_sub = _compute_r2(y_vec, pred_sub)
-                max_err_sub = float(np.max(np.abs(y_vec - pred_sub)))
-                if np.allclose(pred_sub, y_vec, rtol=rtol, atol=atol) or (
+                max_err_sub = float(numpy_mod.max(numpy_mod.abs(y_vec - pred_sub)))
+                if numpy_mod.allclose(pred_sub, y_vec, rtol=rtol, atol=atol) or (
                     target_non_constant and r2_sub >= r2_threshold
                 ):
                     max_r2_observed = max(max_r2_observed, r2_sub)
@@ -617,19 +672,19 @@ def audit_same_row_algebraic_recoverability(
     #    y ≈ f_lag * (1 + f_pct) ou y ≈ f_lag * (1 + f_pct / 100)
     for j in range(n_cols):
         col_lag = x_mat[:, j]
-        if not bool(np.any(np.abs(col_lag) > atol)):
+        if not bool(numpy_mod.any(numpy_mod.abs(col_lag) > atol)):
             continue
         for k in range(n_cols):
             if j == k:
                 continue
             col_pct = x_mat[:, k]
-            if not bool(np.any(np.abs(col_pct) > atol)):
+            if not bool(numpy_mod.any(numpy_mod.abs(col_pct) > atol)):
                 continue
 
             pred_ratio = col_lag * (1.0 + col_pct)
             r2_ratio = _compute_r2(y_vec, pred_ratio)
-            max_err_ratio = float(np.max(np.abs(y_vec - pred_ratio)))
-            if np.allclose(pred_ratio, y_vec, rtol=rtol, atol=atol) or (
+            max_err_ratio = float(numpy_mod.max(numpy_mod.abs(y_vec - pred_ratio)))
+            if numpy_mod.allclose(pred_ratio, y_vec, rtol=rtol, atol=atol) or (
                 target_non_constant and r2_ratio >= r2_threshold
             ):
                 max_r2_observed = max(max_r2_observed, r2_ratio)
@@ -645,8 +700,8 @@ def audit_same_row_algebraic_recoverability(
 
             pred_pct = col_lag * (1.0 + col_pct / 100.0)
             r2_pct = _compute_r2(y_vec, pred_pct)
-            max_err_pct = float(np.max(np.abs(y_vec - pred_pct)))
-            if np.allclose(pred_pct, y_vec, rtol=rtol, atol=atol) or (
+            max_err_pct = float(numpy_mod.max(numpy_mod.abs(y_vec - pred_pct)))
+            if numpy_mod.allclose(pred_pct, y_vec, rtol=rtol, atol=atol) or (
                 target_non_constant and r2_pct >= r2_threshold
             ):
                 max_r2_observed = max(max_r2_observed, r2_pct)
@@ -662,12 +717,12 @@ def audit_same_row_algebraic_recoverability(
 
     # 4. Recuperabilidade linear multivariada (OLS) quando o sistema é sobredeterminado
     if target_non_constant and n_cols >= 2 and n_rows >= n_cols + 3:
-        design = np.column_stack((x_mat, np.ones(n_rows, dtype=np.float64)))
-        coeffs, *_ = np.linalg.lstsq(design, y_vec, rcond=None)
+        design = numpy_mod.column_stack((x_mat, numpy_mod.ones(n_rows, dtype=numpy_mod.float64)))
+        coeffs, *_ = numpy_mod.linalg.lstsq(design, y_vec, rcond=None)
         pred_ols = design @ coeffs
         r2_ols = _compute_r2(y_vec, pred_ols)
         max_r2_observed = max(max_r2_observed, r2_ols)
-        max_err_ols = float(np.max(np.abs(y_vec - pred_ols)))
+        max_err_ols = float(numpy_mod.max(numpy_mod.abs(y_vec - pred_ols)))
         if r2_ols >= r2_threshold and not findings:
             findings.append(
                 SameRowLeakageFinding(
@@ -985,6 +1040,7 @@ __all__ = [
     "MIN_AUDIT_ROWS",
     "PRESTO_GATE_INVARIANT",
     "PRESTO_GATE_SCHEMA_VERSION",
+    "REASON_NUMPY_UNAVAILABLE",
     "CircularAblationRecord",
     "DefaultPrestoLeakageAuditor",
     "PrestoAuditReceipt",
