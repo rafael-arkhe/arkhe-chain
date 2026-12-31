@@ -715,11 +715,39 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 5: Optional host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor + WardenClient (W1).
         let (execution_receipt_hash, execution_receipt_bytes, exec_envelope) =
-            if let Some((journal, executor, _warden)) = dispatch {
+            if let Some((journal, executor, warden)) = dispatch {
                 journal
                     .check_global_kill_switch()
                     .await
                     .map_err(GovernedPipelineError::DispatchKillSwitch)?;
+
+                // Fail-closed Warden W1 check (`check_grant`) before `journal.reserve` / `executor.execute`.
+                let warden_action = format!("{:?}", intent.intent_type);
+                let warden_scope = intent.target.to_hex();
+                let warden_req = arkhe_warden::CheckGrantRequest {
+                    grant_id: arkhe_warden::canonical_grant_id(
+                        &intent.requested_by,
+                        &warden_action,
+                        &warden_scope,
+                    ),
+                    principal: intent.requested_by.clone(),
+                    action: warden_action,
+                    scope: warden_scope,
+                    now_unix: now,
+                };
+                match warden.check_grant(&warden_req).await {
+                    Ok(arkhe_warden::GrantCheckDecision::Allow { .. }) => {}
+                    Ok(arkhe_warden::GrantCheckDecision::Deny { reason, detail, .. }) => {
+                        return Err(GovernedPipelineError::WardenDenied(format!(
+                            "FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}"
+                        )));
+                    }
+                    Err(err) => {
+                        return Err(GovernedPipelineError::WardenDenied(format!(
+                            "FAIL_CLOSED: arkhe-warden IPC unavailable: {err}"
+                        )));
+                    }
+                }
 
                 let mut binding_bytes = intent.parameters_digest.0.to_vec();
                 binding_bytes.extend_from_slice(&authorization_ref.0);

@@ -5869,4 +5869,455 @@ mod tests {
             "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"
         );
     }
+
+    #[tokio::test]
+    async fn legacy_sync_dispatch_fails_closed_when_warden_w1_denies_or_is_unreachable() {
+        use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
+        use arkhe_core::worker::CognitiveOperation;
+        use arkhe_governance::{EvidenceKindRequirement, PolicyResolver, PolicyVerdict};
+        use arkhe_kernel::{
+            agi_gate::AgiGateBinding,
+            broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
+            kill_switch_model::EStopState,
+            Capability, CapabilityGate, ContainmentGate, HostRsiStepDeltaPayload,
+            HostTelemetryPayload,
+        };
+        use arkhe_warden::{
+            canonical_grant_id, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
+            KillHookOutcome, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder,
+            UnixSocketWardenClient, WardenClient, WardenError, WardenHaltState,
+        };
+        use arkhe_wormgraph::WormGraph;
+        use axum::response::IntoResponse;
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct AllowPolicyResolver;
+        impl PolicyResolver for AllowPolicyResolver {
+            fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+
+            fn required_worker_evidence(
+                &self,
+                _intent: &WorkIntent,
+                _policy: &PolicyBinding,
+            ) -> Option<EvidenceKindRequirement> {
+                Some(EvidenceKindRequirement {
+                    allowed_modules: vec!["analyzer-v1".into()],
+                    allowed_operations: vec![CognitiveOperation::Analyze],
+                })
+            }
+        }
+
+        struct OkFormalVerifier;
+        impl FormalKernelVerifier for OkFormalVerifier {
+            fn verify_state(
+                &self,
+                _state: &AgiStateMetrics,
+            ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+            {
+                Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+            }
+
+            fn verify_authorization(
+                &self,
+                _metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
+            ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+            {
+                Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+            }
+        }
+
+        struct CountingJournal {
+            reserve_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncDispatchJournal for CountingJournal {
+            async fn check_global_kill_switch(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn reserve(
+                &self,
+                _caller: &str,
+                _operation_id: Digest32,
+                _binding: Digest32,
+            ) -> Result<Reservation, String> {
+                self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Reservation::Acquired)
+            }
+
+            async fn complete(
+                &self,
+                _caller: &str,
+                _operation_id: Digest32,
+                _binding: Digest32,
+                _receipt: &[u8],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct CountingExecutor {
+            exec_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncCapabilityExecutor for CountingExecutor {
+            async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
+            }
+        }
+
+        struct StubWarden {
+            decision: Result<GrantCheckDecision, String>,
+            seen: Arc<Mutex<Vec<CheckGrantRequest>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WardenClient for StubWarden {
+            async fn check_grant(
+                &self,
+                request: &CheckGrantRequest,
+            ) -> Result<GrantCheckDecision, WardenError> {
+                self.seen.lock().unwrap().push(request.clone());
+                match &self.decision {
+                    Ok(decision) => Ok(decision.clone()),
+                    Err(msg) => Err(WardenError::Transport(msg.clone())),
+                }
+            }
+
+            async fn revoke_grant(
+                &self,
+                _grant_id: &str,
+                _principal: &str,
+                _reason: &str,
+            ) -> Result<RevokedGrantRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn reset_with_signed_order(
+                &self,
+                _signed_order: &SignedWardenOrder,
+            ) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn record_outcome(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _outcome: KillHookOutcome,
+                _detail: &str,
+            ) -> Result<OutcomeReportRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn check_zombie_bound(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _age_ms: u64,
+            ) -> Result<(), WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn status(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn health(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let sk = SigningKey::from_bytes(&[0x55; 32]);
+        let vk = sk.verifying_key();
+        let store = WormGraph::new();
+
+        let source = Digest32::blake3(b"TEST:WARDEN:SYNC:SRC", b"v1");
+        let params = Digest32::blake3(b"TEST:WARDEN:SYNC:PARAMS", b"v1");
+        let analysis = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "analyzer-v1".into(),
+            module_version: "1.0.0".into(),
+            execution_id: "analysis-warden-sync-1".into(),
+            input_digest: source,
+            output_digest: params,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            formal_invariant_proof: None,
+        };
+        let analysis_envelope = WormGraph::build_canonical_envelope(
+            "WorkerExecutionRecord",
+            source,
+            analysis.digest(),
+            None,
+            vec![],
+        );
+        let analysis_record_hash = store
+            .append_verified(analysis_envelope)
+            .await
+            .expect("admit analysis envelope");
+
+        let target_digest = Digest32::blake3(b"TEST:WARDEN:SYNC:TARGET", b"artifact-1");
+        let policy = PolicyBinding {
+            policy_id: "sync-warden-policy".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"TEST:WARDEN:SYNC:POLICY", b"v1"),
+        };
+        let capability_gate = CapabilityGate {
+            capabilities: vec![Capability {
+                principal: "operator-sync-warden".into(),
+                action: "Publish".into(),
+                scope: target_digest.to_hex(),
+                expires_at: (now as u64) + 3600,
+            }],
+        };
+        let runtime = Runtime {
+            gate: ContainmentGate::with_capability_gate(
+                AllowPolicyResolver,
+                capability_gate,
+                EStopState::Nominal,
+            )
+            .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+            .with_telemetry_verifying_key(vk)
+            .with_safety_plane_client(Arc::new(TestNominalSafetyPlaneClient::new())),
+        };
+        let acal_monitor = AcalMonitorService::new();
+        let verifier = OkFormalVerifier;
+        let latest_formal_state = Mutex::new(None);
+
+        let make_work = |req_id: &[u8]| {
+            let intent = WorkIntent {
+                requested_by: "operator-sync-warden".into(),
+                intent_type: WorkIntentType::Publish,
+                target: target_digest,
+                parameters_digest: params,
+                context: vec![
+                    ContextEntry {
+                        kind: ContextKind::SourceReport,
+                        hash: source,
+                    },
+                    ContextEntry {
+                        kind: ContextKind::AnalysisRecord,
+                        hash: analysis_record_hash,
+                    },
+                    ContextEntry {
+                        kind: ContextKind::Named(format!(
+                            "{}0.85",
+                            arkhe_kernel::constitutional::PHI_C_SIGNAL_PREFIX
+                        )),
+                        hash: Digest32::blake3(b"TEST:WARDEN:SYNC:PHIC", b"0.85"),
+                    },
+                    ContextEntry {
+                        kind: ContextKind::Named(format!(
+                            "{}prepare_release",
+                            arkhe_kernel::constitutional::CONSTITUTION_EFFECT_SIGNAL_PREFIX
+                        )),
+                        hash: Digest32::blake3(b"TEST:WARDEN:SYNC:EFFECT", b"prepare_release"),
+                    },
+                ],
+                context_refs: vec![],
+                request_identity: RequestIdentity::new(req_id),
+                claimed_created_at: now,
+            };
+            let telemetry_payload = HostTelemetryPayload {
+                intent_digest: intent.digest(),
+                prev_safety_e6: 920_000,
+                prev_utility_e6: 860_000,
+                prev_capability_e6: 650_000,
+                prev_violations: 0,
+                next_safety_e6: 950_000,
+                next_utility_e6: 880_000,
+                next_capability_e6: 720_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(10_000),
+                rsi_step_delta: Some(HostRsiStepDeltaPayload {
+                    weight_norm_e6: 1_000_000,
+                    loss_before_e6: 500_000,
+                    loss_after_e6: 480_000,
+                    entropy_e6: 500_000,
+                    min_entropy_e6: 100_000,
+                    max_entropy_e6: 900_000,
+                    max_loss_delta_e6: 100_000,
+                }),
+                issued_at: now,
+            };
+            let telemetry_attestation =
+                SignedHostTelemetryBundle::sign(telemetry_payload, &sk).expect("sign telemetry");
+            ProposedWork {
+                intent,
+                worker_record: Some(analysis.clone()),
+                telemetry: None,
+                telemetry_attestation: Some(telemetry_attestation),
+                review_decision: None,
+                human_review: None,
+                required_channels: vec![],
+                payload: None,
+                closed_mandate_hex: None,
+                authenticated_nonce_hex: None,
+                tau_epistemic_label: None,
+                adapter_manifest_id: None,
+            }
+        };
+
+        // 1. Warden W1 nega (GrantRevoked): deve falhar fechado antes de journal.reserve e executor.execute.
+        let reserve_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let journal = CountingJournal {
+            reserve_calls: reserve_calls.clone(),
+        };
+        let executor = CountingExecutor {
+            exec_calls: exec_calls.clone(),
+        };
+        let seen_deny = Arc::new(Mutex::new(Vec::new()));
+        let denying_warden = StubWarden {
+            decision: Ok(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::GrantRevoked,
+                detail: "grant revogado em teste".into(),
+                epoch: 7,
+                revoked_at_unix: Some(now - 10),
+            }),
+            seen: seen_deny.clone(),
+        };
+
+        let deny_err = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &denying_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-deny"),
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect_err("despacho síncrono deve falhar fechado quando Warden W1 nega");
+
+        let deny_resp = deny_err.into_response();
+        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+        let deny_body = axum::body::to_bytes(deny_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let deny_json: Value = serde_json::from_slice(&deny_body).unwrap();
+        assert_eq!(deny_json["code"], "WARDEN_DENIED", "deny_json={deny_json}");
+        assert_eq!(
+            reserve_calls.load(Ordering::SeqCst),
+            0,
+            "journal.reserve não pode ser chamado quando Warden W1 nega"
+        );
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "executor.execute não pode ser chamado quando Warden W1 nega"
+        );
+        assert_eq!(seen_deny.lock().unwrap().len(), 1);
+
+        // 2. Warden W1 inacessível (socket Unix inexistente): deve falhar fechado antes de journal.reserve e executor.execute.
+        let unreachable_socket = std::env::temp_dir().join(format!(
+            "arkhe-warden-unreachable-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&unreachable_socket);
+        let unreachable_warden =
+            UnixSocketWardenClient::new(unreachable_socket, Duration::from_millis(200));
+
+        let unreach_err = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &unreachable_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-unreach"),
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect_err("despacho síncrono deve falhar fechado quando Warden W1 está inacessível");
+
+        let unreach_resp = unreach_err.into_response();
+        assert_eq!(unreach_resp.status(), StatusCode::FORBIDDEN);
+        let unreach_body = axum::body::to_bytes(unreach_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let unreach_json: Value = serde_json::from_slice(&unreach_body).unwrap();
+        assert_eq!(unreach_json["code"], "WARDEN_DENIED");
+        assert_eq!(
+            reserve_calls.load(Ordering::SeqCst),
+            0,
+            "journal.reserve não pode ser chamado quando Warden W1 está inacessível"
+        );
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "executor.execute não pode ser chamado quando Warden W1 está inacessível"
+        );
+
+        // 3. Controle positivo: quando Warden W1 autoriza, o despacho síncrono executa normalmente.
+        let seen_allow = Arc::new(Mutex::new(Vec::new()));
+        let allowing_warden = StubWarden {
+            decision: Ok(GrantCheckDecision::Allow {
+                epoch: 7,
+                checked_at_unix: now,
+            }),
+            seen: seen_allow.clone(),
+        };
+
+        let ok_val = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &allowing_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-allow"),
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect("despacho síncrono deve concluir quando Warden W1 autoriza");
+
+        assert!(ok_val.get("execution_receipt_digest").is_some());
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+        let captured = seen_allow.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let expected_scope = target_digest.to_hex();
+        assert_eq!(captured[0].principal, "operator-sync-warden");
+        assert_eq!(captured[0].action, "Publish");
+        assert_eq!(captured[0].scope, expected_scope);
+        assert_eq!(
+            captured[0].grant_id,
+            canonical_grant_id("operator-sync-warden", "Publish", &expected_scope)
+        );
+        assert_eq!(captured[0].now_unix, now);
+    }
 }
