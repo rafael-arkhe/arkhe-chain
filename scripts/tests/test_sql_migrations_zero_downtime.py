@@ -456,6 +456,16 @@ $$ LANGUAGE plpgsql;
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
+        self.assertIn("ops/multicloud/evidence/requirements.txt", wf)
+        evidence_reqs = (ROOT / "ops/multicloud/evidence/requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        pglast_match = re.search(r"(?m)^pglast==(?P<major>\d+)\.(?P<minor>\d+)", evidence_reqs)
+        if pglast_match is None:
+            self.fail(
+                "ops/multicloud/evidence/requirements.txt deve fixar pglast>=7.0 para o job local-contracts"
+            )
+        self.assertGreaterEqual(int(pglast_match.group("major")), 7)
 
         # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
         pr_paths: set[str] = set()
@@ -2643,6 +2653,7 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.RULE_ENUM)
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.RULE_ENUM)
         self.assertEqual(linter.sql_ast_backend(), "pglast")
+        self.assertFalse(hasattr(linter, "_inspect_relational_ddl_fallback"))
 
         allow_sql = (
             "-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade legada documentada)\n"

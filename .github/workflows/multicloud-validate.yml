@@ -91,7 +91,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
-      - run: pip install -r ops/multicloud/evidence/requirements.txt
+      - run: pip install --require-hashes -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
       - name: Incident Response Tabletop & Chaos Simulation (Quarantine, Forensics SHA-256, MTTD/MTTR)
         run: python -m unittest discover -s ops/multicloud/tests -p "test_ir_tabletop_chaos.py" -v
@@ -101,6 +101,7 @@ jobs:
         run: python scripts/check_sensitive_port_exposure.py
       - name: Validate zero-downtime PostgreSQL SQL migrations
         run: |
+          python -c "import pglast"
           python scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4
           python -m unittest scripts/tests/test_sql_migrations_zero_downtime.py -v
       - name: Validate Compose manifests, shell scripts, and Envoy config
