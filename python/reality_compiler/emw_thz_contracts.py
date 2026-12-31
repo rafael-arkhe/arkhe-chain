@@ -12,7 +12,6 @@ proveniência ou disciplina epistêmica.
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any, Protocol, runtime_checkable
 
+from reality_compiler.canonical_ids import loads_strict_json_object
 from reality_compiler.ir_contracts import (
     DIMENSIONLESS,
     FORBIDDEN_PROMOTION_SOURCES,
@@ -370,11 +370,9 @@ class EmwThzPcmAistArtifact:
         if not isinstance(self.reference_doi, str) or not self.reference_doi.strip():
             raise ValueError("reference_doi não pode ser vazio.")
         try:
-            parsed_meta = json.loads(self.metadata_jcs)
-        except json.JSONDecodeError as exc:
+            parsed_meta = loads_strict_json_object(self.metadata_jcs, context="metadata_jcs")
+        except ValueError as exc:
             raise ValueError(f"metadata_jcs inválido: {exc}") from exc
-        if not isinstance(parsed_meta, dict):
-            raise ValueError("metadata_jcs deve serializar um objeto JSON.")
         canonical_meta = canonicalize_jcs(parsed_meta)
         object.__setattr__(self, "metadata_jcs", canonical_meta)
 
@@ -390,8 +388,7 @@ class EmwThzPcmAistArtifact:
 
     def parsed_metadata(self) -> dict[str, Any]:
         """Retorna cópia deserializada de ``metadata_jcs``."""
-        loaded = json.loads(self.metadata_jcs)
-        return dict(loaded)
+        return loads_strict_json_object(self.metadata_jcs, context="metadata_jcs")
 
 
 @dataclass(frozen=True)
