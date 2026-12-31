@@ -2357,7 +2357,280 @@ def validate_sdlc_presto_phase_mapping(
     mapping_payload: Mapping[str, Any],
 ) -> None:
     """Valida o bloco opcional `sdlc_presto_phase_mapping` em `dora-report.v1` (fail-closed)."""
-    raise NotImplementedError("validate_sdlc_presto_phase_mapping será implementado no Commit 2.")
+    ctx = "sdlc_presto_phase_mapping"
+    mapping = _require_mapping(mapping_payload, ctx)
+    _validate_closed_keys(mapping, _PRESTO_MAPPING_ROOT_KEYS, _PRESTO_MAPPING_ROOT_KEYS, ctx)
+
+    schema_version = _require_non_empty_str(mapping["schema_version"], f"{ctx}.schema_version")
+    if schema_version != PRESTO_MAPPING_SCHEMA_VERSION:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.schema_version inválido: esperado {PRESTO_MAPPING_SCHEMA_VERSION!r}, "
+            f"obtido {schema_version!r}."
+        )
+
+    total_metrics = _require_strict_int(
+        mapping["taxonomy_total_metrics"], f"{ctx}.taxonomy_total_metrics", min_value=1
+    )
+    if total_metrics != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_total_metrics deve ser exatamente {EXPECTED_PRESTO_METRIC_COUNT}, "
+            f"obtido {total_metrics}."
+        )
+
+    phases_count = _require_strict_int(
+        mapping["taxonomy_phases_count"], f"{ctx}.taxonomy_phases_count", min_value=1
+    )
+    if phases_count != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_phases_count deve ser exatamente {EXPECTED_SDLC_PHASE_COUNT}, "
+            f"obtido {phases_count}."
+        )
+
+    registered = mapping["registered_proxy_adapters"]
+    if registered != list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.registered_proxy_adapters deve ser exatamente "
+            f"{list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)}."
+        )
+
+    valid_adapter_names = set(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)
+    active = mapping["active_proxy_adapters"]
+    if (
+        not isinstance(active, list)
+        or not active
+        or not all(isinstance(item, str) and item in valid_adapter_names for item in active)
+        or active != sorted(set(active))
+    ):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.active_proxy_adapters deve ser lista ordenada sem duplicatas de "
+            f"{list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)}."
+        )
+
+    evidence_origin = _require_non_empty_str(mapping["evidence_origin"], f"{ctx}.evidence_origin")
+    if evidence_origin not in _PRESTO_MAPPING_VALID_ORIGINS:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.evidence_origin inválido: {evidence_origin!r}; "
+            f"permitido: {sorted(_PRESTO_MAPPING_VALID_ORIGINS)}."
+        )
+
+    guard_ctx = f"{ctx}.epistemic_guard"
+    guard = _require_mapping(mapping["epistemic_guard"], guard_ctx)
+    _validate_closed_keys(
+        guard, _PRESTO_EPISTEMIC_GUARD_KEYS, _PRESTO_EPISTEMIC_GUARD_KEYS, guard_ctx
+    )
+
+    anti_overclaim = _require_bool(
+        guard["anti_overclaim_enforced"], f"{guard_ctx}.anti_overclaim_enforced"
+    )
+    if not anti_overclaim:
+        raise PrestoSchemaValidationError(f"{guard_ctx}.anti_overclaim_enforced deve ser True.")
+
+    uptime_supported = _require_bool(
+        guard["production_uptime_supported"], f"{guard_ctx}.production_uptime_supported"
+    )
+    claim_status = _require_non_empty_str(
+        guard["production_uptime_claim_status"], f"{guard_ctx}.production_uptime_claim_status"
+    )
+    if claim_status not in _PRESTO_MAPPING_CLAIM_STATUSES:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.production_uptime_claim_status inválido: {claim_status!r}."
+        )
+
+    if guard["scope_boundary"] != PRESTO_SCOPE_BOUNDARY_PROXY_ONLY:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.scope_boundary deve ser {PRESTO_SCOPE_BOUNDARY_PROXY_ONLY!r}."
+        )
+    if guard["reality_compiler_invariants"] != list(REALITY_COMPILER_INVARIANTS):
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.reality_compiler_invariants deve ser {list(REALITY_COMPILER_INVARIANTS)}."
+        )
+    expected_forbidden_origins = sorted(_PRESTO_MAPPING_NON_PRODUCTION_ORIGINS)
+    if guard["forbids_origins_for_production_uptime"] != expected_forbidden_origins:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.forbids_origins_for_production_uptime deve ser "
+            f"{expected_forbidden_origins}."
+        )
+
+    # Trava epistêmica fail-closed anti-overclaim (RC-I01 / RC-I15)
+    has_proxy_adapter = len(active) > 0
+    if evidence_origin == "production_telemetry" and has_proxy_adapter:
+        raise PrestoClaimBoundaryError(
+            "FAIL_CLOSED: lavagem epistêmica bloqueada (RC-I01/RC-I15) — origem "
+            f"'production_telemetry' não pode coexistir com adaptadores proxy {active}."
+        )
+    if evidence_origin in _PRESTO_MAPPING_NON_PRODUCTION_ORIGINS or has_proxy_adapter:
+        if uptime_supported:
+            raise PrestoClaimBoundaryError(
+                "FAIL_CLOSED: overclaim epistêmico bloqueado (RC-I01/RC-I15) — telemetria de "
+                f"origem {evidence_origin!r} com adaptadores proxy {active} não sustenta "
+                "production_uptime_supported=True."
+            )
+        if claim_status == "production_uptime_claimed":
+            raise PrestoClaimBoundaryError(
+                "FAIL_CLOSED: overclaim epistêmico bloqueado (RC-I01/RC-I15) — telemetria de "
+                f"origem {evidence_origin!r} com adaptadores proxy {active} não pode declarar "
+                "production_uptime_claim_status='production_uptime_claimed'."
+            )
+
+    phases = mapping["phases"]
+    if not isinstance(phases, list) or len(phases) != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve ser lista com exatamente {EXPECTED_SDLC_PHASE_COUNT} fases SDLC."
+        )
+
+    expected_metrics_by_phase: dict[str, list[str]] = {
+        phase.value: [] for phase in CANONICAL_SDLC_PHASES
+    }
+    for dora_metric, phase in DORA_TO_PRESTO_PHASE_MAP.items():
+        expected_metrics_by_phase[phase.value].append(dora_metric)
+
+    observed_phase_names: list[str] = []
+    observed_metric_sum = 0
+    for idx, raw_phase in enumerate(phases):
+        p_ctx = f"{ctx}.phases[{idx}]"
+        entry = _require_mapping(raw_phase, p_ctx)
+        _validate_closed_keys(entry, _PRESTO_PHASE_ENTRY_KEYS, _PRESTO_PHASE_ENTRY_KEYS, p_ctx)
+
+        phase_name = _require_non_empty_str(entry["phase"], f"{p_ctx}.phase")
+        if phase_name not in expected_metrics_by_phase:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.phase desconhecida na taxonomia canônica PRESTO: {phase_name!r}."
+            )
+        observed_phase_names.append(phase_name)
+        phase_enum = SdlcPhase(phase_name)
+
+        metric_count = _require_strict_int(
+            entry["catalog_metric_count"], f"{p_ctx}.catalog_metric_count", min_value=1
+        )
+        expected_count = PRESTO_PHASE_METRIC_COUNTS[phase_enum]
+        if metric_count != expected_count:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.catalog_metric_count inválido para {phase_name!r}: "
+                f"esperado {expected_count}, obtido {metric_count}."
+            )
+        observed_metric_sum += metric_count
+
+        mapped_metrics = entry["mapped_dora_metrics"]
+        expected_mapped = expected_metrics_by_phase[phase_name]
+        if not isinstance(mapped_metrics, list) or sorted(mapped_metrics) != sorted(
+            expected_mapped
+        ):
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.mapped_dora_metrics inválido para {phase_name!r}: "
+                f"esperado {expected_mapped}, obtido {mapped_metrics!r}."
+            )
+
+        expected_status = "proxy_mapped" if expected_mapped else "unmapped_in_dora"
+        if entry["coverage_status"] != expected_status:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.coverage_status inválido para {phase_name!r}: "
+                f"esperado {expected_status!r}, obtido {entry['coverage_status']!r}."
+            )
+
+        adapter = entry["proxy_adapter"]
+        if expected_mapped:
+            if not isinstance(adapter, str) or adapter not in active:
+                raise PrestoSchemaValidationError(
+                    f"{p_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+                )
+        elif adapter is not None:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.proxy_adapter deve ser None para fase sem métrica DORA mapeada."
+            )
+
+        phase_uptime_allowed = _require_bool(
+            entry["production_uptime_claim_allowed"], f"{p_ctx}.production_uptime_claim_allowed"
+        )
+        if phase_uptime_allowed:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {p_ctx}.production_uptime_claim_allowed não pode ser True "
+                "(trava anti-overclaim PRESTO)."
+            )
+
+    expected_order = [phase.value for phase in CANONICAL_SDLC_PHASES]
+    if observed_phase_names != expected_order:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve seguir exatamente a ordem canônica {expected_order}; "
+            f"obtido {observed_phase_names}."
+        )
+    if observed_metric_sum != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases soma {observed_metric_sum} métricas; "
+            f"esperado {EXPECTED_PRESTO_METRIC_COUNT}."
+        )
+
+    bindings = mapping["dora_metric_bindings"]
+    if not isinstance(bindings, list) or len(bindings) != len(DORA_TO_PRESTO_PHASE_MAP):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.dora_metric_bindings deve conter exatamente "
+            f"{len(DORA_TO_PRESTO_PHASE_MAP)} vínculos DORA."
+        )
+
+    seen_metrics: list[str] = []
+    for idx, raw_binding in enumerate(bindings):
+        b_ctx = f"{ctx}.dora_metric_bindings[{idx}]"
+        binding = _require_mapping(raw_binding, b_ctx)
+        _validate_closed_keys(
+            binding, _PRESTO_METRIC_BINDING_KEYS, _PRESTO_METRIC_BINDING_KEYS, b_ctx
+        )
+
+        metric_name = _require_non_empty_str(binding["dora_metric"], f"{b_ctx}.dora_metric")
+        if metric_name not in DORA_TO_PRESTO_PHASE_MAP:
+            raise PrestoSchemaValidationError(f"{b_ctx}.dora_metric inválido: {metric_name!r}.")
+        seen_metrics.append(metric_name)
+
+        expected_phase = DORA_TO_PRESTO_PHASE_MAP[metric_name].value
+        if binding["presto_phase"] != expected_phase:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.presto_phase inválido para {metric_name!r}: "
+                f"esperado {expected_phase!r}, obtido {binding['presto_phase']!r}."
+            )
+
+        b_adapter = binding["proxy_adapter"]
+        if not isinstance(b_adapter, str) or b_adapter not in active:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+            )
+
+        if binding["evidence_origin"] != evidence_origin:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.evidence_origin deve coincidir com {ctx}.evidence_origin."
+            )
+
+        is_proxy = _require_bool(binding["is_proxy"], f"{b_ctx}.is_proxy")
+        if not is_proxy:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.is_proxy deve ser True para adaptadores proxy PRESTO."
+            )
+
+        allows_uptime = _require_bool(
+            binding["allows_production_uptime_claim"], f"{b_ctx}.allows_production_uptime_claim"
+        )
+        if allows_uptime:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {b_ctx}.allows_production_uptime_claim não pode ser True "
+                "(trava anti-overclaim PRESTO)."
+            )
+
+        _require_strict_int(
+            binding["repositories_observed"], f"{b_ctx}.repositories_observed", min_value=0
+        )
+
+        wins_obs = binding["windows_observed"]
+        if (
+            not isinstance(wins_obs, list)
+            or not wins_obs
+            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.match(w) for w in wins_obs)
+        ):
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.windows_observed deve ser lista não vazia de janelas no formato '<N>d'."
+            )
+
+    if sorted(seen_metrics) != sorted(DORA_TO_PRESTO_PHASE_MAP.keys()):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.dora_metric_bindings deve cobrir exatamente "
+            f"{sorted(DORA_TO_PRESTO_PHASE_MAP.keys())} sem duplicatas."
+        )
 
 
 def project_dora_v1_report_readonly(
@@ -2365,7 +2638,13 @@ def project_dora_v1_report_readonly(
 ) -> DoraV1BridgeProjection:
     """Ponte somente leitura de `dora-report.v1` para métricas do catálogo PRESTO."""
     root = _require_mapping(report_payload, "dora-report.v1")
-    _validate_closed_keys(root, _DORA_REPORT_ROOT_KEYS, _DORA_REPORT_ROOT_KEYS, "dora-report.v1")
+    _validate_closed_keys(
+        root, _DORA_REPORT_ROOT_KEYS, _DORA_REPORT_ALLOWED_ROOT_KEYS, "dora-report.v1"
+    )
+
+    has_presto_mapping = "sdlc_presto_phase_mapping" in root
+    if has_presto_mapping:
+        validate_sdlc_presto_phase_mapping(root["sdlc_presto_phase_mapping"])
 
     schema_version = _require_non_empty_str(root["schema_version"], "schema_version")
     if schema_version != DORA_REPORT_SCHEMA_VERSION:
@@ -2463,6 +2742,7 @@ def project_dora_v1_report_readonly(
         repositories_count=len(repositories),
         projected_metrics=tuple(projected),
         source_digest_sha256=_compute_digest_fail_closed(root, "dora-report.v1"),
+        presto_phase_mapping_validated=has_presto_mapping,
     )
 
 
