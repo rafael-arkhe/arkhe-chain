@@ -1325,6 +1325,144 @@ jobs:
               f"módulos obrigatórios verificados: {executed_by_module}"
           )
           PY
+      - name: Setup Rust toolchain for Python↔Rust quantum envelope parity
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+      - name: Cache Cargo dependencies (quantum envelope parity)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Validate Python↔Rust quantum envelope byte-for-byte parity E2E
+        run: |
+          set -euo pipefail
+          cargo test --locked -p arkhe-verify-core --test quantum_envelope_parity
+          cargo test --locked -p arkhe-verify-cli cli_verify_quantum_envelope
+          cargo build --locked -p arkhe-verify-cli
+          uv run --frozen --no-sync python - <<'PY'
+          import json
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          import qiskit
+          from qiskit_aer import AerSimulator
+          from qiskit_aer.noise import NoiseModel, depolarizing_error
+          from arkhe_rf.qpe_estimator import run_qpe
+          from arkhe_rf.quantum_envelope import (
+              AerSimulatorAdapter,
+              StatevectorSamplerAdapter,
+          )
+          from arkhe_rf.quantum_pipeline import VQClassifier
+          from arkhe_quantum_validator import (
+              NumpyStatevectorOracle,
+              QuantumResilienceValidatorV3,
+              build_513_encoder,
+              build_513_execution_envelope,
+              estimate_s2_with_envelope,
+              run_emulator_s2_validation,
+              run_grover,
+              run_qaoa_maxcut_benchmark,
+              run_vqe_benchmark,
+          )
+
+          TS = "2026-12-30T12:00:00Z"
+          qc = qiskit.QuantumCircuit(1, 1)
+          qc.h(0)
+          qc.measure(0, 0)
+
+          nm = NoiseModel()
+          nm.add_all_qubit_quantum_error(depolarizing_error(0.02, 1), ["h"])
+
+          qc513 = build_513_encoder()
+          _, sv_env = StatevectorSamplerAdapter().run(qc, shots=128, seed=7, signed_at=TS)
+          _, noisy_env = AerSimulatorAdapter(
+              noise_model=nm, calibration_timestamp=TS
+          ).run(qc, shots=128, seed=7, signed_at=TS)
+          _, s2_env = estimate_s2_with_envelope(
+              qc513, [0, 1], 16, AerSimulator(seed_simulator=42), seed=42, signed_at=TS
+          )
+          _, emu_ideal_env = run_emulator_s2_validation(
+              n1=16, n2=32, n3=48, n4=64, p_depol=0.0, n_boot=4, seed=42, signed_at=TS
+          )
+          _, emu_noisy_env = run_emulator_s2_validation(
+              n1=16, n2=32, n3=48, n4=64, p_depol=0.0065, n_boot=4, seed=42,
+              calibration_timestamp=TS, signed_at=TS,
+          )
+          qrng = NumpyStatevectorOracle().run_qrng_benchmark(
+              num_qubits=2, shots=128, seed=42, signed_at=TS
+          )
+
+          envelopes = {
+              "quantum_envelope_ideal": sv_env,
+              "quantum_envelope_noisy": noisy_env,
+              "qpe_estimator": run_qpe(0.25, n_est=4, shots=256, seed=0)["quantum_execution_envelope"],
+              "quantum_pipeline": VQClassifier(n_qubits=2, reps=1, seed=3).report()["quantum_execution_envelope"],
+              "validator_v3": QuantumResilienceValidatorV3(use_ancilla=True).validate(
+                  target="1010", shots=256, iters=3, seed=42, signed_at=TS
+              )["quantum_execution_envelope"],
+              "grover_corrected": run_grover(
+                  n=4, marked="1010", iters=3, shots=256, seed=42, signed_at=TS
+              )["quantum_execution_envelope"],
+              "statevector_oracle": qrng.provenance.to_dict(),
+              "circuit_513_encoding": build_513_execution_envelope(
+                  qc513, logical_bit=0, seed=42, signed_at=TS
+              ).to_dict(),
+              "estimator_s2_brydges_elben": s2_env.to_dict(),
+              "emulator_s2_ideal": emu_ideal_env.to_dict(),
+              "emulator_s2_noisy": emu_noisy_env.to_dict(),
+              "variational_vqe": dict(
+                  run_vqe_benchmark(seed=42, max_iterations=20, signed_at=TS).quantum_execution_envelope
+              ),
+              "variational_qaoa": dict(
+                  run_qaoa_maxcut_benchmark(p_layers=1, seed=42, max_iterations=20, signed_at=TS).quantum_execution_envelope
+              ),
+          }
+
+          cli_bin = Path("target/debug/arkhe-verify")
+          assert cli_bin.is_file(), f"Binário CLI não encontrado em {cli_bin}"
+
+          with tempfile.TemporaryDirectory(prefix="arkhe-qenv-parity-") as tmpdir:
+              tmp = Path(tmpdir)
+              for name, env in envelopes.items():
+                  path = tmp / f"{name}.json"
+                  path.write_text(json.dumps(env), encoding="utf-8")
+                  proc = subprocess.run(
+                      [str(cli_bin), "verify-quantum-envelope", str(path)],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  verdict = json.loads(proc.stdout)
+                  assert verdict["status"] == "verified", f"Veredicto inválido para {name}: {verdict}"
+                  assert verdict["authority_eligible"] is False
+                  assert verdict["payload_sha256"] == env["provenance_signature"]["payload_sha256"], (
+                      f"Paridade SHA-256 quebrada para {name}"
+                  )
+
+              # Casos negativos fail-closed no binário Rust
+              bad_auth = dict(envelopes["quantum_envelope_ideal"])
+              bad_auth["authority_eligible"] = True
+              bad_auth_path = tmp / "bad_authority_eligible.json"
+              bad_auth_path.write_text(json.dumps(bad_auth), encoding="utf-8")
+              proc = subprocess.run(
+                  [str(cli_bin), "verify-quantum-envelope", str(bad_auth_path)],
+                  capture_output=True,
+                  text=True,
+              )
+              assert proc.returncode != 0, "FAIL_CLOSED: authority_eligible=true deveria falhar"
+
+              bad_noisy = dict(envelopes["quantum_envelope_noisy"])
+              bad_noisy["calibration_timestamp"] = None
+              bad_noisy_path = tmp / "bad_noisy_missing_cal.json"
+              bad_noisy_path.write_text(json.dumps(bad_noisy), encoding="utf-8")
+              proc = subprocess.run(
+                  [str(cli_bin), "verify-quantum-envelope", str(bad_noisy_path)],
+                  capture_output=True,
+                  text=True,
+              )
+              assert proc.returncode != 0, "FAIL_CLOSED: local_aer_noisy sem calibration_timestamp deveria falhar"
+
+          print(f"OK: {len(envelopes)} envelopes Python reais validados byte-a-byte pelo binário Rust arkhe-verify")
+          PY
 
   openapi-contracts:
     name: OpenAPI 3.1 Breaking-Change Compatibility Gate
