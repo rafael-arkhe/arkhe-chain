@@ -24,6 +24,7 @@ fn make_job(
         payload: json!({ "op": op_byte }),
         closed_mandate,
         authenticated_nonce,
+        agi_protocol_envelope: None,
     }
 }
 

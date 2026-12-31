@@ -2727,6 +2727,7 @@ impl AsyncCapabilityExecutor for FencedBrokerDispatchExecutor {
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await.map_err(|e| {
             format!("FAIL_CLOSED: falha ao enfileirar intenção no broker isolado: {e}")
@@ -2869,6 +2870,7 @@ impl<
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await?;
         serde_json::to_vec(&json!({

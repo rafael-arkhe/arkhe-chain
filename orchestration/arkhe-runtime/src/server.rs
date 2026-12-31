@@ -2006,6 +2006,7 @@ async fn commit_proposed_work_inner(
                 admission_digest,
                 closed_mandate,
                 authenticated_nonce,
+                agi_protocol_envelope: None,
             };
             let enqueued = queue.enqueue(&job).await.map_err(|err| {
                 if err.contains("already consumed")

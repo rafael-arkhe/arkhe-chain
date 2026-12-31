@@ -241,6 +241,7 @@ fn build_fixture(
         payload: json!({"target": "prod-api", "artifact": "release-1"}),
         closed_mandate: None,
         authenticated_nonce: None,
+        agi_protocol_envelope: None,
     };
     (req, Arc::new(MemoryEvidence { records }))
 }
