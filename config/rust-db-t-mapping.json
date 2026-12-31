@@ -133,14 +133,15 @@
         "DB-ASI-I07"
       ],
       "threat_id": "TM-DB-06",
-      "description": "Validação JCS estrita em verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs rejeita fail-closed valores não finitos (NaN, Infinity, +Infinity, -Infinity, overflow 1e309 com ERR_B22_P06_NON_FINITE) e colisão de chaves pós-normalização Unicode NFC (ERR_B22_P03_DUPLICATE_KEY) sem emitir JCS nem SHA-256.",
+      "description": "Validação JCS estrita (RFC 8785 / B22) em verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs rejeitando fail-closed valores não finitos (NaN, Infinity, +Infinity, -Infinity, overflow 1e309 com ERR_B22_P06_NON_FINITE) e colisão de chaves pós-normalização Unicode NFC (escaped e UTF-8 literal com ERR_B22_P03_DUPLICATE_KEY) pré-commit sem emitir JCS nem SHA-256.",
       "cargo_test": {
         "package": "arkhe-verify-core",
         "test_kind": "lib",
         "test_target": null,
         "source_file": "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
         "test_functions": [
-          "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision"
+          "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+          "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -215,14 +216,15 @@
         "DB-ASI-I10"
       ],
       "threat_id": "TM-DB-10",
-      "description": "Falso positivo determinístico em ChecksummedBloomFilter compacto saturado dispara consulta ao storage autoritativo do outbox e retorna FilterLookupOutcome::FalsePositiveCleared com zero leitura fantasma.",
+      "description": "Saturação determinística do ChecksummedBloomFilter (filtro compacto e actor real do outbox) para chave ausente dispara consulta ao storage autoritativo e retorna FilterLookupOutcome::FalsePositiveCleared e get_entry == None com zero leitura fantasma.",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "outbox_bloom_filter_false_positive_clears_against_authoritative_storage"
+          "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+          "outbox_actor_bloom_false_positive_clears_via_authoritative_store"
         ],
         "requires_ignored": false,
         "external_dependencies": []

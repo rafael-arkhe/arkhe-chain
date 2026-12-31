@@ -258,7 +258,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(by_id["DB-T09"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T09"]["tests"]],
-            ["aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision"],
+            [
+                "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+                "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
+            ],
         )
         self.assertEqual(
             by_id["DB-T09"]["tests"][0]["command"],
@@ -270,6 +273,20 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "arkhe-verify-core",
                 "--lib",
                 "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T09"]["tests"][1]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-verify-core",
+                "--lib",
+                "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
                 "--",
                 "--exact",
             ],
@@ -312,7 +329,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(by_id["DB-T14"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T14"]["tests"]],
-            ["outbox_bloom_filter_false_positive_clears_against_authoritative_storage"],
+            [
+                "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+                "outbox_actor_bloom_false_positive_clears_via_authoritative_store",
+            ],
         )
         self.assertEqual(
             by_id["DB-T14"]["tests"][0]["command"],
@@ -327,6 +347,21 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "--",
                 "--exact",
                 "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T14"]["tests"][1]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-runtime",
+                "--test",
+                "exec_dispatch_outbox_reconciliation",
+                "--",
+                "--exact",
+                "outbox_actor_bloom_false_positive_clears_via_authoritative_store",
             ],
         )
         self.assertEqual(by_id["DB-T14b"]["test_kind"], "integration")
@@ -668,6 +703,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T09",),
             ),
             (
+                "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
+                "rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
+                ("DB-T09",),
+            ),
+            (
                 "apps/arkhe-custody/tests/postgres_rls_isolation.rs",
                 "custody_pg_store_enforces_force_rls_and_least_privilege_tenant_isolation",
                 ("DB-T11",),
@@ -680,6 +720,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+                ("DB-T14",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_actor_bloom_false_positive_clears_via_authoritative_store",
                 ("DB-T14",),
             ),
             (
@@ -807,9 +852,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_default["not_run_protocols"], 11)
             self.assertEqual(summary_default["mapped_coverage"], round(21 / 32, 6))
             self.assertEqual(summary_default["failure_injection_coverage"], round(21 / 32, 6))
-            self.assertEqual(len(cmds_default), 28)
+            self.assertEqual(len(cmds_default), 30)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 7)
+            self.assertEqual(len(lib_cmds), 8)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn(cmd[4], {"arkhe-wormgraph", "arkhe-runtime", "arkhe-verify-core"})
@@ -1249,7 +1294,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                     ),
                 )
 
-            # Caso 2b: desalinhamento semântico nos protocolos recém-mapeados (DB-T04, DB-T11, DB-T17, DB-T18, DB-T20, DB-T23, DB-T28, DB-T29, DB-T31)
+            # Caso 2b: desalinhamento semântico nos protocolos recém-mapeados (DB-T04, DB-T09, DB-T11, DB-T14, DB-T17, DB-T18, DB-T20, DB-T23, DB-T28, DB-T29, DB-T31)
             for proto_id, field, bad_value in (
                 ("DB-T04", "invariant_ids", ["DB-ASI-I01"]),
                 ("DB-T09", "invariant_ids", ["DB-ASI-I06"]),
@@ -1257,7 +1302,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T11", "invariant_ids", ["DB-ASI-I06"]),
                 ("DB-T11", "threat_id", "TM-DB-01"),
                 ("DB-T14", "invariant_ids", ["DB-ASI-I14"]),
-                ("DB-T14", "threat_id", "TM-DB-01"),
+                ("DB-T14", "threat_id", "TM-DB-11"),
                 ("DB-T17", "invariant_ids", ["DB-ASI-I01"]),
                 ("DB-T17", "threat_id", "TM-DB-01"),
                 ("DB-T18", "invariant_ids", ["DB-ASI-I09"]),
