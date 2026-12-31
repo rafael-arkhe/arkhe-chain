@@ -2378,12 +2378,296 @@ def validate_report_epistemic_claims(
     return tuple(assessments)
 
 
+def _validate_and_translate_arkhe_presto_mapping(
+    raw_mapping: Any,
+) -> TranslatedPrestoPhaseMapping:
+    """Valida e traduz `sdlc_presto_phase_mapping` (`arkhe`) para `SdlcPhase` canônico."""
+    ctx = "dora-report.v1.sdlc_presto_phase_mapping"
+    mapping = _require_mapping(raw_mapping, ctx)
+    _validate_closed_keys(
+        mapping,
+        _ARKHE_PRESTO_MAPPING_ROOT_KEYS,
+        _ARKHE_PRESTO_MAPPING_ROOT_KEYS,
+        ctx,
+    )
+
+    schema_version = _require_non_empty_str(mapping["schema_version"], f"{ctx}.schema_version")
+    if schema_version != PRESTO_MAPPING_SCHEMA_VERSION:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.schema_version inválido: esperado {PRESTO_MAPPING_SCHEMA_VERSION!r}, "
+            f"obtido {schema_version!r}."
+        )
+
+    total_metrics = _require_strict_int(
+        mapping["taxonomy_total_metrics"], f"{ctx}.taxonomy_total_metrics", min_value=1
+    )
+    if total_metrics != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_total_metrics deve ser exatamente {EXPECTED_PRESTO_METRIC_COUNT}; "
+            f"recebido {total_metrics}."
+        )
+
+    phases_count = _require_strict_int(
+        mapping["taxonomy_phases_count"], f"{ctx}.taxonomy_phases_count", min_value=1
+    )
+    if phases_count != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_phases_count deve ser exatamente {EXPECTED_SDLC_PHASE_COUNT}; "
+            f"recebido {phases_count}."
+        )
+
+    registered = mapping["registered_proxy_adapters"]
+    if not isinstance(registered, list) or registered != list(_ARKHE_CANONICAL_PROXY_ADAPTERS):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.registered_proxy_adapters deve corresponder exatamente a "
+            f"{list(_ARKHE_CANONICAL_PROXY_ADAPTERS)}."
+        )
+
+    valid_adapters = set(_ARKHE_CANONICAL_PROXY_ADAPTERS)
+    active = mapping["active_proxy_adapters"]
+    if (
+        not isinstance(active, list)
+        or not active
+        or not all(isinstance(a, str) and a in valid_adapters for a in active)
+        or active != sorted(set(active))
+    ):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.active_proxy_adapters deve ser lista ordenada sem duplicatas de "
+            f"{list(_ARKHE_CANONICAL_PROXY_ADAPTERS)}."
+        )
+    active_adapters = tuple(active)
+
+    evidence_origin = _require_non_empty_str(mapping["evidence_origin"], f"{ctx}.evidence_origin")
+    if evidence_origin not in _ARKHE_VALID_EVIDENCE_ORIGINS:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.evidence_origin inválido: {evidence_origin!r}; "
+            f"permitido: {sorted(_ARKHE_VALID_EVIDENCE_ORIGINS)}."
+        )
+
+    # Validação da trava epistêmica anti-overclaim (RC-I01 / RC-I15)
+    guard_ctx = f"{ctx}.epistemic_guard"
+    guard = _require_mapping(mapping["epistemic_guard"], guard_ctx)
+    _validate_closed_keys(guard, _ARKHE_PRESTO_GUARD_KEYS, _ARKHE_PRESTO_GUARD_KEYS, guard_ctx)
+
+    anti_overclaim = _require_bool(
+        guard["anti_overclaim_enforced"], f"{guard_ctx}.anti_overclaim_enforced"
+    )
+    if not anti_overclaim:
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: {guard_ctx}.anti_overclaim_enforced deve ser True."
+        )
+
+    uptime_supported = _require_bool(
+        guard["production_uptime_supported"], f"{guard_ctx}.production_uptime_supported"
+    )
+    claim_status = _require_non_empty_str(
+        guard["production_uptime_claim_status"], f"{guard_ctx}.production_uptime_claim_status"
+    )
+    if claim_status not in _ARKHE_VALID_UPTIME_CLAIM_STATUSES:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.production_uptime_claim_status inválido: {claim_status!r}."
+        )
+    if guard["scope_boundary"] != "ci_delivery_proxy_only":
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.scope_boundary deve ser 'ci_delivery_proxy_only'."
+        )
+    if guard["reality_compiler_invariants"] != ["RC-I01", "RC-I15"]:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.reality_compiler_invariants deve ser ['RC-I01', 'RC-I15']."
+        )
+    if guard["forbids_origins_for_production_uptime"] != list(_ARKHE_FORBIDDEN_PRODUCTION_ORIGINS):
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.forbids_origins_for_production_uptime deve ser "
+            f"{list(_ARKHE_FORBIDDEN_PRODUCTION_ORIGINS)}."
+        )
+
+    if evidence_origin == "production_telemetry" and active_adapters:
+        raise PrestoClaimBoundaryError(
+            "FAIL_CLOSED: lavagem epistêmica bloqueada em sdlc_presto_phase_mapping — "
+            f"evidence_origin='production_telemetry' com adaptadores proxy {list(active_adapters)}."
+        )
+    if uptime_supported or claim_status == "production_uptime_claimed":
+        raise PrestoClaimBoundaryError(
+            "FAIL_CLOSED: overclaim epistêmico bloqueado em sdlc_presto_phase_mapping — "
+            "telemetria proxy/fixture/sintética não sustenta uptime em produção."
+        )
+
+    # Validação e tradução das 8 fases SDLC (`PrestoSdlcPhase` -> `SdlcPhase`)
+    raw_phases = mapping["phases"]
+    if not isinstance(raw_phases, list) or len(raw_phases) != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve ser uma lista com exatamente {EXPECTED_SDLC_PHASE_COUNT} fases."
+        )
+
+    translated_phases: list[TranslatedPrestoPhaseEntry] = []
+    seen_arkhe_phases: set[str] = set()
+    observed_metric_sum = 0
+    for idx, raw_entry in enumerate(raw_phases):
+        p_ctx = f"{ctx}.phases[{idx}]"
+        entry = _require_mapping(raw_entry, p_ctx)
+        _validate_closed_keys(
+            entry, _ARKHE_PRESTO_PHASE_ENTRY_KEYS, _ARKHE_PRESTO_PHASE_ENTRY_KEYS, p_ctx
+        )
+        arkhe_phase = _require_non_empty_str(entry["phase"], f"{p_ctx}.phase")
+        rc_phase = translate_arkhe_phase_to_rc(arkhe_phase)
+        if arkhe_phase in seen_arkhe_phases:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.phase duplicada em sdlc_presto_phase_mapping: {arkhe_phase!r}."
+            )
+        seen_arkhe_phases.add(arkhe_phase)
+
+        metric_count = _require_strict_int(
+            entry["catalog_metric_count"], f"{p_ctx}.catalog_metric_count", min_value=1
+        )
+        observed_metric_sum += metric_count
+
+        mapped_raw = entry["mapped_dora_metrics"]
+        if not isinstance(mapped_raw, list) or not all(
+            isinstance(m, str) and m in DORA_TO_PRESTO_METRIC_ID for m in mapped_raw
+        ):
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.mapped_dora_metrics deve ser lista de métricas DORA válidas."
+            )
+
+        expected_cov = "proxy_mapped" if mapped_raw else "unmapped_in_dora"
+        coverage_status = _require_non_empty_str(
+            entry["coverage_status"], f"{p_ctx}.coverage_status"
+        )
+        if coverage_status != expected_cov:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.coverage_status inválido para {arkhe_phase!r}: "
+                f"esperado {expected_cov!r}, obtido {coverage_status!r}."
+            )
+
+        proxy_adapter = entry["proxy_adapter"]
+        if mapped_raw:
+            if not isinstance(proxy_adapter, str) or proxy_adapter not in active_adapters:
+                raise PrestoSchemaValidationError(
+                    f"{p_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+                )
+        elif proxy_adapter is not None:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.proxy_adapter deve ser None para fase não mapeada."
+            )
+
+        phase_uptime_allowed = _require_bool(
+            entry["production_uptime_claim_allowed"], f"{p_ctx}.production_uptime_claim_allowed"
+        )
+        if phase_uptime_allowed:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {p_ctx}.production_uptime_claim_allowed não pode ser True."
+            )
+
+        translated_phases.append(
+            TranslatedPrestoPhaseEntry(
+                arkhe_phase=arkhe_phase,
+                rc_phase=rc_phase,
+                catalog_metric_count=metric_count,
+                mapped_dora_metrics=tuple(mapped_raw),
+                coverage_status=coverage_status,
+                proxy_adapter=proxy_adapter,
+                production_uptime_claim_allowed=phase_uptime_allowed,
+            )
+        )
+
+    if seen_arkhe_phases != set(ARKHE_TO_RC_PHASE_ALIAS.keys()):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve cobrir exatamente {sorted(ARKHE_TO_RC_PHASE_ALIAS.keys())}."
+        )
+    if observed_metric_sum != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases soma {observed_metric_sum} métricas; "
+            f"esperado {EXPECTED_PRESTO_METRIC_COUNT}."
+        )
+
+    # Validação e tradução dos 4 vínculos DORA -> fase PRESTO
+    raw_bindings = mapping["dora_metric_bindings"]
+    if not isinstance(raw_bindings, list) or len(raw_bindings) != len(DORA_TO_PRESTO_METRIC_ID):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.dora_metric_bindings deve conter exatamente "
+            f"{len(DORA_TO_PRESTO_METRIC_ID)} vínculos DORA."
+        )
+
+    dora_metric_rc_phases: dict[str, SdlcPhase] = {}
+    for idx, raw_binding in enumerate(raw_bindings):
+        b_ctx = f"{ctx}.dora_metric_bindings[{idx}]"
+        binding = _require_mapping(raw_binding, b_ctx)
+        _validate_closed_keys(
+            binding, _ARKHE_PRESTO_BINDING_KEYS, _ARKHE_PRESTO_BINDING_KEYS, b_ctx
+        )
+        dora_metric = _require_non_empty_str(binding["dora_metric"], f"{b_ctx}.dora_metric")
+        if dora_metric not in DORA_TO_PRESTO_METRIC_ID or dora_metric in dora_metric_rc_phases:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.dora_metric inválido ou duplicado: {dora_metric!r}."
+            )
+
+        arkhe_binding_phase = _require_non_empty_str(
+            binding["presto_phase"], f"{b_ctx}.presto_phase"
+        )
+        dora_metric_rc_phases[dora_metric] = translate_arkhe_phase_to_rc(arkhe_binding_phase)
+
+        b_adapter = _require_non_empty_str(binding["proxy_adapter"], f"{b_ctx}.proxy_adapter")
+        if b_adapter not in active_adapters:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+            )
+
+        b_origin = _require_non_empty_str(binding["evidence_origin"], f"{b_ctx}.evidence_origin")
+        if b_origin != evidence_origin:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.evidence_origin deve coincidir com {ctx}.evidence_origin."
+            )
+
+        is_proxy = _require_bool(binding["is_proxy"], f"{b_ctx}.is_proxy")
+        if not is_proxy:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {b_ctx}.is_proxy deve ser True para adaptadores proxy PRESTO."
+            )
+
+        allows_uptime = _require_bool(
+            binding["allows_production_uptime_claim"],
+            f"{b_ctx}.allows_production_uptime_claim",
+        )
+        if allows_uptime:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {b_ctx}.allows_production_uptime_claim não pode ser True."
+            )
+
+        _require_strict_int(
+            binding["repositories_observed"], f"{b_ctx}.repositories_observed", min_value=0
+        )
+        wins_obs = binding["windows_observed"]
+        if (
+            not isinstance(wins_obs, list)
+            or not wins_obs
+            or not all(isinstance(w, str) and bool(w.strip()) for w in wins_obs)
+        ):
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.windows_observed deve ser lista não vazia de janelas."
+            )
+
+    return TranslatedPrestoPhaseMapping(
+        schema_version=schema_version,
+        taxonomy_total_metrics=total_metrics,
+        taxonomy_phases_count=phases_count,
+        evidence_origin=evidence_origin,
+        active_proxy_adapters=active_adapters,
+        phases=tuple(translated_phases),
+        dora_metric_rc_phases=MappingProxyType(dora_metric_rc_phases),
+    )
+
+
 def project_dora_v1_report_readonly(
     report_payload: Mapping[str, Any],
 ) -> DoraV1BridgeProjection:
     """Ponte somente leitura de `dora-report.v1` para métricas do catálogo PRESTO."""
     root = _require_mapping(report_payload, "dora-report.v1")
-    _validate_closed_keys(root, _DORA_REPORT_ROOT_KEYS, _DORA_REPORT_ROOT_KEYS, "dora-report.v1")
+    _validate_closed_keys(
+        root,
+        _DORA_REPORT_ROOT_KEYS,
+        _DORA_REPORT_ROOT_ALLOWED_KEYS,
+        "dora-report.v1",
+    )
 
     schema_version = _require_non_empty_str(root["schema_version"], "schema_version")
     if schema_version != DORA_REPORT_SCHEMA_VERSION:
@@ -2410,6 +2694,12 @@ def project_dora_v1_report_readonly(
     if not isinstance(repositories, list):
         raise PrestoSchemaValidationError("Campo 'repositories' deve ser uma lista.")
     _require_mapping(root["summary"], "dora-report.v1.summary")
+
+    translated_mapping: TranslatedPrestoPhaseMapping | None = None
+    if "sdlc_presto_phase_mapping" in root:
+        translated_mapping = _validate_and_translate_arkhe_presto_mapping(
+            root["sdlc_presto_phase_mapping"]
+        )
 
     projected: list[DoraProjectedMetric] = []
     for repo_idx, raw_repo in enumerate(repositories):
@@ -2481,6 +2771,7 @@ def project_dora_v1_report_readonly(
         repositories_count=len(repositories),
         projected_metrics=tuple(projected),
         source_digest_sha256=_compute_digest_fail_closed(root, "dora-report.v1"),
+        translated_presto_mapping=translated_mapping,
     )
 
 
