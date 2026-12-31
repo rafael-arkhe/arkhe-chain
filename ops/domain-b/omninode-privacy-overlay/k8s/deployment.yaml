@@ -44,8 +44,11 @@ spec:
               value: /ip4/127.0.0.1/tcp/9001
             - name: OMNINODE_HEALTH_ADDR
               value: 127.0.0.1:9002
+            # O túnel WireGuard (wg0) é aplicado no nível de rede do Pod
+            # (sidecar wireguard + NetworkPolicy default-deny com egress exclusivo UDP/51820);
+            # o processo omninode opera em modo tor_onion e monitora o sidecar Tor SOCKS5.
             - name: OMNINODE_PRIVACY_MODE
-              value: tor_over_wireguard
+              value: tor_onion
             - name: OMNINODE_TOR_SOCKS_ADDR
               value: 127.0.0.1:9050
             - name: OMNINODE_WG_INTERFACE

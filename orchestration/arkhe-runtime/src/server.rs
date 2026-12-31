@@ -2373,6 +2373,12 @@ pub struct SimpleWorkRequest {
     pub phi_c: Option<f64>,
     #[serde(default)]
     pub declared_effect: Option<String>,
+    #[serde(default)]
+    pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    #[serde(default)]
+    pub adapter_manifest_id: Option<String>,
+    #[serde(default)]
+    pub context_refs: Vec<Digest32>,
 }
 
 /// Traduz um `SimpleWorkRequest` em `ProposedWork` canônico sem pular verificação formal ou contenção.
@@ -2426,7 +2432,7 @@ pub fn build_proposed_work_from_simple(
         target,
         parameters_digest,
         context: Vec::with_capacity(context_cap),
-        context_refs: vec![],
+        context_refs: req.context_refs,
         request_identity: RequestIdentity::new(req_seed.as_bytes()),
         claimed_created_at: now,
     };
@@ -2445,22 +2451,10 @@ pub fn build_proposed_work_from_simple(
         (None, None) => {}
     }
 
-    let telemetry = req.telemetry.or_else(|| {
-        Some(TelemetryInput {
-            cpu_usage: 25.0,
-            network_latency: 10.0,
-            active_connections: 1.0,
-            memory_usage: 30.0,
-            external_goal: Some(prompt.to_string()),
-            scenario_id: None,
-            scenario_metadata: None,
-        })
-    });
-
     Ok(ProposedWork {
         intent,
         worker_record: req.worker_record,
-        telemetry,
+        telemetry: req.telemetry,
         telemetry_attestation: req.telemetry_attestation,
         review_decision: req.review_decision,
         human_review: req.human_review,
@@ -2468,8 +2462,8 @@ pub fn build_proposed_work_from_simple(
         payload: None,
         closed_mandate_hex: None,
         authenticated_nonce_hex: None,
-        tau_epistemic_label: None,
-        adapter_manifest_id: None,
+        tau_epistemic_label: req.tau_epistemic_label,
+        adapter_manifest_id: req.adapter_manifest_id,
     })
 }
 
@@ -6319,5 +6313,198 @@ mod tests {
             canonical_grant_id("operator-sync-warden", "Publish", &expected_scope)
         );
         assert_eq!(captured[0].now_unix, now);
+    }
+
+    #[tokio::test]
+    async fn post_work_simple_rejects_missing_telemetry_and_propagates_tau_and_manifest_to_work_input(
+    ) {
+        let mut state = crate::server::probe_tests::build_test_live_state(None, None);
+        let delegation_key = b"test-simple-work-telemetry-tau-key".to_vec();
+        {
+            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            s.allow_static_dev_token = false;
+            s.delegation_key = Some(delegation_key.clone());
+        }
+        let app = build_router(state);
+        let now = current_unix_secs(Locale::PtBr).unwrap();
+
+        let sign_submit = |jti: &str| {
+            let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+                tenant_id: "mcp-tenant-01".into(),
+                iss: "arkhe-ai-mcp".into(),
+                aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+                scope: format!(
+                    "{} {}",
+                    arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+                    crate::http_auth::SCOPE_EVIDENCE_WRITE
+                ),
+                iat: now - 5,
+                exp: now + 60,
+                jti: jti.into(),
+            };
+            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap()
+        };
+
+        // 1. POST /v1/work/simple sem telemetry e sem worker_record deve falhar fechado
+        //    com 400 MISSING_WORKER_OR_TELEMETRY (jamais sintetizar telemetria hardcoded).
+        let missing_telemetry_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_submit("jti-simple-no-telemetry")),
+                    )
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "executar acao protegida sem telemetria",
+                            "capability": "publish"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_telemetry_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "POST /v1/work/simple sem telemetria real nem worker_record deve falhar fechado com 400"
+        );
+        let missing_body: Value = serde_json::from_slice(
+            &to_bytes(missing_telemetry_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_body["code"], "MISSING_WORKER_OR_TELEMETRY",
+            "sem telemetria real deve retornar MISSING_WORKER_OR_TELEMETRY (não sintetizar TelemetryInput): {missing_body}"
+        );
+
+        // 2. Rótulo τ auto-autorizante `CONFIRMADO` deve falhar fechado em POST /v1/work/simple.
+        let forged_tau_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_submit("jti-simple-forged-tau")),
+                    )
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "tentar auto-autorizacao",
+                            "capability": "publish",
+                            "tau_epistemic_label": "CONFIRMADO"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            forged_tau_resp.status().is_client_error(),
+            "rótulo τ auto-autorizante `CONFIRMADO` deve falhar fechado em POST /v1/work/simple, status={}",
+            forged_tau_resp.status()
+        );
+
+        // 3. `adapter_manifest_id` inválido com `tau_epistemic_label` válido deve ser rejeitado
+        //    por `commit_proposed_work_inner` com 400 INVALID_ADAPTER_MANIFEST_ID.
+        let bad_manifest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", sign_submit("jti-simple-bad-manifest")),
+                    )
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "3")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "validar manifesto invalido",
+                            "capability": "publish",
+                            "tau_epistemic_label": "HIPÓTESE",
+                            "adapter_manifest_id": "../escape"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_manifest_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_manifest_body: Value =
+            serde_json::from_slice(&to_bytes(bad_manifest_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(bad_manifest_body["code"], "INVALID_ADAPTER_MANIFEST_ID");
+
+        // 4. Propagação real de `tau_epistemic_label`, `adapter_manifest_id` e `context_refs`
+        //    em `build_proposed_work_from_simple` -> envelope `KIND_WORK_INPUT` sem síntese de telemetria.
+        let ctx_ref = Digest32::blake3(b"TEST:SIMPLE_WORK:CTX\0", b"causal-context-1");
+        let simple_req: SimpleWorkRequest = serde_json::from_value(json!({
+            "prompt": "propagar metadados reais",
+            "capability": "publish",
+            "tau_epistemic_label": "HIPÓTESE",
+            "adapter_manifest_id": "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01",
+            "context_refs": [ctx_ref],
+        }))
+        .expect("SimpleWorkRequest deve aceitar tau_epistemic_label, adapter_manifest_id e context_refs");
+
+        let proposed = build_proposed_work_from_simple(simple_req, "mcp-tenant-01", now)
+            .expect("tradução de SimpleWorkRequest válido deve suceder");
+        assert!(
+            proposed.telemetry.is_none(),
+            "build_proposed_work_from_simple não deve sintetizar TelemetryInput quando omitido"
+        );
+        assert_eq!(proposed.intent.context_refs, vec![ctx_ref]);
+        assert_eq!(
+            proposed.tau_epistemic_label,
+            Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese)
+        );
+        assert_eq!(
+            proposed.adapter_manifest_id.as_deref(),
+            Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
+        );
+
+        let wormgraph = WormGraph::new();
+        let policy_digest = Digest32::blake3(b"TEST:POLICY\0", b"simple-work-input-policy-v1");
+        let input_hash = persist_work_input_envelope_if_present(
+            &wormgraph,
+            proposed.intent.digest(),
+            proposed.tau_epistemic_label,
+            proposed.adapter_manifest_id.as_deref(),
+            policy_digest,
+            Locale::PtBr,
+        )
+        .await
+        .expect("persistência do envelope KIND_WORK_INPUT deve suceder")
+        .expect("envelope KIND_WORK_INPUT deve ser persistido para SimpleWorkRequest");
+
+        let persisted = wormgraph
+            .get(input_hash)
+            .await
+            .unwrap()
+            .expect("envelope KIND_WORK_INPUT deve existir no WormGraph");
+        assert_eq!(persisted.kind, KIND_WORK_INPUT);
+        assert_eq!(persisted.subject, proposed.intent.digest());
+        assert_eq!(
+            persisted.payload_digest,
+            compute_work_input_provenance_digest(
+                proposed.intent.digest(),
+                Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese),
+                Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"),
+            )
+        );
     }
 }

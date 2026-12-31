@@ -65,22 +65,35 @@ pub fn detect_runtime_domain() -> RuntimeDomain {
 
 /// Adaptador de [`OverlayGatewayHealthProbe`] alimentado pelo resultado real das sondas de sidecar.
 struct SidecarCoreHealthProbe {
-    status: GatewayHealthStatus,
+    tor_status: Option<GatewayHealthStatus>,
+    wg_status: Option<GatewayHealthStatus>,
 }
 
 impl OverlayGatewayHealthProbe for SidecarCoreHealthProbe {
     fn probe_tor(
         &self,
-        _config: &TorGatewayConfig,
+        config: &TorGatewayConfig,
     ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
-        Ok(self.status.clone())
+        self.tor_status
+            .clone()
+            .ok_or_else(|| PrivacyOverlayError::GatewayUnavailable {
+                mode: PrivacyMode::TorOnion,
+                gateway_id: config.gateway_id.clone(),
+                reason: "status de sonda Tor ausente no adaptador de sidecar".to_string(),
+            })
     }
 
     fn probe_wireguard(
         &self,
-        _config: &WireGuardGatewayConfig,
+        config: &WireGuardGatewayConfig,
     ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
-        Ok(self.status.clone())
+        self.wg_status
+            .clone()
+            .ok_or_else(|| PrivacyOverlayError::GatewayUnavailable {
+                mode: PrivacyMode::WireGuard,
+                gateway_id: config.gateway_id.clone(),
+                reason: "status de sonda WireGuard ausente no adaptador de sidecar".to_string(),
+            })
     }
 }
 
@@ -1348,10 +1361,78 @@ impl PrivacyOverlayPolicy {
         }
     }
 
+    /// Cria política composta `TorOverWireGuard` exigindo simultaneamente proxy SOCKS5 Tor em
+    /// loopback e interface WireGuard ativa (`I-06`, `P2P-AC14`/`P2P-AC15`).
+    pub fn tor_over_wireguard(tor_socks_addr: SocketAddr, interface: impl Into<String>) -> Self {
+        Self {
+            mode: PrivacyMode::TorOverWireGuard,
+            tor_socks_addr: Some(tor_socks_addr),
+            wireguard_interface: Some(interface.into()),
+            probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
+            allow_clearnet_fallback: false,
+        }
+    }
+
     /// Ajusta o timeout aplicado à sonda de saúde do sidecar.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
         self
+    }
+
+    fn build_tor_core_config_and_status(
+        &self,
+        caller_domain: RuntimeDomain,
+        gateway_available: bool,
+        now_unix_secs: u64,
+    ) -> (TorGatewayConfig, GatewayHealthStatus) {
+        let port = self.tor_socks_addr.map(|a| a.port()).unwrap_or(9050);
+        let gateway_id = format!("omninode-tor-sidecar-{port}");
+        let cfg = TorGatewayConfig {
+            gateway_id: gateway_id.clone(),
+            onion_address: DEFAULT_LOCAL_TOR_V3_ONION.to_string(),
+            port,
+            max_circuit_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
+        };
+        let status = GatewayHealthStatus {
+            gateway_id,
+            gateway_domain: caller_domain,
+            daemon_kind: OverlayDaemonKind::TorGateway,
+            available: gateway_available,
+            circuit_verified: gateway_available,
+            last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
+            session_attestation_digest: None,
+        };
+        (cfg, status)
+    }
+
+    fn build_wireguard_core_config_and_status(
+        &self,
+        caller_domain: RuntimeDomain,
+        gateway_available: bool,
+        now_unix_secs: u64,
+    ) -> (WireGuardGatewayConfig, GatewayHealthStatus) {
+        let iface = self
+            .wireguard_interface
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WIREGUARD_INTERFACE.to_string());
+        let gateway_id = format!("omninode-wg-{iface}");
+        let cfg = WireGuardGatewayConfig {
+            gateway_id: gateway_id.clone(),
+            peer_public_key: [0x11u8; 32],
+            gateway_endpoint: SocketAddr::from(([10, 66, 0, 1], 51820)),
+            allowed_ips: vec!["10.66.0.0/24".to_string()],
+            max_handshake_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
+        };
+        let status = GatewayHealthStatus {
+            gateway_id,
+            gateway_domain: caller_domain,
+            daemon_kind: OverlayDaemonKind::WireGuardGateway,
+            available: gateway_available,
+            circuit_verified: gateway_available,
+            last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
+            session_attestation_digest: None,
+        };
+        (cfg, status)
     }
 
     /// Constrói a requisição normativa P3 (`PrivacySessionRequest`) e o `GatewayHealthStatus`
@@ -1368,79 +1449,84 @@ impl PrivacyOverlayPolicy {
             FallbackPolicy::FailClosed
         };
 
-        let (gateway_target, session_binding, status, daemon_kind) = match self.mode {
+        let (gateway_target, session_binding, probe, required_daemons): (
+            OverlayGatewayTarget,
+            Option<GatewaySessionBinding>,
+            SidecarCoreHealthProbe,
+            Vec<OverlayDaemonKind>,
+        ) = match self.mode {
             PrivacyMode::Standard => (
                 OverlayGatewayTarget::None,
                 None,
-                GatewayHealthStatus {
-                    gateway_id: "standard".to_string(),
-                    gateway_domain: caller_domain,
-                    daemon_kind: OverlayDaemonKind::TorGateway,
-                    available: true,
-                    circuit_verified: true,
-                    last_handshake_at_secs: Some(now_unix_secs),
-                    session_attestation_digest: None,
+                SidecarCoreHealthProbe {
+                    tor_status: None,
+                    wg_status: None,
                 },
-                None,
+                Vec::new(),
             ),
             PrivacyMode::TorOnion => {
-                let port = self.tor_socks_addr.map(|a| a.port()).unwrap_or(9050);
-                let gateway_id = format!("omninode-tor-sidecar-{port}");
-                let cfg = TorGatewayConfig {
-                    gateway_id: gateway_id.clone(),
-                    onion_address: DEFAULT_LOCAL_TOR_V3_ONION.to_string(),
-                    port,
-                    max_circuit_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
-                };
-                let status = GatewayHealthStatus {
-                    gateway_id,
-                    gateway_domain: caller_domain,
-                    daemon_kind: OverlayDaemonKind::TorGateway,
-                    available: gateway_available,
-                    circuit_verified: gateway_available,
-                    last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
-                    session_attestation_digest: None,
-                };
+                let (cfg, status) = self.build_tor_core_config_and_status(
+                    caller_domain,
+                    gateway_available,
+                    now_unix_secs,
+                );
                 (
                     OverlayGatewayTarget::Tor(cfg),
                     Some(GatewaySessionBinding::NativeLocalDaemon),
-                    status,
-                    Some(OverlayDaemonKind::TorGateway),
+                    SidecarCoreHealthProbe {
+                        tor_status: Some(status),
+                        wg_status: None,
+                    },
+                    vec![OverlayDaemonKind::TorGateway],
                 )
             }
             PrivacyMode::WireGuard => {
-                let iface = self
-                    .wireguard_interface
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_WIREGUARD_INTERFACE.to_string());
-                let gateway_id = format!("omninode-wg-{iface}");
-                let cfg = WireGuardGatewayConfig {
-                    gateway_id: gateway_id.clone(),
-                    peer_public_key: [0x11u8; 32],
-                    gateway_endpoint: SocketAddr::from(([10, 66, 0, 1], 51820)),
-                    allowed_ips: vec!["10.66.0.0/24".to_string()],
-                    max_handshake_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
-                };
-                let status = GatewayHealthStatus {
-                    gateway_id,
-                    gateway_domain: caller_domain,
-                    daemon_kind: OverlayDaemonKind::WireGuardGateway,
-                    available: gateway_available,
-                    circuit_verified: gateway_available,
-                    last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
-                    session_attestation_digest: None,
-                };
+                let (cfg, status) = self.build_wireguard_core_config_and_status(
+                    caller_domain,
+                    gateway_available,
+                    now_unix_secs,
+                );
                 (
                     OverlayGatewayTarget::WireGuard(cfg),
                     Some(GatewaySessionBinding::NativeLocalDaemon),
-                    status,
-                    Some(OverlayDaemonKind::WireGuardGateway),
+                    SidecarCoreHealthProbe {
+                        tor_status: None,
+                        wg_status: Some(status),
+                    },
+                    vec![OverlayDaemonKind::WireGuardGateway],
+                )
+            }
+            PrivacyMode::TorOverWireGuard => {
+                let (tor_cfg, tor_status) = self.build_tor_core_config_and_status(
+                    caller_domain,
+                    gateway_available,
+                    now_unix_secs,
+                );
+                let (wg_cfg, wg_status) = self.build_wireguard_core_config_and_status(
+                    caller_domain,
+                    gateway_available,
+                    now_unix_secs,
+                );
+                (
+                    OverlayGatewayTarget::TorOverWireGuard {
+                        tor: tor_cfg,
+                        wireguard: wg_cfg,
+                    },
+                    Some(GatewaySessionBinding::NativeLocalDaemon),
+                    SidecarCoreHealthProbe {
+                        tor_status: Some(tor_status),
+                        wg_status: Some(wg_status),
+                    },
+                    vec![
+                        OverlayDaemonKind::WireGuardGateway,
+                        OverlayDaemonKind::TorGateway,
+                    ],
                 )
             }
         };
 
-        let mut enforcer = PrivacyOverlayEnforcer::new(SidecarCoreHealthProbe { status });
-        if let Some(daemon) = daemon_kind {
+        let mut enforcer = PrivacyOverlayEnforcer::new(probe);
+        for daemon in required_daemons {
             enforcer.enforce_daemon_hosting(caller_domain, daemon, now_unix_secs)?;
         }
 
@@ -1529,7 +1615,15 @@ impl PrivacyOverlayPolicy {
 
     /// Carrega a política de overlay de privacidade a partir de variáveis de ambiente do processo.
     pub fn from_env() -> Result<Self, OverlayError> {
-        let mode = match std::env::var("OMNINODE_PRIVACY_MODE") {
+        Self::from_env_with_lookup(|key| std::env::var(key))
+    }
+
+    /// Versão determinística de [`Self::from_env`] com função de leitura de ambiente injetável.
+    pub fn from_env_with_lookup<F>(lookup: F) -> Result<Self, OverlayError>
+    where
+        F: Fn(&str) -> Result<String, std::env::VarError>,
+    {
+        let mode = match lookup("OMNINODE_PRIVACY_MODE") {
             Ok(raw) => PrivacyMode::from_str(&raw)
                 .map_err(|err| OverlayError::InvalidPolicy(err.to_string()))?,
             Err(std::env::VarError::NotPresent) => PrivacyMode::Standard,
@@ -1540,7 +1634,7 @@ impl PrivacyOverlayPolicy {
             }
         };
 
-        let probe_timeout = match std::env::var("OMNINODE_OVERLAY_PROBE_TIMEOUT_MS") {
+        let probe_timeout = match lookup("OMNINODE_OVERLAY_PROBE_TIMEOUT_MS") {
             Ok(raw) if !raw.trim().is_empty() => {
                 let ms: u64 = raw.trim().parse().map_err(|err| {
                     OverlayError::InvalidPolicy(format!(
@@ -1558,7 +1652,7 @@ impl PrivacyOverlayPolicy {
             }
         };
 
-        let allow_clearnet_fallback = match std::env::var("OMNINODE_ALLOW_CLEARNET_FALLBACK") {
+        let allow_clearnet_fallback = match lookup("OMNINODE_ALLOW_CLEARNET_FALLBACK") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "" => mode == PrivacyMode::Standard,
                 "false" | "0" => false,
@@ -1578,7 +1672,7 @@ impl PrivacyOverlayPolicy {
         };
 
         let tor_socks_addr = if mode.requires_tor() {
-            let raw = match std::env::var("OMNINODE_TOR_SOCKS_ADDR") {
+            let raw = match lookup("OMNINODE_TOR_SOCKS_ADDR") {
                 Ok(v) if !v.trim().is_empty() => v,
                 Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_TOR_SOCKS_ADDR.to_string(),
                 Err(std::env::VarError::NotUnicode(_)) => {
@@ -1599,7 +1693,7 @@ impl PrivacyOverlayPolicy {
         };
 
         let wireguard_interface = if mode.requires_wireguard() {
-            let raw = match std::env::var("OMNINODE_WG_INTERFACE") {
+            let raw = match lookup("OMNINODE_WG_INTERFACE") {
                 Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
                 Ok(_) | Err(std::env::VarError::NotPresent) => {
                     DEFAULT_WIREGUARD_INTERFACE.to_string()

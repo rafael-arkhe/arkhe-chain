@@ -579,3 +579,118 @@ fn pos_p3_standard_mode_is_honest_about_ip_visibility_and_persistent_service_hos
     assert!(session.gateway_id.is_none());
     assert!(!session.is_delegated_gateway);
 }
+
+#[test]
+fn pos_and_neg_p3_tor_over_wireguard_requires_both_gateways_healthy() {
+    use std::str::FromStr;
+
+    // 1. Contrato de parsing e predicados do modo composto TorOverWireGuard.
+    for raw in [
+        "tor_over_wireguard",
+        "tor-over-wireguard",
+        "tor_over_wg",
+        "TOR_OVER_WIREGUARD",
+    ] {
+        let parsed = PrivacyMode::from_str(raw).expect("tor_over_wireguard deve ser aceito");
+        assert_eq!(parsed, PrivacyMode::TorOverWireGuard);
+        assert_eq!(parsed.as_str(), "tor_over_wireguard");
+        assert!(parsed.requires_tor());
+        assert!(parsed.requires_wireguard());
+        assert!(parsed.requires_overlay_gateway());
+        assert!(!parsed.allows_direct_clearnet());
+        assert!(!parsed.is_ip_visible_to_peer_or_relay());
+    }
+
+    // 2. Com ambos os gateways (Tor + WireGuard) saudáveis, a sessão composta é estabelecida.
+    let healthy_probe = MockGatewayProbe {
+        tor_response: Ok(healthy_tor_status(None)),
+        wg_response: Ok(healthy_wg_status(None)),
+    };
+    let mut enforcer = PrivacyOverlayEnforcer::new(healthy_probe);
+    let composite_req = PrivacySessionRequest {
+        caller_domain: RuntimeDomain::PersistentService,
+        requested_mode: PrivacyMode::TorOverWireGuard,
+        fallback_policy: FallbackPolicy::FailClosed,
+        gateway_target: OverlayGatewayTarget::TorOverWireGuard {
+            tor: valid_tor_config(),
+            wireguard: valid_wg_config(),
+        },
+        session_binding: Some(GatewaySessionBinding::NativeLocalDaemon),
+    };
+    let session = enforcer
+        .enforce_privacy_session(&composite_req, NOW_UNIX)
+        .expect("TorOverWireGuard com Tor e WireGuard saudáveis deve ser aceito");
+    assert_eq!(session.effective_mode, PrivacyMode::TorOverWireGuard);
+    assert!(!session.ip_visible_to_peer_or_relay);
+    assert_eq!(
+        session.gateway_id.as_deref(),
+        Some("tor-gw-sp-01+wg-gw-sp-01")
+    );
+
+    // 3. Alvo parcial (apenas Tor ou apenas WireGuard) falha fechado com ModeTargetMismatch.
+    let tor_only_target = PrivacySessionRequest {
+        gateway_target: OverlayGatewayTarget::Tor(valid_tor_config()),
+        ..composite_req.clone()
+    };
+    assert_eq!(
+        enforcer
+            .enforce_privacy_session(&tor_only_target, NOW_UNIX)
+            .expect_err("alvo apenas Tor deve falhar fechado em TorOverWireGuard"),
+        PrivacyOverlayError::ModeTargetMismatch {
+            requested_mode: PrivacyMode::TorOverWireGuard,
+        }
+    );
+
+    // 4. Tentativa de fallback clearnet falha fechado imediatamente.
+    let clearnet_fallback = PrivacySessionRequest {
+        fallback_policy: FallbackPolicy::AttemptClearnetFallback,
+        ..composite_req.clone()
+    };
+    assert!(matches!(
+        enforcer
+            .enforce_privacy_session(&clearnet_fallback, NOW_UNIX)
+            .expect_err("fallback clearnet deve falhar fechado em TorOverWireGuard"),
+        PrivacyOverlayError::ClearnetFallbackForbidden {
+            requested_mode: PrivacyMode::TorOverWireGuard,
+            ..
+        }
+    ));
+
+    // 5. Se Tor cair enquanto WireGuard está saudável -> falha fechado.
+    let tor_down_probe = MockGatewayProbe {
+        tor_response: Ok(GatewayHealthStatus {
+            available: false,
+            ..healthy_tor_status(None)
+        }),
+        wg_response: Ok(healthy_wg_status(None)),
+    };
+    let mut tor_down_enforcer = PrivacyOverlayEnforcer::new(tor_down_probe);
+    assert!(matches!(
+        tor_down_enforcer
+            .enforce_privacy_session(&composite_req, NOW_UNIX)
+            .expect_err("Tor indisponível deve bloquear TorOverWireGuard"),
+        PrivacyOverlayError::GatewayUnavailable {
+            mode: PrivacyMode::TorOverWireGuard,
+            ..
+        }
+    ));
+
+    // 6. Se WireGuard tiver handshake expirado enquanto Tor está saudável -> falha fechado.
+    let wg_stale_probe = MockGatewayProbe {
+        tor_response: Ok(healthy_tor_status(None)),
+        wg_response: Ok(GatewayHealthStatus {
+            last_handshake_at_secs: Some(NOW_UNIX - 360),
+            ..healthy_wg_status(None)
+        }),
+    };
+    let mut wg_stale_enforcer = PrivacyOverlayEnforcer::new(wg_stale_probe);
+    assert!(matches!(
+        wg_stale_enforcer
+            .enforce_privacy_session(&composite_req, NOW_UNIX)
+            .expect_err("WireGuard expirado deve bloquear TorOverWireGuard"),
+        PrivacyOverlayError::StaleHandshake {
+            mode: PrivacyMode::TorOverWireGuard,
+            ..
+        }
+    ));
+}

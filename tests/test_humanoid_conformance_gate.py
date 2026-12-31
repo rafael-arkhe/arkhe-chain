@@ -697,6 +697,232 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                 fx["repo_shas"]["rafael-arkhe/arkhe"],
             )
 
+    def test_fetch_oidc_attestations_rejects_duplicate_keys_and_non_finite_release_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            out_dir = tmp_dir / "out"
+            src_dir.mkdir()
+            _build_oidc_ledger_fixture(src_dir)
+            manifest_raw = (src_dir / "release_manifest.json").read_text(encoding="utf-8")
+
+            def fail_if_called(url: str, _token: str | None = None) -> dict:
+                raise AssertionError(
+                    f"http_get_json não deve ser chamado para manifesto inválido: {url}"
+                )
+
+            cases = [
+                (
+                    "duplicate_repo_key",
+                    manifest_raw.replace(
+                        '"rafael-arkhe/arkhe":',
+                        f'"rafael-arkhe/arkhe": "{"0" * 40}", "rafael-arkhe/arkhe":',
+                        1,
+                    ),
+                    "duplicada",
+                ),
+                (
+                    "nan_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": NaN, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "infinity_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": Infinity, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "neg_infinity_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": -Infinity, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+            ]
+            for label, raw_json, expected_substr in cases:
+                with self.subTest(case=label):
+                    bad_manifest = tmp_dir / f"release_manifest_{label}.json"
+                    bad_manifest.write_text(raw_json, encoding="utf-8")
+                    fetched, errors = fetcher.fetch_pinned_attestations(
+                        bad_manifest,
+                        out_dir / label,
+                        http_get_json=fail_if_called,
+                    )
+                    self.assertEqual(fetched, {})
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+
+    def test_extract_predicate_target_rejects_duplicate_keys_and_non_finite_dsse_payload(
+        self,
+    ) -> None:
+        valid_sha = "a" * 40
+
+        def make_bundle(raw_statement: str) -> dict:
+            encoded = base64.b64encode(raw_statement.encode("utf-8")).decode("ascii")
+            return {"dsseEnvelope": {"payload": encoded}}
+
+        valid_statement = (
+            '{"predicate":{"target":'
+            f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+            "}}"
+        )
+        self.assertEqual(
+            fetcher._extract_predicate_target(make_bundle(valid_statement)),
+            ("ProofReleaseVerifier", valid_sha),
+        )
+
+        malicious_statements = [
+            (
+                "duplicate_commit_sha",
+                '{"predicate":{"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{"0" * 40}","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "duplicate_component",
+                '{"predicate":{"target":'
+                f'{{"component":"EvilComponent","component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "nan_in_payload",
+                '{"predicate":{"score":NaN,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "infinity_in_payload",
+                '{"predicate":{"score":Infinity,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "neg_infinity_in_payload",
+                '{"predicate":{"score":-Infinity,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+        ]
+        for label, raw_statement in malicious_statements:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    fetcher._extract_predicate_target(make_bundle(raw_statement)),
+                    (None, None),
+                )
+
+    def test_default_http_get_json_rejects_duplicate_keys_and_non_finite_api_response(
+        self,
+    ) -> None:
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        cases = [
+            (
+                "duplicate_key",
+                b'{"attestations":[],"attestations":[]}',
+                "duplicada",
+            ),
+            (
+                "nan_constant",
+                b'{"attestations":[],"score":NaN}',
+                "não-finita",
+            ),
+            (
+                "infinity_constant",
+                b'{"attestations":[],"score":Infinity}',
+                "não-finita",
+            ),
+            (
+                "neg_infinity_constant",
+                b'{"attestations":[],"score":-Infinity}',
+                "não-finita",
+            ),
+        ]
+        for label, body, expected_substr in cases:
+            with (
+                self.subTest(case=label),
+                mock.patch.object(
+                    fetcher.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResponse(body),
+                ),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    fetcher._default_http_get_json(
+                        "https://api.github.com/repos/rafael-arkhe/arkhe/attestations"
+                    )
+                self.assertIn(expected_substr, str(ctx.exception))
+
+    def test_fetch_oidc_attestations_fails_closed_on_nan_bundle_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            out_dir = tmp_dir / "out"
+            src_dir.mkdir()
+            _build_oidc_ledger_fixture(src_dir)
+
+            arkhe_bundle = json.loads(
+                (src_dir / "proof_release_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            arkhe_bundle["non_finite_metric"] = float("nan")
+            quad_bundle = json.loads(
+                (src_dir / "containment_secondary_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            def fake_http_get(url: str, _token: str | None = None) -> dict:
+                if "/repos/rafael-arkhe/arkhe/attestations" in url:
+                    return {"attestations": [{"bundle": arkhe_bundle}]}
+                if "/repos/rafael-arkhe/quadratic-agi/attestations" in url:
+                    return {"attestations": [{"bundle": quad_bundle}]}
+                return {"attestations": []}
+
+            fetched, errors = fetcher.fetch_pinned_attestations(
+                src_dir / "release_manifest.json",
+                out_dir,
+                http_get_json=fake_http_get,
+            )
+            self.assertNotIn("rafael-arkhe/arkhe", fetched)
+            self.assertFalse(
+                (out_dir / "proof_release_conformance_report.sigstore.json").exists(),
+                "Bundle com float('nan') não pode ser gravado em disco",
+            )
+            self.assertTrue(
+                any("rafael-arkhe/arkhe" in err for err in errors),
+                errors,
+            )
+            self.assertIn("rafael-arkhe/quadratic-agi", fetched)
+            self.assertTrue(
+                (out_dir / "containment_secondary_conformance_report.sigstore.json").is_file()
+            )
+
     def test_generate_aae_report_emits_six_real_pipeline_invariants_for_arkhe_chain(self) -> None:
         with mock.patch.object(audit_gen, "_run_cmd", return_value=(True, "test result: ok.")):
             report = audit_gen.generate_aae_report("a" * 40, "2026-12-13T16:00:00Z")
@@ -1277,6 +1503,348 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
         self.assertTrue(
             {"object_pairs_hook", "parse_constant", "parse_float"}.issubset(kw_names),
             f"json.loads em conformance_attestation.py deve passar hooks estritos; encontrado {kw_names}",
+        )
+
+    def test_fetch_oidc_attestations_rejects_strict_json_violations_fail_closed(self) -> None:
+        class _FakeHttpResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> _FakeHttpResponse:
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            src_dir.mkdir()
+            _build_oidc_ledger_fixture(src_dir)
+
+            manifest_raw = (src_dir / "release_manifest.json").read_text(encoding="utf-8")
+            arkhe_bundle = json.loads(
+                (src_dir / "proof_release_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            quad_bundle = json.loads(
+                (src_dir / "containment_secondary_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            # 1. release_manifest.json com chave duplicada, colisão NFC, não-finitos e surrogate
+            manifest_cases = [
+                (
+                    "duplicate_key",
+                    manifest_raw.replace(
+                        '"rafael-arkhe/arkhe":',
+                        f'"rafael-arkhe/arkhe": "{"0" * 40}", "rafael-arkhe/arkhe":',
+                        1,
+                    ),
+                    "chave JSON duplicada",
+                ),
+                (
+                    "nfc_key_collision",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"e\\u0301": 1, "\\u00e9": 2, "repositories":',
+                        1,
+                    ),
+                    "normalização NFC",
+                ),
+                (
+                    "nan_constant",
+                    manifest_raw.replace('"repositories":', '"drift": NaN, "repositories":', 1),
+                    "não-finita",
+                ),
+                (
+                    "infinity_constant",
+                    manifest_raw.replace(
+                        '"repositories":', '"drift": Infinity, "repositories":', 1
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "float_overflow",
+                    manifest_raw.replace('"repositories":', '"drift": 1e309, "repositories":', 1),
+                    "overflow IEEE-754",
+                ),
+                (
+                    "unpaired_surrogate",
+                    manifest_raw.replace(
+                        '"repositories":', '"note": "\\uD800", "repositories":', 1
+                    ),
+                    "surrogate/UTF-8 inválido",
+                ),
+            ]
+            for label, raw_manifest, expected_substr in manifest_cases:
+                with self.subTest(surface="release_manifest", case=label):
+                    bad_manifest = tmp_dir / f"release_manifest_{label}.json"
+                    bad_manifest.write_text(raw_manifest, encoding="utf-8")
+                    out_dir = tmp_dir / f"out_manifest_{label}"
+                    fetched, errors = fetcher.fetch_pinned_attestations(
+                        bad_manifest,
+                        out_dir,
+                        http_get_json=lambda _u, _t=None: {"attestations": []},
+                    )
+                    self.assertEqual(fetched, {})
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+                    self.assertFalse(out_dir.exists())
+
+            # 2. _default_http_get_json: resposta HTTP com chave duplicada ou constante não-finita
+            http_cases = [
+                (
+                    "duplicate_key",
+                    b'{"attestations":[],"attestations":[]}',
+                    "chave JSON duplicada",
+                ),
+                (
+                    "nan_constant",
+                    b'{"attestations":[],"score":NaN}',
+                    "não-finita",
+                ),
+                (
+                    "float_overflow",
+                    b'{"attestations":[],"score":1e309}',
+                    "overflow IEEE-754",
+                ),
+                (
+                    "unpaired_surrogate",
+                    b'{"attestations":[],"note":"\\uD800"}',
+                    "surrogate/UTF-8 inválido",
+                ),
+            ]
+            for label, raw_body, expected_substr in http_cases:
+                with self.subTest(surface="http_response", case=label):
+                    with mock.patch.object(
+                        fetcher.urllib.request,
+                        "urlopen",
+                        return_value=_FakeHttpResponse(raw_body),
+                    ):
+                        with self.assertRaises(ValueError) as ctx:
+                            fetcher._default_http_get_json("https://api.github.com/repos/x/y")
+                        self.assertIn(expected_substr, str(ctx.exception))
+
+                    out_dir = tmp_dir / f"out_http_{label}"
+                    with mock.patch.object(
+                        fetcher.urllib.request,
+                        "urlopen",
+                        return_value=_FakeHttpResponse(raw_body),
+                    ):
+                        fetched, errors = fetcher.fetch_pinned_attestations(
+                            src_dir / "release_manifest.json",
+                            out_dir,
+                        )
+                    self.assertEqual(fetched, {})
+                    self.assertEqual(len(errors), 2)
+                    self.assertTrue(
+                        all(expected_substr in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+
+            # 3. _extract_predicate_target: payload DSSE com chave duplicada ou não-finito
+            base_stmt = base64.b64decode(arkhe_bundle["dsseEnvelope"]["payload"]).decode("utf-8")
+            dsse_cases = [
+                (
+                    "duplicate_key",
+                    base_stmt[:-1] + ',"_type":"https://in-toto.io/Statement/v1"}',
+                ),
+                (
+                    "nan_constant",
+                    base_stmt[:-1] + ',"score":NaN}',
+                ),
+                (
+                    "infinity_constant",
+                    base_stmt[:-1] + ',"score":Infinity}',
+                ),
+                (
+                    "float_overflow",
+                    base_stmt[:-1] + ',"score":1e309}',
+                ),
+                (
+                    "unpaired_surrogate",
+                    base_stmt[:-1] + ',"note":"\\uD800"}',
+                ),
+            ]
+            for label, mutated_stmt in dsse_cases:
+                with self.subTest(surface="dsse_payload", case=label):
+                    mutated_bundle = json.loads(json.dumps(arkhe_bundle))
+                    mutated_bundle["dsseEnvelope"]["payload"] = base64.b64encode(
+                        mutated_stmt.encode("utf-8")
+                    ).decode("ascii")
+                    self.assertEqual(
+                        fetcher._extract_predicate_target(mutated_bundle), (None, None)
+                    )
+
+                    out_dir = tmp_dir / f"out_dsse_{label}"
+
+                    def _fake_get(
+                        url: str,
+                        _token: str | None = None,
+                        *,
+                        _mutated: dict = mutated_bundle,
+                    ) -> dict:
+                        if "/repos/rafael-arkhe/arkhe/attestations" in url:
+                            return {"attestations": [{"bundle": _mutated}]}
+                        if "/repos/rafael-arkhe/quadratic-agi/attestations" in url:
+                            return {"attestations": [{"bundle": quad_bundle}]}
+                        return {"attestations": []}
+
+                    fetched, errors = fetcher.fetch_pinned_attestations(
+                        src_dir / "release_manifest.json",
+                        out_dir,
+                        http_get_json=_fake_get,
+                    )
+                    self.assertNotIn("rafael-arkhe/arkhe", fetched)
+                    self.assertFalse(
+                        (out_dir / "proof_release_conformance_report.sigstore.json").exists()
+                    )
+                    self.assertTrue(
+                        any("Nenhum bundle OIDC Sigstore encontrado" in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+
+            # 4. Serialização de saída: json.dumps(..., allow_nan=False) rejeita float não-finito
+            for label, bad_float in (("nan", float("nan")), ("inf", float("inf"))):
+                with self.subTest(surface="output_dumps", case=label):
+                    bad_out_bundle = json.loads(json.dumps(arkhe_bundle))
+                    bad_out_bundle["non_finite_metric"] = bad_float
+                    out_dir = tmp_dir / f"out_dumps_{label}"
+
+                    def _fake_get_non_finite(
+                        url: str,
+                        _token: str | None = None,
+                        *,
+                        _bad: dict = bad_out_bundle,
+                    ) -> dict:
+                        if "/repos/rafael-arkhe/arkhe/attestations" in url:
+                            return {"attestations": [{"bundle": _bad}]}
+                        if "/repos/rafael-arkhe/quadratic-agi/attestations" in url:
+                            return {"attestations": [{"bundle": quad_bundle}]}
+                        return {"attestations": []}
+
+                    fetched, errors = fetcher.fetch_pinned_attestations(
+                        src_dir / "release_manifest.json",
+                        out_dir,
+                        http_get_json=_fake_get_non_finite,
+                    )
+                    self.assertNotIn("rafael-arkhe/arkhe", fetched)
+                    self.assertFalse(
+                        (out_dir / "proof_release_conformance_report.sigstore.json").exists()
+                    )
+                    self.assertTrue(
+                        any("não-finito" in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+
+    def test_humanoid_gate_scripts_enforce_strict_json_loads_and_dumps_ast_guard(self) -> None:
+        guarded_scripts = (
+            REPO_ROOT / "scripts" / "conformance_attestation.py",
+            REPO_ROOT / "scripts" / "consolidate_humanoid_conformance.py",
+            REPO_ROOT / "scripts" / "fetch_oidc_attestations.py",
+        )
+        violations: list[str] = []
+
+        for script_path in guarded_scripts:
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+            json_mod_aliases: set[str] = {"json"}
+            json_load_aliases: set[str] = set()
+            json_dump_aliases: set[str] = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "json":
+                            json_mod_aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        local_name = alias.asname or alias.name
+                        if alias.name in {"loads", "load"}:
+                            json_load_aliases.add(local_name)
+                        elif alias.name in {"dumps", "dump"}:
+                            json_dump_aliases.add(local_name)
+
+            canonical_loads_count = 0
+
+            def _visit(node: ast.AST, enclosing_fn: str | None = None) -> None:
+                nonlocal canonical_loads_count
+                current_fn = (
+                    node.name
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    else enclosing_fn
+                )
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    json_kind: str | None = None
+                    if (
+                        isinstance(func, ast.Attribute)
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id in json_mod_aliases
+                        and func.attr in {"loads", "load", "dumps", "dump"}
+                    ):
+                        json_kind = func.attr
+                    elif isinstance(func, ast.Name):
+                        if func.id in json_load_aliases:
+                            json_kind = "loads"
+                        elif func.id in json_dump_aliases:
+                            json_kind = "dumps"
+
+                    if json_kind in {"loads", "load"}:
+                        kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                        is_canonical = (
+                            script_path.name == "conformance_attestation.py"
+                            and current_fn == "loads_strict_json"
+                            and json_kind == "loads"
+                            and {"object_pairs_hook", "parse_constant", "parse_float"}.issubset(
+                                kw_names
+                            )
+                        )
+                        if is_canonical:
+                            canonical_loads_count += 1
+                        else:
+                            violations.append(
+                                f"{script_path.name}:{node.lineno}: chamada proibida json.{json_kind} "
+                                f"em {current_fn or '<module>'} (use loads_strict_json)"
+                            )
+                    elif json_kind in {"dumps", "dump"}:
+                        allow_nan_kw = next(
+                            (kw for kw in node.keywords if kw.arg == "allow_nan"),
+                            None,
+                        )
+                        is_allow_nan_false = (
+                            allow_nan_kw is not None
+                            and isinstance(allow_nan_kw.value, ast.Constant)
+                            and allow_nan_kw.value.value is False
+                        )
+                        if not is_allow_nan_false:
+                            violations.append(
+                                f"{script_path.name}:{node.lineno}: chamada json.{json_kind} "
+                                f"em {current_fn or '<module>'} sem allow_nan=False"
+                            )
+
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, current_fn)
+
+            _visit(tree)
+
+            if script_path.name == "conformance_attestation.py" and canonical_loads_count != 1:
+                violations.append(
+                    f"{script_path.name}: esperada exatamente 1 chamada canônica json.loads "
+                    f"em loads_strict_json, encontrado {canonical_loads_count}"
+                )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Violações de JSON estrito AACA/F0.1 detectadas via AST:\n" + "\n".join(violations),
         )
 
 
