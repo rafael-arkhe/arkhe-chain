@@ -479,6 +479,7 @@ dashboard = [
     { name = "streamlit" },
 ]
 dev = [
+    { name = "jsonschema" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -503,6 +504,7 @@ serial = [
 requires-dist = [
     { name = "duckdb", specifier = ">=1.1" },
     { name = "gps", marker = "extra == 'gps'", specifier = ">=3.0" },
+    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.23,<5" },
     { name = "matplotlib", specifier = ">=3.7" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "polars", marker = "extra == 'analytics'", specifier = ">=1.0" },

@@ -411,3 +411,42 @@ class CognitionDependenciesTests(unittest.TestCase):
             detect_changes,
             "monorepo-ci.yml detect-changes must track config/cognition-dependencies.json",
         )
+
+    def test_check_boundaries_ci_parity_with_precommit_and_agents(self):
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            monorepo_workflow,
+            "monorepo-ci.yml must invoke scripts/check_boundaries.py",
+        )
+
+        precommit_text = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hook_match = re.search(
+            r"(?ms)^(?P<indent>\s*)-\s+id:\s*check-boundaries\s*\n"
+            r"(?P<body>.*?)(?=^(?P=indent)-\s+id:|^\s*-\s+repo:|\Z)",
+            precommit_text,
+        )
+        self.assertIsNotNone(
+            hook_match,
+            ".pre-commit-config.yaml must register a check-boundaries hook for scripts/check_boundaries.py",
+        )
+        hook_body = hook_match.group("body")
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+entry:\s*python3 scripts/check_boundaries\.py\s*$",
+            "check-boundaries pre-commit hook must invoke python3 scripts/check_boundaries.py",
+        )
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+pass_filenames:\s*false\s*$",
+            "check-boundaries pre-commit hook must set pass_filenames: false",
+        )
+
+        agents_text = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 scripts/check_boundaries.py",
+            agents_text,
+            "AGENTS.md must document python3 scripts/check_boundaries.py",
+        )

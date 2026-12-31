@@ -32,6 +32,7 @@ from reality_compiler.canonical_ids import (
     INVARIANT_IDS,
     TEST_IDS,
     canonical_test_ids_for_criterion,
+    loads_strict_json_object,
 )
 
 CONTRACT_VERSION: str = "v0.1-draft"
@@ -52,6 +53,46 @@ _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
         "tau_status",
         "attestation_digest",
         "lesion_mode",
+    }
+)
+_ALLOWED_EVIDENCE_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "test_executions",
+        "rc_lab_001",
+        "external_independent_review",
+        "rc_ac21_claims",
+        "bundle_digest_sha256",
+    }
+)
+_ALLOWED_TEST_EXECUTION_KEYS: frozenset[str] = frozenset(
+    {
+        "test_id",
+        "invariant_id",
+        "positive_evidence",
+        "negative_evidence",
+        "evidence_digest_sha256",
+        "passed",
+        "notes",
+    }
+)
+_ALLOWED_RC_LAB_001_KEYS: frozenset[str] = frozenset(
+    {
+        "lab_id",
+        "seed",
+        "linear_status",
+        "quadratic_status",
+        "report_sha256",
+        "holdout_commitment_sha256",
+    }
+)
+_ALLOWED_EXTERNAL_REVIEW_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "reviewer_id",
+        "generator_id",
+        "artifact_digest",
+        "signature",
+        "summary",
     }
 )
 
@@ -464,6 +505,20 @@ class ExternalReviewEvidence:
         }
 
 
+def _validate_allowed_keys(
+    obj: Mapping[str, Any],
+    allowed_keys: frozenset[str],
+    context: str,
+) -> None:
+    """Enforça schema fechado (`additionalProperties: false`) em modo fail-closed."""
+    unknown_keys = sorted(str(key) for key in obj if key not in allowed_keys)
+    if unknown_keys:
+        raise InvalidPayloadError(
+            f"FAIL_CLOSED: chaves desconhecidas proibidas em {context} (AACA/F0.1): "
+            + ", ".join(unknown_keys)
+        )
+
+
 @dataclass(frozen=True)
 class EvidenceBundleInput:
     """Contrato de entrada de evidências comportamentais e revisão externa para readiness."""
@@ -476,9 +531,10 @@ class EvidenceBundleInput:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> EvidenceBundleInput:
-        """Constrói EvidenceBundleInput validando tipos de forma fail-closed."""
+        """Constrói EvidenceBundleInput validando tipos e schema fechado de forma fail-closed."""
         if not isinstance(raw, Mapping):
             raise InvalidPayloadError("EvidenceBundleInput deve ser um objeto JSON.")
+        _validate_allowed_keys(raw, _ALLOWED_EVIDENCE_BUNDLE_KEYS, "EvidenceBundleInput")
 
         raw_tests = raw.get("test_executions", ())
         parsed_tests: list[TestExecutionEvidence] = []
@@ -489,6 +545,9 @@ class EvidenceBundleInput:
                     raise InvalidPayloadError(
                         f"Entrada de test_executions[{tid!r}] deve ser um objeto JSON."
                     )
+                _validate_allowed_keys(
+                    entry, _ALLOWED_TEST_EXECUTION_KEYS, f"test_executions[{tid!r}]"
+                )
                 merged = dict(entry)
                 merged.setdefault("test_id", str(tid))
                 test_items.append(merged)
@@ -499,6 +558,9 @@ class EvidenceBundleInput:
                     raise InvalidPayloadError(
                         f"Entrada de test_executions[{idx}] deve ser um objeto JSON."
                     )
+                _validate_allowed_keys(
+                    entry, _ALLOWED_TEST_EXECUTION_KEYS, f"test_executions[{idx}]"
+                )
                 test_items.append(entry)
         else:
             raise InvalidPayloadError("Campo 'test_executions' deve ser uma lista ou objeto JSON.")
@@ -541,6 +603,7 @@ class EvidenceBundleInput:
         if raw_lab is not None:
             if not isinstance(raw_lab, Mapping):
                 raise InvalidPayloadError("Campo 'rc_lab_001' deve ser um objeto JSON.")
+            _validate_allowed_keys(raw_lab, _ALLOWED_RC_LAB_001_KEYS, "rc_lab_001")
             seed_val = raw_lab.get("seed", 42)
             if isinstance(seed_val, bool) or not isinstance(seed_val, int):
                 raise InvalidPayloadError("Campo 'rc_lab_001.seed' deve ser um inteiro.")
@@ -560,6 +623,9 @@ class EvidenceBundleInput:
                 raise InvalidPayloadError(
                     "Campo 'external_independent_review' deve ser um objeto JSON."
                 )
+            _validate_allowed_keys(
+                raw_review, _ALLOWED_EXTERNAL_REVIEW_KEYS, "external_independent_review"
+            )
             parsed_review = ExternalReviewEvidence(
                 status=str(raw_review.get("status", "")).strip(),
                 reviewer_id=str(raw_review.get("reviewer_id", "")).strip(),
@@ -574,6 +640,8 @@ class EvidenceBundleInput:
             not isinstance(item, Mapping) for item in raw_claims
         ):
             raise InvalidPayloadError("Campo 'rc_ac21_claims' deve ser uma lista de objetos JSON.")
+        for idx, item in enumerate(raw_claims):
+            _validate_allowed_keys(item, _ALLOWED_RC_AC21_CLAIM_KEYS, f"rc_ac21_claims[{idx}]")
         parsed_claims = tuple(dict(item) for item in raw_claims)
 
         raw_bundle_digest = raw.get("bundle_digest_sha256")
@@ -3040,8 +3108,10 @@ def _make_request_handler(
                 if content_length > 0:
                     raw_body = self.rfile.read(content_length)
                     try:
-                        decoded = json.loads(raw_body.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        decoded = loads_strict_json_object(
+                            raw_body.decode("utf-8"), context="Corpo JSON"
+                        )
+                    except (UnicodeDecodeError, ValueError) as exc:
                         self._send_api_response(
                             ApiResponse(
                                 status_code=400,
@@ -3049,20 +3119,6 @@ def _make_request_handler(
                                     "error": {
                                         "code": "INVALID_JSON",
                                         "message": f"Corpo JSON inválido: {exc}",
-                                        "details": {},
-                                    }
-                                },
-                            )
-                        )
-                        return
-                    if not isinstance(decoded, Mapping):
-                        self._send_api_response(
-                            ApiResponse(
-                                status_code=400,
-                                body={
-                                    "error": {
-                                        "code": "INVALID_PAYLOAD",
-                                        "message": "Corpo JSON deve ser um objeto.",
                                         "details": {},
                                     }
                                 },
@@ -3165,25 +3221,14 @@ def build_fastapi_app(service: RealityCompilerService) -> Any:
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
-                decoded = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                decoded = loads_strict_json_object(raw.decode("utf-8"), context="Corpo JSON")
+            except (UnicodeDecodeError, ValueError) as exc:
                 return json_response_cls(
                     status_code=400,
                     content={
                         "error": {
                             "code": "INVALID_JSON",
                             "message": f"Corpo JSON inválido: {exc}",
-                            "details": {},
-                        }
-                    },
-                )
-            if not isinstance(decoded, Mapping):
-                return json_response_cls(
-                    status_code=400,
-                    content={
-                        "error": {
-                            "code": "INVALID_PAYLOAD",
-                            "message": "Corpo JSON deve ser um objeto.",
                             "details": {},
                         }
                     },
@@ -3372,12 +3417,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _load_cli_payload(raw_arg: str, stdin: TextIO) -> Mapping[str, Any]:
     raw_text = stdin.read() if raw_arg == "-" else raw_arg
     try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        return loads_strict_json_object(raw_text, context="Payload JSON no CLI")
+    except ValueError as exc:
         raise InvalidPayloadError(f"Payload JSON inválido no CLI: {exc}") from exc
-    if not isinstance(parsed, Mapping):
-        raise InvalidPayloadError("Payload JSON no CLI deve ser um objeto.")
-    return parsed
 
 
 def _load_evidence_file(evidence_path: Path | None) -> EvidenceBundleInput | None:
@@ -3387,11 +3429,9 @@ def _load_evidence_file(evidence_path: Path | None) -> EvidenceBundleInput | Non
         raise InvalidPayloadError(f"Arquivo de evidência não encontrado: {evidence_path}")
     try:
         raw_text = evidence_path.read_text(encoding="utf-8")
-        parsed = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
+        parsed = loads_strict_json_object(raw_text, context="Arquivo de evidência")
+    except (OSError, ValueError) as exc:
         raise InvalidPayloadError(f"Arquivo de evidência JSON inválido: {exc}") from exc
-    if not isinstance(parsed, Mapping):
-        raise InvalidPayloadError("Arquivo de evidência deve conter um objeto JSON na raiz.")
     return EvidenceBundleInput.from_mapping(parsed)
 
 
