@@ -4,7 +4,7 @@ use arkhe_depin::{
     adapters::gensyn::{GensynAdapter, VerdeReceipt},
     proof::{CompositeProof, Mmr},
     types::{AttestedReceipt, HardwareAttestation},
-    ProductionGuard,
+    Error, ProductionGuard,
 };
 
 fn synthetic_guard() -> ProductionGuard {
@@ -35,10 +35,16 @@ fn normalization_is_deterministic_and_rejects_invalid_fields() {
         receipt.receipt_hash
     );
     raw.providers.push(raw.providers[0].clone());
-    assert!(raw.to_native_receipt_with_guard(&guard).is_err());
+    assert!(matches!(
+        raw.to_native_receipt_with_guard(&guard),
+        Err(Error::InvalidReceipt(_))
+    ));
     raw.providers.pop();
     raw.referee_signature.clear();
-    assert!(raw.to_native_receipt_with_guard(&guard).is_err());
+    assert!(matches!(
+        raw.to_native_receipt_with_guard(&guard),
+        Err(Error::InvalidReceipt(_))
+    ));
 }
 
 #[test]
