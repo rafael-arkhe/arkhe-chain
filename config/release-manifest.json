@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "c513d77913a6d9d31c7d9a107788b0e766b1e2edd193fc8373ebb6ba6898e927"
+    "manifest_content_sha256": "2dc57fde5ae689fdbf0f9e52b608d9d97e6d2a8d15f28100f54b901b2a7ce4b7"
   },
   "interfaces": [
     {
@@ -170,15 +170,15 @@
           "id": "ops-runtime-dockerfile",
           "path": "ops/runtime/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "1b0b5d316c06732d2ab3693010c7b1da432eee0eed52cb5ee2f480e4ffe20895",
-          "size_bytes": 1254
+          "sha256": "7b66f46dd76e1402b919cdd3af91aa45a97ad5169dad4c0d55fdc1c4b459d356",
+          "size_bytes": 1377
         },
         {
           "id": "ops-mcp-dockerfile",
           "path": "ops/mcp/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "e8dad7cc22df85beace3cbac9d6694018b73aa6c3ea553552ee762f0d3e0386f",
-          "size_bytes": 216
+          "sha256": "846c6f4ad3fc1bc2416e8becaaaaa18043dd4d0003645f8898f2e3428d801695",
+          "size_bytes": 398
         },
         {
           "id": "ops-health-agent-dockerfile",
@@ -382,7 +382,7 @@
           "id": "runtime-client-rust-sdk",
           "path": "orchestration/arkhe-runtime-client/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "90155f7e8cd6163fc4fadb2ea6afc5691b27f19e64380661e9c824cbfb931636",
+          "sha256": "f553e2d74231a7e45c49fd9e2755d723786a1dc8a22367a56ba028a54ab94133",
           "size_bytes": 770
         },
         {
