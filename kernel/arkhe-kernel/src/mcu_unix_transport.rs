@@ -1363,14 +1363,22 @@ impl UnixSocketMcuServer {
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via
-    /// `SO_PEERCRED`, aplicando semáforo de concorrência (`UdsServerLimits`) e leitura estrita
-    /// delimitada com timeout via `arkhe_safety_transport::read_strict_json_line_with_timeout`.
+    /// `SO_PEERCRED`, aplicando semáforo de concorrência (`UdsServerLimits`), leitura estrita
+    /// delimitada com timeout via `arkhe_safety_transport::read_strict_json_line_with_timeout`
+    /// e escrita com timeout via `arkhe_safety_transport::write_strict_line_with_timeout`.
     pub async fn serve(self) -> Result<(), TransportError> {
-        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::io::BufReader;
+
+        if self.write_timeout.is_zero() {
+            return Err(TransportError::InvalidLimits(
+                "write_timeout deve ser maior que zero".into(),
+            ));
+        }
 
         let semaphore = self.limits.connection_semaphore()?;
         let idle_read_timeout = self.limits.idle_read_timeout;
         let max_line_bytes = self.limits.max_line_bytes;
+        let write_timeout = self.write_timeout;
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
         let ticker_mcu = Arc::clone(&self.mcu);
@@ -1422,7 +1430,14 @@ impl UnixSocketMcuServer {
                                 break;
                             };
                             out.push(b'\n');
-                            if write_half.write_all(&out).await.is_err() {
+                            if arkhe_safety_transport::write_strict_line_with_timeout(
+                                &mut write_half,
+                                &out,
+                                write_timeout,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1432,7 +1447,12 @@ impl UnixSocketMcuServer {
                             )));
                             if let Ok(mut out) = serde_json::to_vec(&resp) {
                                 out.push(b'\n');
-                                let _ = write_half.write_all(&out).await;
+                                let _ = arkhe_safety_transport::write_strict_line_with_timeout(
+                                    &mut write_half,
+                                    &out,
+                                    write_timeout,
+                                )
+                                .await;
                             }
                             break;
                         }
@@ -1444,7 +1464,14 @@ impl UnixSocketMcuServer {
                                 break;
                             };
                             out.push(b'\n');
-                            if write_half.write_all(&out).await.is_err() {
+                            if arkhe_safety_transport::write_strict_line_with_timeout(
+                                &mut write_half,
+                                &out,
+                                write_timeout,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }
