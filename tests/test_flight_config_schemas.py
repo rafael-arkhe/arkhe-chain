@@ -425,6 +425,10 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
             start, end = vec["fc_arm_range"]
             fc_profile["modes"]["arm"]["range_start"] = start
             fc_profile["modes"]["arm"]["range_end"] = end
+        if "fc_additional_mode_range" in vec:
+            start, end = vec["fc_additional_mode_range"]
+            fc_profile["modes"]["additional_modes"][0]["range_start"] = start
+            fc_profile["modes"]["additional_modes"][0]["range_end"] = end
         if "fc_source_format" in vec:
             fc_profile["source_format"] = vec["fc_source_format"]
         if "fc_serial_rx_uarts" in vec:
@@ -441,8 +445,28 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
             "bench_safety": copy.deepcopy(base_bench_safety),
         }
 
-        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
         expected = vec["expected"]
+        if expected == "parse_error":
+            raw_bundle = json.dumps(bundle_payload, ensure_ascii=False)
+            if "raw_json_prefix" in vec:
+                raw_bundle = vec["raw_json_prefix"] + raw_bundle
+            if "raw_json_replace" in vec:
+                old, new = vec["raw_json_replace"]
+                assert old in raw_bundle, f"[{vec_id}] trecho alvo ausente no JSON base: {old!r}"
+                raw_bundle = raw_bundle.replace(old, new, 1)
+            with pytest.raises(normalizer.FlightConfigValidationError) as exc_info:
+                normalizer._parse_strict_json_bundle(raw_bundle)
+            assert "FAIL_CLOSED" in str(exc_info.value), (
+                f"[{vec_id}] erro F0.1 de parsing deve ser fail-closed: {exc_info.value}"
+            )
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert needle in str(exc_info.value), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {exc_info.value}"
+                )
+            continue
+
+        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
         if expected == "valid":
             assert errors == [], f"[{vec_id}] pacote integrado válido rejeitado: {errors}"
         elif expected == "schema_error":
@@ -995,3 +1019,137 @@ def test_manual_json_betaflight_requires_serial_rx_and_dshot() -> None:
     del manual_inav["motor_protocol"]
     del manual_inav["receiver"]["serial_rx_uarts"]
     assert normalizer.validate_profile(manual_inav, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_cli_validate_bundle_rejects_duplicate_keys_and_nfd_strings(tmp_path: Path) -> None:
+    valid_bundle: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    base_json = json.dumps(valid_bundle, indent=2, ensure_ascii=False)
+
+    # 1. Chaves JSON duplicadas contraditórias em failsafe.procedure e modes.arm.range_start
+    dup_failsafe_json = base_json.replace(
+        '"procedure": "DROP"',
+        '"procedure": "HOLD",\n      "procedure": "DROP"',
+        1,
+    )
+    dup_file = tmp_path / "dup_keys_bundle.json"
+    dup_file.write_text(dup_failsafe_json, encoding="utf-8")
+    dup_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(dup_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dup_proc.returncode != 0, "Chaves JSON duplicadas devem falhar fechado na CLI."
+    assert "FAIL_CLOSED:" in dup_proc.stderr
+    assert "duplicada" in dup_proc.stderr
+
+    dup_arm_json = base_json.replace(
+        '"range_start": 1700',
+        '"range_start": 900,\n        "range_start": 1700',
+        1,
+    )
+    dup_stdin_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=dup_arm_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dup_stdin_proc.returncode != 0, "Chave range_start duplicada deve falhar via stdin."
+    assert "FAIL_CLOSED:" in dup_stdin_proc.stderr
+    assert "duplicada" in dup_stdin_proc.stderr
+
+    # 2. String NFD crua (U+0301) em valor JSON deve falhar fechado (F0.1)
+    nfd_raw_json = base_json.replace('"STM32F405"', '"STM32F405-e\u0301"', 1)
+    nfd_raw_file = tmp_path / "nfd_raw_bundle.json"
+    nfd_raw_file.write_text(nfd_raw_json, encoding="utf-8")
+    nfd_raw_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(nfd_raw_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nfd_raw_proc.returncode != 0, "String NFD crua deve falhar fechado na CLI."
+    assert "FAIL_CLOSED:" in nfd_raw_proc.stderr
+    assert "NFC" in nfd_raw_proc.stderr
+
+    # 3. String NFD via escape JSON (\u0301) em valor e em chave deve falhar fechado após decode
+    nfd_escaped_val_json = base_json.replace('"STM32F405"', '"STM32F405-e\\u0301"', 1)
+    nfd_escaped_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_val_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nfd_escaped_proc.returncode != 0, "String NFD escapada (\\u0301) deve falhar fechado."
+    assert "FAIL_CLOSED:" in nfd_escaped_proc.stderr
+    assert "NFC" in nfd_escaped_proc.stderr
+
+    nfd_escaped_key_json = base_json.replace('"board":', '"board_e\\u0301":', 1)
+    nfd_key_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_key_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nfd_key_proc.returncode != 0, "Chave JSON NFD escapada deve falhar fechado."
+    assert "FAIL_CLOSED:" in nfd_key_proc.stderr
+    assert "NFC" in nfd_key_proc.stderr
+
+    # 4. Bypass float .0 via CLI --validate-bundle (always-armed, invertida, inalcançável e faixa invertida)
+    float_bypass_cases: list[tuple[str, dict[str, Any]]] = []
+
+    always_armed_f = copy.deepcopy(valid_bundle)
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    float_bypass_cases.append(("always_armed_float", always_armed_f))
+
+    inverted_switch_f = copy.deepcopy(valid_bundle)
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_end"] = 1300.0
+    float_bypass_cases.append(("inverted_switch_float", inverted_switch_f))
+
+    unreachable_f = copy.deepcopy(valid_bundle)
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_start"] = 1800.0
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100.0
+    unreachable_f["radio"]["arm_switch"]["armed_us"] = 1700.0
+    float_bypass_cases.append(("unreachable_armed_float", unreachable_f))
+
+    inverted_additional_f = copy.deepcopy(valid_bundle)
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_start"] = (
+        2000.0
+    )
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_end"] = 1000.0
+    float_bypass_cases.append(("inverted_additional_mode_float", inverted_additional_f))
+
+    for case_name, payload in float_bypass_cases:
+        proc = subprocess.run(
+            [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+            cwd=ROOT,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"[{case_name}] bypass float .0 deveria falhar na CLI."
+        assert "FAIL_CLOSED:" in proc.stderr, f"[{case_name}] stderr sem FAIL_CLOSED: {proc.stderr}"
+        assert "integer" in proc.stderr, (
+            f"[{case_name}] esperado erro de tipo integer: {proc.stderr}"
+        )

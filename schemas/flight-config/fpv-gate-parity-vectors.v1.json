@@ -276,6 +276,110 @@
       "fc_serial_rx_uarts": [],
       "expected": "schema_error",
       "expected_error_substring": "serial_rx_uarts"
+    },
+    {
+      "id": "bundle_float_dot_zero_always_armed_rejected",
+      "description": "Bypass float .0 always-armed (range_start=900.0, range_end=2100) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_arm_range": [900.0, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_float_dot_zero_inverted_switch_rejected",
+      "description": "Bypass float .0 com chave ARM invertida (range_start=900.0, range_end=1300.0) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_arm_range": [900.0, 1300.0],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_float_dot_zero_unreachable_armed_us_rejected",
+      "description": "Bypass float .0 com chave armada inalcançável (range 1800.0..2100.0 e armed_us=1700.0) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_arm_range": [1800.0, 2100.0],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 1700.0
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_float_dot_zero_inverted_arm_range_rejected",
+      "description": "Bypass float .0 com faixa invertida em modes.arm (2000.0..1000.0) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_arm_range": [2000.0, 1000.0],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_float_dot_zero_inverted_additional_mode_range_rejected",
+      "description": "Bypass float .0 com faixa invertida em modes.additional_modes (2000.0..1000.0) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_additional_mode_range": [2000.0, 1000.0],
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_float_dot_zero_radio_disarmed_us_rejected",
+      "description": "Bypass float .0 em radio.arm_switch.disarmed_us (1000.0) deve ser rejeitado por StrictDraft202012Validator.",
+      "fc_arm_range": [1700, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000.0,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "integer"
+    },
+    {
+      "id": "bundle_f01_duplicate_json_keys_rejected",
+      "description": "Perfil F0.1: chaves JSON duplicadas contraditórias no pacote bruto devem falhar fechado em _parse_strict_json_bundle().",
+      "raw_json_replace": [
+        "\"procedure\": \"DROP\"",
+        "\"procedure\": \"HOLD\", \"procedure\": \"DROP\""
+      ],
+      "expected": "parse_error",
+      "expected_error_substring": "duplicada"
+    },
+    {
+      "id": "bundle_f01_nfd_string_value_rejected",
+      "description": "Perfil F0.1: string fora da forma normal Unicode NFC (NFD) em payload JSON bruto deve falhar fechado em _parse_strict_json_bundle().",
+      "raw_json_replace": [
+        "\"STM32F405\"",
+        "\"STM32F405-e\u0301\""
+      ],
+      "expected": "parse_error",
+      "expected_error_substring": "NFC"
+    },
+    {
+      "id": "bundle_f01_escaped_nfd_string_value_rejected",
+      "description": "Perfil F0.1: string NFD via escape JSON (\\u0301) deve falhar fechado após decodificação em _parse_strict_json_bundle().",
+      "raw_json_replace": [
+        "\"STM32F405\"",
+        "\"STM32F405-e\\u0301\""
+      ],
+      "expected": "parse_error",
+      "expected_error_substring": "NFC"
+    },
+    {
+      "id": "bundle_f01_utf8_bom_rejected",
+      "description": "Perfil F0.1: BOM UTF-8 no início do pacote JSON bruto deve falhar fechado em _parse_strict_json_bundle().",
+      "raw_json_prefix": "\ufeff",
+      "expected": "parse_error",
+      "expected_error_substring": "BOM"
     }
   ]
 }
