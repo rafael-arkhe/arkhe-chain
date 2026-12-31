@@ -38,6 +38,7 @@ from reality_compiler.service_cli import (  # noqa: E402
     ComplianceStatus,
     EvidenceBundleInput,
     ExternalReviewEvidence,
+    InvalidPayloadError,
     RcLab001Evidence,
     ReadinessVerdict,
     RealityCompilerBackend,
@@ -47,6 +48,8 @@ from reality_compiler.service_cli import (  # noqa: E402
     SubsystemBinding,
     TestExecutionEvidence,
     Wave1DynamicBackend,
+    _load_cli_payload,
+    _load_evidence_file,
     build_fastapi_app,
     evaluate_readiness,
     main,
@@ -1079,3 +1082,188 @@ def test_canonical_criteria_ids_match_spec() -> None:
             assert tuple(chk["invariant_ids"]) == expected_invs
             assert tuple(chk["test_ids"]) == expected_tests
             assert canonical_test_ids_for_criterion(cid) == expected_tests
+
+
+def test_http_and_cli_reject_nan_infinity_and_duplicate_json_keys(tmp_path: Path) -> None:
+    """Teste consumidor fail-closed: HTTP e CLI rejeitam NaN/Infinity e chaves duplicadas."""
+    adversarial_observation_payloads: list[tuple[str, str]] = [
+        (
+            "nan",
+            '{"source_id":"sensor-01","epistemic_category":"OBSERVATION",'
+            '"is_synthetic":false,"payload":{"x":NaN}}',
+        ),
+        (
+            "infinity",
+            '{"source_id":"sensor-01","epistemic_category":"OBSERVATION",'
+            '"is_synthetic":false,"payload":{"x":Infinity}}',
+        ),
+        (
+            "neg_infinity",
+            '{"source_id":"sensor-01","epistemic_category":"OBSERVATION",'
+            '"is_synthetic":false,"payload":{"x":-Infinity}}',
+        ),
+        (
+            "duplicate_root_key",
+            '{"source_id":"sensor-01","source_id":"sensor-02",'
+            '"epistemic_category":"OBSERVATION","is_synthetic":false,"payload":{"x":1.0}}',
+        ),
+        (
+            "duplicate_nested_key",
+            '{"source_id":"sensor-01","epistemic_category":"OBSERVATION",'
+            '"is_synthetic":false,"payload":{"x":1.0,"x":2.0}}',
+        ),
+        (
+            "duplicate_nfc_key",
+            '{"source_id":"sensor-01","epistemic_category":"OBSERVATION",'
+            '"is_synthetic":false,"payload":{"\\u00e9":1.0,"e\\u0301":2.0}}',
+        ),
+    ]
+
+    # 1. Superfície HTTP stdlib: POST /reality-compiler/v1/observations -> 400 INVALID_JSON
+    service = RealityCompilerService()
+    with _running_http_server(service) as server:
+        for label, raw_json in adversarial_observation_payloads:
+            status, body = _http_json(
+                server.base_url,
+                "POST",
+                f"{API_PREFIX}/observations",
+                raw_bytes=raw_json.encode("utf-8"),
+            )
+            assert status == 400, f"HTTP deveria rejeitar {label} com 400"
+            assert body["error"]["code"] == "INVALID_JSON", f"HTTP código inesperado para {label}"
+
+    # 2. CLI _load_cli_payload (inline e stdin) e comando `ingest` -> InvalidPayloadError / exit 2
+    for label, raw_json in adversarial_observation_payloads:
+        with pytest.raises(InvalidPayloadError, match="FAIL_CLOSED") as exc_info:
+            _load_cli_payload(raw_json, io.StringIO(""))
+        assert exc_info.value.error_code == "INVALID_JSON", f"CLI inline {label}"
+
+        with pytest.raises(InvalidPayloadError, match="FAIL_CLOSED") as exc_stdin:
+            _load_cli_payload("-", io.StringIO(raw_json))
+        assert exc_stdin.value.error_code == "INVALID_JSON", f"CLI stdin {label}"
+
+        stderr_buf = io.StringIO()
+        exit_code = main(
+            ["ingest", "--payload", raw_json],
+            service=service,
+            stdout=io.StringIO(),
+            stderr=stderr_buf,
+        )
+        assert exit_code == EXIT_EPISTEMIC_OR_GATE_REJECTED, f"CLI ingest {label}"
+        assert json.loads(stderr_buf.getvalue())["error"]["code"] == "INVALID_JSON"
+
+    # 3. CLI _load_evidence_file e comando `readiness --evidence` -> InvalidPayloadError / exit 2
+    adversarial_evidence_payloads: list[tuple[str, str]] = [
+        ("evidence_nan", '{"rc_lab_001":{"seed":NaN}}'),
+        ("evidence_infinity", '{"rc_lab_001":{"seed":Infinity}}'),
+        ("evidence_neg_infinity", '{"rc_lab_001":{"seed":-Infinity}}'),
+        (
+            "evidence_duplicate_root",
+            '{"test_executions":[],"test_executions":[]}',
+        ),
+        (
+            "evidence_duplicate_nested",
+            '{"rc_lab_001":{"seed":42,"seed":99}}',
+        ),
+    ]
+    for label, raw_json in adversarial_evidence_payloads:
+        ev_file = tmp_path / f"{label}.json"
+        ev_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(InvalidPayloadError, match="FAIL_CLOSED") as exc_ev:
+            _load_evidence_file(ev_file)
+        assert exc_ev.value.error_code == "INVALID_JSON", f"_load_evidence_file {label}"
+
+        stderr_ev = io.StringIO()
+        exit_code = main(
+            ["readiness", "--evidence", str(ev_file)],
+            service=service,
+            stdout=io.StringIO(),
+            stderr=stderr_ev,
+        )
+        assert exit_code == EXIT_EPISTEMIC_OR_GATE_REJECTED, f"CLI readiness {label}"
+        assert json.loads(stderr_ev.getvalue())["error"]["code"] == "INVALID_JSON"
+
+
+def test_evidence_bundle_from_mapping_rejects_unknown_keys_fail_closed(tmp_path: Path) -> None:
+    """Teste consumidor fail-closed: EvidenceBundleInput.from_mapping rejeita chaves desconhecidas."""
+    valid_bundle_dict = _build_complete_evidence_bundle(include_external_review=True).to_dict()
+    parsed_valid = EvidenceBundleInput.from_mapping(valid_bundle_dict)
+    assert len(parsed_valid.test_executions) == 16
+
+    # 1. Chave desconhecida na raiz
+    bad_root = dict(valid_bundle_dict)
+    bad_root["unexpected_root_flag"] = True
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*unexpected_root_flag",
+    ):
+        EvidenceBundleInput.from_mapping(bad_root)
+
+    # 2. Chave desconhecida em item de test_executions (formato lista)
+    bad_test_list = dict(valid_bundle_dict)
+    mutated_execs = [dict(item) for item in valid_bundle_dict["test_executions"]]
+    mutated_execs[0]["injected_exec_key"] = "bypass"
+    bad_test_list["test_executions"] = mutated_execs
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*injected_exec_key",
+    ):
+        EvidenceBundleInput.from_mapping(bad_test_list)
+
+    # 3. Chave desconhecida em item de test_executions (formato mapping)
+    bad_test_map = {
+        "test_executions": {
+            "RC-T001": {
+                "invariant_id": "RC-I01",
+                "positive_evidence": ["ok"],
+                "negative_evidence": ["ok"],
+                "evidence_digest_sha256": "a" * 64,
+                "injected_map_key": 123,
+            }
+        }
+    }
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*injected_map_key",
+    ):
+        EvidenceBundleInput.from_mapping(bad_test_map)
+
+    # 4. Chave desconhecida em rc_lab_001
+    bad_lab = dict(valid_bundle_dict)
+    bad_lab["rc_lab_001"] = {**valid_bundle_dict["rc_lab_001"], "unexpected_lab_key": "x"}
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*unexpected_lab_key",
+    ):
+        EvidenceBundleInput.from_mapping(bad_lab)
+
+    # 5. Chave desconhecida em external_independent_review
+    bad_review = dict(valid_bundle_dict)
+    bad_review["external_independent_review"] = {
+        **valid_bundle_dict["external_independent_review"],
+        "unexpected_review_key": "x",
+    }
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*unexpected_review_key",
+    ):
+        EvidenceBundleInput.from_mapping(bad_review)
+
+    # 6. Chave desconhecida em rc_ac21_claims[*]
+    bad_claims = dict(valid_bundle_dict)
+    bad_claims["rc_ac21_claims"] = [{"claim_id": "c-1", "unexpected_claim_key": "x"}]
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*unexpected_claim_key",
+    ):
+        EvidenceBundleInput.from_mapping(bad_claims)
+
+    # 7. Via _load_evidence_file (entrada externa por arquivo JSON)
+    bad_file = tmp_path / "unknown_key_bundle.json"
+    bad_file.write_text(json.dumps(bad_root, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(
+        InvalidPayloadError,
+        match=r"FAIL_CLOSED: chaves desconhecidas proibidas.*unexpected_root_flag",
+    ):
+        _load_evidence_file(bad_file)
