@@ -1,9 +1,11 @@
 //! Testes de integração canônicos do plano P3 (`arkhe-p2p-core::privacy_overlay` -> `omninode`)
 //! em Domínio B (`I-06`, `P2P-AC13..AC15`).
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,8 +23,8 @@ use omninode_service::libp2p_transport::{
     send_request_with_privacy_policy, serve_libp2p_with_transport_handle, BoundTransportInfo,
 };
 use omninode_service::privacy_overlay::{
-    spawn_overlay_watchdog, OverlayError, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
-    PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
+    spawn_overlay_watchdog, OverlayError, OverlayProbe, OverlayTarget, PrivacyMode,
+    PrivacyOverlayEnforcer, PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
 };
 use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
@@ -184,12 +186,19 @@ async fn neg_omninode_uses_core_enforcer_and_blocks_clearnet_fallback() {
 
     // 2. Fallback clearnet é bloqueado fail-closed pelo PrivacyOverlayEnforcer do core em todos
     //    os modos restritos.
-    for mode in [PrivacyMode::TorOnion, PrivacyMode::WireGuard] {
+    for mode in [
+        PrivacyMode::TorOnion,
+        PrivacyMode::WireGuard,
+        PrivacyMode::TorOverWireGuard,
+    ] {
         let mut invalid = match mode {
             PrivacyMode::TorOnion => {
                 PrivacyOverlayPolicy::tor_only("127.0.0.1:9050".parse().unwrap())
             }
             PrivacyMode::WireGuard => PrivacyOverlayPolicy::wireguard_only("wg0"),
+            PrivacyMode::TorOverWireGuard => {
+                PrivacyOverlayPolicy::tor_over_wireguard("127.0.0.1:9050".parse().unwrap(), "wg0")
+            }
             PrivacyMode::Standard => unreachable!(),
         };
         invalid.allow_clearnet_fallback = true;
@@ -607,6 +616,49 @@ async fn runtime_swarm_blocks_clearnet_dial_when_tor_sidecar_drops_after_boot() 
     health_handle.abort();
 }
 
+fn extract_k8s_omninode_env(deployment_yaml: &str) -> HashMap<String, String> {
+    let mut env_vars = HashMap::new();
+    let mut current_name: Option<String> = None;
+
+    for line in deployment_yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- name:") {
+            let name = rest.trim().trim_matches('"').trim_matches('\'');
+            if name.starts_with("OMNINODE_") {
+                current_name = Some(name.to_string());
+            } else {
+                current_name = None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("value:") {
+            if let Some(name) = current_name.take() {
+                let value = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                env_vars.insert(name, value);
+            }
+        } else if trimmed.starts_with("valueFrom:") {
+            current_name = None;
+        }
+    }
+
+    env_vars
+}
+
+fn extract_systemd_omninode_env(service_unit: &str) -> HashMap<String, String> {
+    let mut env_vars = HashMap::new();
+    for line in service_unit.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Environment=") {
+            if let Some((key, val)) = rest.split_once('=') {
+                let key = key.trim();
+                if key.starts_with("OMNINODE_") {
+                    let value = val.trim().trim_matches('"').trim_matches('\'').to_string();
+                    env_vars.insert(key.to_string(), value);
+                }
+            }
+        }
+    }
+    env_vars
+}
+
 #[test]
 fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -624,10 +676,42 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     assert!(deployment.contains("name: omninode"));
     assert!(deployment.contains("name: tor"));
     assert!(deployment.contains("name: wireguard"));
-    assert!(deployment.contains("OMNINODE_PRIVACY_MODE"));
-    assert!(deployment.contains("tor_over_wireguard"));
-    assert!(deployment.contains("OMNINODE_ALLOW_CLEARNET_FALLBACK"));
-    assert!(deployment.contains("\"false\""));
+
+    // Extrai as variáveis OMNINODE_* reais do Deployment e valida o boot via PrivacyMode + PrivacyOverlayPolicy.
+    let k8s_env = extract_k8s_omninode_env(&deployment);
+    let k8s_mode_raw = k8s_env
+        .get("OMNINODE_PRIVACY_MODE")
+        .expect("k8s/deployment.yaml deve declarar OMNINODE_PRIVACY_MODE");
+    let k8s_mode = PrivacyMode::from_str(k8s_mode_raw).expect(
+        "OMNINODE_PRIVACY_MODE de k8s/deployment.yaml deve ser aceito por PrivacyMode::from_str",
+    );
+    assert_eq!(k8s_mode, PrivacyMode::TorOverWireGuard);
+    assert!(k8s_mode.requires_tor());
+    assert!(k8s_mode.requires_wireguard());
+    assert!(!k8s_mode.allows_direct_clearnet());
+    assert_eq!(
+        k8s_env
+            .get("OMNINODE_ALLOW_CLEARNET_FALLBACK")
+            .map(String::as_str),
+        Some("false")
+    );
+    let k8s_policy = PrivacyOverlayPolicy::from_env_with_lookup(|key| {
+        k8s_env
+            .get(key)
+            .cloned()
+            .ok_or(std::env::VarError::NotPresent)
+    })
+    .expect("boot com variáveis exatas de k8s/deployment.yaml deve validar sem erro de parser");
+    assert_eq!(k8s_policy.mode, PrivacyMode::TorOverWireGuard);
+    assert_eq!(
+        k8s_policy.tor_socks_addr,
+        Some("127.0.0.1:9050".parse().unwrap())
+    );
+    assert_eq!(k8s_policy.wireguard_interface.as_deref(), Some("wg0"));
+    assert!(!k8s_policy.allow_clearnet_fallback);
+    k8s_policy
+        .validate()
+        .expect("política carregada de k8s/deployment.yaml deve passar validate()");
 
     let netpol = std::fs::read_to_string(manifest_dir.join("k8s/network-policy.yaml"))
         .expect("ler k8s/network-policy.yaml");
@@ -648,8 +732,284 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let systemd_omni = std::fs::read_to_string(manifest_dir.join("systemd/arkhe-omninode.service"))
         .expect("ler systemd/arkhe-omninode.service");
     assert!(systemd_omni.contains("BindsTo=arkhe-omninode-wg.service arkhe-omninode-tor.service"));
-    assert!(systemd_omni.contains("OMNINODE_PRIVACY_MODE=tor_over_wireguard"));
-    assert!(systemd_omni.contains("OMNINODE_ALLOW_CLEARNET_FALLBACK=false"));
+
+    // Extrai as variáveis OMNINODE_* reais da unidade systemd e valida o boot via PrivacyMode + PrivacyOverlayPolicy.
+    let systemd_env = extract_systemd_omninode_env(&systemd_omni);
+    let systemd_mode_raw = systemd_env
+        .get("OMNINODE_PRIVACY_MODE")
+        .expect("systemd/arkhe-omninode.service deve declarar OMNINODE_PRIVACY_MODE");
+    let systemd_mode = PrivacyMode::from_str(systemd_mode_raw).expect(
+        "OMNINODE_PRIVACY_MODE de systemd/arkhe-omninode.service deve ser aceito por PrivacyMode::from_str",
+    );
+    assert_eq!(systemd_mode, PrivacyMode::TorOverWireGuard);
+    assert_eq!(
+        systemd_env
+            .get("OMNINODE_ALLOW_CLEARNET_FALLBACK")
+            .map(String::as_str),
+        Some("false")
+    );
+    let systemd_policy = PrivacyOverlayPolicy::from_env_with_lookup(|key| {
+        systemd_env
+            .get(key)
+            .cloned()
+            .ok_or(std::env::VarError::NotPresent)
+    })
+    .expect("boot com variáveis exatas de systemd/arkhe-omninode.service deve validar sem erro");
+    assert_eq!(systemd_policy, k8s_policy);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedSocks5Connect {
+    atyp: u8,
+    host: String,
+    port: u16,
+}
+
+async fn spawn_forwarding_socks5_proxy(
+    backend_addr: SocketAddr,
+) -> (
+    SocketAddr,
+    Arc<tokio::sync::Mutex<Vec<RecordedSocks5Connect>>>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("iniciar proxy SOCKS5 encaminhador");
+    let proxy_addr = listener.local_addr().expect("endereço do proxy SOCKS5");
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut client, _)) = accept_res else {
+                break;
+            };
+            let rec = Arc::clone(&recorded_clone);
+            tokio::spawn(async move {
+                let mut greeting = [0u8; 2];
+                if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; greeting[1] as usize];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if client.write_all(&[0x05, 0x00]).await.is_err() {
+                    return;
+                }
+
+                // Sonda de saúde encerra após o greeting; discagem real envia CONNECT (CMD=0x01).
+                let mut req_hdr = [0u8; 4];
+                if client.read_exact(&mut req_hdr).await.is_err() {
+                    return;
+                }
+                if req_hdr[0] != 0x05 || req_hdr[1] != 0x01 {
+                    let _ = client
+                        .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                }
+
+                let atyp = req_hdr[3];
+                let host = match atyp {
+                    0x03 => {
+                        let mut len_buf = [0u8; 1];
+                        if client.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let mut domain = vec![0u8; len_buf[0] as usize];
+                        if client.read_exact(&mut domain).await.is_err() {
+                            return;
+                        }
+                        String::from_utf8_lossy(&domain).into_owned()
+                    }
+                    _ => return,
+                };
+                let mut port_buf = [0u8; 2];
+                if client.read_exact(&mut port_buf).await.is_err() {
+                    return;
+                }
+                let port = u16::from_be_bytes(port_buf);
+
+                rec.lock()
+                    .await
+                    .push(RecordedSocks5Connect { atyp, host, port });
+
+                let Ok(mut upstream) = TcpStream::connect(backend_addr).await else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    (proxy_addr, recorded, stop_tx, handle)
+}
+
+#[tokio::test]
+async fn send_request_with_privacy_policy_routes_onion_via_socks5_and_fails_closed_on_tor_or_wg_drop(
+) {
+    let sys_net = unique_temp_dir("tor-over-wg-dial");
+    write_fake_wg_interface(&sys_net, "wg0", "unknown", "0x10d1");
+    let probe = SidecarOverlayProbe::with_sys_net_root(&sys_net);
+
+    // 1. Sobe um OmniNodeServer real em loopback para servir ChainStatus via túnel SOCKS5.
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        Keypair::generate_ed25519(),
+        Arc::new(AllowAllAdmissionPolicy),
+    )
+    .with_insecure_no_kya_handshake();
+    let monitor = OmniNodeHealthMonitor::new(&server);
+    let (shutdown_srv_tx, shutdown_srv_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        let monitor = monitor.clone();
+        async move {
+            server
+                .serve_until_with_health_and_addr(shutdown_srv_rx, &monitor, Some(bound_tx))
+                .await
+        }
+    });
+
+    let (server_peer_id, bound_addr) = bound_rx.await.expect("servidor OmniNode vinculado");
+    let server_socket = match OverlayTarget::from_multiaddr(&bound_addr).unwrap() {
+        OverlayTarget::Socket(addr) => addr,
+        other => panic!("esperado SocketAddr, obtido {other:?}"),
+    };
+
+    let (proxy_addr, recorded, proxy_stop_tx, proxy_handle) =
+        spawn_forwarding_socks5_proxy(server_socket).await;
+
+    let onion_host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion";
+    let onion_multiaddr: Multiaddr = format!("/dns4/{onion_host}/tcp/{}", server_socket.port())
+        .parse()
+        .expect("Multiaddr .onion válido");
+    let client_kp = Keypair::generate_ed25519();
+
+    // 2. Sob PrivacyMode::TorOnion, send_request_with_privacy_policy DEVE rotear .onion via SOCKS5.
+    let tor_policy =
+        PrivacyOverlayPolicy::tor_only(proxy_addr).with_probe_timeout(Duration::from_millis(500));
+    let tor_resp = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_multiaddr.clone(),
+        &OmniNodeRequest::ChainStatus,
+        &tor_policy,
+        &probe,
+    )
+    .await
+    .expect("TorOnion deve rotear destino .onion pelo proxy SOCKS5 local");
+    assert!(matches!(tor_resp, OmniNodeResponse::ChainStatus { .. }));
+
+    // 3. Sob PrivacyMode::TorOverWireGuard, valida Tor + wg0 juntos e roteia .onion via SOCKS5.
+    let tor_wg_policy = PrivacyOverlayPolicy::tor_over_wireguard(proxy_addr, "wg0")
+        .with_probe_timeout(Duration::from_millis(500));
+    let health = probe
+        .probe(&tor_wg_policy)
+        .await
+        .expect("sonda TorOverWireGuard deve aprovar com Tor e wg0 saudáveis");
+    assert_eq!(health.mode, PrivacyMode::TorOverWireGuard);
+    assert_eq!(health.tor_reachable, Some(true));
+    assert_eq!(health.wireguard_up, Some(true));
+    assert!(health.clearnet_blocked);
+
+    let tor_wg_resp = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_multiaddr.clone(),
+        &OmniNodeRequest::ChainStatus,
+        &tor_wg_policy,
+        &probe,
+    )
+    .await
+    .expect("TorOverWireGuard deve rotear destino .onion pelo proxy SOCKS5 local");
+    assert!(matches!(tor_wg_resp, OmniNodeResponse::ChainStatus { .. }));
+
+    // Confirma que ambas as chamadas atravessaram o proxy SOCKS5 com ATYP=0x03 (DNS remoto).
+    {
+        let connects = recorded.lock().await;
+        assert_eq!(connects.len(), 2);
+        for connect in connects.iter() {
+            assert_eq!(connect.atyp, 0x03);
+            assert_eq!(connect.host, onion_host);
+            assert_eq!(connect.port, server_socket.port());
+        }
+    }
+
+    // 4. Se wg0 cair para down, TorOverWireGuard falha fechado sem tocar no proxy SOCKS5.
+    write_fake_wg_interface(&sys_net, "wg0", "down", "0x1000");
+    let wg_down_err = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_multiaddr.clone(),
+        &OmniNodeRequest::ChainStatus,
+        &tor_wg_policy,
+        &probe,
+    )
+    .await
+    .expect_err("TorOverWireGuard deve falhar fechado quando wg0 fica down");
+    assert_eq!(wg_down_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(
+        wg_down_err.to_string().contains("wg0"),
+        "erro deve identificar wg0 down, obtido: {wg_down_err}"
+    );
+    assert_eq!(
+        recorded.lock().await.len(),
+        2,
+        "nenhum novo CONNECT SOCKS5 deve ocorrer quando wg0 está down"
+    );
+
+    // 5. Restaura wg0 e derruba o proxy SOCKS5: TorOnion e TorOverWireGuard falham fechado.
+    write_fake_wg_interface(&sys_net, "wg0", "unknown", "0x10d1");
+    let _ = proxy_stop_tx.send(());
+    let _ = proxy_handle.await;
+
+    let tor_down_err = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_multiaddr.clone(),
+        &OmniNodeRequest::ChainStatus,
+        &tor_policy,
+        &probe,
+    )
+    .await
+    .expect_err("TorOnion deve falhar fechado quando o proxy SOCKS5 cai");
+    assert_eq!(tor_down_err.kind(), io::ErrorKind::ConnectionRefused);
+
+    let tor_wg_down_err = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_multiaddr,
+        &OmniNodeRequest::ChainStatus,
+        &tor_wg_policy,
+        &probe,
+    )
+    .await
+    .expect_err("TorOverWireGuard deve falhar fechado quando o proxy SOCKS5 cai");
+    assert_eq!(tor_wg_down_err.kind(), io::ErrorKind::ConnectionRefused);
+
+    let _ = shutdown_srv_tx.send(());
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&sys_net);
 }
 
 #[tokio::test]
