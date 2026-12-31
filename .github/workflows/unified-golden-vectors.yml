@@ -36,6 +36,8 @@ jobs:
           extra-paths: |
             tests/vectors/akg_unified_v1.json
             tests/vectors/akg_federated_conformance_v1.json
+            docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1/**
+            evidence/aaca-evidence-api/cbor_polyglot_conformance_test.go
             .github/workflows/unified-golden-vectors.yml
 
   verify-unified-vectors:
@@ -71,3 +73,15 @@ jobs:
           cargo test -p arkhe-verify-wasm --test federated_conformance
           cargo test -p arkhe-core --lib rfc0002
           cargo test -p arkhe-core --features legacy-empty-ctx-verify --lib rfc0002
+
+      - name: Setup Go toolchain for CBOR polyglot conformance verifier
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: evidence/aaca-evidence-api/go.mod
+          cache: false
+
+      - name: Verify CBOR polyglot corpus v0.1 in Go (34 fixtures + PL-NEG-001..016)
+        working-directory: evidence/aaca-evidence-api
+        run: |
+          go vet ./...
+          go test -v -race -count=1 ./...
