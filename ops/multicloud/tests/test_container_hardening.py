@@ -1,4 +1,10 @@
-"""Testes de contrato para healthchecks de containers, hardening não-root e toolchain Rust."""
+"""Testes de contrato para healthchecks de containers, hardening não-root e toolchain Rust.
+
+Contrato canônico de healthcheck (`--probe-readyz`, sem `curl` nem `fetch(` inline):
+- `mcp` (`ops/mcp/Dockerfile`): `["CMD", "node", "src/index.js", "--probe-readyz"]`
+- `runtime` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
+- `runtime-gpu` (`ops/runtime/Dockerfile`): `["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]`
+"""
 
 from __future__ import annotations
 
@@ -34,6 +40,21 @@ DEPENDABOT_EXCLUDED_DIR_PARTS = frozenset(
 )
 DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
 MAX_DEPENDABOT_OPEN_PRS = 5
+
+# Contrato canônico de healthcheck `--probe-readyz` entre `docker-compose.yml`
+# e os Dockerfiles finais (`ops/mcp/Dockerfile` e `ops/runtime/Dockerfile`),
+# sem dependência de `curl` nem `fetch(` inline.
+CANONICAL_PROBE_READYZ_HEALTHCHECKS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "mcp": ("ops/mcp/Dockerfile", ("CMD", "node", "src/index.js", "--probe-readyz")),
+    "runtime": (
+        "ops/runtime/Dockerfile",
+        ("CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"),
+    ),
+    "runtime-gpu": (
+        "ops/runtime/Dockerfile",
+        ("CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"),
+    ),
+}
 
 
 def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
@@ -172,6 +193,15 @@ def _final_stage_user(stage_lines: list[str]) -> str | None:
         if match:
             user_value = match.group(1).strip()
     return user_value
+
+
+def _final_stage_healthcheck(stage_lines: list[str]) -> str | None:
+    """Retorna a última instrução HEALTHCHECK declarada no estágio final."""
+    healthcheck_line: str | None = None
+    for line in stage_lines:
+        if re.match(r"^HEALTHCHECK\s+", line, flags=re.IGNORECASE):
+            healthcheck_line = line.strip()
+    return healthcheck_line
 
 
 def _is_nonroot_user(user_spec: str | None) -> bool:
