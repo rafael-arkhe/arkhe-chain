@@ -409,7 +409,7 @@ fn validate_read_bounds(max_line_bytes: usize, timeout: Duration) -> Result<(), 
     Ok(())
 }
 
-fn classify_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
+pub(crate) fn classify_io_error(err: std::io::Error, timeout: Duration) -> TransportError {
     match err.kind() {
         ErrorKind::TimedOut | ErrorKind::WouldBlock => TransportError::ReadTimeout {
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),

@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Modo padrão estrito de permissão POSIX para sockets Unix endurecidos (`0o600`).
@@ -100,16 +100,35 @@ impl HardenedConnectionGuard {
     /// configurado no listener.
     pub async fn read_frame_line<R>(
         &self,
-        _reader: &mut R,
-        _buf: &mut Vec<u8>,
-        _max_bytes: usize,
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+        max_bytes: usize,
     ) -> Result<usize, TransportError>
     where
         R: AsyncBufRead + Unpin,
     {
-        Err(TransportError::Io(
-            "HardenedConnectionGuard::read_frame_line ainda não implementado".into(),
-        ))
+        if max_bytes == 0 {
+            return Err(TransportError::InvalidLimits(
+                "max_bytes deve ser maior que zero".into(),
+            ));
+        }
+        buf.clear();
+        let limit = (max_bytes as u64).saturating_add(1);
+        match tokio::time::timeout(self.read_timeout, reader.take(limit).read_until(b'\n', buf))
+            .await
+        {
+            Err(_elapsed) => {
+                buf.clear();
+                Err(TransportError::ReadTimeout {
+                    timeout_ms: u64::try_from(self.read_timeout.as_millis()).unwrap_or(u64::MAX),
+                })
+            }
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(err)) => {
+                buf.clear();
+                Err(crate::classify_io_error(err, self.read_timeout))
+            }
+        }
     }
 }
 
@@ -162,11 +181,24 @@ impl HardenedUnixListener {
         socket_path: P,
         config: HardenedUnixListenerConfig,
     ) -> Result<Self, TransportError> {
-        let _ = socket_path.as_ref();
         config.validate()?;
-        Err(TransportError::Io(
-            "HardenedUnixListener::bind ainda não implementado".into(),
-        ))
+        #[cfg(unix)]
+        {
+            let socket_path = socket_path.as_ref().to_path_buf();
+            let listener = crate::bind_restricted_unix_listener(&socket_path)?;
+            let semaphore = Arc::new(Semaphore::new(config.max_concurrent_connections));
+            Ok(Self {
+                socket_path,
+                config,
+                listener,
+                semaphore,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path.as_ref();
+            Err(TransportError::UnsupportedPlatform)
+        }
     }
 
     /// Caminho do arquivo de socket vinculado.
@@ -185,12 +217,46 @@ impl HardenedUnixListener {
     }
 
     /// Aceita a próxima conexão autorizada via `SO_PEERCRED` com slot de semáforo disponível.
+    ///
+    /// Peers com UID não autorizado ou quando o semáforo de concorrência está esgotado têm
+    /// suas conexões encerradas imediatamente (*fail-closed*) sem interromper o loop de aceite.
     #[cfg(unix)]
     pub async fn accept(&self) -> Result<HardenedUnixConnection, TransportError> {
-        let _ = &self.listener;
-        Err(TransportError::Io(
-            "HardenedUnixListener::accept ainda não implementado".into(),
-        ))
+        loop {
+            let (stream, _) = self.listener.accept().await.map_err(|e| {
+                TransportError::Io(format!(
+                    "falha ao aceitar conexão no socket Unix {}: {e}",
+                    self.socket_path.display()
+                ))
+            })?;
+            let peer_credentials = match crate::read_peer_credentials(&stream) {
+                Ok(creds) => creds,
+                Err(_) => {
+                    drop(stream);
+                    continue;
+                }
+            };
+            if !self
+                .config
+                .allowed_peer_uids
+                .contains(&peer_credentials.uid)
+            {
+                drop(stream);
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            return Ok(HardenedUnixConnection {
+                stream,
+                guard: HardenedConnectionGuard {
+                    peer_credentials,
+                    read_timeout: self.config.read_timeout,
+                    _permit: permit,
+                },
+            });
+        }
     }
 
     /// Executa o loop de aceite endurecido até `shutdown`, despachando cada conexão autorizada
@@ -198,16 +264,249 @@ impl HardenedUnixListener {
     #[cfg(unix)]
     pub async fn serve_with_shutdown<F, H, Fut>(
         self,
-        _shutdown: F,
-        _handler: H,
+        shutdown: F,
+        handler: H,
     ) -> Result<(), TransportError>
     where
         F: Future<Output = ()>,
         H: Fn(HardenedUnixConnection) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        Err(TransportError::Io(
-            "HardenedUnixListener::serve_with_shutdown ainda não implementado".into(),
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    return Ok(());
+                }
+                accepted = self.accept() => {
+                    let conn = accepted?;
+                    tokio::spawn(handler(conn));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HardenedUnixListener {
+    fn drop(&mut self) {
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_socket_path(label: &str) -> PathBuf {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "arkhe-hardened-uds-{label}-{}-{seq}.sock",
+            std::process::id()
         ))
+    }
+
+    #[test]
+    fn config_rejects_insecure_mode_empty_uids_and_zero_limits() {
+        let base = HardenedUnixListenerConfig::default();
+        assert!(base.validate().is_ok());
+
+        let bad_mode = HardenedUnixListenerConfig {
+            socket_mode: 0o666,
+            ..base.clone()
+        };
+        assert!(matches!(
+            bad_mode.validate(),
+            Err(TransportError::SocketPermissions { mode: 0o666, .. })
+        ));
+
+        let empty_uids = HardenedUnixListenerConfig {
+            allowed_peer_uids: vec![],
+            ..base.clone()
+        };
+        assert_eq!(empty_uids.validate(), Err(TransportError::EmptyUidPolicy));
+
+        let zero_conns = HardenedUnixListenerConfig {
+            max_concurrent_connections: 0,
+            ..base.clone()
+        };
+        assert!(matches!(
+            zero_conns.validate(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+
+        let zero_timeout = HardenedUnixListenerConfig {
+            read_timeout: Duration::ZERO,
+            ..base
+        };
+        assert!(matches!(
+            zero_timeout.validate(),
+            Err(TransportError::InvalidLimits(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hardened_listener_enforces_0600_peercred_semaphore_and_timeout() {
+        let my_uid = current_effective_uid();
+        let other_uid = if my_uid == u32::MAX {
+            my_uid - 1
+        } else {
+            my_uid + 1
+        };
+
+        // 1. Rejeita UID não autorizado via SO_PEERCRED.
+        let unauth_sock = temp_socket_path("unauth");
+        let unauth_listener = HardenedUnixListener::bind(
+            &unauth_sock,
+            HardenedUnixListenerConfig {
+                socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+                allowed_peer_uids: vec![other_uid],
+                max_concurrent_connections: 4,
+                read_timeout: Duration::from_millis(150),
+            },
+        )
+        .expect("bind listener com UID distinto");
+        let mode = std::fs::metadata(&unauth_sock)
+            .expect("metadados do socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let (tx_unauth, rx_unauth) = tokio::sync::oneshot::channel::<()>();
+        let unauth_task = tokio::spawn(async move {
+            unauth_listener
+                .serve_with_shutdown(
+                    async move {
+                        let _ = rx_unauth.await;
+                    },
+                    |conn| async move {
+                        let (_r, mut w, _g) = conn.into_split();
+                        let _ = w.write_all(b"OK\n").await;
+                    },
+                )
+                .await
+        });
+
+        let mut client = UnixStream::connect(&unauth_sock)
+            .await
+            .expect("conectar ao socket não autorizado");
+        let mut resp = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut resp))
+            .await
+            .expect("peer não autorizado deve ser encerrado rapidamente")
+            .expect("ler EOF de rejeição");
+        assert_eq!(n, 0, "peer não autorizado não pode receber dados");
+        let _ = tx_unauth.send(());
+        let _ = unauth_task.await;
+
+        // 2. Aplica semáforo (max_concurrent_connections = 1) e read_timeout.
+        let auth_sock = temp_socket_path("auth");
+        let auth_listener = HardenedUnixListener::bind(
+            &auth_sock,
+            HardenedUnixListenerConfig {
+                socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+                allowed_peer_uids: vec![my_uid],
+                max_concurrent_connections: 1,
+                read_timeout: Duration::from_millis(120),
+            },
+        )
+        .expect("bind listener autorizado");
+
+        let (tx_auth, rx_auth) = tokio::sync::oneshot::channel::<()>();
+        let auth_task = tokio::spawn(async move {
+            auth_listener
+                .serve_with_shutdown(
+                    async move {
+                        let _ = rx_auth.await;
+                    },
+                    |conn| async move {
+                        let (r, mut w, guard) = conn.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = Vec::new();
+                        if let Ok(n) = guard.read_frame_line(&mut reader, &mut line, 1024).await {
+                            if n > 0 {
+                                let _ = w.write_all(b"PONG\n").await;
+                                let _ = w.flush().await;
+                            }
+                        }
+                    },
+                )
+                .await
+        });
+
+        // Cliente lento segura o único slot do semáforo sem enviar '\n'.
+        let mut slow = UnixStream::connect(&auth_sock)
+            .await
+            .expect("conectar cliente lento");
+        slow.write_all(b"partial-without-newline")
+            .await
+            .expect("escrever quadro parcial");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Segunda conexão simultânea deve ser rejeitada pelo semáforo (EOF ou ConnectionReset).
+        let mut overflow = UnixStream::connect(&auth_sock)
+            .await
+            .expect("conectar cliente excedente");
+        let _ = overflow.write_all(b"PING\n").await;
+        let mut overflow_resp = Vec::new();
+        let overflow_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            overflow.read_to_end(&mut overflow_resp),
+        )
+        .await
+        .expect("cliente excedente deve ser rejeitado sem travar");
+        assert!(
+            matches!(overflow_res, Ok(0))
+                || matches!(
+                    overflow_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "cliente excedente acima do semáforo deve ser encerrado fail-closed, obtido: {overflow_res:?}"
+        );
+        assert!(
+            overflow_resp.is_empty(),
+            "cliente excedente não pode receber dados"
+        );
+
+        // Cliente lento deve sofrer despejo pelo read_timeout e liberar o semáforo.
+        let mut slow_resp = Vec::new();
+        let slow_res =
+            tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut slow_resp))
+                .await
+                .expect("cliente lento deve ser encerrado pelo read_timeout");
+        assert!(
+            matches!(slow_res, Ok(0))
+                || matches!(
+                    slow_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "cliente lento deve ser encerrado pelo read_timeout, obtido: {slow_res:?}"
+        );
+        assert!(slow_resp.is_empty());
+
+        // Após liberação do semáforo, cliente legítimo recebe resposta normalmente.
+        let mut good = UnixStream::connect(&auth_sock)
+            .await
+            .expect("conectar cliente legítimo");
+        good.write_all(b"PING\n")
+            .await
+            .expect("escrever cliente legítimo");
+        let mut good_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), good.read_to_end(&mut good_resp))
+            .await
+            .expect("cliente legítimo deve responder dentro do prazo")
+            .expect("ler resposta do cliente legítimo");
+        assert_eq!(good_resp, b"PONG\n");
+
+        let _ = tx_auth.send(());
+        let _ = auth_task.await;
     }
 }
