@@ -11,7 +11,6 @@ import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -2643,7 +2642,7 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.KNOWN_RULES)
         self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.RULE_ENUM)
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.RULE_ENUM)
-        self.assertIn(linter.sql_ast_backend(), {"pglast", "fallback"})
+        self.assertEqual(linter.sql_ast_backend(), "pglast")
 
         allow_sql = (
             "-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade legada documentada)\n"
@@ -2657,6 +2656,29 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, allowed)
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, allowed)
 
+    def test_fails_closed_when_pglast_is_unavailable(self) -> None:
+        probe = (
+            "import importlib.abc, sys\n"
+            "class _BlockPglast(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        if fullname == 'pglast' or fullname.startswith('pglast.'):\n"
+            "            raise ModuleNotFoundError(\"No module named 'pglast'\")\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockPglast())\n"
+            f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+            "import check_sql_migrations_zero_downtime\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0, "Import sem pglast deve falhar fechado (exit != 0)")
+        self.assertIn("ImportError", res.stderr)
+        self.assertIn("FAIL_CLOSED", res.stderr)
+        self.assertIn("pglast>=7.0", res.stderr)
+
     def test_rejects_timestamp_without_tz_and_fk_missing_on_delete(self) -> None:
         unsafe_sql = """
         -- zero-downtime-allow: BLOCKING_ALTER_COLUMN_TYPE (teste isolado de TIMESTAMP_WITHOUT_TZ)
@@ -2667,6 +2689,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             occurred_at timestamp NOT NULL,
             recorded_at timestamp(6) WITHOUT TIME ZONE,
             exported_at pg_catalog.timestamp,
+            quoted_ts "timestamp" NOT NULL,
+            pg_quoted_ts pg_catalog."timestamp",
+            both_quoted_ts "pg_catalog"."timestamp",
             account_id uuid NOT NULL REFERENCES accounts(id),
             parent_id uuid REFERENCES ledger_events_bad(id) ON UPDATE CASCADE,
             batch_id uuid NOT NULL,
@@ -2751,8 +2776,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             )
             self.assertEqual(
                 len(ts_findings),
-                6,
-                f"[{mode_label}] esperadas 6 violações TIMESTAMP_WITHOUT_TZ, obtidas: {ts_findings}",
+                9,
+                f"[{mode_label}] esperadas 9 violações TIMESTAMP_WITHOUT_TZ, obtidas: {ts_findings}",
             )
             self.assertEqual(
                 len(fk_findings),
@@ -2763,6 +2788,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             self.assertIn("`ledger_events_bad.occurred_at`", joined_ts)
             self.assertIn("`ledger_events_bad.recorded_at`", joined_ts)
             self.assertIn("`ledger_events_bad.exported_at`", joined_ts)
+            self.assertIn("`ledger_events_bad.quoted_ts`", joined_ts)
+            self.assertIn("`ledger_events_bad.pg_quoted_ts`", joined_ts)
+            self.assertIn("`ledger_events_bad.both_quoted_ts`", joined_ts)
             self.assertIn("`ledger_events_bad.settled_at`", joined_ts)
             self.assertIn("`do_bad_rel.seen_at`", joined_ts)
 
@@ -2791,13 +2819,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 f"[{mode_label}] opt-out explícito deve ser respeitado",
             )
 
-        # 1. Valida o backend ativo (pglast AST quando instalado, ou fallback).
-        _assert_contract(linter.sql_ast_backend())
-
-        # 2. Força o caminho fallback fail-closed para garantir proteção mesmo sem pglast.
-        with mock.patch.object(linter, "_pglast", None):
-            self.assertEqual(linter.sql_ast_backend(), "fallback")
-            _assert_contract("forced_fallback")
+        # Valida exclusivamente o backend AST pglast obrigatório.
+        self.assertEqual(linter.sql_ast_backend(), "pglast")
+        _assert_contract("pglast")
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:

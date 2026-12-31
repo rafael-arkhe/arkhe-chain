@@ -49,19 +49,20 @@ try:
     from pglast import ast as _pg_ast
     from pglast import enums as _pg_enums
     from pglast import parser as _pg_parser
-except ImportError:  # pragma: no cover - exercitado via testes de fallback fail-closed
-    _pglast = None  # type: ignore[assignment]
-    _pg_ast = None  # type: ignore[assignment]
-    _pg_enums = None  # type: ignore[assignment]
-    _pg_parser = None  # type: ignore[assignment]
+except ImportError as exc:
+    raise ImportError(
+        "FAIL_CLOSED: dependência obrigatória `pglast>=7.0` ausente para inspeção AST "
+        "PostgreSQL de migrações SQL; instale com `pip install 'pglast>=7.0'` ou "
+        "`pip install -r ops/multicloud/evidence/requirements.txt`."
+    ) from exc
 
 LockTimeoutScope = Literal["none", "local", "session"]
-SqlAstBackend = Literal["pglast", "fallback"]
+SqlAstBackend = Literal["pglast"]
 
 
 def sql_ast_backend() -> SqlAstBackend:
-    """Retorna o backend ativo de inspeção AST PostgreSQL (`pglast` ou `fallback`)."""
-    return "pglast" if _pglast is not None else "fallback"
+    """Retorna o backend ativo de inspeção AST PostgreSQL (`pglast`)."""
+    return "pglast"
 
 
 ROOT = Path(__file__).resolve().parents[1]
