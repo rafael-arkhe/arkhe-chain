@@ -171,6 +171,7 @@ fn build_boundary_state(
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(AcalMonitorService::new()),
         fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
+        agi_protocol_verifier: None,
     })
 }
 
@@ -537,6 +538,7 @@ async fn canonical_work_release_software_enforces_strict_inv_arkhe_17_phi_c_and_
                     None::<(
                         &dyn arkhe_kernel::broker::AsyncDispatchJournal,
                         &dyn arkhe_kernel::broker::AsyncCapabilityExecutor,
+                        &dyn arkhe_warden::WardenClient,
                     )>,
                     Some(deterministic_fallback_bridge()),
                     acal.as_ref(),

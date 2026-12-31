@@ -687,6 +687,13 @@ pub enum OutboxActorCommand {
         idempotency_key: String,
         reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
     },
+    /// Saturação determinística dos bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] do actor (preservando checksums BLAKE3 válidos) sem
+    /// inserir a chave no armazenamento autoritativo, para validar falso positivo (`DB-T14`).
+    SaturateBloomFilterForKey {
+        idempotency_key: String,
+        reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
 }
 
 /// Pontos determinísticos de injeção de falha no ciclo de compactação e recovery
@@ -1224,6 +1231,13 @@ impl OutboxWalActor {
                     let result = self.handle_inject_bloom_filter_bit_corruption(&idempotency_key);
                     let _ = reply.send(result);
                 }
+                OutboxActorCommand::SaturateBloomFilterForKey {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let result = self.handle_saturate_bloom_filter_for_key(&idempotency_key);
+                    let _ = reply.send(result);
+                }
             }
         }
     }
@@ -1263,6 +1277,20 @@ impl OutboxWalActor {
         let bit_index = self.bloom_filter.probe_positions(idempotency_key)[0];
         self.bloom_filter.flip_bit_without_rechecksum(bit_index);
         Ok(bit_index)
+    }
+
+    fn handle_saturate_bloom_filter_for_key(
+        &mut self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        if self.entries.contains_key(idempotency_key) {
+            return Err(DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: chave {idempotency_key} já existe no armazenamento autoritativo; saturação de falso positivo exige chave ausente"
+            )));
+        }
+        let saturated_bits = self.bloom_filter.probe_positions(idempotency_key).len();
+        self.bloom_filter.insert(idempotency_key);
+        Ok(saturated_bits)
     }
 
     fn rollback_entry(
@@ -1981,6 +2009,23 @@ impl FileDurableDispatchOutbox {
     ) -> Result<usize, DispatchOutboxError> {
         let idempotency_key = idempotency_key.to_owned();
         self.send_command(|reply| OutboxActorCommand::InjectBloomFilterBitCorruption {
+            idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Satura determinísticamente os bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] mantido pelo [`OutboxWalActor`] (atualizando os
+    /// checksums BLAKE3 dos blocos tocados) sem inserir a chave no armazenamento
+    /// autoritativo, permitindo validar em testes consumidores o descarte de falso
+    /// positivo sem leitura fantasma (`DB-T14`).
+    pub async fn saturate_bloom_filter_for_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(|reply| OutboxActorCommand::SaturateBloomFilterForKey {
             idempotency_key,
             reply,
         })
@@ -2727,6 +2772,7 @@ impl AsyncCapabilityExecutor for FencedBrokerDispatchExecutor {
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await.map_err(|e| {
             format!("FAIL_CLOSED: falha ao enfileirar intenção no broker isolado: {e}")
@@ -2869,6 +2915,7 @@ impl<
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await?;
         serde_json::to_vec(&json!({
