@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from blake3_reference import b3
+from tool_broker import parse_strict_json
 
 
 def run(source, executable, output):
@@ -60,7 +61,7 @@ def run(source, executable, output):
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
-        reports[name] = json.loads(process.stdout)
+        reports[name] = parse_strict_json(process.stdout)
     report = {
         "phase": "retrieval_citation_smoke",
         "new_model_calls": 0,
