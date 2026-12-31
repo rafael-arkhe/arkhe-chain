@@ -8,17 +8,44 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
+import urllib.parse
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import tool_broker  # noqa: E402
 
 
 def _validate_url(url, label):
-    if not (
-        url.startswith("https://")
-        or url.startswith("http://127.0.0.1")
-        or url.startswith("http://localhost")
-        or url.startswith("http://[::1]")
+    if not isinstance(url, str) or not url:
+        raise ValueError(f"{label} must be a non-empty URL string")
+    if any(ch.isspace() for ch in url) or not url.isprintable():
+        raise ValueError(f"{label} must not contain whitespace or control characters")
+    parsed = urllib.parse.urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} has an invalid port") from exc
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or (port is not None and not (1 <= port <= 65535))
     ):
-        raise ValueError(f"{label} must use https:// or loopback http://")
+        raise ValueError(f"{label} must not contain credentials or invalid port")
+    if parsed.scheme == "https":
+        if not parsed.hostname:
+            raise ValueError(f"{label} must include a non-empty hostname")
+        return
+    if parsed.scheme == "http":
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        tool_broker.strict_loopback_http_url(origin, label)
+        return
+    raise ValueError(f"{label} must use https:// or loopback http://")
 
 
 def _validate_pubkey_hex(value, label):
@@ -26,8 +53,9 @@ def _validate_pubkey_hex(value, label):
         not isinstance(value, str)
         or len(value) != 64
         or any(c not in "0123456789abcdefABCDEF" for c in value)
+        or value == "0" * 64
     ):
-        raise ValueError(f"{label} must be 64-character hex Ed25519 public key")
+        raise ValueError(f"{label} must be non-zero 64-character hex Ed25519 public key")
 
 
 def qualify(
@@ -63,7 +91,7 @@ def qualify(
     def save(name, value):
         (output / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
-    trust = json.loads(Path(trust_path).read_text(encoding="utf-8"))
+    trust = tool_broker.parse_strict_json(Path(trust_path).read_text(encoding="utf-8"))
 
     def command(*args):
         return subprocess.run(
@@ -113,7 +141,7 @@ def qualify(
     sealed = command(*seal_args)
     if sealed.returncode:
         raise RuntimeError(sealed.stderr.decode(errors="replace"))
-    receipt = json.loads(sealed.stdout)
+    receipt = tool_broker.parse_strict_json(sealed.stdout)
     save("receipt.json", receipt)
 
     verified = command(
@@ -121,11 +149,13 @@ def qualify(
     )
     if verified.returncode:
         raise RuntimeError(verified.stderr.decode(errors="replace"))
-    verification = json.loads(verified.stdout)
+    verification = tool_broker.parse_strict_json(verified.stdout)
     save("verification.json", verification)
 
     # Negative check 1: tampered WER output digest must be rejected.
-    tampered = json.loads((output / "portable-wer.json").read_text(encoding="utf-8"))
+    tampered = tool_broker.parse_strict_json(
+        (output / "portable-wer.json").read_text(encoding="utf-8")
+    )
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
     rejected = command(
@@ -135,7 +165,7 @@ def qualify(
         raise AssertionError("tampered WER accepted")
 
     # Negative check 2: mismatched worker trust key must be rejected.
-    wrong_trust = json.loads(json.dumps(trust))
+    wrong_trust = tool_broker.parse_strict_json(json.dumps(trust, allow_nan=False))
     if wrong_trust.get("worker_keys"):
         for entry in wrong_trust["worker_keys"]:
             entry["public_key"][0] ^= 1

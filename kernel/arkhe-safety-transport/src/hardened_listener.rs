@@ -211,6 +211,18 @@ impl HardenedUnixListener {
         &self.config
     }
 
+    /// Atualiza a configuração fail-closed e reconstrói o semáforo de concorrência do listener
+    /// já vinculado (validando todos os parâmetros antes de aplicá-los).
+    pub fn with_config(
+        mut self,
+        config: HardenedUnixListenerConfig,
+    ) -> Result<Self, TransportError> {
+        config.validate()?;
+        self.semaphore = Arc::new(Semaphore::new(config.max_concurrent_connections));
+        self.config = config;
+        Ok(self)
+    }
+
     /// Número de slots de concorrência atualmente disponíveis no semáforo.
     pub fn available_connection_permits(&self) -> usize {
         self.semaphore.available_permits()

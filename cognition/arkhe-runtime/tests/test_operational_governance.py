@@ -12299,3 +12299,71 @@ def test_operational_governance_hex_validators_reject_whitespace_bypass(
             )
         assert exc_env.value.reason == "missing_independent_non_coi_replication"
         assert "environment_digest" in str(exc_env.value)
+
+        from arkhe_runtime.operational_governance import (
+            Camada0ConstitutionAnchor,
+            ConstitutionalReceipt,
+            verify_constitutional_receipt_digest,
+        )
+
+        anchor = Camada0ConstitutionAnchor.load_canonical()
+        valid_receipt = anchor.issue_constitutional_receipt(
+            phi_c=0.85,
+            declared_effect="simulate",
+        )
+        assert valid_receipt.is_valid_pass is True
+        assert (
+            verify_constitutional_receipt_digest(
+                valid_receipt.receipt_digest,
+                phi_c=0.85,
+                declared_effect="simulate",
+                constitution_sha256=valid_receipt.constitution_sha256,
+                anchor=anchor,
+            )
+            is True
+        )
+
+        trailing_nl_sha_receipt = ConstitutionalReceipt(
+            phi_c_verdict=valid_receipt.phi_c_verdict,
+            non_predatory_verdict=valid_receipt.non_predatory_verdict,
+            constitution_policy_id=valid_receipt.constitution_policy_id,
+            constitution_sha256=f"{valid_receipt.constitution_sha256}\n",
+            declared_effect=valid_receipt.declared_effect,
+            target_scope=valid_receipt.target_scope,
+            receipt_digest=valid_receipt.receipt_digest,
+            phi_c=valid_receipt.phi_c,
+        )
+        assert trailing_nl_sha_receipt.is_valid_pass is False
+
+        trailing_nl_digest_receipt = ConstitutionalReceipt(
+            phi_c_verdict=valid_receipt.phi_c_verdict,
+            non_predatory_verdict=valid_receipt.non_predatory_verdict,
+            constitution_policy_id=valid_receipt.constitution_policy_id,
+            constitution_sha256=valid_receipt.constitution_sha256,
+            declared_effect=valid_receipt.declared_effect,
+            target_scope=valid_receipt.target_scope,
+            receipt_digest=f"{valid_receipt.receipt_digest}\n",
+            phi_c=valid_receipt.phi_c,
+        )
+        assert trailing_nl_digest_receipt.is_valid_pass is False
+
+        assert (
+            verify_constitutional_receipt_digest(
+                f"{valid_receipt.receipt_digest}\n",
+                phi_c=0.85,
+                declared_effect="simulate",
+                constitution_sha256=valid_receipt.constitution_sha256,
+                anchor=anchor,
+            )
+            is False
+        )
+        assert (
+            verify_constitutional_receipt_digest(
+                valid_receipt.receipt_digest,
+                phi_c=0.85,
+                declared_effect="simulate",
+                constitution_sha256=f"{valid_receipt.constitution_sha256}\n",
+                anchor=anchor,
+            )
+            is False
+        )
