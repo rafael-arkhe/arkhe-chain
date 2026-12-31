@@ -155,6 +155,7 @@ python3 scripts/check_cargo_workspace_ci_coverage.py
 python3 scripts/check_rust_workspaces.py
 python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_architecture.py
+python3 scripts/check_boundaries.py
 python3 scripts/check_adr_epistemic.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py
