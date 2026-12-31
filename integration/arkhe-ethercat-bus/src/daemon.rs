@@ -1067,7 +1067,11 @@ impl EtherCatDaemonHandle {
         let ipc_client_link = Arc::clone(&client_link);
         let ipc_command_pool = Arc::clone(&command_pool);
         let ipc_telemetry = Arc::clone(&telemetry);
-        let expected_peer_uid = config.expected_peer_uid;
+        let ipc_limits = IpcAcceptLimits {
+            expected_peer_uid: config.expected_peer_uid,
+            max_ipc_clients: config.max_ipc_clients,
+            idle_timeout: Duration::from_millis(config.ipc_client_idle_timeout_ms),
+        };
         let ipc_thread = thread::Builder::new()
             .name("arkhe-ethercat-ipc".into())
             .spawn(move || {
@@ -1078,7 +1082,7 @@ impl EtherCatDaemonHandle {
                     transport_kind,
                     ipc_client_link,
                     ipc_shutdown,
-                    expected_peer_uid,
+                    ipc_limits,
                 );
             })
             .map_err(DaemonError::ThreadSpawn)?;
@@ -1494,6 +1498,48 @@ fn run_rt_loop<T: DaemonTransportOps>(
     command_pool.close();
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IpcAcceptLimits {
+    expected_peer_uid: Option<u32>,
+    max_ipc_clients: usize,
+    idle_timeout: Duration,
+}
+
+struct ActiveClientGuard {
+    active_clients: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.active_clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_client_slot(
+    active_clients: &Arc<AtomicUsize>,
+    max_ipc_clients: usize,
+) -> Option<ActiveClientGuard> {
+    let mut current = active_clients.load(Ordering::Acquire);
+    loop {
+        if current >= max_ipc_clients {
+            return None;
+        }
+        match active_clients.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ActiveClientGuard {
+                    active_clients: Arc::clone(active_clients),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 fn run_ipc_accept_loop(
     listener: UnixListener,
     command_pool: Arc<FixedIpcCommandPool>,
@@ -1501,24 +1547,48 @@ fn run_ipc_accept_loop(
     transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
-    expected_peer_uid: Option<u32>,
+    limits: IpcAcceptLimits,
 ) {
+    const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+    let active_clients = Arc::new(AtomicUsize::new(0));
+
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _addr)) => {
-                if let Some(expected_uid) = expected_peer_uid {
+            Ok((mut stream, _addr)) => {
+                if let Some(expected_uid) = limits.expected_peer_uid {
                     if peer_uid(&stream) != Some(expected_uid) {
                         continue;
                     }
                 }
+                let Some(client_guard) =
+                    try_acquire_client_slot(&active_clients, limits.max_ipc_clients)
+                else {
+                    if stream.set_nonblocking(false).is_ok()
+                        && stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT)).is_ok()
+                    {
+                        let err = IpcResponse::Error {
+                            code: "too_many_clients".into(),
+                            message: format!(
+                                "limite máximo de {} clientes IPC simultâneos atingido",
+                                limits.max_ipc_clients
+                            ),
+                        };
+                        let _ = write_response(&mut stream, &err);
+                    }
+                    continue;
+                };
                 let pool = Arc::clone(&command_pool);
                 let telem = Arc::clone(&telemetry);
                 let kind = Arc::clone(&transport_kind);
                 let link = Arc::clone(&client_link);
                 let sd = Arc::clone(&shutdown);
+                let idle_timeout = limits.idle_timeout;
                 let _ = thread::Builder::new()
                     .name("arkhe-ethercat-client".into())
-                    .spawn(move || handle_ipc_client(stream, pool, telem, kind, link, sd));
+                    .spawn(move || {
+                        let _client_guard = client_guard;
+                        handle_ipc_client(stream, pool, telem, kind, link, sd, idle_timeout);
+                    });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -1572,10 +1642,17 @@ fn handle_ipc_client(
     transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
+    idle_timeout: Duration,
 ) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let read_poll_timeout = Duration::from_millis(100).min(idle_timeout);
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(read_poll_timeout)).is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .is_err()
+    {
+        return;
+    }
 
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -1583,6 +1660,7 @@ fn handle_ipc_client(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let mut client_authorized_or_stepped = false;
+    let mut last_activity = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
         match read_bounded_ipc_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) {
@@ -1599,6 +1677,7 @@ fn handle_ipc_client(
                 break;
             }
             Ok(BoundedLineRead::Line) => {
+                last_activity = Instant::now();
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1630,6 +1709,9 @@ fn handle_ipc_client(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
+                if last_activity.elapsed() >= idle_timeout {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
