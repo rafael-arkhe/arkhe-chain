@@ -121,7 +121,7 @@
           "const": "68"
         },
         "FASTQ_INVENTORY": {
-          "const": "PARTIALLY_IDENTIFIED"
+          "const": "MULTI_CHANNEL_COUNT_REPRODUCED"
         },
         "FASTQ_SIZES": {
           "const": "NOT_OBSERVED"
@@ -166,7 +166,7 @@
           "const": "NOT_PINNED"
         },
         "SAMTOOLS_OCI_DIGEST": {
-          "const": "SECONDARY_EVIDENCE_PENDING_CONFIRMATION"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "BCFTOOLS_OCI_DIGEST": {
           "const": "NOT_PINNED"
@@ -228,6 +228,7 @@
         "chunks",
         "expected_read_pairs",
         "expected_fastq_files",
+        "documentary_index_verification",
         "reference",
         "truth_set",
         "isolated_alternate_track"
@@ -268,6 +269,146 @@
         },
         "expected_fastq_files": {
           "const": 68
+        },
+        "documentary_index_verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "verification_date_utc",
+            "epistemic_level",
+            "reads_directory_url",
+            "reads_directory_flat_files",
+            "reads_directory_fastq_files",
+            "reads_directory_auxiliary_files",
+            "data_indexes_url",
+            "trio_index",
+            "hg002_index",
+            "independent_dual_parse_match",
+            "trio_hg002_subset_exact_match",
+            "reads_vs_index_symmetric_diff_count"
+          ],
+          "properties": {
+            "verification_date_utc": {
+              "const": "2026-12-31"
+            },
+            "epistemic_level": {
+              "const": "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL"
+            },
+            "reads_directory_url": {
+              "const": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_Illumina_2x250bps/reads/"
+            },
+            "reads_directory_flat_files": {
+              "const": 70
+            },
+            "reads_directory_fastq_files": {
+              "const": 68
+            },
+            "reads_directory_auxiliary_files": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "prefixItems": [
+                {
+                  "const": "004to016corrected.md5sum"
+                },
+                {
+                  "const": "md5_orig"
+                }
+              ],
+              "items": false
+            },
+            "data_indexes_url": {
+              "const": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_indexes/AshkenazimTrio/"
+            },
+            "trio_index": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_name",
+                "size_bytes",
+                "sha256",
+                "last_modified_gmt",
+                "total_pairs",
+                "hg002_pairs",
+                "hg003_pairs",
+                "hg004_pairs"
+              ],
+              "properties": {
+                "file_name": {
+                  "const": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated"
+                },
+                "size_bytes": {
+                  "const": 32571
+                },
+                "sha256": {
+                  "const": "217cc110c3e1fe5170c8af4c69523fffc75c6745603a717776cba290fe71aee2",
+                  "description": "SHA-256 do snapshot documental do sequence.index do trio na allowlist estrita (Nível 2)."
+                },
+                "last_modified_gmt": {
+                  "const": "Thu, 06 Apr 2023 19:08:29 GMT"
+                },
+                "total_pairs": {
+                  "const": 87
+                },
+                "hg002_pairs": {
+                  "const": 34
+                },
+                "hg003_pairs": {
+                  "const": 18
+                },
+                "hg004_pairs": {
+                  "const": 35
+                }
+              }
+            },
+            "hg002_index": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_name",
+                "size_bytes",
+                "sha256",
+                "last_modified_gmt",
+                "read_pairs",
+                "fastq_files",
+                "published_valid_md5_count"
+              ],
+              "properties": {
+                "file_name": {
+                  "const": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002"
+                },
+                "size_bytes": {
+                  "const": 12643
+                },
+                "sha256": {
+                  "const": "347040966e16a6c29b07336a8caefd43584fe24c1cee39459bbc9302769d1585",
+                  "description": "SHA-256 do snapshot documental do sequence.index dedicado HG002 na allowlist estrita (Nível 2)."
+                },
+                "last_modified_gmt": {
+                  "const": "Thu, 06 Apr 2023 19:10:19 GMT"
+                },
+                "read_pairs": {
+                  "const": 34
+                },
+                "fastq_files": {
+                  "const": 68
+                },
+                "published_valid_md5_count": {
+                  "const": 68
+                }
+              }
+            },
+            "independent_dual_parse_match": {
+              "const": true
+            },
+            "trio_hg002_subset_exact_match": {
+              "const": true
+            },
+            "reads_vs_index_symmetric_diff_count": {
+              "const": 0
+            }
+          }
         },
         "reference": {
           "type": "object",
@@ -594,6 +735,12 @@
           "additionalProperties": false,
           "required": [
             "version",
+            "release_tag",
+            "release_name",
+            "release_published_utc",
+            "release_url",
+            "release_asset",
+            "release_asset_size_bytes",
             "oci_image",
             "oci_digest",
             "executable_sha256"
@@ -601,6 +748,24 @@
           "properties": {
             "version": {
               "const": "2.3"
+            },
+            "release_tag": {
+              "const": "v2.3"
+            },
+            "release_name": {
+              "const": "Bwa-mem2-v2.3"
+            },
+            "release_published_utc": {
+              "const": "2025-06-30T08:18:36Z"
+            },
+            "release_url": {
+              "const": "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3"
+            },
+            "release_asset": {
+              "const": "bwa-mem2-2.3_x64-linux.tar.bz2"
+            },
+            "release_asset_size_bytes": {
+              "const": 3707862
             },
             "oci_image": {
               "const": "NOT_SELECTED"
@@ -620,9 +785,16 @@
             "version",
             "candidate_image",
             "candidate_digest",
+            "registry_source",
             "digest_evidence",
             "direct_registry_verification",
-            "local_pull"
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
           ],
           "properties": {
             "version": {
@@ -633,15 +805,36 @@
             },
             "candidate_digest": {
               "const": "sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1",
-              "description": "Digest OCI candidato de evidência secundária na allowlist estrita (Nível 2; verificação direta pendente)."
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
             },
             "digest_evidence": {
-              "const": "SECONDARY_DOCUMENTATION"
+              "const": "QUAY_REGISTRY_API_DIRECT"
             },
             "direct_registry_verification": {
-              "const": "NOT_PERFORMED"
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 50790766
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 27 Oct 2026 20:43:22 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
             },
             "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
               "const": "NOT_PERFORMED"
             }
           }
