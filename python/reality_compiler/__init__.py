@@ -2,6 +2,13 @@
 
 Reexporta o catálogo normativo ``CANONICAL_RC_CATALOG`` (`RC-M01..M12`, `RC-I01..I16`,
 `RC-T001..T016`, `RC-AC01..AC25`) e os protocolos canônicos de interface/reexportação.
+
+Perfis `RealityIR.Physical` do domínio EMW (ver ``python/reality_compiler/README.md``):
+- Frentes 1–4: executáveis em ``emw_multiscale_auditor.py``, ``emw_thz_contracts.py`` e
+  ``emw_spintronics_contracts.py``, protegidas por gate ``python -O`` no CI.
+- Frentes 5–7: perfis executáveis e comparador VVUQ aguardam a consolidação SSOT em
+  ``arkhe-os`` e a demanda de ingestão em ``RealityIR.Physical`` por consumidor de pipeline
+  em ``arkhe-chain``.
 """
 
 from __future__ import annotations

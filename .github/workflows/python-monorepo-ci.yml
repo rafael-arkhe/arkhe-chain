@@ -249,6 +249,9 @@ jobs:
       - name: Run PdM Industry 4.0 epistemic contract consumer suite (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_pdm_epistemic_contract.py
 
+      - name: Run EMW Fronts 1-4 fail-closed VVUQ and multiscale auditor suites (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
+
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
