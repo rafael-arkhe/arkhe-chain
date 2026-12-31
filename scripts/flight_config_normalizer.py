@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -458,23 +459,6 @@ def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-try:
-    from jsonschema import Draft202012Validator as _Draft202012Validator
-    from jsonschema import validators as _jsonschema_validators
-
-    STRICT_INT_TYPE_CHECKER: Any = _Draft202012Validator.TYPE_CHECKER.redefine(
-        "integer",
-        lambda _checker, instance: isinstance(instance, int) and not isinstance(instance, bool),
-    )
-    StrictDraft202012Validator: Any = _jsonschema_validators.extend(
-        _Draft202012Validator,
-        type_checker=STRICT_INT_TYPE_CHECKER,
-    )
-except ImportError:  # pragma: no cover - permite uso sem jsonschema na normalização pura
-    STRICT_INT_TYPE_CHECKER = None
-    StrictDraft202012Validator = None
-
-
 def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[str]:
     """Valida invariantes cruzados de segurança não expressos diretamente em JSON Schema."""
     if not isinstance(fc_payload, dict):
@@ -595,30 +579,68 @@ def _validate_bundle_arm_coupling(fc_payload: Any, radio_payload: Any) -> list[s
     return violations
 
 
+@functools.lru_cache(maxsize=1)
+def _build_strict_draft202012_validator() -> type[Any]:
+    """Constrói `StrictDraft202012Validator` rejeitando `float` (inclusive `.0`) em `type: integer`."""
+    import referencing.exceptions
+    from jsonschema import Draft202012Validator, exceptions, validators
+
+    strict_type_checker = Draft202012Validator.TYPE_CHECKER.redefine(
+        "integer",
+        lambda _checker, instance: _is_strict_int(instance),
+    )
+    draft_2020_12_id = Draft202012Validator.META_SCHEMA["$id"]
+
+    def _strict_ref(validator: Any, ref: str, instance: Any, _schema: Any) -> Any:
+        try:
+            resolved = validator._resolver.lookup(ref)
+        except referencing.exceptions.Unresolvable as err:
+            raise exceptions._WrappedReferencingError(err) from err
+
+        target = resolved.contents
+        if isinstance(target, dict) and target.get("$schema") == draft_2020_12_id:
+            target = {k: v for k, v in target.items() if k != "$schema"}
+        yield from validator.descend(
+            instance,
+            target,
+            resolver=resolved.resolver,
+        )
+
+    validator_cls = validators.extend(
+        Draft202012Validator,
+        validators={"$ref": _strict_ref},
+        type_checker=strict_type_checker,
+    )
+    validator_cls.__name__ = "StrictDraft202012Validator"
+    return validator_cls
+
+
+try:
+    StrictDraft202012Validator: Any = _build_strict_draft202012_validator()
+    STRICT_INT_TYPE_CHECKER: Any = StrictDraft202012Validator.TYPE_CHECKER
+except ImportError:  # pragma: no cover - permite uso sem jsonschema na normalização pura
+    STRICT_INT_TYPE_CHECKER = None
+    StrictDraft202012Validator = None
+
+
 def validate_profile(
     payload: dict[str, Any],
     schema_filename: str = FC_PROFILE_SCHEMA,
     schemas_dir: Path = DEFAULT_SCHEMAS_DIR,
 ) -> list[str]:
     """Valida um payload JSON contra um schema fechado local e retorna lista de erros."""
-    if StrictDraft202012Validator is None:
-        from jsonschema import Draft202012Validator, validators
-
-        strict_checker = Draft202012Validator.TYPE_CHECKER.redefine(
-            "integer",
-            lambda _checker, instance: isinstance(instance, int) and not isinstance(instance, bool),
-        )
-        validator_cls: Any = validators.extend(Draft202012Validator, type_checker=strict_checker)
-    else:
-        validator_cls = StrictDraft202012Validator
-
     schemas_by_file, registry = load_offline_schema_registry(schemas_dir)
     if schema_filename not in schemas_by_file:
         raise FlightConfigValidationError(
             f"FAIL_CLOSED: schema `{schema_filename}` não encontrado em {schemas_dir}"
         )
 
-    validator = validator_cls(schemas_by_file[schema_filename], registry=registry)
+    strict_validator_cls = (
+        StrictDraft202012Validator
+        if StrictDraft202012Validator is not None
+        else _build_strict_draft202012_validator()
+    )
+    validator = strict_validator_cls(schemas_by_file[schema_filename], registry=registry)
     errors = sorted(validator.iter_errors(payload), key=lambda err: list(err.absolute_path))
     formatted: list[str] = []
     for err in errors:
@@ -662,36 +684,53 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
+def _parse_finite_json_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise FlightConfigValidationError(
+            f"FAIL_CLOSED: constante float JSON não finita proibida: {raw}"
+        )
+    return value
+
+
+def _validate_strict_unicode_nfc(value: str, context: str) -> None:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise FlightConfigValidationError(
+            f"FAIL_CLOSED: {context} contém UTF-8 inválido ou surrogate proibido."
+        ) from exc
+    if not unicodedata.is_normalized("NFC", value):
+        raise FlightConfigValidationError(
+            f"FAIL_CLOSED: {context} fora da forma normal Unicode NFC."
+        )
+
+
+def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
-        if key in obj:
+        _validate_strict_unicode_nfc(key, f"chave JSON `{key}`")
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
             raise FlightConfigValidationError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida no pacote de configuração de voo: {key!r}"
+                "FAIL_CLOSED: chave JSON duplicada proibida no pacote de configuração de voo: "
+                f"`{key}`."
             )
-        obj[key] = value
-    return obj
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
 
 
-def _assert_unicode_nfc(value: Any, path: str = "$") -> None:
-    if isinstance(value, str):
-        if not unicodedata.is_normalized("NFC", value):
-            raise FlightConfigValidationError(
-                f"FAIL_CLOSED: string fora da forma normal Unicode NFC em `{path}`."
-            )
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            key_path = f"{path}.{key}"
-            if not unicodedata.is_normalized("NFC", key):
-                raise FlightConfigValidationError(
-                    f"FAIL_CLOSED: chave JSON fora da forma normal Unicode NFC em `{key_path}`."
-                )
-            _assert_unicode_nfc(item, key_path)
-        return
-    if isinstance(value, list):
-        for idx, item in enumerate(value):
-            _assert_unicode_nfc(item, f"{path}[{idx}]")
+def _validate_decoded_json_strings_nfc(node: Any, path: str = "$") -> None:
+    if isinstance(node, str):
+        _validate_strict_unicode_nfc(node, f"string JSON em `{path}`")
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            _validate_decoded_json_strings_nfc(value, f"{path}.{key}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _validate_decoded_json_strings_nfc(item, f"{path}[{idx}]")
 
 
 def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
@@ -701,11 +740,13 @@ def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
         )
     if not raw_text or not raw_text.strip():
         raise FlightConfigValidationError("FAIL_CLOSED: entrada de pacote JSON vazia.")
+    _validate_strict_unicode_nfc(raw_text, "pacote JSON de configuração de voo")
     try:
         parsed = json.loads(
             raw_text,
             parse_constant=_reject_json_constant,
-            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_float=_parse_finite_json_float,
+            object_pairs_hook=_strict_json_object_pairs_hook,
         )
     except json.JSONDecodeError as exc:
         raise FlightConfigValidationError(
@@ -715,7 +756,7 @@ def _parse_strict_json_bundle(raw_text: str) -> dict[str, Any]:
         raise FlightConfigValidationError(
             "FAIL_CLOSED: pacote de configuração de voo deve ser um objeto JSON."
         )
-    _assert_unicode_nfc(parsed)
+    _validate_decoded_json_strings_nfc(parsed)
     return parsed
 
 
