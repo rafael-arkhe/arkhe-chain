@@ -254,7 +254,7 @@ def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
-def is_valid_permutation(perm: Any, degree: int) -> bool:
+def is_valid_permutation(perm: Any, degree: int) -> TypeGuard[list[int]]:
     """Retorna verdadeiro se `perm` for uma bijeção válida sobre `0..degree-1`."""
     if not isinstance(perm, list) or len(perm) != degree:
         return False
