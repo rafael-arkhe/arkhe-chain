@@ -1,8 +1,11 @@
+#[cfg(any(test, feature = "synthetic-adapters"))]
 use crate::{
-    adapters::{ensure_match, ReceiptAdapter},
-    types::{DePINProvider, NativeReceipt, ReceiptKind},
-    Error, ProductionGuard, SYNTHETIC_TEST_ONLY,
+    adapters::ensure_match,
+    types::{DePINProvider, ReceiptKind},
+    ProductionGuard,
 };
+use crate::{adapters::ReceiptAdapter, types::NativeReceipt, Error, SYNTHETIC_TEST_ONLY};
+#[cfg(any(test, feature = "synthetic-adapters"))]
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +31,7 @@ impl FilecoinDealReceipt {
     }
 
     /// Normaliza sob um `ProductionGuard` explícito (falha fechado se em modo produção).
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn to_native_receipt_with_guard(
         &self,
         guard: &ProductionGuard,
@@ -43,12 +47,20 @@ pub struct FilecoinAdapter;
 impl ReceiptAdapter for FilecoinAdapter {
     type Receipt = FilecoinDealReceipt;
 
-    fn normalize(receipt: &FilecoinDealReceipt) -> Result<NativeReceipt, Error> {
-        Self::normalize_with_guard(receipt, &ProductionGuard::production())
+    fn normalize(_receipt: &FilecoinDealReceipt) -> Result<NativeReceipt, Error> {
+        Err(Error::SyntheticAdapterBlocked {
+            adapter: "FilecoinAdapter",
+            status: SYNTHETIC_TEST_ONLY,
+            reason: FILECOIN_SYNTHETIC_REASON,
+        })
     }
 
-    fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        Self::validate_with_guard(receipt, &ProductionGuard::production())
+    fn validate(_receipt: &NativeReceipt) -> Result<(), Error> {
+        Err(Error::SyntheticAdapterBlocked {
+            adapter: "FilecoinAdapter",
+            status: SYNTHETIC_TEST_ONLY,
+            reason: FILECOIN_SYNTHETIC_REASON,
+        })
     }
 }
 
@@ -67,6 +79,7 @@ impl FilecoinAdapter {
     }
 
     /// Normaliza um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn normalize_with_guard(
         receipt: &FilecoinDealReceipt,
         guard: &ProductionGuard,
@@ -91,6 +104,7 @@ impl FilecoinAdapter {
     }
 
     /// Valida um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub fn validate_with_guard(
         receipt: &NativeReceipt,
         guard: &ProductionGuard,

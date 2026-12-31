@@ -597,7 +597,7 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
         "Conjunto de arquivos .cbor em disco diverge de manifest.json (órfãos ou faltantes)",
     )
 
-    # 4. Emendas normativas obrigatórias: CBOR-N002 (AOS-CBOR-C14N-1) e CBOR-N018 (schema_profile_validation).
+    # 4. Emendas normativas obrigatórias CBOR-N002 (AOS-CBOR-C14N-1 int_only) e CBOR-N018 (schema_profile_validation).
     n002_amend = (manifest.get("normative_amendments") or {}).get("CBOR-N002")
     _require(isinstance(n002_amend, dict), "manifest.json: normative_amendments.CBOR-N002 ausente")
     _require(
@@ -615,6 +615,20 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
         and n002_fx.get("subprofile") == "AOS-CBOR-C14N-1"
         and n002_fx.get("map_key_policy") == "int_only",
         "manifest.json: fixture CBOR-N002 deve declarar subprofile=AOS-CBOR-C14N-1 e map_key_policy=int_only",
+    )
+    n002_rule = next(
+        (
+            r
+            for r in (error_registry.get("normative_rules") or [])
+            if r.get("rule_id") == "CBOR-N002-AOS-SUBPROFILE-BOUNDARY"
+        ),
+        None,
+    )
+    _require(
+        isinstance(n002_rule, dict)
+        and n002_rule.get("required_subprofile") == "AOS-CBOR-C14N-1"
+        and n002_rule.get("map_key_policy") == "int_only",
+        "error-registry.json: regra normativa CBOR-N002-AOS-SUBPROFILE-BOUNDARY inválida ou ausente",
     )
 
     n018_amend = (manifest.get("normative_amendments") or {}).get("CBOR-N018")
@@ -1183,6 +1197,14 @@ class VerifyVectorsContractTests(unittest.TestCase):
             target = corpus_copy / "fixtures" / "negative" / "CBOR-N018.cbor"
             target.write_bytes(b"\xa1\x01\x19\x01\x01")
 
+        def _tamper_n002_subprofile(corpus_copy: Path) -> None:
+            manifest_path = corpus_copy / "manifest.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["normative_amendments"].pop("CBOR-N002", None)
+            manifest_path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+
         def _tamper_n018_syntax_layer(corpus_copy: Path) -> None:
             manifest_path = corpus_copy / "manifest.json"
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1213,6 +1235,7 @@ class VerifyVectorsContractTests(unittest.TestCase):
         for label, mutator in (
             ("missing_fixture_cbor", _tamper_missing_fixture),
             ("corrupted_fixture_bytes", _tamper_corrupted_bytes),
+            ("cbor_n002_missing_amendment", _tamper_n002_subprofile),
             ("cbor_n018_wrong_layer", _tamper_n018_syntax_layer),
             ("parsers_lock_disabled", _tamper_unlock_parsers),
             ("simulated_parser_run", _tamper_simulated_parser_run),
