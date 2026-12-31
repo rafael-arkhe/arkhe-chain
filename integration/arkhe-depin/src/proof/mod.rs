@@ -1,4 +1,6 @@
-use crate::{adapters::validate_native_receipt, types::AttestedReceipt, Error};
+use crate::{
+    adapters::validate_native_receipt_with_guard, types::AttestedReceipt, Error, ProductionGuard,
+};
 use arkhe_core::Digest32;
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as CoreMmr,
@@ -46,8 +48,11 @@ pub struct CompositeProof {
     pub inclusion_proof: PortableInclusionProof,
 }
 
-fn commitment(attested: &AttestedReceipt) -> Result<Digest32, Error> {
-    validate_native_receipt(&attested.receipt)?;
+fn commitment_with_guard(
+    attested: &AttestedReceipt,
+    guard: &ProductionGuard,
+) -> Result<Digest32, Error> {
+    validate_native_receipt_with_guard(&attested.receipt, guard)?;
     // Typed JSON commits all receipt metadata and the presence/absence of hardware.
     Ok(Digest32::blake3(
         b"ARKHE/DEPIN/COMPOSITE/v1",
@@ -57,7 +62,15 @@ fn commitment(attested: &AttestedReceipt) -> Result<Digest32, Error> {
 
 impl CompositeProof {
     pub fn anchor(attested: &AttestedReceipt, mmr: &mut Mmr) -> Result<Self, Error> {
-        let leaf = commitment(attested)?;
+        Self::anchor_with_guard(attested, mmr, &ProductionGuard::production())
+    }
+
+    pub fn anchor_with_guard(
+        attested: &AttestedReceipt,
+        mmr: &mut Mmr,
+        guard: &ProductionGuard,
+    ) -> Result<Self, Error> {
+        let leaf = commitment_with_guard(attested, guard)?;
         let index = mmr.leaves.len();
         mmr.leaves.push(leaf.0.to_vec());
         let core_mmr = CoreMmr::from_raw_leaves(&mmr.leaves);
@@ -84,8 +97,17 @@ impl CompositeProof {
 
     /// Verifica apenas integridade e inclusão `AKG-MMR-v2`; assinaturas de provedor e alegações TEE permanecem não verificadas.
     pub fn verify(&self, trusted: &Checkpoint) -> Result<(), Error> {
+        self.verify_with_guard(trusted, &ProductionGuard::production())
+    }
+
+    /// Verifica integridade e inclusão `AKG-MMR-v2` sob um `ProductionGuard` explícito.
+    pub fn verify_with_guard(
+        &self,
+        trusted: &Checkpoint,
+        guard: &ProductionGuard,
+    ) -> Result<(), Error> {
         if &self.inclusion_proof.checkpoint != trusted
-            || commitment(&self.attested)? != self.mmr_leaf
+            || commitment_with_guard(&self.attested, guard)? != self.mmr_leaf
             || self.inclusion_proof.proof.total_leaves != trusted.leaf_count as u64
         {
             return Err(Error::InvalidProof);

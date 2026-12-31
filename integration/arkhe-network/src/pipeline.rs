@@ -1,10 +1,11 @@
 use crate::{distribution::DistributionObservation, Error};
 use arkhe_core::Digest32;
 use arkhe_depin::{
-    adapters::validate_native_receipt,
+    adapters::validate_native_receipt_with_guard,
     attestation::AttestationVerdict,
     proof::{Checkpoint, CompositeProof, Mmr},
     types::{AttestedReceipt, HardwareAttestation, NativeReceipt},
+    ProductionGuard,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +57,17 @@ impl NetworkPipeline {
         hardware: Option<HardwareAttestation>,
         mmr: &mut Mmr,
     ) -> Result<AnchoredNetworkBundle, Error> {
-        validate_native_receipt(&bundle.receipt)?;
+        self.compose_with_guard(bundle, hardware, mmr, &ProductionGuard::production())
+    }
+
+    pub fn compose_with_guard(
+        &self,
+        bundle: NetworkBundle,
+        hardware: Option<HardwareAttestation>,
+        mmr: &mut Mmr,
+        guard: &ProductionGuard,
+    ) -> Result<AnchoredNetworkBundle, Error> {
+        validate_native_receipt_with_guard(&bundle.receipt, guard)?;
         if let Some(obs) = &bundle.distribution {
             if !obs.validate_structure() {
                 return Err(Error::Policy("invalid distribution observation"));
@@ -84,7 +95,7 @@ impl NetworkPipeline {
             receipt: bundle.receipt.clone(),
             hardware_attestation,
         };
-        let proof = CompositeProof::anchor(&attested, mmr)?;
+        let proof = CompositeProof::anchor_with_guard(&attested, mmr, guard)?;
         let bundle_digest = bundle_commitment(&bundle, &proof.mmr_leaf)?;
         Ok(AnchoredNetworkBundle {
             bundle,
@@ -98,7 +109,16 @@ impl NetworkPipeline {
         anchored: &AnchoredNetworkBundle,
         trusted: &Checkpoint,
     ) -> Result<(), Error> {
-        validate_native_receipt(&anchored.bundle.receipt)?;
+        self.verify_with_guard(anchored, trusted, &ProductionGuard::production())
+    }
+
+    pub fn verify_with_guard(
+        &self,
+        anchored: &AnchoredNetworkBundle,
+        trusted: &Checkpoint,
+        guard: &ProductionGuard,
+    ) -> Result<(), Error> {
+        validate_native_receipt_with_guard(&anchored.bundle.receipt, guard)?;
         if let Some(obs) = &anchored.bundle.distribution {
             if !obs.validate_structure() {
                 return Err(Error::InvalidBundle);
@@ -130,7 +150,7 @@ impl NetworkPipeline {
         if !receipts_equal(&anchored.proof.attested.receipt, &anchored.bundle.receipt) {
             return Err(Error::InvalidBundle);
         }
-        anchored.proof.verify(trusted)?;
+        anchored.proof.verify_with_guard(trusted, guard)?;
         let expected = bundle_commitment(&anchored.bundle, &anchored.proof.mmr_leaf)?;
         if expected != anchored.bundle_digest {
             return Err(Error::InvalidBundle);

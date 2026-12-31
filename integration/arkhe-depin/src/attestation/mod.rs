@@ -27,11 +27,13 @@ pub enum AttestationVerdict {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JwksDocument {
     keys: Vec<JwksKey>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JwksKey {
     kty: String,
     kid: Option<String>,
@@ -40,6 +42,7 @@ struct JwksKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FixtureClaims {
     nonce: String,
     iat: i64,
