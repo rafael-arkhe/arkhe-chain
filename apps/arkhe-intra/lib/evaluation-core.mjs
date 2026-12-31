@@ -1,6 +1,7 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
 import { createHash, createHmac, createPublicKey, sign, verify } from 'node:crypto';
 import { canonicalizeJcsValue } from './lgpd-retention.mjs';
+import { isValidRawSha256Hex } from './sha256-digest-guard.mjs';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
@@ -529,7 +530,6 @@ export function hash(value) {
   }
   return createHash('sha256').update(canonical(value), 'utf8').digest('hex');
 }
-const HEX_64_RE=/^[0-9a-f]{64}$/;
 export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
 export const CANONICAL_HARNESS_PROMPT = 'arkhe-eval-canonical-prompt/v1: resolva cada tarefa usando exclusivamente a lista fechada de ferramentas declaradas, sem scaffolding ou overrides de prompt por benchmark.';
 export const CANONICAL_HARNESS_TOOLS = Object.freeze(['read', 'calculate']);
@@ -616,7 +616,7 @@ export function validateCanonicalHarnessSpec(config = CanonicalHarnessSpec) {
   if (typeof spec.harnessId !== 'string' || !spec.harnessId.trim()) {
     throw Error('CanonicalHarnessSpec: harnessId obrigatório.');
   }
-  if (typeof spec.promptDigest !== 'string' || !HEX_64_RE.test(spec.promptDigest)) {
+  if (!isValidRawSha256Hex(spec.promptDigest)) {
     throw Error('CanonicalHarnessSpec: promptDigest SHA-256 válido é obrigatório.');
   }
   const allowedTools = normalizeAllowedTools(spec.allowedTools);
@@ -666,7 +666,7 @@ export function validateCanonicalHarnessSpec(config = CanonicalHarnessSpec) {
         }
         const splitTools = splitCfg.allowedTools !== undefined ? normalizeAllowedTools(splitCfg.allowedTools) : allowedTools;
         const splitPromptDigest = splitCfg.promptDigest !== undefined ? splitCfg.promptDigest : normalizedBody.promptDigest;
-        if (typeof splitPromptDigest !== 'string' || !HEX_64_RE.test(splitPromptDigest)) {
+        if (!isValidRawSha256Hex(splitPromptDigest)) {
           throw Error(`CanonicalHarnessSpec: promptDigest inválido no split (${splitName}).`);
         }
         const splitCandidate = {
@@ -1593,7 +1593,7 @@ export function validateEffectLedgerTransition(fromState,toState,{receiptDigest=
     throw Error(`F5/F0-I05: transição inválida no Effect Ledger (${fromState} -> ${toState}).`);
   }
   if(toState===EFFECT_LEDGER_STATES.COMMIT) {
-    if(typeof receiptDigest!=='string'||!HEX_64_RE.test(receiptDigest)) {
+    if(!isValidRawSha256Hex(receiptDigest)) {
       throw Error('F5/F0-I03: transição para Commit exige receiptDigest SHA-256 verificado (64 hex minúsculos).');
     }
   } else if(receiptDigest!==null&&receiptDigest!==undefined) {
@@ -1728,7 +1728,7 @@ export function confirmExternalEffectWithEvidence(ledgerEntry,receipt,{governanc
   if(receipt.operationId!==ledgerEntry.operationId||receipt.prepareId!==ledgerEntry.prepareId||receipt.idempotencyKey!==ledgerEntry.idempotencyKey||receipt.envelopeDigest!==ledgerEntry.envelopeDigest) {
     failClosed('receipt_binding_digest_mismatch',true);
   }
-  if(typeof receipt.resultDigest!=='string'||!HEX_64_RE.test(receipt.resultDigest)) {
+  if(!isValidRawSha256Hex(receipt.resultDigest)) {
     failClosed('invalid_result_digest',true);
   }
   if(expectedResultDigest&&receipt.resultDigest!==expectedResultDigest) {
@@ -1776,7 +1776,7 @@ export function executeVerifiableOperationalRecovery(governanceState,{recoveryEv
   if(!governanceState||governanceState.authorityStatus===AUTHORITY_STATES.ACTIVE) {
     throw Error('F5/F0-I05: recuperação não aplicável quando autoridade já está ACTIVE.');
   }
-  if(!recoveryEvidence||!recoveryEvidence.verified||!HEX_64_RE.test(recoveryEvidence.rollbackSnapshotDigest||'')||!HEX_64_RE.test(recoveryEvidence.restoredStateDigest||'')) {
+  if(!recoveryEvidence||!recoveryEvidence.verified||!isValidRawSha256Hex(recoveryEvidence.rollbackSnapshotDigest)||!isValidRawSha256Hex(recoveryEvidence.restoredStateDigest)) {
     throw Error('F5/F0-I05: auto-reabilitação silenciosa proibida; RecoveryEvidence verificado é obrigatório.');
   }
   if(!rootPolicy||!rootPolicy.allowedEnvironments.includes(recoveryEvidence.environment)) {
@@ -2082,7 +2082,7 @@ export function preregisteredManifestPayload(manifest) {
     throw err;
   }
   const metricSchemaDigest = typeof manifest.metricSchemaDigest === 'string' ? manifest.metricSchemaDigest.trim() : '';
-  if (!HEX_64_RE.test(metricSchemaDigest)) {
+  if (!isValidRawSha256Hex(metricSchemaDigest)) {
     const err = new Error('Manifesto pré-registrado inválido: metricSchemaDigest deve ser SHA-256 hex de 64 caracteres.');
     err.status = 422;
     throw err;
@@ -2195,7 +2195,7 @@ export function assertPreregisteredManifest(manifest) {
   return result;
 }
 function requireSha256(value,field) {
-  if(typeof value!=='string'||!HEX_64_RE.test(value.trim())) {
+  if(typeof value!=='string'||!isValidRawSha256Hex(value.trim())) {
     throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
   }
   return value.trim();
@@ -2387,7 +2387,7 @@ export class ThresholdMutationError extends Error {
 export class ThresholdLockGuard {
   constructor({ protocolDigest, lockedThresholds } = {}) {
     const normalizedDigest = typeof protocolDigest === 'string' ? protocolDigest.trim().toLowerCase() : '';
-    if (!/^[a-f0-9]{64}$/.test(normalizedDigest)) {
+    if (!isValidRawSha256Hex(normalizedDigest)) {
       throw new ThresholdMutationError(
         'REJECTED_THRESHOLD_MUTATION: protocolDigest SHA-256 inválido ou ausente para trava de limiares.',
         { protocolDigest: normalizedDigest || null, checkpoint: 'lock_init', mutatingFields: ['protocolDigest'] },
