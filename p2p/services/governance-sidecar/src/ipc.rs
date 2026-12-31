@@ -53,6 +53,52 @@ pub const DEFAULT_LEDGER_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
 /// Tempo limite padrão do cliente IPC ao comunicar-se com o governance-sidecar.
 pub const DEFAULT_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Permissões POSIX padrão aplicadas ao socket Unix do `SidecarServer` (`0o600`).
+pub const DEFAULT_IPC_SOCKET_MODE: u32 = 0o600;
+
+/// Limite padrão de conexões IPC concorrentes atendidas pelo `SidecarServer`.
+pub const DEFAULT_IPC_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Tempo limite padrão de leitura por quadro NDJSON no servidor IPC.
+pub const DEFAULT_IPC_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` é uma chamada POSIX sem argumentos que nunca falha.
+    unsafe { geteuid() }
+}
+
+/// Limites e política de controle de acesso fail-closed do servidor IPC Unix (`SidecarServer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidecarIpcLimits {
+    /// Lista de UIDs efetivos autorizados via `SO_PEERCRED` (fail-closed se vazia ou sem correspondência).
+    pub allowed_peer_uids: Vec<u32>,
+    /// Modo de permissões POSIX aplicado ao arquivo de socket Unix (padrão `0o600`).
+    pub socket_mode: u32,
+    /// Número máximo de conexões IPC atendidas concorrentemente.
+    pub max_concurrent_connections: usize,
+    /// Tempo máximo de espera por quadro NDJSON em `handle_connection`.
+    pub read_timeout: Duration,
+}
+
+impl Default for SidecarIpcLimits {
+    fn default() -> Self {
+        #[cfg(unix)]
+        let allowed_peer_uids = vec![current_effective_uid()];
+        #[cfg(not(unix))]
+        let allowed_peer_uids = Vec::new();
+        Self {
+            allowed_peer_uids,
+            socket_mode: DEFAULT_IPC_SOCKET_MODE,
+            max_concurrent_connections: DEFAULT_IPC_MAX_CONCURRENT_CONNECTIONS,
+            read_timeout: DEFAULT_IPC_SERVER_READ_TIMEOUT,
+        }
+    }
+}
+
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
 }
@@ -981,6 +1027,7 @@ pub struct SidecarServer {
     job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     verify_interval: Duration,
     health_ctx: HealthProbeContext,
+    ipc_limits: SidecarIpcLimits,
 }
 
 impl SidecarServer {
@@ -1004,6 +1051,7 @@ impl SidecarServer {
             job_protocol_engine: None,
             verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
             health_ctx,
+            ipc_limits: SidecarIpcLimits::default(),
         })
     }
 
@@ -1032,6 +1080,18 @@ impl SidecarServer {
     pub fn with_verify_interval(mut self, interval: Duration) -> Self {
         self.verify_interval = interval.max(Duration::from_millis(1));
         self
+    }
+
+    /// Configura os limites de controle de acesso (`SO_PEERCRED`, modo do socket), concorrência e
+    /// timeout de leitura do servidor IPC.
+    pub fn with_ipc_limits(mut self, limits: SidecarIpcLimits) -> Self {
+        self.ipc_limits = limits;
+        self
+    }
+
+    /// Retorna os limites IPC configurados para este servidor.
+    pub fn ipc_limits(&self) -> &SidecarIpcLimits {
+        &self.ipc_limits
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -1068,6 +1128,7 @@ impl SidecarServer {
             job_protocol_engine,
             verify_interval,
             health_ctx,
+            ipc_limits: _,
         } = self;
         tokio::pin!(shutdown);
 
