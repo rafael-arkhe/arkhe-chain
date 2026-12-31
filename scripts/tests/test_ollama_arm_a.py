@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 import ollama
 import ollama_arm_a as adapter
 from tool_broker import BudgetExceeded, ToolBroker
+
+launcher = ollama
 
 
 class AdapterTests(unittest.TestCase):
@@ -492,6 +495,171 @@ class AdapterTests(unittest.TestCase):
                     config_path.write_text(payload, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         ollama.load_endpoint(config_path)
+
+
+class LauncherTests(unittest.TestCase):
+    def _write_config(self, directory, content, *, binary=False):
+        path = Path(directory) / "ollama.json"
+        if binary:
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_load_config_accepts_canonical_repo_config_and_loopback_variants(self):
+        repo_config = Path(__file__).parents[2] / "config" / "ollama.json"
+        config, endpoint = launcher.load_config(repo_config)
+        self.assertEqual(endpoint, "http://127.0.0.1:11434")
+        self.assertIn("model", config)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for raw_url, expected in (
+                ("http://127.0.0.1:11434/", "http://127.0.0.1:11434"),
+                ("http://localhost:11434", "http://localhost:11434"),
+                ("http://[::1]:11434/", "http://[::1]:11434"),
+            ):
+                with self.subTest(raw_url=raw_url):
+                    cfg_path = self._write_config(tmpdir, json.dumps({"base_url": raw_url}))
+                    _, parsed_endpoint = launcher.load_config(cfg_path)
+                    self.assertEqual(parsed_endpoint, expected)
+
+    def test_load_config_rejects_invalid_loopback_urls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for bad_url in (
+                None,
+                123,
+                "",
+                "https://127.0.0.1:11434",
+                "http://example.com:11434",
+                "http://127.0.0.1@evil.com",
+                "http://@127.0.0.1:11434",
+                "http://127.0.0.1:11434\r\n",
+                "http://127.0.0.1:11434\t",
+                " http://127.0.0.1:11434",
+                "http://127.0.0.1:11434?",
+                "http://127.0.0.1:11434#",
+                "http://127.0.0.1:11434/api",
+                "http://127.0.0.1:0",
+                "http://127.0.0.1:65536",
+                "http://127.0.0.1:abc",
+                "http://127.0.0.1:",
+            ):
+                with self.subTest(bad_url=bad_url):
+                    cfg_path = self._write_config(tmpdir, json.dumps({"base_url": bad_url}))
+                    with self.assertRaises(ValueError):
+                        launcher.load_config(cfg_path)
+
+    def test_load_config_rejects_invalid_utf8_strict_json_and_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_utf8 = self._write_config(
+                tmpdir, b'\xff\xfe{"base_url": "http://127.0.0.1"}', binary=True
+            )
+            with self.assertRaises(UnicodeDecodeError):
+                launcher.load_config(bad_utf8)
+
+            bad_payloads = (
+                "{not-json",
+                '["http://127.0.0.1:11434"]',
+                '"http://127.0.0.1:11434"',
+                "null",
+                "{}",
+                '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": NaN}',
+                '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": Infinity}',
+                '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": -Infinity}',
+                '{"base_url": "http://127.0.0.1:11434", "base_url": "http://localhost:11434"}',
+                '{"base_url": "http://127.0.0.1:11434", "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                '{"base_url": "http://127.0.0.1:11434", "unexpected_key": true}',
+            )
+            for raw in bad_payloads:
+                with self.subTest(raw=raw):
+                    cfg_path = self._write_config(tmpdir, raw)
+                    with self.assertRaises(ValueError):
+                        launcher.load_config(cfg_path)
+
+    def test_resolve_ollama_executable_rejects_invalid_paths_and_non_executables(self):
+        for bad_raw in (
+            "",
+            "   ",
+            " /bin/sh ",
+            "/usr/bin/ollama\x00",
+            "/usr/bin/ollama\n",
+            "/usr/bin/ollama\r",
+            "/usr/bin/ollama\t",
+            "\x1b/usr/bin/ollama",
+            "ollama",
+            "./ollama",
+            "../ollama",
+            123,
+        ):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(ValueError):
+                    launcher.resolve_ollama_executable(bad_raw)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing = tmp / "missing-ollama"
+            with self.assertRaises(FileNotFoundError):
+                launcher.resolve_ollama_executable(str(missing))
+
+            dangling = tmp / "dangling-ollama"
+            dangling.symlink_to(missing)
+            with self.assertRaises(FileNotFoundError):
+                launcher.resolve_ollama_executable(str(dangling))
+
+            with self.assertRaises(ValueError):
+                launcher.resolve_ollama_executable(str(tmp))
+
+            non_exec = tmp / "not-executable"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            if os.name != "nt":
+                with self.assertRaises(ValueError):
+                    launcher.resolve_ollama_executable(str(non_exec))
+
+    def test_resolve_ollama_executable_supports_wrappers_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            wrapper = tmp / "ollama-wrapper.sh"
+            wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+            resolved_wrapper = launcher.resolve_ollama_executable(str(wrapper))
+            self.assertEqual(resolved_wrapper, wrapper.resolve(strict=True))
+
+            symlink = tmp / "ollama-link"
+            symlink.symlink_to(wrapper)
+            resolved_symlink = launcher.resolve_ollama_executable(str(symlink))
+            self.assertEqual(resolved_symlink, wrapper.resolve(strict=True))
+
+    def test_main_fails_closed_before_spawning_on_bad_config_or_executable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_cfg = self._write_config(
+                tmpdir,
+                json.dumps({"base_url": "http://127.0.0.1:11434", "extra": "nope"}),
+            )
+            with (
+                patch.object(sys, "argv", ["ollama.py", "--config", str(bad_cfg), "status"]),
+                patch.object(launcher.subprocess, "Popen") as popen,
+                patch.object(launcher.subprocess, "run") as run,
+            ):
+                with self.assertRaises(ValueError):
+                    launcher.main()
+                popen.assert_not_called()
+                run.assert_not_called()
+
+            good_cfg = self._write_config(
+                tmpdir, json.dumps({"base_url": "http://127.0.0.1:11434"})
+            )
+            with (
+                patch.object(sys, "argv", ["ollama.py", "--config", str(good_cfg), "status"]),
+                patch.object(launcher.urllib.request, "urlopen", side_effect=OSError("down")),
+                patch.dict(os.environ, {"ARKHE_OLLAMA_EXE": "relative/ollama"}, clear=False),
+                patch.object(launcher.subprocess, "Popen") as popen,
+                patch.object(launcher.subprocess, "run") as run,
+            ):
+                with self.assertRaises(ValueError):
+                    launcher.main()
+                popen.assert_not_called()
+                run.assert_not_called()
 
 
 if __name__ == "__main__":
