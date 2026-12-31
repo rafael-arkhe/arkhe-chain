@@ -306,8 +306,31 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             for step in py_steps
             if isinstance(step, dict) and step.get("run")
         )
-        self.assertIn("run-lab --lab RC-LAB-002 --seed 42", py_runs)
-        self.assertIn("run-lab --lab RC-LAB-002 --seed 42 --dimensions 3", py_runs)
+        self.assertNotIn(
+            "cognitive_research_bridge.test.mjs",
+            py_runs,
+            "reality-compiler-tests não deve duplicar cognitive_research_bridge.test.mjs",
+        )
+        self.assertNotIn(
+            "node --test",
+            py_runs,
+            "reality-compiler-tests não deve executar testes Node fora do job dedicado",
+        )
+        rc_lab_002_steps = [
+            step
+            for step in py_steps
+            if isinstance(step, dict) and "run-lab --lab RC-LAB-002" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(rc_lab_002_steps),
+            1,
+            "Smoke CLI de RC-LAB-002 deve existir em exatamente um passo dedicado em reality-compiler-tests",
+        )
+        rc_lab_002_run = str(rc_lab_002_steps[0].get("run", ""))
+        self.assertEqual(rc_lab_002_run.count("run-lab --lab RC-LAB-002 --seed 42 >"), 1)
+        self.assertEqual(
+            rc_lab_002_run.count("run-lab --lab RC-LAB-002 --seed 42 --dimensions 3"), 1
+        )
 
         bridge_job = jobs["reality-compiler-browser-bridge-tests"]
         self.assertEqual(bridge_job.get("permissions"), {"contents": "read"})
