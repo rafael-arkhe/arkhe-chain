@@ -29,6 +29,9 @@ pub const SOLANA_CHECKPOINT_DOMAIN: &[u8] = b"AKG:MMR:CHECKPOINT:v1\0";
 pub const SOLANA_MMR_PROFILE_DIGEST_HEX: &str =
     "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450";
 
+/// Tamanho máximo aceito por [`read_json`] para leitura limitada de artefatos JSON (4 MiB).
+pub const MAX_READ_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 pub const GATE0_FLOW_SEED: [u8; 32] = [0x01; 32];
 pub const GATE0_STORAGE_SEED: [u8; 32] = [0x02; 32];
 pub const GATE0_ANCHOR_SEED: [u8; 32] = [0x03; 32];
@@ -1077,9 +1080,110 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Faz parsing estrito (F0.1) de bytes JSON em [`Value`], rejeitando
+/// chaves duplicadas em qualquer profundidade antes da desserialização final.
+fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
+    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct NoDuplicateKeysValue(Value);
+
+    impl<'de> Deserialize<'de> for NoDuplicateKeysValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StrictValueVisitor;
+
+            impl<'de> Visitor<'de> for StrictValueVisitor {
+                type Value = NoDuplicateKeysValue;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::Bool(v)))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
+                }
+
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| NoDuplicateKeysValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite floating point number"))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::String(v.to_owned())))
+                }
+
+                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::String(v)))
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::Null))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(Value::Null))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut items = Vec::new();
+                    while let Some(item) = seq.next_element::<NoDuplicateKeysValue>()? {
+                        items.push(item.0);
+                    }
+                    Ok(NoDuplicateKeysValue(Value::Array(items)))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Map::new();
+                    while let Some((key, value)) =
+                        map.next_entry::<String, NoDuplicateKeysValue>()?
+                    {
+                        if out.contains_key(&key) {
+                            return Err(de::Error::custom(format!(
+                                "chave JSON duplicada {key:?}"
+                            )));
+                        }
+                        out.insert(key, value.0);
+                    }
+                    Ok(NoDuplicateKeysValue(Value::Object(out)))
+                }
+            }
+
+            deserializer.deserialize_any(StrictValueVisitor)
+        }
+    }
+
+    serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
+        .map(|wrapped| wrapped.0)
+        .map_err(|err| {
+            anyhow::anyhow!("FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {err}")
+        })
+}
+
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T> {
-    let bytes = fs::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let max_read = (MAX_READ_JSON_BYTES as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_READ_JSON_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: arquivo JSON '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_READ_JSON_BYTES
+        );
+    }
+    let value = parse_json_value_no_duplicate_keys(&bytes)?;
+    Ok(serde_json::from_value(value)?)
 }
 
 pub fn emit_gate0(out: &Path) -> anyhow::Result<()> {
@@ -2944,5 +3048,80 @@ mod tests {
         });
         assert_eq!(pinned_fail.components["llm_output"], "FAIL");
         assert_eq!(pinned_fail.overall, "FAIL");
+    }
+
+    #[test]
+    fn read_json_rejects_duplicate_keys_top_level_and_nested() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let pid = std::process::id();
+
+        let top_level_path =
+            std::env::temp_dir().join(format!("arkhe-flow-dup-top-{pid}-{stamp}.json"));
+        fs::write(
+            &top_level_path,
+            br#"{"schema":"arkhe-trust/v1","schema":"arkhe-trust/v1","purpose":"p","keys":{}}"#,
+        )
+        .expect("gravar JSON com chave duplicada na raiz");
+        let top_err = read_json::<Trust>(&top_level_path)
+            .expect_err("read_json deve rejeitar chave duplicada no nível raiz");
+        let _ = fs::remove_file(&top_level_path);
+        assert!(
+            top_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada na raiz, obteve: {top_err}"
+        );
+
+        let nested_path =
+            std::env::temp_dir().join(format!("arkhe-flow-dup-nested-{pid}-{stamp}.json"));
+        fs::write(
+            &nested_path,
+            br#"{"schema":"arkhe-trust/v1","purpose":"p","keys":{"flow":"aa","flow":"bb"}}"#,
+        )
+        .expect("gravar JSON com chave duplicada aninhada");
+        let nested_err = read_json::<Trust>(&nested_path)
+            .expect_err("read_json deve rejeitar chave duplicada em objeto aninhado");
+        let _ = fs::remove_file(&nested_path);
+        assert!(
+            nested_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada aninhada, obteve: {nested_err}"
+        );
+
+        let array_nested_path =
+            std::env::temp_dir().join(format!("arkhe-flow-dup-array-{pid}-{stamp}.json"));
+        fs::write(&array_nested_path, br#"{"items":[{"a":1,"a":2}]}"#)
+            .expect("gravar JSON com chave duplicada dentro de array");
+        let array_err = read_json::<Value>(&array_nested_path)
+            .expect_err("read_json deve rejeitar chave duplicada dentro de array");
+        let _ = fs::remove_file(&array_nested_path);
+        assert!(
+            array_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada em array, obteve: {array_err}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_oversized_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-oversized-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut payload = b"{".to_vec();
+        payload.resize(MAX_READ_JSON_BYTES + 1, b' ');
+        fs::write(&path, &payload).expect("gravar arquivo JSON acima do limite");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar arquivo acima de MAX_READ_JSON_BYTES");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("excede o limite"),
+            "erro deve indicar rejeição fail-closed por tamanho, obteve: {msg}"
+        );
     }
 }

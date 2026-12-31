@@ -10,6 +10,9 @@
 export const CANONICAL_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 /** @type {RegExp} */
+export const RAW_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/** @type {RegExp} */
 const PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
 
 /**
@@ -22,6 +25,19 @@ const PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
  */
 export function isPlaceholderSha256Digest(value) {
   return typeof value === 'string' && PLACEHOLDER_SHA256_DIGEST_RE.test(value.trim());
+}
+
+/**
+ * Valida em modo fail-closed se `value` é um digest SHA-256 hexadecimal bruto
+ * (`<64 hex lowercase>`) e não é um placeholder trivial uniforme.
+ *
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isValidRawSha256Hex(value) {
+  if (typeof value !== 'string') return false;
+  if (!RAW_SHA256_HEX_RE.test(value)) return false;
+  return !isPlaceholderSha256Digest(value);
 }
 
 /**

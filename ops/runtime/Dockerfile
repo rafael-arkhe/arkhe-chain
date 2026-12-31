@@ -26,4 +26,5 @@ ENV LD_LIBRARY_PATH=/usr/local/lib/arkhe \
 
 USER 10001:10001
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD curl -sf http://127.0.0.1:8080/readyz || exit 1
 ENTRYPOINT ["/usr/local/bin/arkhe-runtime"]
