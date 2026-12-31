@@ -17,14 +17,19 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from conformance_attestation import CONFORMANCE_PREDICATE_TYPE, HEX40_RE  # noqa: E402
+from conformance_attestation import (  # noqa: E402
+    CONFORMANCE_PREDICATE_TYPE,
+    HEX40_RE,
+    loads_strict_json,
+)
 
 REMOTE_ATTESTATION_TARGETS: tuple[tuple[str, str, str], ...] = (
     (
@@ -50,7 +55,7 @@ def _default_http_get_json(url: str, token: str | None = None) -> dict[str, Any]
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return loads_strict_json(resp.read().decode("utf-8"))
 
 
 def _extract_predicate_target(bundle: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -58,7 +63,7 @@ def _extract_predicate_target(bundle: dict[str, Any]) -> tuple[str | None, str |
     if not isinstance(dsse, dict) or not isinstance(dsse.get("payload"), str):
         return None, None
     try:
-        statement = json.loads(base64.b64decode(dsse["payload"]).decode("utf-8"))
+        statement = loads_strict_json(base64.b64decode(dsse["payload"]).decode("utf-8"))
     except Exception:
         return None, None
     if not isinstance(statement, dict):
@@ -91,9 +96,12 @@ def fetch_pinned_attestations(
         return {}, [f"Manifesto de release ausente: {release_manifest_path}"]
 
     try:
-        manifest = json.loads(release_manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest = loads_strict_json(release_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {}, [f"Manifesto de release inválido ({release_manifest_path}): {exc}"]
+
+    if not isinstance(manifest, dict):
+        return {}, [f"Manifesto de release deve ser objeto JSON: {release_manifest_path}"]
 
     repos = manifest.get("repositories")
     if not isinstance(repos, dict):
@@ -112,9 +120,7 @@ def fetch_pinned_attestations(
             continue
         expected_sha = expected_sha.lower()
 
-        query = urllib.parse.urlencode(
-            {"predicate_type": predicate_type, "per_page": "30"}
-        )
+        query = urllib.parse.urlencode({"predicate_type": predicate_type, "per_page": "30"})
         url = f"{api_base_url.rstrip('/')}/repos/{repo}/attestations?{query}"
         try:
             response = http_get_json(url, token)
@@ -149,11 +155,16 @@ def fetch_pinned_attestations(
             )
             continue
 
+        try:
+            serialized_bundle = (
+                json.dumps(matched_bundle, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            )
+        except (TypeError, ValueError) as exc:
+            errors.append(f"Falha ao serializar bundle OIDC Sigstore estrito para '{repo}': {exc}")
+            continue
+
         dest = output_dir / out_filename
-        dest.write_text(
-            json.dumps(matched_bundle, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        dest.write_text(serialized_bundle, encoding="utf-8")
         fetched[repo] = dest
 
     return fetched, errors
