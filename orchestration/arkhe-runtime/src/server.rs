@@ -2334,6 +2334,12 @@ pub struct SimpleWorkRequest {
     pub phi_c: Option<f64>,
     #[serde(default)]
     pub declared_effect: Option<String>,
+    #[serde(default)]
+    pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
+    #[serde(default)]
+    pub adapter_manifest_id: Option<String>,
+    #[serde(default)]
+    pub context_refs: Vec<Digest32>,
 }
 
 /// Traduz um `SimpleWorkRequest` em `ProposedWork` canônico sem pular verificação formal ou contenção.
