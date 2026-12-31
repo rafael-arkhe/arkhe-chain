@@ -560,31 +560,16 @@ where
     router.layer(from_fn_with_state(guard, slo_envelope_middleware))
 }
 
-/// Dispatch execution mode for [`LiveDispatchPipeline`].
+/// Modo de despacho de execução para [`LiveDispatchPipeline`].
 ///
-/// - [`LiveDispatchMode::AsyncDaemon`] (production default): enqueues fenced
-///   admissions into `broker_admissions` and `broker_daemon_dispatches` using
-///   the least-privilege `arkhe_broker_enqueue` role; `arkhe-runtime` holds
-///   zero external provider credentials or receipt signing keys.
-/// - [`LiveDispatchMode::DualRollout`]: serves legacy synchronous dispatch by
-///   default while routing clients presenting `X-Arkhe-Dispatch-Mode: async`
-///   or `X-Arkhe-Api-Version: 2` through the unified async daemon queue.
-/// - [`LiveDispatchMode::LegacySync`]: deprecated synchronous in-process
-///   dispatch retained only for migration compatibility.
+/// - [`LiveDispatchMode::AsyncDaemon`] (único modo suportado): enfileira admissões
+///   cercadas em `broker_admissions` e `broker_daemon_dispatches` usando a role de
+///   privilégio mínimo `arkhe_broker_enqueue`; o `arkhe-runtime` não mantém
+///   credenciais externas nem executa efeitos protegidos de forma síncrona.
 pub enum LiveDispatchMode {
     AsyncDaemon {
         tenant_id: String,
         queue: Arc<dyn BrokerDispatchEnqueue>,
-    },
-    DualRollout {
-        tenant_id: String,
-        queue: Arc<dyn BrokerDispatchEnqueue>,
-        journal: Arc<PgDispatchJournal>,
-        executor: Arc<dyn AsyncCapabilityExecutor>,
-    },
-    LegacySync {
-        journal: Arc<PgDispatchJournal>,
-        executor: Arc<dyn AsyncCapabilityExecutor>,
     },
 }
 
@@ -610,33 +595,6 @@ impl LiveDispatchPipeline {
         }
     }
 
-    pub fn dual_rollout(
-        tenant_id: impl Into<String>,
-        queue: Arc<dyn BrokerDispatchEnqueue>,
-        journal: Arc<PgDispatchJournal>,
-        executor: Arc<dyn AsyncCapabilityExecutor>,
-    ) -> Self {
-        Self {
-            mode: LiveDispatchMode::DualRollout {
-                tenant_id: tenant_id.into(),
-                queue,
-                journal,
-                executor,
-            },
-            outbox_reconciliation: None,
-        }
-    }
-
-    pub fn legacy_sync(
-        journal: Arc<PgDispatchJournal>,
-        executor: Arc<dyn AsyncCapabilityExecutor>,
-    ) -> Self {
-        Self {
-            mode: LiveDispatchMode::LegacySync { journal, executor },
-            outbox_reconciliation: None,
-        }
-    }
-
     /// Acopla uma fonte de reconciliação pós-crash do outbox durável
     /// (por exemplo, [`crate::exec_dispatch::OutboxReconciliationSource`]) para que
     /// entradas `RECONCILIATION_REQUIRED` bloqueiem a barreira `/readyz`.
@@ -650,70 +608,30 @@ impl LiveDispatchPipeline {
 
     pub fn async_queue(&self) -> Option<(&str, &Arc<dyn BrokerDispatchEnqueue>)> {
         match &self.mode {
-            LiveDispatchMode::AsyncDaemon { tenant_id, queue }
-            | LiveDispatchMode::DualRollout {
-                tenant_id, queue, ..
-            } => Some((tenant_id.as_str(), queue)),
-            LiveDispatchMode::LegacySync { .. } => None,
+            LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
+                Some((tenant_id.as_str(), queue))
+            }
         }
     }
-}
-
-fn wants_async_dispatch(headers: &HeaderMap) -> bool {
-    if let Some(mode) = headers
-        .get("x-arkhe-dispatch-mode")
-        .and_then(|v| v.to_str().ok())
-    {
-        if mode.trim().eq_ignore_ascii_case("async") {
-            return true;
-        }
-    }
-    if let Some(ver) = headers
-        .get("x-arkhe-api-version")
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = ver.trim();
-        if trimmed == "2" || trimmed.starts_with("2.") || trimmed.starts_with("2026-12") {
-            return true;
-        }
-    }
-    false
 }
 
 impl LiveDispatchPipeline {
     /// Bounded crash reconciler for an `UNCERTAIN` dispatch slot.
-    /// Never re-executes `executor.execute(...)` without an authenticated upstream
-    /// status confirmation.
+    /// Delegated exclusively to `arkhe-broker-daemon` in `AsyncDaemon` mode.
     pub async fn reconcile_uncertain(
         &self,
-        caller: &str,
-        operation_id: Digest32,
-        binding: Digest32,
-        expected_fence: u64,
-        max_probes: usize,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+        _expected_fence: u64,
+        _max_probes: usize,
     ) -> Result<ReconciliationOutcome, String> {
-        let (journal, executor) = match &self.mode {
-            LiveDispatchMode::LegacySync { journal, executor }
-            | LiveDispatchMode::DualRollout {
-                journal, executor, ..
-            } => (journal.as_ref(), executor.as_ref()),
-            LiveDispatchMode::AsyncDaemon { .. } => {
-                return Err(
-                    "reconcile_uncertain is delegated to arkhe-broker-daemon in AsyncDaemon mode"
-                        .into(),
-                );
-            }
-        };
-        reconcile_uncertain_dispatch(
-            journal,
-            executor,
-            caller,
-            operation_id,
-            binding,
-            expected_fence,
-            max_probes,
-        )
-        .await
+        match &self.mode {
+            LiveDispatchMode::AsyncDaemon { .. } => Err(
+                "reconcile_uncertain is delegated to arkhe-broker-daemon in AsyncDaemon mode"
+                    .into(),
+            ),
+        }
     }
 }
 
@@ -723,18 +641,6 @@ impl PostCrashReconciliationSource for LiveDispatchPipeline {
         let base = match &self.mode {
             LiveDispatchMode::AsyncDaemon { queue, .. } => {
                 queue.pending_reconciliation_count().await?
-            }
-            LiveDispatchMode::LegacySync { journal, .. } => {
-                journal
-                    .count_pending_reconciliation_dispatches_async()
-                    .await?
-            }
-            LiveDispatchMode::DualRollout { queue, journal, .. } => {
-                let queued = queue.pending_reconciliation_count().await?;
-                let persisted = journal
-                    .count_pending_reconciliation_dispatches_async()
-                    .await?;
-                queued.saturating_add(persisted)
             }
         };
         let outbox_pending = match &self.outbox_reconciliation {
@@ -1343,12 +1249,6 @@ impl LiveState {
         locale: Locale,
     ) -> Result<(&PgDispatchJournal, &dyn AsyncCapabilityExecutor), ApiError> {
         match self.dispatch.as_ref().map(|d| &d.mode) {
-            Some(
-                LiveDispatchMode::LegacySync { journal, executor }
-                | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
-                },
-            ) => Ok((journal.as_ref(), executor.as_ref())),
             None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -1520,7 +1420,7 @@ async fn execute_protected_via_canonical_pipeline(
     review_decision: Option<&arkhe_core::review::ReviewDecision>,
     human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
 ) -> Result<Json<Value>, ApiError> {
-    let (journal, executor) = s.require_sync_dispatch(locale)?;
+    let _ = s.require_sync_dispatch(locale)?;
     let now = current_unix_secs(locale)?;
     let Some(bridge) = s.cognition_bridge.clone() else {
         return Err(HttpApiError::new(
@@ -1544,7 +1444,6 @@ async fn execute_protected_via_canonical_pipeline(
         .runtime
         .execute_governed_agi_pipeline(
             s.store.as_ref(),
-            Some((journal, executor)),
             Some(bridge),
             s.acal_monitor.as_ref(),
             formal_verifier,
@@ -1727,10 +1626,9 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
 /// Executes a protected `ProposedWork` through the canonical `Runtime::execute_governed_agi_pipeline`,
 /// updates `latest_formal_state`, and formats the `/v1/work` JSON response.
 #[allow(clippy::too_many_arguments)]
-pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
+pub async fn commit_protected_via_canonical_pipeline<R, S>(
     runtime: &Runtime<R>,
     store: &S,
-    dispatch: Option<(&J, &X)>,
     cognition_bridge: Option<PythonCognitionBridge>,
     acal_monitor: &AcalMonitorService,
     formal_verifier: Option<&dyn FormalKernelVerifier>,
@@ -1744,8 +1642,6 @@ pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
 where
     R: arkhe_governance::PolicyResolver,
     S: ProtectedWorkStore,
-    J: AsyncDispatchJournal + ?Sized,
-    X: AsyncCapabilityExecutor + ?Sized,
 {
     let op_class =
         arkhe_core::enforcement::OperationClass::from_intent_type(&work.intent.intent_type);
@@ -1789,7 +1685,6 @@ where
     let outcome = runtime
         .execute_governed_agi_pipeline(
             store,
-            dispatch,
             cognition_bridge,
             acal_monitor,
             formal_verifier,
@@ -1843,7 +1738,7 @@ where
 
 async fn commit_proposed_work_inner(
     s: &LiveState,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
     auth: &AuthenticatedActor,
     locale: Locale,
     mut work: ProposedWork,
@@ -1889,31 +1784,9 @@ async fn commit_proposed_work_inner(
                 record.evidence_refs.push(input_hash);
             }
         }
-        let async_target = s
-            .dispatch
-            .as_ref()
-            .and_then(|dispatch| match &dispatch.mode {
-                LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
-                    Some((tenant_id.as_str(), queue))
-                }
-                LiveDispatchMode::DualRollout {
-                    tenant_id, queue, ..
-                } if wants_async_dispatch(headers) => Some((tenant_id.as_str(), queue)),
-                _ => None,
-            });
-        let legacy_dispatch = if async_target.is_some() {
-            None
-        } else {
-            s.dispatch
-                .as_ref()
-                .and_then(|dispatch| match &dispatch.mode {
-                    LiveDispatchMode::LegacySync { journal, executor }
-                    | LiveDispatchMode::DualRollout {
-                        journal, executor, ..
-                    } => Some((journal.as_ref(), executor.as_ref())),
-                    LiveDispatchMode::AsyncDaemon { .. } => None,
-                })
-        };
+        let async_target = s.dispatch.as_ref().map(|dispatch| match &dispatch.mode {
+            LiveDispatchMode::AsyncDaemon { tenant_id, queue } => (tenant_id.as_str(), queue),
+        });
 
         let async_meta = async_target.map(|_| {
             (
@@ -1928,7 +1801,6 @@ async fn commit_proposed_work_inner(
         let mut response = commit_protected_via_canonical_pipeline(
             &s.runtime,
             s.store.as_ref(),
-            legacy_dispatch,
             s.cognition_bridge.clone(),
             s.acal_monitor.as_ref(),
             s.formal_verifier.as_deref(),

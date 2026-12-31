@@ -9,10 +9,8 @@ use arkhe_runtime::{
         self, load_trust_store_from_json_with_options, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    exec_dispatch::ExecAdapterCapabilityExecutor,
     federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
-    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env, TrustStoreLoadOptions},
     server::{build_router, LiveDispatchPipeline, LiveState},
     Runtime,
@@ -415,49 +413,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let legacy_sync_enabled = matches!(
-        env::var("ARKHE_LEGACY_SYNC_DISPATCH")
-            .ok()
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1") | Some("true")
-    );
-    let dispatch_pipeline = if legacy_sync_enabled {
-        let initial_kill_switch_mode = match env::var("ARKHE_DISPATCH_INITIAL_MODE")
-            .ok()
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("open") => PgInitialKillSwitchMode::Open,
-            _ => PgInitialKillSwitchMode::Halted,
-        };
-        let dispatch_journal = Arc::new(
-            PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch_mode)
-                .await
-                .map_err(std::io::Error::other)?,
-        );
-        let dispatch_executor = Arc::new(
-            ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
-                .map_err(std::io::Error::other)?,
-        );
-        let outbox_reconciliation = dispatch_executor.reconciliation_source();
-        Arc::new(
-            LiveDispatchPipeline::dual_rollout(
-                tenant_id.clone(),
-                dispatch_queue.clone(),
-                dispatch_journal,
-                dispatch_executor,
-            )
-            .with_outbox_reconciliation(outbox_reconciliation),
-        )
-    } else {
-        Arc::new(LiveDispatchPipeline::async_daemon(
-            tenant_id.clone(),
-            dispatch_queue.clone(),
-        ))
-    };
+    let dispatch_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
+        tenant_id.clone(),
+        dispatch_queue.clone(),
+    ));
     let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let formal_verifier = ConstitutionalLeanVerifier::from_env();
 
