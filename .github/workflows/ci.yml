@@ -1281,6 +1281,7 @@ jobs:
           required_modules = (
               "test_autoencoder",
               "test_quantum_pipeline",
+              "test_quantum_envelope_contract",
               "test_elt_duckdb_consumer",
               "test_qpe_estimator",
               "test_validator_v3",

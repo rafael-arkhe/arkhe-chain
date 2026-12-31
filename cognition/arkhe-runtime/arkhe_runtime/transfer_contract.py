@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
@@ -29,6 +28,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    decode_strict_hex_bytes,
+    is_strict_hex,
+    is_strict_sha256_hex,
+)
 
 TRANSFER_CONTRACT_VERSION = "arkhe.patchwork.d1.cross-domain-transfer.v1"
 TRANSFER_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:D1:TRANSFER_ATTESTATION:v1\x00"
@@ -69,9 +74,6 @@ FORBIDDEN_PROMPT_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "benchmark_prompt_overrides",
     }
 )
-
-_HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX_128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 
 
 class TransferContractError(ValueError):
@@ -168,12 +170,12 @@ def _require_finite_float(
 
 
 def _require_sha256_hex(value: object, field_name: str) -> str:
-    if not isinstance(value, str) or _HEX_64_RE.match(value) is None:
+    if not isinstance(value, str) or not is_strict_sha256_hex(value):
         raise TransferContractError(
-            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal de 64 caracteres.",
+            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    return value.lower()
+    return value
 
 
 def canonical_prompt_digest(prompt_text: str) -> str:
@@ -449,26 +451,36 @@ class ExternalTransferAttestation:
             return False
         if not isinstance(self.auditor_org, str) or not self.auditor_org.strip():
             return False
-        if not isinstance(verdict_digest, str) or _HEX_64_RE.match(verdict_digest) is None:
+        if not isinstance(verdict_digest, str) or not is_strict_sha256_hex(verdict_digest):
             return False
         if not isinstance(self.verdict_digest, str) or self.verdict_digest != verdict_digest:
             return False
-        if not isinstance(self.auditor_pubkey_hex, str):
+        if not isinstance(self.auditor_pubkey_hex, str) or not is_strict_hex(
+            self.auditor_pubkey_hex, expected_len=64
+        ):
             return False
-        pub_hex = self.auditor_pubkey_hex.strip().lower()
-        if _HEX_64_RE.match(pub_hex) is None:
+        if key_registry.is_revoked(self.auditor_pubkey_hex) or not key_registry.is_trusted(
+            self.auditor_pubkey_hex
+        ):
             return False
-        if key_registry.is_revoked(pub_hex) or not key_registry.is_trusted(pub_hex):
-            return False
-        if not isinstance(self.signature_hex, str):
-            return False
-        sig_hex = self.signature_hex.strip().lower()
-        if _HEX_128_RE.match(sig_hex) is None:
+        if not isinstance(self.signature_hex, str) or not is_strict_hex(
+            self.signature_hex, expected_len=128
+        ):
             return False
         try:
-            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
-            pub.verify(bytes.fromhex(sig_hex), self.signing_bytes())
-        except (InvalidSignature, ValueError):
+            pub_bytes = decode_strict_hex_bytes(
+                self.auditor_pubkey_hex,
+                expected_bytes=32,
+                field_name="auditor_pubkey_hex",
+            )
+            sig_bytes = decode_strict_hex_bytes(
+                self.signature_hex,
+                expected_bytes=64,
+                field_name="signature_hex",
+            )
+            pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+            pub.verify(sig_bytes, self.signing_bytes())
+        except (F01JcsCanonicalizationError, InvalidSignature, ValueError):
             return False
         return True
 

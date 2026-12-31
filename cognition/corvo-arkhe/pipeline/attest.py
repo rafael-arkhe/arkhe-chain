@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from collections.abc import Sequence
 
 from arkhe_attestation.bundle import (
     BUNDLE_VERSION,
@@ -46,6 +47,33 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contracts as C  # noqa: E402
 
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
+
+
+def validate_manifest_sha256_lines(lines: Sequence[str]) -> list[tuple[str, str]]:
+    """Valida fail-closed as linhas de `MANIFEST.sha256` contra formato e placeholders SHA-256."""
+    entries: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    for line_no, raw_line in enumerate(lines, start=1):
+        if not isinstance(raw_line, str):
+            raise C.SchemaValidationError(
+                f"linha inválida em MANIFEST.sha256:{line_no}: esperado string"
+            )
+        line = raw_line.rstrip("\r\n")
+        digest_hex, sep, rel_path = line.partition("  ")
+        if not sep or not rel_path or rel_path.strip() != rel_path:
+            raise C.SchemaValidationError(
+                f"formato inválido em MANIFEST.sha256:{line_no}: esperado '<sha256>  <caminho>'"
+            )
+        validated_digest = C._require_sha256(digest_hex, f"MANIFEST.sha256:{line_no}")
+        if rel_path in seen_paths:
+            raise C.SchemaValidationError(
+                f"caminho duplicado em MANIFEST.sha256:{line_no}: {rel_path!r}"
+            )
+        seen_paths.add(rel_path)
+        entries.append((validated_digest, rel_path))
+    if not entries:
+        raise C.SchemaValidationError("MANIFEST.sha256 não pode ser vazio")
+    return entries
 
 
 def _load_validated_atoms(path: str) -> list[dict]:
@@ -203,6 +231,7 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
         fh.write(C.dumps_strict_json(identity, indent=2))
 
     # MANIFEST sobre tudo que o pipeline produziu
+    manifest_path = os.path.join(adir, "MANIFEST.sha256")
     lines = []
     for root, _dirs, files in sorted(os.walk(out_dir)):
         for f in sorted(files):
@@ -214,9 +243,15 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
                 for chunk in iter(lambda: fb.read(1 << 20), b""):
                     digest.update(chunk)
             rel = os.path.relpath(p, out_dir).replace("\\", "/")
-            lines.append(f"{digest.hexdigest()}  {rel}")
-    with open(os.path.join(adir, "MANIFEST.sha256"), "w", encoding="utf-8") as fh:
+            digest_hex = C._require_sha256(digest.hexdigest(), f"MANIFEST.sha256:{rel}")
+            lines.append(f"{digest_hex}  {rel}")
+    validated_entries = validate_manifest_sha256_lines(lines)
+    with open(manifest_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+    with open(manifest_path, encoding="utf-8") as fh:
+        persisted_lines = fh.read().splitlines()
+    if validate_manifest_sha256_lines(persisted_lines) != validated_entries:
+        raise C.SchemaValidationError("falha na validação roundtrip de MANIFEST.sha256")
 
     print(f"[attest] nos: {len(nodes)} (Allow {report['allows']} / Reject {report['rejects']})")
     print(f"[attest] agent_identity: {agent_identity}")
