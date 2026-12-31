@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -1059,5 +1060,74 @@ test("GET /readyz e CLI --probe-readyz validam prontidão fail-closed", async ()
       }),
     (err) => typeof err?.code === "number" && err.code !== 0,
   );
+});
+
+test("test_mcp_server_artifacts_synced_with_release_manifest", () => {
+  const repoRootUrl = new URL("../../../", import.meta.url);
+  const manifestRelPath = "config/release-manifest.json";
+  const manifestPath = fileURLToPath(new URL(manifestRelPath, repoRootUrl));
+  const remediationHint =
+    "python3 scripts/unified_release_packaging.py --generate --check";
+
+  if (!fs.existsSync(manifestPath)) {
+    assert.fail(
+      `Manifesto de release ausente: ${manifestPath}. Execute \`${remediationHint}\`.`,
+    );
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const interfaces = Array.isArray(manifest?.interfaces) ? manifest.interfaces : [];
+  const mcpFamily = interfaces.find(
+    (iface) => iface && typeof iface === "object" && iface.family === "mcp_server",
+  );
+  if (!mcpFamily || !Array.isArray(mcpFamily.artifacts)) {
+    assert.fail(
+      `Família \`mcp_server\` ausente ou inválida em \`${manifestRelPath}\`. Execute \`${remediationHint}\`.`,
+    );
+  }
+
+  const trackedArtifacts = [
+    {
+      id: "mcp-server-entrypoint",
+      relPath: "integrations/mcp-server/src/index.js",
+    },
+    {
+      id: "mcp-server-package",
+      relPath: "integrations/mcp-server/package.json",
+    },
+  ];
+
+  for (const { id, relPath } of trackedArtifacts) {
+    const artifactPath = fileURLToPath(new URL(relPath, repoRootUrl));
+    if (!fs.existsSync(artifactPath)) {
+      assert.fail(`Artefato MCP ausente no disco: ${relPath}`);
+    }
+
+    const rawBytes = fs.readFileSync(artifactPath);
+    const actualSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+    const actualSizeBytes = rawBytes.byteLength;
+
+    const matchingArtifacts = mcpFamily.artifacts.filter(
+      (artifact) =>
+        artifact &&
+        typeof artifact === "object" &&
+        artifact.id === id &&
+        artifact.path === relPath,
+    );
+    if (matchingArtifacts.length !== 1) {
+      assert.fail(
+        `Artefato \`${relPath}\` (id=${JSON.stringify(id)}) ausente ou duplicado na família \`mcp_server\` de \`${manifestRelPath}\` (encontrados=${matchingArtifacts.length}). Execute \`${remediationHint}\`.`,
+      );
+    }
+
+    const artifact = matchingArtifacts[0];
+    const expectedSha256 = artifact.sha256;
+    const expectedSizeBytes = artifact.size_bytes;
+    if (expectedSha256 !== actualSha256 || expectedSizeBytes !== actualSizeBytes) {
+      assert.fail(
+        `Drift detectado entre \`${relPath}\` e \`${manifestRelPath}\` (família=mcp_server, id=${JSON.stringify(id)}): esperado sha256=${expectedSha256} (${expectedSizeBytes} B), obtido sha256=${actualSha256} (${actualSizeBytes} B). Execute \`${remediationHint}\` para ressincronizar \`${manifestRelPath}\`.`,
+      );
+    }
+  }
 });
 
