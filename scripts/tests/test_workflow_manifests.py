@@ -325,6 +325,20 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             "node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs",
             rc_runs,
         )
+        bridge_test_steps = [
+            (job_name, step)
+            for job_name, job_cfg in jobs.items()
+            if isinstance(job_cfg, dict)
+            for step in job_cfg.get("steps", [])
+            if isinstance(step, dict)
+            and "cognitive_research_bridge.test.mjs" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(bridge_test_steps),
+            1,
+            "cognitive_research_bridge.test.mjs deve ser executado em exatamente um passo no workflow",
+        )
+        self.assertEqual(bridge_test_steps[0][0], "reality-compiler-tests")
 
         rc_lab_002_steps = [
             step
