@@ -9,6 +9,8 @@ from __future__ import annotations
 import hmac
 from collections.abc import Iterable, Mapping
 
+from .contract import decode_strict_hex
+
 try:
     from arkhe_native import (
         blake3_hex,
@@ -198,8 +200,8 @@ class SignedAttestationGate:
         if len(payload) > MAX_AUTHORIZATION_REQUEST_BYTES:
             return False
         try:
-            sig = bytes.fromhex(signature_hex)
-            pk = bytes.fromhex(public_key_hex)
+            sig = decode_strict_hex(signature_hex, field_name="signature_hex")
+            pk = decode_strict_hex(public_key_hex, field_name="public_key_hex")
         except ValueError:
             return False
         if not sig or all(b == 0 for b in sig) or not pk or all(b == 0 for b in pk):

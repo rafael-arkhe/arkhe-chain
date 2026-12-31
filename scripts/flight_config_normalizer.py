@@ -8,9 +8,11 @@ JSON Schemas fechados em `schemas/flight-config/` e oferece validação offline 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -20,6 +22,7 @@ DEFAULT_SCHEMAS_DIR = REPO_ROOT / "schemas" / "flight-config"
 FC_PROFILE_SCHEMA = "flight-controller-profile.v1.schema.json"
 RADIO_PROFILE_SCHEMA = "radio-profile.v1.schema.json"
 BUNDLE_SCHEMA = "flight-profile-bundle.v1.schema.json"
+PARITY_VECTORS_FILE = "fpv-gate-parity-vectors.v1.json"
 
 _HEADER_RE = re.compile(
     r"^#\s*(?P<family>Betaflight|INAV|iNav)\s*/\s*(?P<board>[A-Za-z0-9_.-]+)"
@@ -27,18 +30,6 @@ _HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _SEMVER_MAJOR_RE = re.compile(r"^(?P<major>[1-9]\d*)\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?$")
-_SET_RE = re.compile(r"^set\s+(?P<key>[A-Za-z0-9_]+)\s*=\s*(?P<value>\S+)\s*$")
-_FEATURE_RE = re.compile(r"^feature\s+(?P<flag>-?[A-Za-z0-9_]+)\s*$")
-_MAP_RE = re.compile(r"^map\s+(?P<value>[A-Za-z0-9]+)\s*$")
-_AUX_RE = re.compile(
-    r"^aux\s+(?P<slot>\d+)\s+(?P<mode_id>\d+)\s+(?P<aux_index>\d+)\s+"
-    r"(?P<range_start>\d+)\s+(?P<range_end>\d+)(?:\s+\d+\s+\d+)?\s*$"
-)
-_SERIAL_RE = re.compile(
-    r"^serial\s+(?P<port_id>\d+)\s+(?P<function_mask>\d+)\s+"
-    r"(?P<msp_baud>\d+)\s+(?P<gps_baud>\d+)\s+"
-    r"(?P<telemetry_baud>\d+)\s+(?P<blackbox_baud>\d+)\s*$"
-)
 
 _FAMILY_CANONICAL: dict[str, str] = {
     "betaflight": "Betaflight",
@@ -66,13 +57,146 @@ class FlightConfigValidationError(ValueError):
     """Erro fail-closed disparado quando o perfil JSON viola o JSON Schema normativo."""
 
 
+@functools.lru_cache(maxsize=4)
+def _load_canonical_policy(schemas_dir: Path = DEFAULT_SCHEMAS_DIR) -> dict[str, Any]:
+    """Carrega a política canônica pinada de paridade com `arkhe-fpv-gate`."""
+    vectors_path = schemas_dir / PARITY_VECTORS_FILE
+    if not vectors_path.is_file():
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: contrato de paridade pinado ausente: {vectors_path}"
+        )
+    doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    policy = doc.get("policy")
+    if not isinstance(policy, dict):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: seção `policy` ausente no contrato de paridade: {vectors_path}"
+        )
+    return policy
+
+
 def _parse_int(raw: str, field_name: str) -> int:
     try:
         return int(raw)
     except ValueError as exc:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED: valor inteiro inválido para `{field_name}`: {raw!r}"
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] valor inteiro inválido para `{field_name}`: {raw!r}"
         ) from exc
+
+
+def _parse_non_negative_int(token: str, line_no: int, directive: str, field_name: str) -> int:
+    try:
+        parsed = int(token)
+    except ValueError as exc:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: inteiro inválido para "
+            f"`{field_name}` na diretiva `{directive}`: `{token}`."
+        ) from exc
+    if parsed < 0:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: valor negativo proibido para "
+            f"`{field_name}` na diretiva `{directive}`: `{parsed}`."
+        )
+    return parsed
+
+
+def _is_ascii_ident(value: str, *, allow_underscore: bool = True) -> bool:
+    if not value:
+        return False
+    for ch in value:
+        if ch.isascii() and (ch.isalnum() or (allow_underscore and ch == "_")):
+            continue
+        return False
+    return True
+
+
+def _parse_set_directive(line: str, line_no: int) -> tuple[str, str]:
+    rest = line[3:].lstrip()
+    if "=" not in rest:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `set` malformada "
+            "(esperado `set <chave> = <valor>`)."
+        )
+    raw_key, raw_val = rest.split("=", 1)
+    key = raw_key.strip()
+    val = raw_val.strip()
+    if not _is_ascii_ident(key, allow_underscore=True):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: nome de parâmetro inválido na "
+            f"diretiva `set`: `{key}`."
+        )
+    if not val or any(ch.isspace() for ch in val):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: valor inválido na diretiva `set {key} = {val}`."
+        )
+    return key.lower(), val
+
+
+def _parse_feature_directive(tokens: list[str], line_no: int) -> tuple[bool, str]:
+    if len(tokens) != 2:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `feature` malformada "
+            f"(esperados 2 tokens, recebidos {len(tokens)})."
+        )
+    raw = tokens[1].strip()
+    is_disabled = raw.startswith("-")
+    name = raw[1:] if is_disabled else raw
+    if not _is_ascii_ident(name, allow_underscore=True):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: identificador inválido em `feature`: `{raw}`."
+        )
+    return is_disabled, name.upper()
+
+
+def _parse_serial_directive(tokens: list[str], line_no: int) -> tuple[int, int]:
+    if len(tokens) != 7:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `serial` malformada "
+            f"(esperados 7 tokens, recebidos {len(tokens)})."
+        )
+    field_names = (
+        "uart_id",
+        "function_mask",
+        "msp_baud",
+        "gps_baud",
+        "telemetry_baud",
+        "blackbox_baud",
+    )
+    parsed = [
+        _parse_non_negative_int(tokens[idx], line_no, "serial", field_name)
+        for idx, field_name in enumerate(field_names, start=1)
+    ]
+    return parsed[0], parsed[1]
+
+
+def _parse_map_directive(tokens: list[str], line_no: int) -> tuple[str, str]:
+    if len(tokens) != 2:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `map` malformada "
+            f"(esperados 2 tokens, recebidos {len(tokens)})."
+        )
+    map_val = tokens[1].strip().upper()
+    if not _is_ascii_ident(map_val, allow_underscore=False):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: ordem de canais inválida em `map`: `{map_val}`."
+        )
+    return map_val[:4], map_val[4:]
+
+
+def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int]:
+    if len(tokens) not in (6, 8):
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `aux` malformada "
+            f"(esperados 6 ou 8 tokens, recebidos {len(tokens)})."
+        )
+    slot_index = _parse_non_negative_int(tokens[1], line_no, "aux", "slot_index")
+    mode_id = _parse_non_negative_int(tokens[2], line_no, "aux", "mode_id")
+    aux_index = _parse_non_negative_int(tokens[3], line_no, "aux", "aux_channel")
+    range_start = _parse_non_negative_int(tokens[4], line_no, "aux", "range_start")
+    range_end = _parse_non_negative_int(tokens[5], line_no, "aux", "range_end")
+    if len(tokens) == 8:
+        _parse_non_negative_int(tokens[6], line_no, "aux", "dir")
+        _parse_non_negative_int(tokens[7], line_no, "aux", "logic")
+    return slot_index, mode_id, aux_index, range_start, range_end
 
 
 def _normalize_cell_voltage(raw: str, field_name: str) -> float:
@@ -87,18 +211,34 @@ def _normalize_cell_voltage(raw: str, field_name: str) -> float:
 def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     """Normaliza uma saída textual `diff all` de Betaflight ou iNav para JSON estruturado.
 
-    Mantém semântica estritamente fail-closed: campos críticos ausentes (como `failsafe_procedure`,
-    `serialrx_provider`, `map` ou `ARM` em `AUX1`) não recebem defaults permissivos, garantindo que
-    a validação contra o schema fechado rejeite configurações incompletas ou inseguras.
+    Mantém semântica estritamente fail-closed alinhada ao núcleo `arkhe-fpv-gate`:
+    - rejeita BOM UTF-8, entrada vazia e strings fora de Unicode NFC;
+    - rejeita diretivas malformadas (`set`, `feature`, `serial`, `map`, `aux`);
+    - aplica *last-write-wins* por `slot_index` em `aux`, avaliando faixas ativas apenas após o
+      parsing completo;
+    - não aplica defaults permissivos para campos críticos ausentes.
     """
+    policy = _load_canonical_policy()
+    if policy.get("forbid_utf8_bom", True) and raw_text.startswith("\ufeff"):
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: [BF_PARSE_ERROR] BOM UTF-8 proibido em entrada `diff all`."
+        )
     if not raw_text or not raw_text.strip():
-        raise FlightConfigNormalizationError("FAIL_CLOSED: entrada `diff all` vazia.")
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` vazia."
+        )
+    if policy.get("require_unicode_nfc", True) and not unicodedata.is_normalized("NFC", raw_text):
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` fora da forma normal Unicode NFC."
+        )
+
+    aux_min_us, aux_max_us = policy["aux_active_range_us"]
 
     firmware: dict[str, Any] | None = None
     receiver: dict[str, Any] = {}
     failsafe: dict[str, Any] = {}
     modes: dict[str, Any] = {}
-    aux_slots: dict[int, tuple[int, str, int, int]] = {}
+    aux_slots: dict[int, tuple[int, int, int, int]] = {}
     serial_ports: dict[int, int] = {}
     features_enabled: set[str] = set()
     features_disabled: set[str] = set()
@@ -124,44 +264,15 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         if stripped.startswith("#"):
             continue
 
-        command = stripped.split(None, 1)[0].lower()
+        tokens = stripped.split()
+        directive = tokens[0].lower()
 
-        if command == "feature":
-            feature_match = _FEATURE_RE.match(stripped)
-            if feature_match is None:
-                raise FlightConfigNormalizationError(
-                    f"FAIL_CLOSED: linha `feature` malformada na linha {line_no}: {stripped!r}"
-                )
-            raw_flag = feature_match.group("flag").upper()
-            if raw_flag.startswith("-"):
-                flag_name = raw_flag[1:]
-                features_enabled.discard(flag_name)
-                features_disabled.add(flag_name)
-            else:
-                features_disabled.discard(raw_flag)
-                features_enabled.add(raw_flag)
-            continue
-
-        if command == "map":
-            map_match = _MAP_RE.match(stripped)
-            if map_match is None:
-                raise FlightConfigNormalizationError(
-                    f"FAIL_CLOSED: linha `map` malformada na linha {line_no}: {stripped!r}"
-                )
-            raw_map = map_match.group("value").upper()
-            receiver["channel_map"] = raw_map[:4]
-            receiver["aux_channel_order"] = raw_map[4:]
-            continue
-
-        if command == "set":
-            set_match = _SET_RE.match(stripped)
-            if set_match is None:
-                raise FlightConfigNormalizationError(
-                    f"FAIL_CLOSED: linha `set` malformada na linha {line_no}: {stripped!r}"
-                )
-            key = set_match.group("key").lower()
-            value = set_match.group("value")
-
+        if directive == "map":
+            channel_map, aux_channel_order = _parse_map_directive(tokens, line_no)
+            receiver["channel_map"] = channel_map
+            receiver["aux_channel_order"] = aux_channel_order
+        elif directive == "set":
+            key, value = _parse_set_directive(stripped, line_no)
             if key in {"serialrx_provider", "rx_serial_provider"}:
                 receiver["protocol"] = value.upper()
             elif key == "motor_pwm_protocol":
@@ -178,41 +289,23 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                 battery["warning_cell_voltage"] = _normalize_cell_voltage(value, key)
             elif key == "force_battery_cell_count":
                 battery["cell_count"] = _parse_int(value, key)
-            continue
-
-        if command == "serial":
-            serial_match = _SERIAL_RE.match(stripped)
-            if serial_match is None:
-                raise FlightConfigNormalizationError(
-                    f"FAIL_CLOSED: linha `serial` malformada na linha {line_no}: {stripped!r}"
-                )
-            port_id = _parse_int(serial_match.group("port_id"), "serial.port_id")
-            function_mask = _parse_int(
-                serial_match.group("function_mask"),
-                "serial.function_mask",
+        elif directive == "aux":
+            slot_index, mode_id, aux_index, range_start, range_end = _parse_aux_directive(
+                tokens, line_no
             )
+            # BF-BYPASS-02: last-write-wins por slot_index.
+            aux_slots[slot_index] = (mode_id, aux_index, range_start, range_end)
+        elif directive == "feature":
+            is_disabled, flag_name = _parse_feature_directive(tokens, line_no)
+            if is_disabled:
+                features_enabled.discard(flag_name)
+                features_disabled.add(flag_name)
+            else:
+                features_disabled.discard(flag_name)
+                features_enabled.add(flag_name)
+        elif directive == "serial":
+            port_id, function_mask = _parse_serial_directive(tokens, line_no)
             serial_ports[port_id] = function_mask
-            continue
-
-        if command == "aux":
-            aux_match = _AUX_RE.match(stripped)
-            if aux_match is None:
-                raise FlightConfigNormalizationError(
-                    f"FAIL_CLOSED: linha `aux` malformada na linha {line_no}: {stripped!r}"
-                )
-            slot = _parse_int(aux_match.group("slot"), "aux.slot")
-            mode_id = _parse_int(aux_match.group("mode_id"), "aux.mode_id")
-            aux_index = _parse_int(aux_match.group("aux_index"), "aux.aux_index")
-            range_start = _parse_int(aux_match.group("range_start"), "aux.range_start")
-            range_end = _parse_int(aux_match.group("range_end"), "aux.range_end")
-
-            if range_start >= range_end:
-                aux_slots.pop(slot, None)
-                continue
-
-            aux_channel = f"AUX{aux_index + 1}"
-            aux_slots[slot] = (mode_id, aux_channel, range_start, range_end)
-            continue
 
     if firmware is None:
         raise FlightConfigNormalizationError(
@@ -233,8 +326,10 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         receiver["serial_rx_uarts"] = serial_rx_uarts
 
     additional_modes: list[dict[str, Any]] = []
-    for slot in sorted(aux_slots):
-        mode_id, aux_channel, range_start, range_end = aux_slots[slot]
+    for _slot_index, (mode_id, aux_index, range_start, range_end) in sorted(aux_slots.items()):
+        if not (aux_min_us <= range_start < range_end <= aux_max_us):
+            continue
+        aux_channel = f"AUX{aux_index + 1}"
         if mode_id == 0:
             if "arm" in modes:
                 raise FlightConfigNormalizationError(
@@ -297,6 +392,7 @@ def normalize_radio_profile(
     armed_us: int = 2000,
 ) -> dict[str, Any]:
     """Monta o JSON canônico de perfil de rádio EdgeTX/ExpressLRS."""
+    min_elrs_major = int(_load_canonical_policy()["min_elrs_major_version"])
     tx_major = _extract_major(elrs_tx_version, "elrs_tx_version")
     rx_major = _extract_major(elrs_rx_version, "elrs_rx_version")
 
@@ -314,7 +410,7 @@ def normalize_radio_profile(
             "rx_version": elrs_rx_version.strip(),
             "tx_major": tx_major,
             "rx_major": rx_major,
-            "major_version_match": tx_major == rx_major,
+            "major_version_match": tx_major == rx_major and tx_major >= min_elrs_major,
         },
         "arm_switch": {
             "aux_channel": arm_aux_channel.strip().upper(),

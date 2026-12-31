@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
+from .contract import decode_strict_hex
+
 try:
     from arkhe_native import (
         MmrV2,
@@ -205,7 +207,7 @@ def _decode_bytes_field(value: Any) -> bytes | None:
         return value
     if isinstance(value, str):
         try:
-            return bytes.fromhex(value)
+            return decode_strict_hex(value, field_name="hex")
         except ValueError:
             return None
     return None

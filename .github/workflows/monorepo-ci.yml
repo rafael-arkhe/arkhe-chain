@@ -69,6 +69,10 @@ jobs:
               sys.exit(1)
           print(f"ok: workspace arkhe-chain validado com --locked ({len(names)} pacotes únicos).")
           PY
+      - name: Validar fronteiras cognitivas e allowlist de dependências (Cargo.lock)
+        run: |
+          python3 scripts/check_boundaries.py
+          python3 -B -m unittest scripts/tests/test_cognition_dependencies.py -v
 
   detect-changes:
     name: Detectar camadas alteradas
@@ -113,7 +117,7 @@ jobs:
           }
 
           {
-            echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')"
+            echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json|config/cognition-dependencies\.json)')"
             echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')"
             echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
             echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
