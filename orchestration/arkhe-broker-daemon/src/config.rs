@@ -138,6 +138,12 @@ pub struct BrokerDaemonConfig {
     #[cfg(any(test, feature = "test-utils"))]
     #[serde(default)]
     pub allow_insecure_no_warden_for_tests: bool,
+    /// Flag explícita restrita a builds de teste (`cfg(test)` ou feature `test-utils`)
+    /// para permitir testes isolados de outros subsistemas sem `AgiProtocolDispatchEnvelope`.
+    /// Inexistente em builds de produção (*fail-closed*).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[serde(default)]
+    pub allow_insecure_no_agi_envelope_for_tests: bool,
 }
 
 fn default_true() -> bool {
@@ -190,6 +196,19 @@ impl BrokerDaemonConfig {
         #[cfg(any(test, feature = "test-utils"))]
         {
             self.allow_insecure_no_warden_for_tests
+        }
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            false
+        }
+    }
+
+    /// Indica se o bypass inseguro de `AgiProtocolDispatchEnvelope` para testes isolados
+    /// está explicitamente habilitado. Em builds de produção retorna sempre `false` (*fail-closed*).
+    pub fn is_agi_envelope_bypass_allowed_for_tests(&self) -> bool {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            self.allow_insecure_no_agi_envelope_for_tests
         }
         #[cfg(not(any(test, feature = "test-utils")))]
         {

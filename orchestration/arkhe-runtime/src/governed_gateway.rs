@@ -1224,6 +1224,7 @@ pub struct GovernedGatewayState {
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
     pub evidence_reader: Arc<dyn EvidenceReader>,
     warden: Arc<dyn WardenClient>,
+    agi_protocol_verifier: Option<Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
 }
@@ -1320,9 +1321,19 @@ impl GovernedGatewayState {
             evidence_mirror: None,
             evidence_reader,
             warden,
+            agi_protocol_verifier: None,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
+    }
+
+    /// Anexa um verificador *fail-closed* [`arkhe_runtime_client::AgiProtocolVerifier`] ao `GovernedGatewayState`.
+    pub fn with_agi_protocol_verifier(
+        mut self,
+        verifier: Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>,
+    ) -> Self {
+        self.agi_protocol_verifier = Some(verifier);
+        self
     }
 
     /// Replace the effect executor with a native async closure that executes outside
@@ -1765,6 +1776,8 @@ pub struct GovernedExecuteRequest {
     pub context_refs_hex: Vec<String>,
     #[serde(default)]
     pub approval: Option<ReviewApproval>,
+    #[serde(default)]
+    pub agi_protocol_envelope: Option<arkhe_runtime_client::AgiProtocolDispatchEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2239,6 +2252,47 @@ async fn governed_execute(
         request_identity: RequestIdentity::new(req.request_key.as_bytes()),
         claimed_created_at: req.claimed_created_at,
     };
+
+    // Verificação fail-closed do AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6) antes de qualquer efeito.
+    match req.agi_protocol_envelope.as_ref() {
+        Some(envelope) => {
+            let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
+            let verified = if let Some(verifier) = state.agi_protocol_verifier.as_deref() {
+                verifier.verify_chain(envelope, observed_physical_ms)
+            } else {
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
+                    .verify_chain(envelope, observed_physical_ms)
+            };
+            if let Err(err) = verified {
+                return Err(governed_error(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    err.code().as_str(),
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string())));
+            }
+        }
+        None if arkhe_core::work::classify(&intent.intent_type)
+            == arkhe_core::work::Classification::Protected
+            && state.agi_protocol_verifier.is_some() =>
+        {
+            return Err(governed_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                arkhe_runtime_client::AgiProtocolRejectionCode::UnverifiedIdentityScope.as_str(),
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field(
+                "reason",
+                Value::String(
+                    "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: GovernedGateway exige AgiProtocolDispatchEnvelope verificado (P8->P7-HLC->P6) para efeito protegido"
+                        .into(),
+                ),
+            ));
+        }
+        None => {}
+    }
 
     // Fail-closed global kill-switch check before consuming approvals or executing effects.
     #[cfg(feature = "sqlite-dispatch")]
