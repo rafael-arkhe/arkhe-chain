@@ -2084,7 +2084,7 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
 
     section = parser[remote_section]
     url = section.get("url", "").strip()
-    endpoint_url = section.get("endpointurl", "").strip()
+    raw_endpoint_url = section.get("endpointurl", "")
     region = section.get("region", "us-east-1").strip() or "us-east-1"
 
     if not url.startswith("s3://") or len(url) <= len("s3://"):
@@ -2092,11 +2092,11 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
             f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
         )
     try:
-        endpoint_url = validate_http_url_syntax(endpoint_url)
+        endpoint_url = validate_http_url_syntax(raw_endpoint_url)
     except HttpEgressError as exc:
         raise MlopsConfigError(
             f"Remote DVC '{remote_name}' deve definir 'endpointurl' HTTP(S) válido; "
-            f"recebido {endpoint_url!r}: {exc}"
+            f"recebido {raw_endpoint_url!r}: {exc}"
         ) from exc
 
     return DvcRemoteConfig(
