@@ -3,9 +3,10 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    fail_closed_parse_verdict, judge, parse_zkagent_input, validate_canonical_wire_flags,
-    verify_zkagent_bundle, verify_zkagent_wire_package, VerifyRequest, ZkAgentInput,
-    ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_ENVELOPE_MAX_BYTES,
+    fail_closed_parse_verdict, judge, parse_strict_json_slice, parse_zkagent_input,
+    validate_canonical_wire_flags, verify_zkagent_bundle, verify_zkagent_wire_package,
+    VerifyRequest, ZkAgentInput, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
+    ZKAGENT_ENVELOPE_MAX_BYTES,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use std::path::PathBuf;
@@ -69,7 +70,7 @@ pub(crate) fn parse_workload_identity(
         Some(value) => {
             let trimmed = value.trim();
             let wi: WorkloadIdentity = if trimmed.starts_with('{') {
-                serde_json::from_str(trimmed)
+                parse_strict_json_slice(trimmed.as_bytes())
                     .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
             } else {
                 read_json(std::path::Path::new(trimmed))?

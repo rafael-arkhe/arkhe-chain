@@ -51,20 +51,11 @@ if TYPE_CHECKING:
     from arkhe_runtime.fleet_quarantine import (
         coerce_human_escalation_tracker as coerce_human_escalation_tracker,
     )
-
-try:
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
-    AgenticCognitiveCycle = None  # type: ignore[assignment,misc]
-
-try:
     from arkhe_runtime.softspace2_governance import (
         M7GovernanceGate,
         RetrievedMemoryTaintGuard,
     )
-except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
-    M7GovernanceGate = None  # type: ignore[assignment,misc]
-    RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
 
 try:
     from arkhe_runtime.aaca_algorithm_card import (
@@ -1263,11 +1254,32 @@ _LAZY_FLEET_QUARANTINE_EXPORTS: frozenset[str] = frozenset(
     }
 )
 
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AgenticCognitiveCycle": ("arkhe_runtime.orchestrator", "AgenticCognitiveCycle"),
+    "M7GovernanceGate": ("arkhe_runtime.softspace2_governance", "M7GovernanceGate"),
+    "RetrievedMemoryTaintGuard": (
+        "arkhe_runtime.softspace2_governance",
+        "RetrievedMemoryTaintGuard",
+    ),
+}
+
 
 def __getattr__(name: str) -> Any:
-    """Resolve re-exports de `fleet_quarantine` sob demanda (PEP 562)."""
+    """Resolve re-exports pesados sob demanda (PEP 562) sem carregar `operational_governance`."""
     if name in _LAZY_FLEET_QUARANTINE_EXPORTS:
         from arkhe_runtime import fleet_quarantine as _fleet_quarantine
 
-        return getattr(_fleet_quarantine, name)
+        value = getattr(_fleet_quarantine, name)
+        globals()[name] = value
+        return value
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        module_name, attr_name = target
+        try:
+            module = __import__(module_name, fromlist=[attr_name])
+        except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
+            return None
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

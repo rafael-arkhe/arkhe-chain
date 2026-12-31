@@ -290,21 +290,31 @@ def test_action_gate_client_decoupled_from_operational_governance_eager_import()
     assert getattr(AsmCandidateActProtocol, "_is_runtime_protocol", False) is True
     assert getattr(AsmSlotCandidateActProtocol, "_is_runtime_protocol", False) is True
 
-    probe = (
-        "import sys; "
-        "import arkhe_runtime.action_gate_client as agc; "
-        "assert 'arkhe_runtime.operational_governance' not in sys.modules, "
-        "'operational_governance importado ansiosamente por action_gate_client'; "
-        "assert agc.ActionType.STATE_TRANSITION == 2"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-        check=False,
-    )
-    assert proc.returncode == 0, f"Falha no isolamento de import: {proc.stderr or proc.stdout}"
+    for label, prefix in (
+        ("ambiente padrão", ""),
+        (
+            "stdlib-only (numpy=None, cryptography=None)",
+            "sys.modules['numpy'] = None; sys.modules['cryptography'] = None; ",
+        ),
+    ):
+        probe = (
+            "import sys; "
+            f"{prefix}"
+            "import arkhe_runtime.action_gate_client as agc; "
+            "assert 'arkhe_runtime.operational_governance' not in sys.modules, "
+            "'operational_governance importado ansiosamente por action_gate_client'; "
+            "assert agc.ActionType.STATE_TRANSITION == 2"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Falha no isolamento de import ({label}): {proc.stderr or proc.stdout}"
+        )
 
 
 def test_fleet_quarantine_lazy_reexport_and_action_gate_client_isolation() -> None:

@@ -558,7 +558,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "jsonwebtoken",
- "metrics 0.24.6",
+ "metrics",
  "opentelemetry",
  "opentelemetry_sdk",
  "pgvector",
@@ -1120,7 +1120,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "http-body-util",
- "metrics 0.24.6",
+ "metrics",
  "serde",
  "serde_json",
  "tokio",
@@ -1166,7 +1166,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
- "metrics 0.24.6",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1336,7 +1336,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
- "metrics 0.24.6",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1523,7 +1523,7 @@ dependencies = [
  "arkhe-governance",
  "axum 0.8.9",
  "http-body-util",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2118,7 +2118,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2156,7 +2156,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2230,7 +2230,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
- "metrics 0.24.6",
+ "metrics",
  "rcgen 0.14.12",
  "serde",
  "serde_json",
@@ -2476,7 +2476,7 @@ dependencies = [
  "arkhe-health",
  "axum 0.8.9",
  "http-body-util",
- "metrics 0.24.6",
+ "metrics",
  "serde_json",
  "tempfile",
  "tokio",
@@ -7647,16 +7647,6 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
-name = "metrics"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
@@ -7674,7 +7664,7 @@ dependencies = [
  "base64 0.23.1",
  "evmap",
  "indexmap 2.15.0",
- "metrics 0.25.1",
+ "metrics",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -7689,7 +7679,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.17.2",
  "loom",
- "metrics 0.25.1",
+ "metrics",
  "quanta",
  "rand 0.10.5",
  "rand_xoshiro",
