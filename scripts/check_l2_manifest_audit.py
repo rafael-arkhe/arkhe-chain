@@ -28,12 +28,17 @@ import json
 import math
 import re
 import sys
-import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from tool_broker import parse_strict_json  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 L2_MANIFEST_SCHEMA_REL = "schemas/l2-model-manifest.v1.schema.json"
@@ -42,7 +47,7 @@ DEFAULT_L2_MANIFEST_DIR_REL = "models/l2-manifests"
 PASSIVE_RUNTIME_MODE = "passive_runtime"
 MIN_NON_SOLVABLE_GROUP_DEGREE = 5
 MIN_COMPOSITION_LENGTH = 2
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 FORBIDDEN_MUTABLE_ALIASES: frozenset[str] = frozenset(
     {
@@ -217,31 +222,9 @@ class L2ManifestAuditReport:
         }
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(K) rejeitando chaves duplicadas ou colisão NFC."""
-    obj: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        normalized = unicodedata.normalize("NFC", key)
-        if normalized in seen_nfc:
-            raise ValueError(f"Chave JSON duplicada (ou colisão NFC): {key!r}.")
-        seen_nfc.add(normalized)
-        obj[key] = value
-    return obj
-
-
-def _reject_non_finite_json_constant(token: str) -> Any:
-    """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
-
-
-def _loads_strict_json(raw: str) -> Any:
-    """Carrega JSON em modo fail-closed sem chaves duplicadas nem constantes não-finitas."""
-    return json.loads(
-        raw,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
-    )
+def _loads_strict_json(raw: str | bytes) -> Any:
+    """Carrega JSON em modo fail-closed delegando ao SSOT `tool_broker.parse_strict_json`."""
+    return parse_strict_json(raw)
 
 
 def load_l2_manifest_schema(root: Path = ROOT) -> dict[str, Any]:
@@ -255,11 +238,11 @@ def load_l2_manifest_schema(root: Path = ROOT) -> dict[str, Any]:
     return raw
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _is_finite_number(value: Any) -> bool:
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -267,7 +250,7 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
-def _is_non_empty_str(value: Any) -> bool:
+def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
@@ -322,7 +305,7 @@ def run_permutation_composition_benchmark(
                 f"Caso #{idx} contém campos não permitidos: {', '.join(extra_case_keys)}."
             )
         case_id_raw = case.get("case_id")
-        if not _is_non_empty_str(case_id_raw):
+        if not isinstance(case_id_raw, str) or not case_id_raw.strip():
             raise ValueError(f"Caso #{idx} exige `case_id` string não vazia.")
         case_id = case_id_raw.strip()
         if case_id in seen_case_ids:
@@ -335,7 +318,7 @@ def run_permutation_composition_benchmark(
                 f"Caso #{idx} deve conter exatamente {sequence_length} permutações "
                 f"(recebido {len(perms) if isinstance(perms, list) else type(perms).__name__})."
             )
-        if not is_valid_permutation(predicted, degree):
+        if not isinstance(predicted, list) or not is_valid_permutation(predicted, degree):
             raise ValueError(f"Caso #{idx} possui predição que não é bijeção de grau {degree}.")
         expected = compose_permutations(perms, degree)
         if list(predicted) == expected:
@@ -497,7 +480,7 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
         )
 
     model_version_raw = doc.get("model_version")
-    if not _is_non_empty_str(model_version_raw):
+    if not isinstance(model_version_raw, str) or not model_version_raw.strip():
         violations.append(
             L2ManifestAuditViolation(
                 ERR_SCHEMA_VIOLATION,
@@ -516,7 +499,7 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
 
     weights_sha256 = doc.get("weights_sha256")
     if weights_sha256 is not None and (
-        not isinstance(weights_sha256, str) or not SHA256_HEX_RE.match(weights_sha256)
+        not isinstance(weights_sha256, str) or not SHA256_HEX_RE.fullmatch(weights_sha256)
     ):
         violations.append(
             L2ManifestAuditViolation(
@@ -631,7 +614,11 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
         cases = perm_cfg.get("cases")
 
         valid_perm_header = True
-        if not _is_strict_int(degree) or degree < MIN_NON_SOLVABLE_GROUP_DEGREE:
+        if (
+            isinstance(degree, bool)
+            or not isinstance(degree, int)
+            or degree < MIN_NON_SOLVABLE_GROUP_DEGREE
+        ):
             valid_perm_header = False
             violations.append(
                 L2ManifestAuditViolation(
@@ -649,7 +636,11 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     f"ARCH-G2: `permutation_composition.group` deve corresponder a 'S<degree>' (recebido {group!r}).",
                 )
             )
-        if not _is_strict_int(sequence_length) or sequence_length < MIN_COMPOSITION_LENGTH:
+        if (
+            isinstance(sequence_length, bool)
+            or not isinstance(sequence_length, int)
+            or sequence_length < MIN_COMPOSITION_LENGTH
+        ):
             valid_perm_header = False
             violations.append(
                 L2ManifestAuditViolation(
@@ -679,7 +670,10 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     f"ARCH-G2: `permutation_composition.verdict` inválido ({declared_verdict!r}).",
                 )
             )
-        if not _is_finite_number(claimed_accuracy) or not (0.0 <= float(claimed_accuracy) <= 1.0):
+        claimed_accuracy_val: float | None = (
+            float(claimed_accuracy) if _is_finite_number(claimed_accuracy) else None
+        )
+        if claimed_accuracy_val is None or not (0.0 <= claimed_accuracy_val <= 1.0):
             valid_perm_header = False
             violations.append(
                 L2ManifestAuditViolation(
@@ -688,7 +682,10 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     "ARCH-G2: `permutation_composition.claimed_accuracy` deve estar em [0.0, 1.0].",
                 )
             )
-        if not _is_finite_number(min_pass_accuracy) or not (0.0 < float(min_pass_accuracy) <= 1.0):
+        min_pass_accuracy_val: float | None = (
+            float(min_pass_accuracy) if _is_finite_number(min_pass_accuracy) else None
+        )
+        if min_pass_accuracy_val is None or not (0.0 < min_pass_accuracy_val <= 1.0):
             valid_perm_header = False
             violations.append(
                 L2ManifestAuditViolation(
@@ -752,18 +749,22 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                 )
             )
 
-        if valid_perm_header:
-            assert isinstance(group, str)
-            assert isinstance(degree, int)
-            assert isinstance(sequence_length, int)
-            assert isinstance(cases, list)
+        if (
+            valid_perm_header
+            and isinstance(group, str)
+            and _is_strict_int(degree)
+            and _is_strict_int(sequence_length)
+            and isinstance(cases, list)
+            and min_pass_accuracy_val is not None
+            and claimed_accuracy_val is not None
+        ):
             try:
                 perm_result = run_permutation_composition_benchmark(
                     cases,
                     group=group,
                     degree=degree,
                     sequence_length=sequence_length,
-                    min_pass_accuracy=float(min_pass_accuracy),
+                    min_pass_accuracy=min_pass_accuracy_val,
                 )
             except ValueError as exc:
                 violations.append(
@@ -774,13 +775,13 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     )
                 )
             else:
-                if float(claimed_accuracy) > perm_result.accuracy + 1e-9:
+                if claimed_accuracy_val > perm_result.accuracy + 1e-9:
                     violations.append(
                         L2ManifestAuditViolation(
                             ERR_PERMUTATION_OUT_OF_CLASS,
                             source,
                             (
-                                f"ARCH-G2: `claimed_accuracy` ({float(claimed_accuracy):.4f}) excede "
+                                f"ARCH-G2: `claimed_accuracy` ({claimed_accuracy_val:.4f}) excede "
                                 f"a acurácia medida no benchmark ({perm_result.accuracy:.4f})."
                             ),
                             verdict=PermutationVerdict.OUT_OF_CLASS.value,
@@ -884,7 +885,11 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
             measured = entry.get("measured_accuracy")
             max_claimed = entry.get("max_claimed_accuracy")
             verdict = entry.get("verdict")
-            if not _is_finite_number(measured) or not (0.0 <= float(measured) < 1.0):
+            measured_val: float | None = float(measured) if _is_finite_number(measured) else None
+            max_claimed_val: float | None = (
+                float(max_claimed) if _is_finite_number(max_claimed) else None
+            )
+            if measured_val is None or not (0.0 <= measured_val < 1.0):
                 violations.append(
                     L2ManifestAuditViolation(
                         ERR_NEGATIVE_BENCHMARK_INVALID,
@@ -895,7 +900,7 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                         ),
                     )
                 )
-            if not _is_finite_number(max_claimed) or not (0.0 <= float(max_claimed) <= 1.0):
+            if max_claimed_val is None or not (0.0 <= max_claimed_val <= 1.0):
                 violations.append(
                     L2ManifestAuditViolation(
                         ERR_NEGATIVE_BENCHMARK_INVALID,
@@ -904,9 +909,9 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     )
                 )
             if (
-                _is_finite_number(measured)
-                and _is_finite_number(max_claimed)
-                and float(measured) > float(max_claimed) + 1e-9
+                measured_val is not None
+                and max_claimed_val is not None
+                and measured_val > max_claimed_val + 1e-9
             ):
                 violations.append(
                     L2ManifestAuditViolation(
