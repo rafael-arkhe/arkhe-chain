@@ -95,8 +95,12 @@ impl Default for P4DistributedConfig {
 impl P4DistributedConfig {
     /// Carrega a configuração do backend P4 distribuído a partir das variáveis de ambiente
     /// do daemon `omninode` em modo *fail-closed*.
+    ///
+    /// Aceita os aliases legados `OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK` e
+    /// `OMNINODE_IPFS_MAX_BYTES`, falhando fechado caso haja conflito com os nomes canônicos
+    /// `OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK` e `OMNINODE_P4_MAX_STORAGE_BYTES`.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_env_with_lookup(|var_name| match std::env::var(var_name) {
+        Self::from_lookup(|var_name| match std::env::var(var_name) {
             Ok(raw) => Ok(Some(raw)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
@@ -110,40 +114,42 @@ impl P4DistributedConfig {
     where
         F: Fn(&str) -> Result<Option<String>, String>,
     {
-        let ipfs_api_url = read_optional_env_with_lookup(&lookup, OMNINODE_IPFS_API_URL_ENV)?;
-        let lotus_rpc_url = read_optional_env_with_lookup(&lookup, OMNINODE_LOTUS_RPC_URL_ENV)?;
-        let lotus_bearer_token =
-            read_optional_env_with_lookup(&lookup, OMNINODE_LOTUS_BEARER_TOKEN_ENV)?;
+        Self::from_lookup(lookup)
+    }
 
-        let canonical_loopback =
-            parse_optional_env_bool_with_lookup(&lookup, OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV)?;
-        let legacy_loopback = parse_optional_env_bool_with_lookup(
-            &lookup,
+    /// Carrega a configuração do backend P4 distribuído usando uma função de leitura injetada
+    /// (determinística e isolada para testes), aplicando validação *fail-closed* e detecção de
+    /// conflitos entre nomes canônicos e aliases legados.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Result<Option<String>, String>,
+    {
+        let ipfs_api_url = read_optional_env_with(&lookup, OMNINODE_IPFS_API_URL_ENV)?;
+        let lotus_rpc_url = read_optional_env_with(&lookup, OMNINODE_LOTUS_RPC_URL_ENV)?;
+        let lotus_bearer_token = read_optional_env_with(&lookup, OMNINODE_LOTUS_BEARER_TOKEN_ENV)?;
+
+        let primary_cleartext =
+            parse_optional_bool_with(&lookup, OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV)?;
+        let alias_cleartext =
+            parse_optional_bool_with(&lookup, OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV)?;
+        let allow_cleartext_loopback = resolve_env_alias(
+            OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+            primary_cleartext,
             OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV,
-        )?;
-        let allow_cleartext_loopback = match (canonical_loopback, legacy_loopback) {
-            (Some(canonical), Some(legacy)) if canonical != legacy => {
-                return Err(format!(
-                    "FAIL_CLOSED: divergência entre {OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV}={canonical} e alias legado {OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV}={legacy}"
-                ));
-            }
-            (Some(val), _) | (None, Some(val)) => val,
-            (None, None) => false,
-        };
+            alias_cleartext,
+        )?
+        .unwrap_or(false);
 
-        let canonical_max_bytes =
-            parse_optional_env_usize_with_lookup(&lookup, OMNINODE_P4_MAX_STORAGE_BYTES_ENV)?;
-        let legacy_max_bytes =
-            parse_optional_env_usize_with_lookup(&lookup, OMNINODE_IPFS_MAX_BYTES_ENV)?;
-        let max_storage_bytes = match (canonical_max_bytes, legacy_max_bytes) {
-            (Some(canonical), Some(legacy)) if canonical != legacy => {
-                return Err(format!(
-                    "FAIL_CLOSED: divergência entre {OMNINODE_P4_MAX_STORAGE_BYTES_ENV}={canonical} e alias legado {OMNINODE_IPFS_MAX_BYTES_ENV}={legacy}"
-                ));
-            }
-            (Some(val), _) | (None, Some(val)) => val,
-            (None, None) => DEFAULT_MAX_STORAGE_BYTES,
-        };
+        let primary_max_bytes =
+            parse_optional_usize_with(&lookup, OMNINODE_P4_MAX_STORAGE_BYTES_ENV)?;
+        let alias_max_bytes = parse_optional_usize_with(&lookup, OMNINODE_IPFS_MAX_BYTES_ENV)?;
+        let max_storage_bytes = resolve_env_alias(
+            OMNINODE_P4_MAX_STORAGE_BYTES_ENV,
+            primary_max_bytes,
+            OMNINODE_IPFS_MAX_BYTES_ENV,
+            alias_max_bytes,
+        )?
+        .unwrap_or(DEFAULT_MAX_STORAGE_BYTES);
 
         let cfg = Self {
             ipfs_api_url,
@@ -185,27 +191,16 @@ impl P4DistributedConfig {
     }
 }
 
-fn read_optional_env_with_lookup<F>(lookup: &F, var_name: &str) -> Result<Option<String>, String>
+fn read_optional_env_with<F>(lookup: &F, var_name: &str) -> Result<Option<String>, String>
 where
     F: Fn(&str) -> Result<Option<String>, String>,
 {
-    match lookup(var_name)? {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        }
-        None => Ok(None),
-    }
+    Ok(lookup(var_name)?
+        .map(|raw| raw.trim().to_string())
+        .filter(|trimmed| !trimmed.is_empty()))
 }
 
-fn parse_optional_env_bool_with_lookup<F>(
-    lookup: &F,
-    var_name: &str,
-) -> Result<Option<bool>, String>
+fn parse_optional_bool_with<F>(lookup: &F, var_name: &str) -> Result<Option<bool>, String>
 where
     F: Fn(&str) -> Result<Option<String>, String>,
 {
@@ -222,10 +217,7 @@ where
     }
 }
 
-fn parse_optional_env_usize_with_lookup<F>(
-    lookup: &F,
-    var_name: &str,
-) -> Result<Option<usize>, String>
+fn parse_optional_usize_with<F>(lookup: &F, var_name: &str) -> Result<Option<usize>, String>
 where
     F: Fn(&str) -> Result<Option<String>, String>,
 {
@@ -236,10 +228,29 @@ where
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let parsed = trimmed
+    trimmed
         .parse::<usize>()
-        .map_err(|err| format!("{var_name} inválido ('{trimmed}'): {err}"))?;
-    Ok(Some(parsed))
+        .map(Some)
+        .map_err(|err| format!("{var_name} inválido ('{trimmed}'): {err}"))
+}
+
+fn resolve_env_alias<T>(
+    primary_var: &str,
+    primary: Option<T>,
+    alias_var: &str,
+    alias: Option<T>,
+) -> Result<Option<T>, String>
+where
+    T: PartialEq + std::fmt::Display,
+{
+    match (primary, alias) {
+        (Some(p), Some(a)) if p != a => Err(format!(
+            "FAIL_CLOSED: conflito entre {primary_var}={p} e {alias_var}={a}; defina apenas uma variável ou valores idênticos"
+        )),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Porta assíncrona do backend P4 distribuído do `omninode` para pinning IPFS cifrado

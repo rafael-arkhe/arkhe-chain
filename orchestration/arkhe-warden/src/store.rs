@@ -11,7 +11,8 @@
 
 use crate::protocol::{
     AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
-    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenError, WardenHaltState,
+    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, ValidatedWardenOrder, WardenError,
+    WardenHaltState, WardenOrderKind,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::File;
@@ -198,7 +199,28 @@ impl SqliteWardenStore {
              );
 
              CREATE INDEX IF NOT EXISTS idx_warden_pending_orders_created_at_ms
-                 ON warden_pending_orders (created_at_ms);",
+                 ON warden_pending_orders (created_at_ms);
+
+             CREATE TABLE IF NOT EXISTS consumed_warden_orders (
+                 order_id TEXT PRIMARY KEY,
+                 order_digest_hex TEXT NOT NULL,
+                 issuer TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 consumed_at_unix INTEGER NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0)
+             );
+
+             CREATE TRIGGER IF NOT EXISTS trg_consumed_warden_orders_no_update
+             BEFORE UPDATE ON consumed_warden_orders
+             BEGIN
+                 SELECT RAISE(ABORT, 'consumed_warden_orders is append-only');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_consumed_warden_orders_no_delete
+             BEFORE DELETE ON consumed_warden_orders
+             BEGIN
+                 SELECT RAISE(ABORT, 'consumed_warden_orders is append-only');
+             END;",
         )
         .map_err(|e| {
             WardenError::Store(format!(
@@ -521,6 +543,133 @@ impl SqliteWardenStore {
         tx.commit()
             .map_err(|e| WardenError::Store(format!("falha no commit W4: {e}")))?;
         Ok(state)
+    }
+
+    /// `W4`: reset supervisionado do latch de parada global com consumo atômico e persistente
+    /// do `order_id` na tabela append-only `consumed_warden_orders` (`R-I25`, `R-I26`, `R-I40`).
+    ///
+    /// **Invariantes obrigatórias**:
+    /// - Rejeita fail-closed qualquer tentativa com `AuthorityRole::Operator` (`R-I40`).
+    /// - Verifica e persiste `order_id` na mesma transação `IMMEDIATE` que limpa `warden_halt_state.halted`,
+    ///   impedindo replay de `SignedWardenOrder` através de reinícios ou crashes do daemon.
+    /// - NUNCA apaga, limpa ou altera linhas de `revoked_grants` (`R-I28`).
+    pub fn reset_with_authority_and_order(
+        &mut self,
+        operator: &str,
+        authority_role: AuthorityRole,
+        validated_order: &ValidatedWardenOrder,
+        now_unix: i64,
+    ) -> Result<WardenHaltState, WardenError> {
+        if operator.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "operator" });
+        }
+        if !authority_role.can_reset_latch() {
+            return Err(WardenError::NonOperatorAuthorityRequired {
+                role: Some(authority_role),
+            });
+        }
+        let payload = validated_order.payload();
+        if payload.order_id.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "order_id" });
+        }
+        if payload.issuer.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "issuer" });
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| WardenError::Store(format!("falha ao abrir transação W4: {e}")))?;
+
+        let already_consumed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM consumed_warden_orders WHERE order_id = ?1)",
+                params![&payload.order_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao consultar consumed_warden_orders em W4: {e}"
+                ))
+            })?;
+        if already_consumed {
+            return Err(WardenError::ReplayedOrder {
+                order_id: payload.order_id.clone(),
+            });
+        }
+
+        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch)
+            .map_err(|_| WardenError::Store("overflow de época monotônica em W4".into()))?;
+        let role_str = authority_role.as_str();
+        let digest_hex = hex::encode(validated_order.order_digest());
+        let kind_str = order_kind_str(payload.kind);
+
+        tx.execute(
+            "INSERT INTO consumed_warden_orders
+             (order_id, order_digest_hex, issuer, kind, consumed_at_unix, epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &payload.order_id,
+                &digest_hex,
+                &payload.issuer,
+                kind_str,
+                now_unix,
+                next_epoch_i64
+            ],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!("falha ao inserir em consumed_warden_orders: {e}"))
+        })?;
+
+        tx.execute(
+            "UPDATE warden_halt_state
+             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
+                 last_reset_authority_role = ?5
+             WHERE id = 1",
+            params![
+                next_epoch_i64,
+                &payload.reason,
+                operator,
+                now_unix,
+                role_str
+            ],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao atualizar halt state em W4: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W4:reset', ?1, ?2, ?3, ?4)",
+            params![
+                next_epoch_i64,
+                operator,
+                format!(
+                    "authority_role={role_str};order_id={};reason={}",
+                    payload.order_id, payload.reason
+                ),
+                now_unix
+            ],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao gravar auditoria W4: {e}")))?;
+
+        let state = read_full_state(&tx)?;
+        tx.commit()
+            .map_err(|e| WardenError::Store(format!("falha no commit W4: {e}")))?;
+        Ok(state)
+    }
+
+    /// Verifica diretamente se um `order_id` já foi consumido em `consumed_warden_orders`.
+    pub fn is_order_consumed(&self, order_id: &str) -> Result<bool, WardenError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM consumed_warden_orders WHERE order_id = ?1)",
+                params![order_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao consultar consumed_warden_orders: {e}"))
+            })
     }
 
     /// `W4`: persiste um outcome de kill-hook v4.2 (`R-I38`, `R-I39`) na tabela append-only
@@ -1070,6 +1219,14 @@ impl SqliteWardenStore {
             recorded_at_unix: now_unix,
             epoch: next_epoch,
         })
+    }
+}
+
+fn order_kind_str(kind: WardenOrderKind) -> &'static str {
+    match kind {
+        WardenOrderKind::LatchAndRevoke => "LATCH_AND_REVOKE",
+        WardenOrderKind::RevokeGrant => "REVOKE_GRANT",
+        WardenOrderKind::ResetLatch => "RESET_LATCH",
     }
 }
 

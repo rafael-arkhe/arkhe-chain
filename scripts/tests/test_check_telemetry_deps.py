@@ -415,11 +415,57 @@ def test_uv_lock_forbids_pypi_agi_core_dependency_confusion() -> None:
     )
 
 
+def _extract_workflow_trigger_paths(workflow_text: str, trigger: str) -> set[str]:
+    """Extrai a lista de filtros `paths:` de `on.<trigger>` de um workflow YAML."""
+    on_block = ctd._extract_yaml_block(workflow_text, "on", indent=0)
+    trigger_block = ctd._extract_yaml_block(on_block, trigger, indent=2)
+    paths_block = ctd._extract_yaml_block(trigger_block, "paths", indent=4)
+    paths: set[str] = set()
+    for raw_line in paths_block.splitlines():
+        cleaned = ctd._strip_yaml_comment(raw_line.rstrip("\r")).strip()
+        if not cleaned.startswith("-"):
+            continue
+        item = cleaned[1:].strip().strip("'\"")
+        if item:
+            paths.add(item)
+    return paths
+
+
+def test_telemetry_workflows_trigger_on_lockfile_changes() -> None:
+    """Garante que os workflows de telemetria disparem em mudanças de Cargo.lock e uv.lock."""
+    workflows = (
+        ".github/workflows/telemetry-validation.yml",
+        ".github/workflows/prometheus-config-check.yml",
+    )
+    required_lockfiles = ("Cargo.lock", "uv.lock")
+    violations: list[str] = []
+
+    for rel_path in workflows:
+        wf_path = ctd.ROOT / rel_path
+        assert wf_path.is_file(), f"FAIL_CLOSED: workflow ausente em {wf_path}"
+        text = wf_path.read_text(encoding="utf-8")
+        for trigger in ("pull_request", "push"):
+            configured_paths = _extract_workflow_trigger_paths(text, trigger)
+            missing = [lf for lf in required_lockfiles if lf not in configured_paths]
+            if missing:
+                violations.append(
+                    f"{rel_path} (on.{trigger}.paths): lockfiles ausentes: {', '.join(missing)}"
+                )
+
+    assert not violations, (
+        "FAIL_CLOSED: workflows de telemetria permitem bypass de lockfiles em `paths:` — "
+        + "; ".join(violations)
+    )
+
+
 class CheckTelemetryDepsContractTests(unittest.TestCase):
     """Adaptador unittest para compatibilidade com `python3 -m unittest discover -s scripts/tests`."""
 
     def test_uv_lock_forbids_pypi_agi_core_dependency_confusion(self) -> None:
         test_uv_lock_forbids_pypi_agi_core_dependency_confusion()
+
+    def test_telemetry_workflows_trigger_on_lockfile_changes(self) -> None:
+        test_telemetry_workflows_trigger_on_lockfile_changes()
 
     def test_unittest_locked_dep_spec_suite(self) -> None:
         test_passes_for_canonical_repo_locked_deps()

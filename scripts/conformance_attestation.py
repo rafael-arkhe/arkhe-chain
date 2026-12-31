@@ -814,7 +814,7 @@ def build_sigstore_bundle_for_testing(
     leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
 
     canonical_predicate = json.dumps(
-        predicate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        predicate, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
     predicate_sha256 = hashlib.sha256(canonical_predicate).hexdigest()
 
@@ -830,7 +830,7 @@ def build_sigstore_bundle_for_testing(
         "predicate": predicate,
     }
     payload_bytes = json.dumps(
-        statement, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        statement, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
     pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, payload_bytes)
     sig_bytes = leaf_key.sign(pae, ec.ECDSA(hashes.SHA256()))

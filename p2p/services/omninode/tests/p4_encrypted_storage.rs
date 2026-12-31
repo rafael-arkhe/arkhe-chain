@@ -1788,3 +1788,242 @@ async fn p4_distributed_config_from_env_builds_single_kubo_lotus_backend_and_hea
         "omninode-service deve falhar fechado quando OMNINODE_IPFS_API_URL usa HTTP em claro sem opt-in de loopback"
     );
 }
+
+/// Teste de consumidor e negativo *fail-closed* para consistência de variáveis de ambiente P4:
+/// 1. `P4DistributedConfig::from_lookup` aceita os nomes canônicos (`OMNINODE_P4_*`) e os aliases
+///    legados (`OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK`, `OMNINODE_IPFS_MAX_BYTES`);
+/// 2. Valores idênticos entre nome canônico e alias são aceitos;
+/// 3. Qualquer conflito ou valor malformado entre os dois nomes falha fechado (`FAIL_CLOSED`).
+#[test]
+fn p4_distributed_config_accepts_ipfs_aliases_and_fails_closed_on_conflict() {
+    use arkhe_p2p::p4_storage::DEFAULT_MAX_STORAGE_BYTES;
+    use omninode_service::storage::{
+        P4DistributedConfig, OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, OMNINODE_IPFS_API_URL_ENV,
+        OMNINODE_IPFS_MAX_BYTES_ENV, OMNINODE_LOTUS_RPC_URL_ENV,
+        OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, OMNINODE_P4_MAX_STORAGE_BYTES_ENV,
+    };
+    use std::collections::HashMap;
+
+    let make_lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| -> Result<Option<String>, String> { Ok(map.get(key).cloned()) }
+    };
+
+    // 1. Apenas aliases legados OMNINODE_IPFS_* -> aceitos por P4DistributedConfig.
+    let alias_only = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "65536"),
+    ]))
+    .expect("aliases OMNINODE_IPFS_* devem ser aceitos por P4DistributedConfig");
+    assert_eq!(
+        alias_only.ipfs_api_url.as_deref(),
+        Some("http://127.0.0.1:5001")
+    );
+    assert!(alias_only.allow_cleartext_loopback);
+    assert_eq!(alias_only.max_storage_bytes, 65_536);
+
+    // 2. Apenas nomes canônicos OMNINODE_P4_* -> aceitos normalmente.
+    let primary_only = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_LOTUS_RPC_URL_ENV, "http://127.0.0.1:1234/rpc/v0"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "1"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "131072"),
+    ]))
+    .expect("variáveis canônicas OMNINODE_P4_* devem ser aceitas");
+    assert!(primary_only.allow_cleartext_loopback);
+    assert_eq!(primary_only.max_storage_bytes, 131_072);
+
+    // 3. Ambos definidos com valores idênticos (incluindo representações booleanas equivalentes) -> aceitos.
+    let consistent_both = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "1"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "32768"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "32768"),
+    ]))
+    .expect("valores idênticos entre nome canônico e alias devem ser aceitos");
+    assert!(consistent_both.allow_cleartext_loopback);
+    assert_eq!(consistent_both.max_storage_bytes, 32_768);
+
+    // 4. Conflito em allow_cleartext_loopback -> falha fechado (FAIL_CLOSED).
+    let err_bool_conflict = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "false"),
+    ]))
+    .expect_err("conflito entre OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK deve falhar fechado");
+    assert!(
+        err_bool_conflict.contains("FAIL_CLOSED") && err_bool_conflict.contains("conflito"),
+        "esperado erro FAIL_CLOSED de conflito booleano, obtido: {err_bool_conflict}"
+    );
+
+    // 5. Conflito em max_storage_bytes / max_bytes -> falha fechado (FAIL_CLOSED).
+    let err_bytes_conflict = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "4096"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "8192"),
+    ]))
+    .expect_err("conflito entre OMNINODE_P4_MAX_STORAGE_BYTES e OMNINODE_IPFS_MAX_BYTES deve falhar fechado");
+    assert!(
+        err_bytes_conflict.contains("FAIL_CLOSED") && err_bytes_conflict.contains("conflito"),
+        "esperado erro FAIL_CLOSED de conflito de tamanho máximo, obtido: {err_bytes_conflict}"
+    );
+
+    // 6. Alias malformado mesmo quando a variável canônica é válida -> falha fechado.
+    let err_malformed_alias_bool = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "talvez"),
+    ]))
+    .expect_err("alias booleano malformado deve falhar fechado mesmo com canônico válido");
+    assert!(
+        err_malformed_alias_bool.contains(OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV),
+        "erro deve identificar a variável inválida, obtido: {err_malformed_alias_bool}"
+    );
+
+    let err_malformed_alias_bytes = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "4096"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "nao-inteiro"),
+    ]))
+    .expect_err("alias numérico malformado deve falhar fechado mesmo com canônico válido");
+    assert!(
+        err_malformed_alias_bytes.contains(OMNINODE_IPFS_MAX_BYTES_ENV),
+        "erro deve identificar a variável inválida, obtido: {err_malformed_alias_bytes}"
+    );
+
+    // 7. Alias fora do intervalo permitido (0 ou > DEFAULT_MAX_STORAGE_BYTES) -> falha fechado.
+    assert!(
+        P4DistributedConfig::from_lookup(make_lookup(&[(OMNINODE_IPFS_MAX_BYTES_ENV, "0")]))
+            .is_err(),
+        "OMNINODE_IPFS_MAX_BYTES=0 deve falhar fechado"
+    );
+    let over_limit = (DEFAULT_MAX_STORAGE_BYTES + 1).to_string();
+    assert!(
+        P4DistributedConfig::from_lookup(make_lookup(&[(
+            OMNINODE_IPFS_MAX_BYTES_ENV,
+            over_limit.as_str()
+        )]))
+        .is_err(),
+        "OMNINODE_IPFS_MAX_BYTES acima do limite padrão deve falhar fechado"
+    );
+}
+
+/// Teste de consumidor E2E no binário real `omninode-service`:
+/// 1. Boot com aliases legados (`OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK=true` e
+///    `OMNINODE_IPFS_MAX_BYTES=65536`) acopla o backend distribuído Kubo+Lotus em `/healthz`
+///    sem emitir o log contraditório do caminho redundante removido de `main.rs`;
+/// 2. Boot com conflito entre `OMNINODE_P4_*` e `OMNINODE_IPFS_*` falha fechado no startup.
+#[tokio::test]
+async fn omninode_binary_honors_p4_ipfs_aliases_without_contradictory_log_and_rejects_conflicts() {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    let (kubo_url, _kubo_state) = p4_kubo_lotus_helpers::spawn_loopback_kubo_server().await;
+    let lotus_url =
+        p4_kubo_lotus_helpers::spawn_loopback_lotus_rpc(Arc::new(Mutex::new("{}".to_string())))
+            .await;
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let health_addr = reserve_loopback_addr();
+    let (dir, _) = unique_temp_db("daemon-p4-env-aliases");
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário para teste de aliases P4");
+
+    // 1. Boot usando exclusivamente os aliases OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_MAX_BYTES.
+    let mut child = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("alias-identity.key"))
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_LOTUS_RPC_URL", &lotus_url)
+        .env_remove("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK")
+        .env_remove("OMNINODE_P4_MAX_STORAGE_BYTES")
+        .env("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_IPFS_MAX_BYTES", "65536")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar omninode-service com aliases OMNINODE_IPFS_*");
+
+    wait_for_readyz(health_addr, std::time::Duration::from_secs(10)).await;
+    let (status, body) = http_get_json(health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz com aliases OMNINODE_IPFS_*");
+    assert_eq!(status, 200);
+    assert_eq!(body["p4_storage_backend"], "kubo_ipfs_lotus_filecoin");
+    assert_eq!(body["p4_ipfs_kubo_configured"], true);
+    assert_eq!(body["p4_filecoin_lotus_configured"], true);
+
+    terminate_child(&mut child);
+    let output = child
+        .wait_with_output()
+        .expect("coletar stdout/stderr do omninode-service");
+    let combined_logs = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined_logs.contains("Cliente KuboIpfsClient acoplado ao ChunkStorage"),
+        "caminho redundante IpfsPinningConfig não deve mais ser executado nem logar mensagem contraditória no boot; logs:\n{combined_logs}"
+    );
+    assert!(
+        !combined_logs.contains("DealVerdict::Hold até fase 2"),
+        "log contraditório de Filecoin em DealVerdict::Hold até fase 2 não deve mais aparecer no boot; logs:\n{combined_logs}"
+    );
+
+    // 2. Conflito entre OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK -> fail-closed.
+    let conflict_bool = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("conflict-bool.key"))
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK", "false")
+        .output()
+        .expect("executar omninode-service com conflito booleano de env vars P4");
+    assert!(
+        !conflict_bool.status.success(),
+        "omninode-service deve falhar fechado diante de conflito em allow_cleartext_loopback"
+    );
+    let stderr_bool = String::from_utf8_lossy(&conflict_bool.stderr);
+    assert!(
+        stderr_bool.contains("FAIL_CLOSED") && stderr_bool.contains("conflito"),
+        "stderr deve reportar conflito FAIL_CLOSED, obtido: {stderr_bool}"
+    );
+
+    // 3. Conflito entre OMNINODE_P4_MAX_STORAGE_BYTES e OMNINODE_IPFS_MAX_BYTES -> fail-closed.
+    let conflict_bytes = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("conflict-bytes.key"))
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_P4_MAX_STORAGE_BYTES", "4096")
+        .env("OMNINODE_IPFS_MAX_BYTES", "8192")
+        .output()
+        .expect("executar omninode-service com conflito de max_bytes P4");
+    assert!(
+        !conflict_bytes.status.success(),
+        "omninode-service deve falhar fechado diante de conflito em max_storage_bytes/max_bytes"
+    );
+    let stderr_bytes = String::from_utf8_lossy(&conflict_bytes.stderr);
+    assert!(
+        stderr_bytes.contains("FAIL_CLOSED") && stderr_bytes.contains("conflito"),
+        "stderr deve reportar conflito FAIL_CLOSED, obtido: {stderr_bytes}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
