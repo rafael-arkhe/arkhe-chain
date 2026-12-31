@@ -52,6 +52,7 @@ jobs:
             browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
             python/reality_compiler/fixtures/browser_bridge_rir_v0_c14n2.fixture.json
             schemas/tem-entanglement-tomography-v0.1.schema.json
+            docs/contracts/ARKHE-QGEN-*.md
             .github/workflows/python-monorepo-ci.yml
       - name: Detect Stage 2 GPU/CUDA/DeepInfer affected paths
         id: detect_stage2_cuda
@@ -544,6 +545,10 @@ jobs:
       - name: Verify ActionGate -> Reality Compiler canonical adapter consumer test
         run: |
           uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py -v
+
+      - name: Run ARKHE-QGEN fail-closed contract test suites
+        run: |
+          uv run --frozen --no-sync pytest tests/test_arkhe_qgen_*.py -v
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:
