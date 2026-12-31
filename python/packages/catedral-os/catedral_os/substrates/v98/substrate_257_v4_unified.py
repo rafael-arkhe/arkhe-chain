@@ -23,6 +23,11 @@ import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from scipy.signal import cheby1, filtfilt
 
+from catedral_os.substrates.v98 import (
+    assert_non_authority_stc_payload,
+    stc_epistemic_metadata,
+)
+
 HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 
 logger = logging.getLogger("catedral.substrate_257_v4")
@@ -211,13 +216,21 @@ class STCMetasurface:
             HarmonicChannel.PLUS_2ND: -45.0,
             HarmonicChannel.MINUS_2ND: 10.0,
         }
-        return {"harmonic": harmonic.value, "angle_deg": angle_map.get(harmonic, 0)}
+        return {
+            "harmonic": harmonic.value,
+            "angle_deg": angle_map.get(harmonic, 0),
+            **stc_epistemic_metadata(),
+        }
 
     def rsi_optimize(self, validation_score: float) -> dict:
         """RSI optimization: adjust STC matrices based on validation score."""
         self._rsi_fitness_history.append(validation_score)
         if len(self._rsi_fitness_history) < 3:
-            return {"status": "collecting", "score": validation_score}
+            return {
+                "status": "collecting",
+                "score": validation_score,
+                **stc_epistemic_metadata(),
+            }
 
         # Simple hill-climbing: if score improved, keep mutation; else revert
         improvement = validation_score - self._rsi_fitness_history[-2]
@@ -231,6 +244,7 @@ class STCMetasurface:
             "score": validation_score,
             "mutation_strength": self._mutation_strength,
             "improvement": improvement,
+            **stc_epistemic_metadata(),
         }
 
 
@@ -353,20 +367,22 @@ class Substrate257Unified:
         if self.di_meter:
             coherence = self.di_meter.measure_communication_coherence(22.0, 18.0)
 
-        # 6. Registro no WormGraph
+        # 6. Registro no WormGraph (fail-closed contra elevação de autoridade)
+        epistemic = stc_epistemic_metadata()
         if self.wormgraph:
-            self.wormgraph.commit(
-                {
-                    "event": "bstcm_unified",
-                    "command": command,
-                    "angle": angle,
-                    "harmonic": harmonic.value,
-                    "rsi": rsi_result,
-                    "hybrid": hybrid,
-                    "coherence": coherence,
-                    "timestamp": time.time(),
-                }
-            )
+            wormgraph_payload = {
+                "event": "bstcm_unified",
+                "command": command,
+                "angle": angle,
+                "harmonic": harmonic.value,
+                "rsi": rsi_result,
+                "hybrid": hybrid,
+                "coherence": coherence,
+                "timestamp": time.time(),
+                **epistemic,
+            }
+            assert_non_authority_stc_payload(wormgraph_payload)
+            self.wormgraph.commit(wormgraph_payload)
 
         self.history.append(
             {
@@ -384,6 +400,7 @@ class Substrate257Unified:
             "rsi": rsi_result,
             "hybrid_transmission": hybrid,
             "coherence": coherence,
+            **epistemic,
         }
 
 

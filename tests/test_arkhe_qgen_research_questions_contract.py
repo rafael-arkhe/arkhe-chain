@@ -27,6 +27,7 @@ STRUCTURING_PRINCIPLE = "Integração de infraestrutura ≠ equivalência cient�
 REQUIRED_LOCKS: dict[str, str] = {
     "DOCUMENT_ID": "ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1",
     "ARCHITECTURE_REF": "ARKHE-QGEN-QUANTUM-GENOMICS-ARCHITECTURE-v0.1",
+    "PHASE": "PHASE_0",
     "STATUS": "RESEARCH_QUESTIONS_SPECIFIED_DRAFT",
     "ESTADO": "ARCHITECTURE_DRAFT",
     "SPECIFICATION": "PROPOSED",
@@ -50,6 +51,22 @@ REQUIRED_LOCKS: dict[str, str] = {
 
 EXPECTED_DOMAINS: tuple[str, ...] = tuple(f"QG-{idx}" for idx in range(1, 7))
 EXPECTED_INVARIANTS: tuple[str, ...] = tuple(f"QG-I{idx:02d}" for idx in range(1, 11))
+EXPECTED_ACCEPTANCE_CRITERIA: tuple[str, ...] = tuple(f"QG-AT-{idx:03d}" for idx in range(1, 13))
+EXPECTED_EPISTEMIC_STATE_LOCKS: tuple[str, ...] = (
+    "ARCHITECTURE_DRAFT",
+    "RESEARCH_QUESTIONS=SPECIFIED_DRAFT",
+    "LITERATURE_REVIEW=TARGETED_INITIAL_REVIEW",
+    "TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW",
+    "IMPLEMENTATION=NOT_AUTHORIZED",
+    "EXPERIMENTS=NOT_AUTHORIZED",
+    "HUMAN_GENOMIC_DATA=NOT_AUTHORIZED",
+    "QUANTUM_ADVANTAGE=NOT_DEMONSTRATED",
+    "FREEZE=NOT_AUTHORIZED",
+)
+EPISTEMIC_STATE_BEGIN = "<!-- BEGIN: ARKHE-QGEN-EPISTEMIC-STATE -->"
+EPISTEMIC_STATE_END = "<!-- END: ARKHE-QGEN-EPISTEMIC-STATE -->"
+TRACEABILITY_BEGIN = "<!-- BEGIN: ARKHE-QGEN-TRACEABILITY-MATRIX -->"
+TRACEABILITY_END = "<!-- END: ARKHE-QGEN-TRACEABILITY-MATRIX -->"
 EXPECTED_BACKEND_STATES: tuple[str, ...] = (
     "CLASSICAL_SIMULATOR",
     "QUANTUM_INSPIRED_CLASSICAL",
@@ -184,6 +201,34 @@ def validate_contract_text(content: str) -> ContractValidationResult:
 
     if "INDETERMINATE" not in content:
         violations.append("Regra fail-closed `INDETERMINATE` ausente.")
+
+    es_start = content.find(EPISTEMIC_STATE_BEGIN)
+    es_end = content.find(EPISTEMIC_STATE_END)
+    if es_start == -1 or es_end == -1 or es_end <= es_start:
+        violations.append("Bloco normativo `ARKHE-QGEN-EPISTEMIC-STATE` ausente ou inválido.")
+    else:
+        es_block = content[es_start + len(EPISTEMIC_STATE_BEGIN) : es_end]
+        for lock_token in EXPECTED_EPISTEMIC_STATE_LOCKS:
+            if f"`{lock_token}`" not in es_block:
+                violations.append(
+                    f"Trava obrigatória ausente no bloco `ARKHE-QGEN-EPISTEMIC-STATE`: {lock_token}"
+                )
+
+    tm_start = content.find(TRACEABILITY_BEGIN)
+    tm_end = content.find(TRACEABILITY_END)
+    if tm_start == -1 or tm_end == -1 or tm_end <= tm_start:
+        violations.append("Matriz normativa `ARKHE-QGEN-TRACEABILITY-MATRIX` ausente ou inválida.")
+    else:
+        tm_block = content[tm_start + len(TRACEABILITY_BEGIN) : tm_end]
+        for criterion_id in EXPECTED_ACCEPTANCE_CRITERIA:
+            if f"`{criterion_id}`" not in tm_block:
+                violations.append(
+                    f"Critério obrigatório ausente na matriz de rastreabilidade: {criterion_id}"
+                )
+        if tm_block.count("`TESTS: NOT_RUN`") != len(EXPECTED_ACCEPTANCE_CRITERIA):
+            violations.append(
+                "Todos os 12 critérios `QG-AT-001..012` devem permanecer sob `TESTS: NOT_RUN` em PHASE_0."
+            )
 
     locks = _extract_locks(content)
     if not locks:

@@ -13,6 +13,7 @@ from catedral_os.substrates.v98.substrate_257_v4_unified import (
     SSVEPProcessor,
     STCMetasurface,
     Substrate257Unified,
+    assert_non_authority_stc_payload,
 )
 
 
@@ -145,6 +146,81 @@ def test_unified_pipeline(signal):
     assert result["coherence"] is not None
     assert len(substrate.history) == 1
     assert result["rsi"]["status"] == "collecting"
+
+
+EXPECTED_STC_EPISTEMIC_LOCKS = {
+    "evidence_tier": "ANALYTICAL_MODEL",
+    "epistemic_layer": "ANALYTICAL_MODEL",
+    "simulation_only": True,
+    "fdtd_fem_validated": False,
+    "device_fabricated": False,
+    "hardware_backed": False,
+    "authority_eligible": False,
+}
+
+
+def test_stc_metasurface_v4_enforces_analytical_non_authority(signal, monkeypatch):
+    """Teste consumidor fail-closed: exige travas epistêmicas em v4 e guarda antes do wormgraph."""
+    ms = STCMetasurface()
+
+    beam = ms.generate_harmonic_beam(HarmonicChannel.PLUS_1ST)
+    assert_non_authority_stc_payload(beam)
+    for key, expected in EXPECTED_STC_EPISTEMIC_LOCKS.items():
+        assert beam[key] == expected
+        assert type(beam[key]) is type(expected)
+
+    # Ambos os ramos de rsi_optimize (collecting e optimized) devem emitir as travas
+    for score in (0.5, 0.6, 0.7):
+        rsi_out = ms.rsi_optimize(score)
+        assert_non_authority_stc_payload(rsi_out)
+        for key, expected in EXPECTED_STC_EPISTEMIC_LOCKS.items():
+            assert rsi_out[key] == expected
+            assert type(rsi_out[key]) is type(expected)
+
+    # Registro no wormgraph deve carregar as travas e passar no guard
+    class RecordingWormGraph:
+        def __init__(self):
+            self.commits = []
+
+        def commit(self, payload):
+            self.commits.append(payload)
+
+    wg = RecordingWormGraph()
+    substrate = Substrate257Unified(wormgraph=wg)
+    out = substrate.process_and_evolve(signal, validation_score=0.85)
+    assert len(wg.commits) == 1
+    assert_non_authority_stc_payload(wg.commits[0])
+    assert_non_authority_stc_payload(out)
+
+    # Negativos fail-closed no guard diretamente
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        assert_non_authority_stc_payload("not-a-dict")
+    for tampered in (
+        {**beam, "authority_eligible": True},
+        {**beam, "authority_eligible": 0},
+        {k: v for k, v in beam.items() if k != "authority_eligible"},
+        {**beam, "evidence_tier": "EXPERIMENTAL_MEASUREMENT"},
+        {**beam, "epistemic_layer": "HARDWARE_VERIFIED"},
+        {**beam, "simulation_only": False},
+        {**beam, "simulation_only": 1},
+        {**beam, "fdtd_fem_validated": True},
+        {**beam, "device_fabricated": True},
+        {**beam, "hardware_backed": True},
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            assert_non_authority_stc_payload(tampered)
+
+    # Negativo de consumidor: elevação de autoridade no sub-payload RSI bloqueia commit no wormgraph
+    blocked_wg = RecordingWormGraph()
+    tampered_substrate = Substrate257Unified(wormgraph=blocked_wg)
+    monkeypatch.setattr(
+        tampered_substrate.metasurface,
+        "rsi_optimize",
+        lambda _score: {**beam, "status": "collecting", "authority_eligible": True},
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        tampered_substrate.process_and_evolve(signal, validation_score=0.9)
+    assert blocked_wg.commits == []
 
 
 if __name__ == "__main__":

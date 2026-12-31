@@ -22,6 +22,10 @@ use arkhe_metacognition::{
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
 };
+pub use arkhe_safety_transport::HardenedUnixListenerConfig;
+use arkhe_safety_transport::{
+    HardenedConnectionGuard, HardenedUnixConnection, HardenedUnixListener, TransportError,
+};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,8 +33,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::net::UnixStream;
+use tokio::sync::{watch, RwLock};
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -54,50 +58,19 @@ pub const DEFAULT_LEDGER_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Permissões POSIX padrão aplicadas ao socket Unix do `SidecarServer` (`0o600`).
-pub const DEFAULT_IPC_SOCKET_MODE: u32 = 0o600;
+pub const DEFAULT_IPC_SOCKET_MODE: u32 = arkhe_safety_transport::DEFAULT_HARDENED_SOCKET_MODE;
 
 /// Limite padrão de conexões IPC concorrentes atendidas pelo `SidecarServer`.
-pub const DEFAULT_IPC_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const DEFAULT_IPC_MAX_CONCURRENT_CONNECTIONS: usize =
+    arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS;
 
 /// Tempo limite padrão de leitura por quadro NDJSON no servidor IPC.
-pub const DEFAULT_IPC_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_IPC_SERVER_READ_TIMEOUT: Duration =
+    arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT;
 
-#[cfg(unix)]
-fn current_effective_uid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid` é uma chamada POSIX sem argumentos que nunca falha.
-    unsafe { geteuid() }
-}
-
-/// Limites e política de controle de acesso fail-closed do servidor IPC Unix (`SidecarServer`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SidecarIpcLimits {
-    /// Lista de UIDs efetivos autorizados via `SO_PEERCRED` (fail-closed se vazia ou sem correspondência).
-    pub allowed_peer_uids: Vec<u32>,
-    /// Modo de permissões POSIX aplicado ao arquivo de socket Unix (padrão `0o600`).
-    pub socket_mode: u32,
-    /// Número máximo de conexões IPC atendidas concorrentemente.
-    pub max_concurrent_connections: usize,
-    /// Tempo máximo de espera por quadro NDJSON em `handle_connection`.
-    pub read_timeout: Duration,
-}
-
-impl Default for SidecarIpcLimits {
-    fn default() -> Self {
-        #[cfg(unix)]
-        let allowed_peer_uids = vec![current_effective_uid()];
-        #[cfg(not(unix))]
-        let allowed_peer_uids = Vec::new();
-        Self {
-            allowed_peer_uids,
-            socket_mode: DEFAULT_IPC_SOCKET_MODE,
-            max_concurrent_connections: DEFAULT_IPC_MAX_CONCURRENT_CONNECTIONS,
-            read_timeout: DEFAULT_IPC_SERVER_READ_TIMEOUT,
-        }
-    }
-}
+/// Limites e política de controle de acesso fail-closed do servidor IPC Unix (`SidecarServer`),
+/// delegados diretamente a [`HardenedUnixListenerConfig`].
+pub type SidecarIpcLimits = HardenedUnixListenerConfig;
 
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
@@ -1019,42 +992,50 @@ fn dispatch_job_protocol_request(
     }
 }
 
-/// Unix domain socket IPC server for the governance sidecar.
+fn transport_error_to_io(err: TransportError) -> std::io::Error {
+    let kind = match &err {
+        TransportError::SocketPermissions { .. } | TransportError::UnauthorizedPeerUid { .. } => {
+            std::io::ErrorKind::PermissionDenied
+        }
+        TransportError::EmptyUidPolicy | TransportError::InvalidLimits(_) => {
+            std::io::ErrorKind::InvalidInput
+        }
+        TransportError::ReadTimeout { .. } => std::io::ErrorKind::TimedOut,
+        TransportError::Disconnected(_) => std::io::ErrorKind::UnexpectedEof,
+        TransportError::UnsupportedPlatform => std::io::ErrorKind::Unsupported,
+        _ => std::io::ErrorKind::Other,
+    };
+    std::io::Error::new(kind, err.to_string())
+}
+
+/// Servidor IPC sobre Unix Domain Socket endurecido para o governance-sidecar.
 pub struct SidecarServer {
     socket_path: PathBuf,
-    listener: UnixListener,
+    listener: HardenedUnixListener,
     engine: Arc<RwLock<GovernanceEngine>>,
     job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     verify_interval: Duration,
     health_ctx: HealthProbeContext,
-    ipc_limits: SidecarIpcLimits,
+    pending_config_error: Option<TransportError>,
 }
 
 impl SidecarServer {
-    /// Binds a Unix domain socket at `socket_path` (removing any stale socket file first).
+    /// Vincula um socket Unix endurecido (`0o600`, `SO_PEERCRED`, semáforo e `read_timeout`)
+    /// em `socket_path` utilizando a configuração padrão fail-closed.
     pub fn bind<P: AsRef<Path>>(socket_path: P, engine: GovernanceEngine) -> std::io::Result<Self> {
+        Self::bind_with_listener_config(socket_path, engine, HardenedUnixListenerConfig::default())
+    }
+
+    /// Vincula um socket Unix endurecido em `socket_path` com [`HardenedUnixListenerConfig`]
+    /// explícito.
+    pub fn bind_with_listener_config<P: AsRef<Path>>(
+        socket_path: P,
+        engine: GovernanceEngine,
+        listener_config: HardenedUnixListenerConfig,
+    ) -> std::io::Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-        let listener = UnixListener::bind(&socket_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(err) = std::fs::set_permissions(
-                &socket_path,
-                std::fs::Permissions::from_mode(DEFAULT_IPC_SOCKET_MODE),
-            ) {
-                drop(listener);
-                let _ = std::fs::remove_file(&socket_path);
-                return Err(err);
-            }
-        }
+        let listener = HardenedUnixListener::bind(&socket_path, listener_config)
+            .map_err(transport_error_to_io)?;
         let health_ctx = HealthProbeContext::from_engine(&engine);
         Ok(Self {
             socket_path,
@@ -1063,7 +1044,7 @@ impl SidecarServer {
             job_protocol_engine: None,
             verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
             health_ctx,
-            ipc_limits: SidecarIpcLimits::default(),
+            pending_config_error: None,
         })
     }
 
@@ -1095,15 +1076,27 @@ impl SidecarServer {
     }
 
     /// Configura os limites de controle de acesso (`SO_PEERCRED`, modo do socket), concorrência e
-    /// timeout de leitura do servidor IPC.
+    /// timeout de leitura do servidor IPC via [`HardenedUnixListener`].
     pub fn with_ipc_limits(mut self, limits: SidecarIpcLimits) -> Self {
-        self.ipc_limits = limits;
-        self
+        if let Err(err) = limits.validate() {
+            self.pending_config_error = Some(err);
+            return self;
+        }
+        match self.listener.with_config(limits) {
+            Ok(listener) => {
+                self.listener = listener;
+                self.pending_config_error = None;
+                self
+            }
+            Err(_) => {
+                unreachable!("limits.validate() já validou a configuração acima")
+            }
+        }
     }
 
     /// Retorna os limites IPC configurados para este servidor.
     pub fn ipc_limits(&self) -> &SidecarIpcLimits {
-        &self.ipc_limits
+        self.listener.config()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -1140,72 +1133,36 @@ impl SidecarServer {
             job_protocol_engine,
             verify_interval,
             health_ctx,
-            ipc_limits,
+            pending_config_error,
         } = self;
-        #[cfg(unix)]
-        if ipc_limits.socket_mode != DEFAULT_IPC_SOCKET_MODE {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &socket_path,
-                std::fs::Permissions::from_mode(ipc_limits.socket_mode),
-            )?;
+        if let Some(err) = pending_config_error {
+            return Err(transport_error_to_io(err));
         }
-        let connection_semaphore = Arc::new(Semaphore::new(ipc_limits.max_concurrent_connections));
-        let ipc_limits = Arc::new(ipc_limits);
-        tokio::pin!(shutdown);
 
         let (verifier_shutdown_tx, verifier_shutdown_rx) = tokio::sync::watch::channel(false);
         let verifier_handle =
             spawn_ledger_verifier(Arc::clone(&engine), verify_interval, verifier_shutdown_rx);
 
-        let result = loop {
-            tokio::select! {
-                _ = &mut shutdown => {
-                    break Ok(());
+        let serve_engine = Arc::clone(&engine);
+        let serve_job_engine = job_protocol_engine.clone();
+        let serve_health_ctx = health_ctx.clone();
+        let result = listener
+            .serve_with_shutdown(shutdown, move |conn| {
+                let engine = Arc::clone(&serve_engine);
+                let job_protocol_engine = serve_job_engine.as_ref().map(Arc::clone);
+                let health_ctx = serve_health_ctx.clone();
+                async move {
+                    let _ =
+                        handle_hardened_connection(conn, engine, job_protocol_engine, health_ctx)
+                            .await;
                 }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _)) => {
-                            match Arc::clone(&connection_semaphore).try_acquire_owned() {
-                                Ok(permit) => {
-                                    let engine = Arc::clone(&engine);
-                                    let job_protocol_engine =
-                                        job_protocol_engine.as_ref().map(Arc::clone);
-                                    let health_ctx = health_ctx.clone();
-                                    let limits = Arc::clone(&ipc_limits);
-                                    tokio::spawn(async move {
-                                        let _permit = permit;
-                                        let _ = handle_connection(
-                                            stream,
-                                            engine,
-                                            job_protocol_engine,
-                                            health_ctx,
-                                            &limits,
-                                        )
-                                        .await;
-                                    });
-                                }
-                                Err(_) => {
-                                    tracing::warn!(
-                                        service = "governance-sidecar",
-                                        max_concurrent_connections = ipc_limits.max_concurrent_connections,
-                                        "Limite máximo de conexões IPC concorrentes atingido; rejeitando conexão sem criar nova tarefa"
-                                    );
-                                    let _ = stream.try_write(IPC_CONCURRENCY_LIMIT_ERROR_JSON.as_bytes());
-                                    drop(stream);
-                                }
-                            }
-                        }
-                        Err(err) => break Err(err),
-                    }
-                }
-            }
-        };
+            })
+            .await
+            .map_err(transport_error_to_io);
 
         let _ = verifier_shutdown_tx.send(true);
         let _ = verifier_handle.await;
 
-        drop(listener);
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
@@ -1315,11 +1272,6 @@ fn spawn_ledger_verifier(
 const IPC_SERIALIZATION_FALLBACK_JSON: &str =
     r#"{"status":"error","message":"Falha interna ao serializar resposta IPC."}"#;
 
-const IPC_CONCURRENCY_LIMIT_ERROR_JSON: &str = concat!(
-    r#"{"status":"error","message":"Limite máximo de conexões IPC concorrentes atingido."}"#,
-    "\n"
-);
-
 fn encode_ipc_response(response: &IpcResponse) -> String {
     match serde_json::to_string(response) {
         Ok(encoded) => encoded,
@@ -1334,71 +1286,66 @@ fn encode_ipc_response(response: &IpcResponse) -> String {
     }
 }
 
+async fn handle_hardened_connection(
+    conn: HardenedUnixConnection,
+    engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
+    health_ctx: HealthProbeContext,
+) -> std::io::Result<()> {
+    let (reader, writer, guard) = conn.into_split();
+    handle_connection_loop(
+        reader,
+        writer,
+        Some(guard),
+        engine,
+        job_protocol_engine,
+        health_ctx,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<RwLock<GovernanceEngine>>,
     job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     health_ctx: HealthProbeContext,
-    limits: &SidecarIpcLimits,
 ) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let peer_uid = match stream.peer_cred() {
-            Ok(cred) => cred.uid(),
-            Err(err) => {
-                tracing::warn!(
-                    service = "governance-sidecar",
-                    error = %err,
-                    "Falha ao obter credenciais SO_PEERCRED do par IPC; encerrando conexão (fail-closed)"
-                );
-                let err_resp = IpcResponse::Error {
-                    message: "Acesso IPC negado: falha ao verificar credenciais do par."
-                        .to_string(),
-                };
-                let encoded = encode_ipc_response(&err_resp);
-                let _ = stream.try_write(format!("{encoded}\n").as_bytes());
-                return Ok(());
-            }
-        };
-        if !limits.allowed_peer_uids.contains(&peer_uid) {
-            tracing::warn!(
-                service = "governance-sidecar",
-                peer_uid,
-                "UID de par IPC não autorizado; encerrando conexão (fail-closed)"
-            );
-            let err_resp = IpcResponse::Error {
-                message: format!("Acesso IPC negado para UID {peer_uid}."),
-            };
-            let encoded = encode_ipc_response(&err_resp);
-            let _ = stream.try_write(format!("{encoded}\n").as_bytes());
-            return Ok(());
-        }
-    }
+    let (reader, writer) = stream.into_split();
+    handle_connection_loop(
+        reader,
+        writer,
+        None,
+        engine,
+        job_protocol_engine,
+        health_ctx,
+    )
+    .await
+}
 
-    let (reader, mut writer) = stream.into_split();
+async fn handle_connection_loop(
+    reader: tokio::net::unix::OwnedReadHalf,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    guard: Option<HardenedConnectionGuard>,
+    engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
+    health_ctx: HealthProbeContext,
+) -> std::io::Result<()> {
     let mut buf_reader = BufReader::new(reader);
     let mut raw_line = Vec::new();
 
     loop {
-        raw_line.clear();
-        let read_result = tokio::time::timeout(limits.read_timeout, async {
+        let n = if let Some(ref conn_guard) = guard {
+            conn_guard
+                .read_frame_line(&mut buf_reader, &mut raw_line, MAX_IPC_FRAME_BYTES)
+                .await
+                .map_err(transport_error_to_io)?
+        } else {
+            raw_line.clear();
             (&mut buf_reader)
                 .take((MAX_IPC_FRAME_BYTES + 1) as u64)
                 .read_until(b'\n', &mut raw_line)
-                .await
-        })
-        .await;
-        let n = match read_result {
-            Ok(Ok(n)) => n,
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                tracing::warn!(
-                    service = "governance-sidecar",
-                    read_timeout_ms = limits.read_timeout.as_millis() as u64,
-                    "Tempo limite de leitura IPC excedido no servidor; encerrando conexão"
-                );
-                break;
-            }
+                .await?
         };
         if n == 0 {
             break;
@@ -1545,6 +1492,7 @@ impl SidecarIpcClient {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::UnixListener;
 
     static TEST_SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1708,8 +1656,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("aceitar conexão UDS");
-            let limits = SidecarIpcLimits::default();
-            handle_connection(stream, shared_engine, None, health_ctx, &limits).await
+            handle_connection(stream, shared_engine, None, health_ctx).await
         });
 
         let stream = UnixStream::connect(&socket_path)
@@ -1789,7 +1736,7 @@ mod tests {
         //    rejeição fail-closed quando allowed_peer_uids não contém o UID do cliente.
         let denied_socket = unique_test_socket_path("hardening-denied-uid");
         let _ = std::fs::remove_file(&denied_socket);
-        let unauthorized_uid = current_effective_uid().wrapping_add(1);
+        let unauthorized_uid = arkhe_safety_transport::current_effective_uid().wrapping_add(1);
         let denied_server = SidecarServer::bind(&denied_socket, make_engine())
             .expect("vincular SidecarServer para teste de SO_PEERCRED")
             .with_ipc_limits(SidecarIpcLimits {
@@ -2108,5 +2055,190 @@ mod tests {
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn sidecar_server_rejects_unauthorized_uid_and_slow_clients() {
+        use crate::GovernanceConfig;
+        use arkhe_openclaw::GatewayTrustPolicy;
+        use arkhe_safety_transport::{current_effective_uid, DEFAULT_HARDENED_SOCKET_MODE};
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let build_test_engine = || {
+            let mut rng = OsRng;
+            let sidecar_signing_key = SigningKey::generate(&mut rng);
+            let validator_key = SigningKey::generate(&mut rng);
+            let operator_key = SigningKey::generate(&mut rng);
+
+            let mut validators = HashMap::new();
+            validators.insert("validator_0".to_string(), validator_key.verifying_key());
+            let mut human_operators = HashMap::new();
+            human_operators.insert("operator_0".to_string(), operator_key.verifying_key());
+
+            GovernanceEngine::new(GovernanceConfig {
+                sidecar_signing_key,
+                validators,
+                byzantine_nodes: 0,
+                human_operators,
+                human_quorum_threshold: 1,
+                lease_ttl_secs: 60,
+                ledger_path: None,
+                replay_journal_path: None,
+                trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
+                policy_manifest: None,
+                gateway_policy: GatewayTrustPolicy::default(),
+                allowed_weights_dir: None,
+            })
+            .expect("construir GovernanceEngine de teste")
+        };
+
+        let my_uid = current_effective_uid();
+        let unauthorized_uid = if my_uid == u32::MAX {
+            my_uid - 1
+        } else {
+            my_uid + 1
+        };
+
+        // 1. SidecarServer com allowed_peer_uids distinto deve impor 0o600 e rejeitar
+        //    SidecarIpcClient do processo atual via SO_PEERCRED (fail-closed).
+        let unauth_socket = unique_test_socket_path("unauth-uid");
+        let unauth_server = SidecarServer::bind_with_listener_config(
+            &unauth_socket,
+            build_test_engine(),
+            HardenedUnixListenerConfig {
+                socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+                allowed_peer_uids: vec![unauthorized_uid],
+                max_concurrent_connections: 4,
+                read_timeout: Duration::from_millis(150),
+            },
+        )
+        .expect("vincular SidecarServer endurecido para teste de UID");
+
+        let unauth_mode = std::fs::metadata(&unauth_socket)
+            .expect("ler metadados do socket SidecarServer")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            unauth_mode, 0o600,
+            "socket do SidecarServer deve impor permissão estrita 0o600"
+        );
+
+        let (unauth_tx, unauth_rx) = tokio::sync::oneshot::channel();
+        let unauth_task = tokio::spawn(async move { unauth_server.serve(unauth_rx).await });
+
+        let unauth_client = SidecarIpcClient::new(&unauth_socket);
+        let unauth_err = unauth_client
+            .send_with_timeout(&IpcRequest::Health, Duration::from_secs(2))
+            .await
+            .expect_err(
+                "SidecarServer deve rejeitar cliente com UID não autorizado via SO_PEERCRED",
+            );
+        assert!(
+            matches!(
+                unauth_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+            ),
+            "esperado encerramento imediato da conexão não autorizada, obtido: {unauth_err:?}"
+        );
+
+        let _ = unauth_tx.send(());
+        let _ = unauth_task.await;
+
+        // 2. SidecarServer com max_concurrent_connections = 1 e read_timeout curto deve:
+        //    - rejeitar excedente enquanto o cliente lento ocupa o semáforo;
+        //    - encerrar o cliente lento após read_timeout liberando o slot;
+        //    - voltar a atender SidecarIpcClient legítimo após o despejo.
+        let slow_socket = unique_test_socket_path("slow-clients");
+        let slow_server = SidecarServer::bind_with_listener_config(
+            &slow_socket,
+            build_test_engine(),
+            HardenedUnixListenerConfig {
+                socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+                allowed_peer_uids: vec![my_uid],
+                max_concurrent_connections: 1,
+                read_timeout: Duration::from_millis(120),
+            },
+        )
+        .expect("vincular SidecarServer endurecido para teste de cliente lento");
+
+        let slow_mode = std::fs::metadata(&slow_socket)
+            .expect("ler metadados do socket SidecarServer")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            slow_mode, 0o600,
+            "socket do SidecarServer deve impor permissão estrita 0o600"
+        );
+
+        let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+        let slow_task = tokio::spawn(async move { slow_server.serve(slow_rx).await });
+
+        let mut stalled_client = UnixStream::connect(&slow_socket)
+            .await
+            .expect("conectar cliente lento ao SidecarServer");
+        stalled_client
+            .write_all(br#"{"type":"health""#)
+            .await
+            .expect("enviar quadro incompleto sem delimitador de linha");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Enquanto o cliente lento segura o único permit do semáforo, outro SidecarIpcClient é rejeitado.
+        let sidecar_client = SidecarIpcClient::new(&slow_socket);
+        let overflow_err = sidecar_client
+            .send_with_timeout(&IpcRequest::Health, Duration::from_secs(1))
+            .await
+            .expect_err(
+                "SidecarServer deve rejeitar conexão excedente acima de max_concurrent_connections",
+            );
+        assert!(
+            matches!(
+                overflow_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+            ),
+            "esperado encerramento fail-closed por saturação do semáforo, obtido: {overflow_err:?}"
+        );
+
+        // O servidor deve encerrar o cliente lento após read_timeout (EOF ou ConnectionReset).
+        let mut drained = Vec::new();
+        let slow_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            stalled_client.read_to_end(&mut drained),
+        )
+        .await
+        .expect("cliente lento deve ser encerrado pelo read_timeout do SidecarServer");
+        assert!(
+            matches!(slow_res, Ok(0))
+                || matches!(
+                    slow_res.as_ref().err().map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+                ),
+            "cliente lento deve ser encerrado por timeout, obtido: {slow_res:?}"
+        );
+        assert!(
+            drained.is_empty(),
+            "cliente lento despejado por timeout não deve receber resposta válida"
+        );
+
+        // Após a liberação do semáforo, SidecarIpcClient legítimo deve ser atendido com sucesso.
+        let health_resp = sidecar_client
+            .send_with_timeout(&IpcRequest::Health, Duration::from_secs(2))
+            .await
+            .expect("SidecarIpcClient deve obter resposta após liberação do cliente lento");
+        assert!(
+            matches!(health_resp, IpcResponse::Health { .. }),
+            "esperado IpcResponse::Health, obtido: {health_resp:?}"
+        );
+
+        let _ = slow_tx.send(());
+        let _ = slow_task.await;
     }
 }

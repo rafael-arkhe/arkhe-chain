@@ -25,6 +25,11 @@ import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from scipy.signal import cheby1, filtfilt
 
+from catedral_os.substrates.v98 import (
+    assert_non_authority_stc_payload,
+    stc_epistemic_metadata,
+)
+
 HAS_SCIPY = importlib.util.find_spec("scipy.linalg") is not None
 
 logger = logging.getLogger("cathedral.substrate_257_v5")
@@ -244,6 +249,7 @@ class STCMetasurface:
             "element_spacing_d": self.d,
             "modulation_index_N": self.modulation_index_N,
             "valid": abs(angle_computed) <= 90.0,
+            **stc_epistemic_metadata(),
         }
 
 
@@ -350,21 +356,23 @@ class Substrate257BSTCM:
         }
         self.history.append(entry)
 
+        epistemic = stc_epistemic_metadata()
         if self.wormgraph:
-            self.wormgraph.commit(
-                {
-                    "event": "bstcm_v5",
-                    "classification": result,
-                    "beam": beam,
-                    "timestamp": entry["timestamp"],
-                }
-            )
+            wormgraph_payload = {
+                "event": "bstcm_v5",
+                "classification": result,
+                "beam": beam,
+                "timestamp": entry["timestamp"],
+                **epistemic,
+            }
+            assert_non_authority_stc_payload(wormgraph_payload)
+            self.wormgraph.commit(wormgraph_payload)
 
         if self.prolog:
             if command >= 0:
                 self.prolog.assertz(f"bstcm_v5(command({command}), status({result['status']}))")
 
-        return {"classification": result, "beam": beam}
+        return {"classification": result, "beam": beam, **epistemic}
 
     def get_status(self) -> dict:
         return {

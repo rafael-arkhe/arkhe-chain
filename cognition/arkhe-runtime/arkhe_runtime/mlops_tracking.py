@@ -51,35 +51,67 @@ from arkhe_runtime.presto_leakage_gate import (
 )
 
 
-def _ensure_canonical_reality_compiler_on_path() -> None:
-    """Garante resolução determinística de `python/reality_compiler/` no monorepo."""
-    try:
-        import reality_compiler.presto_telemetry_contract  # noqa: F401
+def _unwrap_enum_value(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else value
 
-        return
-    except ModuleNotFoundError:
-        python_root = Path(__file__).resolve().parents[3] / "python"
-        if (python_root / "reality_compiler").is_dir():
-            root_str = str(python_root)
-            if root_str not in sys.path:
-                sys.path.insert(0, root_str)
-
-
-_ensure_canonical_reality_compiler_on_path()
-
-from reality_compiler.presto_telemetry_contract import (  # noqa: E402
-    ClaimScope,
-    PrestoClaimBoundaryError,
-    ProxyDatasetKind,
-    enforce_presto_claim_boundary,
-)
 
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
 DRIFT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.drift-check-verdict.v1"
 DRIFT_ENVELOPE_SCHEMA_VERSION = "arkhe.mlops.drift-envelope.v1"
+PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.presto-claim-stat-verdict.v1"
 MLOPS_LEDGER_FILENAME = "experiment_ledger.jsonl"
 MLOPS_TRACKING_INVARIANT = "INV-ARKHE-MLOPS-01"
 PRESTO_EPISTEMIC_OVERCLAIM_REASON = "presto_epistemic_overclaim"
+
+PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE = "PRODUCTION_UPTIME_CAUSAL"
+PRESTO_REASON_EPISTEMIC_OVERCLAIM = "presto_epistemic_overclaim"
+PRESTO_REASON_MISSING_STAT_RECEIPT = "missing_presto_stat_validation_receipt_digest"
+PRESTO_REASON_STAT_RECEIPT_MISMATCH = "presto_stat_validation_receipt_digest_mismatch"
+PRESTO_REASON_STAT_VALIDATION_FAILED = "presto_stat_validation_failed"
+
+PRESTO_NON_PRODUCTION_CAUSAL_DATASETS: frozenset[str] = frozenset(
+    {
+        "travis_torrent",
+        "perfherder",
+        "ghalogs",
+        "squad",
+        "synthetic_gaussian_copula",
+    }
+)
+PRESTO_REAL_PROXY_DATASETS: frozenset[str] = frozenset(
+    {
+        "travis_torrent",
+        "perfherder",
+        "ghalogs",
+        "squad",
+    }
+)
+PRESTO_ALLOWED_DATASET_KINDS: frozenset[str] = PRESTO_NON_PRODUCTION_CAUSAL_DATASETS
+PRESTO_ALLOWED_CLAIM_SCOPES: frozenset[str] = frozenset(
+    {
+        "DESCRIPTIVE_PROXY_CORRELATION",
+        "BENCHMARK_DIAGNOSTIC",
+        "SYNTHETIC_STRESS_TEST",
+        "CI_OBSERVATIONAL_TELEMETRY",
+        "PRODUCTION_UPTIME_CAUSAL",
+    }
+)
+PRESTO_ALLOWED_DATA_ORIGINS: frozenset[str] = frozenset(
+    {
+        "SYNTHETIC",
+        "SIMULATION",
+        "DERIVED",
+        "SENSOR",
+        "EXPERIMENT",
+    }
+)
+PRESTO_DATASET_DEFAULT_ORIGINS: Mapping[str, str] = {
+    "travis_torrent": "DERIVED",
+    "perfherder": "DERIVED",
+    "ghalogs": "DERIVED",
+    "squad": "DERIVED",
+    "synthetic_gaussian_copula": "SYNTHETIC",
+}
 
 DEFAULT_MAX_LATENCY_P99_MS: float = 100.0
 DEFAULT_MAX_LATENCY_REGRESSION_PCT: float = 15.0
@@ -113,7 +145,7 @@ class DriftVerdictStatus(str, Enum):
     REJECTED_LATENCY_REGRESSION = "REJECTED_LATENCY_REGRESSION"
     REJECTED_QUALITY_REGRESSION = "REJECTED_QUALITY_REGRESSION"
     REJECTED_PRESTO_LEAKAGE = "REJECTED_PRESTO_LEAKAGE"
-    REJECTED_PRESTO_EPISTEMIC_OVERCLAIM = "REJECTED_PRESTO_EPISTEMIC_OVERCLAIM"
+    REJECTED_PRESTO_CLAIM_BOUNDARY = "REJECTED_PRESTO_CLAIM_BOUNDARY"
     REJECTED_INVALID_RECORD = "REJECTED_INVALID_RECORD"
 
 
@@ -368,52 +400,294 @@ def _normalize_tags(tags: Mapping[str, Any]) -> dict[str, str]:
     return normalized
 
 
-def _normalize_presto_dataset_kind(
-    value: str | ProxyDatasetKind | None,
-    *,
-    field_name: str = "presto_dataset_kind",
-) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, ProxyDatasetKind):
-        return value.value
-    if not isinstance(value, str) or not value.strip():
+def _normalize_presto_dataset_kind(value: Any, field_name: str = "presto_dataset_kind") -> str:
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).lower()
+    if cleaned not in PRESTO_ALLOWED_DATASET_KINDS:
         raise MlopsTrackingError(
-            f"Campo '{field_name}' deve ser ProxyDatasetKind válido; recebido {value!r}.",
+            f"Campo '{field_name}' inválido: {value!r}. "
+            f"Permitidos: {sorted(PRESTO_ALLOWED_DATASET_KINDS)}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        return ProxyDatasetKind(value.strip()).value
-    except ValueError as exc:
-        allowed = ", ".join(item.value for item in ProxyDatasetKind)
-        raise MlopsTrackingError(
-            f"Campo '{field_name}' inválido: {value!r}. Permitidos: {allowed}.",
-            reason=f"invalid_{field_name}",
-        ) from exc
+    return cleaned
 
 
-def _normalize_presto_claimed_scope(
-    value: str | ClaimScope | None,
-    *,
-    field_name: str = "presto_claimed_scope",
-) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, ClaimScope):
-        return value.value
-    if not isinstance(value, str) or not value.strip():
+def _normalize_presto_claimed_scope(value: Any, field_name: str = "presto_claimed_scope") -> str:
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).upper()
+    if cleaned not in PRESTO_ALLOWED_CLAIM_SCOPES:
         raise MlopsTrackingError(
-            f"Campo '{field_name}' deve ser ClaimScope válido; recebido {value!r}.",
+            f"Campo '{field_name}' inválido: {value!r}. "
+            f"Permitidos: {sorted(PRESTO_ALLOWED_CLAIM_SCOPES)}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        return ClaimScope(value.strip()).value
-    except ValueError as exc:
-        allowed = ", ".join(item.value for item in ClaimScope)
+    return cleaned
+
+
+def _normalize_presto_data_origin(value: Any, field_name: str = "data_origin") -> str:
+    cleaned = _require_non_empty_str(_unwrap_enum_value(value), field_name).upper()
+    if cleaned not in PRESTO_ALLOWED_DATA_ORIGINS:
         raise MlopsTrackingError(
-            f"Campo '{field_name}' inválido: {value!r}. Permitidos: {allowed}.",
+            f"Campo '{field_name}' inválido: {value!r}. "
+            f"Permitidos: {sorted(PRESTO_ALLOWED_DATA_ORIGINS)}.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
+    return cleaned
+
+
+def _try_import_presto_telemetry_contract() -> Any | None:
+    """Importa `reality_compiler.presto_telemetry_contract` (stdlib-only) quando disponível."""
+    try:
+        return importlib.import_module("reality_compiler.presto_telemetry_contract")
+    except ModuleNotFoundError:
+        python_root = Path(__file__).resolve().parents[3] / "python"
+        if (python_root / "reality_compiler" / "presto_telemetry_contract.py").is_file():
+            root_str = str(python_root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            try:
+                return importlib.import_module("reality_compiler.presto_telemetry_contract")
+            except ModuleNotFoundError:
+                return None
+        return None
+
+
+@runtime_checkable
+class PrestoClaimAndStatVerdict(Protocol):
+    """Protocolo stdlib-only de veredito da fronteira epistêmica (`ClaimScope`) e recibo estatístico PRESTO."""
+
+    @property
+    def passed(self) -> bool:
+        """Indica se tanto a fronteira epistêmica quanto a validação estatística foram aprovadas."""
+        ...
+
+    @property
+    def dataset_kind(self) -> str | None:
+        """Dataset proxy ou sintético declarado (`travis_torrent`, `perfherder`, `ghalogs`, `squad`, `synthetic_gaussian_copula`)."""
+        ...
+
+    @property
+    def claimed_scope(self) -> str | None:
+        """Escopo epistêmico declarado (`ClaimScope`)."""
+        ...
+
+    @property
+    def data_origin(self) -> str | None:
+        """Origem epistêmica resolvida (`DataOrigin`)."""
+        ...
+
+    @property
+    def stat_validation_passed(self) -> bool:
+        """Indica aprovação no recibo estatístico PRESTO (`nested-CV` + bootstrap)."""
+        ...
+
+    @property
+    def stat_receipt_digest(self) -> str | None:
+        """Digest SHA-256 canônico JCS do recibo estatístico PRESTO."""
+        ...
+
+    @property
+    def reasons(self) -> tuple[str, ...]:
+        """Códigos de rejeição fail-closed (vazio quando `passed=True`)."""
+        ...
+
+    def compute_verdict_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) deste veredito."""
+        ...
+
+    def verify_fail_closed(self) -> PrestoClaimAndStatVerdict:
+        """Valida consistência estrutural fail-closed e retorna a própria instância."""
+        ...
+
+
+@dataclass(frozen=True)
+class PrestoClaimAndStatReceipt:
+    """Implementação canônica stdlib-only de `PrestoClaimAndStatVerdict`."""
+
+    passed: bool
+    dataset_kind: str | None = None
+    claimed_scope: str | None = None
+    data_origin: str | None = None
+    stat_validation_passed: bool = True
+    stat_receipt_digest: str | None = None
+    reasons: tuple[str, ...] = ()
+    schema_version: str = PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida consistência fail-closed e serializa o veredito em formato canônico."""
+        if self.schema_version != PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION:
+            raise MlopsTrackingError(
+                "schema_version incompatível em PrestoClaimAndStatReceipt: "
+                f"{self.schema_version!r}.",
+                reason="invalid_presto_claim_verdict_schema_version",
+            )
+        if not isinstance(self.passed, bool):
+            raise MlopsTrackingError(
+                f"Campo 'passed' deve ser booleano; recebido {self.passed!r}.",
+                reason="invalid_presto_claim_passed",
+            )
+        if not isinstance(self.stat_validation_passed, bool):
+            raise MlopsTrackingError(
+                "Campo 'stat_validation_passed' deve ser booleano; "
+                f"recebido {self.stat_validation_passed!r}.",
+                reason="invalid_stat_validation_passed",
+            )
+        norm_dataset = (
+            None
+            if self.dataset_kind is None
+            else _normalize_presto_dataset_kind(self.dataset_kind, "dataset_kind")
+        )
+        norm_scope = (
+            None
+            if self.claimed_scope is None
+            else _normalize_presto_claimed_scope(self.claimed_scope, "claimed_scope")
+        )
+        norm_origin = (
+            None
+            if self.data_origin is None
+            else _normalize_presto_data_origin(self.data_origin, "data_origin")
+        )
+        norm_digest = (
+            None
+            if self.stat_receipt_digest is None
+            else _require_non_zero_hex(self.stat_receipt_digest, "stat_receipt_digest")
+        )
+        clean_reasons = tuple(_require_non_empty_str(item, "reason") for item in self.reasons)
+        if self.passed:
+            if not self.stat_validation_passed or len(clean_reasons) > 0:
+                raise MlopsTrackingError(
+                    "Inconsistência fail-closed: PrestoClaimAndStatReceipt aprovado exige "
+                    "stat_validation_passed=True e reasons vazio.",
+                    reason="inconsistent_passing_presto_claim_verdict",
+                )
+        elif len(clean_reasons) == 0:
+            raise MlopsTrackingError(
+                "Inconsistência fail-closed: PrestoClaimAndStatReceipt reprovado exige reasons não vazio.",
+                reason="inconsistent_failing_presto_claim_verdict",
+            )
+        return {
+            "claimed_scope": norm_scope,
+            "data_origin": norm_origin,
+            "dataset_kind": norm_dataset,
+            "passed": self.passed,
+            "reasons": list(clean_reasons),
+            "schema_version": self.schema_version,
+            "stat_receipt_digest": norm_digest,
+            "stat_validation_passed": self.stat_validation_passed,
+        }
+
+    def compute_verdict_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do veredito."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    def verify_fail_closed(self) -> PrestoClaimAndStatReceipt:
+        """Valida estruturalmente o veredito em modo fail-closed e retorna a própria instância."""
+        self.to_canonical_dict()
+        return self
+
+
+def evaluate_presto_claim_boundary(
+    *,
+    model_or_report_id: str,
+    dataset_kind: str | None,
+    claimed_scope: str | None,
+    data_origin: str | None = None,
+    stat_validation_passed: bool = True,
+    stat_receipt_digest: str | None = None,
+    stat_failure_reasons: tuple[str, ...] = (),
+) -> PrestoClaimAndStatReceipt:
+    """Avalia a trava epistêmica anti-overclaim PRESTO (100% stdlib-only, fail-closed).
+
+    Reutiliza `reality_compiler.presto_telemetry_contract.enforce_presto_claim_boundary`
+    quando disponível; caso contrário aplica o contrato fail-closed equivalente em stdlib pura.
+    """
+    report_id = _require_non_empty_str(model_or_report_id, "model_or_report_id")
+    norm_dataset = (
+        None
+        if dataset_kind is None
+        else _normalize_presto_dataset_kind(dataset_kind, "presto_dataset_kind")
+    )
+    norm_scope = (
+        None
+        if claimed_scope is None
+        else _normalize_presto_claimed_scope(claimed_scope, "presto_claimed_scope")
+    )
+    norm_origin = (
+        None if data_origin is None else _normalize_presto_data_origin(data_origin, "data_origin")
+    )
+    norm_digest = (
+        None
+        if stat_receipt_digest is None
+        else _require_non_zero_hex(stat_receipt_digest, "presto_stat_validation_receipt_digest")
+    )
+
+    reasons: list[str] = []
+    resolved_origin = norm_origin
+    if resolved_origin is None and norm_dataset is not None:
+        resolved_origin = PRESTO_DATASET_DEFAULT_ORIGINS[norm_dataset]
+
+    if norm_scope is not None:
+        if norm_dataset is None:
+            if norm_scope == PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE:
+                reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+        else:
+            contract_mod = _try_import_presto_telemetry_contract()
+            if contract_mod is not None:
+                try:
+                    enum_dataset = contract_mod.ProxyDatasetKind(norm_dataset)
+                    enum_scope = contract_mod.ClaimScope(norm_scope)
+                    enum_origin = None
+                    if norm_origin is not None:
+                        ir_mod = importlib.import_module("reality_compiler.ir_contracts")
+                        enum_origin = ir_mod.DataOrigin(norm_origin)
+                    assessment = contract_mod.enforce_presto_claim_boundary(
+                        model_or_report_id=report_id,
+                        dataset_kind=enum_dataset,
+                        claimed_scope=enum_scope,
+                        data_origin=enum_origin,
+                    )
+                    resolved_origin = assessment.data_origin.value
+                except contract_mod.PrestoClaimBoundaryError:
+                    reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+            else:
+                if norm_dataset == "synthetic_gaussian_copula" and resolved_origin not in {
+                    "SYNTHETIC",
+                    "SIMULATION",
+                }:
+                    reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+                elif norm_dataset in PRESTO_REAL_PROXY_DATASETS and resolved_origin in {
+                    "SENSOR",
+                    "EXPERIMENT",
+                }:
+                    reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+                elif (
+                    norm_dataset == "synthetic_gaussian_copula"
+                    and norm_scope == "CI_OBSERVATIONAL_TELEMETRY"
+                ):
+                    reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+                elif norm_scope == PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE and (
+                    norm_dataset in PRESTO_NON_PRODUCTION_CAUSAL_DATASETS
+                    or resolved_origin not in {"SENSOR", "EXPERIMENT"}
+                ):
+                    reasons.append(PRESTO_REASON_EPISTEMIC_OVERCLAIM)
+
+    if not stat_validation_passed:
+        if stat_failure_reasons:
+            for item in stat_failure_reasons:
+                clean_item = _require_non_empty_str(item, "stat_failure_reason")
+                if clean_item not in reasons:
+                    reasons.append(clean_item)
+        if PRESTO_REASON_STAT_VALIDATION_FAILED not in reasons:
+            reasons.append(PRESTO_REASON_STAT_VALIDATION_FAILED)
+
+    passed = len(reasons) == 0 and stat_validation_passed
+    return PrestoClaimAndStatReceipt(
+        passed=passed,
+        dataset_kind=norm_dataset,
+        claimed_scope=norm_scope,
+        data_origin=resolved_origin,
+        stat_validation_passed=stat_validation_passed,
+        stat_receipt_digest=norm_digest,
+        reasons=tuple(reasons),
+    ).verify_fail_closed()
 
 
 @dataclass(frozen=True)
@@ -432,11 +706,12 @@ class DriftEnvelope:
     min_conformal_coverage_under_shift: float | None = None
     require_algorithm_card_digest: bool = False
     require_presto_leakage_audit: bool = False
+    require_presto_claim_boundary: bool = False
     sdlc_predictive_model: bool = False
     max_presto_recoverable_r2: float | None = None
     required_circular_ablation_features: tuple[str, ...] = ()
-    presto_dataset_kind: str | ProxyDatasetKind | None = None
-    presto_claimed_scope: str | ClaimScope | None = None
+    presto_dataset_kind: str | None = None
+    presto_claimed_scope: str | None = None
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -542,6 +817,12 @@ class DriftEnvelope:
                 f"recebido {self.require_presto_leakage_audit!r}.",
                 reason="invalid_require_presto_leakage_audit",
             )
+        if not isinstance(self.require_presto_claim_boundary, bool):
+            raise MlopsTrackingError(
+                "Campo 'require_presto_claim_boundary' deve ser booleano; "
+                f"recebido {self.require_presto_claim_boundary!r}.",
+                reason="invalid_require_presto_claim_boundary",
+            )
         if not isinstance(self.sdlc_predictive_model, bool):
             raise MlopsTrackingError(
                 "Campo 'sdlc_predictive_model' deve ser booleano; "
@@ -574,8 +855,16 @@ class DriftEnvelope:
                 for feat in self.required_circular_ablation_features
             }
         )
-        presto_dataset_kind = _normalize_presto_dataset_kind(self.presto_dataset_kind)
-        presto_claimed_scope = _normalize_presto_claimed_scope(self.presto_claimed_scope)
+        presto_dataset_kind = (
+            None
+            if self.presto_dataset_kind is None
+            else _normalize_presto_dataset_kind(self.presto_dataset_kind, "presto_dataset_kind")
+        )
+        presto_claimed_scope = (
+            None
+            if self.presto_claimed_scope is None
+            else _normalize_presto_claimed_scope(self.presto_claimed_scope, "presto_claimed_scope")
+        )
         canonical: dict[str, Any] = {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
@@ -590,13 +879,18 @@ class DriftEnvelope:
             "require_algorithm_card_digest": self.require_algorithm_card_digest,
             "schema_version": self.schema_version,
         }
+        effective_require_claim_boundary = (
+            self.require_presto_claim_boundary or self.sdlc_predictive_model
+        )
         if (
             self.require_presto_leakage_audit
+            or self.require_presto_claim_boundary
             or self.sdlc_predictive_model
             or max_presto_r2 is not None
             or normalized_circular_features
         ):
             canonical["max_presto_recoverable_r2"] = max_presto_r2
+            canonical["require_presto_claim_boundary"] = effective_require_claim_boundary
             canonical["require_presto_leakage_audit"] = self.require_presto_leakage_audit
             canonical["required_circular_ablation_features"] = normalized_circular_features
             canonical["sdlc_predictive_model"] = self.sdlc_predictive_model
@@ -630,8 +924,9 @@ class EvalRunRecord:
     algorithm_card_digest: str | None = None
     calibration_shift_evidence_digest: str | None = None
     presto_audit_receipt_digest: str | None = None
-    presto_dataset_kind: str | ProxyDatasetKind | None = None
-    presto_claimed_scope: str | ClaimScope | None = None
+    presto_dataset_kind: str | None = None
+    presto_claimed_scope: str | None = None
+    presto_stat_validation_receipt_digest: str | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -654,8 +949,9 @@ class EvalRunRecord:
         algorithm_card_digest: str | None = None,
         calibration_shift_evidence_digest: str | None = None,
         presto_audit_receipt_digest: str | None = None,
-        presto_dataset_kind: str | ProxyDatasetKind | None = None,
-        presto_claimed_scope: str | ClaimScope | None = None,
+        presto_dataset_kind: str | None = None,
+        presto_claimed_scope: str | None = None,
+        presto_stat_validation_receipt_digest: str | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -748,6 +1044,7 @@ class EvalRunRecord:
             presto_audit_receipt_digest=presto_audit_receipt_digest,
             presto_dataset_kind=presto_dataset_kind,
             presto_claimed_scope=presto_claimed_scope,
+            presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -804,8 +1101,30 @@ class EvalRunRecord:
                 "presto_audit_receipt_digest",
             )
         )
-        presto_dataset_kind = _normalize_presto_dataset_kind(self.presto_dataset_kind)
-        presto_claimed_scope = _normalize_presto_claimed_scope(self.presto_claimed_scope)
+        presto_dataset_kind = (
+            None
+            if self.presto_dataset_kind is None
+            else _normalize_presto_dataset_kind(
+                self.presto_dataset_kind,
+                "presto_dataset_kind",
+            )
+        )
+        presto_claimed_scope = (
+            None
+            if self.presto_claimed_scope is None
+            else _normalize_presto_claimed_scope(
+                self.presto_claimed_scope,
+                "presto_claimed_scope",
+            )
+        )
+        presto_stat_validation_receipt_digest = (
+            None
+            if self.presto_stat_validation_receipt_digest is None
+            else _require_non_zero_hex(
+                self.presto_stat_validation_receipt_digest,
+                "presto_stat_validation_receipt_digest",
+            )
+        )
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
         canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
@@ -835,6 +1154,10 @@ class EvalRunRecord:
             canonical["presto_dataset_kind"] = presto_dataset_kind
         if presto_claimed_scope is not None:
             canonical["presto_claimed_scope"] = presto_claimed_scope
+        if presto_stat_validation_receipt_digest is not None:
+            canonical["presto_stat_validation_receipt_digest"] = (
+                presto_stat_validation_receipt_digest
+            )
         return canonical
 
     def compute_record_digest(self) -> str:
@@ -948,6 +1271,7 @@ class ExperimentTracker(Protocol):
         *,
         checked_at: int | None = None,
         presto_verdict: PrestoLeakageVerdict | None = None,
+        presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência contra `DriftEnvelope` em modo fail-closed."""
         ...
@@ -998,6 +1322,7 @@ def evaluate_drift_envelope(
     *,
     checked_at: int | None = None,
     presto_verdict: PrestoLeakageVerdict | None = None,
+    presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
 ) -> DriftCheckVerdict:
     """Avalia um `EvalRunRecord` contra `DriftEnvelope` em modo estritamente fail-closed."""
     if not isinstance(record, EvalRunRecord):
@@ -1021,8 +1346,8 @@ def evaluate_drift_envelope(
     metrics: dict[str, float] = canonical_record["metrics"]
     reasons: list[str] = []
     has_missing = False
-    has_presto_overclaim = False
     has_presto_violation = False
+    has_presto_claim_violation = False
     has_drift_violation = False
     has_latency_violation = False
 
@@ -1194,17 +1519,23 @@ def evaluate_drift_envelope(
                     reasons.append("presto_recoverable_r2_exceeds_envelope")
                 has_presto_violation = True
 
+    claim_boundary_required = bool(
+        canonical_envelope.get("require_presto_claim_boundary")
+        or canonical_envelope.get("sdlc_predictive_model")
+    )
     record_dataset_kind = canonical_record.get("presto_dataset_kind")
     record_claimed_scope = canonical_record.get("presto_claimed_scope")
     envelope_dataset_kind = canonical_envelope.get("presto_dataset_kind")
     envelope_claimed_scope = canonical_envelope.get("presto_claimed_scope")
+    record_stat_digest = canonical_record.get("presto_stat_validation_receipt_digest")
 
     if (
         record_dataset_kind is not None
         and envelope_dataset_kind is not None
         and record_dataset_kind != envelope_dataset_kind
     ):
-        reasons.append("presto_dataset_kind_mismatch")
+        if "presto_dataset_kind_mismatch" not in reasons:
+            reasons.append("presto_dataset_kind_mismatch")
         has_missing = True
 
     if (
@@ -1212,8 +1543,50 @@ def evaluate_drift_envelope(
         and envelope_claimed_scope is not None
         and record_claimed_scope != envelope_claimed_scope
     ):
-        reasons.append("presto_claimed_scope_mismatch")
+        if "presto_claimed_scope_mismatch" not in reasons:
+            reasons.append("presto_claimed_scope_mismatch")
         has_missing = True
+
+    if presto_claim_verdict is not None:
+        if not isinstance(presto_claim_verdict, PrestoClaimAndStatVerdict):
+            raise MlopsTrackingError(
+                "presto_claim_verdict deve implementar o protocolo PrestoClaimAndStatVerdict.",
+                reason="invalid_presto_claim_verdict",
+            )
+        presto_claim_verdict.verify_fail_closed()
+        if (
+            record_stat_digest is not None
+            and presto_claim_verdict.stat_receipt_digest is not None
+            and record_stat_digest != presto_claim_verdict.stat_receipt_digest
+        ):
+            if PRESTO_REASON_STAT_RECEIPT_MISMATCH not in reasons:
+                reasons.append(PRESTO_REASON_STAT_RECEIPT_MISMATCH)
+            has_presto_claim_violation = True
+        if (
+            record_dataset_kind is not None
+            and presto_claim_verdict.dataset_kind is not None
+            and record_dataset_kind != presto_claim_verdict.dataset_kind
+        ):
+            if "presto_dataset_kind_mismatch" not in reasons:
+                reasons.append("presto_dataset_kind_mismatch")
+            has_presto_claim_violation = True
+        if (
+            record_claimed_scope is not None
+            and presto_claim_verdict.claimed_scope is not None
+            and record_claimed_scope != presto_claim_verdict.claimed_scope
+        ):
+            if "presto_claimed_scope_mismatch" not in reasons:
+                reasons.append("presto_claimed_scope_mismatch")
+            has_presto_claim_violation = True
+        if not presto_claim_verdict.passed:
+            has_presto_claim_violation = True
+            for claim_reason in presto_claim_verdict.reasons:
+                if claim_reason not in reasons:
+                    reasons.append(claim_reason)
+        if not presto_claim_verdict.stat_validation_passed:
+            has_presto_claim_violation = True
+            if PRESTO_REASON_STAT_VALIDATION_FAILED not in reasons:
+                reasons.append(PRESTO_REASON_STAT_VALIDATION_FAILED)
 
     effective_dataset_kinds = tuple(
         dict.fromkeys(
@@ -1227,28 +1600,51 @@ def evaluate_drift_envelope(
     )
 
     if effective_dataset_kinds and not effective_claimed_scopes:
-        reasons.append("missing_presto_claimed_scope")
+        if "missing_presto_claimed_scope" not in reasons:
+            reasons.append("missing_presto_claimed_scope")
         has_missing = True
     elif effective_claimed_scopes and not effective_dataset_kinds:
-        reasons.append("missing_presto_dataset_kind")
+        if "missing_presto_dataset_kind" not in reasons:
+            reasons.append("missing_presto_dataset_kind")
         has_missing = True
-        if ClaimScope.PRODUCTION_UPTIME_CAUSAL.value in effective_claimed_scopes:
-            if PRESTO_EPISTEMIC_OVERCLAIM_REASON not in reasons:
-                reasons.append(PRESTO_EPISTEMIC_OVERCLAIM_REASON)
-            has_presto_overclaim = True
+        for scope_val in effective_claimed_scopes:
+            claim_assessment = evaluate_presto_claim_boundary(
+                model_or_report_id=canonical_record["run_id"],
+                dataset_kind=None,
+                claimed_scope=scope_val,
+            )
+            if not claim_assessment.passed:
+                has_presto_claim_violation = True
+                for claim_reason in claim_assessment.reasons:
+                    if claim_reason not in reasons:
+                        reasons.append(claim_reason)
     elif effective_dataset_kinds and effective_claimed_scopes:
         for ds_kind_val in effective_dataset_kinds:
             for scope_val in effective_claimed_scopes:
-                try:
-                    enforce_presto_claim_boundary(
-                        model_or_report_id=canonical_record["run_id"],
-                        dataset_kind=ProxyDatasetKind(ds_kind_val),
-                        claimed_scope=ClaimScope(scope_val),
-                    )
-                except PrestoClaimBoundaryError:
-                    if PRESTO_EPISTEMIC_OVERCLAIM_REASON not in reasons:
-                        reasons.append(PRESTO_EPISTEMIC_OVERCLAIM_REASON)
-                    has_presto_overclaim = True
+                claim_assessment = evaluate_presto_claim_boundary(
+                    model_or_report_id=canonical_record["run_id"],
+                    dataset_kind=ds_kind_val,
+                    claimed_scope=scope_val,
+                )
+                if not claim_assessment.passed:
+                    has_presto_claim_violation = True
+                    for claim_reason in claim_assessment.reasons:
+                        if claim_reason not in reasons:
+                            reasons.append(claim_reason)
+
+    if claim_boundary_required:
+        if record_stat_digest is None:
+            if PRESTO_REASON_MISSING_STAT_RECEIPT not in reasons:
+                reasons.append(PRESTO_REASON_MISSING_STAT_RECEIPT)
+            has_missing = True
+        else:
+            artifact_stat_digest = canonical_record["artifact_digests"].get(
+                "presto_stat_validation_receipt_sha256"
+            )
+            if artifact_stat_digest is not None and artifact_stat_digest != record_stat_digest:
+                if PRESTO_REASON_STAT_RECEIPT_MISMATCH not in reasons:
+                    reasons.append(PRESTO_REASON_STAT_RECEIPT_MISMATCH)
+                has_presto_claim_violation = True
 
     derived_state = _derive_epistemic_state(
         canonical_record,
@@ -1272,11 +1668,11 @@ def evaluate_drift_envelope(
     if not reasons:
         status = DriftVerdictStatus.PASS
         passed = True
-    elif has_presto_overclaim:
-        status = DriftVerdictStatus.REJECTED_PRESTO_EPISTEMIC_OVERCLAIM
-        passed = False
     elif has_presto_violation:
         status = DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
+        passed = False
+    elif has_presto_claim_violation:
+        status = DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
         passed = False
     elif has_missing:
         status = DriftVerdictStatus.REJECTED_INVALID_RECORD
@@ -1417,6 +1813,13 @@ class MlflowOrLocalTracker:
         if canonical_record.get("presto_claimed_scope") is not None:
             mlflow_params["presto_claimed_scope"] = canonical_record["presto_claimed_scope"]
             mlflow_tags["arkhe.presto_claimed_scope"] = canonical_record["presto_claimed_scope"]
+        if canonical_record.get("presto_stat_validation_receipt_digest") is not None:
+            mlflow_params["presto_stat_validation_receipt_digest"] = canonical_record[
+                "presto_stat_validation_receipt_digest"
+            ]
+            mlflow_tags["arkhe.presto_stat_validation_receipt_digest"] = canonical_record[
+                "presto_stat_validation_receipt_digest"
+            ]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -1455,6 +1858,7 @@ class MlflowOrLocalTracker:
         *,
         checked_at: int | None = None,
         presto_verdict: PrestoLeakageVerdict | None = None,
+        presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência fail-closed e persiste o veredito no ledger local."""
         verdict = evaluate_drift_envelope(
@@ -1462,6 +1866,7 @@ class MlflowOrLocalTracker:
             envelope,
             checked_at=checked_at,
             presto_verdict=presto_verdict,
+            presto_claim_verdict=presto_claim_verdict,
         )
         canonical_verdict = verdict.to_canonical_dict()
         verdict_digest = sha256_jcs_canonical(canonical_verdict)
@@ -1531,6 +1936,9 @@ class MlflowOrLocalTracker:
                 presto_audit_receipt_digest=payload.get("presto_audit_receipt_digest"),
                 presto_dataset_kind=payload.get("presto_dataset_kind"),
                 presto_claimed_scope=payload.get("presto_claimed_scope"),
+                presto_stat_validation_receipt_digest=payload.get(
+                    "presto_stat_validation_receipt_digest"
+                ),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
                 recorded_at=payload["recorded_at"],
@@ -2100,9 +2508,20 @@ __all__ = [
     "MLOPS_LEDGER_FILENAME",
     "MLOPS_TRACKING_INVARIANT",
     "MLOPS_TRACKING_SCHEMA_VERSION",
+    "PRESTO_ALLOWED_CLAIM_SCOPES",
+    "PRESTO_ALLOWED_DATA_ORIGINS",
+    "PRESTO_ALLOWED_DATASET_KINDS",
+    "PRESTO_CLAIM_STAT_VERDICT_SCHEMA_VERSION",
+    "PRESTO_DATASET_DEFAULT_ORIGINS",
     "PRESTO_EPISTEMIC_OVERCLAIM_REASON",
+    "PRESTO_NON_PRODUCTION_CAUSAL_DATASETS",
+    "PRESTO_PRODUCTION_UPTIME_CAUSAL_SCOPE",
+    "PRESTO_REAL_PROXY_DATASETS",
+    "PRESTO_REASON_EPISTEMIC_OVERCLAIM",
+    "PRESTO_REASON_MISSING_STAT_RECEIPT",
+    "PRESTO_REASON_STAT_RECEIPT_MISMATCH",
+    "PRESTO_REASON_STAT_VALIDATION_FAILED",
     "REQUIRED_MLFLOW_TAG_KEYS",
-    "ClaimScope",
     "DriftCheckVerdict",
     "DriftEnvelope",
     "DriftVerdictStatus",
@@ -2116,9 +2535,11 @@ __all__ = [
     "MlflowTrackingError",
     "MlopsConfigError",
     "MlopsTrackingError",
-    "ProxyDatasetKind",
+    "PrestoClaimAndStatReceipt",
+    "PrestoClaimAndStatVerdict",
     "build_tracking_client_for_repo",
     "compute_dvc_manifest_sha256",
     "evaluate_drift_envelope",
+    "evaluate_presto_claim_boundary",
     "load_dvc_remote_config",
 ]

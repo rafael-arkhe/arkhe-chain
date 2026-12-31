@@ -51,6 +51,15 @@ from reality_compiler.ir_contracts import (
 EMW_THZ_PCM_AIST_PROFILE_ID = "emw_thz_pcm_aist"
 EMW_THZ_PCM_AIST_SCHEMA_VERSION = "0.1.0"
 REMON_2026_DOI = "10.1016/j.optlastec.2026.117560"
+PCM_AIST_STOICHIOMETRY = "Ag5In5Sb60Te30"
+ALLOWED_MF2_DIELECTRIC_SPACERS: frozenset[str] = frozenset(
+    {
+        "MgF2",
+        "CaF2",
+        "SrF2",
+        "BaF2",
+    }
+)
 
 TARGET_EXTENSION: RealityExtension = RealityExtension.PHYSICAL
 PHYSICAL_MEASUREMENT_SYMBOL_TYPE = "PhysicalMeasurement"
@@ -96,10 +105,19 @@ class EmwOperatingMode(str, Enum):
 
 
 class PcmAistPhaseState(str, Enum):
-    """Estado de fase cristalográfica do PCM AIST (Ag3In4Sb76Te17)."""
+    """Estado de fase cristalográfica do PCM AIST (Ag5In5Sb60Te30)."""
 
     AMORPHOUS = "amorphous"
     CRYSTALLINE = "crystalline"
+
+
+class Mf2DielectricSpacer(str, Enum):
+    """Espaçador dielétrico físico fechado da família MF2 (MgF2, CaF2, SrF2, BaF2)."""
+
+    MGF2 = "MgF2"
+    CAF2 = "CaF2"
+    SRF2 = "SrF2"
+    BAF2 = "BaF2"
 
 
 class EmwAcquisitionBackend(str, Enum):
@@ -339,6 +357,8 @@ class EmwThzPcmAistArtifact:
     envelope: SpectralEnvelope
     source_id: str
     profile_id: str = EMW_THZ_PCM_AIST_PROFILE_ID
+    pcm_stoichiometry: str = PCM_AIST_STOICHIOMETRY
+    dielectric_material: Mf2DielectricSpacer = Mf2DielectricSpacer.MGF2
     observed_at_utc: str | None = None
     calibration: CalibrationMetadata | None = None
     reference_doi: str = REMON_2026_DOI
@@ -351,6 +371,17 @@ class EmwThzPcmAistArtifact:
             raise ValueError("source_id não pode ser vazio.")
         if not isinstance(self.profile_id, str) or not self.profile_id.strip():
             raise ValueError("profile_id não pode ser vazio.")
+        if self.pcm_stoichiometry != PCM_AIST_STOICHIOMETRY:
+            raise ValueError(
+                f"pcm_stoichiometry inválido: esperado {PCM_AIST_STOICHIOMETRY!r}, "
+                f"recebido {self.pcm_stoichiometry!r}."
+            )
+        if not isinstance(self.dielectric_material, Mf2DielectricSpacer):
+            raise ValueError(
+                "dielectric_material inválido: literal genérico 'MF2' proibido; "
+                f"esperado membro de Mf2DielectricSpacer {sorted(ALLOWED_MF2_DIELECTRIC_SPACERS)!r}, "
+                f"recebido {self.dielectric_material!r}."
+            )
         if not isinstance(self.mode, EmwOperatingMode):
             raise ValueError(f"mode inválido: {self.mode!r}.")
         if not isinstance(self.pcm_phase, PcmAistPhaseState):
@@ -566,6 +597,23 @@ class EmwThzPcmAistValidator:
             )
 
         parsed_meta = artifact.parsed_metadata()
+        meta_stoich = parsed_meta.get("pcm_stoichiometry")
+        if meta_stoich is not None and meta_stoich != PCM_AIST_STOICHIOMETRY:
+            raise OntologyValidationError(
+                f"pcm_stoichiometry inválido em metadata_jcs do artefato {artifact.artifact_id!r}: "
+                f"esperado {PCM_AIST_STOICHIOMETRY!r}, recebido {meta_stoich!r}."
+            )
+        meta_dielectric = parsed_meta.get("dielectric_material")
+        if meta_dielectric is not None and (
+            not isinstance(meta_dielectric, str)
+            or meta_dielectric not in ALLOWED_MF2_DIELECTRIC_SPACERS
+            or meta_dielectric != artifact.dielectric_material.value
+        ):
+            raise OntologyValidationError(
+                f"dielectric_material inválido em metadata_jcs do artefato {artifact.artifact_id!r}: "
+                f"literal genérico 'MF2' proibido; esperado {artifact.dielectric_material.value!r} "
+                f"em {sorted(ALLOWED_MF2_DIELECTRIC_SPACERS)!r}, recebido {meta_dielectric!r}."
+            )
         if (
             artifact.origin in ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS
             or artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
@@ -629,6 +677,8 @@ class EmwThzPcmAistValidator:
                 "artifact_id": artifact.artifact_id,
                 "mode": artifact.mode.value,
                 "pcm_phase": artifact.pcm_phase.value,
+                "pcm_stoichiometry": artifact.pcm_stoichiometry,
+                "dielectric_material": artifact.dielectric_material.value,
                 "backend": artifact.backend.value,
                 "freq_min_thz": env.freq_min_thz,
                 "freq_max_thz": env.freq_max_thz,
@@ -869,6 +919,7 @@ class EmwThzPcmAistValidator:
 
 __all__ = [
     "ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS",
+    "ALLOWED_MF2_DIELECTRIC_SPACERS",
     "BACKEND_ALLOWED_ORIGINS",
     "DIMENSIONLESS",
     "DIM_FREQUENCY",
@@ -877,6 +928,7 @@ __all__ = [
     "FORBIDDEN_EXPERIMENTAL_EVIDENCE_ORIGINS",
     "FORBIDDEN_PROMOTION_SOURCES",
     "NUMERICAL_ENVELOPE_ORIGINS",
+    "PCM_AIST_STOICHIOMETRY",
     "PHYSICAL_MEASUREMENT_MAPPING_RULES",
     "PHYSICAL_MEASUREMENT_SYMBOL_TYPE",
     "PROTECTED_EMPIRICAL_CATEGORIES",
@@ -893,6 +945,7 @@ __all__ = [
     "EmwThzPcmAistValidator",
     "EmwThzPcmAistValidatorProtocol",
     "EnvelopeComparisonResult",
+    "Mf2DielectricSpacer",
     "PcmAistPhaseState",
     "PhysicalMeasurementMappingRule",
     "SpectralEnvelope",
