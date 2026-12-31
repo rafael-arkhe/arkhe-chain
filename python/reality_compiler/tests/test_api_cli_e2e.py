@@ -6,11 +6,14 @@ sem mocks de rede) e o CLI executável (main e python -m reality_compiler.servic
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import hashlib
 import importlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -31,6 +34,7 @@ if _PYTHON_ROOT not in sys.path:
 from reality_compiler.service_cli import (  # noqa: E402
     API_PREFIX,
     CONTRACT_VERSION,
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
     EXIT_EPISTEMIC_OR_GATE_REJECTED,
     EXIT_OK,
     GATE_EVIDENCE_SCHEMA_VERSION,
@@ -140,8 +144,15 @@ class _ReadyStubBackend(Wave1DynamicBackend):
 @contextmanager
 def _running_http_server(
     service: RealityCompilerService | None = None,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
 ) -> Iterator[RealityCompilerHTTPServer]:
-    server = RealityCompilerHTTPServer(("127.0.0.1", 0), service=service, quiet=True)
+    server = RealityCompilerHTTPServer(
+        ("127.0.0.1", 0),
+        service=service,
+        quiet=True,
+        max_body_bytes=max_body_bytes,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -893,6 +904,7 @@ def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None
         assert f"{API_PREFIX}/compile" in paths
         assert f"{API_PREFIX}/evaluate" in paths
         assert f"{API_PREFIX}/lab/rc-lab-001" in paths
+        assert f"{API_PREFIX}/lab/rc-lab-002" in paths
 
 
 def test_canonical_criteria_ids_match_spec() -> None:
@@ -1540,3 +1552,223 @@ def test_ast_guard_no_direct_json_loads_outside_canonical_ids() -> None:
         "Chamadas diretas a json.loads/json.load fora de canonical_ids.py detectadas: "
         + ", ".join(violations)
     )
+
+
+def _raw_http_request(host: str, port: int, raw_request: bytes) -> tuple[int, dict[str, Any]]:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    response_bytes = b"".join(chunks)
+    header_blob, _, body_blob = response_bytes.partition(b"\r\n\r\n")
+    status_line = header_blob.split(b"\r\n", 1)[0].decode("ascii")
+    status_code = int(status_line.split(" ", 2)[1])
+    return status_code, json.loads(body_blob.decode("utf-8"))
+
+
+def test_http_rejects_negative_content_length_and_oversized_payload() -> None:
+    """HTTP rejeita Content-Length negativo (400) e payload acima do limite (413) fail-closed."""
+    assert DEFAULT_MAX_REQUEST_BODY_BYTES == 1_048_576
+
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    # 1. Validação fail-closed de max_body_bytes inválido
+    with pytest.raises(ValueError, match="inteiro positivo"):
+        RealityCompilerHTTPServer(("127.0.0.1", 0), service=service, max_body_bytes=0)
+    with pytest.raises(ValueError, match="inteiro positivo"):
+        RealityCompilerHTTPServer(("127.0.0.1", 0), service=service, max_body_bytes=-1)
+
+    with _running_http_server(service, max_body_bytes=256) as server:
+        host, port = server.server_address[:2]
+
+        # 2. TCP real com Content-Length negativo -> 400 INVALID_PAYLOAD
+        neg_request = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: -5\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        status_neg, body_neg = _raw_http_request(host, port, neg_request)
+        assert status_neg == 400
+        assert body_neg["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 3. TCP real com Content-Length > max_body_bytes sem enviar corpo -> 413 antes de rfile.read
+        oversized_header_request = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 512\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        status_hdr_413, body_hdr_413 = _raw_http_request(host, port, oversized_header_request)
+        assert status_hdr_413 == 413
+        assert body_hdr_413["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_hdr_413["error"]["details"]["content_length"] == 512
+        assert body_hdr_413["error"]["details"]["max_body_bytes"] == 256
+
+        # 4. Payload JSON real acima de 256 bytes -> 413 PAYLOAD_TOO_LARGE
+        oversized_payload = {
+            "source_id": "sensor-oversized",
+            "epistemic_category": "OBSERVATION",
+            "is_synthetic": False,
+            "payload": {"padding": "x" * 400},
+        }
+        status_413, body_413 = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            oversized_payload,
+        )
+        assert status_413 == 413
+        assert body_413["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_413["error"]["details"]["max_body_bytes"] == 256
+
+        # 5. Controle positivo: payload válido dentro do limite -> 200
+        status_ok, body_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/lab/rc-lab-001",
+            {"seed": 42},
+        )
+        assert status_ok == 200
+        assert body_ok["lab_id"] == "RC-LAB-001"
+
+
+def _extract_service_handle_routes() -> set[tuple[str, str]]:
+    """Extrai o conjunto canônico de (method, path) declarado em RealityCompilerService.handle()."""
+    service_cli_path = Path(__file__).resolve().parents[1] / "service_cli.py"
+    tree = ast.parse(service_cli_path.read_text(encoding="utf-8"), filename=str(service_cli_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "RealityCompilerService":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "handle":
+                    for stmt in item.body:
+                        if (
+                            isinstance(stmt, ast.AnnAssign)
+                            and isinstance(stmt.target, ast.Name)
+                            and stmt.target.id == "routes"
+                            and isinstance(stmt.value, ast.Dict)
+                        ):
+                            extracted: set[tuple[str, str]] = set()
+                            for k_node, v_node in zip(
+                                stmt.value.keys, stmt.value.values, strict=True
+                            ):
+                                assert k_node is not None
+                                if isinstance(k_node, ast.JoinedStr):
+                                    parts: list[str] = []
+                                    for part in k_node.values:
+                                        if isinstance(part, ast.Constant) and isinstance(
+                                            part.value, str
+                                        ):
+                                            parts.append(part.value)
+                                        elif (
+                                            isinstance(part, ast.FormattedValue)
+                                            and isinstance(part.value, ast.Name)
+                                            and part.value.id == "API_PREFIX"
+                                        ):
+                                            parts.append(API_PREFIX)
+                                    path_str = "".join(parts)
+                                else:
+                                    assert isinstance(k_node, ast.Constant) and isinstance(
+                                        k_node.value, str
+                                    )
+                                    path_str = k_node.value
+                                assert isinstance(v_node, ast.Set)
+                                for m_node in v_node.elts:
+                                    assert isinstance(m_node, ast.Constant) and isinstance(
+                                        m_node.value, str
+                                    )
+                                    extracted.add((m_node.value.upper(), path_str))
+                            return extracted
+    raise AssertionError("Tabela `routes` não encontrada em RealityCompilerService.handle()")
+
+
+def test_fastapi_adapter_route_parity_with_service_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante paridade 1:1 de rotas entre build_fastapi_app e RealityCompilerService.handle() e limite 413."""
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    class _StubRequest:
+        def __init__(self, raw: bytes, headers: Mapping[str, str] | None = None) -> None:
+            self._raw = raw
+            self.headers = dict(headers) if headers is not None else {}
+
+        async def body(self) -> bytes:
+            return self._raw
+
+    class _StubJSONResponse:
+        def __init__(self, *, status_code: int, content: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self.content = content
+
+    class _StubFastAPI:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.handlers: dict[tuple[str, str], Any] = {}
+
+        def get(self, path: str) -> Any:
+            def _decorator(fn: Any) -> Any:
+                self.handlers[("GET", path)] = fn
+                return fn
+
+            return _decorator
+
+        def post(self, path: str) -> Any:
+            def _decorator(fn: Any) -> Any:
+                self.handlers[("POST", path)] = fn
+                return fn
+
+            return _decorator
+
+    stub_fastapi_mod = types.SimpleNamespace(FastAPI=_StubFastAPI, Request=_StubRequest)
+    stub_responses_mod = types.SimpleNamespace(JSONResponse=_StubJSONResponse)
+
+    real_import_module = importlib.import_module
+
+    def _stub_import_module(name: str, package: str | None = None) -> Any:
+        if name == "fastapi":
+            return stub_fastapi_mod
+        if name == "fastapi.responses":
+            return stub_responses_mod
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _stub_import_module)
+
+    app = build_fastapi_app(service, max_body_bytes=256)
+    expected_routes = _extract_service_handle_routes()
+    registered_routes = set(app.handlers.keys())
+
+    assert registered_routes == expected_routes, (
+        f"Drift de rotas entre build_fastapi_app e RealityCompilerService.handle(): "
+        f"faltando={sorted(expected_routes - registered_routes)}, "
+        f"extras={sorted(registered_routes - expected_routes)}"
+    )
+    assert ("POST", f"{API_PREFIX}/lab/rc-lab-002") in registered_routes
+
+    # Corpo acima de max_body_bytes (mesmo com JSON inválido) -> 413 PAYLOAD_TOO_LARGE antes do decode JSON
+    lab_002_handler = app.handlers[("POST", f"{API_PREFIX}/lab/rc-lab-002")]
+    resp_413 = asyncio.run(lab_002_handler(_StubRequest(b"{" + b"x" * 300)))
+    assert resp_413.status_code == 413
+    assert resp_413.content["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert resp_413.content["error"]["details"]["max_body_bytes"] == 256
+
+    # Content-Length negativo no cabeçalho -> 400 INVALID_PAYLOAD
+    resp_neg = asyncio.run(lab_002_handler(_StubRequest(b"{}", headers={"Content-Length": "-5"})))
+    assert resp_neg.status_code == 400
+    assert resp_neg.content["error"]["code"] == "INVALID_PAYLOAD"
+
+    # Delegação válida de /lab/rc-lab-002 para RealityCompilerService.handle()
+    resp_valid = asyncio.run(lab_002_handler(_StubRequest(b'{"seed": 7, "dimensions": 2}')))
+    assert resp_valid.status_code in {200, 503}
+    if resp_valid.status_code == 200:
+        assert resp_valid.content["lab_id"] == "RC-LAB-002"
+    else:
+        assert resp_valid.content["error"]["code"] == "SUBSYSTEM_UNAVAILABLE"
