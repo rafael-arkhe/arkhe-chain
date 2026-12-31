@@ -16,7 +16,10 @@ use crate::protocol::{
     DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
-use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
+use arkhe_safety_transport::{
+    bind_restricted_unix_listener, read_peer_credentials, UdsServerLimits,
+    DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use std::collections::BTreeMap;
@@ -663,7 +666,8 @@ impl WardenService for WardenEngine {
         );
         let state = {
             let mut store = self.lock_store()?;
-            let state = store.reset_with_authority(&actor, bound_role, &payload.reason, now)?;
+            let state =
+                store.reset_with_authority_and_order(&actor, bound_role, &validated, now)?;
             store.clear_halt_and_synthesized_pending_orders()?;
             state
         };
@@ -775,7 +779,12 @@ where
     Ok(Some(line))
 }
 
-async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
+async fn handle_connection(
+    mut stream: UnixStream,
+    engine: Arc<WardenEngine>,
+    max_line_bytes: usize,
+    idle_read_timeout: Duration,
+) {
     let creds = match read_peer_credentials(&stream) {
         Ok(c) => WardenPeerCredentials {
             uid: c.uid,
@@ -803,13 +812,7 @@ async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
     };
 
     let (reader, mut writer) = stream.split();
-    let response = match read_bounded_ipc_line(
-        reader,
-        MAX_WARDEN_IPC_LINE_BYTES,
-        DEFAULT_WARDEN_IPC_TIMEOUT,
-    )
-    .await
-    {
+    let response = match read_bounded_ipc_line(reader, max_line_bytes, idle_read_timeout).await {
         Ok(Some(line)) => engine.handle_line(creds, &line).await,
         Ok(None) => return,
         Err(err) => WardenEngine::error_response(Some(creds), err),
@@ -821,19 +824,27 @@ async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
     }
 }
 
-/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
-/// e varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) até o sinal `shutdown`.
-pub async fn serve_unix_socket_with_sweep_interval(
+/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`,
+/// varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) e limites explícitos
+/// `UdsServerLimits` (semáforo de concorrência e timeout de leitura ociosa) até o sinal `shutdown`.
+pub async fn serve_unix_socket_with_limits(
     socket_path: &Path,
     engine: Arc<WardenEngine>,
     mut shutdown: watch::Receiver<bool>,
     sweep_interval: Duration,
+    limits: UdsServerLimits,
 ) -> Result<(), WardenError> {
     if sweep_interval.is_zero() {
         return Err(WardenError::Protocol(
             "intervalo de varredura zumbi do arkhe-warden deve ser maior que zero".into(),
         ));
     }
+    let semaphore = limits
+        .connection_semaphore()
+        .map_err(|e| WardenError::Transport(e.to_string()))?;
+    let idle_read_timeout = limits.idle_read_timeout;
+    let max_line_bytes = limits.max_line_bytes;
+
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| WardenError::Transport(e.to_string()))?;
     let mut sweep_timer = tokio::time::interval(sweep_interval);
@@ -869,9 +880,18 @@ pub async fn serve_unix_socket_with_sweep_interval(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            tracing::warn!(
+                                max_concurrent_clients = limits.max_concurrent_clients,
+                                "limite máximo de conexões UDS simultâneas atingido no arkhe-warden; rejeitando peer fail-closed"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
-                            handle_connection(stream, eng).await;
+                            let _permit = permit;
+                            handle_connection(stream, eng, max_line_bytes, idle_read_timeout).await;
                         });
                     }
                     Err(err) => {
@@ -884,6 +904,22 @@ pub async fn serve_unix_socket_with_sweep_interval(
 
     let _ = std::fs::remove_file(socket_path);
     Ok(())
+}
+
+/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
+/// e varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) até o sinal `shutdown`.
+pub async fn serve_unix_socket_with_sweep_interval(
+    socket_path: &Path,
+    engine: Arc<WardenEngine>,
+    shutdown: watch::Receiver<bool>,
+    sweep_interval: Duration,
+) -> Result<(), WardenError> {
+    let limits = UdsServerLimits {
+        max_concurrent_clients: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+        idle_read_timeout: DEFAULT_WARDEN_IPC_TIMEOUT,
+        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
+    };
+    serve_unix_socket_with_limits(socket_path, engine, shutdown, sweep_interval, limits).await
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`

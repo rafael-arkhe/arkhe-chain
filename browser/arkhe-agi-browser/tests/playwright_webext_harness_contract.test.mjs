@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { EXTENSION_ONLY_LIMITS as TRUST_LAYER_EXTENSION_ONLY_LIMITS } from "../trust_layer.mjs";
 import {
@@ -1468,8 +1469,9 @@ test("INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br não afirma validação ant
 });
 
 test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/AB-AC17 executáveis e Firefox RDP documentado", () => {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
   const specPath = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
+    thisDir,
     "../../../specs/arkhe-agi-browser/ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
   );
   const specText = readFileSync(specPath, "utf8");
@@ -1478,7 +1480,8 @@ test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/
   assert.ok(section11Idx !== -1, "Seção 11 deve existir na especificação normativa");
   const section11 = specText.slice(section11Idx);
 
-  // §11 documenta a montagem temporária de extensão Firefox via RDP
+  // §11 documenta a montagem temporária de extensão Firefox via DevTools RDP e fallback fail-closed
+  assert.match(section11, /DevTools RDP/);
   assert.match(
     section11,
     /installTemporaryAddon/,
@@ -1489,6 +1492,8 @@ test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/
     /firefox_rdp_installTemporaryAddon/,
     "§11 deve documentar extension_evidence.load_method=firefox_rdp_installTemporaryAddon",
   );
+  assert.match(section11, /extension_loaded:\s*false/);
+  assert.match(section11, /extension_runtime_id:\s*null/);
 
   // Tabela §11.2 cobre integralmente ACCEPTANCE_CRITERIA_IDS (AB-AC01..AB-AC25)
   const tableRows = new Map();
@@ -1512,6 +1517,7 @@ test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/
     /\bNOT_TESTED\b/,
     "§11.2 AB-AC16 não deve declarar NOT_TESTED fixo",
   );
+  assert.match(ac16Row, /TLV-27/);
   assert.match(
     ac16Row,
     /Ed25519/,
@@ -1522,17 +1528,20 @@ test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/
     /FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM/,
     "§11.2 AB-AC16 deve referenciar FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
   );
+  assert.match(ac16Row, /ABSC_REPLAY_DETECTED/);
 
   assert.doesNotMatch(
     ac17Row,
     /\bNOT_TESTED\b/,
     "§11.2 AB-AC17 não deve declarar NOT_TESTED fixo",
   );
+  assert.match(ac17Row, /Service Worker MV3/);
   assert.match(
     ac17Row,
     /IndexedDB/,
     "§11.2 AB-AC17 deve exigir recuperação via IndexedDB P0-01",
   );
+  assert.match(ac17Row, /UNCONFIRMED/);
   assert.match(
     ac17Row,
     /ABSC_BLIND_RETRY_FORBIDDEN/,

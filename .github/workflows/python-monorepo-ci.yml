@@ -49,6 +49,7 @@ jobs:
             work/arkhe-learn-slice/**
             scripts/sync_agi_params.py
             browser/arkhe-agi-browser/cognitive_research_bridge.mjs
+            browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
             python/reality_compiler/fixtures/browser_bridge_rir_v0_c14n2.fixture.json
             schemas/tem-entanglement-tomography-v0.1.schema.json
             .github/workflows/python-monorepo-ci.yml
@@ -194,10 +195,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
@@ -212,6 +209,9 @@ jobs:
 
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
+
+      - name: Run browser cognitive_research_bridge Reality IR v0 contract tests
+        run: node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
 
       - name: Verify Reality Compiler CLI fail-closed readiness, collect-evidence and export-evidence
         run: |
@@ -229,6 +229,15 @@ jobs:
           PYTHONPATH=python python -m reality_compiler.service_cli collect-evidence --seed 42 --output /tmp/rc-bundle.json
           PYTHONPATH=python python -m reality_compiler.service_cli readiness --json --evidence /tmp/rc-bundle.json > /tmp/rc-readiness-bundle.json
           PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --run-suite --seed 42 --output /tmp/rc-gate-evidence-suite.json
+          PYTHONPATH=python python -m reality_compiler.service_cli run-lab --lab RC-LAB-002 --seed 42 > /tmp/rc-lab-002.json
+          set +e
+          PYTHONPATH=python python -m reality_compiler.service_cli run-lab --lab RC-LAB-002 --seed 42 --dimensions 3 > /tmp/rc-lab-002-3d.out 2> /tmp/rc-lab-002-3d.err
+          lab_3d_rc=$?
+          set -e
+          if [[ "$lab_3d_rc" -eq 0 ]]; then
+            echo "Esperado código de saída não-zero (ScopeBoundaryError fail-closed) em run-lab RC-LAB-002 --dimensions 3, obtido: $lab_3d_rc" >&2
+            exit 1
+          fi
           python - <<'PY'
           import json
           from pathlib import Path
@@ -239,6 +248,8 @@ jobs:
           bundle = json.loads(Path("/tmp/rc-bundle.json").read_text(encoding="utf-8"))
           readiness_bundle = json.loads(Path("/tmp/rc-readiness-bundle.json").read_text(encoding="utf-8"))
           evidence_suite = json.loads(Path("/tmp/rc-gate-evidence-suite.json").read_text(encoding="utf-8"))
+          rc_lab_002 = json.loads(Path("/tmp/rc-lab-002.json").read_text(encoding="utf-8"))
+          rc_lab_002_3d_err = json.loads(Path("/tmp/rc-lab-002-3d.err").read_text(encoding="utf-8"))
 
           if readiness.get("total_criteria") != 25:
               raise SystemExit(f"total_criteria inesperado: {readiness.get('total_criteria')}")
@@ -300,12 +311,89 @@ jobs:
                   f"export-evidence --run-suite esperado 25/25 critérios TESTED, obtido: "
                   f"{tested_criteria}/{len(suite_criteria)}"
               )
+
+          if rc_lab_002.get("lab_id") != "RC-LAB-002":
+              raise SystemExit(f"lab_id inesperado em run-lab RC-LAB-002: {rc_lab_002.get('lab_id')}")
+          if rc_lab_002.get("specialist_vs_unified", {}).get("specialist_beats_unified") is not True:
+              raise SystemExit(
+                  "run-lab RC-LAB-002 esperado specialist_vs_unified.specialist_beats_unified is True"
+              )
+          if rc_lab_002.get("rejection_3d_probe", {}).get("rejected_3d") is not True:
+              raise SystemExit(
+                  "run-lab RC-LAB-002 esperado rejection_3d_probe.rejected_3d is True"
+              )
+          if rc_lab_002_3d_err.get("error", {}).get("code") != "DIMENSIONAL_SCOPE_REJECTED":
+              raise SystemExit(
+                  f"run-lab RC-LAB-002 --dimensions 3 esperado DIMENSIONAL_SCOPE_REJECTED, obtido: "
+                  f"{rc_lab_002_3d_err.get('error', {}).get('code')}"
+              )
           print(
-              "ok: CLI service_cli readiness (--strict/--evidence), collect-evidence e "
+              "ok: CLI service_cli readiness (--strict/--evidence), collect-evidence, "
               "export-evidence (--run-suite: 16/16 invariantes e 25/25 critérios TESTED, "
-              "verdict=FREEZE_NOT_AUTHORIZED) validados."
+              "verdict=FREEZE_NOT_AUTHORIZED) e run-lab RC-LAB-002 (2D positivo + 3D fail-closed) validados."
           )
           PY
+
+      - name: Verify Reality Compiler CLI RC-LAB-002 2D smoke and 3D fail-closed rejection
+        run: |
+          set -euo pipefail
+          PYTHONPATH=python python -m reality_compiler.service_cli run-lab --lab RC-LAB-002 --seed 42 > /tmp/rc-lab-002-2d.json
+          set +e
+          PYTHONPATH=python python -m reality_compiler.service_cli run-lab --lab RC-LAB-002 --seed 42 --dimensions 3 > /tmp/rc-lab-002-3d.out 2> /tmp/rc-lab-002-3d.err
+          lab_3d_rc=$?
+          set -e
+          if [[ "$lab_3d_rc" -ne 2 ]]; then
+            echo "Esperado código de saída 2 (fail-closed) em run-lab --lab RC-LAB-002 --dimensions 3, obtido: $lab_3d_rc" >&2
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          lab_2d = json.loads(Path("/tmp/rc-lab-002-2d.json").read_text(encoding="utf-8"))
+          out_3d = Path("/tmp/rc-lab-002-3d.out").read_text(encoding="utf-8")
+          err_3d = json.loads(Path("/tmp/rc-lab-002-3d.err").read_text(encoding="utf-8"))
+
+          if lab_2d.get("lab_id") != "RC-LAB-002":
+              raise SystemExit(f"lab_id inesperado em RC-LAB-002 2D: {lab_2d.get('lab_id')}")
+          if lab_2d.get("dimensional_scope_envelope", {}).get("allowed_dimensions") != 2:
+              raise SystemExit("allowed_dimensions inesperado em RC-LAB-002 2D")
+          if lab_2d.get("specialist_vs_unified", {}).get("specialist_beats_unified") is not True:
+              raise SystemExit("specialist_beats_unified esperado True em RC-LAB-002 2D")
+          if lab_2d.get("rejection_3d_probe", {}).get("rejected_3d") is not True:
+              raise SystemExit("rejection_3d_probe.rejected_3d esperado True em RC-LAB-002 2D")
+          if lab_2d.get("holdout_failure_rates", {}).get("specialist", {}).get("status") != "VERIFIED_IN_SCOPE":
+              raise SystemExit("status de specialist inesperado em RC-LAB-002 2D")
+
+          if out_3d != "":
+              raise SystemExit(f"stdout deve estar vazio na rejeição 3D de RC-LAB-002, obtido: {out_3d!r}")
+          err_obj = err_3d.get("error", {})
+          if err_obj.get("code") != "DIMENSIONAL_SCOPE_REJECTED":
+              raise SystemExit(f"código de erro 3D inesperado em RC-LAB-002: {err_obj.get('code')}")
+          if err_obj.get("details", {}).get("dimensions") != 3 or err_obj.get("details", {}).get("allowed_dimensions") != 2:
+              raise SystemExit(f"detalhes de erro 3D inesperados em RC-LAB-002: {err_obj.get('details')}")
+          print("ok: CLI service_cli run-lab --lab RC-LAB-002 (2D smoke e 3D fail-closed) validado.")
+          PY
+
+  reality-compiler-browser-bridge-tests:
+    name: Reality Compiler Browser Bridge Tests (Node.js 24)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Run Reality Compiler browser bridge Node tests
+        run: node --test browser/arkhe-agi-browser/tests/cognitive_research_bridge.test.mjs
 
   tem-entanglement-tomography-verifier:
     name: TEM Entanglement Tomography Verifier (NumPy eigvalsh & RealityIR.Quantum)
