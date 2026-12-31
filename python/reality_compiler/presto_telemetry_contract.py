@@ -2522,6 +2522,346 @@ class PdmEpistemicAssessment:
     assessment_digest_sha256: str
 
 
+_PDM_UNSET: Any = object()
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _require_sha256_hex(value: Any, field_name: str) -> str:
+    raw = _require_non_empty_str(value, field_name)
+    if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres; "
+            f"recebido {value!r}."
+        )
+    return raw
+
+
+def _validate_pdm_field_validation(
+    evidence: Any,
+) -> PdmFieldValidationEvidence:
+    if not isinstance(evidence, PdmFieldValidationEvidence):
+        raise PrestoSchemaValidationError(
+            "Campo 'field_validation' deve ser instância de PdmFieldValidationEvidence; "
+            f"recebido {type(evidence).__name__}."
+        )
+    cohort = _require_strict_int(
+        evidence.asset_cohort_size, "field_validation.asset_cohort_size", min_value=1
+    )
+    days = _require_strict_int(
+        evidence.longitudinal_duration_days,
+        "field_validation.longitudinal_duration_days",
+        min_value=1,
+    )
+    cycles = _require_strict_int(
+        evidence.observed_failure_cycles,
+        "field_validation.observed_failure_cycles",
+        min_value=0,
+    )
+    digest = _require_sha256_hex(
+        evidence.field_evidence_digest_sha256,
+        "field_validation.field_evidence_digest_sha256",
+    )
+    verified = _require_bool(
+        evidence.independent_maintenance_log_verified,
+        "field_validation.independent_maintenance_log_verified",
+    )
+    return PdmFieldValidationEvidence(
+        asset_cohort_size=cohort,
+        longitudinal_duration_days=days,
+        observed_failure_cycles=cycles,
+        field_evidence_digest_sha256=digest,
+        independent_maintenance_log_verified=verified,
+    )
+
+
+def enforce_pdm_epistemic_boundary(
+    claim: PdmEpistemicClaimSpec | None = None,
+    *,
+    model_or_report_id: Any = _PDM_UNSET,
+    evidence_source: Any = _PDM_UNSET,
+    claimed_scope: Any = _PDM_UNSET,
+    domain_criticality: Any = _PDM_UNSET,
+    data_origin: Any = _PDM_UNSET,
+    operational_kpis: Any = _PDM_UNSET,
+    xai_method: Any = _PDM_UNSET,
+    field_validation: Any = _PDM_UNSET,
+    benchmark_name: Any = _PDM_UNSET,
+) -> PdmEpistemicAssessment:
+    """Aplica a trava epistêmica fail-closed PdM Indústria 4.0 / Arez 2026.
+
+    Separa rigorosamente benchmarks laboratoriais, simulações sintéticas e pilotos curtos
+    de validação longitudinal em campo, KPIs operacionais industriais, explicabilidade
+    causal (XAI) e prontidão para domínios industriais críticos.
+    """
+    kwarg_values = (
+        model_or_report_id,
+        evidence_source,
+        claimed_scope,
+        domain_criticality,
+        data_origin,
+        operational_kpis,
+        xai_method,
+        field_validation,
+        benchmark_name,
+    )
+    if claim is not None:
+        if not isinstance(claim, PdmEpistemicClaimSpec):
+            raise PrestoSchemaValidationError(
+                "Parâmetro 'claim' deve ser instância de PdmEpistemicClaimSpec; "
+                f"recebido {type(claim).__name__}."
+            )
+        if any(item is not _PDM_UNSET for item in kwarg_values):
+            raise PrestoSchemaValidationError(
+                "Forneça 'claim' (PdmEpistemicClaimSpec) ou argumentos nomeados, não ambos."
+            )
+        raw_report_id: Any = claim.model_or_report_id
+        raw_source: Any = claim.evidence_source
+        raw_scope: Any = claim.claimed_scope
+        raw_criticality: Any = claim.domain_criticality
+        raw_origin: Any = claim.data_origin
+        raw_kpis: Any = claim.operational_kpis
+        raw_xai: Any = claim.xai_method
+        raw_field_validation: Any = claim.field_validation
+        raw_benchmark_name: Any = claim.benchmark_name
+    else:
+        if (
+            model_or_report_id is _PDM_UNSET
+            or evidence_source is _PDM_UNSET
+            or claimed_scope is _PDM_UNSET
+        ):
+            raise PrestoSchemaValidationError(
+                "Argumentos obrigatórios ausentes: 'model_or_report_id', 'evidence_source' e 'claimed_scope'."
+            )
+        raw_report_id = model_or_report_id
+        raw_source = evidence_source
+        raw_scope = claimed_scope
+        raw_criticality = (
+            PdmDomainCriticality.NON_CRITICAL_SANDBOX
+            if domain_criticality is _PDM_UNSET
+            else domain_criticality
+        )
+        raw_origin = None if data_origin is _PDM_UNSET else data_origin
+        raw_kpis = () if operational_kpis is _PDM_UNSET else operational_kpis
+        raw_xai = PdmXaiMethodKind.NONE if xai_method is _PDM_UNSET else xai_method
+        raw_field_validation = None if field_validation is _PDM_UNSET else field_validation
+        raw_benchmark_name = None if benchmark_name is _PDM_UNSET else benchmark_name
+
+    report_id = _require_non_empty_str(raw_report_id, "model_or_report_id")
+    if not isinstance(raw_source, PdmEvidenceSourceKind):
+        raise PrestoSchemaValidationError(f"evidence_source inválido: {raw_source!r}.")
+    if not isinstance(raw_scope, PdmClaimScope):
+        raise PrestoSchemaValidationError(f"claimed_scope inválido: {raw_scope!r}.")
+    if not isinstance(raw_criticality, PdmDomainCriticality):
+        raise PrestoSchemaValidationError(f"domain_criticality inválido: {raw_criticality!r}.")
+    if not isinstance(raw_xai, PdmXaiMethodKind):
+        raise PrestoSchemaValidationError(f"xai_method inválido: {raw_xai!r}.")
+
+    resolved_origin = PDM_SOURCE_DEFAULT_ORIGIN[raw_source] if raw_origin is None else raw_origin
+    if not isinstance(resolved_origin, DataOrigin):
+        raise PrestoSchemaValidationError(f"data_origin inválido: {resolved_origin!r}.")
+
+    if isinstance(raw_kpis, (str, bytes)) or not isinstance(raw_kpis, Sequence):
+        raise PrestoSchemaValidationError(
+            "Campo 'operational_kpis' deve ser sequência de PdmOperationalKpiKind."
+        )
+    validated_kpi_list: list[PdmOperationalKpiKind] = []
+    for kpi in raw_kpis:
+        if not isinstance(kpi, PdmOperationalKpiKind):
+            raise PrestoSchemaValidationError(f"KPI operacional inválido: {kpi!r}.")
+        if kpi not in validated_kpi_list:
+            validated_kpi_list.append(kpi)
+    validated_kpis = tuple(validated_kpi_list)
+
+    normalized_benchmark = (
+        None
+        if raw_benchmark_name is None
+        else _require_non_empty_str(raw_benchmark_name, "benchmark_name")
+    )
+    validated_field = (
+        None
+        if raw_field_validation is None
+        else _validate_pdm_field_validation(raw_field_validation)
+    )
+
+    # 1. Anti-spoofing de DataOrigin por categoria de fonte empírica
+    if raw_source is PdmEvidenceSourceKind.SYNTHETIC_SIMULATION and resolved_origin not in {
+        DataOrigin.SYNTHETIC,
+        DataOrigin.SIMULATION,
+    }:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: relatório PdM {report_id!r} tentou rotular fonte sintética/simulada "
+            f"{raw_source.value!r} com origem não-sintética {resolved_origin.value!r}."
+        )
+
+    if raw_source in {
+        PdmEvidenceSourceKind.LAB_BENCHMARK,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT,
+    } and resolved_origin in {DataOrigin.SENSOR, DataOrigin.EXPERIMENT}:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: relatório PdM {report_id!r} tentou promover {raw_source.value!r} "
+            f"como telemetria direta de sensor/experimento em campo ({resolved_origin.value!r})."
+        )
+
+    if (
+        raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION
+        and resolved_origin not in {DataOrigin.SENSOR, DataOrigin.EXPERIMENT}
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: validação longitudinal em campo em {report_id!r} exige origem "
+            f"empírica SENSOR ou EXPERIMENT; recebido {resolved_origin.value!r}."
+        )
+
+    # 2. Restrições de validação longitudinal em campo vs. fontes não-campo
+    if raw_source in PDM_NON_FIELD_SOURCES and validated_field is not None:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: fonte não-campo {raw_source.value!r} em {report_id!r} não pode "
+            "anexar evidência de validação longitudinal em campo."
+        )
+
+    if raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION:
+        if validated_field is None:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: {report_id!r} declarou LONGITUDINAL_FIELD_VALIDATION sem "
+                "fornecer metadados auditáveis de 'field_validation'."
+            )
+        if not validated_field.independent_maintenance_log_verified:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} exige registro "
+                "independente de manutenção verificado (independent_maintenance_log_verified=True)."
+            )
+        if validated_field.longitudinal_duration_days < PDM_MIN_LONGITUDINAL_DAYS:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} durou "
+                f"{validated_field.longitudinal_duration_days} dias (< mínimo de "
+                f"{PDM_MIN_LONGITUDINAL_DAYS} dias)."
+            )
+        if validated_field.observed_failure_cycles < PDM_MIN_OBSERVED_FAILURE_CYCLES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} observou "
+                f"{validated_field.observed_failure_cycles} ciclos de falha (< mínimo de "
+                f"{PDM_MIN_OBSERVED_FAILURE_CYCLES})."
+            )
+
+    # 3. Separação entre simulação sintética e benchmark laboratorial real
+    if (
+        raw_source is PdmEvidenceSourceKind.SYNTHETIC_SIMULATION
+        and raw_scope is PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: fonte sintética {raw_source.value!r} em {report_id!r} não pode "
+            "reivindicar escopo LAB_BENCHMARK_DIAGNOSTIC; utilize SYNTHETIC_FAULT_STRESS_TEST."
+        )
+
+    # 4. Bloqueio fail-closed contra overclaim em domínios industriais críticos
+    if (
+        raw_criticality is PdmDomainCriticality.CRITICAL_INFRASTRUCTURE
+        or raw_scope is PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT
+    ):
+        if raw_source in PDM_NON_FIELD_SOURCES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: overclaim epistêmico em domínio crítico bloqueado em {report_id!r} "
+                f"— evidência de {raw_source.value!r} (origem={resolved_origin.value!r}) não pode "
+                "sustentar alegação ou implantação em domínio industrial crítico sem validação "
+                "longitudinal em campo."
+            )
+        if validated_field is None or (
+            validated_field.longitudinal_duration_days < PDM_CRITICAL_MIN_LONGITUDINAL_DAYS
+            or validated_field.observed_failure_cycles < PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES
+            or validated_field.asset_cohort_size < PDM_CRITICAL_MIN_ASSET_COHORT
+        ):
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: domínio industrial crítico em {report_id!r} exige validação "
+                f"longitudinal reforçada (>= {PDM_CRITICAL_MIN_LONGITUDINAL_DAYS} dias, "
+                f">= {PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES} ciclos de falha observados e "
+                f"coorte >= {PDM_CRITICAL_MIN_ASSET_COHORT} ativos)."
+            )
+
+    # 5. Separação estrita entre métricas de benchmark e KPIs operacionais industriais
+    if raw_scope is PdmClaimScope.OPERATIONAL_KPI_IMPACT and not validated_kpis:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: alegação OPERATIONAL_KPI_IMPACT em {report_id!r} exige ao menos "
+            "um KPI operacional explícito (MTBF, MTTR, OEE, parada não planejada, custo ou falso alarme)."
+        )
+
+    if (
+        raw_scope is PdmClaimScope.OPERATIONAL_KPI_IMPACT or validated_kpis
+    ) and raw_source in PDM_NON_FIELD_SOURCES:
+        kpi_names = ", ".join(kpi.value for kpi in validated_kpis) or "operational_kpi"
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: overclaim de KPI operacional ({kpi_names}) bloqueado em {report_id!r} "
+            f"— evidência de {raw_source.value!r} não substitui validação longitudinal em campo."
+        )
+
+    # 6. Separação epistêmica de XAI (atribuição correlacional post-hoc != causa raiz causal)
+    if (
+        raw_scope is PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION
+        and raw_xai is PdmXaiMethodKind.NONE
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: alegação XAI_CORRELATIONAL_EXPLANATION em {report_id!r} exige "
+            "declaração explícita do método XAI (xai_method != NONE)."
+        )
+
+    if raw_scope is PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE:
+        if raw_source in PDM_NON_FIELD_SOURCES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: alegação XAI_CAUSAL_ROOT_CAUSE bloqueada em {report_id!r} — "
+                f"fonte {raw_source.value!r} não sustenta diagnóstico causal de causa raiz em campo."
+            )
+        if raw_xai is not PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: explicação XAI {raw_xai.value!r} em {report_id!r} é correlacional "
+                "ou não verificada em campo e não pode sustentar XAI_CAUSAL_ROOT_CAUSE."
+            )
+
+    if raw_xai is PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED and raw_source in PDM_NON_FIELD_SOURCES:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: método XAI CAUSAL_FIELD_VERIFIED incompatível com fonte não-campo "
+            f"{raw_source.value!r} em {report_id!r}."
+        )
+
+    longitudinal_verified = raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION
+    digest_payload: dict[str, Any] = {
+        "contract_version": PDM_CONTRACT_VERSION,
+        "model_or_report_id": report_id,
+        "evidence_source": raw_source.value,
+        "data_origin": resolved_origin.value,
+        "claimed_scope": raw_scope.value,
+        "domain_criticality": raw_criticality.value,
+        "operational_kpis": [kpi.value for kpi in validated_kpis],
+        "xai_method": raw_xai.value,
+        "longitudinal_field_verified": longitudinal_verified,
+        "benchmark_name": normalized_benchmark,
+        "field_evidence_digest_sha256": (
+            None if validated_field is None else validated_field.field_evidence_digest_sha256
+        ),
+    }
+
+    boundary_note = (
+        f"Escopo PdM {raw_scope.value} permitido para {raw_source.value} "
+        f"(origem={resolved_origin.value}, criticidade={raw_criticality.value}, "
+        f"xai={raw_xai.value}); validação longitudinal em campo="
+        f"{'verificada' if longitudinal_verified else 'ausente (overclaim operacional/crítico bloqueado)'}."
+    )
+
+    return PdmEpistemicAssessment(
+        contract_version=PDM_CONTRACT_VERSION,
+        model_or_report_id=report_id,
+        evidence_source=raw_source,
+        data_origin=resolved_origin,
+        claimed_scope=raw_scope,
+        domain_criticality=raw_criticality,
+        operational_kpis=validated_kpis,
+        xai_method=raw_xai,
+        longitudinal_field_verified=longitudinal_verified,
+        allowed=True,
+        boundary_note=boundary_note,
+        assessment_digest_sha256=_compute_digest_fail_closed(
+            digest_payload, "PdmEpistemicAssessment"
+        ),
+    )
+
+
 __all__ = [
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
@@ -2568,6 +2908,7 @@ __all__ = [
     "SQuaDAdapter",
     "SdlcPhase",
     "TravisTorrentAdapter",
+    "enforce_pdm_epistemic_boundary",
     "enforce_presto_claim_boundary",
     "get_metrics_by_phase",
     "get_presto_metric_spec",
