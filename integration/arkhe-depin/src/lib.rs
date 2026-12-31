@@ -15,6 +15,7 @@ pub enum ExecutionEnvironment {
     #[default]
     Production,
     /// Modo explícito apenas para testes com adaptadores sintéticos.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     SyntheticTestOnly,
 }
 
@@ -33,6 +34,7 @@ impl ProductionGuard {
     }
 
     /// Cria um guarda explícito permitindo adaptadores `SYNTHETIC_TEST_ONLY` apenas em testes.
+    #[cfg(any(test, feature = "synthetic-adapters"))]
     pub const fn synthetic_test_only() -> Self {
         Self {
             environment: ExecutionEnvironment::SyntheticTestOnly,

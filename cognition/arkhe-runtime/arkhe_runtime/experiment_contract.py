@@ -263,6 +263,34 @@ DEPENDENCY_FIELDS: tuple[str, ...] = (
 )
 
 
+EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
+
+
+class EffectLedgerState(str, Enum):
+    """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
+
+    PREPARE = "Prepare"
+    EXECUTE = "Execute"
+    COMMIT = "Commit"
+    COMPENSATE = "Compensate"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+    def is_terminal(self) -> bool:
+        """Indica se o estado do Effect Ledger é terminal (`Commit` ou `Compensate`)."""
+        return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
+
+
+CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
+    (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
+    (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
+    (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
+    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
+)
+
+
 class TaskState(str, Enum):
     """Estados canônicos da máquina de estados de tarefa (F0-I05, F0-I09)."""
 
@@ -6520,6 +6548,7 @@ __all__ = [
     "ALLOWED_FINETUNING_QUANTIZATION_BITS",
     "ALLOWED_QLORA_QUANTIZATION_BITS",
     "ALLOWED_TASK_TRANSITIONS",
+    "CANONICAL_EFFECT_TRANSITIONS",
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_BENCHMARK_VOCAB_SIZES",
     "DEFAULT_F2_PREREG_METRICS",
@@ -6530,6 +6559,7 @@ __all__ = [
     "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
     "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
     "DEPENDENCY_FIELDS",
+    "EFFECT_LEDGER_SCHEMA_VERSION",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION",
@@ -6576,6 +6606,7 @@ __all__ = [
     "DatasetIdentity",
     "DependencyGraph",
     "DependencyInvalidationError",
+    "EffectLedgerState",
     "EnvironmentIdentity",
     "EpistemicTypeViolationError",
     "EvaluationOutcome",

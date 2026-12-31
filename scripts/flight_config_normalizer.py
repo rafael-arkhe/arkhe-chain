@@ -47,9 +47,6 @@ _AUX_MODE_NAMES: dict[int, str] = {
 }
 
 _SERIAL_RX_FUNCTION_MASK = 64
-_ALLOWED_MOTOR_PWM_PROTOCOLS: frozenset[str] = frozenset(
-    {"DSHOT150", "DSHOT300", "DSHOT600", "DSHOT1200"}
-)
 
 
 class FlightConfigNormalizationError(ValueError):
@@ -134,18 +131,20 @@ def _parse_set_directive(line: str, line_no: int) -> tuple[str, str]:
     return key.lower(), val
 
 
-def _parse_feature_directive(tokens: list[str], line_no: int) -> None:
+def _parse_feature_directive(tokens: list[str], line_no: int) -> tuple[bool, str]:
     if len(tokens) != 2:
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `feature` malformada "
             f"(esperados 2 tokens, recebidos {len(tokens)})."
         )
     raw = tokens[1].strip()
-    name = raw[1:] if raw.startswith("-") else raw
+    is_disabled = raw.startswith("-")
+    name = raw[1:] if is_disabled else raw
     if not _is_ascii_ident(name, allow_underscore=True):
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: identificador inválido em `feature`: `{raw}`."
         )
+    return is_disabled, name.upper()
 
 
 def _parse_serial_directive(tokens: list[str], line_no: int) -> tuple[int, int]:
@@ -169,7 +168,7 @@ def _parse_serial_directive(tokens: list[str], line_no: int) -> tuple[int, int]:
     return parsed[0], parsed[1]
 
 
-def _parse_map_directive(tokens: list[str], line_no: int) -> str:
+def _parse_map_directive(tokens: list[str], line_no: int) -> tuple[str, str]:
     if len(tokens) != 2:
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `map` malformada "
@@ -180,15 +179,7 @@ def _parse_map_directive(tokens: list[str], line_no: int) -> str:
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: ordem de canais inválida em `map`: `{map_val}`."
         )
-    if len(map_val) == 4 and map_val.isalpha():
-        return map_val
-    if len(map_val) == 8 and map_val[:4].isalpha() and map_val[4:] == "1234":
-        return map_val[:4]
-    raise FlightConfigNormalizationError(
-        f"FAIL_CLOSED: [BF_PARSE_ERROR] remapeamento de canais/AUX não permitido na linha "
-        f"{line_no}: {map_val!r} (permitido apenas sufixo AUX canônico `1234` ou forma curta "
-        "de 4 canais)."
-    )
+    return map_val[:4], map_val[4:]
 
 
 def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int]:
@@ -249,7 +240,9 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     modes: dict[str, Any] = {}
     aux_slots: dict[int, tuple[int, int, int, int]] = {}
     serial_ports: dict[int, int] = {}
-    motor_pwm_protocol: str | None = None
+    features_enabled: set[str] = set()
+    features_disabled: set[str] = set()
+    motor_protocol: str | None = None
     battery: dict[str, Any] = {}
 
     for line_no, line in enumerate(raw_text.splitlines(), start=1):
@@ -275,11 +268,15 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         directive = tokens[0].lower()
 
         if directive == "map":
-            receiver["channel_map"] = _parse_map_directive(tokens, line_no)
+            channel_map, aux_channel_order = _parse_map_directive(tokens, line_no)
+            receiver["channel_map"] = channel_map
+            receiver["aux_channel_order"] = aux_channel_order
         elif directive == "set":
             key, value = _parse_set_directive(stripped, line_no)
             if key in {"serialrx_provider", "rx_serial_provider"}:
                 receiver["protocol"] = value.upper()
+            elif key == "motor_pwm_protocol":
+                motor_protocol = value.upper()
             elif key == "failsafe_procedure":
                 failsafe["procedure"] = value.upper()
             elif key == "failsafe_delay":
@@ -292,8 +289,6 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                 battery["warning_cell_voltage"] = _normalize_cell_voltage(value, key)
             elif key == "force_battery_cell_count":
                 battery["cell_count"] = _parse_int(value, key)
-            elif key == "motor_pwm_protocol":
-                motor_pwm_protocol = value.upper()
         elif directive == "aux":
             slot_index, mode_id, aux_index, range_start, range_end = _parse_aux_directive(
                 tokens, line_no
@@ -301,7 +296,13 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             # BF-BYPASS-02: last-write-wins por slot_index.
             aux_slots[slot_index] = (mode_id, aux_index, range_start, range_end)
         elif directive == "feature":
-            _parse_feature_directive(tokens, line_no)
+            is_disabled, flag_name = _parse_feature_directive(tokens, line_no)
+            if is_disabled:
+                features_enabled.discard(flag_name)
+                features_disabled.add(flag_name)
+            else:
+                features_disabled.discard(flag_name)
+                features_enabled.add(flag_name)
         elif directive == "serial":
             port_id, function_mask = _parse_serial_directive(tokens, line_no)
             serial_ports[port_id] = function_mask
@@ -311,18 +312,18 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
         )
 
-    if serial_ports and not any(mask & _SERIAL_RX_FUNCTION_MASK for mask in serial_ports.values()):
+    if "RX_SERIAL" in features_disabled:
         raise FlightConfigNormalizationError(
-            "FAIL_CLOSED: nenhuma UART possui o bit Serial RX (function_mask & 64) ativo "
-            "nas linhas `serial`."
+            "FAIL_CLOSED: feature `RX_SERIAL` desabilitada explicitamente (`feature -RX_SERIAL`)."
         )
 
-    if motor_pwm_protocol is not None and motor_pwm_protocol not in _ALLOWED_MOTOR_PWM_PROTOCOLS:
-        allowed = ", ".join(sorted(_ALLOWED_MOTOR_PWM_PROTOCOLS))
-        raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED: `motor_pwm_protocol` inseguro ou legado: {motor_pwm_protocol!r} "
-            f"(permitidos: {allowed})."
-        )
+    serial_rx_uarts = sorted(
+        port_id
+        for port_id, function_mask in serial_ports.items()
+        if (function_mask & _SERIAL_RX_FUNCTION_MASK) != 0
+    )
+    if serial_rx_uarts or firmware["family"] == "Betaflight":
+        receiver["serial_rx_uarts"] = serial_rx_uarts
 
     additional_modes: list[dict[str, Any]] = []
     for _slot_index, (mode_id, aux_index, range_start, range_end) in sorted(aux_slots.items()):
@@ -352,14 +353,17 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     if additional_modes:
         modes["additional_modes"] = additional_modes
 
+    source_format = "betaflight_diff_all" if firmware["family"] == "Betaflight" else "diff_all"
     profile: dict[str, Any] = {
         "schema_version": "arkhe.flight-config.fc-profile.v1",
-        "source_format": "diff_all",
+        "source_format": source_format,
         "firmware": firmware,
         "receiver": receiver,
         "failsafe": failsafe,
         "modes": modes,
     }
+    if motor_protocol is not None:
+        profile["motor_protocol"] = motor_protocol
     if battery:
         profile["battery"] = battery
 
@@ -450,67 +454,53 @@ def _is_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _validate_fc_profile_invariants(
-    fc_payload: Any,
-    prefix: str = "",
-) -> list[str]:
-    """Valida invariantes cruzados de segurança do perfil de controlador de voo."""
+def _is_strict_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[str]:
+    """Valida invariantes cruzados de segurança não expressos diretamente em JSON Schema."""
     if not isinstance(fc_payload, dict):
         return []
 
-    errors: list[str] = []
+    violations: list[str] = []
 
     battery = fc_payload.get("battery")
     if isinstance(battery, dict):
-        min_voltage = battery.get("min_cell_voltage")
-        warning_voltage = battery.get("warning_cell_voltage")
-        if (
-            _is_number(min_voltage)
-            and _is_number(warning_voltage)
-            and warning_voltage < min_voltage
-        ):
-            errors.append(
-                f"{prefix}battery.warning_cell_voltage: {warning_voltage} deve ser >= "
-                f"battery.min_cell_voltage ({min_voltage})"
+        min_v = battery.get("min_cell_voltage")
+        warn_v = battery.get("warning_cell_voltage")
+        if _is_number(min_v) and _is_number(warn_v) and warn_v < min_v:
+            violations.append(
+                f"{prefix}battery.warning_cell_voltage: "
+                f"warning_cell_voltage ({warn_v}) deve ser >= min_cell_voltage ({min_v})"
             )
 
     modes = fc_payload.get("modes")
     if isinstance(modes, dict):
         arm = modes.get("arm")
         if isinstance(arm, dict):
-            arm_start = arm.get("range_start")
-            arm_end = arm.get("range_end")
-            if (
-                isinstance(arm_start, int)
-                and not isinstance(arm_start, bool)
-                and isinstance(arm_end, int)
-                and not isinstance(arm_end, bool)
-                and arm_start >= arm_end
-            ):
-                errors.append(
-                    f"{prefix}modes.arm: range_start ({arm_start}) deve ser < range_end ({arm_end})"
+            start = arm.get("range_start")
+            end = arm.get("range_end")
+            if _is_strict_int(start) and _is_strict_int(end) and start >= end:
+                violations.append(
+                    f"{prefix}modes.arm.range_start: "
+                    f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
                 )
 
-        additional_modes = modes.get("additional_modes")
-        if isinstance(additional_modes, list):
-            for idx, entry in enumerate(additional_modes):
+        additional = modes.get("additional_modes")
+        if isinstance(additional, list):
+            for idx, entry in enumerate(additional):
                 if not isinstance(entry, dict):
                     continue
                 start = entry.get("range_start")
                 end = entry.get("range_end")
-                if (
-                    isinstance(start, int)
-                    and not isinstance(start, bool)
-                    and isinstance(end, int)
-                    and not isinstance(end, bool)
-                    and start >= end
-                ):
-                    errors.append(
-                        f"{prefix}modes.additional_modes.{idx}: range_start ({start}) "
-                        f"deve ser < range_end ({end})"
+                if _is_strict_int(start) and _is_strict_int(end) and start >= end:
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_start: "
+                        f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
                     )
 
-    return errors
+    return violations
 
 
 def validate_profile(
@@ -535,10 +525,10 @@ def validate_profile(
         formatted.append(f"{path}: {err.message}")
 
     if schema_filename == FC_PROFILE_SCHEMA:
-        formatted.extend(_validate_fc_profile_invariants(payload))
+        formatted.extend(_validate_crossfield_invariants(payload))
     elif schema_filename == BUNDLE_SCHEMA and isinstance(payload, dict):
         formatted.extend(
-            _validate_fc_profile_invariants(
+            _validate_crossfield_invariants(
                 payload.get("flight_controller"),
                 prefix="flight_controller.",
             )

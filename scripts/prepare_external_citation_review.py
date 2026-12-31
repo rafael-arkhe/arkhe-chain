@@ -9,6 +9,7 @@ from pathlib import Path
 
 from differential_citation_crosscheck import cases
 from python_citation_crosscheck import lexical, load
+from tool_broker import parse_strict_json
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FILES = {
@@ -53,7 +54,7 @@ def prepare(output):
         for source, text, ref in cases()
     ]
     fixture = ROOT / "tests/evaluation/python-citation-reference-export-v1"
-    answer = json.loads(load(fixture / "generation.json")["answer"])
+    answer = parse_strict_json(load(fixture / "generation.json")["answer"])
     rows.append(
         {"claim": answer["claims"][0], "evidence": load(fixture / "retrieval.json")["chunks"]}
     )

@@ -15,8 +15,8 @@ from arkhe_arm_bc import isolate_untrusted_context, native_call
 from generality_pilot import digest
 from ollama_arm_a import SAMPLING_SEED, SAMPLING_TEMPERATURE, check_matches_manifest, generate
 from prompt_firewall import build_structured_messages
-from python_citation_crosscheck import UnsupportedProfile, check_export, strict_json
-from tool_broker import BudgetExceeded, ToolBroker
+from python_citation_crosscheck import UnsupportedProfile, check_export
+from tool_broker import BudgetExceeded, ToolBroker, parse_strict_json
 
 RETRIEVAL_SYSTEM_INSTRUCTION = (
     "Answer the question using only the untrusted evidence chunks provided in the "
@@ -59,7 +59,7 @@ def retrieval_call(executable, payload, broker):
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     broker.remaining_seconds()
-    return strict_json(process.stdout)
+    return parse_strict_json(process.stdout)
 
 
 def seal_evidence(executable, output, evidence, broker):
@@ -101,7 +101,7 @@ def seal_evidence(executable, output, evidence, broker):
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     broker.remaining_seconds()
-    return strict_json(process.stdout)
+    return parse_strict_json(process.stdout)
 
 
 def run(
@@ -488,11 +488,11 @@ if __name__ == "__main__":
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--worm-replica", type=Path, action="append")
     args = parser.parse_args()
-    config = strict_json(args.config.read_text(encoding="utf-8"))
+    config = parse_strict_json(args.config.read_bytes())
     if args.n_threads is not None:
         config["n_threads"] = args.n_threads
     if args.tee_profile is not None:
-        config["tee_profile"] = strict_json(args.tee_profile.read_text(encoding="utf-8"))
+        config["tee_profile"] = parse_strict_json(args.tee_profile.read_bytes())
     evidence = None
     if args.worm_replica:
         if not (args.evidence_exe and args.wer_trust and config.get("tee_profile")):
@@ -529,7 +529,7 @@ if __name__ == "__main__":
                 journal=args.journal,
             )
         )
-    corpus = strict_json(args.corpus.read_text(encoding="utf-8"))
+    corpus = parse_strict_json(args.corpus.read_bytes())
     wall_clock = config.get("max_wall_clock", args.max_wall_clock)
     result = run(
         config,

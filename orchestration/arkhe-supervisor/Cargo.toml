@@ -15,7 +15,7 @@ lifecycle = ["http", "unix-ipc"]
 [dependencies]
 arkhe-health = { path = "../arkhe-health", optional = true }
 axum = { workspace = true, optional = true }
-metrics = { version = "0.24", optional = true }
+metrics = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 tracing.workspace = true
 

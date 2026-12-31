@@ -15,7 +15,7 @@
     "forbid_utf8_bom": true,
     "require_unicode_nfc": true
   },
-  "base_valid_diff_all": "# diff all\n\n# version\n# Betaflight / STM32F405 (S405) 4.5.1 Jun 10 2024 / 12:00:00 (abc1234) MSP API: 1.46\n\n# feature\nfeature RX_SERIAL\n\n# serial\nserial 1 64 115200 57600 0 115200\n\n# map\nmap AETR1234\n\n# aux\naux 0 0 0 1700 2100 0 0\naux 1 1 1 1300 1700 0 0\n\n# master\nset serialrx_provider = CRSF\nset failsafe_procedure = DROP\nset failsafe_delay = 15\nset failsafe_throttle_low_delay = 100\nset vbat_min_cell_voltage = 330\nset vbat_warning_cell_voltage = 350\nset force_battery_cell_count = 6\n",
+  "base_valid_diff_all": "# diff all\n\n# version\n# Betaflight / STM32F405 (S405) 4.5.1 Jun 10 2024 / 12:00:00 (abc1234) MSP API: 1.46\n\n# feature\nfeature RX_SERIAL\n\n# serial\nserial 1 64 115200 57600 0 115200\n\n# map\nmap AETR1234\n\n# aux\naux 0 0 0 1700 2100 0 0\naux 1 1 1 1300 1700 0 0\n\n# master\nset serialrx_provider = CRSF\nset motor_pwm_protocol = DSHOT600\nset failsafe_procedure = DROP\nset failsafe_delay = 15\nset failsafe_throttle_low_delay = 100\nset vbat_min_cell_voltage = 330\nset vbat_warning_cell_voltage = 350\nset force_battery_cell_count = 6\n",
   "diff_all_vectors": [
     {
       "id": "valid_betaflight_baseline",

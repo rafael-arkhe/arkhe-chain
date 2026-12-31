@@ -10,6 +10,7 @@ from pathlib import Path
 
 from blake3_reference import b3
 from python_citation_crosscheck import lexical, matches_native
+from tool_broker import parse_strict_json
 
 
 def cases():
@@ -88,7 +89,7 @@ def run(executable, output):
                 timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
-            observed = json.loads(native.stdout)["claims"][0]
+            observed = parse_strict_json(native.stdout)["claims"][0]
             expected = lexical(claim, {"source": source})
             row = {
                 "index": index,

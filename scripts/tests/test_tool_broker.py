@@ -165,6 +165,39 @@ class BrokerTests(unittest.TestCase):
         broker.settle_tokens(grant_one, 1)
         self.assertEqual(broker.finish()["tokens"], 6)
 
+    def test_parse_strict_json_f01_contract(self):
+        import tool_broker
+
+        self.assertEqual(
+            tool_broker.parse_strict_json('{"a": 1, "b": "caf\\u00e9", "c": [true, null]}'),
+            {"a": 1, "b": "café", "c": [True, None]},
+        )
+        self.assertEqual(
+            tool_broker.parse_strict_json(b'{"ok": true, "n": 1.25}'),
+            {"ok": True, "n": 1.25},
+        )
+        for bad_payload in (
+            None,
+            123,
+            {},
+            b'{"a": "\xff"}',
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"a": 1, "a": 2}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"café": 1, "cafe\u0301": 2}',
+            '{"a": "\\ud800"}',
+            '["\\udfff"]',
+            '{"\\ud800": 1}',
+            '{"a": "\ud800"}',
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    tool_broker.parse_strict_json(bad_payload)
+
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):

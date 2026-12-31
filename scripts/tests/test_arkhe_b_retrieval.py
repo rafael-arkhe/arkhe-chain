@@ -561,11 +561,11 @@ class LiveRetrievalTests(unittest.TestCase):
             digest(canonical_messages_digest_input(msgs_b)),
         )
 
-    def test_verify_pinned_nli_model_rejects_zero_digest_placeholder(self):
+    def test_verify_pinned_nli_model_rejects_all_zero_digest(self):
         with self.assertRaises(ValueError):
             adapter.verify_pinned_nli_model({"sha256": "0" * 64})
 
-    def test_retrieval_call_and_seal_evidence_reject_non_strict_json_stdout(self):
+    def test_retrieval_call_and_seal_evidence_reject_non_strict_json(self):
         bad_payloads = [
             ("nan_constant", b'{"score": NaN}'),
             ("float_overflow", b'{"score": 1e309}'),

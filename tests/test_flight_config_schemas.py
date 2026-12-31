@@ -42,6 +42,9 @@ VALID_BETAFLIGHT_DIFF_ALL = """\
 # feature
 feature RX_SERIAL
 
+# serial
+serial 0 64 115200 57600 0 115200
+
 # map
 map AETR1234
 
@@ -52,6 +55,7 @@ aux 2 0 0 900 900 0 0
 
 # master
 set serialrx_provider = CRSF
+set motor_pwm_protocol = DSHOT600
 set failsafe_procedure = DROP
 set failsafe_delay = 15
 set failsafe_throttle_low_delay = 100
@@ -121,12 +125,19 @@ def test_all_flight_config_schemas_are_valid_draft_2020_12_and_strictly_closed()
 
 def test_valid_betaflight_and_inav_diff_all_normalize_and_pass_schema() -> None:
     bf_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    assert bf_profile["source_format"] == "betaflight_diff_all"
     assert bf_profile["firmware"] == {
         "family": "Betaflight",
         "version": "4.5.1",
         "board": "STM32F405",
     }
-    assert bf_profile["receiver"] == {"protocol": "CRSF", "channel_map": "AETR"}
+    assert bf_profile["receiver"] == {
+        "protocol": "CRSF",
+        "channel_map": "AETR",
+        "aux_channel_order": "1234",
+        "serial_rx_uarts": [0],
+    }
+    assert bf_profile["motor_protocol"] == "DSHOT600"
     assert bf_profile["failsafe"]["procedure"] == "DROP"
     assert bf_profile["modes"]["arm"] == {
         "aux_channel": "AUX1",
@@ -141,7 +152,13 @@ def test_valid_betaflight_and_inav_diff_all_normalize_and_pass_schema() -> None:
     assert normalizer.validate_profile(bf_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
     inav_profile = normalizer.normalize_diff_all(VALID_INAV_DIFF_ALL)
+    assert inav_profile["source_format"] == "diff_all"
     assert inav_profile["firmware"]["family"] == "iNav"
+    assert inav_profile["receiver"] == {
+        "protocol": "CRSF",
+        "channel_map": "AETR",
+        "aux_channel_order": "1234",
+    }
     assert normalizer.validate_profile(inav_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
 
@@ -439,9 +456,139 @@ def test_malformed_aux_or_set_lines_rejected(malformed_line: str) -> None:
 
 
 def test_valid_serial_line_accepted_in_diff_all() -> None:
-    diff_with_serial = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nserial 0 64 115200 57600 0 115200\n"
+    diff_with_serial = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nserial 2 65 115200 57600 0 115200\n"
     profile = normalizer.normalize_diff_all(diff_with_serial)
+    assert profile["receiver"]["serial_rx_uarts"] == [0, 2]
     assert normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_fc_profile_schema_enforces_stage5_serial_rx_dshot_and_crossfield_bounds() -> None:
+    # 1. Ausência de UART com bit Serial RX (64) em betaflight_diff_all deve falhar
+    diff_without_serial = "\n".join(
+        line for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines() if not line.startswith("serial ")
+    )
+    profile_no_serial = normalizer.normalize_diff_all(diff_without_serial)
+    assert profile_no_serial["receiver"]["serial_rx_uarts"] == []
+    no_serial_errors = normalizer.validate_profile(profile_no_serial, normalizer.FC_PROFILE_SCHEMA)
+    assert no_serial_errors, "Ausência de UART Serial RX deve falhar em betaflight_diff_all."
+    assert any("receiver.serial_rx_uarts" in err for err in no_serial_errors)
+
+    # 2. Last-write-wins: limpar bit 64 da porta 0 via `serial 0 0 ...` deve falhar
+    diff_cleared_serial = (
+        f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nserial 0 0 115200 57600 0 115200\n"
+    )
+    profile_cleared_serial = normalizer.normalize_diff_all(diff_cleared_serial)
+    assert profile_cleared_serial["receiver"]["serial_rx_uarts"] == []
+    cleared_serial_errors = normalizer.validate_profile(
+        profile_cleared_serial, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert cleared_serial_errors, "Sobrescrita last-write-wins removendo Serial RX deve falhar."
+    assert any("receiver.serial_rx_uarts" in err for err in cleared_serial_errors)
+
+    # 3. Protocolos de motor não-DShot (PWM, ONESHOT125, ONESHOT42, MULTISHOT) e ausência de
+    #    motor_pwm_protocol devem falhar
+    for legacy_protocol in ("PWM", "ONESHOT125", "ONESHOT42", "MULTISHOT"):
+        diff_legacy = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set motor_pwm_protocol = DSHOT600",
+            f"set motor_pwm_protocol = {legacy_protocol}",
+        )
+        profile_legacy = normalizer.normalize_diff_all(diff_legacy)
+        assert profile_legacy["motor_protocol"] == legacy_protocol
+        legacy_errors = normalizer.validate_profile(profile_legacy, normalizer.FC_PROFILE_SCHEMA)
+        assert legacy_errors, (
+            f"Protocolo motor `{legacy_protocol}` deve ser rejeitado (somente DSHOT*)."
+        )
+        assert any("motor_protocol" in err for err in legacy_errors)
+
+    diff_no_motor_proto = "\n".join(
+        line for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines() if "motor_pwm_protocol" not in line
+    )
+    profile_no_motor = normalizer.normalize_diff_all(diff_no_motor_proto)
+    assert "motor_protocol" not in profile_no_motor
+    no_motor_errors = normalizer.validate_profile(profile_no_motor, normalizer.FC_PROFILE_SCHEMA)
+    assert no_motor_errors, "Ausência de motor_pwm_protocol deve falhar em betaflight_diff_all."
+    assert any("motor_protocol" in err for err in no_motor_errors)
+
+    # 4. Todos os protocolos DShot permitidos (DSHOT150/300/600/1200) devem passar
+    for dshot in ("DSHOT150", "DSHOT300", "DSHOT600", "DSHOT1200"):
+        diff_dshot = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set motor_pwm_protocol = DSHOT600",
+            f"set motor_pwm_protocol = {dshot}",
+        )
+        dshot_profile = normalizer.normalize_diff_all(diff_dshot)
+        assert dshot_profile["motor_protocol"] == dshot
+        assert normalizer.validate_profile(dshot_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 5. Desabilitar RX_SERIAL explicitamente (`feature -RX_SERIAL`) deve falhar fail-closed
+    diff_rx_serial_disabled = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nfeature -RX_SERIAL\n"
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(diff_rx_serial_disabled)
+
+    # 6. Invariantes cruzados em validate_profile():
+    #    a) battery.warning_cell_voltage < battery.min_cell_voltage (3.3 < 3.7)
+    base_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    inverted_battery = copy.deepcopy(base_profile)
+    inverted_battery["battery"]["min_cell_voltage"] = 3.7
+    inverted_battery["battery"]["warning_cell_voltage"] = 3.3
+    battery_errors = normalizer.validate_profile(inverted_battery, normalizer.FC_PROFILE_SCHEMA)
+    assert battery_errors, "warning_cell_voltage < min_cell_voltage deve ser rejeitado."
+    assert any("battery.warning_cell_voltage" in err for err in battery_errors)
+
+    #    b) modes.arm.range_start >= modes.arm.range_end (2000 >= 1000 e 1500 == 1500)
+    inverted_arm = copy.deepcopy(base_profile)
+    inverted_arm["modes"]["arm"]["range_start"] = 2000
+    inverted_arm["modes"]["arm"]["range_end"] = 1000
+    arm_errors = normalizer.validate_profile(inverted_arm, normalizer.FC_PROFILE_SCHEMA)
+    assert arm_errors, "modes.arm com range_start > range_end deve ser rejeitado."
+    assert any("modes.arm.range_start" in err for err in arm_errors)
+
+    equal_arm = copy.deepcopy(base_profile)
+    equal_arm["modes"]["arm"]["range_start"] = 1500
+    equal_arm["modes"]["arm"]["range_end"] = 1500
+    equal_arm_errors = normalizer.validate_profile(equal_arm, normalizer.FC_PROFILE_SCHEMA)
+    assert equal_arm_errors, "modes.arm com range_start == range_end deve ser rejeitado."
+    assert any("modes.arm.range_start" in err for err in equal_arm_errors)
+
+    #    c) modes.additional_modes[0] com range_start >= range_end
+    inverted_aux = copy.deepcopy(base_profile)
+    inverted_aux["modes"]["additional_modes"][0]["range_start"] = 1800
+    inverted_aux["modes"]["additional_modes"][0]["range_end"] = 1200
+    aux_errors = normalizer.validate_profile(inverted_aux, normalizer.FC_PROFILE_SCHEMA)
+    assert aux_errors, "additional_modes com range_start >= range_end deve ser rejeitado."
+    assert any("modes.additional_modes.0.range_start" in err for err in aux_errors)
+
+    #    d) Mesmo bypass via bundle integrado deve falhar em validate_profile(bundle, BUNDLE_SCHEMA)
+    forged_bundle = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": inverted_battery,
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    bundle_errors = normalizer.validate_profile(forged_bundle, normalizer.BUNDLE_SCHEMA)
+    assert bundle_errors, "Bundle com invariante cruzado violado deve ser rejeitado."
+    assert any("flight_controller.battery.warning_cell_voltage" in err for err in bundle_errors)
+
+
+@pytest.mark.parametrize(
+    "remapped_channel_map",
+    ["AETR4321", "AETR9999", "AETR1235", "AETR12", "AETR", "AETR12345", "TAER1234"],
+)
+def test_diff_all_rejects_remapped_aux_channel_map(remapped_channel_map: str) -> None:
+    diff_remapped = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "map AETR1234",
+        f"map {remapped_channel_map}",
+    )
+    profile = normalizer.normalize_diff_all(diff_remapped)
+    errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+    assert errors, f"Mapeamento `{remapped_channel_map}` deveria ser rejeitado fail-closed."
+    assert any(
+        "receiver.aux_channel_order" in err or "receiver.channel_map" in err for err in errors
+    )
 
 
 @pytest.mark.parametrize(
@@ -469,62 +616,6 @@ def test_radio_profile_rejects_elrs_below_v3(tx_version: str, rx_version: str) -
     assert forged_errors, (
         f"ELRS {tx_version}/{rx_version} (< 3.x) deve falhar mesmo com major_version_match adulterado."
     )
-
-
-def test_diff_all_rejects_remapped_aux_channel_map() -> None:
-    # Forma curta canônica `map AETR` deve ser aceita e normalizada para `AETR`
-    short_map_diff = VALID_BETAFLIGHT_DIFF_ALL.replace("map AETR1234", "map AETR")
-    short_profile = normalizer.normalize_diff_all(short_map_diff)
-    assert short_profile["receiver"]["channel_map"] == "AETR"
-    assert normalizer.validate_profile(short_profile, normalizer.FC_PROFILE_SCHEMA) == []
-
-    # Qualquer remapeamento AUX que altere o sufixo `1234` (ex.: AETR4321, AETR9999)
-    # ou comprimento inválido deve falhar fail-closed na normalização
-    for invalid_map in ("AETR4321", "AETR9999", "AETR1235", "AETR12", "AETR12345"):
-        remapped_diff = VALID_BETAFLIGHT_DIFF_ALL.replace("map AETR1234", f"map {invalid_map}")
-        with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
-            normalizer.normalize_diff_all(remapped_diff)
-
-
-def test_diff_all_rejects_missing_serial_rx_uart_and_legacy_pwm() -> None:
-    # 1. Linhas `serial` sem bit Serial RX (function_mask & 64 == 0) devem falhar
-    diff_no_serial_rx = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nserial 0 1 115200 57600 0 115200\n"
-    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
-        normalizer.normalize_diff_all(diff_no_serial_rx)
-
-    # 2. Last-write-wins: desativar bit Serial RX na mesma UART deve falhar
-    diff_cleared_serial_rx = (
-        f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\n"
-        "serial 0 64 115200 57600 0 115200\n"
-        "serial 0 0 115200 57600 0 115200\n"
-    )
-    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
-        normalizer.normalize_diff_all(diff_cleared_serial_rx)
-
-    # 3. Bitmask composto com bit 64 ativo (ex.: 65 = MSP + Serial RX) é aceito
-    diff_combined_serial_rx = (
-        f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\n"
-        "serial 0 1 115200 57600 0 115200\n"
-        "serial 1 65 115200 57600 0 115200\n"
-    )
-    combined_profile = normalizer.normalize_diff_all(diff_combined_serial_rx)
-    assert normalizer.validate_profile(combined_profile, normalizer.FC_PROFILE_SCHEMA) == []
-
-    # 4. `motor_pwm_protocol` legado (PWM, ONESHOT125, MULTISHOT) deve falhar
-    for legacy_protocol in ("PWM", "ONESHOT125", "ONESHOT42", "MULTISHOT"):
-        diff_legacy_pwm = (
-            f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nset motor_pwm_protocol = {legacy_protocol}\n"
-        )
-        with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
-            normalizer.normalize_diff_all(diff_legacy_pwm)
-
-    # 5. Protocolos DSHOT permitidos devem passar
-    for dshot_protocol in ("DSHOT150", "DSHOT300", "DSHOT600", "DSHOT1200"):
-        diff_dshot = (
-            f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nset motor_pwm_protocol = {dshot_protocol}\n"
-        )
-        dshot_profile = normalizer.normalize_diff_all(diff_dshot)
-        assert normalizer.validate_profile(dshot_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
 
 def test_validate_profile_rejects_inverted_lipo_thresholds_and_arm_range() -> None:
