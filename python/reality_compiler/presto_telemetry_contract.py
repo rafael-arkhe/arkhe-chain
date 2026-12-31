@@ -2374,12 +2374,170 @@ def project_dora_v1_report_readonly(
     )
 
 
+# ---------------------------------------------------------------------------
+# Submódulo lógico: Contrato Epistêmico Fail-Closed PdM Indústria 4.0 / Arez 2026
+# Separa benchmarks laboratoriais de validação longitudinal em campo, KPIs
+# operacionais industriais e explicabilidade (XAI) sem adicionar arquivos novos.
+# ---------------------------------------------------------------------------
+
+PDM_CONTRACT_VERSION = "pdm-epistemic-boundary-arez2026.v1"
+PDM_MIN_LONGITUDINAL_DAYS = 90
+PDM_MIN_OBSERVED_FAILURE_CYCLES = 1
+PDM_CRITICAL_MIN_LONGITUDINAL_DAYS = 180
+PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES = 3
+PDM_CRITICAL_MIN_ASSET_COHORT = 2
+
+
+class PdmEpistemicBoundaryError(PrestoClaimBoundaryError):
+    """Lançada quando uma alegação PdM Indústria 4.0 viola a fronteira epistêmica fail-closed.
+
+    Bloqueia overclaim de benchmarks laboratoriais, simulações sintéticas ou pilotos curtos
+    como validação longitudinal em campo, ganho de KPI operacional, causa raiz causal via
+    XAI post-hoc ou prontidão para domínios industriais críticos.
+    """
+
+
+class PdmClaimScope(str, Enum):
+    """Escopo epistêmico declarado por um modelo, avaliação ou relatório de Manutenção Preditiva (PdM)."""
+
+    LAB_BENCHMARK_DIAGNOSTIC = "LAB_BENCHMARK_DIAGNOSTIC"
+    SYNTHETIC_FAULT_STRESS_TEST = "SYNTHETIC_FAULT_STRESS_TEST"
+    XAI_CORRELATIONAL_EXPLANATION = "XAI_CORRELATIONAL_EXPLANATION"
+    XAI_CAUSAL_ROOT_CAUSE = "XAI_CAUSAL_ROOT_CAUSE"
+    OPERATIONAL_KPI_IMPACT = "OPERATIONAL_KPI_IMPACT"
+    CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT = "CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT"
+
+
+class PdmEvidenceSourceKind(str, Enum):
+    """Origem empírica da evidência usada para sustentar uma alegação de PdM Indústria 4.0."""
+
+    LAB_BENCHMARK = "lab_benchmark"
+    SYNTHETIC_SIMULATION = "synthetic_simulation"
+    SHORT_TERM_PILOT = "short_term_pilot"
+    LONGITUDINAL_FIELD_VALIDATION = "longitudinal_field_validation"
+
+
+class PdmDomainCriticality(str, Enum):
+    """Criticidade operacional do domínio industrial alvo da alegação PdM."""
+
+    NON_CRITICAL_SANDBOX = "non_critical_sandbox"
+    STANDARD_INDUSTRIAL = "standard_industrial"
+    CRITICAL_INFRASTRUCTURE = "critical_infrastructure"
+
+
+class PdmOperationalKpiKind(str, Enum):
+    """KPIs operacionais industriais que exigem validação longitudinal em campo."""
+
+    MTBF = "mtbf"
+    MTTR = "mttr"
+    OEE = "oee"
+    UNPLANNED_DOWNTIME_RATE = "unplanned_downtime_rate"
+    MAINTENANCE_COST_RATIO = "maintenance_cost_ratio"
+    FALSE_ALARM_RATE = "false_alarm_rate"
+
+
+class PdmXaiMethodKind(str, Enum):
+    """Categoria epistêmica do método de explicabilidade (XAI) empregado em PdM."""
+
+    NONE = "none"
+    POST_HOC_ATTRIBUTION = "post_hoc_attribution"
+    COUNTERFACTUAL_SIMULATED = "counterfactual_simulated"
+    CAUSAL_FIELD_VERIFIED = "causal_field_verified"
+
+
+PDM_NON_FIELD_SOURCES: frozenset[PdmEvidenceSourceKind] = frozenset(
+    {
+        PdmEvidenceSourceKind.LAB_BENCHMARK,
+        PdmEvidenceSourceKind.SYNTHETIC_SIMULATION,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT,
+    }
+)
+
+PDM_FIELD_REQUIRED_SCOPES: frozenset[PdmClaimScope] = frozenset(
+    {
+        PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+        PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+        PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+    }
+)
+
+PDM_POST_HOC_XAI_METHODS: frozenset[PdmXaiMethodKind] = frozenset(
+    {
+        PdmXaiMethodKind.POST_HOC_ATTRIBUTION,
+        PdmXaiMethodKind.COUNTERFACTUAL_SIMULATED,
+    }
+)
+
+PDM_SOURCE_DEFAULT_ORIGIN: Mapping[PdmEvidenceSourceKind, DataOrigin] = MappingProxyType(
+    {
+        PdmEvidenceSourceKind.LAB_BENCHMARK: DataOrigin.DERIVED,
+        PdmEvidenceSourceKind.SYNTHETIC_SIMULATION: DataOrigin.SIMULATION,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT: DataOrigin.DERIVED,
+        PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION: DataOrigin.SENSOR,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PdmFieldValidationEvidence:
+    """Metadados auditáveis de validação longitudinal em campo para ativos industriais."""
+
+    asset_cohort_size: int
+    longitudinal_duration_days: int
+    observed_failure_cycles: int
+    field_evidence_digest_sha256: str
+    independent_maintenance_log_verified: bool = False
+
+
+@dataclass(frozen=True)
+class PdmEpistemicClaimSpec:
+    """Especificação imutável de uma alegação PdM Indústria 4.0 submetida ao portão epistêmico."""
+
+    model_or_report_id: str
+    evidence_source: PdmEvidenceSourceKind
+    claimed_scope: PdmClaimScope
+    domain_criticality: PdmDomainCriticality = PdmDomainCriticality.NON_CRITICAL_SANDBOX
+    data_origin: DataOrigin | None = None
+    operational_kpis: tuple[PdmOperationalKpiKind, ...] = ()
+    xai_method: PdmXaiMethodKind = PdmXaiMethodKind.NONE
+    field_validation: PdmFieldValidationEvidence | None = None
+    benchmark_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PdmEpistemicAssessment:
+    """Resultado auditável da verificação da fronteira epistêmica PdM (Arez 2026)."""
+
+    contract_version: str
+    model_or_report_id: str
+    evidence_source: PdmEvidenceSourceKind
+    data_origin: DataOrigin
+    claimed_scope: PdmClaimScope
+    domain_criticality: PdmDomainCriticality
+    operational_kpis: tuple[PdmOperationalKpiKind, ...]
+    xai_method: PdmXaiMethodKind
+    longitudinal_field_verified: bool
+    allowed: bool
+    boundary_note: str
+    assessment_digest_sha256: str
+
+
 __all__ = [
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
     "EXPECTED_PRESTO_METRIC_COUNT",
     "EXPECTED_SDLC_PHASE_COUNT",
     "NON_PRODUCTION_CAUSAL_DATASETS",
+    "PDM_CONTRACT_VERSION",
+    "PDM_CRITICAL_MIN_ASSET_COHORT",
+    "PDM_CRITICAL_MIN_LONGITUDINAL_DAYS",
+    "PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES",
+    "PDM_FIELD_REQUIRED_SCOPES",
+    "PDM_MIN_LONGITUDINAL_DAYS",
+    "PDM_MIN_OBSERVED_FAILURE_CYCLES",
+    "PDM_NON_FIELD_SOURCES",
+    "PDM_POST_HOC_XAI_METHODS",
+    "PDM_SOURCE_DEFAULT_ORIGIN",
     "PRESTO_CONTRACT_VERSION",
     "PRESTO_METRICS_BY_ID",
     "PRESTO_METRIC_CATALOG",
@@ -2390,6 +2548,15 @@ __all__ = [
     "DoraProjectedMetric",
     "DoraV1BridgeProjection",
     "GHALogsAdapter",
+    "PdmClaimScope",
+    "PdmDomainCriticality",
+    "PdmEpistemicAssessment",
+    "PdmEpistemicBoundaryError",
+    "PdmEpistemicClaimSpec",
+    "PdmEvidenceSourceKind",
+    "PdmFieldValidationEvidence",
+    "PdmOperationalKpiKind",
+    "PdmXaiMethodKind",
     "PerfherderAdapter",
     "PrestoClaimAssessment",
     "PrestoClaimBoundaryError",
