@@ -1325,6 +1325,7 @@ def evaluate_drift_envelope(
     reasons: list[str] = []
     has_missing = False
     has_presto_violation = False
+    has_presto_claim_violation = False
     has_drift_violation = False
     has_latency_violation = False
 
@@ -1496,6 +1497,94 @@ def evaluate_drift_envelope(
                     reasons.append("presto_recoverable_r2_exceeds_envelope")
                 has_presto_violation = True
 
+    claim_boundary_required = bool(
+        canonical_envelope.get("require_presto_claim_boundary")
+        or canonical_envelope.get("sdlc_predictive_model")
+    )
+    record_dataset_kind = canonical_record.get("presto_dataset_kind")
+    record_claimed_scope = canonical_record.get("presto_claimed_scope")
+    record_stat_digest = canonical_record.get("presto_stat_validation_receipt_digest")
+
+    if presto_claim_verdict is not None:
+        if not isinstance(presto_claim_verdict, PrestoClaimAndStatVerdict):
+            raise MlopsTrackingError(
+                "presto_claim_verdict deve implementar o protocolo PrestoClaimAndStatVerdict.",
+                reason="invalid_presto_claim_verdict",
+            )
+        presto_claim_verdict.verify_fail_closed()
+        if (
+            record_stat_digest is not None
+            and presto_claim_verdict.stat_receipt_digest is not None
+            and record_stat_digest != presto_claim_verdict.stat_receipt_digest
+        ):
+            if PRESTO_REASON_STAT_RECEIPT_MISMATCH not in reasons:
+                reasons.append(PRESTO_REASON_STAT_RECEIPT_MISMATCH)
+            has_presto_claim_violation = True
+        if (
+            record_dataset_kind is not None
+            and presto_claim_verdict.dataset_kind is not None
+            and record_dataset_kind != presto_claim_verdict.dataset_kind
+        ):
+            if "presto_dataset_kind_mismatch" not in reasons:
+                reasons.append("presto_dataset_kind_mismatch")
+            has_presto_claim_violation = True
+        if (
+            record_claimed_scope is not None
+            and presto_claim_verdict.claimed_scope is not None
+            and record_claimed_scope != presto_claim_verdict.claimed_scope
+        ):
+            if "presto_claimed_scope_mismatch" not in reasons:
+                reasons.append("presto_claimed_scope_mismatch")
+            has_presto_claim_violation = True
+        if not presto_claim_verdict.passed:
+            has_presto_claim_violation = True
+            for claim_reason in presto_claim_verdict.reasons:
+                if claim_reason not in reasons:
+                    reasons.append(claim_reason)
+        if not presto_claim_verdict.stat_validation_passed:
+            has_presto_claim_violation = True
+            if PRESTO_REASON_STAT_VALIDATION_FAILED not in reasons:
+                reasons.append(PRESTO_REASON_STAT_VALIDATION_FAILED)
+
+    if record_claimed_scope is not None:
+        claim_assessment = evaluate_presto_claim_boundary(
+            model_or_report_id=canonical_record["run_id"],
+            dataset_kind=record_dataset_kind,
+            claimed_scope=record_claimed_scope,
+        )
+        if not claim_assessment.passed:
+            has_presto_claim_violation = True
+            for claim_reason in claim_assessment.reasons:
+                if claim_reason not in reasons:
+                    reasons.append(claim_reason)
+
+    if claim_boundary_required:
+        if record_dataset_kind is not None and record_claimed_scope is None:
+            if "missing_presto_claimed_scope" not in reasons:
+                reasons.append("missing_presto_claimed_scope")
+            has_missing = True
+        if (
+            record_claimed_scope is not None
+            and record_dataset_kind is None
+            and PRESTO_REASON_EPISTEMIC_OVERCLAIM not in reasons
+        ):
+            if "missing_presto_dataset_kind" not in reasons:
+                reasons.append("missing_presto_dataset_kind")
+            has_missing = True
+
+        if record_stat_digest is None:
+            if PRESTO_REASON_MISSING_STAT_RECEIPT not in reasons:
+                reasons.append(PRESTO_REASON_MISSING_STAT_RECEIPT)
+            has_missing = True
+        else:
+            artifact_stat_digest = canonical_record["artifact_digests"].get(
+                "presto_stat_validation_receipt_sha256"
+            )
+            if artifact_stat_digest is not None and artifact_stat_digest != record_stat_digest:
+                if PRESTO_REASON_STAT_RECEIPT_MISMATCH not in reasons:
+                    reasons.append(PRESTO_REASON_STAT_RECEIPT_MISMATCH)
+                has_presto_claim_violation = True
+
     derived_state = _derive_epistemic_state(
         canonical_record,
         passed_artifact_checks=not reasons,
@@ -1520,6 +1609,9 @@ def evaluate_drift_envelope(
         passed = True
     elif has_presto_violation:
         status = DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
+        passed = False
+    elif has_presto_claim_violation:
+        status = DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
         passed = False
     elif has_missing:
         status = DriftVerdictStatus.REJECTED_INVALID_RECORD
