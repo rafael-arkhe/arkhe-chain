@@ -207,6 +207,9 @@ jobs:
       - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
 
+      - name: Run PdM Industry 4.0 epistemic contract consumer suite (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_pdm_epistemic_contract.py
+
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 

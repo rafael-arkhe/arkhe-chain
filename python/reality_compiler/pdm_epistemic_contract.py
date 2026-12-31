@@ -17,11 +17,12 @@ Define no domínio do Reality Compiler (stdlib-only, zero ``assert`` em produç�
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from reality_compiler.ir_contracts import (
     DataOrigin,
@@ -104,13 +105,9 @@ OPERATIONAL_CLAIM_SCOPES: frozenset[PdmClaimScope] = frozenset(
     }
 )
 
-LAB_METRIC_NAMES: frozenset[str] = frozenset(
-    {"accuracy", "recall", "precision", "f1", "rmse"}
-)
+LAB_METRIC_NAMES: frozenset[str] = frozenset({"accuracy", "recall", "precision", "f1", "rmse"})
 
-OPERATIONAL_KPI_NAMES: frozenset[str] = frozenset(
-    {"mttr_hours", "operational_efficiency_delta"}
-)
+OPERATIONAL_KPI_NAMES: frozenset[str] = frozenset({"mttr_hours", "operational_efficiency_delta"})
 
 ALLOWED_FIELD_ORIGINS: frozenset[DataOrigin] = frozenset(
     {
@@ -238,6 +235,127 @@ class PdmEpistemicBoundaryProtocol(Protocol):
     ) -> PdmEpistemicAssessment: ...
 
 
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PdmSchemaValidationError(
+            f"Campo {field_name!r} deve ser string não vazia; recebido {value!r}."
+        )
+    return value.strip()
+
+
+def _require_strict_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PdmSchemaValidationError(
+            f"Campo {field_name!r} deve ser inteiro >= 0 (não booleano); recebido {value!r}."
+        )
+    return value
+
+
+def _validate_optional_finite_metric(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PdmSchemaValidationError(
+            f"Métrica {field_name!r} deve ser número finito (não booleano); recebido {value!r}."
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise PdmSchemaValidationError(
+            f"Métrica {field_name!r} rejeita valor não-finito (NaN/Infinity): {value!r}."
+        )
+    if min_value is not None and numeric < min_value:
+        raise PdmSchemaValidationError(
+            f"Métrica {field_name!r} deve ser >= {min_value}; recebido {numeric}."
+        )
+    if max_value is not None and numeric > max_value:
+        raise PdmSchemaValidationError(
+            f"Métrica {field_name!r} deve ser <= {max_value}; recebido {numeric}."
+        )
+    return numeric
+
+
+def _validate_metric_report(metrics: PdmMetricReport) -> None:
+    if not isinstance(metrics, PdmMetricReport):
+        raise PdmSchemaValidationError(
+            f"Campo 'metrics' deve ser PdmMetricReport; recebido {type(metrics).__name__}."
+        )
+
+    _validate_optional_finite_metric(metrics.accuracy, "accuracy", min_value=0.0, max_value=1.0)
+    _validate_optional_finite_metric(metrics.recall, "recall", min_value=0.0, max_value=1.0)
+    _validate_optional_finite_metric(metrics.precision, "precision", min_value=0.0, max_value=1.0)
+    _validate_optional_finite_metric(metrics.f1, "f1", min_value=0.0, max_value=1.0)
+    _validate_optional_finite_metric(metrics.rmse, "rmse", min_value=0.0)
+    _validate_optional_finite_metric(metrics.mttr_hours, "mttr_hours", min_value=0.0)
+    _validate_optional_finite_metric(
+        metrics.operational_efficiency_delta,
+        "operational_efficiency_delta",
+    )
+
+    if not metrics.lab_metrics_present and not metrics.operational_kpis_present:
+        raise PdmSchemaValidationError(
+            "PdmMetricReport não pode estar vazio: informe ao menos uma métrica laboratorial ou KPI operacional."
+        )
+
+
+def _validate_auditable_xai_disclosure(
+    xai_disclosure: PdmXaiDisclosure | None,
+    report_id: str,
+) -> PdmXaiDisclosure:
+    if xai_disclosure is None:
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: relatório {report_id!r} exige divulgação XAI auditável "
+            "(PdmXaiDisclosure) para domínio crítico."
+        )
+    if not isinstance(xai_disclosure, PdmXaiDisclosure):
+        raise PdmSchemaValidationError(
+            f"Campo 'xai_disclosure' deve ser PdmXaiDisclosure; recebido {type(xai_disclosure).__name__}."
+        )
+
+    if not isinstance(xai_disclosure.method, str) or not xai_disclosure.method.strip():
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: divulgação XAI em {report_id!r} sem método explicável válido."
+        )
+    method_norm = xai_disclosure.method.strip().lower()
+    if method_norm in FORBIDDEN_OPAQUE_XAI_METHODS:
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: método XAI opaco/proibido {xai_disclosure.method!r} em {report_id!r} "
+            "não satisfaz auditabilidade para domínio crítico."
+        )
+
+    if (
+        not isinstance(xai_disclosure.auditable_artifact_uri, str)
+        or not xai_disclosure.auditable_artifact_uri.strip()
+    ):
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: divulgação XAI em {report_id!r} exige 'auditable_artifact_uri' não vazio."
+        )
+
+    if xai_disclosure.human_operator_reviewed is not True:
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: divulgação XAI em {report_id!r} exige revisão humana auditada "
+            "(human_operator_reviewed=True) em domínio crítico."
+        )
+
+    attributions = xai_disclosure.feature_attribution_summary
+    if (
+        not isinstance(attributions, tuple)
+        or not attributions
+        or not all(isinstance(item, str) and item.strip() for item in attributions)
+    ):
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: divulgação XAI em {report_id!r} exige tupla não vazia de "
+            "atribuições de sinais/features ('feature_attribution_summary')."
+        )
+
+    return xai_disclosure
+
+
 def enforce_pdm_epistemic_boundary(
     *,
     model_or_report_id: str,
@@ -250,8 +368,94 @@ def enforce_pdm_epistemic_boundary(
     xai_disclosure: PdmXaiDisclosure | None = None,
 ) -> PdmEpistemicAssessment:
     """Aplica a fronteira epistêmica fail-closed de PdM Indústria 4.0 (Arez et al. 2026)."""
-    raise NotImplementedError(
-        "Interface do contrato PdM definida; implementação pendente no commit subsequente."
+    report_id = _require_non_empty_str(model_or_report_id, "model_or_report_id")
+    if not isinstance(dataset_context, PdmDatasetContext):
+        raise PdmSchemaValidationError(f"dataset_context inválido: {dataset_context!r}.")
+    if not isinstance(task_output, PdmTaskOutput):
+        raise PdmSchemaValidationError(f"task_output inválido: {task_output!r}.")
+    if not isinstance(claimed_scope, PdmClaimScope):
+        raise PdmSchemaValidationError(f"claimed_scope inválido: {claimed_scope!r}.")
+
+    _validate_metric_report(metrics)
+    field_days = _require_strict_non_negative_int(
+        longitudinal_field_days, "longitudinal_field_days"
+    )
+
+    resolved_origin = (
+        PDM_DATASET_DEFAULT_ORIGIN[dataset_context] if data_origin is None else data_origin
+    )
+    if not isinstance(resolved_origin, DataOrigin):
+        raise PdmSchemaValidationError(f"data_origin inválido: {resolved_origin!r}.")
+
+    if xai_disclosure is not None and not isinstance(xai_disclosure, PdmXaiDisclosure):
+        raise PdmSchemaValidationError(
+            f"xai_disclosure inválido: esperado PdmXaiDisclosure, recebido {type(xai_disclosure).__name__}."
+        )
+
+    # 1) Anti-lavagem de DataOrigin para benchmark simulado C-MAPSS
+    if (
+        dataset_context is PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS
+        and resolved_origin in ALLOWED_FIELD_ORIGINS
+    ):
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: relatório {report_id!r} tentou rotular benchmark simulado "
+            f"{dataset_context.value!r} com origem empírica de campo ({resolved_origin.value!r})."
+        )
+
+    # 2) Fronteira fail-closed para promoção operacional ou deploy em domínio crítico
+    if claimed_scope in OPERATIONAL_CLAIM_SCOPES:
+        if dataset_context in LAB_ONLY_DATASET_CONTEXTS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: overclaim epistêmico bloqueado em {report_id!r} — evidência de "
+                f"{dataset_context.value!r} não pode sustentar {claimed_scope.value} sem "
+                "validação longitudinal em campo."
+            )
+
+        if resolved_origin not in ALLOWED_FIELD_ORIGINS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: overclaim epistêmico bloqueado em {report_id!r} — origem "
+                f"{resolved_origin.value!r} não sustenta {claimed_scope.value} "
+                "(exige sensor/experimento em campo)."
+            )
+
+        if field_days < MIN_LONGITUDINAL_FIELD_DAYS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: validação longitudinal insuficiente em {report_id!r} — "
+                f"registrados {field_days} dias em campo, mínimo exigido é "
+                f"{MIN_LONGITUDINAL_FIELD_DAYS} dias para {claimed_scope.value}."
+            )
+
+        missing_kpis = metrics.missing_operational_kpis
+        if missing_kpis:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: promoção para {claimed_scope.value} em {report_id!r} bloqueada — "
+                f"KPIs operacionais obrigatórios ausentes: {list(missing_kpis)} "
+                "(métricas laboratoriais isoladas não autorizam promoção operacional)."
+            )
+
+    # 3) Exigência de XAI auditável para domínios críticos
+    requires_xai = claimed_scope is PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT or (
+        dataset_context is PdmDatasetContext.CRITICAL_DOMAIN_MARITIME
+        and claimed_scope in OPERATIONAL_CLAIM_SCOPES
+    )
+    if requires_xai:
+        _validate_auditable_xai_disclosure(xai_disclosure, report_id)
+
+    return PdmEpistemicAssessment(
+        model_or_report_id=report_id,
+        dataset_context=dataset_context,
+        task_output=task_output,
+        data_origin=resolved_origin,
+        claimed_scope=claimed_scope,
+        metrics=metrics,
+        xai_disclosure=xai_disclosure,
+        longitudinal_field_days=field_days,
+        allowed=True,
+        boundary_note=(
+            f"Escopo {claimed_scope.value} autorizado para {dataset_context.value} "
+            f"(saída={task_output.value}, origem={resolved_origin.value}, "
+            f"campo_longitudinal={field_days}d)."
+        ),
     )
 
 
