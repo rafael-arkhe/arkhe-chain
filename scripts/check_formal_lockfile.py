@@ -50,6 +50,26 @@ ALLOWED_KOTLIN_MOBILE_PATHS = frozenset(
         "p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt",
     }
 )
+EXCLUDED_LANGUAGE_EXTENSIONS: dict[str, str] = {
+    ".jl": "Julia",
+    ".r": "R",
+    ".rmd": "R",
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".hs": "Haskell",
+    ".lhs": "Haskell",
+    ".erl": "Erlang",
+    ".hrl": "Erlang",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".ml": "OCaml",
+    ".mli": "OCaml",
+    ".scala": "Scala",
+    ".sc": "Scala",
+}
+EXCLUDED_LANGUAGE_ADR_ALLOWLISTS: dict[str, tuple[str, frozenset[str]]] = {
+    "Kotlin": (ADR_KOTLIN_EXCEPTION_REL, ALLOWED_KOTLIN_MOBILE_PATHS),
+}
 LANG_INVENTORY_SKIP_DIRS = frozenset(
     {
         ".git",
@@ -236,9 +256,9 @@ def validate_python_requirements_hashes(req_path: Path, rel_path: str) -> list[s
 
 
 def validate_lang_inventory_and_lockfiles(root: Path) -> list[str]:
-    """Validate LANG-001..015 (.kt exception policy) and F6/LANG-I06 lockfile provenance."""
+    """Validate LANG-001..015 (9 excluded languages + ADR-033 allowlist) and F6/LANG-I06 lockfiles."""
     errors: list[str] = []
-    found_kt: list[str] = []
+    found_adr_languages: dict[tuple[str, str], list[str]] = {}
 
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -247,12 +267,22 @@ def validate_lang_inventory_and_lockfiles(root: Path) -> list[str]:
         if _is_skipped_lang_path(rel_posix):
             continue
 
-        if path.suffix == ".kt":
-            found_kt.append(rel_posix)
-            if rel_posix not in ALLOWED_KOTLIN_MOBILE_PATHS:
+        suffix_lower = path.suffix.lower()
+        if suffix_lower in EXCLUDED_LANGUAGE_EXTENSIONS:
+            lang_name = EXCLUDED_LANGUAGE_EXTENSIONS[suffix_lower]
+            adr_entry = EXCLUDED_LANGUAGE_ADR_ALLOWLISTS.get(lang_name)
+            if adr_entry is not None:
+                adr_rel, allowed_paths = adr_entry
+                found_adr_languages.setdefault((lang_name, adr_rel), []).append(rel_posix)
+                if rel_posix not in allowed_paths:
+                    errors.append(
+                        f"LANG-001..015 violation: unregistered {lang_name} file `{rel_posix}` "
+                        "(outside ADR-033 isolated mobile Android allowlist)"
+                    )
+            else:
                 errors.append(
-                    f"LANG-001..015 violation: unregistered Kotlin file `{rel_posix}` "
-                    "(outside ADR-033 isolated mobile Android allowlist)"
+                    f"LANG-001..015 violation: excluded language {lang_name} file `{rel_posix}` "
+                    f"({suffix_lower}) is forbidden without a formal ADR allowlist"
                 )
         elif path.name == "go.mod":
             go_sum = path.with_name("go.sum")
@@ -260,9 +290,10 @@ def validate_lang_inventory_and_lockfiles(root: Path) -> list[str]:
                 errors.append(
                     f"LANG-I06 violation: Go module `{rel_posix}` is missing sibling `go.sum`"
                 )
-            elif _go_mod_has_requires(path) and not go_sum.read_text(
-                encoding="utf-8", errors="replace"
-            ).strip():
+            elif (
+                _go_mod_has_requires(path)
+                and not go_sum.read_text(encoding="utf-8", errors="replace").strip()
+            ):
                 errors.append(
                     f"LANG-I06 violation: `{go_sum.relative_to(root).as_posix()}` is empty "
                     f"while `{rel_posix}` declares `require` directives"
@@ -270,11 +301,12 @@ def validate_lang_inventory_and_lockfiles(root: Path) -> list[str]:
         elif path.name.startswith("requirements") and path.suffix == ".txt":
             errors.extend(validate_python_requirements_hashes(path, rel_posix))
 
-    if found_kt and not (root / ADR_KOTLIN_EXCEPTION_REL).is_file():
-        errors.append(
-            f"LANG-001..015 violation: Kotlin files present ({len(found_kt)}) but "
-            f"`{ADR_KOTLIN_EXCEPTION_REL}` is missing"
-        )
+    for (lang_name, adr_rel), matched_paths in sorted(found_adr_languages.items()):
+        if not (root / adr_rel).is_file():
+            errors.append(
+                f"LANG-001..015 violation: {lang_name} files present ({len(matched_paths)}) but "
+                f"`{adr_rel}` is missing"
+            )
 
     if (root / "pyproject.toml").is_file() and not (root / "uv.lock").is_file():
         errors.append(
@@ -320,7 +352,12 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
         return [f"FAIL_CLOSED: missing CBOR corpus directory `{CBOR_CORPUS_REL}`"]
 
     docs: dict[str, dict[str, object]] = {}
-    for fname in ("manifest.json", "error-registry.json", "traceability.json", "generation-report.json"):
+    for fname in (
+        "manifest.json",
+        "error-registry.json",
+        "traceability.json",
+        "generation-report.json",
+    ):
         doc, err = _load_strict_json(corpus_dir / fname)
         if err is not None:
             errors.append(err)
@@ -336,7 +373,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
 
     for fname, doc in docs.items():
         if doc.get("package_id") != CBOR_CORPUS_PACKAGE_ID:
-            errors.append(f"{CBOR_CORPUS_REL}/{fname}: package_id must be {CBOR_CORPUS_PACKAGE_ID!r}")
+            errors.append(
+                f"{CBOR_CORPUS_REL}/{fname}: package_id must be {CBOR_CORPUS_PACKAGE_ID!r}"
+            )
         if doc.get("status") != CBOR_CORPUS_STATUS:
             errors.append(f"{CBOR_CORPUS_REL}/{fname}: status must be {CBOR_CORPUS_STATUS!r}")
         if doc.get("ssot_repository") != CBOR_CORPUS_SSOT_REPO:
@@ -355,7 +394,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
     else:
         for lock in CBOR_CORPUS_REQUIRED_LOCKS:
             if gov_locks.get(lock) is not True:
-                errors.append(f"{CBOR_CORPUS_REL}/manifest.json: governance lock {lock} must be true")
+                errors.append(
+                    f"{CBOR_CORPUS_REL}/manifest.json: governance lock {lock} must be true"
+                )
 
     gen_locks = generation_report.get("governance_locks")
     if (
@@ -426,7 +467,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
 
     counts = manifest.get("counts")
     if counts != {"positive": 15, "negative": 19, "total": 34}:
-        errors.append(f"{CBOR_CORPUS_REL}/manifest.json: counts must be positive=15, negative=19, total=34")
+        errors.append(
+            f"{CBOR_CORPUS_REL}/manifest.json: counts must be positive=15, negative=19, total=34"
+        )
 
     fixtures = manifest.get("fixtures")
     if not isinstance(fixtures, list) or len(fixtures) != 34:
@@ -461,7 +504,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
                 or fx.get("expected_error_code") is not None
                 or fx.get("error_layer") is not None
             ):
-                errors.append(f"{CBOR_CORPUS_REL}/manifest.json: invalid positive fixture metadata for {fx_id}")
+                errors.append(
+                    f"{CBOR_CORPUS_REL}/manifest.json: invalid positive fixture metadata for {fx_id}"
+                )
         elif cls == "negative":
             neg_ids.add(fx_id)
             if (
@@ -469,9 +514,13 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
                 or not isinstance(fx.get("expected_error_code"), str)
                 or fx.get("error_layer") not in {"cbor_parser_syntax", "schema_profile_validation"}
             ):
-                errors.append(f"{CBOR_CORPUS_REL}/manifest.json: invalid negative fixture metadata for {fx_id}")
+                errors.append(
+                    f"{CBOR_CORPUS_REL}/manifest.json: invalid negative fixture metadata for {fx_id}"
+                )
         else:
-            errors.append(f"{CBOR_CORPUS_REL}/manifest.json: invalid classification {cls!r} for {fx_id}")
+            errors.append(
+                f"{CBOR_CORPUS_REL}/manifest.json: invalid classification {cls!r} for {fx_id}"
+            )
 
         cbor_path = corpus_dir / rel_path
         if not cbor_path.is_file():
@@ -493,9 +542,13 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
             )
 
     if pos_ids != CBOR_CORPUS_POSITIVE_IDS:
-        errors.append(f"{CBOR_CORPUS_REL}/manifest.json: positive fixture IDs must be CBOR-V001..CBOR-V015")
+        errors.append(
+            f"{CBOR_CORPUS_REL}/manifest.json: positive fixture IDs must be CBOR-V001..CBOR-V015"
+        )
     if neg_ids != CBOR_CORPUS_NEGATIVE_IDS:
-        errors.append(f"{CBOR_CORPUS_REL}/manifest.json: negative fixture IDs must be CBOR-N001..CBOR-N019")
+        errors.append(
+            f"{CBOR_CORPUS_REL}/manifest.json: negative fixture IDs must be CBOR-N001..CBOR-N019"
+        )
 
     n002_fx = manifest_by_id.get("CBOR-N002")
     if (
@@ -544,7 +597,10 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
             errors.append(
                 f"{CBOR_CORPUS_REL}/error-registry.json: CBOR-N018 must be in schema_profile_validation and excluded from cbor_parser_syntax"
             )
-        if not syntax_ids.isdisjoint(schema_ids) or (syntax_ids | schema_ids) != CBOR_CORPUS_NEGATIVE_IDS:
+        if (
+            not syntax_ids.isdisjoint(schema_ids)
+            or (syntax_ids | schema_ids) != CBOR_CORPUS_NEGATIVE_IDS
+        ):
             errors.append(
                 f"{CBOR_CORPUS_REL}/error-registry.json: layers must partition CBOR-N001..CBOR-N019"
             )
@@ -554,7 +610,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
         errors.append(f"{CBOR_CORPUS_REL}/error-registry.json: missing normative_rules list")
     else:
         rules_by_id = {
-            r.get("rule_id"): r for r in norm_rules if isinstance(r, dict) and isinstance(r.get("rule_id"), str)
+            r.get("rule_id"): r
+            for r in norm_rules
+            if isinstance(r, dict) and isinstance(r.get("rule_id"), str)
         }
         r_n002 = rules_by_id.get("CBOR-N002-AOS-SUBPROFILE-BOUNDARY")
         if (
@@ -585,7 +643,9 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
         errors.append(f"{CBOR_CORPUS_REL}/error-registry.json: missing error_codes list")
     else:
         code_entries = {
-            e.get("code"): e for e in err_codes if isinstance(e, dict) and isinstance(e.get("code"), str)
+            e.get("code"): e
+            for e in err_codes
+            if isinstance(e, dict) and isinstance(e.get("code"), str)
         }
         non_int_entry = code_entries.get("ERR_CBOR_NON_INTEGER_MAP_KEY")
         if (
@@ -612,21 +672,32 @@ def validate_polyglot_cbor_corpus(root: Path) -> list[str]:
     # Cross-check traceability.json
     trace_rows = traceability.get("fixture_traceability")
     if not isinstance(trace_rows, list) or len(trace_rows) != 34:
-        errors.append(f"{CBOR_CORPUS_REL}/traceability.json: expected exactly 34 fixture_traceability entries")
+        errors.append(
+            f"{CBOR_CORPUS_REL}/traceability.json: expected exactly 34 fixture_traceability entries"
+        )
     else:
         traced_by_id: dict[str, dict[str, object]] = {}
         for row in trace_rows:
             if not isinstance(row, dict) or not isinstance(row.get("fixture_id"), str):
-                errors.append(f"{CBOR_CORPUS_REL}/traceability.json: malformed fixture_traceability row")
+                errors.append(
+                    f"{CBOR_CORPUS_REL}/traceability.json: malformed fixture_traceability row"
+                )
                 continue
             traced_by_id[row["fixture_id"]] = row
         if set(traced_by_id.keys()) != (CBOR_CORPUS_POSITIVE_IDS | CBOR_CORPUS_NEGATIVE_IDS):
-            errors.append(f"{CBOR_CORPUS_REL}/traceability.json: fixture_id set diverges from manifest.json")
+            errors.append(
+                f"{CBOR_CORPUS_REL}/traceability.json: fixture_id set diverges from manifest.json"
+            )
         for fx_id, fx in manifest_by_id.items():
             row = traced_by_id.get(fx_id)
             if not isinstance(row, dict):
                 continue
-            for field in ("classification", "expected_result", "expected_error_code", "error_layer"):
+            for field in (
+                "classification",
+                "expected_result",
+                "expected_error_code",
+                "error_layer",
+            ):
                 if row.get(field) != fx.get(field):
                     errors.append(
                         f"{CBOR_CORPUS_REL}/traceability.json: {fx_id}.{field} diverges from manifest.json"

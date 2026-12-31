@@ -355,3 +355,189 @@ def test_python_validator_enforces_plasma_noise_metadata_fail_closed() -> None:
             plasma_noise=True,
             density_perturb=0.1,
         )
+
+
+# --------------------- envelopes históricos (contrato fail-closed) --------
+
+
+def test_historical_envelope_validator_accepts_sanitized_ideal_and_noisy_envelopes() -> None:
+    from arkhe_rf.quantum_envelope import (
+        build_quantum_execution_envelope,
+        compute_circuit_ir_hash,
+        validate_historical_quantum_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    circuit_src = "// openqasm3-fallback-from-qasm2\nOPENQASM 2.0;\nqreg q[2];\nh q[0];\ncx q[0],q[1];\n"
+    circuit_hash = compute_circuit_ir_hash(circuit_src)
+
+    ideal_env = build_quantum_execution_envelope(
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="historical_static_circuit",
+        sdk_version="openqasm2-historical-archive",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=None,
+        shots=1,
+        calibration_timestamp=None,
+        noise_model_applied=False,
+        authority_eligible=False,
+        signer_id="arkhe-historical-quantum-archive",
+        signed_at="2026-12-30T00:00:00Z",
+        payload={
+            "historical_archive": True,
+            "circuit_source": circuit_src,
+        },
+    )
+    schema_validator.validate(ideal_env)
+    validated_ideal = validate_historical_quantum_envelope(json.dumps(ideal_env), schema_path=SCHEMA_PATH)
+    assert validated_ideal["authority_eligible"] is False
+    assert validated_ideal["noise_model_applied"] is False
+
+    noisy_env = build_quantum_execution_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        backend_name="historical_nisq_noisy_archive",
+        sdk_version="openqasm2-historical-archive",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=None,
+        shots=128,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+        noise_model_applied=True,
+        authority_eligible=False,
+        signer_id="arkhe-historical-quantum-archive",
+        signed_at="2026-12-30T00:00:00Z",
+        payload={
+            "historical_archive": True,
+            "circuit_source": circuit_src,
+            "counts": {"00": 64, "11": 64},
+        },
+    )
+    schema_validator.validate(noisy_env)
+    validated_noisy = validate_historical_quantum_envelope(json.dumps(noisy_env), schema_path=SCHEMA_PATH)
+    assert validated_noisy["authority_eligible"] is False
+    assert validated_noisy["noise_model_applied"] is True
+
+
+@pytest.mark.parametrize(
+    "forbidden_snippet",
+    [
+        "bc1p69jvvzlf0fcfnceh67s6v3ctcdgcdydy6hl6fermqf7f0r8y0pyq5efn47",
+        "bc1q5n4c8ey736k72e8jhd5uyuaquzte7ze0en04wj",
+        "krackpot",
+        "Puzzle 71",
+        "puzzle_71",
+    ],
+)
+def test_historical_envelope_validator_rejects_unsanitized_btc_and_puzzle71_references(
+    forbidden_snippet: str,
+) -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        build_quantum_execution_envelope,
+        compute_circuit_ir_hash,
+        validate_historical_quantum_envelope,
+    )
+
+    circuit_src = f"// {forbidden_snippet}\nOPENQASM 2.0;\nqreg q[1];\nh q[0];\n"
+    env = build_quantum_execution_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        backend_name="historical_nisq_noisy_archive",
+        sdk_version="openqasm2-historical-archive",
+        circuit_ir_format="openqasm3",
+        circuit_hash=compute_circuit_ir_hash(circuit_src),
+        seed=None,
+        shots=128,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+        noise_model_applied=True,
+        authority_eligible=False,
+        signer_id="arkhe-historical-quantum-archive",
+        signed_at="2026-12-30T00:00:00Z",
+        payload={
+            "historical_archive": True,
+            "circuit_source": circuit_src,
+        },
+    )
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        validate_historical_quantum_envelope(json.dumps(env), schema_path=SCHEMA_PATH)
+
+
+def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_flag() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        build_quantum_execution_envelope,
+        compute_circuit_ir_hash,
+        validate_historical_quantum_envelope,
+    )
+
+    circuit_src = "// openqasm3-fallback-from-qasm2\nOPENQASM 2.0;\nqreg q[1];\nh q[0];\n"
+    env = build_quantum_execution_envelope(
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="historical_static_circuit",
+        sdk_version="openqasm2-historical-archive",
+        circuit_ir_format="openqasm3",
+        circuit_hash=compute_circuit_ir_hash(circuit_src),
+        seed=None,
+        shots=1,
+        calibration_timestamp=None,
+        noise_model_applied=False,
+        authority_eligible=False,
+        signer_id="arkhe-historical-quantum-archive",
+        signed_at="2026-12-30T00:00:00Z",
+        payload={
+            "historical_archive": True,
+            "circuit_source": circuit_src,
+        },
+    )
+
+    tampered = copy.deepcopy(env)
+    tampered["payload"]["circuit_source"] = circuit_src + "x q[0];\n"
+    with pytest.raises(QuantumEnvelopeError, match="divergência entre circuit_hash"):
+        validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
+
+    missing_flag = copy.deepcopy(env)
+    missing_flag["payload"]["historical_archive"] = False
+    with pytest.raises(QuantumEnvelopeError, match="historical_archive"):
+        validate_historical_quantum_envelope(json.dumps(missing_flag), schema_path=SCHEMA_PATH)
+
+
+def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
+    """Teste consumidor: todos os artefatos históricos em arkhe-chain obedecem ao schema e sanitização."""
+    from arkhe_rf.quantum_envelope import validate_historical_quantum_envelope
+
+    historical_dir = REPO_ROOT / "python" / "packages" / "arkhe-quantum-validator" / "historical"
+    assert historical_dir.is_dir(), f"Diretório histórico ausente em {historical_dir}"
+
+    envelope_files = sorted(historical_dir.glob("*.envelope.json"))
+    expected_names = {
+        "circuit_513_encoding.envelope.json",
+        "grover_6_011001.envelope.json",
+        "grover_6_011001_nisq_noisy_archive.envelope.json",
+    }
+    found_names = {path.name for path in envelope_files}
+    assert expected_names.issubset(found_names), (
+        f"Envelopes históricos ausentes: {sorted(expected_names - found_names)}"
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    validated_by_name: dict[str, dict] = {}
+    for path in envelope_files:
+        raw_text = path.read_text(encoding="utf-8")
+        env = validate_historical_quantum_envelope(raw_text, schema_path=SCHEMA_PATH)
+        schema_validator.validate(env)
+        assert env["authority_eligible"] is False
+        assert env["provenance_signature"]["payload_sha256"] == _canonical_provenance_sha256(env)
+        validated_by_name[path.name] = env
+
+    noisy_archive = validated_by_name["grover_6_011001_nisq_noisy_archive.envelope.json"]
+    assert noisy_archive["execution_regime"] == "local_aer_noisy"
+    assert noisy_archive["provider"] == "qiskit_aer_simulator"
+    assert noisy_archive["noise_model_applied"] is True
+    assert noisy_archive["authority_eligible"] is False
+    assert noisy_archive["shots"] == 128
+    assert noisy_archive["payload"]["sanitized"] is True
+    assert sum(noisy_archive["payload"]["counts"].values()) == 128

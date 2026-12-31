@@ -91,8 +91,8 @@ LOCKED_TELEMETRY_AND_EVAL_DEPS: tuple[LockedDepSpec, ...] = (
         name="tracing",
         ecosystem="cargo",
         lockfile="Cargo.lock",
-        exact_version="0.1.44",
-        expected_hash="63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100",
+        exact_version="0.1.45",
+        expected_hash="9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77",
         role="telemetry",
     ),
     LockedDepSpec(
@@ -107,8 +107,8 @@ LOCKED_TELEMETRY_AND_EVAL_DEPS: tuple[LockedDepSpec, ...] = (
         name="tracing-subscriber",
         ecosystem="cargo",
         lockfile="Cargo.lock",
-        exact_version="0.3.23",
-        expected_hash="cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319",
+        exact_version="0.3.24",
+        expected_hash="9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213",
         role="telemetry",
     ),
     LockedDepSpec(

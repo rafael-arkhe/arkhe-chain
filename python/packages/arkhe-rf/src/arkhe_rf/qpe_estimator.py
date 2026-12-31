@@ -342,7 +342,8 @@ def run_qpe_with_plasma_noise(
     `confidence` são degradados pelo modelo de saturação, e o resultado
     ganha os campos `plasma_noise` e `density_perturb`, reconstruindo
     `quantum_execution_envelope` em `execution_regime="local_aer_noisy"`
-    com `noise_model_applied=True` e `authority_eligible=False`.
+    com `noise_model_applied=True`, `authority_eligible=False` e `payload`
+    sincronizado com os valores perturbados.
     """
     result = run_qpe(
         unitary_phase,
@@ -370,6 +371,9 @@ def run_qpe_with_plasma_noise(
         base_payload = dict(base_env.get("payload", {}))
         base_payload["density_perturb"] = dp
         base_payload["phi_estimated"] = float(result["phi_estimated"])
+        base_payload["k_decimal"] = result["k_decimal"]
+        base_payload["confidence"] = float(result["confidence"])
+        base_payload["noise_model"] = result["noise_model"]
         base_payload["plasma_noise"] = True
         base_payload["plasma_phase_noise"] = float(noise["phase_noise"])
 

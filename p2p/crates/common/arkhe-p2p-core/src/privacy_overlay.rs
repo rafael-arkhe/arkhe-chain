@@ -43,6 +43,11 @@ pub const TOR_ONION_PRIVACY_NOTICE: &str =
 pub const WIREGUARD_PRIVACY_NOTICE: &str =
     "MODO WIREGUARD: tráfego encapsulado exclusivamente por gateway WireGuard dedicado verificado sem rota clearnet não autorizada";
 
+/// Aviso de privacidade para sessões verificadas via Tor `.onion` v3 sobre túnel WireGuard
+/// (`P2P-AC14`/`P2P-AC15`).
+pub const TOR_OVER_WIREGUARD_PRIVACY_NOTICE: &str =
+    "MODO TOR_OVER_WIREGUARD: tráfego roteado exclusivamente por gateway Tor .onion v3 encapsulado em túnel WireGuard dedicado verificado (IP não exposto a clearnet/STUN/TURN)";
+
 /// Comprimento exato do rótulo base32 de um endereço Tor `.onion` v3 (35 bytes = 56 chars base32).
 pub const TOR_V3_ONION_LABEL_LEN: usize = 56;
 
@@ -120,6 +125,9 @@ pub enum PrivacyMode {
     TorOnion,
     /// Modo privado via gateway dedicado WireGuard (sem fallback para clearnet).
     WireGuard,
+    /// Modo privado composto via gateway Tor `.onion` v3 encapsulado em túnel WireGuard dedicado
+    /// (exige simultaneamente Tor e WireGuard saudáveis, sem fallback para clearnet).
+    TorOverWireGuard,
 }
 
 impl PrivacyMode {
@@ -129,6 +137,7 @@ impl PrivacyMode {
             Self::Standard => "standard",
             Self::TorOnion => "tor_onion",
             Self::WireGuard => "wireguard",
+            Self::TorOverWireGuard => "tor_over_wireguard",
         }
     }
 
@@ -139,17 +148,20 @@ impl PrivacyMode {
 
     /// Indica se o modo exige um gateway de overlay dedicado e verificado em `PersistentService`.
     pub const fn requires_overlay_gateway(&self) -> bool {
-        matches!(self, Self::TorOnion | Self::WireGuard)
+        matches!(
+            self,
+            Self::TorOnion | Self::WireGuard | Self::TorOverWireGuard
+        )
     }
 
     /// Indica se o modo exige gateway/sidecar Tor saudável (`P2P-AC13`/`P2P-AC14`).
     pub const fn requires_tor(&self) -> bool {
-        matches!(self, Self::TorOnion)
+        matches!(self, Self::TorOnion | Self::TorOverWireGuard)
     }
 
     /// Indica se o modo exige gateway/túnel WireGuard ativo (`P2P-AC15`).
     pub const fn requires_wireguard(&self) -> bool {
-        matches!(self, Self::WireGuard)
+        matches!(self, Self::WireGuard | Self::TorOverWireGuard)
     }
 
     /// Indica se a discagem clearnet direta é permitida (apenas em `PrivacyMode::Standard`).
@@ -163,6 +175,7 @@ impl PrivacyMode {
             Self::Standard => STANDARD_IP_EXPOSURE_NOTICE,
             Self::TorOnion => TOR_ONION_PRIVACY_NOTICE,
             Self::WireGuard => WIREGUARD_PRIVACY_NOTICE,
+            Self::TorOverWireGuard => TOR_OVER_WIREGUARD_PRIVACY_NOTICE,
         }
     }
 }
@@ -183,9 +196,12 @@ impl std::str::FromStr for PrivacyMode {
             | "tor-only" => Ok(Self::TorOnion),
             "wireguard" | "wg" | "wireguard_required" | "wireguard-required" | "wireguard_only"
             | "wireguard-only" => Ok(Self::WireGuard),
+            "tor_over_wireguard" | "tor-over-wireguard" | "tor_over_wg" | "tor-over-wg" => {
+                Ok(Self::TorOverWireGuard)
+            }
             other => Err(PrivacyOverlayError::InvalidTorConfig {
                 reason: format!(
-                    "PrivacyMode inválido ('{other}'): use standard, tor_onion ou wireguard"
+                    "PrivacyMode inválido ('{other}'): use standard, tor_onion, wireguard ou tor_over_wireguard"
                 ),
             }),
         }
@@ -246,6 +262,11 @@ pub enum OverlayGatewayTarget {
     Tor(TorGatewayConfig),
     /// Gateway WireGuard dedicado.
     WireGuard(WireGuardGatewayConfig),
+    /// Gateway composto Tor `.onion` v3 encapsulado em túnel WireGuard dedicado.
+    TorOverWireGuard {
+        tor: TorGatewayConfig,
+        wireguard: WireGuardGatewayConfig,
+    },
 }
 
 /// Vínculo de sessão entre o domínio chamador e o gateway de overlay P3 (`I-06` / `P2P-AC28`).
@@ -704,142 +725,98 @@ impl<P: OverlayGatewayHealthProbe> PrivacyOverlayEnforcer<P> {
         // `PersistentService`.
         let delegated_token = self.validate_session_binding(request, now_unix_secs)?;
 
-        // Valida compatibilidade entre modo e configuração e executa a sonda de saúde.
-        let (gateway_id, expected_daemon, max_age_secs, status) =
-            self.validate_and_probe_gateway(request, now_unix_secs)?;
+        // Valida compatibilidade entre modo e configuração e executa a(s) sonda(s) de saúde.
+        let (gateway_id, hosted_by_domain, audit_daemon) =
+            match (request.requested_mode, &request.gateway_target) {
+                (PrivacyMode::TorOnion, OverlayGatewayTarget::Tor(cfg)) => {
+                    let status = self.validate_and_probe_tor(request, cfg, now_unix_secs)?;
+                    self.verify_gateway_status(
+                        request,
+                        &cfg.gateway_id,
+                        OverlayDaemonKind::TorGateway,
+                        cfg.max_circuit_age_secs,
+                        &status,
+                        delegated_token,
+                        now_unix_secs,
+                    )?;
+                    (
+                        cfg.gateway_id.clone(),
+                        status.gateway_domain,
+                        Some(OverlayDaemonKind::TorGateway),
+                    )
+                }
+                (PrivacyMode::WireGuard, OverlayGatewayTarget::WireGuard(cfg)) => {
+                    let status = self.validate_and_probe_wireguard(request, cfg, now_unix_secs)?;
+                    self.verify_gateway_status(
+                        request,
+                        &cfg.gateway_id,
+                        OverlayDaemonKind::WireGuardGateway,
+                        cfg.max_handshake_age_secs,
+                        &status,
+                        delegated_token,
+                        now_unix_secs,
+                    )?;
+                    (
+                        cfg.gateway_id.clone(),
+                        status.gateway_domain,
+                        Some(OverlayDaemonKind::WireGuardGateway),
+                    )
+                }
+                (
+                    PrivacyMode::TorOverWireGuard,
+                    OverlayGatewayTarget::TorOverWireGuard { tor, wireguard },
+                ) => {
+                    let wg_status =
+                        self.validate_and_probe_wireguard(request, wireguard, now_unix_secs)?;
+                    self.verify_gateway_status(
+                        request,
+                        &wireguard.gateway_id,
+                        OverlayDaemonKind::WireGuardGateway,
+                        wireguard.max_handshake_age_secs,
+                        &wg_status,
+                        delegated_token,
+                        now_unix_secs,
+                    )?;
 
-        // Garante que o gateway verificado pela sonda reside em `PersistentService`.
-        if let Err(err) = validate_daemon_hosting(status.gateway_domain, expected_daemon) {
-            self.emit_audit(
-                PrivacyAuditEventKind::DaemonHostingDenied,
-                status.gateway_domain,
-                Some(request.requested_mode),
-                Some(expected_daemon),
-                Some(gateway_id.clone()),
-                now_unix_secs,
-                true,
-                err.to_string(),
-            );
-            return Err(err);
-        }
+                    let tor_status = self.validate_and_probe_tor(request, tor, now_unix_secs)?;
+                    self.verify_gateway_status(
+                        request,
+                        &tor.gateway_id,
+                        OverlayDaemonKind::TorGateway,
+                        tor.max_circuit_age_secs,
+                        &tor_status,
+                        delegated_token,
+                        now_unix_secs,
+                    )?;
 
-        if status.gateway_id != gateway_id || status.daemon_kind != expected_daemon {
-            let err = PrivacyOverlayError::GatewayUnavailable {
-                mode: request.requested_mode,
-                gateway_id: gateway_id.clone(),
-                reason: format!(
-                    "identidade de gateway divergente na sonda (recebido '{}' / '{}')",
-                    status.gateway_id,
-                    status.daemon_kind.as_str()
-                ),
+                    (
+                        format!("{}+{}", tor.gateway_id, wireguard.gateway_id),
+                        tor_status.gateway_domain,
+                        None,
+                    )
+                }
+                (requested_mode, _) => {
+                    let err = PrivacyOverlayError::ModeTargetMismatch { requested_mode };
+                    self.emit_audit(
+                        PrivacyAuditEventKind::InvalidConfigRejected,
+                        request.caller_domain,
+                        Some(requested_mode),
+                        None,
+                        None,
+                        now_unix_secs,
+                        true,
+                        err.to_string(),
+                    );
+                    return Err(err);
+                }
             };
-            self.emit_audit(
-                PrivacyAuditEventKind::GatewayUnavailableRejected,
-                request.caller_domain,
-                Some(request.requested_mode),
-                Some(expected_daemon),
-                Some(gateway_id),
-                now_unix_secs,
-                true,
-                err.to_string(),
-            );
-            return Err(err);
-        }
-
-        if !status.available {
-            let err = PrivacyOverlayError::GatewayUnavailable {
-                mode: request.requested_mode,
-                gateway_id: gateway_id.clone(),
-                reason: "gateway dedicado reportou indisponibilidade (fallback clearnet bloqueado)"
-                    .to_string(),
-            };
-            self.emit_audit(
-                PrivacyAuditEventKind::GatewayUnavailableRejected,
-                request.caller_domain,
-                Some(request.requested_mode),
-                Some(expected_daemon),
-                Some(gateway_id),
-                now_unix_secs,
-                true,
-                err.to_string(),
-            );
-            return Err(err);
-        }
-
-        if !status.circuit_verified {
-            let err = PrivacyOverlayError::UnverifiedCircuit {
-                mode: request.requested_mode,
-                gateway_id: gateway_id.clone(),
-            };
-            self.emit_audit(
-                PrivacyAuditEventKind::UnverifiedCircuitRejected,
-                request.caller_domain,
-                Some(request.requested_mode),
-                Some(expected_daemon),
-                Some(gateway_id),
-                now_unix_secs,
-                true,
-                err.to_string(),
-            );
-            return Err(err);
-        }
-
-        // Verifica frescor do handshake/circuito sem permitir timestamps futuros nem expirados.
-        let is_fresh = match status.last_handshake_at_secs {
-            Some(ts) if ts <= now_unix_secs => now_unix_secs - ts <= max_age_secs,
-            _ => false,
-        };
-        if !is_fresh {
-            let err = PrivacyOverlayError::StaleHandshake {
-                mode: request.requested_mode,
-                gateway_id: gateway_id.clone(),
-                last_handshake_at_secs: status.last_handshake_at_secs,
-                now_unix_secs,
-                max_age_secs,
-            };
-            self.emit_audit(
-                PrivacyAuditEventKind::StaleHandshakeRejected,
-                request.caller_domain,
-                Some(request.requested_mode),
-                Some(expected_daemon),
-                Some(gateway_id),
-                now_unix_secs,
-                true,
-                err.to_string(),
-            );
-            return Err(err);
-        }
-
-        // Se a sessão for delegada (obrigatório em BrowserNode e ServerlessStateless), o gateway
-        // deve atestar o mesmo digest de sessão apresentado pelo chamador.
-        if let Some(expected_token) = delegated_token {
-            if status.session_attestation_digest != Some(expected_token) {
-                let err = PrivacyOverlayError::UnverifiedGatewaySession {
-                    domain: request.caller_domain,
-                    requested_mode: request.requested_mode,
-                    reason: "digest de atestação da sessão delegada não confirmado pelo gateway P3"
-                        .to_string(),
-                };
-                self.emit_audit(
-                    PrivacyAuditEventKind::UnverifiedBrowserSessionRejected,
-                    request.caller_domain,
-                    Some(request.requested_mode),
-                    Some(expected_daemon),
-                    Some(gateway_id),
-                    now_unix_secs,
-                    true,
-                    err.to_string(),
-                );
-                return Err(err);
-            }
-        }
 
         let is_delegated_gateway = delegated_token.is_some();
         let session_digest = compute_session_digest(
             request.caller_domain,
             request.requested_mode,
             Some(&gateway_id),
-            Some(status.gateway_domain),
+            Some(hosted_by_domain),
             is_delegated_gateway,
             now_unix_secs,
         );
@@ -848,7 +825,7 @@ impl<P: OverlayGatewayHealthProbe> PrivacyOverlayEnforcer<P> {
             PrivacyAuditEventKind::PrivacySessionEstablished,
             request.caller_domain,
             Some(request.requested_mode),
-            Some(expected_daemon),
+            audit_daemon,
             Some(gateway_id.clone()),
             now_unix_secs,
             false,
@@ -856,7 +833,7 @@ impl<P: OverlayGatewayHealthProbe> PrivacyOverlayEnforcer<P> {
                 "sessão '{}' verificada via gateway '{}' em '{}' (delegada={is_delegated_gateway})",
                 request.requested_mode.as_str(),
                 gateway_id,
-                status.gateway_domain.as_str()
+                hosted_by_domain.as_str()
             ),
         );
 
@@ -866,7 +843,7 @@ impl<P: OverlayGatewayHealthProbe> PrivacyOverlayEnforcer<P> {
             ip_visible_to_peer_or_relay: request.requested_mode.is_ip_visible_to_peer_or_relay(),
             ip_exposure_disclosure: request.requested_mode.ip_disclosure_notice().to_string(),
             gateway_id: Some(gateway_id),
-            hosted_by_domain: Some(status.gateway_domain),
+            hosted_by_domain: Some(hosted_by_domain),
             is_delegated_gateway,
             verified_at_secs: now_unix_secs,
             session_digest,
@@ -1006,89 +983,206 @@ impl<P: OverlayGatewayHealthProbe> PrivacyOverlayEnforcer<P> {
         }
     }
 
-    fn validate_and_probe_gateway(
+    fn validate_and_probe_tor(
         &mut self,
         request: &PrivacySessionRequest,
+        cfg: &TorGatewayConfig,
         now_unix_secs: u64,
-    ) -> Result<(String, OverlayDaemonKind, u64, GatewayHealthStatus), PrivacyOverlayError> {
-        match (request.requested_mode, &request.gateway_target) {
-            (PrivacyMode::TorOnion, OverlayGatewayTarget::Tor(cfg)) => {
-                if let Err(err) = cfg.validate() {
-                    self.emit_audit(
-                        PrivacyAuditEventKind::InvalidConfigRejected,
-                        request.caller_domain,
-                        Some(PrivacyMode::TorOnion),
-                        Some(OverlayDaemonKind::TorGateway),
-                        Some(cfg.gateway_id.clone()),
-                        now_unix_secs,
-                        true,
-                        err.to_string(),
-                    );
-                    return Err(err);
-                }
-                let status = self.probe.probe_tor(cfg).inspect_err(|err| {
-                    self.emit_probe_error(
-                        request.caller_domain,
-                        PrivacyMode::TorOnion,
-                        OverlayDaemonKind::TorGateway,
-                        &cfg.gateway_id,
-                        now_unix_secs,
-                        err,
-                    );
-                })?;
-                Ok((
-                    cfg.gateway_id.clone(),
-                    OverlayDaemonKind::TorGateway,
-                    cfg.max_circuit_age_secs,
-                    status,
-                ))
-            }
-            (PrivacyMode::WireGuard, OverlayGatewayTarget::WireGuard(cfg)) => {
-                if let Err(err) = cfg.validate() {
-                    self.emit_audit(
-                        PrivacyAuditEventKind::InvalidConfigRejected,
-                        request.caller_domain,
-                        Some(PrivacyMode::WireGuard),
-                        Some(OverlayDaemonKind::WireGuardGateway),
-                        Some(cfg.gateway_id.clone()),
-                        now_unix_secs,
-                        true,
-                        err.to_string(),
-                    );
-                    return Err(err);
-                }
-                let status = self.probe.probe_wireguard(cfg).inspect_err(|err| {
-                    self.emit_probe_error(
-                        request.caller_domain,
-                        PrivacyMode::WireGuard,
-                        OverlayDaemonKind::WireGuardGateway,
-                        &cfg.gateway_id,
-                        now_unix_secs,
-                        err,
-                    );
-                })?;
-                Ok((
-                    cfg.gateway_id.clone(),
-                    OverlayDaemonKind::WireGuardGateway,
-                    cfg.max_handshake_age_secs,
-                    status,
-                ))
-            }
-            (requested_mode, _) => {
-                let err = PrivacyOverlayError::ModeTargetMismatch { requested_mode };
+    ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
+        if let Err(err) = cfg.validate() {
+            self.emit_audit(
+                PrivacyAuditEventKind::InvalidConfigRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(OverlayDaemonKind::TorGateway),
+                Some(cfg.gateway_id.clone()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        self.probe.probe_tor(cfg).inspect_err(|err| {
+            self.emit_probe_error(
+                request.caller_domain,
+                request.requested_mode,
+                OverlayDaemonKind::TorGateway,
+                &cfg.gateway_id,
+                now_unix_secs,
+                err,
+            );
+        })
+    }
+
+    fn validate_and_probe_wireguard(
+        &mut self,
+        request: &PrivacySessionRequest,
+        cfg: &WireGuardGatewayConfig,
+        now_unix_secs: u64,
+    ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
+        if let Err(err) = cfg.validate() {
+            self.emit_audit(
+                PrivacyAuditEventKind::InvalidConfigRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(OverlayDaemonKind::WireGuardGateway),
+                Some(cfg.gateway_id.clone()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        self.probe.probe_wireguard(cfg).inspect_err(|err| {
+            self.emit_probe_error(
+                request.caller_domain,
+                request.requested_mode,
+                OverlayDaemonKind::WireGuardGateway,
+                &cfg.gateway_id,
+                now_unix_secs,
+                err,
+            );
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_gateway_status(
+        &mut self,
+        request: &PrivacySessionRequest,
+        gateway_id: &str,
+        expected_daemon: OverlayDaemonKind,
+        max_age_secs: u64,
+        status: &GatewayHealthStatus,
+        delegated_token: Option<Digest32>,
+        now_unix_secs: u64,
+    ) -> Result<(), PrivacyOverlayError> {
+        // Garante que o gateway verificado pela sonda reside em `PersistentService`.
+        if let Err(err) = validate_daemon_hosting(status.gateway_domain, expected_daemon) {
+            self.emit_audit(
+                PrivacyAuditEventKind::DaemonHostingDenied,
+                status.gateway_domain,
+                Some(request.requested_mode),
+                Some(expected_daemon),
+                Some(gateway_id.to_string()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        if status.gateway_id != gateway_id || status.daemon_kind != expected_daemon {
+            let err = PrivacyOverlayError::GatewayUnavailable {
+                mode: request.requested_mode,
+                gateway_id: gateway_id.to_string(),
+                reason: format!(
+                    "identidade de gateway divergente na sonda (recebido '{}' / '{}')",
+                    status.gateway_id,
+                    status.daemon_kind.as_str()
+                ),
+            };
+            self.emit_audit(
+                PrivacyAuditEventKind::GatewayUnavailableRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(expected_daemon),
+                Some(gateway_id.to_string()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        if !status.available {
+            let err = PrivacyOverlayError::GatewayUnavailable {
+                mode: request.requested_mode,
+                gateway_id: gateway_id.to_string(),
+                reason: "gateway dedicado reportou indisponibilidade (fallback clearnet bloqueado)"
+                    .to_string(),
+            };
+            self.emit_audit(
+                PrivacyAuditEventKind::GatewayUnavailableRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(expected_daemon),
+                Some(gateway_id.to_string()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        if !status.circuit_verified {
+            let err = PrivacyOverlayError::UnverifiedCircuit {
+                mode: request.requested_mode,
+                gateway_id: gateway_id.to_string(),
+            };
+            self.emit_audit(
+                PrivacyAuditEventKind::UnverifiedCircuitRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(expected_daemon),
+                Some(gateway_id.to_string()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        // Verifica frescor do handshake/circuito sem permitir timestamps futuros nem expirados.
+        let is_fresh = match status.last_handshake_at_secs {
+            Some(ts) if ts <= now_unix_secs => now_unix_secs - ts <= max_age_secs,
+            _ => false,
+        };
+        if !is_fresh {
+            let err = PrivacyOverlayError::StaleHandshake {
+                mode: request.requested_mode,
+                gateway_id: gateway_id.to_string(),
+                last_handshake_at_secs: status.last_handshake_at_secs,
+                now_unix_secs,
+                max_age_secs,
+            };
+            self.emit_audit(
+                PrivacyAuditEventKind::StaleHandshakeRejected,
+                request.caller_domain,
+                Some(request.requested_mode),
+                Some(expected_daemon),
+                Some(gateway_id.to_string()),
+                now_unix_secs,
+                true,
+                err.to_string(),
+            );
+            return Err(err);
+        }
+
+        // Se a sessão for delegada (obrigatório em BrowserNode e ServerlessStateless), o gateway
+        // deve atestar o mesmo digest de sessão apresentado pelo chamador.
+        if let Some(expected_token) = delegated_token {
+            if status.session_attestation_digest != Some(expected_token) {
+                let err = PrivacyOverlayError::UnverifiedGatewaySession {
+                    domain: request.caller_domain,
+                    requested_mode: request.requested_mode,
+                    reason: "digest de atestação da sessão delegada não confirmado pelo gateway P3"
+                        .to_string(),
+                };
                 self.emit_audit(
-                    PrivacyAuditEventKind::InvalidConfigRejected,
+                    PrivacyAuditEventKind::UnverifiedBrowserSessionRejected,
                     request.caller_domain,
-                    Some(requested_mode),
-                    None,
-                    None,
+                    Some(request.requested_mode),
+                    Some(expected_daemon),
+                    Some(gateway_id.to_string()),
                     now_unix_secs,
                     true,
                     err.to_string(),
                 );
-                Err(err)
+                return Err(err);
             }
         }
+
+        Ok(())
     }
 
     fn emit_probe_error(

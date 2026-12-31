@@ -318,7 +318,38 @@ def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
     assert env["authority_eligible"] is False
     assert isinstance(env["calibration_timestamp"], str) and len(env["calibration_timestamp"]) > 0
     assert env["payload"]["plasma_noise"] is True
+    assert env["payload"]["plasma_phase_noise"] == pytest.approx(res["plasma_noise"])
     assert env["payload"]["density_perturb"] == pytest.approx(0.1)
     assert env["payload"]["phi_estimated"] == pytest.approx(res["phi_estimated"])
+    assert env["payload"]["k_decimal"] == res["k_decimal"]
+    assert env["payload"]["confidence"] == pytest.approx(res["confidence"])
     assert res["execution_regime"] == "local_aer_noisy"
     assert res["authority_eligible"] is False
+
+    clean = run_qpe_with_plasma_noise(
+        unitary_phase=0.25,
+        n_est=3,
+        shots=256,
+        density_perturb=0.0,
+        seed=42,
+        simulation_mode="ideal_statevector",
+    )
+    assert "execution_envelope" not in clean
+    clean_env = validate_quantum_execution_envelope(clean["quantum_execution_envelope"])
+    assert clean_env["execution_regime"] == "local_aer_ideal"
+    assert clean_env["noise_model_applied"] is False
+
+    noisy_aer = run_qpe_with_plasma_noise(
+        unitary_phase=0.25,
+        n_est=3,
+        shots=256,
+        density_perturb=0.1,
+        seed=42,
+        simulation_mode="noisy_simulator",
+    )
+    assert "execution_envelope" not in noisy_aer
+    noisy_aer_env = validate_quantum_execution_envelope(noisy_aer["quantum_execution_envelope"])
+    assert noisy_aer_env["execution_regime"] == "local_aer_noisy"
+    assert noisy_aer_env["noise_model_applied"] is True
+    assert noisy_aer_env["payload"]["density_perturb"] == pytest.approx(0.1)
+    assert noisy_aer_env["payload"]["phi_estimated"] == pytest.approx(noisy_aer["phi_estimated"])

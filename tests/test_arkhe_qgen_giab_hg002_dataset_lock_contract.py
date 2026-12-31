@@ -2,7 +2,8 @@
 
 Guardrail mecânico:
   - Qualquer remoção, movimentação ou adulteração de
-    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` (alteração de qualquer uma
+    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` ou do schema
+    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-001.schema.json` (alteração de qualquer uma
     das 38 flags de estado final, injeção de digest SHA-256 fora da allowlist estrita de
     evidência documental/secundária, omissão de níveis epistêmicos, campos FASTQ, estados de
     integridade, portões DL-G01..G08, testes QGEN-DL-AT-001..022 ou bloqueadores DL-B01..B17,
@@ -18,9 +19,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_DOC_PATH = REPO_ROOT / "docs" / "contracts" / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md"
+SCHEMA_PATH = (
+    REPO_ROOT / "docs" / "contracts" / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-001.schema.json"
+)
 
 DEEPVARIANT_DOCUMENTARY_DIGEST_HEX = (
     "962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
@@ -627,3 +632,160 @@ def test_adversarial_acceptance_test_marked_passed_fails_closed(test_id: str) ->
     )
     with pytest.raises(ValueError, match=f"{test_id} deve estar marcado como `NOT_RUN`"):
         validate_contract_document(tampered)
+
+
+# ---------------------------------------------------------------------------
+# Validação JSON Schema Draft 2020-12 fail-closed de qgen_hg002_dataset_lock.json
+# ---------------------------------------------------------------------------
+
+
+def _load_dataset_lock_schema(path: Path = SCHEMA_PATH) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Schema JSON obrigatório ausente: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _iter_object_schemas(node: Any, path: str = "$") -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            found.append((path, node))
+        for key, value in node.items():
+            found.extend(_iter_object_schemas(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            found.extend(_iter_object_schemas(item, f"{path}[{idx}]"))
+    return found
+
+
+def test_dataset_lock_schema_exists_is_draft_2020_12_and_strictly_closed() -> None:
+    """Valida meta-schema Draft 2020-12, 38 flags, 13 campos FASTQ, 7 estados e allowlist."""
+    schema = _load_dataset_lock_schema()
+    assert schema.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
+    Draft202012Validator.check_schema(schema)
+
+    assert set(schema["properties"]["final_state_flags"]["required"]) == set(
+        FINAL_STATE_FLAGS.keys()
+    )
+    assert len(schema["properties"]["final_state_flags"]["required"]) == 38
+    assert schema["$defs"]["fastq_entry"]["required"] == list(EXPECTED_FASTQ_FIELDS)
+    assert schema["$defs"]["fastq_integrity_state"]["enum"] == list(EXPECTED_INTEGRITY_STATES)
+    assert "QUARANTINED" in schema["$defs"]["fastq_integrity_state"]["enum"]
+
+    object_nodes = _iter_object_schemas(schema)
+    assert len(object_nodes) >= 18
+    for node_path, node in object_nodes:
+        assert node.get("additionalProperties") is False, (
+            f"{SCHEMA_PATH.name}:{node_path} deve declarar `additionalProperties: false`."
+        )
+
+    raw_schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+    _assert_only_allowlisted_digests(raw_schema_text, SCHEMA_PATH.name)
+
+
+def test_missing_dataset_lock_schema_fails_closed(tmp_path: Path) -> None:
+    """Simula remoção do schema de qgen_hg002_dataset_lock.json e confirma falha imediata."""
+    missing = tmp_path / SCHEMA_PATH.name
+    with pytest.raises(FileNotFoundError):
+        _load_dataset_lock_schema(missing)
+
+
+def test_embedded_dataset_lock_manifest_passes_draft_2020_12_schema() -> None:
+    """O manifesto qgen_hg002_dataset_lock.json embutido no contrato passa sem erros no schema."""
+    validator = Draft202012Validator(_load_dataset_lock_schema())
+    manifest = _extract_manifest_json(_load_contract_text())
+    errors = list(validator.iter_errors(manifest))
+    assert not errors, f"Manifesto canônico deveria passar validação de schema: {errors}"
+
+
+@pytest.mark.parametrize(
+    "nested_path",
+    [
+        (),
+        ("final_state_flags",),
+        ("scope",),
+        ("scope", "reference"),
+        ("scope", "truth_set"),
+        ("scope", "isolated_alternate_track"),
+        ("compatibility",),
+        ("compatibility", "pipelines"),
+        ("compatibility", "pipelines", "PIPELINE_A"),
+        ("compatibility", "pipelines", "PIPELINE_B"),
+        ("containers",),
+        ("containers", "deepvariant"),
+        ("containers", "samtools"),
+        ("artifacts",),
+        ("artifacts", "DL-001"),
+        ("artifacts", "DL-011"),
+        ("artifacts", "DL-013"),
+        ("fastq_entries_example", 0),
+    ],
+)
+def test_dataset_lock_schema_rejects_additional_properties_everywhere(
+    nested_path: tuple[str | int, ...],
+) -> None:
+    """Propriedades extras são rejeitadas em modo fail-closed em todos os subobjetos."""
+    validator = Draft202012Validator(_load_dataset_lock_schema())
+    manifest = copy.deepcopy(_extract_manifest_json(_load_contract_text()))
+    target: Any = manifest
+    for key in nested_path:
+        target = target[key]
+    target["unexpected_extra_field"] = "injected"
+
+    errors = list(validator.iter_errors(manifest))
+    assert any(err.validator == "additionalProperties" for err in errors), (
+        f"Propriedade extra em {nested_path or '$'} deveria ser bloqueada."
+    )
+
+
+@pytest.mark.parametrize(
+    ("path_keys", "bad_value"),
+    [
+        (("final_state_flags", "DATASET_ACQUISITION"), "AUTHORIZED"),
+        (("final_state_flags", "DATASET_LOCK"), "ESTABLISHED"),
+        (("final_state_flags", "IMPLEMENTATION"), "AUTHORIZED"),
+        (("final_state_flags", "EXECUTION"), "AUTHORIZED"),
+        (("final_state_flags", "FREEZE"), "AUTHORIZED"),
+        (("final_state_flags", "HOMOLOGATION"), "ESTABLISHED"),
+        (("scope", "reference", "assembly"), "T2T_HG002_V1.1"),
+        (("scope", "reference", "local_sha256"), "a" * 64),
+        (("scope", "truth_set", "version"), "GIAB_V5.0Q"),
+        (("scope", "truth_set", "truth_vcf_sha256"), "b" * 64),
+        (("scope", "truth_set", "truth_vcf_source_md5_reported"), "0" * 32),
+        (("scope", "isolated_alternate_track", "cross_track_mixing_allowed"), True),
+        (("containers", "deepvariant", "oci_manifest_digest"), f"sha256:{'1' * 64}"),
+        (("containers", "deepvariant", "model_sha256"), "2" * 64),
+        (("containers", "samtools", "candidate_digest"), f"sha256:{'3' * 64}"),
+        (("containers", "gatk", "oci_digest"), f"sha256:{'4' * 64}"),
+        (("artifacts", "DL-004", "sha256"), "5" * 64),
+        (("fastq_entries_example", 0, "computed_sha256"), "6" * 64),
+        (("fastq_entries_example", 0, "integrity_status"), "SHA256_VERIFIED"),
+        (("fastq_entries_example", 0, "integrity_status"), "QUARANTINED"),
+        (
+            ("epistemic_levels",),
+            [
+                "IDENTIDADE_SELECIONADA",
+                "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL",
+                "INTEGRIDADE_VERIFICADA_LOCALMENTE",
+            ],
+        ),
+        (
+            ("fastq_integrity_states",),
+            [state for state in EXPECTED_INTEGRITY_STATES if state != "QUARANTINED"],
+        ),
+    ],
+)
+def test_dataset_lock_schema_rejects_adversarial_mutations(
+    path_keys: tuple[str | int, ...],
+    bad_value: Any,
+) -> None:
+    """Schema rejeita promoção prematura, digests fora da allowlist, mistura e omissão de estados."""
+    validator = Draft202012Validator(_load_dataset_lock_schema())
+    manifest = copy.deepcopy(_extract_manifest_json(_load_contract_text()))
+    target: Any = manifest
+    for key in path_keys[:-1]:
+        target = target[key]
+    target[path_keys[-1]] = bad_value
+
+    errors = list(validator.iter_errors(manifest))
+    assert errors, f"Mutação {path_keys}={bad_value!r} deveria falhar validação Draft 2020-12."
