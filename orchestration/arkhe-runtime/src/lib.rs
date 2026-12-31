@@ -518,16 +518,16 @@ impl<R: PolicyResolver> Runtime<R> {
     /// 2. Formal Verification (signature-verified host telemetry + Lean 4 `AgiVerdictCode::Ok` contract)
     /// 3. Containment (`Gate::decide` + `ContainmentGate`)
     /// 4. Provenance (causally linked `EvidenceEnvelope`s atomically persisted via `ProtectedWorkStore`)
-    /// 5. Execution (optional `AsyncDispatchJournal` + `AsyncCapabilityExecutor` / `arkhe-exec-adapter`)
+    /// 5. Execution (optional `AsyncDispatchJournal` + `AsyncCapabilityExecutor` + `WardenClient` W1 / `arkhe-exec-adapter`)
     ///
     /// Always operates fail-closed: any formal rejection, verifier unavailability, or
-    /// containment/capability denial records a denial envelope in the evidence store and
+    /// containment/capability/warden denial records a denial envelope in the evidence store and
     /// blocks dispatch completely.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_governed_agi_pipeline<S, J, X>(
         &self,
         store: &S,
-        dispatch: Option<(&J, &X)>,
+        dispatch: Option<(&J, &X, &dyn arkhe_warden::WardenClient)>,
         bridge: Option<PythonCognitionBridge>,
         acal_monitor: &crate::acal_monitor::AcalMonitorService,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
@@ -713,9 +713,9 @@ impl<R: PolicyResolver> Runtime<R> {
             violations: verified_metrics.transition.next_violations,
         };
 
-        // Layer 5: Optional host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor.
+        // Layer 5: Optional host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor + WardenClient (W1).
         let (execution_receipt_hash, execution_receipt_bytes, exec_envelope) =
-            if let Some((journal, executor)) = dispatch {
+            if let Some((journal, executor, _warden)) = dispatch {
                 journal
                     .check_global_kill_switch()
                     .await
@@ -872,6 +872,8 @@ pub enum GovernedPipelineError {
     Storage(String),
     #[error("dispatch kill switch engaged: {0}")]
     DispatchKillSwitch(String),
+    #[error("warden W1 check denied or unavailable (fail-closed): {0}")]
+    WardenDenied(String),
     #[error("dispatch reservation rejected: {0}")]
     DispatchReservationRejected(String),
     #[error("dispatch reservation is UNCERTAIN; manual reconciliation required")]

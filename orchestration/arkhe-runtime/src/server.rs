@@ -581,10 +581,12 @@ pub enum LiveDispatchMode {
         queue: Arc<dyn BrokerDispatchEnqueue>,
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     },
     LegacySync {
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     },
 }
 
@@ -615,6 +617,7 @@ impl LiveDispatchPipeline {
         queue: Arc<dyn BrokerDispatchEnqueue>,
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     ) -> Self {
         Self {
             mode: LiveDispatchMode::DualRollout {
@@ -622,6 +625,7 @@ impl LiveDispatchPipeline {
                 queue,
                 journal,
                 executor,
+                warden,
             },
             outbox_reconciliation: None,
         }
@@ -630,9 +634,14 @@ impl LiveDispatchPipeline {
     pub fn legacy_sync(
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     ) -> Self {
         Self {
-            mode: LiveDispatchMode::LegacySync { journal, executor },
+            mode: LiveDispatchMode::LegacySync {
+                journal,
+                executor,
+                warden,
+            },
             outbox_reconciliation: None,
         }
     }
@@ -693,7 +702,9 @@ impl LiveDispatchPipeline {
         max_probes: usize,
     ) -> Result<ReconciliationOutcome, String> {
         let (journal, executor) = match &self.mode {
-            LiveDispatchMode::LegacySync { journal, executor }
+            LiveDispatchMode::LegacySync {
+                journal, executor, ..
+            }
             | LiveDispatchMode::DualRollout {
                 journal, executor, ..
             } => (journal.as_ref(), executor.as_ref()),
@@ -1341,14 +1352,28 @@ impl LiveState {
     fn require_sync_dispatch(
         &self,
         locale: Locale,
-    ) -> Result<(&PgDispatchJournal, &dyn AsyncCapabilityExecutor), ApiError> {
+    ) -> Result<
+        (
+            &PgDispatchJournal,
+            &dyn AsyncCapabilityExecutor,
+            &dyn arkhe_warden::WardenClient,
+        ),
+        ApiError,
+    > {
         match self.dispatch.as_ref().map(|d| &d.mode) {
             Some(
-                LiveDispatchMode::LegacySync { journal, executor }
+                LiveDispatchMode::LegacySync {
+                    journal,
+                    executor,
+                    warden,
+                }
                 | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
+                    journal,
+                    executor,
+                    warden,
+                    ..
                 },
-            ) => Ok((journal.as_ref(), executor.as_ref())),
+            ) => Ok((journal.as_ref(), executor.as_ref(), warden.as_ref())),
             None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -1520,7 +1545,7 @@ async fn execute_protected_via_canonical_pipeline(
     review_decision: Option<&arkhe_core::review::ReviewDecision>,
     human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
 ) -> Result<Json<Value>, ApiError> {
-    let (journal, executor) = s.require_sync_dispatch(locale)?;
+    let (journal, executor, warden) = s.require_sync_dispatch(locale)?;
     let now = current_unix_secs(locale)?;
     let Some(bridge) = s.cognition_bridge.clone() else {
         return Err(HttpApiError::new(
@@ -1544,7 +1569,7 @@ async fn execute_protected_via_canonical_pipeline(
         .runtime
         .execute_governed_agi_pipeline(
             s.store.as_ref(),
-            Some((journal, executor)),
+            Some((journal, executor, warden)),
             Some(bridge),
             s.acal_monitor.as_ref(),
             formal_verifier,
@@ -1697,6 +1722,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "DISPATCH_KILL_SWITCH_ENGAGED",
             "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
         ),
+        GovernedPipelineError::WardenDenied(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "WARDEN_DENIED",
+            "http.error.CAPABILITY_GATE_DENIED",
+        )
+        .with_field("reason", Value::String(reason)),
         GovernedPipelineError::DispatchReservationRejected(_) => HttpApiError::new(
             StatusCode::CONFLICT,
             locale,
@@ -1730,7 +1762,7 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
 pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
     runtime: &Runtime<R>,
     store: &S,
-    dispatch: Option<(&J, &X)>,
+    dispatch: Option<(&J, &X, &dyn arkhe_warden::WardenClient)>,
     cognition_bridge: Option<PythonCognitionBridge>,
     acal_monitor: &AcalMonitorService,
     formal_verifier: Option<&dyn FormalKernelVerifier>,
@@ -1907,10 +1939,17 @@ async fn commit_proposed_work_inner(
             s.dispatch
                 .as_ref()
                 .and_then(|dispatch| match &dispatch.mode {
-                    LiveDispatchMode::LegacySync { journal, executor }
+                    LiveDispatchMode::LegacySync {
+                        journal,
+                        executor,
+                        warden,
+                    }
                     | LiveDispatchMode::DualRollout {
-                        journal, executor, ..
-                    } => Some((journal.as_ref(), executor.as_ref())),
+                        journal,
+                        executor,
+                        warden,
+                        ..
+                    } => Some((journal.as_ref(), executor.as_ref(), warden.as_ref())),
                     LiveDispatchMode::AsyncDaemon { .. } => None,
                 })
         };
@@ -3238,7 +3277,7 @@ async fn federated_work(
         phi_c: payload.phi_c,
         declared_effect: payload.declared_effect,
     };
-    let (_, executor) = s.require_sync_dispatch(locale)?;
+    let (_, executor, _) = s.require_sync_dispatch(locale)?;
     let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {
         return Err(HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

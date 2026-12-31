@@ -586,6 +586,91 @@ fn sample_telemetry() -> TelemetryInput {
     }
 }
 
+struct AllowAllTestWarden;
+
+#[async_trait::async_trait]
+impl arkhe_warden::WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &arkhe_warden::CheckGrantRequest,
+    ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+        Ok(arkhe_warden::GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn engage_halt(
+        &self,
+        _reason: &str,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &arkhe_warden::SignedWardenOrder,
+    ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: arkhe_warden::KillHookOutcome,
+        _detail: &str,
+    ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+
+    async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+        Err(arkhe_warden::WardenError::Protocol(
+            "unused in test fixture".into(),
+        ))
+    }
+}
+
 #[tokio::test]
 async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt() {
     let now = 1_700_000_000i64;
@@ -616,6 +701,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
+    let warden = AllowAllTestWarden;
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
@@ -624,7 +710,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     let outcome = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor)),
+            Some((&journal, &executor, &warden)),
             Some(bridge),
             &acal_monitor,
             Some(&verifier),
@@ -695,6 +781,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
+    let warden = AllowAllTestWarden;
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let (sk, vk) = telemetry_keys();
 
@@ -716,7 +803,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         let err = runtime
             .execute_governed_agi_pipeline(
                 store.as_ref(),
-                Some((&journal, &executor)),
+                Some((&journal, &executor, &warden)),
                 Some(PythonCognitionBridge::new(BridgeConfig::default())),
                 &acal_monitor,
                 Some(&verifier),
@@ -780,6 +867,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
+    let warden = AllowAllTestWarden;
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
@@ -788,7 +876,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     let err = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor)),
+            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&offline),
@@ -825,6 +913,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
+    let warden = AllowAllTestWarden;
 
     // Case 1: Empty capability list -> Gate::decide returns Deny(NoCapability)
     let runtime_no_cap = Runtime {
@@ -841,7 +930,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor)),
+            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&verifier),
@@ -890,7 +979,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_expired = runtime_expired
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            Some((&journal, &executor)),
+            Some((&journal, &executor, &warden)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
             &acal_monitor,
             Some(&verifier),
@@ -964,6 +1053,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let journal = Arc::new(InMemoryDispatchJournal::default());
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = Arc::new(CountingExecAdapterExecutor::new(exec_calls.clone()));
+    let warden = Arc::new(AllowAllTestWarden);
     let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
         Arc::new(ConstitutionalLeanVerifier::from_binding(binding));
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
@@ -974,6 +1064,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let st_runtime = runtime.clone();
     let st_journal = journal.clone();
     let st_executor = executor.clone();
+    let st_warden = warden.clone();
     let st_verifier = verifier.clone();
     let st_latest = latest_formal_state.clone();
     let st_policy = policy.clone();
@@ -988,6 +1079,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
                 let runtime = st_runtime.clone();
                 let journal = st_journal.clone();
                 let executor = st_executor.clone();
+                let warden = st_warden.clone();
                 let verifier = st_verifier.clone();
                 let latest = st_latest.clone();
                 let policy = st_policy.clone();
@@ -996,7 +1088,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
                     let res = commit_protected_via_canonical_pipeline(
                         &runtime,
                         store.as_ref(),
-                        Some((journal.as_ref(), executor.as_ref())),
+                        Some((journal.as_ref(), executor.as_ref(), warden.as_ref())),
                         Some(PythonCognitionBridge::new(BridgeConfig::default())),
                         acal_monitor.as_ref(),
                         Some(verifier.as_ref()),

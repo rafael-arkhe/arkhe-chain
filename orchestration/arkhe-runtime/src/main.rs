@@ -442,6 +442,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
                 .map_err(std::io::Error::other)?,
         );
+        let dispatch_warden_socket = env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "FAIL_CLOSED: {} must be set when ARKHE_LEGACY_SYNC_DISPATCH is enabled",
+                    arkhe_kernel::warden_client::WARDEN_SOCKET_ENV
+                ))
+            })?;
+        let dispatch_warden_timeout_ms =
+            env::var(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
+        let dispatch_warden: Arc<dyn arkhe_warden::WardenClient> =
+            Arc::new(arkhe_warden::UnixSocketWardenClient::new(
+                dispatch_warden_socket,
+                std::time::Duration::from_millis(dispatch_warden_timeout_ms),
+            ));
         let outbox_reconciliation = dispatch_executor.reconciliation_source();
         Arc::new(
             LiveDispatchPipeline::dual_rollout(
@@ -449,6 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dispatch_queue.clone(),
                 dispatch_journal,
                 dispatch_executor,
+                dispatch_warden,
             )
             .with_outbox_reconciliation(outbox_reconciliation),
         )
