@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -124,7 +125,7 @@ def _is_valid_rfc3339(ts: Any) -> bool:
 
 
 def _default_utc_timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def detect_qiskit_sdk_version() -> str:
@@ -296,6 +297,41 @@ def validate_quantum_execution_envelope(
     if not isinstance(envelope["payload"], Mapping):
         raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
 
+    payload_obj = envelope["payload"]
+    has_plasma_noise = False
+    if "plasma_noise" in payload_obj:
+        plasma_flag = payload_obj["plasma_noise"]
+        if not isinstance(plasma_flag, bool):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.plasma_noise deve ser booleano, obtido {plasma_flag!r}"
+            )
+        has_plasma_noise = plasma_flag
+
+    has_positive_density_perturb = False
+    if "density_perturb" in payload_obj:
+        dp_val = payload_obj["density_perturb"]
+        if (
+            isinstance(dp_val, bool)
+            or not isinstance(dp_val, int | float)
+            or not math.isfinite(float(dp_val))
+        ):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.density_perturb deve ser numérico finito, obtido {dp_val!r}"
+            )
+        if float(dp_val) < 0.0:
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.density_perturb deve ser >= 0.0, obtido {dp_val!r}"
+            )
+        has_positive_density_perturb = float(dp_val) > 0.0
+
+    if (has_plasma_noise or has_positive_density_perturb) and (
+        regime != "local_aer_noisy" or noise_applied is not True
+    ):
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: metadados de perturbação de plasma (plasma_noise/density_perturb > 0) "
+            "exigem execution_regime='local_aer_noisy' e noise_model_applied=True."
+        )
+
     resolved_schema = schema_path if schema_path is not None else SCHEMA_PATH
     if resolved_schema.is_file():
         try:
@@ -408,6 +444,8 @@ def build_quantum_execution_envelope(
     signer_id: str = "arkhe-rf-quantum-adapter",
     signed_at: str | None = None,
     payload: Mapping[str, Any] | None = None,
+    plasma_noise: bool | None = None,
+    density_perturb: float | None = None,
 ) -> dict[str, Any]:
     """Constrói, assina e valida fail-closed um envelope de execução quântica."""
     if authority_eligible is not False:
@@ -419,6 +457,11 @@ def build_quantum_execution_envelope(
         (execution_regime != "local_aer_ideal") if noise_model_applied is None else noise_model_applied
     )
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
+    merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
+    if plasma_noise is not None:
+        merged_payload["plasma_noise"] = plasma_noise
+    if density_perturb is not None:
+        merged_payload["density_perturb"] = density_perturb
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
@@ -440,7 +483,7 @@ def build_quantum_execution_envelope(
             "signer_id": signer_id,
             "signed_at": resolved_signed_at,
         },
-        "payload": dict(payload) if payload is not None else {},
+        "payload": merged_payload,
     }
 
     digest = compute_provenance_payload_sha256(envelope)

@@ -169,6 +169,8 @@ pub struct FencedDispatchJob {
     pub closed_mandate: Option<Digest32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticated_nonce: Option<Digest32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agi_protocol_envelope: Option<arkhe_runtime_client::AgiProtocolDispatchEnvelope>,
 }
 
 impl FencedDispatchJob {
@@ -324,6 +326,14 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
 
         let channels_json =
             serde_json::to_value(&job.required_channels).map_err(|e| e.to_string())?;
+        let mut persisted_payload = job.payload.clone();
+        if let Some(ref envelope) = job.agi_protocol_envelope {
+            if let Some(obj) = persisted_payload.as_object_mut() {
+                obj.entry("agi_protocol_envelope".to_owned()).or_insert(
+                    serde_json::to_value(envelope).map_err(|e| e.to_string())?,
+                );
+            }
+        }
 
         let inserted = sqlx::query(
             "INSERT INTO broker_admissions(
@@ -340,7 +350,7 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
         .bind(&job.action)
         .bind(&job.scope)
         .bind(&channels_json)
-        .bind(&job.payload)
+        .bind(&persisted_payload)
         .bind(job.admission_digest.0.as_slice())
         .execute(&mut *tx)
         .await
@@ -743,6 +753,8 @@ pub struct ProtectedAdmissionRequest {
     pub closed_mandate: Option<Digest32>,
     #[serde(default)]
     pub authenticated_nonce: Option<Digest32>,
+    #[serde(default)]
+    pub agi_protocol_envelope: Option<arkhe_runtime_client::AgiProtocolDispatchEnvelope>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -872,6 +884,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             admission_digest,
             closed_mandate: req.closed_mandate,
             authenticated_nonce: req.authenticated_nonce,
+            agi_protocol_envelope: req.agi_protocol_envelope.clone(),
         };
         self.queue
             .enqueue(&job)

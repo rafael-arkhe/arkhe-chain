@@ -317,6 +317,7 @@ fn build_config(
         warden_timeout_ms: 1_000,
         warden_zombie_sweep_interval_ms: 1_000,
         allow_insecure_no_warden_for_tests: true,
+        allow_insecure_no_agi_envelope_for_tests: true,
     }
 }
 

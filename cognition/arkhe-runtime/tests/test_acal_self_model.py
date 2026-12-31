@@ -1415,31 +1415,40 @@ def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_
     assert _salience_to_bps(-0.5) == 0
     assert _salience_to_bps(0.5) == 5_000
 
-    assert _clean_noise_level(False) > DERIVED_NOISE_THRESHOLD
-    assert _clean_noise_level(True) > DERIVED_NOISE_THRESHOLD
-    assert _clean_noise_level("corrupted") > DERIVED_NOISE_THRESHOLD
-    assert _clean_noise_level(None) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(False) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level(True) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level("corrupted") == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level(None) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
     assert _clean_noise_level(float("nan")) > DERIVED_NOISE_THRESHOLD
     assert _clean_noise_level(-0.1) > DERIVED_NOISE_THRESHOLD
     assert _clean_noise_level(0.08) == pytest.approx(0.08)
 
-    spoof_model = SelfModel()
-    spoof_out = spoof_model.broadcast(
-        [{"kind": "spoof", "salience": True, "noise_level": "corrupted"}]
-    )
-    bcast_evt = spoof_out["acal_telemetry"]["broadcast_event"]
-    assert bcast_evt["salience_bps"] == 0
-    assert bcast_evt["noise_level"] > DERIVED_NOISE_THRESHOLD
-    assert bcast_evt["effective_noise"] > DERIVED_NOISE_THRESHOLD
-    assert bcast_evt["calibrated_confidence_bps"] == 0
+    for bad_noise in ("corrupted", False, True, None):
+        spoof_model = SelfModel()
+        spoof_out = spoof_model.broadcast(
+            [{"kind": "spoof", "salience": True, "noise_level": bad_noise}]
+        )
+        bcast_evt = spoof_out["acal_telemetry"]["broadcast_event"]
+        assert bcast_evt["salience_bps"] == 0
+        assert bcast_evt["noise_level"] == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+        assert bcast_evt["effective_noise"] > DERIVED_NOISE_THRESHOLD
+        assert bcast_evt["calibrated_confidence_bps"] == 0
 
     class _BoolVectorEmbedding:
         domain_id = "forged.bool_vector"
         vector = (True, 0.2, 0.3, 0.4)
         schema_digest = "sha256:0123456789abcdef"
 
+    class _FalseVectorEmbedding:
+        domain_id = "forged.bool_vector"
+        vector = (False, 0.2, 0.3, 0.4)
+        schema_digest = "sha256:0123456789abcdef"
+
+    embed_model = SelfModel()
     with pytest.raises(ValueError, match="finitos"):
-        spoof_model.observe_task_embedding(_BoolVectorEmbedding())
+        embed_model.observe_task_embedding(_BoolVectorEmbedding())
+    with pytest.raises(ValueError, match="finitos"):
+        embed_model.observe_task_embedding(_FalseVectorEmbedding())
 
     class _StringVectorEmbedding:
         domain_id = "forged.str_vector"
@@ -1447,18 +1456,18 @@ def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_
         schema_digest = "sha256:0123456789abcdef"
 
     with pytest.raises(ValueError):
-        spoof_model.observe_task_embedding(_StringVectorEmbedding())
+        embed_model.observe_task_embedding(_StringVectorEmbedding())
 
     class _SignedVectorEmbedding:
         domain_id = "valid.signed_vector"
         vector = (-0.5, 0.0, 0.25, -0.75)
         schema_digest = "sha256:0123456789abcdef"
 
-    signed_obs = spoof_model.observe_task_embedding(_SignedVectorEmbedding())
+    signed_obs = embed_model.observe_task_embedding(_SignedVectorEmbedding())
     assert signed_obs["vector_dim"] == 4
 
     # 3. InterruptAuthority PoC fail-closed: epoch_id bool/negativo e now_unix_secs NaN/Inf/bool/negativo.
-    for bad_epoch in (True, False, -5, "0", 1.5):
+    for bad_epoch in (True, False, -1, -5, "0", 1.5, None):
         with pytest.raises(ValueError):
             InterruptAuthority(epoch_id=bad_epoch)  # type: ignore[arg-type]
 
@@ -1467,7 +1476,7 @@ def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_
         metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
         error_recovery=VerificationOutcome.PASS,
     )
-    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0, True, False, "100.0"):
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0, True, False, "1700000000.0"):
         with pytest.raises(ValueError):
             authority.preview_profile(inconclusive, now_unix_secs=bad_ts)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
@@ -1475,18 +1484,21 @@ def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_
         # Falha de validação de timestamp não pode mutar o estágio da máquina de estados.
         assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
 
+    preview_sig = authority.preview_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert preview_sig.provisional_token is not None
+    assert preview_sig.provisional_token.epoch_id == 3
+    assert preview_sig.provisional_token.issued_at_unix_secs == pytest.approx(1_700_000_000.0)
+    assert jcs_canonical_bytes(preview_sig.provisional_token.to_dict())
+
     valid_signal = authority.analyze_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert valid_signal.requires_interrupt is True
+    assert valid_signal.stage is GraduatedStage.SANDBOX_HOLD
     assert valid_signal.provisional_token is not None
     assert valid_signal.provisional_token.epoch_id == 3
     assert valid_signal.provisional_token.issued_at_unix_secs == pytest.approx(1_700_000_000.0)
-    canonical_token_bytes = jcs_canonical_bytes(
-        {
-            "epoch_id": valid_signal.provisional_token.epoch_id,
-            "issued_at_unix_secs": valid_signal.provisional_token.issued_at_unix_secs,
-            "token_id": valid_signal.provisional_token.token_id,
-        }
-    )
-    assert b"1700000000" in canonical_token_bytes
+    canonical_token_bytes = jcs_canonical_bytes(valid_signal.provisional_token.to_dict())
+    assert b'"epoch_id":3' in canonical_token_bytes
+    assert b'"issued_at_unix_secs":1700000000' in canonical_token_bytes
 
     # 4. HarnessRatioCalculator fail-closed contra bare_score < 0, NaN, Inf ou bool.
     calc = HarnessRatioCalculator()

@@ -3,31 +3,39 @@
 Este módulo implementa o simulador de circuitos quânticos construído do zero em
 álgebra linear pura com NumPy (zero dependência de Qiskit no motor de simulação),
 atuando como oráculo independente de verificação para o catálogo quântico do loop
-``iY9itmBSEs0`` (Bloch sphere, QRNG, Quantum Teleportation, QFT, VQE e QAOA).
+``iY9itmBSEs0`` (Bloch sphere, QRNG, Quantum Teleportation e QFT). Benchmarks
+variacionais (VQE e QAOA) residem exclusivamente em ``variational_benchmarks.py``.
 
 Disciplina epistêmica obrigatória:
 - ``simulador ideal != simulador com ruído != QPU real != autoridade de execução``.
 - Todo envelope emitido obedece estritamente a ``schemas/quantum-execution-envelope.schema.json``
-  com ``authority_eligible = False``, ``seed`` explícita e digest SHA-256 canônico
-  compatível byte-a-byte com ``arkhe-verify-core/src/quantum_envelope.rs`` e
-  ``arkhe_rf.quantum_envelope``.
+  com ``authority_eligible = False``, ``seed`` explícita e validação delegada a
+  ``arkhe_rf.quantum_envelope.validate_quantum_execution_envelope`` (compatível
+  byte-a-byte com ``arkhe-verify-core/src/quantum_envelope.rs``).
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
-import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+from arkhe_rf.quantum_envelope import (
+    QUANTUM_ENVELOPE_SCHEMA_VERSION,
+    VALID_CIRCUIT_IR_FORMATS,
+    VALID_EXECUTION_REGIMES,
+    VALID_PROVIDERS,
+    VALID_SIGNATURE_ALGORITHMS,
+    QuantumEnvelopeError,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
 
-QUANTUM_ENVELOPE_SCHEMA_VERSION = "1.0.0"
 ORACLE_EXECUTION_REGIME = "local_aer_ideal"
 ORACLE_PROVIDER = "qiskit_statevector_sampler"
 ORACLE_BACKEND_NAME = "arkhe_numpy_statevector_oracle"
@@ -36,65 +44,6 @@ ORACLE_SIGNER_ID = "arkhe-quantum-validator-statevector-oracle"
 ORACLE_ENGINE_VERSION = "0.1.0"
 MAX_ORACLE_QUBITS = 20
 
-VALID_EXECUTION_REGIMES = frozenset(
-    {
-        "local_aer_ideal",
-        "local_aer_noisy",
-        "ibm_quantum_qpu",
-        "azure_quantum_qpu",
-    }
-)
-
-VALID_PROVIDERS = frozenset(
-    {
-        "qiskit_statevector_sampler",
-        "qiskit_aer_simulator",
-        "ibm_quantum_runtime",
-        "azure_quantum",
-    }
-)
-
-VALID_CIRCUIT_IR_FORMATS = frozenset({"openqasm3", "qir"})
-VALID_SIGNATURE_ALGORITHMS = frozenset({"sha256-envelope-digest-v1", "ed25519", "ml-dsa-65"})
-
-_REGIME_ALLOWED_PROVIDERS: dict[str, frozenset[str]] = {
-    "local_aer_ideal": frozenset({"qiskit_statevector_sampler", "qiskit_aer_simulator"}),
-    "local_aer_noisy": frozenset({"qiskit_aer_simulator"}),
-    "ibm_quantum_qpu": frozenset({"ibm_quantum_runtime"}),
-    "azure_quantum_qpu": frozenset({"azure_quantum"}),
-}
-
-_REQUIRED_ENVELOPE_KEYS = frozenset(
-    {
-        "schema_version",
-        "execution_regime",
-        "provider",
-        "backend_name",
-        "sdk_version",
-        "circuit_ir_format",
-        "circuit_hash",
-        "seed",
-        "shots",
-        "calibration_timestamp",
-        "noise_model_applied",
-        "authority_eligible",
-        "provenance_signature",
-        "payload",
-    }
-)
-
-_REQUIRED_SIGNATURE_KEYS = frozenset(
-    {
-        "algorithm",
-        "payload_sha256",
-        "signature_hex",
-        "signer_id",
-        "signed_at",
-    }
-)
-
-_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
-_HEX_SIG_RE = re.compile(r"^[0-9a-f]{64,16384}$")
 _RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
 # Aridade canônica: (num_qubits_alvo, num_parametros)
@@ -140,34 +89,9 @@ SUPPORTED_GATES = frozenset(_GATE_ARITY.keys())
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
-_PAULI_I = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
 _PAULI_X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
 _PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
 _PAULI_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-
-_PAULI_MATRICES: dict[str, np.ndarray] = {
-    "I": _PAULI_I,
-    "X": _PAULI_X,
-    "Y": _PAULI_Y,
-    "Z": _PAULI_Z,
-}
-
-# Hamiltoniano canônico H2 em equilíbrio (2 qubits reduzidos, STO-3G)
-DEFAULT_VQE_H2_HAMILTONIAN: tuple[tuple[str, float], ...] = (
-    ("II", -1.052373245772859),
-    ("IZ", 0.39793742484318045),
-    ("ZI", -0.39793742484318045),
-    ("ZZ", -0.01128010425623538),
-    ("XX", 0.18093119978423156),
-)
-
-# Grafo ciclo C4 canônico para benchmark QAOA MaxCut (corte ótimo = 4.0)
-DEFAULT_QAOA_C4_EDGES: tuple[tuple[int, int, float], ...] = (
-    (0, 1, 1.0),
-    (1, 2, 1.0),
-    (2, 3, 1.0),
-    (3, 0, 1.0),
-)
 
 _FIXED_SINGLE_QUBIT_GATES: dict[str, np.ndarray] = {
     "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
@@ -244,20 +168,6 @@ def _validate_instruction(instruction: GateInstruction, num_qubits: int) -> None
         _validate_angle(p, f"{instruction.name}.param")
 
 
-def _is_non_placeholder_sha256(digest: Any) -> bool:
-    if not isinstance(digest, str) or not _HEX_64_RE.fullmatch(digest):
-        return False
-    if len(set(digest)) == 1:
-        return False
-    if digest.startswith("deadbeef") and digest.endswith("deadbeef"):
-        return False
-    return True
-
-
-def _is_valid_rfc3339(ts: Any) -> bool:
-    return isinstance(ts, str) and bool(_RFC3339_RE.fullmatch(ts))
-
-
 def _default_utc_timestamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -302,112 +212,6 @@ def _bloch_from_rho(rho: np.ndarray) -> BlochVector:
     y = float(np.real(np.trace(rho @ _PAULI_Y)))
     z = float(np.real(np.trace(rho @ _PAULI_Z)))
     return BlochVector(x=x, y=y, z=z)
-
-
-def _validate_pauli_hamiltonian(
-    hamiltonian: Sequence[tuple[str, float]],
-) -> tuple[tuple[tuple[str, float], ...], int]:
-    if isinstance(hamiltonian, str | bytes) or not isinstance(hamiltonian, Sequence):
-        raise StatevectorOracleError(
-            "FAIL_CLOSED: hamiltonian deve ser sequência não vazia de tuplas (pauli_str, coeff)."
-        )
-    if len(hamiltonian) == 0:
-        raise StatevectorOracleError("FAIL_CLOSED: hamiltonian não pode ser vazio.")
-
-    validated: list[tuple[str, float]] = []
-    num_qubits: int | None = None
-    for idx, term in enumerate(hamiltonian):
-        if isinstance(term, str | bytes) or not isinstance(term, Sequence) or len(term) != 2:
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: termo #{idx} do hamiltoniano deve ser par (pauli_str, coeff)."
-            )
-        pauli_str, coeff = term[0], term[1]
-        if not isinstance(pauli_str, str) or not pauli_str:
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: pauli_str inválida no termo #{idx}: {pauli_str!r}"
-            )
-        if any(ch not in _PAULI_MATRICES for ch in pauli_str):
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: string de Pauli deve conter apenas I/X/Y/Z, obtido {pauli_str!r}"
-            )
-        if num_qubits is None:
-            num_qubits = len(pauli_str)
-            if num_qubits > MAX_ORACLE_QUBITS:
-                raise StatevectorOracleError(
-                    f"FAIL_CLOSED: hamiltoniano com {num_qubits} qubits excede o limite ({MAX_ORACLE_QUBITS})"
-                )
-        elif len(pauli_str) != num_qubits:
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: comprimento inconsistente no termo #{idx} "
-                f"({len(pauli_str)} vs {num_qubits} qubits)"
-            )
-        validated_coeff = _validate_angle(coeff, f"hamiltonian[{idx}].coeff")
-        validated.append((pauli_str, validated_coeff))
-
-    if num_qubits is None:  # pragma: no cover - protegido por len(hamiltonian) == 0
-        raise StatevectorOracleError("FAIL_CLOSED: hamiltonian não pode ser vazio.")
-    return tuple(validated), num_qubits
-
-
-def _validate_maxcut_edges(
-    edges: Sequence[tuple[int, int] | tuple[int, int, float]],
-    num_qubits: int,
-) -> tuple[tuple[int, int, float], ...]:
-    n = _validate_positive_int(num_qubits, "num_qubits")
-    if n < 2:
-        raise StatevectorOracleError(f"FAIL_CLOSED: QAOA MaxCut exige num_qubits >= 2, obtido {n}")
-    if n > MAX_ORACLE_QUBITS:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: num_qubits={n} excede o limite seguro do oráculo ({MAX_ORACLE_QUBITS})"
-        )
-    if isinstance(edges, str | bytes) or not isinstance(edges, Sequence) or len(edges) == 0:
-        raise StatevectorOracleError(
-            "FAIL_CLOSED: edges deve ser sequência não vazia de arestas (u, v) ou (u, v, peso)."
-        )
-
-    validated: list[tuple[int, int, float]] = []
-    for idx, edge in enumerate(edges):
-        if (
-            isinstance(edge, str | bytes)
-            or not isinstance(edge, Sequence)
-            or len(edge) not in (2, 3)
-        ):
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: aresta #{idx} deve ter formato (u, v) ou (u, v, peso), obtido {edge!r}"
-            )
-        u, v = edge[0], edge[1]
-        for label, vertex in (("u", u), ("v", v)):
-            if isinstance(vertex, bool) or not isinstance(vertex, int) or vertex < 0 or vertex >= n:
-                raise StatevectorOracleError(
-                    f"FAIL_CLOSED: vértice {label}={vertex!r} inválido na aresta #{idx} para {n} qubits"
-                )
-        if u == v:
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: auto-laço ({u}, {v}) proibido no grafo MaxCut (aresta #{idx})"
-            )
-        weight = 1.0 if len(edge) == 2 else _validate_angle(edge[2], f"edges[{idx}].weight")
-        if weight <= 0.0:
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: peso da aresta #{idx} deve ser > 0, obtido {weight!r}"
-            )
-        validated.append((u, v, weight))
-    return tuple(validated)
-
-
-def _validate_param_vector(
-    values: Sequence[float],
-    expected_len: int,
-    label: str,
-) -> tuple[float, ...]:
-    if isinstance(values, str | bytes) or not isinstance(values, Sequence):
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: {label} deve ser sequência numérica de comprimento {expected_len}."
-        )
-    if len(values) != expected_len:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: {label} exige {expected_len} parâmetro(s), obtido {len(values)}"
-        )
-    return tuple(_validate_angle(val, f"{label}[{i}]") for i, val in enumerate(values))
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,181 +475,6 @@ class QuantumCatalogProtocol(Protocol):
         """Executa o benchmark de Transformada Quântica de Fourier (QFT)."""
         ...
 
-    def run_vqe_benchmark(
-        self,
-        *,
-        hamiltonian: Sequence[tuple[str, float]] | None = None,
-        layers: int = 1,
-        initial_params: Sequence[float] | None = None,
-        max_iterations: int = 64,
-        shots: int = 4096,
-        seed: int = 42,
-        signed_at: str | None = None,
-    ) -> CatalogBenchmarkResult:
-        """Executa o benchmark variacional VQE (deprecado: use ``NumpyVariationalBenchmarks.run_vqe_benchmark``).
-
-        .. deprecated::
-            Assinatura mantida apenas como shim de compatibilidade temporária;
-            novos consumidores devem utilizar ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks``.
-        """
-        ...
-
-    def run_qaoa_benchmark(
-        self,
-        *,
-        num_qubits: int = 4,
-        edges: Sequence[tuple[int, int] | tuple[int, int, float]] | None = None,
-        p: int = 2,
-        initial_gammas: Sequence[float] | None = None,
-        initial_betas: Sequence[float] | None = None,
-        max_iterations: int = 64,
-        shots: int = 4096,
-        seed: int = 42,
-        signed_at: str | None = None,
-    ) -> CatalogBenchmarkResult:
-        """Executa o benchmark QAOA MaxCut (deprecado: use ``NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark``).
-
-        .. deprecated::
-            Assinatura mantida apenas como shim de compatibilidade temporária;
-            novos consumidores devem utilizar ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks``.
-        """
-        ...
-
-
-def compute_oracle_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 canônico dos 12 metadados de proveniência (paridade Rust/Python)."""
-    metadata = {
-        "authority_eligible": envelope["authority_eligible"],
-        "backend_name": envelope["backend_name"],
-        "calibration_timestamp": envelope["calibration_timestamp"],
-        "circuit_hash": envelope["circuit_hash"],
-        "circuit_ir_format": envelope["circuit_ir_format"],
-        "execution_regime": envelope["execution_regime"],
-        "noise_model_applied": envelope["noise_model_applied"],
-        "provider": envelope["provider"],
-        "schema_version": envelope["schema_version"],
-        "sdk_version": envelope["sdk_version"],
-        "seed": envelope["seed"],
-        "shots": envelope["shots"],
-    }
-    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
-def validate_oracle_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
-    """Valida fail-closed todos os invariantes do envelope emitido pelo oráculo."""
-    if not isinstance(envelope, Mapping):
-        raise StatevectorOracleError("FAIL_CLOSED: envelope deve ser um objeto JSON/Mapping.")
-
-    keys = set(envelope.keys())
-    missing = _REQUIRED_ENVELOPE_KEYS - keys
-    extra = keys - _REQUIRED_ENVELOPE_KEYS
-    if missing:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: campos obrigatórios ausentes no envelope: {sorted(missing)}"
-        )
-    if extra:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: campos desconhecidos rejeitados (additionalProperties=false): {sorted(extra)}"
-        )
-
-    if envelope["schema_version"] != QUANTUM_ENVELOPE_SCHEMA_VERSION:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: schema_version não suportada: {envelope['schema_version']!r}"
-        )
-
-    regime = envelope["execution_regime"]
-    if not isinstance(regime, str) or regime not in VALID_EXECUTION_REGIMES:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: execution_regime ausente ou inválido: {regime!r}"
-        )
-
-    if envelope["authority_eligible"] is not False:
-        raise StatevectorOracleError(
-            "FAIL_CLOSED: authority_eligible deve ser estritamente booleano false."
-        )
-
-    provider = envelope["provider"]
-    if not isinstance(provider, str) or provider not in VALID_PROVIDERS:
-        raise StatevectorOracleError(f"FAIL_CLOSED: provider inválido: {provider!r}")
-    if provider not in _REGIME_ALLOWED_PROVIDERS[regime]:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: provider {provider!r} incompatível com execution_regime {regime!r}"
-        )
-
-    for text_field in ("backend_name", "sdk_version"):
-        val = envelope[text_field]
-        if not isinstance(val, str) or not val.strip():
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: campo {text_field!r} obrigatório e não vazio."
-            )
-
-    ir_format = envelope["circuit_ir_format"]
-    if not isinstance(ir_format, str) or ir_format not in VALID_CIRCUIT_IR_FORMATS:
-        raise StatevectorOracleError(f"FAIL_CLOSED: circuit_ir_format inválido: {ir_format!r}")
-
-    if not _is_non_placeholder_sha256(envelope["circuit_hash"]):
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: circuit_hash inválido ou placeholder: {envelope['circuit_hash']!r}"
-        )
-
-    _validate_seed(envelope["seed"])
-    _validate_positive_int(envelope["shots"], "shots")
-
-    noise_applied = envelope["noise_model_applied"]
-    if not isinstance(noise_applied, bool):
-        raise StatevectorOracleError("FAIL_CLOSED: noise_model_applied deve ser booleano.")
-    expected_noise = regime != "local_aer_ideal"
-    if noise_applied is not expected_noise:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: noise_model_applied={noise_applied} inválido para {regime!r}"
-        )
-
-    cal_ts = envelope["calibration_timestamp"]
-    if expected_noise:
-        if not _is_valid_rfc3339(cal_ts):
-            raise StatevectorOracleError(
-                f"FAIL_CLOSED: calibration_timestamp RFC 3339 obrigatório para {regime!r}"
-            )
-    elif cal_ts is not None and not _is_valid_rfc3339(cal_ts):
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: calibration_timestamp fora do formato RFC 3339: {cal_ts!r}"
-        )
-
-    sig = envelope["provenance_signature"]
-    if not isinstance(sig, Mapping) or set(sig.keys()) != _REQUIRED_SIGNATURE_KEYS:
-        raise StatevectorOracleError("FAIL_CLOSED: bloco provenance_signature malformado.")
-    if sig["algorithm"] not in VALID_SIGNATURE_ALGORITHMS:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: algoritmo de assinatura inválido: {sig['algorithm']!r}"
-        )
-    if not isinstance(sig["signer_id"], str) or not sig["signer_id"].strip():
-        raise StatevectorOracleError("FAIL_CLOSED: provenance_signature.signer_id vazio.")
-    if not _is_valid_rfc3339(sig["signed_at"]):
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: provenance_signature.signed_at inválido: {sig['signed_at']!r}"
-        )
-    if not _is_non_placeholder_sha256(sig["payload_sha256"]):
-        raise StatevectorOracleError("FAIL_CLOSED: provenance_signature.payload_sha256 inválido.")
-    if not isinstance(sig["signature_hex"], str) or not _HEX_SIG_RE.fullmatch(sig["signature_hex"]):
-        raise StatevectorOracleError("FAIL_CLOSED: provenance_signature.signature_hex inválido.")
-
-    expected_digest = compute_oracle_provenance_payload_sha256(envelope)
-    if sig["payload_sha256"] != expected_digest:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: payload_sha256 divergente (esperado {expected_digest}, "
-            f"obtido {sig['payload_sha256']})"
-        )
-    if sig["algorithm"] == "sha256-envelope-digest-v1" and sig["signature_hex"] != expected_digest:
-        raise StatevectorOracleError(
-            "FAIL_CLOSED: signature_hex deve coincidir com payload_sha256 em sha256-envelope-digest-v1"
-        )
-
-    if not isinstance(envelope["payload"], Mapping):
-        raise StatevectorOracleError("FAIL_CLOSED: payload deve ser um objeto JSON/Mapping.")
-
-    return dict(envelope)
-
 
 def build_oracle_envelope(
     *,
@@ -936,11 +565,14 @@ def build_oracle_envelope(
         "payload": merged_payload,
     }
 
-    digest = compute_oracle_provenance_payload_sha256(envelope)
+    digest = compute_provenance_payload_sha256(envelope)
     envelope["provenance_signature"]["payload_sha256"] = digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    validated = validate_oracle_envelope(envelope)
+    try:
+        validated = validate_quantum_execution_envelope(envelope)
+    except QuantumEnvelopeError as exc:
+        raise StatevectorOracleError(str(exc)) from exc
     return ProvenanceEnvelope(
         envelope=validated,
         openqasm3=openqasm3,
@@ -1038,76 +670,6 @@ def build_qft_circuit(*, num_qubits: int = 3, basis_state: str | None = None) ->
         num_qubits=n,
         instructions=tuple(instructions),
         name=f"qft_{n}q{suffix}",
-    )
-
-
-def build_vqe_ansatz_circuit(
-    *,
-    num_qubits: int = 2,
-    params: Sequence[float],
-    layers: int = 1,
-) -> CircuitSpec:
-    """Constrói ansatz ``RealAmplitudes`` (``Ry`` + emaranhamento linear ``CX``) para VQE."""
-    n = _validate_positive_int(num_qubits, "num_qubits")
-    if n > MAX_ORACLE_QUBITS:
-        raise StatevectorOracleError(
-            f"FAIL_CLOSED: num_qubits={n} excede o limite seguro do oráculo ({MAX_ORACLE_QUBITS})"
-        )
-    validated_layers = _validate_positive_int(layers, "layers")
-    expected_params = n * (validated_layers + 1)
-    validated_params = _validate_param_vector(params, expected_params, "params")
-
-    instructions: list[GateInstruction] = []
-    offset = 0
-    for q in range(n):
-        instructions.append(GateInstruction("Ry", (q,), (validated_params[offset],)))
-        offset += 1
-
-    for _ in range(validated_layers):
-        for q in range(n - 1):
-            instructions.append(GateInstruction("CX", (q, q + 1)))
-        for q in range(n):
-            instructions.append(GateInstruction("Ry", (q,), (validated_params[offset],)))
-            offset += 1
-
-    return CircuitSpec(
-        num_qubits=n,
-        instructions=tuple(instructions),
-        name=f"vqe_ansatz_{n}q_l{validated_layers}",
-    )
-
-
-def build_qaoa_circuit(
-    *,
-    num_qubits: int = 4,
-    edges: Sequence[tuple[int, int] | tuple[int, int, float]] | None = None,
-    gammas: Sequence[float],
-    betas: Sequence[float],
-) -> CircuitSpec:
-    """Constrói circuito QAOA MaxCut usando exclusivamente portas ``H``, ``CX``, ``Rz`` e ``Rx``."""
-    resolved_edges = DEFAULT_QAOA_C4_EDGES if edges is None else edges
-    validated_edges = _validate_maxcut_edges(resolved_edges, num_qubits)
-    if isinstance(gammas, str | bytes) or not isinstance(gammas, Sequence) or len(gammas) == 0:
-        raise StatevectorOracleError("FAIL_CLOSED: gammas deve ser sequência numérica não vazia.")
-    p = len(gammas)
-    validated_gammas = _validate_param_vector(gammas, p, "gammas")
-    validated_betas = _validate_param_vector(betas, p, "betas")
-
-    instructions: list[GateInstruction] = [GateInstruction("H", (q,)) for q in range(num_qubits)]
-    for gamma, beta in zip(validated_gammas, validated_betas, strict=True):
-        # Operador de custo exp(-i * gamma * sum(w_uv * Z_u Z_v / 2)) via decomposição RZZ
-        for u, v, weight in validated_edges:
-            instructions.append(GateInstruction("CX", (u, v)))
-            instructions.append(GateInstruction("Rz", (v,), (gamma * weight,)))
-            instructions.append(GateInstruction("CX", (u, v)))
-        # Operador misturador exp(-i * beta * sum(X_q))
-        for q in range(num_qubits):
-            instructions.append(GateInstruction("Rx", (q,), (2.0 * beta,)))
-
-    return CircuitSpec(
-        num_qubits=num_qubits,
-        instructions=tuple(instructions),
-        name=f"qaoa_maxcut_{num_qubits}q_p{p}",
     )
 
 
@@ -1450,196 +1012,11 @@ class NumpyStatevectorOracle:
             metrics=metrics,
         )
 
-    def run_vqe_benchmark(
-        self,
-        *,
-        hamiltonian: Sequence[tuple[str, float]] | None = None,
-        layers: int = 1,
-        initial_params: Sequence[float] | None = None,
-        max_iterations: int = 64,
-        shots: int = 4096,
-        seed: int = 42,
-        signed_at: str | None = None,
-    ) -> CatalogBenchmarkResult:
-        """Executa o benchmark variacional VQE em álgebra linear pura com NumPy.
-
-        .. deprecated::
-            Shim de compatibilidade temporária. Use
-            ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_vqe_benchmark``.
-        """
-        warnings.warn(
-            "NumpyStatevectorOracle.run_vqe_benchmark está deprecado e será removido em "
-            "versão futura; use NumpyVariationalBenchmarks.run_vqe_benchmark de "
-            "arkhe_quantum_validator.variational_benchmarks.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        from arkhe_quantum_validator.variational_benchmarks import (
-            NumpyVariationalBenchmarks,
-            PauliTerm,
-            build_vqe_hardware_efficient_ansatz,
-            hamiltonian_matrix,
-        )
-
-        resolved_hamiltonian = DEFAULT_VQE_H2_HAMILTONIAN if hamiltonian is None else hamiltonian
-        validated_hamiltonian, num_qubits = _validate_pauli_hamiltonian(resolved_hamiltonian)
-        validated_layers = _validate_positive_int(layers, "layers")
-        validated_max_iter = _validate_positive_int(max_iterations, "max_iterations")
-        validated_shots = _validate_positive_int(shots, "shots")
-        validated_seed = _validate_seed(seed)
-
-        num_params = num_qubits * (validated_layers + 1)
-        if initial_params is not None:
-            x0 = np.array(
-                _validate_param_vector(initial_params, num_params, "initial_params"),
-                dtype=np.float64,
-            )
-        else:
-            rng = np.random.default_rng(validated_seed)
-            x0 = rng.uniform(-math.pi, math.pi, size=num_params)
-
-        pauli_terms = tuple(
-            PauliTerm(coefficient=coeff, pauli_string=pauli_str)
-            for pauli_str, coeff in validated_hamiltonian
-        )
-        h_mat = hamiltonian_matrix(pauli_terms)
-        init_circuit = build_vqe_hardware_efficient_ansatz(
-            num_qubits=num_qubits,
-            parameters=x0.tolist(),
-            ansatz_layers=validated_layers,
-        )
-        init_sv = self.simulate_statevector(init_circuit)
-        initial_energy = float(np.real(np.vdot(init_sv, h_mat @ init_sv)))
-
-        vqe_res = NumpyVariationalBenchmarks(oracle=self).run_vqe_benchmark(
-            hamiltonian=pauli_terms,
-            hamiltonian_name="h2_sto3g_2q" if hamiltonian is None else "custom_vqe",
-            ansatz_layers=validated_layers,
-            shots=validated_shots,
-            seed=validated_seed,
-            max_iterations=max(validated_max_iter, 160),
-            signed_at=signed_at,
-        )
-        variational_bound_ok = bool(vqe_res.energy >= vqe_res.exact_ground_energy - 1e-9)
-        metrics: dict[str, Any] = {
-            "benchmark": "vqe",
-            "num_qubits": vqe_res.num_qubits,
-            "layers": vqe_res.ansatz_layers,
-            "num_parameters": num_params,
-            "hamiltonian_terms": len(validated_hamiltonian),
-            "initial_energy": initial_energy,
-            "optimal_energy": vqe_res.energy,
-            "exact_ground_energy": vqe_res.exact_ground_energy,
-            "energy_error": vqe_res.absolute_error,
-            "variational_bound_satisfied": variational_bound_ok,
-            "optimal_params": list(vqe_res.optimal_parameters),
-            "iterations": vqe_res.iterations,
-            "converged": vqe_res.absolute_error < 1e-4,
-        }
-        return CatalogBenchmarkResult(
-            benchmark_name="vqe",
-            circuit=vqe_res.circuit,
-            outcome=vqe_res.outcome,
-            provenance=vqe_res.provenance,
-            metrics=metrics,
-        )
-
-    def run_qaoa_benchmark(
-        self,
-        *,
-        num_qubits: int = 4,
-        edges: Sequence[tuple[int, int] | tuple[int, int, float]] | None = None,
-        p: int = 2,
-        initial_gammas: Sequence[float] | None = None,
-        initial_betas: Sequence[float] | None = None,
-        max_iterations: int = 64,
-        shots: int = 4096,
-        seed: int = 42,
-        signed_at: str | None = None,
-    ) -> CatalogBenchmarkResult:
-        """Executa o benchmark QAOA MaxCut em álgebra linear pura com NumPy.
-
-        .. deprecated::
-            Shim de compatibilidade temporária. Use
-            ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark``.
-        """
-        warnings.warn(
-            "NumpyStatevectorOracle.run_qaoa_benchmark está deprecado e será removido em "
-            "versão futura; use NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark de "
-            "arkhe_quantum_validator.variational_benchmarks.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        from arkhe_quantum_validator.variational_benchmarks import (
-            NumpyVariationalBenchmarks,
-            evaluate_counts_expected_cut,
-        )
-
-        resolved_edges = DEFAULT_QAOA_C4_EDGES if edges is None else edges
-        validated_edges = _validate_maxcut_edges(resolved_edges, num_qubits)
-        validated_p = _validate_positive_int(p, "p")
-        validated_max_iter = _validate_positive_int(max_iterations, "max_iterations")
-        validated_shots = _validate_positive_int(shots, "shots")
-        validated_seed = _validate_seed(seed)
-
-        if (initial_gammas is None) != (initial_betas is None):
-            raise StatevectorOracleError(
-                "FAIL_CLOSED: initial_gammas e initial_betas devem ser fornecidos juntos ou ambos omitidos."
-            )
-        if initial_gammas is not None and initial_betas is not None:
-            _validate_param_vector(initial_gammas, validated_p, "initial_gammas")
-            _validate_param_vector(initial_betas, validated_p, "initial_betas")
-
-        unweighted_edges = [(u, v) for u, v, _weight in validated_edges]
-        qaoa_res = NumpyVariationalBenchmarks(oracle=self).run_qaoa_maxcut_benchmark(
-            edges=unweighted_edges,
-            num_vertices=num_qubits,
-            p_layers=validated_p,
-            shots=validated_shots,
-            seed=validated_seed,
-            max_iterations=validated_max_iter,
-            signed_at=signed_at,
-        )
-        sampled_expected_cut = evaluate_counts_expected_cut(
-            qaoa_res.outcome.counts,
-            num_vertices=qaoa_res.num_vertices,
-            edges=qaoa_res.graph_edges,
-        )
-        sampled_approx_ratio = (
-            sampled_expected_cut / qaoa_res.exact_max_cut if qaoa_res.exact_max_cut > 0.0 else 1.0
-        )
-        metrics: dict[str, Any] = {
-            "benchmark": "qaoa_maxcut",
-            "num_qubits": qaoa_res.num_vertices,
-            "p": qaoa_res.p_layers,
-            "num_edges": len(qaoa_res.graph_edges),
-            "gammas": list(qaoa_res.optimal_gammas),
-            "betas": list(qaoa_res.optimal_betas),
-            "expected_cut": qaoa_res.expected_cut,
-            "sampled_expected_cut": sampled_expected_cut,
-            "optimal_cut": qaoa_res.exact_max_cut,
-            "approximation_ratio": qaoa_res.approximation_ratio,
-            "sampled_approximation_ratio": sampled_approx_ratio,
-            "best_bitstring": qaoa_res.best_bitstring,
-            "best_bitstring_cut": float(qaoa_res.best_cut),
-            "iterations": qaoa_res.iterations,
-            "converged": qaoa_res.approximation_ratio >= 0.74,
-        }
-        return CatalogBenchmarkResult(
-            benchmark_name="qaoa_maxcut",
-            circuit=qaoa_res.circuit,
-            outcome=qaoa_res.outcome,
-            provenance=qaoa_res.provenance,
-            metrics=metrics,
-        )
-
 
 __all__ = [
     "BlochVector",
     "CatalogBenchmarkResult",
     "CircuitSpec",
-    "DEFAULT_QAOA_C4_EDGES",
-    "DEFAULT_VQE_H2_HAMILTONIAN",
     "GateInstruction",
     "MAX_ORACLE_QUBITS",
     "MeasurementOutcome",
@@ -1662,11 +1039,7 @@ __all__ = [
     "VALID_SIGNATURE_ALGORITHMS",
     "build_bloch_circuit",
     "build_oracle_envelope",
-    "build_qaoa_circuit",
     "build_qft_circuit",
     "build_qrng_circuit",
     "build_teleportation_circuit",
-    "build_vqe_ansatz_circuit",
-    "compute_oracle_provenance_payload_sha256",
-    "validate_oracle_envelope",
 ]

@@ -171,23 +171,16 @@ pub fn calibration_routes<S: Clone + Send + Sync + 'static>(
 }
 
 pub(crate) fn edge_adapter_routes_raw<S: Clone + Send + Sync + 'static>(
-    work_simple: MethodRouter<S>,
     cognition_handoff: MethodRouter<S>,
 ) -> Router<S> {
-    Router::new()
-        .route("/v1/work/simple", work_simple)
-        .route("/v1/cognition/handoff", cognition_handoff)
+    Router::new().route("/v1/cognition/handoff", cognition_handoff)
 }
 
-/// Rotas de adaptador de borda (`/v1/work/simple`) e ingestão assíncrona (`/v1/cognition/handoff`).
+/// Rotas de ingestão assíncrona de borda (`/v1/cognition/handoff`).
 pub fn edge_adapter_routes<S: Clone + Send + Sync + 'static>(
-    work_simple: MethodRouter<S>,
     cognition_handoff: MethodRouter<S>,
 ) -> Router<S> {
-    instrument_runtime_routes(
-        edge_adapter_routes_raw(work_simple, cognition_handoff),
-        "arkhe-runtime",
-    )
+    instrument_runtime_routes(edge_adapter_routes_raw(cognition_handoff), "arkhe-runtime")
 }
 
 pub(crate) fn cognition_routes_raw<S: Clone + Send + Sync + 'static>(

@@ -425,6 +425,91 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         }
     }
 
+    struct AllowAllTestWarden;
+
+    #[async_trait::async_trait]
+    impl arkhe_warden::WardenClient for AllowAllTestWarden {
+        async fn check_grant(
+            &self,
+            request: &arkhe_warden::CheckGrantRequest,
+        ) -> Result<arkhe_warden::GrantCheckDecision, arkhe_warden::WardenError> {
+            Ok(arkhe_warden::GrantCheckDecision::Allow {
+                epoch: 1,
+                checked_at_unix: request.now_unix,
+            })
+        }
+
+        async fn revoke_grant(
+            &self,
+            _grant_id: &str,
+            _principal: &str,
+            _reason: &str,
+        ) -> Result<arkhe_warden::RevokedGrantRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn engage_halt(
+            &self,
+            _reason: &str,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn reset_with_signed_order(
+            &self,
+            _signed_order: &arkhe_warden::SignedWardenOrder,
+        ) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn record_outcome(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _outcome: arkhe_warden::KillHookOutcome,
+            _detail: &str,
+        ) -> Result<arkhe_warden::OutcomeReportRecord, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn check_zombie_bounds(&self) -> Result<usize, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn check_zombie_bound(
+            &self,
+            _order_id: &str,
+            _target_address: &str,
+            _age_ms: u64,
+        ) -> Result<(), arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn status(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+
+        async fn health(&self) -> Result<arkhe_warden::WardenHaltState, arkhe_warden::WardenError> {
+            Err(arkhe_warden::WardenError::Protocol(
+                "unused in test fixture".into(),
+            ))
+        }
+    }
+
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let token = "0123456789abcdef0123456789abcdef".to_string();
     let app = build_router(Arc::new(LiveState {
@@ -441,6 +526,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         dispatch: Some(Arc::new(LiveDispatchPipeline::legacy_sync(
             Arc::new(journal),
             Arc::new(CountingExecutor(exec_calls.clone())),
+            Arc::new(AllowAllTestWarden),
         ))),
         cognition_bridge: None,
         formal_verifier: None,
@@ -458,6 +544,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
@@ -1079,6 +1166,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     // 6. Todas as nove rotas devem responder 401 (nunca 404) sem credencial.
@@ -1429,6 +1517,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
     let disabled_resp = app_disabled
         .oneshot(
@@ -1555,6 +1644,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
             eval_sk.verifying_key().to_bytes(),
         )]),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     let cohort_id = format!("live-cohort-{}", uuid::Uuid::new_v4());

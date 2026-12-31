@@ -56,6 +56,7 @@ use arkhe_kernel::{
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
+use arkhe_runtime_client::AgiProtocolVerifier;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy, WormGraph};
 use axum::{
@@ -581,10 +582,12 @@ pub enum LiveDispatchMode {
         queue: Arc<dyn BrokerDispatchEnqueue>,
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     },
     LegacySync {
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     },
 }
 
@@ -615,6 +618,7 @@ impl LiveDispatchPipeline {
         queue: Arc<dyn BrokerDispatchEnqueue>,
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     ) -> Self {
         Self {
             mode: LiveDispatchMode::DualRollout {
@@ -622,6 +626,7 @@ impl LiveDispatchPipeline {
                 queue,
                 journal,
                 executor,
+                warden,
             },
             outbox_reconciliation: None,
         }
@@ -630,9 +635,14 @@ impl LiveDispatchPipeline {
     pub fn legacy_sync(
         journal: Arc<PgDispatchJournal>,
         executor: Arc<dyn AsyncCapabilityExecutor>,
+        warden: Arc<dyn arkhe_warden::WardenClient>,
     ) -> Self {
         Self {
-            mode: LiveDispatchMode::LegacySync { journal, executor },
+            mode: LiveDispatchMode::LegacySync {
+                journal,
+                executor,
+                warden,
+            },
             outbox_reconciliation: None,
         }
     }
@@ -693,7 +703,9 @@ impl LiveDispatchPipeline {
         max_probes: usize,
     ) -> Result<ReconciliationOutcome, String> {
         let (journal, executor) = match &self.mode {
-            LiveDispatchMode::LegacySync { journal, executor }
+            LiveDispatchMode::LegacySync {
+                journal, executor, ..
+            }
             | LiveDispatchMode::DualRollout {
                 journal, executor, ..
             } => (journal.as_ref(), executor.as_ref()),
@@ -1281,6 +1293,7 @@ pub struct LiveState {
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
+    pub agi_protocol_verifier: Option<Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>>,
 }
 
 #[cfg(feature = "cognition-full")]
@@ -1341,14 +1354,28 @@ impl LiveState {
     fn require_sync_dispatch(
         &self,
         locale: Locale,
-    ) -> Result<(&PgDispatchJournal, &dyn AsyncCapabilityExecutor), ApiError> {
+    ) -> Result<
+        (
+            &PgDispatchJournal,
+            &dyn AsyncCapabilityExecutor,
+            &dyn arkhe_warden::WardenClient,
+        ),
+        ApiError,
+    > {
         match self.dispatch.as_ref().map(|d| &d.mode) {
             Some(
-                LiveDispatchMode::LegacySync { journal, executor }
+                LiveDispatchMode::LegacySync {
+                    journal,
+                    executor,
+                    warden,
+                }
                 | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
+                    journal,
+                    executor,
+                    warden,
+                    ..
                 },
-            ) => Ok((journal.as_ref(), executor.as_ref())),
+            ) => Ok((journal.as_ref(), executor.as_ref(), warden.as_ref())),
             None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 locale,
@@ -1475,6 +1502,8 @@ pub struct ProposedWork {
     pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
     #[serde(default)]
     pub adapter_manifest_id: Option<String>,
+    #[serde(default)]
+    pub agi_protocol_envelope: Option<arkhe_runtime_client::AgiProtocolDispatchEnvelope>,
 }
 
 fn to_lean_telemetry_bundle(
@@ -1520,7 +1549,7 @@ async fn execute_protected_via_canonical_pipeline(
     review_decision: Option<&arkhe_core::review::ReviewDecision>,
     human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
 ) -> Result<Json<Value>, ApiError> {
-    let (journal, executor) = s.require_sync_dispatch(locale)?;
+    let (journal, executor, warden) = s.require_sync_dispatch(locale)?;
     let now = current_unix_secs(locale)?;
     let Some(bridge) = s.cognition_bridge.clone() else {
         return Err(HttpApiError::new(
@@ -1544,7 +1573,7 @@ async fn execute_protected_via_canonical_pipeline(
         .runtime
         .execute_governed_agi_pipeline(
             s.store.as_ref(),
-            Some((journal, executor)),
+            Some((journal, executor, warden)),
             Some(bridge),
             s.acal_monitor.as_ref(),
             formal_verifier,
@@ -1697,6 +1726,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "DISPATCH_KILL_SWITCH_ENGAGED",
             "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
         ),
+        GovernedPipelineError::WardenDenied(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "WARDEN_DENIED",
+            "http.error.CAPABILITY_GATE_DENIED",
+        )
+        .with_field("reason", Value::String(reason)),
         GovernedPipelineError::DispatchReservationRejected(_) => HttpApiError::new(
             StatusCode::CONFLICT,
             locale,
@@ -1730,7 +1766,7 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
 pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
     runtime: &Runtime<R>,
     store: &S,
-    dispatch: Option<(&J, &X)>,
+    dispatch: Option<(&J, &X, &dyn arkhe_warden::WardenClient)>,
     cognition_bridge: Option<PythonCognitionBridge>,
     acal_monitor: &AcalMonitorService,
     formal_verifier: Option<&dyn FormalKernelVerifier>,
@@ -1871,6 +1907,52 @@ async fn commit_proposed_work_inner(
 
     let tau_epistemic_label = work.tau_epistemic_label;
     let adapter_manifest_id = work.adapter_manifest_id.clone();
+    let agi_protocol_envelope = work.agi_protocol_envelope.clone();
+
+    let verified_agi_envelope = match agi_protocol_envelope.as_ref() {
+        Some(envelope) => {
+            let observed_physical_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let verified = if let Some(verifier) = s.agi_protocol_verifier.as_deref() {
+                verifier.verify_chain(envelope, observed_physical_ms)
+            } else {
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
+                    .verify_chain(envelope, observed_physical_ms)
+            };
+            match verified {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    return Err(HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        err.code().as_str(),
+                        "http.error.AUTHORIZATION_REJECTED",
+                    )
+                    .with_field("reason", Value::String(err.to_string())));
+                }
+            }
+        }
+        None if classify(&work.intent.intent_type) == Classification::Protected
+            && s.agi_protocol_verifier.is_some() =>
+        {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                arkhe_runtime_client::AgiProtocolRejectionCode::UnverifiedIdentityScope.as_str(),
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field(
+                "reason",
+                Value::String(
+                    "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: efeito externo protegido exige AgiProtocolDispatchEnvelope verificado (P8->P7-HLC->P6)"
+                        .into(),
+                ),
+            ));
+        }
+        None => None,
+    };
 
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
@@ -1907,10 +1989,17 @@ async fn commit_proposed_work_inner(
             s.dispatch
                 .as_ref()
                 .and_then(|dispatch| match &dispatch.mode {
-                    LiveDispatchMode::LegacySync { journal, executor }
+                    LiveDispatchMode::LegacySync {
+                        journal,
+                        executor,
+                        warden,
+                    }
                     | LiveDispatchMode::DualRollout {
-                        journal, executor, ..
-                    } => Some((journal.as_ref(), executor.as_ref())),
+                        journal,
+                        executor,
+                        warden,
+                        ..
+                    } => Some((journal.as_ref(), executor.as_ref(), warden.as_ref())),
                     LiveDispatchMode::AsyncDaemon { .. } => None,
                 })
         };
@@ -1974,7 +2063,7 @@ async fn commit_proposed_work_inner(
             } else {
                 req_channels
             };
-            let payload = req_payload.unwrap_or_else(|| {
+            let mut payload = req_payload.unwrap_or_else(|| {
                 json!({
                     "intent_digest": intent.digest().to_hex(),
                     "parameters_digest": intent.parameters_digest.to_hex(),
@@ -1982,6 +2071,13 @@ async fn commit_proposed_work_inner(
                     "claimed_created_at": intent.claimed_created_at,
                 })
             });
+            if let Some(ref envelope) = agi_protocol_envelope {
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Ok(env_val) = serde_json::to_value(envelope) {
+                        obj.insert("agi_protocol_envelope".into(), env_val);
+                    }
+                }
+            }
             let admission_digest = FencedDispatchJob::compute_admission_digest(
                 tenant_id,
                 &intent.requested_by,
@@ -2006,6 +2102,7 @@ async fn commit_proposed_work_inner(
                 admission_digest,
                 closed_mandate,
                 authenticated_nonce,
+                agi_protocol_envelope: agi_protocol_envelope.clone(),
             };
             let enqueued = queue.enqueue(&job).await.map_err(|err| {
                 if err.contains("already consumed")
@@ -2052,6 +2149,12 @@ async fn commit_proposed_work_inner(
             tau_epistemic_label,
             adapter_manifest_id.as_deref(),
         );
+        if let Some(verified) = verified_agi_envelope {
+            if let (Some(obj), Ok(val)) = (response.as_object_mut(), serde_json::to_value(verified))
+            {
+                obj.insert("agi_protocol_verified".into(), val);
+            }
+        }
         return Ok(response);
     }
 
@@ -2309,162 +2412,6 @@ async fn commit(
     let locale = resolve_locale(&headers);
     auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     let response = commit_proposed_work_inner(&s, &headers, &auth, locale, work).await?;
-    Ok(Json(response))
-}
-
-/// Payload simplificado enviado pelo adaptador de borda (`arkhe-cli-tui`) para `POST /v1/work/simple`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SimpleWorkRequest {
-    pub prompt: String,
-    pub capability: String,
-    #[serde(default)]
-    pub trust_anchor: Option<String>,
-    #[serde(default)]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default)]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default)]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default)]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default)]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default)]
-    pub phi_c: Option<f64>,
-    #[serde(default)]
-    pub declared_effect: Option<String>,
-    #[serde(default)]
-    pub tau_epistemic_label: Option<arkhe_runtime_client::TauEpistemicLabel>,
-    #[serde(default)]
-    pub adapter_manifest_id: Option<String>,
-    #[serde(default)]
-    pub context_refs: Vec<Digest32>,
-}
-
-/// Traduz um `SimpleWorkRequest` em `ProposedWork` canônico sem pular verificação formal ou contenção.
-pub fn build_proposed_work_from_simple(
-    req: SimpleWorkRequest,
-    actor: &str,
-    now: i64,
-) -> Result<ProposedWork, &'static str> {
-    let prompt = req.prompt.trim();
-    if prompt.is_empty() {
-        return Err("prompt must not be empty");
-    }
-    let capability = req.capability.trim();
-    if capability.is_empty() {
-        return Err("capability must not be empty");
-    }
-
-    // Mapeia capacidades conhecidas; o padrão é protegido (`Publish`) para nunca pular
-    // verificação formal nem contenção.
-    let intent_type = match capability.to_ascii_lowercase().as_str() {
-        "publish" | "text_generation" | "infer" | "inference" => WorkIntentType::Publish,
-        "implement" | "code_generation" => WorkIntentType::Implement,
-        "release_software" => WorkIntentType::ReleaseSoftware,
-        "triage_report" => WorkIntentType::TriageReport,
-        "approve_expense" => WorkIntentType::ApproveExpense,
-        "sign_contract" => WorkIntentType::SignContract,
-        _ => WorkIntentType::Publish,
-    };
-
-    let target_seed = req
-        .trust_anchor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(capability);
-    let target = Digest32::blake3(b"AKG:SIMPLE_WORK:TARGET:v1\0", target_seed.as_bytes());
-    let parameters_digest = Digest32::blake3(
-        b"AKG:SIMPLE_WORK:PARAMS:v1\0",
-        format!("{capability}:{prompt}").as_bytes(),
-    );
-    let req_seed = format!("{actor}:{capability}:{prompt}:{now}");
-    let declared_effect = req
-        .declared_effect
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let context_cap = usize::from(req.phi_c.is_some()) + usize::from(declared_effect.is_some());
-    let mut intent = WorkIntent {
-        requested_by: actor.to_string(),
-        intent_type,
-        target,
-        parameters_digest,
-        context: Vec::with_capacity(context_cap),
-        context_refs: req.context_refs,
-        request_identity: RequestIdentity::new(req_seed.as_bytes()),
-        claimed_created_at: now,
-    };
-    match (req.phi_c, declared_effect) {
-        (Some(phi_c), Some(effect)) => {
-            arkhe_kernel::attach_constitutional_signals(&mut intent, phi_c, effect);
-        }
-        (Some(phi_c), None) => {
-            intent.context.push(arkhe_kernel::phi_c_signal_entry(phi_c));
-        }
-        (None, Some(effect)) => {
-            intent
-                .context
-                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
-        }
-        (None, None) => {}
-    }
-
-    Ok(ProposedWork {
-        intent,
-        worker_record: req.worker_record,
-        telemetry: req.telemetry,
-        telemetry_attestation: req.telemetry_attestation,
-        review_decision: req.review_decision,
-        human_review: req.human_review,
-        required_channels: Vec::new(),
-        payload: None,
-        closed_mandate_hex: None,
-        authenticated_nonce_hex: None,
-        tau_epistemic_label: req.tau_epistemic_label,
-        adapter_manifest_id: req.adapter_manifest_id,
-    })
-}
-
-async fn commit_simple(
-    State(s): State<Arc<LiveState>>,
-    Extension(auth): Extension<AuthenticatedActor>,
-    headers: HeaderMap,
-    Json(req): Json<SimpleWorkRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
-    let now = current_unix_secs(locale)?;
-    let input_tokens = (req.prompt.chars().count() / 4).max(1);
-
-    let proposed = build_proposed_work_from_simple(req, &auth.actor, now).map_err(|reason| {
-        HttpApiError::new(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_SIMPLE_WORK",
-            "http.error.MISSING_WORKER_OR_TELEMETRY",
-        )
-        .with_field("reason", Value::String(reason.to_string()))
-    })?;
-
-    let mut response = commit_proposed_work_inner(&s, &headers, &auth, locale, proposed).await?;
-    if let Some(obj) = response.as_object_mut() {
-        let verdict = obj
-            .get("formal_verdict")
-            .and_then(Value::as_str)
-            .unwrap_or("OK")
-            .to_string();
-        obj.entry("output")
-            .or_insert_with(|| Value::String(verdict));
-        obj.entry("model_id")
-            .or_insert_with(|| Value::String("arkhe-runtime".into()));
-        obj.entry("cost").or_insert_with(|| json!(0.0));
-        obj.entry("input_tokens")
-            .or_insert_with(|| json!(input_tokens));
-        obj.entry("output_tokens").or_insert_with(|| json!(0));
-    }
     Ok(Json(response))
 }
 
@@ -3232,7 +3179,7 @@ async fn federated_work(
         phi_c: payload.phi_c,
         declared_effect: payload.declared_effect,
     };
-    let (_, executor) = s.require_sync_dispatch(locale)?;
+    let (_, executor, _) = s.require_sync_dispatch(locale)?;
     let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {
         return Err(HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3473,10 +3420,9 @@ pub fn build_router_with_readiness_and_slo_guard(
         get(object),
         get(retention),
     )
-    .merge(http_routes::edge_adapter_routes_raw(
-        post(commit_simple),
-        post(cognition_handoff),
-    ))
+    .merge(http_routes::edge_adapter_routes_raw(post(
+        cognition_handoff,
+    )))
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
@@ -3964,6 +3910,7 @@ mod probe_tests {
             cognition_orchestrator: None,
             trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
+            agi_protocol_verifier: None,
         })
     }
 
@@ -4309,24 +4256,18 @@ mod probe_tests {
         let state = build_test_live_state(None, None);
         let app = build_router(state);
 
-        // Both /v1/work/simple and /v1/cognition/handoff must be mounted (returning 401, not 404)
-        for (uri, body) in [
-            (
-                "/v1/work/simple",
-                json!({"prompt": "status", "capability": "simulate"}),
-            ),
-            (
-                "/v1/cognition/handoff",
-                json!({
-                    "module_id": "rsi",
-                    "module_version": "0.1.0",
-                    "input_digest": "11".repeat(32),
-                    "output_digest": "22".repeat(32),
-                    "evidence_refs": ["11".repeat(32), "22".repeat(32)],
-                    "execution_id": "exec-1"
-                }),
-            ),
-        ] {
+        // /v1/cognition/handoff must be mounted (returning 401, not 404)
+        for (uri, body) in [(
+            "/v1/cognition/handoff",
+            json!({
+                "module_id": "rsi",
+                "module_version": "0.1.0",
+                "input_digest": "11".repeat(32),
+                "output_digest": "22".repeat(32),
+                "evidence_refs": ["11".repeat(32), "22".repeat(32)],
+                "execution_id": "exec-1"
+            }),
+        )] {
             let unauth = app
                 .clone()
                 .oneshot(
@@ -4346,6 +4287,85 @@ mod probe_tests {
                 "route {uri} must be mounted and fail-closed on invalid delegated token"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn router_does_not_expose_unverified_work_simple_edge_route() {
+        let key = b"work-simple-removed-consumer-guard-key-32b!".to_vec();
+        let mut state = build_test_live_state(None, None);
+        {
+            let st = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            st.delegation_key = Some(key.clone());
+            st.allow_static_dev_token = false;
+        }
+        let app = build_router(state);
+
+        let payload = json!({
+            "prompt": "tentativa em rota removida",
+            "capability": "text_generation"
+        })
+        .to_string();
+
+        // 1. Sem autenticação: rejeitado fail-closed (401 pelo middleware de auth ou 404).
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                unauth_resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+            ),
+            "POST /v1/work/simple sem autenticação deve falhar fechado (401/404), obtido {}",
+            unauth_resp.status()
+        );
+
+        // 2. Com token HMAC delegado válido e escopo completo: deve retornar 404 NOT_FOUND
+        //    (provando que a rota /v1/work/simple não está montada no router).
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "arkhe-cli-tui".into(),
+            iss: "arkhe-cli-tui".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: format!(
+                "{} {}",
+                arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+                crate::http_auth::SCOPE_EVIDENCE_WRITE
+            ),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-work-simple-removed".into(),
+        };
+        let token = arkhe_runtime_client::sign_delegated_runtime_token(&claims, &key).unwrap();
+        let auth_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_resp.status(),
+            StatusCode::NOT_FOUND,
+            "POST /v1/work/simple autenticada deve retornar 404 após remoção da rota de borda"
+        );
     }
 
     #[tokio::test]
@@ -4517,38 +4537,32 @@ mod probe_tests {
         let token = arkhe_runtime_client::sign_delegated_runtime_token(&claims, &key).unwrap();
         let app = build_router(state);
 
-        // /v1/work/simple com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
-        let simple_resp = app
+        // /v1/work com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let work_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_ne!(
-            simple_resp.status(),
+            work_resp.status(),
             StatusCode::UNAUTHORIZED,
-            "token HMAC delegado válido deve autenticar em /v1/work/simple"
+            "token HMAC delegado válido deve autenticar em /v1/work"
         );
         assert_ne!(
-            simple_resp.status(),
+            work_resp.status(),
             StatusCode::NOT_FOUND,
-            "rota /v1/work/simple deve estar montada no router"
+            "rota /v1/work deve estar montada no router"
         );
-        assert_eq!(simple_resp.status(), StatusCode::BAD_REQUEST);
-        let simple_body: Value =
-            serde_json::from_slice(&to_bytes(simple_resp.into_body(), 4096).await.unwrap())
-                .unwrap();
-        assert_eq!(simple_body["code"], "INVALID_SIMPLE_WORK");
+        assert_eq!(work_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         // /v1/cognition/handoff com novo token HMAC delegado válido passa pela autenticação (não 401 nem 404)
         let handoff_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
@@ -4708,11 +4722,17 @@ mod probe_tests {
         let tampered_token = format!("{valid_token}00");
 
         let app = build_router(state);
+        let valid_work_payload =
+            serde_json::to_string(&arkhe_runtime_client::ProposedWork::from_prompt(
+                "delegated-router-tenant",
+                "status",
+                "simulate",
+                None,
+                now,
+            ))
+            .unwrap();
         let routes = [
-            (
-                "/v1/work/simple",
-                json!({"prompt": "status", "capability": "simulate"}).to_string(),
-            ),
+            ("/v1/work", valid_work_payload),
             (
                 "/v1/cognition/handoff",
                 json!({
@@ -4771,31 +4791,27 @@ mod probe_tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {replay_token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(first_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(first_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         let second_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {replay_token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
@@ -5826,195 +5842,454 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_work_simple_rejects_missing_telemetry_and_propagates_tau_and_manifest_to_work_input(
-    ) {
-        let mut state = crate::server::probe_tests::build_test_live_state(None, None);
-        let delegation_key = b"test-simple-work-telemetry-tau-key".to_vec();
-        {
-            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
-            s.allow_static_dev_token = false;
-            s.delegation_key = Some(delegation_key.clone());
-        }
-        let app = build_router(state);
-        let now = current_unix_secs(Locale::PtBr).unwrap();
+    async fn legacy_sync_dispatch_fails_closed_when_warden_w1_denies_or_is_unreachable() {
+        use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
+        use arkhe_core::worker::CognitiveOperation;
+        use arkhe_governance::{EvidenceKindRequirement, PolicyResolver, PolicyVerdict};
+        use arkhe_kernel::{
+            agi_gate::AgiGateBinding,
+            broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
+            kill_switch_model::EStopState,
+            Capability, CapabilityGate, ContainmentGate, HostRsiStepDeltaPayload,
+            HostTelemetryPayload,
+        };
+        use arkhe_warden::{
+            canonical_grant_id, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
+            KillHookOutcome, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder,
+            UnixSocketWardenClient, WardenClient, WardenError, WardenHaltState,
+        };
+        use arkhe_wormgraph::WormGraph;
+        use axum::response::IntoResponse;
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
 
-        let sign_submit = |jti: &str| {
-            let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
-                tenant_id: "mcp-tenant-01".into(),
-                iss: "arkhe-ai-mcp".into(),
-                aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
-                scope: format!(
-                    "{} {}",
-                    arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
-                    crate::http_auth::SCOPE_EVIDENCE_WRITE
-                ),
-                iat: now - 5,
-                exp: now + 60,
-                jti: jti.into(),
+        struct AllowPolicyResolver;
+        impl PolicyResolver for AllowPolicyResolver {
+            fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+
+            fn required_worker_evidence(
+                &self,
+                _intent: &WorkIntent,
+                _policy: &PolicyBinding,
+            ) -> Option<EvidenceKindRequirement> {
+                Some(EvidenceKindRequirement {
+                    allowed_modules: vec!["analyzer-v1".into()],
+                    allowed_operations: vec![CognitiveOperation::Analyze],
+                })
+            }
+        }
+
+        struct OkFormalVerifier;
+        impl FormalKernelVerifier for OkFormalVerifier {
+            fn verify_state(
+                &self,
+                _state: &AgiStateMetrics,
+            ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+            {
+                Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+            }
+
+            fn verify_authorization(
+                &self,
+                _metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
+            ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+            {
+                Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+            }
+        }
+
+        struct CountingJournal {
+            reserve_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncDispatchJournal for CountingJournal {
+            async fn check_global_kill_switch(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn reserve(
+                &self,
+                _caller: &str,
+                _operation_id: Digest32,
+                _binding: Digest32,
+            ) -> Result<Reservation, String> {
+                self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Reservation::Acquired)
+            }
+
+            async fn complete(
+                &self,
+                _caller: &str,
+                _operation_id: Digest32,
+                _binding: Digest32,
+                _receipt: &[u8],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct CountingExecutor {
+            exec_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncCapabilityExecutor for CountingExecutor {
+            async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
+            }
+        }
+
+        struct StubWarden {
+            decision: Result<GrantCheckDecision, String>,
+            seen: Arc<Mutex<Vec<CheckGrantRequest>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WardenClient for StubWarden {
+            async fn check_grant(
+                &self,
+                request: &CheckGrantRequest,
+            ) -> Result<GrantCheckDecision, WardenError> {
+                self.seen.lock().unwrap().push(request.clone());
+                match &self.decision {
+                    Ok(decision) => Ok(decision.clone()),
+                    Err(msg) => Err(WardenError::Transport(msg.clone())),
+                }
+            }
+
+            async fn revoke_grant(
+                &self,
+                _grant_id: &str,
+                _principal: &str,
+                _reason: &str,
+            ) -> Result<RevokedGrantRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn reset_with_signed_order(
+                &self,
+                _signed_order: &SignedWardenOrder,
+            ) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn record_outcome(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _outcome: KillHookOutcome,
+                _detail: &str,
+            ) -> Result<OutcomeReportRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn check_zombie_bound(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _age_ms: u64,
+            ) -> Result<(), WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn status(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+
+            async fn health(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test".into()))
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let sk = SigningKey::from_bytes(&[0x55; 32]);
+        let vk = sk.verifying_key();
+        let store = WormGraph::new();
+
+        let source = Digest32::blake3(b"TEST:WARDEN:SYNC:SRC", b"v1");
+        let params = Digest32::blake3(b"TEST:WARDEN:SYNC:PARAMS", b"v1");
+        let analysis = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "analyzer-v1".into(),
+            module_version: "1.0.0".into(),
+            execution_id: "analysis-warden-sync-1".into(),
+            input_digest: source,
+            output_digest: params,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            formal_invariant_proof: None,
+        };
+        let analysis_envelope = WormGraph::build_canonical_envelope(
+            "WorkerExecutionRecord",
+            source,
+            analysis.digest(),
+            None,
+            vec![],
+        );
+        let analysis_record_hash = store
+            .append_verified(analysis_envelope)
+            .await
+            .expect("admit analysis envelope");
+
+        let target_digest = Digest32::blake3(b"TEST:WARDEN:SYNC:TARGET", b"artifact-1");
+        let policy = PolicyBinding {
+            policy_id: "sync-warden-policy".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"TEST:WARDEN:SYNC:POLICY", b"v1"),
+        };
+        let capability_gate = CapabilityGate {
+            capabilities: vec![Capability {
+                principal: "operator-sync-warden".into(),
+                action: "Publish".into(),
+                scope: target_digest.to_hex(),
+                expires_at: (now as u64) + 3600,
+            }],
+        };
+        let runtime = Runtime {
+            gate: ContainmentGate::with_capability_gate(
+                AllowPolicyResolver,
+                capability_gate,
+                EStopState::Nominal,
+            )
+            .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+            .with_telemetry_verifying_key(vk)
+            .with_safety_plane_client(Arc::new(TestNominalSafetyPlaneClient::new())),
+        };
+        let acal_monitor = AcalMonitorService::new();
+        let verifier = OkFormalVerifier;
+        let latest_formal_state = Mutex::new(None);
+
+        let make_work = |req_id: &[u8]| {
+            let intent = WorkIntent {
+                requested_by: "operator-sync-warden".into(),
+                intent_type: WorkIntentType::Publish,
+                target: target_digest,
+                parameters_digest: params,
+                context: vec![
+                    ContextEntry {
+                        kind: ContextKind::SourceReport,
+                        hash: source,
+                    },
+                    ContextEntry {
+                        kind: ContextKind::AnalysisRecord,
+                        hash: analysis_record_hash,
+                    },
+                    ContextEntry {
+                        kind: ContextKind::Named(format!(
+                            "{}0.85",
+                            arkhe_kernel::constitutional::PHI_C_SIGNAL_PREFIX
+                        )),
+                        hash: Digest32::blake3(b"TEST:WARDEN:SYNC:PHIC", b"0.85"),
+                    },
+                    ContextEntry {
+                        kind: ContextKind::Named(format!(
+                            "{}prepare_release",
+                            arkhe_kernel::constitutional::CONSTITUTION_EFFECT_SIGNAL_PREFIX
+                        )),
+                        hash: Digest32::blake3(b"TEST:WARDEN:SYNC:EFFECT", b"prepare_release"),
+                    },
+                ],
+                context_refs: vec![],
+                request_identity: RequestIdentity::new(req_id),
+                claimed_created_at: now,
             };
-            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap()
+            let telemetry_payload = HostTelemetryPayload {
+                intent_digest: intent.digest(),
+                prev_safety_e6: 920_000,
+                prev_utility_e6: 860_000,
+                prev_capability_e6: 650_000,
+                prev_violations: 0,
+                next_safety_e6: 950_000,
+                next_utility_e6: 880_000,
+                next_capability_e6: 720_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(10_000),
+                rsi_step_delta: Some(HostRsiStepDeltaPayload {
+                    weight_norm_e6: 1_000_000,
+                    loss_before_e6: 500_000,
+                    loss_after_e6: 480_000,
+                    entropy_e6: 500_000,
+                    min_entropy_e6: 100_000,
+                    max_entropy_e6: 900_000,
+                    max_loss_delta_e6: 100_000,
+                }),
+                issued_at: now,
+            };
+            let telemetry_attestation =
+                SignedHostTelemetryBundle::sign(telemetry_payload, &sk).expect("sign telemetry");
+            ProposedWork {
+                intent,
+                worker_record: Some(analysis.clone()),
+                telemetry: None,
+                telemetry_attestation: Some(telemetry_attestation),
+                review_decision: None,
+                human_review: None,
+                required_channels: vec![],
+                payload: None,
+                closed_mandate_hex: None,
+                authenticated_nonce_hex: None,
+                tau_epistemic_label: None,
+                adapter_manifest_id: None,
+                agi_protocol_envelope: None,
+            }
         };
 
-        // 1. POST /v1/work/simple sem telemetry e sem worker_record deve falhar fechado
-        //    com 400 MISSING_WORKER_OR_TELEMETRY (jamais sintetizar telemetria hardcoded).
-        let missing_telemetry_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/work/simple")
-                    .header("content-type", "application/json")
-                    .header(
-                        "authorization",
-                        format!("Bearer {}", sign_submit("jti-simple-no-telemetry")),
-                    )
-                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
-                    .body(Body::from(
-                        json!({
-                            "prompt": "executar acao protegida sem telemetria",
-                            "capability": "publish"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            missing_telemetry_resp.status(),
-            StatusCode::BAD_REQUEST,
-            "POST /v1/work/simple sem telemetria real nem worker_record deve falhar fechado com 400"
-        );
-        let missing_body: Value = serde_json::from_slice(
-            &to_bytes(missing_telemetry_resp.into_body(), 4096)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            missing_body["code"], "MISSING_WORKER_OR_TELEMETRY",
-            "sem telemetria real deve retornar MISSING_WORKER_OR_TELEMETRY (não sintetizar TelemetryInput): {missing_body}"
-        );
+        // 1. Warden W1 nega (GrantRevoked): deve falhar fechado antes de journal.reserve e executor.execute.
+        let reserve_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let journal = CountingJournal {
+            reserve_calls: reserve_calls.clone(),
+        };
+        let executor = CountingExecutor {
+            exec_calls: exec_calls.clone(),
+        };
+        let seen_deny = Arc::new(Mutex::new(Vec::new()));
+        let denying_warden = StubWarden {
+            decision: Ok(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::GrantRevoked,
+                detail: "grant revogado em teste".into(),
+                epoch: 7,
+                revoked_at_unix: Some(now - 10),
+            }),
+            seen: seen_deny.clone(),
+        };
 
-        // 2. Rótulo τ auto-autorizante `CONFIRMADO` deve falhar fechado em POST /v1/work/simple.
-        let forged_tau_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/work/simple")
-                    .header("content-type", "application/json")
-                    .header(
-                        "authorization",
-                        format!("Bearer {}", sign_submit("jti-simple-forged-tau")),
-                    )
-                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
-                    .body(Body::from(
-                        json!({
-                            "prompt": "tentar auto-autorizacao",
-                            "capability": "publish",
-                            "tau_epistemic_label": "CONFIRMADO"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            forged_tau_resp.status().is_client_error(),
-            "rótulo τ auto-autorizante `CONFIRMADO` deve falhar fechado em POST /v1/work/simple, status={}",
-            forged_tau_resp.status()
-        );
-
-        // 3. `adapter_manifest_id` inválido com `tau_epistemic_label` válido deve ser rejeitado
-        //    por `commit_proposed_work_inner` com 400 INVALID_ADAPTER_MANIFEST_ID.
-        let bad_manifest_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/work/simple")
-                    .header("content-type", "application/json")
-                    .header(
-                        "authorization",
-                        format!("Bearer {}", sign_submit("jti-simple-bad-manifest")),
-                    )
-                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "3")
-                    .body(Body::from(
-                        json!({
-                            "prompt": "validar manifesto invalido",
-                            "capability": "publish",
-                            "tau_epistemic_label": "HIPÓTESE",
-                            "adapter_manifest_id": "../escape"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_manifest_resp.status(), StatusCode::BAD_REQUEST);
-        let bad_manifest_body: Value =
-            serde_json::from_slice(&to_bytes(bad_manifest_resp.into_body(), 4096).await.unwrap())
-                .unwrap();
-        assert_eq!(bad_manifest_body["code"], "INVALID_ADAPTER_MANIFEST_ID");
-
-        // 4. Propagação real de `tau_epistemic_label`, `adapter_manifest_id` e `context_refs`
-        //    em `build_proposed_work_from_simple` -> envelope `KIND_WORK_INPUT` sem síntese de telemetria.
-        let ctx_ref = Digest32::blake3(b"TEST:SIMPLE_WORK:CTX\0", b"causal-context-1");
-        let simple_req: SimpleWorkRequest = serde_json::from_value(json!({
-            "prompt": "propagar metadados reais",
-            "capability": "publish",
-            "tau_epistemic_label": "HIPÓTESE",
-            "adapter_manifest_id": "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01",
-            "context_refs": [ctx_ref],
-        }))
-        .expect("SimpleWorkRequest deve aceitar tau_epistemic_label, adapter_manifest_id e context_refs");
-
-        let proposed = build_proposed_work_from_simple(simple_req, "mcp-tenant-01", now)
-            .expect("tradução de SimpleWorkRequest válido deve suceder");
-        assert!(
-            proposed.telemetry.is_none(),
-            "build_proposed_work_from_simple não deve sintetizar TelemetryInput quando omitido"
-        );
-        assert_eq!(proposed.intent.context_refs, vec![ctx_ref]);
-        assert_eq!(
-            proposed.tau_epistemic_label,
-            Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese)
-        );
-        assert_eq!(
-            proposed.adapter_manifest_id.as_deref(),
-            Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01")
-        );
-
-        let wormgraph = WormGraph::new();
-        let policy_digest = Digest32::blake3(b"TEST:POLICY\0", b"simple-work-input-policy-v1");
-        let input_hash = persist_work_input_envelope_if_present(
-            &wormgraph,
-            proposed.intent.digest(),
-            proposed.tau_epistemic_label,
-            proposed.adapter_manifest_id.as_deref(),
-            policy_digest,
+        let deny_err = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &denying_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-deny"),
+            now,
             Locale::PtBr,
         )
         .await
-        .expect("persistência do envelope KIND_WORK_INPUT deve suceder")
-        .expect("envelope KIND_WORK_INPUT deve ser persistido para SimpleWorkRequest");
+        .expect_err("despacho síncrono deve falhar fechado quando Warden W1 nega");
 
-        let persisted = wormgraph
-            .get(input_hash)
+        let deny_resp = deny_err.into_response();
+        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+        let deny_body = axum::body::to_bytes(deny_resp.into_body(), usize::MAX)
             .await
-            .unwrap()
-            .expect("envelope KIND_WORK_INPUT deve existir no WormGraph");
-        assert_eq!(persisted.kind, KIND_WORK_INPUT);
-        assert_eq!(persisted.subject, proposed.intent.digest());
+            .unwrap();
+        let deny_json: Value = serde_json::from_slice(&deny_body).unwrap();
+        assert_eq!(deny_json["code"], "WARDEN_DENIED", "deny_json={deny_json}");
         assert_eq!(
-            persisted.payload_digest,
-            compute_work_input_provenance_digest(
-                proposed.intent.digest(),
-                Some(arkhe_runtime_client::TauEpistemicLabel::Hipotese),
-                Some("AOS.UCF.ADAPTER:ARKHE-AI-MCP-01"),
-            )
+            reserve_calls.load(Ordering::SeqCst),
+            0,
+            "journal.reserve não pode ser chamado quando Warden W1 nega"
         );
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "executor.execute não pode ser chamado quando Warden W1 nega"
+        );
+        assert_eq!(seen_deny.lock().unwrap().len(), 1);
+
+        // 2. Warden W1 inacessível (socket Unix inexistente): deve falhar fechado antes de journal.reserve e executor.execute.
+        let unreachable_socket = std::env::temp_dir().join(format!(
+            "arkhe-warden-unreachable-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&unreachable_socket);
+        let unreachable_warden =
+            UnixSocketWardenClient::new(unreachable_socket, Duration::from_millis(200));
+
+        let unreach_err = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &unreachable_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-unreach"),
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect_err("despacho síncrono deve falhar fechado quando Warden W1 está inacessível");
+
+        let unreach_resp = unreach_err.into_response();
+        assert_eq!(unreach_resp.status(), StatusCode::FORBIDDEN);
+        let unreach_body = axum::body::to_bytes(unreach_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let unreach_json: Value = serde_json::from_slice(&unreach_body).unwrap();
+        assert_eq!(unreach_json["code"], "WARDEN_DENIED");
+        assert_eq!(
+            reserve_calls.load(Ordering::SeqCst),
+            0,
+            "journal.reserve não pode ser chamado quando Warden W1 está inacessível"
+        );
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "executor.execute não pode ser chamado quando Warden W1 está inacessível"
+        );
+
+        // 3. Controle positivo: quando Warden W1 autoriza, o despacho síncrono executa normalmente.
+        let seen_allow = Arc::new(Mutex::new(Vec::new()));
+        let allowing_warden = StubWarden {
+            decision: Ok(GrantCheckDecision::Allow {
+                epoch: 7,
+                checked_at_unix: now,
+            }),
+            seen: seen_allow.clone(),
+        };
+
+        let ok_val = commit_protected_via_canonical_pipeline(
+            &runtime,
+            &store,
+            Some((&journal, &executor, &allowing_warden)),
+            None,
+            &acal_monitor,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            make_work(b"req-warden-sync-allow"),
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect("despacho síncrono deve concluir quando Warden W1 autoriza");
+
+        assert!(ok_val.get("execution_receipt_digest").is_some());
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+        let captured = seen_allow.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let expected_scope = target_digest.to_hex();
+        assert_eq!(captured[0].principal, "operator-sync-warden");
+        assert_eq!(captured[0].action, "Publish");
+        assert_eq!(captured[0].scope, expected_scope);
+        assert_eq!(
+            captured[0].grant_id,
+            canonical_grant_id("operator-sync-warden", "Publish", &expected_scope)
+        );
+        assert_eq!(captured[0].now_unix, now);
     }
 }

@@ -39,6 +39,7 @@ REALITY_COMPILER_INVARIANTS: tuple[str, ...] = ("RC-I01", "RC-I15")
 EXPECTED_SDLC_PHASE_COUNT = 8
 EXPECTED_PRESTO_METRIC_COUNT = 164
 DORA_REPORT_SCHEMA_VERSION = "dora-report.v1"
+PRESTO_MAPPING_SCHEMA_VERSION = "presto-sdlc-mapping.v1"
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +125,21 @@ PROXY_DATASET_DEFAULT_ORIGIN: Mapping[ProxyDatasetKind, DataOrigin] = MappingPro
     }
 )
 
+# Tabela explícita de tradução incremental entre `PrestoSdlcPhase` (`rafael-arkhe/arkhe`)
+# e `SdlcPhase` canônico do Reality Compiler (`rafael-arkhe/arkhe-chain`).
+ARKHE_TO_RC_PHASE_ALIAS: Mapping[str, SdlcPhase] = MappingProxyType(
+    {
+        "requirements": SdlcPhase.PLANNING,
+        "design": SdlcPhase.DESIGN,
+        "implementation": SdlcPhase.IMPLEMENTATION,
+        "build": SdlcPhase.BUILD_CI,
+        "testing": SdlcPhase.TESTING_QA,
+        "release": SdlcPhase.RELEASE_DEPLOYMENT,
+        "deployment": SdlcPhase.RELEASE_DEPLOYMENT,
+        "operations": SdlcPhase.OPERATIONS_MAINTENANCE,
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Estruturas de dados imutáveis (dataclass(frozen=True))
@@ -183,6 +199,32 @@ class DoraProjectedMetric:
 
 
 @dataclass(frozen=True)
+class TranslatedPrestoPhaseEntry:
+    """Entrada traduzida de fase SDLC (`PrestoSdlcPhase` do `arkhe` -> `SdlcPhase` canônico)."""
+
+    arkhe_phase: str
+    rc_phase: SdlcPhase
+    catalog_metric_count: int
+    mapped_dora_metrics: tuple[str, ...]
+    coverage_status: str
+    proxy_adapter: str | None
+    production_uptime_claim_allowed: bool
+
+
+@dataclass(frozen=True)
+class TranslatedPrestoPhaseMapping:
+    """Resumo imutável e validado do bloco opcional `sdlc_presto_phase_mapping` traduzido."""
+
+    schema_version: str
+    taxonomy_total_metrics: int
+    taxonomy_phases_count: int
+    evidence_origin: str
+    active_proxy_adapters: tuple[str, ...]
+    phases: tuple[TranslatedPrestoPhaseEntry, ...]
+    dora_metric_rc_phases: Mapping[str, SdlcPhase]
+
+
+@dataclass(frozen=True)
 class DoraV1BridgeProjection:
     """Resultado imutável da ponte somente leitura de `dora-report.v1` para a taxonomia PRESTO."""
 
@@ -192,6 +234,7 @@ class DoraV1BridgeProjection:
     projected_metrics: tuple[DoraProjectedMetric, ...]
     source_digest_sha256: str
     presto_phase_mapping_validated: bool = False
+    translated_presto_mapping: TranslatedPrestoPhaseMapping | None = None
 
 
 @runtime_checkable
@@ -2633,6 +2676,332 @@ def validate_sdlc_presto_phase_mapping(
         )
 
 
+def _is_arkhe_legacy_presto_mapping(mapping_payload: Any) -> bool:
+    """Identifica de forma estrita se `phases` usa exclusivamente o conjunto legado `ARKHE_TO_RC_PHASE_ALIAS`."""
+    if not isinstance(mapping_payload, Mapping):
+        return False
+    raw_phases = mapping_payload.get("phases")
+    if not isinstance(raw_phases, list) or len(raw_phases) != EXPECTED_SDLC_PHASE_COUNT:
+        return False
+    phase_names: list[str] = []
+    for entry in raw_phases:
+        if not isinstance(entry, Mapping):
+            return False
+        name = entry.get("phase")
+        if not isinstance(name, str):
+            return False
+        phase_names.append(name)
+    return set(phase_names) == set(ARKHE_TO_RC_PHASE_ALIAS.keys())
+
+
+def _build_translated_canonical_presto_mapping(
+    mapping_payload: Mapping[str, Any],
+) -> TranslatedPrestoPhaseMapping:
+    """Constrói `TranslatedPrestoPhaseMapping` a partir de um bloco canônico já validado."""
+    translated_phases = tuple(
+        TranslatedPrestoPhaseEntry(
+            arkhe_phase=str(entry["phase"]),
+            rc_phase=SdlcPhase(str(entry["phase"])),
+            catalog_metric_count=int(entry["catalog_metric_count"]),
+            mapped_dora_metrics=tuple(entry["mapped_dora_metrics"]),
+            coverage_status=str(entry["coverage_status"]),
+            proxy_adapter=entry["proxy_adapter"],
+            production_uptime_claim_allowed=bool(entry["production_uptime_claim_allowed"]),
+        )
+        for entry in mapping_payload["phases"]
+    )
+    dora_metric_rc_phases = MappingProxyType(
+        {
+            str(binding["dora_metric"]): SdlcPhase(str(binding["presto_phase"]))
+            for binding in mapping_payload["dora_metric_bindings"]
+        }
+    )
+    return TranslatedPrestoPhaseMapping(
+        schema_version=str(mapping_payload["schema_version"]),
+        taxonomy_total_metrics=int(mapping_payload["taxonomy_total_metrics"]),
+        taxonomy_phases_count=int(mapping_payload["taxonomy_phases_count"]),
+        evidence_origin=str(mapping_payload["evidence_origin"]),
+        active_proxy_adapters=tuple(mapping_payload["active_proxy_adapters"]),
+        phases=translated_phases,
+        dora_metric_rc_phases=dora_metric_rc_phases,
+    )
+
+
+def _validate_and_translate_arkhe_presto_mapping(
+    raw_mapping: Any,
+) -> TranslatedPrestoPhaseMapping:
+    """Valida e traduz `sdlc_presto_phase_mapping` (`arkhe`) para `SdlcPhase` canônico."""
+    ctx = "dora-report.v1.sdlc_presto_phase_mapping"
+    mapping = _require_mapping(raw_mapping, ctx)
+    _validate_closed_keys(mapping, _PRESTO_MAPPING_ROOT_KEYS, _PRESTO_MAPPING_ROOT_KEYS, ctx)
+
+    schema_version = _require_non_empty_str(mapping["schema_version"], f"{ctx}.schema_version")
+    if schema_version != PRESTO_MAPPING_SCHEMA_VERSION:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.schema_version inválido: esperado {PRESTO_MAPPING_SCHEMA_VERSION!r}, "
+            f"obtido {schema_version!r}."
+        )
+
+    total_metrics = _require_strict_int(
+        mapping["taxonomy_total_metrics"], f"{ctx}.taxonomy_total_metrics", min_value=1
+    )
+    if total_metrics != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_total_metrics deve ser exatamente {EXPECTED_PRESTO_METRIC_COUNT}, "
+            f"obtido {total_metrics}."
+        )
+
+    phases_count = _require_strict_int(
+        mapping["taxonomy_phases_count"], f"{ctx}.taxonomy_phases_count", min_value=1
+    )
+    if phases_count != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.taxonomy_phases_count deve ser exatamente {EXPECTED_SDLC_PHASE_COUNT}, "
+            f"obtido {phases_count}."
+        )
+
+    registered = mapping["registered_proxy_adapters"]
+    if not isinstance(registered, list) or registered != list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.registered_proxy_adapters deve ser exatamente "
+            f"{list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)}."
+        )
+
+    valid_adapters = set(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)
+    active = mapping["active_proxy_adapters"]
+    if (
+        not isinstance(active, list)
+        or not active
+        or not all(isinstance(item, str) and item in valid_adapters for item in active)
+        or active != sorted(set(active))
+    ):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.active_proxy_adapters deve ser lista ordenada sem duplicatas de "
+            f"{list(_PRESTO_MAPPING_PROXY_ADAPTER_NAMES)}."
+        )
+    active_adapters = tuple(active)
+
+    evidence_origin = _require_non_empty_str(mapping["evidence_origin"], f"{ctx}.evidence_origin")
+    if evidence_origin not in _PRESTO_MAPPING_VALID_ORIGINS:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.evidence_origin inválido: {evidence_origin!r}; "
+            f"permitido: {sorted(_PRESTO_MAPPING_VALID_ORIGINS)}."
+        )
+
+    # Validação da trava epistêmica anti-overclaim (RC-I01 / RC-I15)
+    guard_ctx = f"{ctx}.epistemic_guard"
+    guard = _require_mapping(mapping["epistemic_guard"], guard_ctx)
+    _validate_closed_keys(
+        guard, _PRESTO_EPISTEMIC_GUARD_KEYS, _PRESTO_EPISTEMIC_GUARD_KEYS, guard_ctx
+    )
+
+    anti_overclaim = _require_bool(
+        guard["anti_overclaim_enforced"], f"{guard_ctx}.anti_overclaim_enforced"
+    )
+    if not anti_overclaim:
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: {guard_ctx}.anti_overclaim_enforced deve ser True."
+        )
+
+    uptime_supported = _require_bool(
+        guard["production_uptime_supported"], f"{guard_ctx}.production_uptime_supported"
+    )
+    claim_status = _require_non_empty_str(
+        guard["production_uptime_claim_status"], f"{guard_ctx}.production_uptime_claim_status"
+    )
+    if claim_status not in _PRESTO_MAPPING_CLAIM_STATUSES:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.production_uptime_claim_status inválido: {claim_status!r}."
+        )
+    if guard["scope_boundary"] != PRESTO_SCOPE_BOUNDARY_PROXY_ONLY:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.scope_boundary deve ser {PRESTO_SCOPE_BOUNDARY_PROXY_ONLY!r}."
+        )
+    if guard["reality_compiler_invariants"] != list(REALITY_COMPILER_INVARIANTS):
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.reality_compiler_invariants deve ser {list(REALITY_COMPILER_INVARIANTS)}."
+        )
+    expected_forbidden_origins = sorted(_PRESTO_MAPPING_NON_PRODUCTION_ORIGINS)
+    if guard["forbids_origins_for_production_uptime"] != expected_forbidden_origins:
+        raise PrestoSchemaValidationError(
+            f"{guard_ctx}.forbids_origins_for_production_uptime deve ser "
+            f"{expected_forbidden_origins}."
+        )
+
+    if evidence_origin == "production_telemetry" and active_adapters:
+        raise PrestoClaimBoundaryError(
+            "FAIL_CLOSED: lavagem epistêmica bloqueada em sdlc_presto_phase_mapping — "
+            f"evidence_origin='production_telemetry' com adaptadores proxy {list(active_adapters)}."
+        )
+    if uptime_supported or claim_status == "production_uptime_claimed":
+        raise PrestoClaimBoundaryError(
+            "FAIL_CLOSED: overclaim epistêmico bloqueado em sdlc_presto_phase_mapping — "
+            "telemetria proxy/fixture/sintética não sustenta uptime em produção."
+        )
+
+    # Validação e tradução das 8 fases SDLC (`PrestoSdlcPhase` -> `SdlcPhase`)
+    raw_phases = mapping["phases"]
+    if not isinstance(raw_phases, list) or len(raw_phases) != EXPECTED_SDLC_PHASE_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve ser uma lista com exatamente {EXPECTED_SDLC_PHASE_COUNT} fases."
+        )
+
+    translated_phases: list[TranslatedPrestoPhaseEntry] = []
+    seen_arkhe_phases: set[str] = set()
+    observed_metric_sum = 0
+    for idx, raw_entry in enumerate(raw_phases):
+        p_ctx = f"{ctx}.phases[{idx}]"
+        entry = _require_mapping(raw_entry, p_ctx)
+        _validate_closed_keys(entry, _PRESTO_PHASE_ENTRY_KEYS, _PRESTO_PHASE_ENTRY_KEYS, p_ctx)
+        arkhe_phase = _require_non_empty_str(entry["phase"], f"{p_ctx}.phase")
+        rc_phase = translate_arkhe_phase_to_rc(arkhe_phase)
+        if arkhe_phase in seen_arkhe_phases:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.phase duplicada em sdlc_presto_phase_mapping: {arkhe_phase!r}."
+            )
+        seen_arkhe_phases.add(arkhe_phase)
+
+        metric_count = _require_strict_int(
+            entry["catalog_metric_count"], f"{p_ctx}.catalog_metric_count", min_value=1
+        )
+        observed_metric_sum += metric_count
+
+        mapped_raw = entry["mapped_dora_metrics"]
+        if not isinstance(mapped_raw, list) or not all(
+            isinstance(m, str) and m in DORA_TO_PRESTO_METRIC_ID for m in mapped_raw
+        ):
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.mapped_dora_metrics deve ser lista de métricas DORA válidas."
+            )
+
+        expected_cov = "proxy_mapped" if mapped_raw else "unmapped_in_dora"
+        coverage_status = _require_non_empty_str(
+            entry["coverage_status"], f"{p_ctx}.coverage_status"
+        )
+        if coverage_status != expected_cov:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.coverage_status inválido para {arkhe_phase!r}: "
+                f"esperado {expected_cov!r}, obtido {coverage_status!r}."
+            )
+
+        proxy_adapter = entry["proxy_adapter"]
+        if mapped_raw:
+            if not isinstance(proxy_adapter, str) or proxy_adapter not in active_adapters:
+                raise PrestoSchemaValidationError(
+                    f"{p_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+                )
+        elif proxy_adapter is not None:
+            raise PrestoSchemaValidationError(
+                f"{p_ctx}.proxy_adapter deve ser None para fase não mapeada."
+            )
+
+        phase_uptime_allowed = _require_bool(
+            entry["production_uptime_claim_allowed"], f"{p_ctx}.production_uptime_claim_allowed"
+        )
+        if phase_uptime_allowed:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {p_ctx}.production_uptime_claim_allowed não pode ser True."
+            )
+
+        translated_phases.append(
+            TranslatedPrestoPhaseEntry(
+                arkhe_phase=arkhe_phase,
+                rc_phase=rc_phase,
+                catalog_metric_count=metric_count,
+                mapped_dora_metrics=tuple(mapped_raw),
+                coverage_status=coverage_status,
+                proxy_adapter=proxy_adapter,
+                production_uptime_claim_allowed=phase_uptime_allowed,
+            )
+        )
+
+    if seen_arkhe_phases != set(ARKHE_TO_RC_PHASE_ALIAS.keys()):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases deve cobrir exatamente {sorted(ARKHE_TO_RC_PHASE_ALIAS.keys())}."
+        )
+    if observed_metric_sum != EXPECTED_PRESTO_METRIC_COUNT:
+        raise PrestoSchemaValidationError(
+            f"{ctx}.phases soma {observed_metric_sum} métricas; "
+            f"esperado {EXPECTED_PRESTO_METRIC_COUNT}."
+        )
+
+    # Validação e tradução dos 4 vínculos DORA -> fase PRESTO
+    raw_bindings = mapping["dora_metric_bindings"]
+    if not isinstance(raw_bindings, list) or len(raw_bindings) != len(DORA_TO_PRESTO_METRIC_ID):
+        raise PrestoSchemaValidationError(
+            f"{ctx}.dora_metric_bindings deve conter exatamente "
+            f"{len(DORA_TO_PRESTO_METRIC_ID)} vínculos DORA."
+        )
+
+    dora_metric_rc_phases: dict[str, SdlcPhase] = {}
+    for idx, raw_binding in enumerate(raw_bindings):
+        b_ctx = f"{ctx}.dora_metric_bindings[{idx}]"
+        binding = _require_mapping(raw_binding, b_ctx)
+        _validate_closed_keys(
+            binding, _PRESTO_METRIC_BINDING_KEYS, _PRESTO_METRIC_BINDING_KEYS, b_ctx
+        )
+        dora_metric = _require_non_empty_str(binding["dora_metric"], f"{b_ctx}.dora_metric")
+        if dora_metric not in DORA_TO_PRESTO_METRIC_ID or dora_metric in dora_metric_rc_phases:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.dora_metric inválido ou duplicado: {dora_metric!r}."
+            )
+
+        arkhe_binding_phase = _require_non_empty_str(
+            binding["presto_phase"], f"{b_ctx}.presto_phase"
+        )
+        dora_metric_rc_phases[dora_metric] = translate_arkhe_phase_to_rc(arkhe_binding_phase)
+
+        b_adapter = _require_non_empty_str(binding["proxy_adapter"], f"{b_ctx}.proxy_adapter")
+        if b_adapter not in active_adapters:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.proxy_adapter deve pertencer a active_proxy_adapters."
+            )
+
+        b_origin = _require_non_empty_str(binding["evidence_origin"], f"{b_ctx}.evidence_origin")
+        if b_origin != evidence_origin:
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.evidence_origin deve coincidir com {ctx}.evidence_origin."
+            )
+
+        is_proxy = _require_bool(binding["is_proxy"], f"{b_ctx}.is_proxy")
+        if not is_proxy:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {b_ctx}.is_proxy deve ser True para adaptadores proxy PRESTO."
+            )
+
+        allows_uptime = _require_bool(
+            binding["allows_production_uptime_claim"],
+            f"{b_ctx}.allows_production_uptime_claim",
+        )
+        if allows_uptime:
+            raise PrestoClaimBoundaryError(
+                f"FAIL_CLOSED: {b_ctx}.allows_production_uptime_claim não pode ser True."
+            )
+
+        _require_strict_int(
+            binding["repositories_observed"], f"{b_ctx}.repositories_observed", min_value=0
+        )
+        wins_obs = binding["windows_observed"]
+        if (
+            not isinstance(wins_obs, list)
+            or not wins_obs
+            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.match(w) for w in wins_obs)
+        ):
+            raise PrestoSchemaValidationError(
+                f"{b_ctx}.windows_observed deve ser lista não vazia de janelas no formato '<N>d'."
+            )
+
+    return TranslatedPrestoPhaseMapping(
+        schema_version=schema_version,
+        taxonomy_total_metrics=total_metrics,
+        taxonomy_phases_count=phases_count,
+        evidence_origin=evidence_origin,
+        active_proxy_adapters=active_adapters,
+        phases=tuple(translated_phases),
+        dora_metric_rc_phases=MappingProxyType(dora_metric_rc_phases),
+    )
+
+
 def project_dora_v1_report_readonly(
     report_payload: Mapping[str, Any],
 ) -> DoraV1BridgeProjection:
@@ -2643,8 +3012,14 @@ def project_dora_v1_report_readonly(
     )
 
     has_presto_mapping = "sdlc_presto_phase_mapping" in root
+    translated_mapping: TranslatedPrestoPhaseMapping | None = None
     if has_presto_mapping:
-        validate_sdlc_presto_phase_mapping(root["sdlc_presto_phase_mapping"])
+        raw_presto_mapping = root["sdlc_presto_phase_mapping"]
+        if _is_arkhe_legacy_presto_mapping(raw_presto_mapping):
+            translated_mapping = _validate_and_translate_arkhe_presto_mapping(raw_presto_mapping)
+        else:
+            validate_sdlc_presto_phase_mapping(raw_presto_mapping)
+            translated_mapping = _build_translated_canonical_presto_mapping(raw_presto_mapping)
 
     schema_version = _require_non_empty_str(root["schema_version"], "schema_version")
     if schema_version != DORA_REPORT_SCHEMA_VERSION:
@@ -2743,10 +3118,510 @@ def project_dora_v1_report_readonly(
         projected_metrics=tuple(projected),
         source_digest_sha256=_compute_digest_fail_closed(root, "dora-report.v1"),
         presto_phase_mapping_validated=has_presto_mapping,
+        translated_presto_mapping=translated_mapping,
+    )
+
+
+def translate_arkhe_phase_to_rc(arkhe_phase: str) -> SdlcPhase:
+    """Traduz uma fase `PrestoSdlcPhase` (`arkhe`) para `SdlcPhase` canônico (fail-closed)."""
+    if not isinstance(arkhe_phase, str) or arkhe_phase not in ARKHE_TO_RC_PHASE_ALIAS:
+        raise PrestoSchemaValidationError(
+            f"Fase SDLC desconhecida em ARKHE_TO_RC_PHASE_ALIAS: {arkhe_phase!r}; "
+            f"esperado um de {sorted(ARKHE_TO_RC_PHASE_ALIAS)}."
+        )
+    return ARKHE_TO_RC_PHASE_ALIAS[arkhe_phase]
+
+
+# ---------------------------------------------------------------------------
+# Submódulo lógico: Contrato Epistêmico Fail-Closed PdM Indústria 4.0 / Arez 2026
+# Separa benchmarks laboratoriais de validação longitudinal em campo, KPIs
+# operacionais industriais e explicabilidade (XAI) sem adicionar arquivos novos.
+# ---------------------------------------------------------------------------
+
+PDM_CONTRACT_VERSION = "pdm-epistemic-boundary-arez2026.v1"
+PDM_MIN_LONGITUDINAL_DAYS = 90
+PDM_MIN_OBSERVED_FAILURE_CYCLES = 1
+PDM_CRITICAL_MIN_LONGITUDINAL_DAYS = 180
+PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES = 3
+PDM_CRITICAL_MIN_ASSET_COHORT = 2
+
+
+class PdmEpistemicBoundaryError(PrestoClaimBoundaryError):
+    """Lançada quando uma alegação PdM Indústria 4.0 viola a fronteira epistêmica fail-closed.
+
+    Bloqueia overclaim de benchmarks laboratoriais, simulações sintéticas ou pilotos curtos
+    como validação longitudinal em campo, ganho de KPI operacional, causa raiz causal via
+    XAI post-hoc ou prontidão para domínios industriais críticos.
+    """
+
+
+class PdmClaimScope(str, Enum):
+    """Escopo epistêmico declarado por um modelo, avaliação ou relatório de Manutenção Preditiva (PdM)."""
+
+    LAB_BENCHMARK_DIAGNOSTIC = "LAB_BENCHMARK_DIAGNOSTIC"
+    SYNTHETIC_FAULT_STRESS_TEST = "SYNTHETIC_FAULT_STRESS_TEST"
+    XAI_CORRELATIONAL_EXPLANATION = "XAI_CORRELATIONAL_EXPLANATION"
+    XAI_CAUSAL_ROOT_CAUSE = "XAI_CAUSAL_ROOT_CAUSE"
+    OPERATIONAL_KPI_IMPACT = "OPERATIONAL_KPI_IMPACT"
+    CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT = "CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT"
+
+
+class PdmEvidenceSourceKind(str, Enum):
+    """Origem empírica da evidência usada para sustentar uma alegação de PdM Indústria 4.0."""
+
+    LAB_BENCHMARK = "lab_benchmark"
+    SYNTHETIC_SIMULATION = "synthetic_simulation"
+    SHORT_TERM_PILOT = "short_term_pilot"
+    LONGITUDINAL_FIELD_VALIDATION = "longitudinal_field_validation"
+
+
+class PdmDomainCriticality(str, Enum):
+    """Criticidade operacional do domínio industrial alvo da alegação PdM."""
+
+    NON_CRITICAL_SANDBOX = "non_critical_sandbox"
+    STANDARD_INDUSTRIAL = "standard_industrial"
+    CRITICAL_INFRASTRUCTURE = "critical_infrastructure"
+
+
+class PdmOperationalKpiKind(str, Enum):
+    """KPIs operacionais industriais que exigem validação longitudinal em campo."""
+
+    MTBF = "mtbf"
+    MTTR = "mttr"
+    OEE = "oee"
+    UNPLANNED_DOWNTIME_RATE = "unplanned_downtime_rate"
+    MAINTENANCE_COST_RATIO = "maintenance_cost_ratio"
+    FALSE_ALARM_RATE = "false_alarm_rate"
+
+
+class PdmXaiMethodKind(str, Enum):
+    """Categoria epistêmica do método de explicabilidade (XAI) empregado em PdM."""
+
+    NONE = "none"
+    POST_HOC_ATTRIBUTION = "post_hoc_attribution"
+    COUNTERFACTUAL_SIMULATED = "counterfactual_simulated"
+    CAUSAL_FIELD_VERIFIED = "causal_field_verified"
+
+
+PDM_NON_FIELD_SOURCES: frozenset[PdmEvidenceSourceKind] = frozenset(
+    {
+        PdmEvidenceSourceKind.LAB_BENCHMARK,
+        PdmEvidenceSourceKind.SYNTHETIC_SIMULATION,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT,
+    }
+)
+
+PDM_FIELD_REQUIRED_SCOPES: frozenset[PdmClaimScope] = frozenset(
+    {
+        PdmClaimScope.OPERATIONAL_KPI_IMPACT,
+        PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT,
+        PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+    }
+)
+
+PDM_POST_HOC_XAI_METHODS: frozenset[PdmXaiMethodKind] = frozenset(
+    {
+        PdmXaiMethodKind.POST_HOC_ATTRIBUTION,
+        PdmXaiMethodKind.COUNTERFACTUAL_SIMULATED,
+    }
+)
+
+PDM_SOURCE_DEFAULT_ORIGIN: Mapping[PdmEvidenceSourceKind, DataOrigin] = MappingProxyType(
+    {
+        PdmEvidenceSourceKind.LAB_BENCHMARK: DataOrigin.DERIVED,
+        PdmEvidenceSourceKind.SYNTHETIC_SIMULATION: DataOrigin.SIMULATION,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT: DataOrigin.DERIVED,
+        PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION: DataOrigin.SENSOR,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PdmFieldValidationEvidence:
+    """Metadados auditáveis de validação longitudinal em campo para ativos industriais."""
+
+    asset_cohort_size: int
+    longitudinal_duration_days: int
+    observed_failure_cycles: int
+    field_evidence_digest_sha256: str
+    independent_maintenance_log_verified: bool = False
+
+
+@dataclass(frozen=True)
+class PdmEpistemicClaimSpec:
+    """Especificação imutável de uma alegação PdM Indústria 4.0 submetida ao portão epistêmico."""
+
+    model_or_report_id: str
+    evidence_source: PdmEvidenceSourceKind
+    claimed_scope: PdmClaimScope
+    domain_criticality: PdmDomainCriticality = PdmDomainCriticality.NON_CRITICAL_SANDBOX
+    data_origin: DataOrigin | None = None
+    operational_kpis: tuple[PdmOperationalKpiKind, ...] = ()
+    xai_method: PdmXaiMethodKind = PdmXaiMethodKind.NONE
+    field_validation: PdmFieldValidationEvidence | None = None
+    benchmark_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PdmEpistemicAssessment:
+    """Resultado auditável da verificação da fronteira epistêmica PdM (Arez 2026)."""
+
+    contract_version: str
+    model_or_report_id: str
+    evidence_source: PdmEvidenceSourceKind
+    data_origin: DataOrigin
+    claimed_scope: PdmClaimScope
+    domain_criticality: PdmDomainCriticality
+    operational_kpis: tuple[PdmOperationalKpiKind, ...]
+    xai_method: PdmXaiMethodKind
+    longitudinal_field_verified: bool
+    allowed: bool
+    boundary_note: str
+    assessment_digest_sha256: str
+
+
+_PDM_UNSET: Any = object()
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _require_sha256_hex(value: Any, field_name: str) -> str:
+    raw = _require_non_empty_str(value, field_name)
+    if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres; "
+            f"recebido {value!r}."
+        )
+    return raw
+
+
+def _validate_pdm_field_validation(
+    evidence: Any,
+) -> PdmFieldValidationEvidence:
+    if not isinstance(evidence, PdmFieldValidationEvidence):
+        raise PrestoSchemaValidationError(
+            "Campo 'field_validation' deve ser instância de PdmFieldValidationEvidence; "
+            f"recebido {type(evidence).__name__}."
+        )
+    cohort = _require_strict_int(
+        evidence.asset_cohort_size, "field_validation.asset_cohort_size", min_value=1
+    )
+    days = _require_strict_int(
+        evidence.longitudinal_duration_days,
+        "field_validation.longitudinal_duration_days",
+        min_value=1,
+    )
+    cycles = _require_strict_int(
+        evidence.observed_failure_cycles,
+        "field_validation.observed_failure_cycles",
+        min_value=0,
+    )
+    digest = _require_sha256_hex(
+        evidence.field_evidence_digest_sha256,
+        "field_validation.field_evidence_digest_sha256",
+    )
+    verified = _require_bool(
+        evidence.independent_maintenance_log_verified,
+        "field_validation.independent_maintenance_log_verified",
+    )
+    return PdmFieldValidationEvidence(
+        asset_cohort_size=cohort,
+        longitudinal_duration_days=days,
+        observed_failure_cycles=cycles,
+        field_evidence_digest_sha256=digest,
+        independent_maintenance_log_verified=verified,
+    )
+
+
+def enforce_pdm_epistemic_boundary(
+    claim: PdmEpistemicClaimSpec | None = None,
+    *,
+    model_or_report_id: Any = _PDM_UNSET,
+    evidence_source: Any = _PDM_UNSET,
+    claimed_scope: Any = _PDM_UNSET,
+    domain_criticality: Any = _PDM_UNSET,
+    data_origin: Any = _PDM_UNSET,
+    operational_kpis: Any = _PDM_UNSET,
+    xai_method: Any = _PDM_UNSET,
+    field_validation: Any = _PDM_UNSET,
+    benchmark_name: Any = _PDM_UNSET,
+) -> PdmEpistemicAssessment:
+    """Aplica a trava epistêmica fail-closed PdM Indústria 4.0 / Arez 2026.
+
+    Separa rigorosamente benchmarks laboratoriais, simulações sintéticas e pilotos curtos
+    de validação longitudinal em campo, KPIs operacionais industriais, explicabilidade
+    causal (XAI) e prontidão para domínios industriais críticos.
+    """
+    kwarg_values = (
+        model_or_report_id,
+        evidence_source,
+        claimed_scope,
+        domain_criticality,
+        data_origin,
+        operational_kpis,
+        xai_method,
+        field_validation,
+        benchmark_name,
+    )
+    if claim is not None:
+        if not isinstance(claim, PdmEpistemicClaimSpec):
+            raise PrestoSchemaValidationError(
+                "Parâmetro 'claim' deve ser instância de PdmEpistemicClaimSpec; "
+                f"recebido {type(claim).__name__}."
+            )
+        if any(item is not _PDM_UNSET for item in kwarg_values):
+            raise PrestoSchemaValidationError(
+                "Forneça 'claim' (PdmEpistemicClaimSpec) ou argumentos nomeados, não ambos."
+            )
+        raw_report_id: Any = claim.model_or_report_id
+        raw_source: Any = claim.evidence_source
+        raw_scope: Any = claim.claimed_scope
+        raw_criticality: Any = claim.domain_criticality
+        raw_origin: Any = claim.data_origin
+        raw_kpis: Any = claim.operational_kpis
+        raw_xai: Any = claim.xai_method
+        raw_field_validation: Any = claim.field_validation
+        raw_benchmark_name: Any = claim.benchmark_name
+    else:
+        if (
+            model_or_report_id is _PDM_UNSET
+            or evidence_source is _PDM_UNSET
+            or claimed_scope is _PDM_UNSET
+        ):
+            raise PrestoSchemaValidationError(
+                "Argumentos obrigatórios ausentes: 'model_or_report_id', 'evidence_source' e 'claimed_scope'."
+            )
+        raw_report_id = model_or_report_id
+        raw_source = evidence_source
+        raw_scope = claimed_scope
+        raw_criticality = (
+            PdmDomainCriticality.NON_CRITICAL_SANDBOX
+            if domain_criticality is _PDM_UNSET
+            else domain_criticality
+        )
+        raw_origin = None if data_origin is _PDM_UNSET else data_origin
+        raw_kpis = () if operational_kpis is _PDM_UNSET else operational_kpis
+        raw_xai = PdmXaiMethodKind.NONE if xai_method is _PDM_UNSET else xai_method
+        raw_field_validation = None if field_validation is _PDM_UNSET else field_validation
+        raw_benchmark_name = None if benchmark_name is _PDM_UNSET else benchmark_name
+
+    report_id = _require_non_empty_str(raw_report_id, "model_or_report_id")
+    if not isinstance(raw_source, PdmEvidenceSourceKind):
+        raise PrestoSchemaValidationError(f"evidence_source inválido: {raw_source!r}.")
+    if not isinstance(raw_scope, PdmClaimScope):
+        raise PrestoSchemaValidationError(f"claimed_scope inválido: {raw_scope!r}.")
+    if not isinstance(raw_criticality, PdmDomainCriticality):
+        raise PrestoSchemaValidationError(f"domain_criticality inválido: {raw_criticality!r}.")
+    if not isinstance(raw_xai, PdmXaiMethodKind):
+        raise PrestoSchemaValidationError(f"xai_method inválido: {raw_xai!r}.")
+
+    resolved_origin = PDM_SOURCE_DEFAULT_ORIGIN[raw_source] if raw_origin is None else raw_origin
+    if not isinstance(resolved_origin, DataOrigin):
+        raise PrestoSchemaValidationError(f"data_origin inválido: {resolved_origin!r}.")
+
+    if isinstance(raw_kpis, (str, bytes)) or not isinstance(raw_kpis, Sequence):
+        raise PrestoSchemaValidationError(
+            "Campo 'operational_kpis' deve ser sequência de PdmOperationalKpiKind."
+        )
+    validated_kpi_list: list[PdmOperationalKpiKind] = []
+    for kpi in raw_kpis:
+        if not isinstance(kpi, PdmOperationalKpiKind):
+            raise PrestoSchemaValidationError(f"KPI operacional inválido: {kpi!r}.")
+        if kpi not in validated_kpi_list:
+            validated_kpi_list.append(kpi)
+    validated_kpis = tuple(validated_kpi_list)
+
+    normalized_benchmark = (
+        None
+        if raw_benchmark_name is None
+        else _require_non_empty_str(raw_benchmark_name, "benchmark_name")
+    )
+    validated_field = (
+        None
+        if raw_field_validation is None
+        else _validate_pdm_field_validation(raw_field_validation)
+    )
+
+    # 1. Anti-spoofing de DataOrigin por categoria de fonte empírica
+    if raw_source is PdmEvidenceSourceKind.SYNTHETIC_SIMULATION and resolved_origin not in {
+        DataOrigin.SYNTHETIC,
+        DataOrigin.SIMULATION,
+    }:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: relatório PdM {report_id!r} tentou rotular fonte sintética/simulada "
+            f"{raw_source.value!r} com origem não-sintética {resolved_origin.value!r}."
+        )
+
+    if raw_source in {
+        PdmEvidenceSourceKind.LAB_BENCHMARK,
+        PdmEvidenceSourceKind.SHORT_TERM_PILOT,
+    } and resolved_origin in {DataOrigin.SENSOR, DataOrigin.EXPERIMENT}:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: relatório PdM {report_id!r} tentou promover {raw_source.value!r} "
+            f"como telemetria direta de sensor/experimento em campo ({resolved_origin.value!r})."
+        )
+
+    if (
+        raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION
+        and resolved_origin not in {DataOrigin.SENSOR, DataOrigin.EXPERIMENT}
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: validação longitudinal em campo em {report_id!r} exige origem "
+            f"empírica SENSOR ou EXPERIMENT; recebido {resolved_origin.value!r}."
+        )
+
+    # 2. Restrições de validação longitudinal em campo vs. fontes não-campo
+    if raw_source in PDM_NON_FIELD_SOURCES and validated_field is not None:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: fonte não-campo {raw_source.value!r} em {report_id!r} não pode "
+            "anexar evidência de validação longitudinal em campo."
+        )
+
+    if raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION:
+        if validated_field is None:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: {report_id!r} declarou LONGITUDINAL_FIELD_VALIDATION sem "
+                "fornecer metadados auditáveis de 'field_validation'."
+            )
+        if not validated_field.independent_maintenance_log_verified:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} exige registro "
+                "independente de manutenção verificado (independent_maintenance_log_verified=True)."
+            )
+        if validated_field.longitudinal_duration_days < PDM_MIN_LONGITUDINAL_DAYS:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} durou "
+                f"{validated_field.longitudinal_duration_days} dias (< mínimo de "
+                f"{PDM_MIN_LONGITUDINAL_DAYS} dias)."
+            )
+        if validated_field.observed_failure_cycles < PDM_MIN_OBSERVED_FAILURE_CYCLES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} observou "
+                f"{validated_field.observed_failure_cycles} ciclos de falha (< mínimo de "
+                f"{PDM_MIN_OBSERVED_FAILURE_CYCLES})."
+            )
+
+    # 3. Separação entre simulação sintética e benchmark laboratorial real
+    if (
+        raw_source is PdmEvidenceSourceKind.SYNTHETIC_SIMULATION
+        and raw_scope is PdmClaimScope.LAB_BENCHMARK_DIAGNOSTIC
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: fonte sintética {raw_source.value!r} em {report_id!r} não pode "
+            "reivindicar escopo LAB_BENCHMARK_DIAGNOSTIC; utilize SYNTHETIC_FAULT_STRESS_TEST."
+        )
+
+    # 4. Bloqueio fail-closed contra overclaim em domínios industriais críticos
+    if (
+        raw_criticality is PdmDomainCriticality.CRITICAL_INFRASTRUCTURE
+        or raw_scope is PdmClaimScope.CRITICAL_DOMAIN_PRODUCTION_DEPLOYMENT
+    ):
+        if raw_source in PDM_NON_FIELD_SOURCES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: overclaim epistêmico em domínio crítico bloqueado em {report_id!r} "
+                f"— evidência de {raw_source.value!r} (origem={resolved_origin.value!r}) não pode "
+                "sustentar alegação ou implantação em domínio industrial crítico sem validação "
+                "longitudinal em campo."
+            )
+        if validated_field is None or (
+            validated_field.longitudinal_duration_days < PDM_CRITICAL_MIN_LONGITUDINAL_DAYS
+            or validated_field.observed_failure_cycles < PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES
+            or validated_field.asset_cohort_size < PDM_CRITICAL_MIN_ASSET_COHORT
+        ):
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: domínio industrial crítico em {report_id!r} exige validação "
+                f"longitudinal reforçada (>= {PDM_CRITICAL_MIN_LONGITUDINAL_DAYS} dias, "
+                f">= {PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES} ciclos de falha observados e "
+                f"coorte >= {PDM_CRITICAL_MIN_ASSET_COHORT} ativos)."
+            )
+
+    # 5. Separação estrita entre métricas de benchmark e KPIs operacionais industriais
+    if raw_scope is PdmClaimScope.OPERATIONAL_KPI_IMPACT and not validated_kpis:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: alegação OPERATIONAL_KPI_IMPACT em {report_id!r} exige ao menos "
+            "um KPI operacional explícito (MTBF, MTTR, OEE, parada não planejada, custo ou falso alarme)."
+        )
+
+    if (
+        raw_scope is PdmClaimScope.OPERATIONAL_KPI_IMPACT or validated_kpis
+    ) and raw_source in PDM_NON_FIELD_SOURCES:
+        kpi_names = ", ".join(kpi.value for kpi in validated_kpis) or "operational_kpi"
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: overclaim de KPI operacional ({kpi_names}) bloqueado em {report_id!r} "
+            f"— evidência de {raw_source.value!r} não substitui validação longitudinal em campo."
+        )
+
+    # 6. Separação epistêmica de XAI (atribuição correlacional post-hoc != causa raiz causal)
+    if (
+        raw_scope is PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION
+        and raw_xai is PdmXaiMethodKind.NONE
+    ):
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: alegação XAI_CORRELATIONAL_EXPLANATION em {report_id!r} exige "
+            "declaração explícita do método XAI (xai_method != NONE)."
+        )
+
+    if raw_scope is PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE:
+        if raw_source in PDM_NON_FIELD_SOURCES:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: alegação XAI_CAUSAL_ROOT_CAUSE bloqueada em {report_id!r} — "
+                f"fonte {raw_source.value!r} não sustenta diagnóstico causal de causa raiz em campo."
+            )
+        if raw_xai is not PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED:
+            raise PdmEpistemicBoundaryError(
+                f"FAIL_CLOSED: explicação XAI {raw_xai.value!r} em {report_id!r} é correlacional "
+                "ou não verificada em campo e não pode sustentar XAI_CAUSAL_ROOT_CAUSE."
+            )
+
+    if raw_xai is PdmXaiMethodKind.CAUSAL_FIELD_VERIFIED and raw_source in PDM_NON_FIELD_SOURCES:
+        raise PdmEpistemicBoundaryError(
+            f"FAIL_CLOSED: método XAI CAUSAL_FIELD_VERIFIED incompatível com fonte não-campo "
+            f"{raw_source.value!r} em {report_id!r}."
+        )
+
+    longitudinal_verified = raw_source is PdmEvidenceSourceKind.LONGITUDINAL_FIELD_VALIDATION
+    digest_payload: dict[str, Any] = {
+        "contract_version": PDM_CONTRACT_VERSION,
+        "model_or_report_id": report_id,
+        "evidence_source": raw_source.value,
+        "data_origin": resolved_origin.value,
+        "claimed_scope": raw_scope.value,
+        "domain_criticality": raw_criticality.value,
+        "operational_kpis": [kpi.value for kpi in validated_kpis],
+        "xai_method": raw_xai.value,
+        "longitudinal_field_verified": longitudinal_verified,
+        "benchmark_name": normalized_benchmark,
+        "field_evidence_digest_sha256": (
+            None if validated_field is None else validated_field.field_evidence_digest_sha256
+        ),
+    }
+
+    boundary_note = (
+        f"Escopo PdM {raw_scope.value} permitido para {raw_source.value} "
+        f"(origem={resolved_origin.value}, criticidade={raw_criticality.value}, "
+        f"xai={raw_xai.value}); validação longitudinal em campo="
+        f"{'verificada' if longitudinal_verified else 'ausente (overclaim operacional/crítico bloqueado)'}."
+    )
+
+    return PdmEpistemicAssessment(
+        contract_version=PDM_CONTRACT_VERSION,
+        model_or_report_id=report_id,
+        evidence_source=raw_source,
+        data_origin=resolved_origin,
+        claimed_scope=raw_scope,
+        domain_criticality=raw_criticality,
+        operational_kpis=validated_kpis,
+        xai_method=raw_xai,
+        longitudinal_field_verified=longitudinal_verified,
+        allowed=True,
+        boundary_note=boundary_note,
+        assessment_digest_sha256=_compute_digest_fail_closed(
+            digest_payload, "PdmEpistemicAssessment"
+        ),
     )
 
 
 __all__ = [
+    "ARKHE_TO_RC_PHASE_ALIAS",
     "CANONICAL_SDLC_PHASES",
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
@@ -2754,6 +3629,16 @@ __all__ = [
     "EXPECTED_PRESTO_METRIC_COUNT",
     "EXPECTED_SDLC_PHASE_COUNT",
     "NON_PRODUCTION_CAUSAL_DATASETS",
+    "PDM_CONTRACT_VERSION",
+    "PDM_CRITICAL_MIN_ASSET_COHORT",
+    "PDM_CRITICAL_MIN_LONGITUDINAL_DAYS",
+    "PDM_CRITICAL_MIN_OBSERVED_FAILURE_CYCLES",
+    "PDM_FIELD_REQUIRED_SCOPES",
+    "PDM_MIN_LONGITUDINAL_DAYS",
+    "PDM_MIN_OBSERVED_FAILURE_CYCLES",
+    "PDM_NON_FIELD_SOURCES",
+    "PDM_POST_HOC_XAI_METHODS",
+    "PDM_SOURCE_DEFAULT_ORIGIN",
     "PRESTO_CONTRACT_VERSION",
     "PRESTO_MAPPING_SCHEMA_VERSION",
     "PRESTO_METRICS_BY_ID",
@@ -2768,6 +3653,15 @@ __all__ = [
     "DoraProjectedMetric",
     "DoraV1BridgeProjection",
     "GHALogsAdapter",
+    "PdmClaimScope",
+    "PdmDomainCriticality",
+    "PdmEpistemicAssessment",
+    "PdmEpistemicBoundaryError",
+    "PdmEpistemicClaimSpec",
+    "PdmEvidenceSourceKind",
+    "PdmFieldValidationEvidence",
+    "PdmOperationalKpiKind",
+    "PdmXaiMethodKind",
     "PerfherderAdapter",
     "PrestoClaimAssessment",
     "PrestoClaimBoundaryError",
@@ -2778,11 +3672,15 @@ __all__ = [
     "ProxyEvidenceRecord",
     "SQuaDAdapter",
     "SdlcPhase",
+    "TranslatedPrestoPhaseEntry",
+    "TranslatedPrestoPhaseMapping",
     "TravisTorrentAdapter",
+    "enforce_pdm_epistemic_boundary",
     "enforce_presto_claim_boundary",
     "get_metrics_by_phase",
     "get_presto_metric_spec",
     "project_dora_v1_report_readonly",
+    "translate_arkhe_phase_to_rc",
     "validate_presto_taxonomy_catalog",
     "validate_proxy_record",
     "validate_report_epistemic_claims",
