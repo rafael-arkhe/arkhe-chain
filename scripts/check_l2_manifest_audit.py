@@ -33,7 +33,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 L2_MANIFEST_SCHEMA_REL = "schemas/l2-model-manifest.v1.schema.json"
@@ -42,7 +42,7 @@ DEFAULT_L2_MANIFEST_DIR_REL = "models/l2-manifests"
 PASSIVE_RUNTIME_MODE = "passive_runtime"
 MIN_NON_SOLVABLE_GROUP_DEGREE = 5
 MIN_COMPOSITION_LENGTH = 2
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 FORBIDDEN_MUTABLE_ALIASES: frozenset[str] = frozenset(
     {
@@ -218,10 +218,14 @@ class L2ManifestAuditReport:
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(K) rejeitando chaves duplicadas ou colisão NFC."""
+    """Constrói objeto JSON em O(K) rejeitando chaves duplicadas, colisão NFC ou surrogates."""
     obj: dict[str, Any] = {}
     seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Chave JSON contém surrogate UTF-16 isolado.") from exc
         normalized = unicodedata.normalize("NFC", key)
         if normalized in seen_nfc:
             raise ValueError(f"Chave JSON duplicada (ou colisão NFC): {key!r}.")
@@ -235,13 +239,41 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
 
 
+def _parse_finite_json_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow IEEE-754 (`1e309`, `-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Float JSON não-finito (overflow IEEE-754): {token!r}.")
+    return value
+
+
 def _loads_strict_json(raw: str) -> Any:
-    """Carrega JSON em modo fail-closed sem chaves duplicadas nem constantes não-finitas."""
-    return json.loads(
+    """Carrega JSON fail-closed sem chaves duplicadas, floats não-finitos ou surrogates UTF-16."""
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Entrada JSON contém surrogate UTF-16 isolado.") from exc
+    parsed = json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_finite_json_float,
     )
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "String JSON decodificada contém surrogate UTF-16 isolado."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
 
 
 def load_l2_manifest_schema(root: Path = ROOT) -> dict[str, Any]:
@@ -255,11 +287,11 @@ def load_l2_manifest_schema(root: Path = ROOT) -> dict[str, Any]:
     return raw
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _is_finite_number(value: Any) -> bool:
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -267,11 +299,11 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
-def _is_non_empty_str(value: Any) -> bool:
+def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
-def is_valid_permutation(perm: Any, degree: int) -> bool:
+def is_valid_permutation(perm: Any, degree: int) -> TypeGuard[list[int]]:
     """Retorna verdadeiro se `perm` for uma bijeção válida sobre `0..degree-1`."""
     if not isinstance(perm, list) or len(perm) != degree:
         return False
@@ -516,7 +548,7 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
 
     weights_sha256 = doc.get("weights_sha256")
     if weights_sha256 is not None and (
-        not isinstance(weights_sha256, str) or not SHA256_HEX_RE.match(weights_sha256)
+        not isinstance(weights_sha256, str) or SHA256_HEX_RE.fullmatch(weights_sha256) is None
     ):
         violations.append(
             L2ManifestAuditViolation(
@@ -752,11 +784,15 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                 )
             )
 
-        if valid_perm_header:
-            assert isinstance(group, str)
-            assert isinstance(degree, int)
-            assert isinstance(sequence_length, int)
-            assert isinstance(cases, list)
+        if (
+            valid_perm_header
+            and isinstance(group, str)
+            and _is_strict_int(degree)
+            and _is_strict_int(sequence_length)
+            and isinstance(cases, list)
+            and _is_finite_number(min_pass_accuracy)
+            and _is_finite_number(claimed_accuracy)
+        ):
             try:
                 perm_result = run_permutation_composition_benchmark(
                     cases,
