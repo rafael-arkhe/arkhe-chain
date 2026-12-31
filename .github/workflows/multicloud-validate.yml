@@ -100,9 +100,11 @@ jobs:
       - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure
         run: python scripts/check_sensitive_port_exposure.py
       - name: Validate zero-downtime PostgreSQL SQL migrations
+        env:
+          ARKHE_REQUIRE_SQL_AST: '1'
         run: |
           python -c "import pglast"
-          python scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4
+          python scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4 --require-ast
           python -m unittest scripts/tests/test_sql_migrations_zero_downtime.py -v
       - name: Validate Compose manifests, shell scripts, and Envoy config
         shell: bash

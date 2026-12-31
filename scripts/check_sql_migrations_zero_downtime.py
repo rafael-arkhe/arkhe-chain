@@ -35,11 +35,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -60,9 +61,19 @@ LockTimeoutScope = Literal["none", "local", "session"]
 SqlAstBackend = Literal["pglast"]
 
 
+ENV_REQUIRE_SQL_AST = "ARKHE_REQUIRE_SQL_AST"
+
+
 def sql_ast_backend() -> SqlAstBackend:
     """Retorna o backend ativo de inspeção AST PostgreSQL (`pglast`)."""
     return "pglast"
+
+
+def require_sql_ast_enabled(cli_flag: bool = False) -> bool:
+    """Retorna True se o backend AST `pglast` for obrigatório via CLI ou variável de ambiente."""
+    if cli_flag:
+        return True
+    return os.environ.get(ENV_REQUIRE_SQL_AST, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,6 +238,7 @@ RULE_TIMESTAMP_WITHOUT_TZ = "TIMESTAMP_WITHOUT_TZ"
 RULE_FK_MISSING_ON_DELETE = "FK_MISSING_ON_DELETE"
 RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
 RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
+RULE_SQL_AST_BACKEND_REQUIRED = "SQL_AST_BACKEND_REQUIRED"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -503,11 +515,13 @@ class LintReport:
     checked_files: list[str]
     allowlisted_files: list[str]
     violations: list[LintFinding]
+    ast_backend: SqlAstBackend = field(default_factory=sql_ast_backend)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "status": self.status,
+            "ast_backend": self.ast_backend,
             "checked_files": self.checked_files,
             "allowlisted_files": self.allowlisted_files,
             "violations": [v.to_dict() for v in self.violations],
@@ -2110,8 +2124,32 @@ def run_lint(
     *,
     check_rust_uuid_v4: bool = False,
     rust_persistence_dirs: Sequence[str] = DEFAULT_RUST_PERSISTENCE_DIRS,
+    require_ast: bool = False,
 ) -> LintReport:
     """Executa o linter sobre todos os arquivos `.sql` dos diretórios configurados."""
+    active_backend = sql_ast_backend()
+    if require_ast and active_backend != "pglast":
+        return LintReport(
+            schema_version=SCHEMA_VERSION,
+            status="failed",
+            checked_files=[],
+            allowlisted_files=[],
+            violations=[
+                LintFinding(
+                    file="scripts/check_sql_migrations_zero_downtime.py",
+                    line=0,
+                    rule=RULE_SQL_AST_BACKEND_REQUIRED,
+                    message=(
+                        "Backend AST PostgreSQL (`pglast`) obrigatório (--require-ast ou "
+                        f"{ENV_REQUIRE_SQL_AST}=1), mas não está instalado; degradação "
+                        "silenciosa para fallback bloqueada (fail-closed). Instale o extra "
+                        "`sql-ast` (`pglast>=7.0`)."
+                    ),
+                )
+            ],
+            ast_backend=active_backend,
+        )
+
     checked_files: list[str] = []
     allowlisted_files: list[str] = []
     violations: list[LintFinding] = []
@@ -2163,6 +2201,7 @@ def run_lint(
         checked_files=checked_files,
         allowlisted_files=allowlisted_files,
         violations=violations,
+        ast_backend=active_backend,
     )
 
 
@@ -2226,6 +2265,14 @@ def build_parser() -> argparse.ArgumentParser:
             "integration/arkhe-ritual/src)."
         ),
     )
+    parser.add_argument(
+        "--require-ast",
+        action="store_true",
+        help=(
+            "Falha fechado (exit code != 0) se o backend AST PostgreSQL (`pglast`) não estiver "
+            f"instalado (também ativável via variável de ambiente {ENV_REQUIRE_SQL_AST}=1)."
+        ),
+    )
     return parser
 
 
@@ -2238,6 +2285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else DEFAULT_RUST_PERSISTENCE_DIRS
     )
     allowlist = frozenset() if args.no_baseline else HISTORICAL_MIGRATIONS_ALLOWLIST
+    require_ast = require_sql_ast_enabled(args.require_ast)
 
     report = run_lint(
         repo_root=args.repo_root.resolve(),
@@ -2245,6 +2293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allowlist=allowlist,
         check_rust_uuid_v4=args.check_rust_uuid_v4,
         rust_persistence_dirs=rust_persistence_dirs,
+        require_ast=require_ast,
     )
 
     if args.json or args.format == "json":

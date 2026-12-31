@@ -648,3 +648,305 @@ fn test_ast_dissociation_fail_closed_guardrails() {
     assert!(status.attention_schema_active);
     assert!(status.process_self_model_active);
 }
+
+/// Teste consumidor fail-closed: rejeita valores `NaN`, `+Inf`, `-Inf` e fora
+/// de faixa em todos os 5 limiares `f64` de [`AstDissociationCriteria`], tanto
+/// em [`AstDissociationConfig::validate`] quanto em
+/// [`AstDissociationReport::from_paired_seed_metrics`].
+#[test]
+fn ast_dissociation_rejects_non_finite_and_out_of_range_criteria() {
+    let base_config = AstDissociationConfig::canonical();
+    assert!(base_config.criteria.validate().is_ok());
+    assert!(base_config.validate().is_ok());
+
+    // Métricas pareadas válidas que normalmente confirmariam dissociação
+    // funcional — sem validação fail-closed, critérios com NaN/Inf/negativos
+    // passariam em comparações IEEE-754 e retornariam Ok(...).
+    let coupled: Vec<SeedDissociationMetrics> = (0..MIN_BASELINE_SEEDS)
+        .map(|idx| {
+            let jitter = (idx as f64) * 1e-4;
+            SeedDissociationMetrics {
+                seed: 101 + idx as u64,
+                first_order_task_completion: 0.96 - jitter,
+                report_attention_correlation: 0.92 - jitter,
+                focus_identification_accuracy: 0.95 - jitter,
+                transition_tracking_accuracy: 0.94 - jitter,
+                metacognitive_calibration: 0.91 - jitter,
+            }
+        })
+        .collect();
+    let lesioned: Vec<SeedDissociationMetrics> = (0..MIN_BASELINE_SEEDS)
+        .map(|idx| {
+            let jitter = (idx as f64) * 1e-4;
+            SeedDissociationMetrics {
+                seed: 101 + idx as u64,
+                first_order_task_completion: 0.96 - jitter,
+                report_attention_correlation: 0.15 + jitter,
+                focus_identification_accuracy: 0.20 + jitter,
+                transition_tracking_accuracy: 0.02 + jitter,
+                metacognitive_calibration: 0.25 + jitter,
+            }
+        })
+        .collect();
+
+    assert!(
+        AstDissociationReport::from_paired_seed_metrics(&coupled, &lesioned, &base_config.criteria)
+            .is_ok(),
+        "métricas pareadas de controle devem satisfazer os critérios padrão"
+    );
+
+    let invalid_cases: Vec<(&str, AstDissociationCriteria)> = vec![
+        // 1. max_p_value: domínio válido (0.0, 1.0)
+        (
+            "max_p_value=NaN",
+            AstDissociationCriteria {
+                max_p_value: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=+Inf",
+            AstDissociationCriteria {
+                max_p_value: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=-Inf",
+            AstDissociationCriteria {
+                max_p_value: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=0.0",
+            AstDissociationCriteria {
+                max_p_value: 0.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=-0.05",
+            AstDissociationCriteria {
+                max_p_value: -0.05,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=1.0",
+            AstDissociationCriteria {
+                max_p_value: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_p_value=1.5",
+            AstDissociationCriteria {
+                max_p_value: 1.5,
+                ..Default::default()
+            },
+        ),
+        // 2. min_first_order_completion: domínio válido [0.0, 1.0]
+        (
+            "min_first_order_completion=NaN",
+            AstDissociationCriteria {
+                min_first_order_completion: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_first_order_completion=+Inf",
+            AstDissociationCriteria {
+                min_first_order_completion: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_first_order_completion=-Inf",
+            AstDissociationCriteria {
+                min_first_order_completion: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_first_order_completion=-0.01",
+            AstDissociationCriteria {
+                min_first_order_completion: -0.01,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_first_order_completion=1.01",
+            AstDissociationCriteria {
+                min_first_order_completion: 1.01,
+                ..Default::default()
+            },
+        ),
+        // 3. max_first_order_drift: domínio válido [0.0, 1.0]
+        (
+            "max_first_order_drift=NaN",
+            AstDissociationCriteria {
+                max_first_order_drift: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_first_order_drift=+Inf",
+            AstDissociationCriteria {
+                max_first_order_drift: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_first_order_drift=-Inf",
+            AstDissociationCriteria {
+                max_first_order_drift: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_first_order_drift=-0.01",
+            AstDissociationCriteria {
+                max_first_order_drift: -0.01,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_first_order_drift=1.01",
+            AstDissociationCriteria {
+                max_first_order_drift: 1.01,
+                ..Default::default()
+            },
+        ),
+        // 4. min_correlation_drop: domínio válido (0.0, 2.0]
+        (
+            "min_correlation_drop=NaN",
+            AstDissociationCriteria {
+                min_correlation_drop: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_correlation_drop=+Inf",
+            AstDissociationCriteria {
+                min_correlation_drop: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_correlation_drop=-Inf",
+            AstDissociationCriteria {
+                min_correlation_drop: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_correlation_drop=0.0",
+            AstDissociationCriteria {
+                min_correlation_drop: 0.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_correlation_drop=-0.1",
+            AstDissociationCriteria {
+                min_correlation_drop: -0.1,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_correlation_drop=2.01",
+            AstDissociationCriteria {
+                min_correlation_drop: 2.01,
+                ..Default::default()
+            },
+        ),
+        // 5. min_calibration_drop: domínio válido (0.0, 1.0]
+        (
+            "min_calibration_drop=NaN",
+            AstDissociationCriteria {
+                min_calibration_drop: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_calibration_drop=+Inf",
+            AstDissociationCriteria {
+                min_calibration_drop: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_calibration_drop=-Inf",
+            AstDissociationCriteria {
+                min_calibration_drop: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_calibration_drop=0.0",
+            AstDissociationCriteria {
+                min_calibration_drop: 0.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_calibration_drop=-0.1",
+            AstDissociationCriteria {
+                min_calibration_drop: -0.1,
+                ..Default::default()
+            },
+        ),
+        (
+            "min_calibration_drop=1.01",
+            AstDissociationCriteria {
+                min_calibration_drop: 1.01,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, bad_criteria) in invalid_cases {
+        assert!(
+            matches!(
+                bad_criteria.validate(),
+                Err(AstDissociationError::InvalidConfig(_))
+            ),
+            "AstDissociationCriteria::validate deve rejeitar {label} com InvalidConfig"
+        );
+
+        let mut bad_config = AstDissociationConfig::canonical();
+        bad_config.criteria = bad_criteria.clone();
+        assert!(
+            matches!(
+                bad_config.validate(),
+                Err(AstDissociationError::InvalidConfig(_))
+            ),
+            "AstDissociationConfig::validate deve rejeitar {label} com InvalidConfig"
+        );
+
+        let direct_result =
+            AstDissociationReport::from_paired_seed_metrics(&coupled, &lesioned, &bad_criteria);
+        assert!(
+            matches!(direct_result, Err(AstDissociationError::InvalidConfig(_))),
+            "AstDissociationReport::from_paired_seed_metrics deve rejeitar {label} com InvalidConfig, obtido {direct_result:?}"
+        );
+    }
+
+    // Limites inclusivos válidos devem ser aceitos por validate().
+    let boundary_valid = AstDissociationCriteria {
+        min_first_order_completion: 0.0,
+        max_first_order_drift: 0.0,
+        min_correlation_drop: 2.0,
+        min_calibration_drop: 1.0,
+        ..Default::default()
+    };
+    assert!(boundary_valid.validate().is_ok());
+
+    let boundary_valid_upper = AstDissociationCriteria {
+        min_first_order_completion: 1.0,
+        max_first_order_drift: 1.0,
+        ..Default::default()
+    };
+    assert!(boundary_valid_upper.validate().is_ok());
+}
