@@ -1943,7 +1943,7 @@ class VerifyFederationContractTests(unittest.TestCase):
             workspace = Path(tmp)
             chain_dir = workspace / "arkhe-chain"
             _write_file(chain_dir, str(PROTO_REL), CANONICAL_PROTO_FIXTURE + "\n")
-            _write_file(chain_dir, str(LIB_RS_REL), "pub use OodHoldState;\n")
+            _write_file(chain_dir, str(LIB_RS_REL), "pub use pb::{OodHoldState};\n")
             _write_file(
                 chain_dir,
                 "integration/arkhe-federation-proto/Cargo.toml",
