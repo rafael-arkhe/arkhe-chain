@@ -608,3 +608,37 @@ def test_fail_closed_rejections_for_authority_seed_regime_and_invalid_circuits()
     tampered_sig["shots"] = 512
     with pytest.raises(StatevectorOracleError, match="payload_sha256"):
         validate_oracle_envelope(tampered_sig)
+
+
+def test_vqe_and_qaoa_oracle_shims_emit_deprecation_warning() -> None:
+    """Shims de compatibilidade VQE/QAOA em NumpyStatevectorOracle emitem DeprecationWarning e delegam."""
+    oracle = NumpyStatevectorOracle()
+
+    with pytest.warns(DeprecationWarning, match="NumpyVariationalBenchmarks.run_vqe_benchmark"):
+        vqe_res = oracle.run_vqe_benchmark(
+            hamiltonian=DEFAULT_VQE_H2_HAMILTONIAN,
+            layers=1,
+            max_iterations=64,
+            shots=512,
+            seed=42,
+            signed_at="2026-12-30T00:00:00Z",
+        )
+    assert vqe_res.benchmark_name == "vqe"
+    assert vqe_res.metrics["energy_error"] < 1e-4
+
+    with pytest.warns(
+        DeprecationWarning,
+        match="NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark",
+    ):
+        qaoa_res = oracle.run_qaoa_benchmark(
+            num_qubits=4,
+            edges=DEFAULT_QAOA_C4_EDGES,
+            p=1,
+            max_iterations=32,
+            shots=512,
+            seed=42,
+            signed_at="2026-12-30T00:00:00Z",
+        )
+    assert qaoa_res.benchmark_name == "qaoa_maxcut"
+    assert qaoa_res.metrics["approximation_ratio"] >= 0.74
+

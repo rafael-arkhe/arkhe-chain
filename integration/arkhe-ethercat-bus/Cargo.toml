@@ -20,6 +20,7 @@ arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
 arkhe-ethercat-types = { path = "../arkhe-ethercat-types", default-features = false }
 arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
+arkhe-safety-transport = { path = "../../kernel/arkhe-safety-transport" }
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
