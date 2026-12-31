@@ -4,6 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -607,6 +608,43 @@ async fn runtime_swarm_blocks_clearnet_dial_when_tor_sidecar_drops_after_boot() 
     health_handle.abort();
 }
 
+fn extract_k8s_env_value(manifest: &str, env_name: &str) -> Option<String> {
+    let mut lines = manifest.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed == format!("- name: {env_name}") || trimmed == format!("name: {env_name}") {
+            for next_line in lines.by_ref() {
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(raw_val) = next_trimmed.strip_prefix("value:") {
+                    let val = raw_val
+                        .split('#')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    return Some(val.to_string());
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn extract_systemd_env_value(unit: &str, env_name: &str) -> Option<String> {
+    let prefix = format!("Environment={env_name}=");
+    unit.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix(&prefix)
+            .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
+    })
+}
+
 #[test]
 fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -617,6 +655,12 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
         manifest_dir.display()
     );
 
+    // Valor legado inexistente no enum canônico deve ser rejeitado fail-closed.
+    assert!(
+        PrivacyMode::from_str("tor_over_wireguard").is_err(),
+        "tor_over_wireguard não pertence ao enum PrivacyMode e deve falhar em PrivacyMode::from_str"
+    );
+
     let deployment = std::fs::read_to_string(manifest_dir.join("k8s/deployment.yaml"))
         .expect("ler k8s/deployment.yaml");
     assert!(deployment.contains("arkhe.io/domain: domain-b"));
@@ -624,10 +668,27 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     assert!(deployment.contains("name: omninode"));
     assert!(deployment.contains("name: tor"));
     assert!(deployment.contains("name: wireguard"));
-    assert!(deployment.contains("OMNINODE_PRIVACY_MODE"));
-    assert!(deployment.contains("tor_over_wireguard"));
-    assert!(deployment.contains("OMNINODE_ALLOW_CLEARNET_FALLBACK"));
-    assert!(deployment.contains("\"false\""));
+    let k8s_privacy_mode_raw = extract_k8s_env_value(&deployment, "OMNINODE_PRIVACY_MODE")
+        .expect("k8s/deployment.yaml deve definir OMNINODE_PRIVACY_MODE");
+    assert!(
+        !k8s_privacy_mode_raw.is_empty(),
+        "OMNINODE_PRIVACY_MODE em k8s/deployment.yaml não pode ser vazio"
+    );
+    let k8s_privacy_mode = PrivacyMode::from_str(&k8s_privacy_mode_raw).unwrap_or_else(|err| {
+        panic!(
+            "OMNINODE_PRIVACY_MODE inválido em k8s/deployment.yaml ('{k8s_privacy_mode_raw}'): {err}"
+        )
+    });
+    assert_eq!(
+        k8s_privacy_mode,
+        PrivacyMode::TorOnion,
+        "k8s/deployment.yaml deve alinhar OMNINODE_PRIVACY_MODE a PrivacyMode::TorOnion"
+    );
+    assert_eq!(
+        extract_k8s_env_value(&deployment, "OMNINODE_ALLOW_CLEARNET_FALLBACK").as_deref(),
+        Some("false"),
+        "k8s/deployment.yaml deve desabilitar OMNINODE_ALLOW_CLEARNET_FALLBACK"
+    );
 
     let netpol = std::fs::read_to_string(manifest_dir.join("k8s/network-policy.yaml"))
         .expect("ler k8s/network-policy.yaml");
@@ -648,8 +709,162 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     let systemd_omni = std::fs::read_to_string(manifest_dir.join("systemd/arkhe-omninode.service"))
         .expect("ler systemd/arkhe-omninode.service");
     assert!(systemd_omni.contains("BindsTo=arkhe-omninode-wg.service arkhe-omninode-tor.service"));
-    assert!(systemd_omni.contains("OMNINODE_PRIVACY_MODE=tor_over_wireguard"));
-    assert!(systemd_omni.contains("OMNINODE_ALLOW_CLEARNET_FALLBACK=false"));
+    let systemd_privacy_mode_raw =
+        extract_systemd_env_value(&systemd_omni, "OMNINODE_PRIVACY_MODE")
+            .expect("systemd/arkhe-omninode.service deve definir OMNINODE_PRIVACY_MODE");
+    assert!(
+        !systemd_privacy_mode_raw.is_empty(),
+        "OMNINODE_PRIVACY_MODE em systemd/arkhe-omninode.service não pode ser vazio"
+    );
+    let systemd_privacy_mode =
+        PrivacyMode::from_str(&systemd_privacy_mode_raw).unwrap_or_else(|err| {
+            panic!(
+                "OMNINODE_PRIVACY_MODE inválido em systemd/arkhe-omninode.service ('{systemd_privacy_mode_raw}'): {err}"
+            )
+        });
+    assert_eq!(
+        systemd_privacy_mode,
+        PrivacyMode::TorOnion,
+        "systemd/arkhe-omninode.service deve alinhar OMNINODE_PRIVACY_MODE a PrivacyMode::TorOnion"
+    );
+    assert_eq!(
+        extract_systemd_env_value(&systemd_omni, "OMNINODE_ALLOW_CLEARNET_FALLBACK").as_deref(),
+        Some("false"),
+        "systemd/arkhe-omninode.service deve desabilitar OMNINODE_ALLOW_CLEARNET_FALLBACK"
+    );
+}
+
+#[tokio::test]
+async fn send_request_with_privacy_policy_routes_onion_v3_via_tor_socks5_dialer() {
+    let server_kp = Keypair::generate_ed25519();
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        server_kp,
+        Arc::new(AllowAllAdmissionPolicy),
+    )
+    .with_insecure_no_kya_handshake();
+    let monitor = OmniNodeHealthMonitor::new(&server);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        let monitor = monitor.clone();
+        async move {
+            server
+                .serve_until_with_health_and_addr(shutdown_rx, &monitor, Some(bound_tx))
+                .await
+        }
+    });
+
+    let (server_peer_id, bound_addr) = bound_rx.await.expect("servidor OmniNode vinculado");
+    let server_port = bound_addr
+        .iter()
+        .find_map(|p| match p {
+            libp2p_core::multiaddr::Protocol::Tcp(port) => Some(port),
+            _ => None,
+        })
+        .expect("porta TCP do servidor OmniNode");
+    let target_socket: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+
+    // Proxy SOCKS5 local que responde ao probe (greeting) e encaminha CONNECT ATYP=0x03 (.onion)
+    // para o OmniNodeServer real, contabilizando o roteamento via PolymorphicOverlayDialer::tor_required.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("iniciar proxy SOCKS5 simulado");
+    let proxy_addr = proxy_listener.local_addr().expect("endereço do proxy");
+    let onion_connects = Arc::new(AtomicUsize::new(0));
+    let onion_connects_clone = Arc::clone(&onion_connects);
+    let (proxy_stop_tx, mut proxy_stop_rx) = oneshot::channel::<()>();
+
+    let proxy_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut proxy_stop_rx => break,
+                Ok((mut client, _)) = proxy_listener.accept() => {
+                    let connects = Arc::clone(&onion_connects_clone);
+                    tokio::spawn(async move {
+                        let mut greeting = [0u8; 3];
+                        if client.read_exact(&mut greeting).await.is_err()
+                            || greeting != [0x05, 0x01, 0x00]
+                        {
+                            return;
+                        }
+                        if client.write_all(&[0x05, 0x00]).await.is_err() {
+                            return;
+                        }
+                        // Se for apenas sonda de saúde (SidecarOverlayProbe), o cliente fecha aqui.
+                        let mut req_hdr = [0u8; 4];
+                        if client.read_exact(&mut req_hdr).await.is_err() {
+                            return;
+                        }
+                        if req_hdr[0] != 0x05 || req_hdr[1] != 0x01 || req_hdr[3] != 0x03 {
+                            return;
+                        }
+                        let mut len_buf = [0u8; 1];
+                        if client.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let mut host_buf = vec![0u8; len_buf[0] as usize];
+                        if client.read_exact(&mut host_buf).await.is_err() {
+                            return;
+                        }
+                        let mut port_buf = [0u8; 2];
+                        if client.read_exact(&mut port_buf).await.is_err() {
+                            return;
+                        }
+                        let host = String::from_utf8_lossy(&host_buf);
+                        if !host.ends_with(".onion") {
+                            return;
+                        }
+                        connects.fetch_add(1, Ordering::SeqCst);
+
+                        let Ok(mut upstream) = TcpStream::connect(target_socket).await else {
+                            return;
+                        };
+                        let reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
+                        if client.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let policy =
+        PrivacyOverlayPolicy::tor_only(proxy_addr).with_probe_timeout(Duration::from_secs(2));
+    let probe = SidecarOverlayProbe::new();
+    let client_kp = Keypair::generate_ed25519();
+    let onion_addr: Multiaddr = format!(
+        "/dns4/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion/tcp/{server_port}"
+    )
+    .parse()
+    .expect("Multiaddr .onion v3 válido");
+
+    let resp = send_request_with_privacy_policy(
+        &client_kp,
+        server_peer_id,
+        onion_addr,
+        &OmniNodeRequest::ChainStatus,
+        &policy,
+        &probe,
+    )
+    .await
+    .expect("send_request_with_privacy_policy deve rotear .onion v3 via Tor SOCKS5");
+
+    assert!(matches!(resp, OmniNodeResponse::ChainStatus { .. }));
+    assert_eq!(
+        onion_connects.load(Ordering::SeqCst),
+        1,
+        "destino .onion v3 deve passar exatamente uma vez pelo dialer Tor SOCKS5"
+    );
+
+    let _ = proxy_stop_tx.send(());
+    let _ = proxy_handle.await;
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
 }
 
 #[tokio::test]
