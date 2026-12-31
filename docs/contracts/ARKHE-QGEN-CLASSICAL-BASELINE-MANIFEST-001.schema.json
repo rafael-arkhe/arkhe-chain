@@ -1,0 +1,525 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:schema:arkhe-qgen-classical-baseline-manifest-001:v0.1",
+  "title": "ArkheQgenClassicalBaselineManifest",
+  "description": "Schema JSON Draft 2020-12 fechado (additionalProperties: false, fail-closed) para baseline_manifest.json do contrato ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1 (QGEN-SRQ-001). Impõe os 27 campos obrigatórios (M-01..M-27), os dois pipelines independentes (QGEN-CLASSICAL-DV-001 e QGEN-CLASSICAL-GATK-001), os 5 estados INDETERMINATE_*, a proibição de mistura GRCh38 vs T2T-CHM13 / T2T-HG002 v1.1 e as travas IMPLEMENTATION=NOT_AUTHORIZED, EXECUTION=NOT_PERFORMED e FREEZE=NOT_AUTHORIZED.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_id",
+    "research_question_id",
+    "pipeline_id",
+    "run_id",
+    "execution_status",
+    "outcome_state",
+    "timestamp_utc_start",
+    "timestamp_utc_end",
+    "sample_id",
+    "coverage_target",
+    "fastq_r1_uri",
+    "fastq_r1_sha256",
+    "fastq_r2_uri",
+    "fastq_r2_sha256",
+    "reference_assembly_id",
+    "reference_fasta_sha256",
+    "truth_set_id",
+    "truth_vcf_sha256",
+    "truth_bed_sha256",
+    "workflow_engine_id_and_version",
+    "tool_versions_manifest",
+    "container_image_digests",
+    "evaluator_happy_version_and_digest",
+    "target_environment_profile",
+    "accuracy_metrics_summary",
+    "computational_metrics_summary"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "arkhe.qgen.classical-baseline-manifest.v0.1",
+      "description": "M-01: Versão canônica do schema do manifesto de baseline clássico."
+    },
+    "contract_id": {
+      "const": "ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1",
+      "description": "M-02: Identificador canônico do contrato normativo."
+    },
+    "research_question_id": {
+      "const": "QGEN-SRQ-001",
+      "description": "M-03: Identificador da pergunta científica delimitada."
+    },
+    "pipeline_id": {
+      "type": "string",
+      "enum": [
+        "QGEN-CLASSICAL-DV-001",
+        "QGEN-CLASSICAL-GATK-001"
+      ],
+      "description": "M-04: Identificador de um dos dois pipelines clássicos independentes."
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "M-05: Identificador único do registro de execução ou rascunho."
+    },
+    "execution_status": {
+      "const": "NOT_PERFORMED",
+      "description": "M-06: Trava canônica de execução (EXECUTION=NOT_PERFORMED enquanto IMPLEMENTATION=NOT_AUTHORIZED e FREEZE=NOT_AUTHORIZED)."
+    },
+    "outcome_state": {
+      "$ref": "#/$defs/indeterminate_outcome_state",
+      "description": "M-07: Estado de resultado normativo restrito aos 5 estados INDETERMINATE_* enquanto EXECUTION=NOT_PERFORMED."
+    },
+    "timestamp_utc_start": {
+      "$ref": "#/$defs/utc_timestamp_or_not_performed",
+      "description": "M-08: Instante ISO-8601 UTC de início ou NOT_PERFORMED."
+    },
+    "timestamp_utc_end": {
+      "$ref": "#/$defs/utc_timestamp_or_not_performed",
+      "description": "M-09: Instante ISO-8601 UTC de término ou NOT_PERFORMED."
+    },
+    "sample_id": {
+      "type": "string",
+      "enum": [
+        "HG002",
+        "NA24385",
+        "HG002/NA24385",
+        "HG002_NA24385"
+      ],
+      "description": "M-10: Identificador canônico da amostra de referência HG002 / NA24385."
+    },
+    "coverage_target": {
+      "const": "APPROXIMATELY_30X",
+      "description": "M-11: Alvo nominal de cobertura short-read WGS."
+    },
+    "fastq_r1_uri": {
+      "const": "NOT_PINNED",
+      "description": "M-12: URI do FASTQ R1 permanece NOT_PINNED enquanto DATASETS=NOT_PINNED."
+    },
+    "fastq_r1_sha256": {
+      "const": "NOT_AVAILABLE",
+      "description": "M-13: Hash SHA-256 do FASTQ R1 permanece NOT_AVAILABLE (proibido pré-preencher por presunção)."
+    },
+    "fastq_r2_uri": {
+      "const": "NOT_PINNED",
+      "description": "M-14: URI do FASTQ R2 permanece NOT_PINNED enquanto DATASETS=NOT_PINNED."
+    },
+    "fastq_r2_sha256": {
+      "const": "NOT_AVAILABLE",
+      "description": "M-15: Hash SHA-256 do FASTQ R2 permanece NOT_AVAILABLE (proibido pré-preencher por presunção)."
+    },
+    "reference_assembly_id": {
+      "const": "GRCh38",
+      "description": "M-16: Montagem de referência estritamente GRCh38; mistura com T2T-CHM13 ou T2T-HG002 v1.1 é proibida."
+    },
+    "reference_fasta_sha256": {
+      "const": "NOT_AVAILABLE",
+      "description": "M-17: Hash SHA-256 do FASTA GRCh38 permanece NOT_AVAILABLE (REFERENCE_HASH=NOT_AVAILABLE)."
+    },
+    "truth_set_id": {
+      "const": "GIAB_V4.2.1",
+      "description": "M-18: Conjunto verdade estritamente GIAB_V4.2.1; GIAB_V5.0Q em T2T-HG002 v1.1 permanece extensão futura isolada."
+    },
+    "truth_vcf_sha256": {
+      "const": "NOT_AVAILABLE",
+      "description": "M-19: Hash SHA-256 do VCF verdade GIAB_V4.2.1 permanece NOT_AVAILABLE (TRUTH_SET_HASHES=NOT_AVAILABLE)."
+    },
+    "truth_bed_sha256": {
+      "const": "NOT_AVAILABLE",
+      "description": "M-20: Hash SHA-256 do BED de alta confiança GIAB_V4.2.1 permanece NOT_AVAILABLE (TRUTH_SET_HASHES=NOT_AVAILABLE)."
+    },
+    "workflow_engine_id_and_version": {
+      "const": "NOT_SELECTED",
+      "description": "M-21: Motor de workflow permanece NOT_SELECTED (WORKFLOW_ENGINE=NOT_SELECTED)."
+    },
+    "tool_versions_manifest": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/dv_tool_versions_manifest"
+        },
+        {
+          "$ref": "#/$defs/gatk_tool_versions_manifest"
+        }
+      ],
+      "description": "M-22: Mapa fechado de versões candidatas das ferramentas do pipeline selecionado."
+    },
+    "container_image_digests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "pinned_count"
+      ],
+      "properties": {
+        "status": {
+          "const": "NOT_PINNED"
+        },
+        "pinned_count": {
+          "const": 0
+        }
+      },
+      "description": "M-23: Digests OCI permanecem NOT_PINNED (CONTAINER_DIGESTS=NOT_PINNED; proibido pré-preencher digests)."
+    },
+    "evaluator_happy_version_and_digest": {
+      "const": "PENDING_PIN",
+      "description": "M-24: Avaliador hap.py permanece PENDING_PIN (HAP_PY=NOT_PINNED)."
+    },
+    "target_environment_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "platform_profile",
+        "os",
+        "arch",
+        "isolation",
+        "cpu",
+        "ram",
+        "storage",
+        "cross_assembly_mixing_prohibited",
+        "prohibited_reference_assemblies"
+      ],
+      "properties": {
+        "platform_profile": {
+          "const": "ARKHE_LINUX_TARGET"
+        },
+        "os": {
+          "const": "UBUNTU_26.04_LTS"
+        },
+        "arch": {
+          "const": "AMD64"
+        },
+        "isolation": {
+          "const": "OCI_CONTAINERIZED"
+        },
+        "cpu": {
+          "const": "16 vCPU"
+        },
+        "ram": {
+          "const": "64 GiB RAM"
+        },
+        "storage": {
+          "const": "500 GB"
+        },
+        "cross_assembly_mixing_prohibited": {
+          "const": true
+        },
+        "prohibited_reference_assemblies": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "prefixItems": [
+            {
+              "const": "T2T-CHM13"
+            },
+            {
+              "const": "T2T-HG002 v1.1"
+            }
+          ],
+          "items": false
+        }
+      },
+      "description": "M-25: Envelope normativo do ambiente-alvo e proibição explícita de mistura entre GRCh38 e T2T-CHM13 / T2T-HG002 v1.1."
+    },
+    "accuracy_metrics_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "results_status",
+        "primary_metrics",
+        "complementary_metrics"
+      ],
+      "properties": {
+        "results_status": {
+          "const": "NONE"
+        },
+        "primary_metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "Precision",
+            "Recall",
+            "F1"
+          ],
+          "properties": {
+            "Precision": {
+              "const": "NOT_COMPUTED"
+            },
+            "Recall": {
+              "const": "NOT_COMPUTED"
+            },
+            "F1": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        },
+        "complementary_metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "CM-01",
+            "CM-02",
+            "CM-03",
+            "CM-04",
+            "CM-05",
+            "CM-06",
+            "CM-07",
+            "CM-08",
+            "CM-09",
+            "CM-10",
+            "CM-11"
+          ],
+          "properties": {
+            "CM-01": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-02": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-03": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-04": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-05": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-06": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-07": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-08": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-09": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-10": {
+              "const": "NOT_COMPUTED"
+            },
+            "CM-11": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        }
+      },
+      "description": "M-26: Resumo de acurácia com Precision, Recall, F1 e CM-01..CM-11 travados em NOT_COMPUTED (RESULTS=NONE)."
+    },
+    "computational_metrics_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "results_status",
+        "resource_metrics"
+      ],
+      "properties": {
+        "results_status": {
+          "const": "NONE"
+        },
+        "resource_metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "RM-01",
+            "RM-02",
+            "RM-03",
+            "RM-04",
+            "RM-05",
+            "RM-06",
+            "RM-07",
+            "RM-08",
+            "RM-09"
+          ],
+          "properties": {
+            "RM-01": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-02": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-03": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-04": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-05": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-06": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-07": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-08": {
+              "const": "NOT_COMPUTED"
+            },
+            "RM-09": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        }
+      },
+      "description": "M-27: Resumo computacional e de recursos com RM-01..RM-09 travados em NOT_COMPUTED (RESULTS=NONE)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "pipeline_id": {
+            "const": "QGEN-CLASSICAL-DV-001"
+          }
+        },
+        "required": [
+          "pipeline_id"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tool_versions_manifest": {
+            "$ref": "#/$defs/dv_tool_versions_manifest"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "pipeline_id": {
+            "const": "QGEN-CLASSICAL-GATK-001"
+          }
+        },
+        "required": [
+          "pipeline_id"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tool_versions_manifest": {
+            "$ref": "#/$defs/gatk_tool_versions_manifest"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "utc_timestamp_or_not_performed": {
+      "type": "string",
+      "oneOf": [
+        {
+          "const": "NOT_PERFORMED"
+        },
+        {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        }
+      ]
+    },
+    "positive_outcome_state": {
+      "type": "string",
+      "enum": [
+        "PIPELINE_VALIDATED_WITHIN_SCOPE",
+        "REPRODUCED_WITHIN_TOLERANCE"
+      ],
+      "description": "Taxonomia de estados positivos da Seção 5.5 (proibidos enquanto EXECUTION=NOT_PERFORMED)."
+    },
+    "failure_outcome_state": {
+      "type": "string",
+      "enum": [
+        "FAIL_INPUT_INTEGRITY_MISMATCH",
+        "FAIL_REFERENCE_ASSEMBLY_MISMATCH",
+        "FAIL_TRUTH_SET_MISMATCH",
+        "FAIL_CONTAINER_DIGEST_UNVERIFIED",
+        "FAIL_TOOL_VERSION_DRIFT",
+        "FAIL_PIPELINE_EXECUTION_ERROR",
+        "FAIL_ACCURACY_BELOW_THRESHOLD",
+        "FAIL_REPRODUCIBILITY_OUT_OF_TOLERANCE",
+        "FAIL_RESOURCE_BUDGET_EXCEEDED"
+      ],
+      "description": "Taxonomia dos 9 estados explícitos de falha da Seção 5.5."
+    },
+    "indeterminate_outcome_state": {
+      "type": "string",
+      "enum": [
+        "INDETERMINATE_INPUTS_NOT_PINNED",
+        "INDETERMINATE_EVALUATOR_NOT_PINNED",
+        "INDETERMINATE_ENVIRONMENT_UNVERIFIED",
+        "INDETERMINATE_EVIDENCE_INCOMPLETE",
+        "INDETERMINATE_EXECUTION_NOT_PERFORMED"
+      ],
+      "description": "Os 5 estados explícitos INDETERMINATE_* da Seção 5.5."
+    },
+    "dv_tool_versions_manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bwa_mem2",
+        "samtools",
+        "htslib",
+        "bcftools",
+        "deepvariant",
+        "deepvariant_model_type",
+        "happy",
+        "tool_versions_status"
+      ],
+      "properties": {
+        "bwa_mem2": {
+          "const": "BWA-MEM2 2.3"
+        },
+        "samtools": {
+          "const": "SAMtools 1.25"
+        },
+        "htslib": {
+          "const": "HTSlib 1.25"
+        },
+        "bcftools": {
+          "const": "BCFtools 1.25"
+        },
+        "deepvariant": {
+          "const": "DeepVariant 1.10.0"
+        },
+        "deepvariant_model_type": {
+          "const": "MODEL_TYPE=WGS"
+        },
+        "happy": {
+          "const": "PENDING_PIN"
+        },
+        "tool_versions_status": {
+          "const": "CANDIDATE"
+        }
+      }
+    },
+    "gatk_tool_versions_manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bwa_mem2",
+        "samtools",
+        "gatk_haplotypecaller",
+        "happy",
+        "tool_versions_status"
+      ],
+      "properties": {
+        "bwa_mem2": {
+          "const": "BWA-MEM2 2.3"
+        },
+        "samtools": {
+          "const": "SAMtools 1.25"
+        },
+        "gatk_haplotypecaller": {
+          "const": "GATK HaplotypeCaller 4.7.0.0"
+        },
+        "happy": {
+          "const": "PENDING_PIN"
+        },
+        "tool_versions_status": {
+          "const": "CANDIDATE"
+        }
+      }
+    }
+  }
+}

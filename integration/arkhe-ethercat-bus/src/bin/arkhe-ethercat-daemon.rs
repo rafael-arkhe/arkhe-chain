@@ -167,6 +167,7 @@ fn main() {
         lower_primary_interface,
         lower_secondary_interface,
         realtime: !cli.no_realtime && !simulate,
+        ipc_limits: DaemonConfig::default_ipc_limits(),
     };
 
     let handle = match EtherCatDaemonHandle::spawn(config) {

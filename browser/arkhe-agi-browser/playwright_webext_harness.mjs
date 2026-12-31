@@ -54,6 +54,7 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   UNVERIFIED_EXTENSION_LOAD: "FAIL_CLOSED:UNVERIFIED_EXTENSION_LOAD",
   UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
   INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
+  UNSUPPORTED_WEBCRYPTO_ALGORITHM: "FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
   INVALID_SIGNATURE: "FAIL_CLOSED:INVALID_SIGNATURE",
   INVALID_RECEIPT_SCHEMA: "FAIL_CLOSED:INVALID_RECEIPT_SCHEMA",
@@ -944,8 +945,14 @@ export function validateExtensionEvidence(
 /**
  * Valida fail-closed o contrato de saída de `AB-AC16` (canonicalização TLV-27
  * `ABSC-CAPABILITY-C14N-1` + assinatura/verificação WebCrypto + rejeição de replay no browser).
+ *
+ * Lança `HarnessEvidenceError` com `HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM`
+ * quando `ed25519_supported === true` e `webcrypto_algorithm !== "Ed25519"` (downgrade ou
+ * algoritmo WebCrypto não suportado). Quando `ed25519_supported === false` com algoritmo
+ * alternativo explícito (≠ `"Ed25519"`), aceita estruturalmente sem promover `AB-AC16`.
  * @param {object} evidence
  * @returns {Readonly<{ valid: true, preimage_sha256: string, ed25519_supported: boolean }>}
+ * @throws {HarnessEvidenceError} `UNSUPPORTED_WEBCRYPTO_ALGORITHM` ou `UNVERIFIED_ACCEPTANCE_CRITERIA`
  */
 export function validateAbAc16Evidence(evidence) {
   if (!isPlainObject(evidence)) {
@@ -977,17 +984,19 @@ export function validateAbAc16Evidence(evidence) {
     failures.push("ed25519_supported deve ser booleano.");
   }
   if (
+    evidence.ed25519_supported === true &&
+    evidence.webcrypto_algorithm !== "Ed25519"
+  ) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: algoritmo WebCrypto não suportado para AB-AC16 (esperado "Ed25519" quando ed25519_supported é true, recebido ${JSON.stringify(evidence.webcrypto_algorithm)}).`,
+      HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+    );
+  }
+  if (
     typeof evidence.webcrypto_algorithm !== "string" ||
     evidence.webcrypto_algorithm.trim().length === 0
   ) {
     failures.push("webcrypto_algorithm deve ser informado.");
-  } else if (
-    evidence.ed25519_supported === true &&
-    evidence.webcrypto_algorithm !== "Ed25519"
-  ) {
-    failures.push(
-      'webcrypto_algorithm deve ser "Ed25519" quando ed25519_supported é true.',
-    );
   } else if (
     evidence.ed25519_supported === false &&
     evidence.webcrypto_algorithm === "Ed25519"
@@ -3492,30 +3501,28 @@ export function buildAcceptanceCriteriaResults(
   };
 
   const isAbAc16Valid = (run) => {
-    if (!isPlainObject(run?.ab_ac16_tlv27_webcrypto)) {
+    if (
+      run?.ab_ac16_tlv27_webcrypto === undefined ||
+      run?.ab_ac16_tlv27_webcrypto === null
+    ) {
       return false;
     }
-    try {
-      const validated = validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
-      return (
-        validated.ed25519_supported === true &&
-        run.ab_ac16_tlv27_webcrypto.webcrypto_algorithm === "Ed25519"
-      );
-    } catch {
-      return false;
-    }
+    const validated = validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+    return (
+      validated.ed25519_supported === true &&
+      run.ab_ac16_tlv27_webcrypto.webcrypto_algorithm === "Ed25519"
+    );
   };
 
   const isAbAc17Valid = (run) => {
-    if (!isPlainObject(run?.ab_ac17_sw_crash_recovery)) {
+    if (
+      run?.ab_ac17_sw_crash_recovery === undefined ||
+      run?.ab_ac17_sw_crash_recovery === null
+    ) {
       return false;
     }
-    try {
-      validateAbAc17Evidence(run.ab_ac17_sw_crash_recovery);
-      return true;
-    } catch {
-      return false;
-    }
+    validateAbAc17Evidence(run.ab_ac17_sw_crash_recovery);
+    return true;
   };
 
   const chromiumRun = browserRuns?.chromium;
@@ -3819,6 +3826,18 @@ export function issueSignedBrowserEvidenceReceipt(params) {
       );
     }
     validateExtensionEvidence(browserName, run);
+    if (
+      run.ab_ac16_tlv27_webcrypto !== undefined &&
+      run.ab_ac16_tlv27_webcrypto !== null
+    ) {
+      validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+    }
+    if (
+      run.ab_ac17_sw_crash_recovery !== undefined &&
+      run.ab_ac17_sw_crash_recovery !== null
+    ) {
+      validateAbAc17Evidence(run.ab_ac17_sw_crash_recovery);
+    }
   }
 
   const matrix = {};
@@ -4000,6 +4019,18 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
 
     if (wasExecuted && isPlainObject(run)) {
       validateExtensionEvidence(browserName, run);
+      if (
+        run.ab_ac16_tlv27_webcrypto !== undefined &&
+        run.ab_ac16_tlv27_webcrypto !== null
+      ) {
+        validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+      }
+      if (
+        run.ab_ac17_sw_crash_recovery !== undefined &&
+        run.ab_ac17_sw_crash_recovery !== null
+      ) {
+        validateAbAc17Evidence(run.ab_ac17_sw_crash_recovery);
+      }
     }
 
     if (status === BROWSER_COMPATIBILITY_STATUS.TESTED) {

@@ -19,7 +19,13 @@ from typing import Any, Literal, TypedDict
 
 import numpy as np
 
-from .quantum_envelope import AerSimulatorAdapter, StatevectorSamplerAdapter
+from .quantum_envelope import (
+    AerSimulatorAdapter,
+    StatevectorSamplerAdapter,
+)
+from .quantum_envelope import (
+    build_quantum_execution_envelope as build_signed_quantum_execution_envelope,
+)
 from .quantum_pipeline import (
     QuantumExecutionEnvelope,
     assert_non_authority_envelope,
@@ -359,8 +365,11 @@ def run_qpe_with_plasma_noise(
     Quando `density_perturb > 0`, `phi_estimated`, `k_decimal` e
     `confidence` são degradados pelo modelo de saturação, e o resultado
     ganha os campos `plasma_noise` e `density_perturb`, preservando os
-    metadados de proveniência (`execution_regime`, `backend`, `authority`) e
-    atualizando `execution_envelope` para `execution_regime="noisy_simulator"`.
+    metadados de proveniência (`execution_regime`, `backend`, `authority`),
+    atualizando `execution_envelope` para `execution_regime="noisy_simulator"`
+    e reconstruindo `quantum_execution_envelope` para
+    `execution_regime="local_aer_noisy"` com `noise_model_applied=True` e
+    `payload` sincronizado com os valores perturbados.
     """
     result = run_qpe(
         unitary_phase,
@@ -392,6 +401,35 @@ def run_qpe_with_plasma_noise(
             seed=int(seed),
             shots=int(shots),
             noise_model=combined_noise,
+        )
+        base_signed_env = result["quantum_execution_envelope"]
+        base_sig = base_signed_env["provenance_signature"]
+        synced_payload = {
+            **dict(base_signed_env["payload"]),
+            "density_perturb": dp,
+            "plasma_noise": noise["phase_noise"],
+            "phi_estimated": result["phi_estimated"],
+            "k_decimal": result["k_decimal"],
+            "confidence": result["confidence"],
+            "noise_model": combined_noise,
+        }
+        result["quantum_execution_envelope"] = build_signed_quantum_execution_envelope(
+            execution_regime="local_aer_noisy",
+            provider="qiskit_aer_simulator",
+            backend_name=str(base_signed_env["backend_name"]),
+            sdk_version=str(base_signed_env["sdk_version"]),
+            circuit_ir_format=str(base_signed_env["circuit_ir_format"]),
+            circuit_hash=str(base_signed_env["circuit_hash"]),
+            seed=base_signed_env["seed"],
+            shots=int(base_signed_env["shots"]),
+            calibration_timestamp=(
+                base_signed_env["calibration_timestamp"] or str(base_sig["signed_at"])
+            ),
+            noise_model_applied=True,
+            authority_eligible=False,
+            signer_id=str(base_sig["signer_id"]),
+            signed_at=str(base_sig["signed_at"]),
+            payload=synced_payload,
         )
 
     return result

@@ -17,8 +17,8 @@ use crate::protocol::{
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
-    bind_restricted_unix_listener, read_peer_credentials, UdsServerLimits,
-    DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+    bind_restricted_unix_listener, read_peer_credentials, read_strict_json_line_with_timeout,
+    TransportError, UdsServerLimits, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
@@ -362,6 +362,15 @@ impl WardenEngine {
             Err(err) => return Self::error_response(Some(peer), err),
         };
 
+        self.handle_command(peer, peer_role, cmd).await
+    }
+
+    async fn handle_command(
+        &self,
+        peer: WardenPeerCredentials,
+        peer_role: WardenPeerRole,
+        cmd: WardenCommand,
+    ) -> WardenResponse {
         match cmd {
             WardenCommand::CheckGrant(req) => match self.check_grant(peer, req).await {
                 Ok(decision) => {
@@ -740,50 +749,30 @@ impl WardenService for WardenEngine {
     }
 }
 
-async fn read_bounded_ipc_line<R>(
-    reader: R,
-    max_bytes: usize,
-    timeout: Duration,
-) -> Result<Option<String>, WardenError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
-    let mut buf = Vec::new();
-    let read_bytes = tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf))
-        .await
-        .map_err(|_| WardenError::Timeout)?
-        .map_err(|e| WardenError::Transport(format!("falha ao ler linha IPC do Warden: {e}")))?;
-    if read_bytes == 0 {
-        return Ok(None);
+/// Limites operacionais padrão do servidor UDS do `arkhe-warden`.
+pub const fn default_warden_uds_limits() -> UdsServerLimits {
+    UdsServerLimits {
+        max_concurrent_clients: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+        idle_read_timeout: DEFAULT_WARDEN_IPC_TIMEOUT,
+        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
     }
-    let line_bytes = match buf.strip_suffix(b"\n") {
-        Some(stripped) => stripped,
-        None => {
-            if buf.len() > max_bytes {
-                return Err(WardenError::Protocol(format!(
-                    "linha IPC do Warden excede o limite de {max_bytes} bytes"
-                )));
-            }
-            buf.as_slice()
-        }
-    };
-    if line_bytes.len() > max_bytes {
-        return Err(WardenError::Protocol(format!(
-            "linha IPC do Warden excede o limite de {max_bytes} bytes"
-        )));
+}
+
+/// Mapeia erros fail-closed de [`arkhe_safety_transport::TransportError`] para [`WardenError`].
+pub fn map_transport_error(err: TransportError) -> WardenError {
+    match err {
+        TransportError::ReadTimeout { .. } => WardenError::Timeout,
+        TransportError::LineTooLargeOrUnterminated { .. }
+        | TransportError::InvalidJsonLine(_)
+        | TransportError::InvalidLimits(_) => WardenError::Protocol(err.to_string()),
+        other => WardenError::Transport(other.to_string()),
     }
-    let line = String::from_utf8(line_bytes.to_vec()).map_err(|e| {
-        WardenError::Protocol(format!("UTF-8 inválido na linha IPC do Warden: {e}"))
-    })?;
-    Ok(Some(line))
 }
 
 async fn handle_connection(
     mut stream: UnixStream,
     engine: Arc<WardenEngine>,
-    max_line_bytes: usize,
-    idle_read_timeout: Duration,
+    limits: UdsServerLimits,
 ) {
     let creds = match read_peer_credentials(&stream) {
         Ok(c) => WardenPeerCredentials {
@@ -811,11 +800,32 @@ async fn handle_connection(
         }
     };
 
-    let (reader, mut writer) = stream.split();
-    let response = match read_bounded_ipc_line(reader, max_line_bytes, idle_read_timeout).await {
-        Ok(Some(line)) => engine.handle_line(creds, &line).await,
+    let peer_role = match engine.peer_policy.authorize(creds) {
+        Ok(role) => role,
+        Err(err) => {
+            let resp = WardenEngine::error_response(Some(creds), err);
+            if let Ok(encoded) = encode_warden_line(&resp) {
+                let _ = stream.write_all(&encoded).await;
+                let _ = stream.flush().await;
+            }
+            return;
+        }
+    };
+
+    let (read_half, mut writer) = stream.split();
+    let mut reader = BufReader::new(read_half);
+    let mut line_buf = String::new();
+    let response = match read_strict_json_line_with_timeout::<_, WardenCommand>(
+        &mut reader,
+        &mut line_buf,
+        limits.max_line_bytes,
+        limits.idle_read_timeout,
+    )
+    .await
+    {
+        Ok(Some(cmd)) => engine.handle_command(creds, peer_role, cmd).await,
         Ok(None) => return,
-        Err(err) => WardenEngine::error_response(Some(creds), err),
+        Err(err) => WardenEngine::error_response(Some(creds), map_transport_error(err)),
     };
 
     if let Ok(encoded) = encode_warden_line(&response) {
@@ -825,8 +835,8 @@ async fn handle_connection(
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`,
-/// varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) e limites explícitos
-/// `UdsServerLimits` (semáforo de concorrência e timeout de leitura ociosa) até o sinal `shutdown`.
+/// semáforo de concorrência e limites [`UdsServerLimits`] fail-closed, e varredura periódica
+/// autônoma do `ZombieBoundMonitor` (`R-I37`) até o sinal `shutdown`.
 pub async fn serve_unix_socket_with_limits(
     socket_path: &Path,
     engine: Arc<WardenEngine>,
@@ -839,14 +849,8 @@ pub async fn serve_unix_socket_with_limits(
             "intervalo de varredura zumbi do arkhe-warden deve ser maior que zero".into(),
         ));
     }
-    let semaphore = limits
-        .connection_semaphore()
-        .map_err(|e| WardenError::Transport(e.to_string()))?;
-    let idle_read_timeout = limits.idle_read_timeout;
-    let max_line_bytes = limits.max_line_bytes;
-
-    let listener = bind_restricted_unix_listener(socket_path)
-        .map_err(|e| WardenError::Transport(e.to_string()))?;
+    let semaphore = limits.connection_semaphore().map_err(map_transport_error)?;
+    let listener = bind_restricted_unix_listener(socket_path).map_err(map_transport_error)?;
     let mut sweep_timer = tokio::time::interval(sweep_interval);
     sweep_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -883,7 +887,7 @@ pub async fn serve_unix_socket_with_limits(
                         let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                             tracing::warn!(
                                 max_concurrent_clients = limits.max_concurrent_clients,
-                                "limite máximo de conexões UDS simultâneas atingido no arkhe-warden; rejeitando peer fail-closed"
+                                "limite de conexões UDS simultâneas atingido no arkhe-warden; rejeitando conexão fail-closed"
                             );
                             drop(stream);
                             continue;
@@ -891,7 +895,7 @@ pub async fn serve_unix_socket_with_limits(
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_connection(stream, eng, max_line_bytes, idle_read_timeout).await;
+                            handle_connection(stream, eng, limits).await;
                         });
                     }
                     Err(err) => {
@@ -914,12 +918,14 @@ pub async fn serve_unix_socket_with_sweep_interval(
     shutdown: watch::Receiver<bool>,
     sweep_interval: Duration,
 ) -> Result<(), WardenError> {
-    let limits = UdsServerLimits {
-        max_concurrent_clients: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
-        idle_read_timeout: DEFAULT_WARDEN_IPC_TIMEOUT,
-        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
-    };
-    serve_unix_socket_with_limits(socket_path, engine, shutdown, sweep_interval, limits).await
+    serve_unix_socket_with_limits(
+        socket_path,
+        engine,
+        shutdown,
+        sweep_interval,
+        default_warden_uds_limits(),
+    )
+    .await
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`

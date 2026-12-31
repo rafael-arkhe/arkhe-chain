@@ -2,7 +2,8 @@
 
 Guardrail mecânico:
   - Qualquer remoção, movimentação ou adulteração de
-    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` (alteração de qualquer uma
+    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` ou do schema
+    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-001.schema.json` (alteração de qualquer uma
     das 38 flags de estado final, injeção de digest SHA-256 fora da allowlist estrita de
     evidência documental/secundária, omissão de níveis epistêmicos, campos FASTQ, estados de
     integridade, portões DL-G01..G08, testes QGEN-DL-AT-001..022 ou bloqueadores DL-B01..B17,
@@ -737,16 +738,27 @@ def test_adversarial_acceptance_test_marked_passed_fails_closed(test_id: str) ->
 
 
 def test_missing_schema_file_fails_closed(tmp_path: Path) -> None:
-    missing_schema = tmp_path / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-001.schema.json"
+    """Simula remoção do schema de qgen_hg002_dataset_lock.json e confirma falha imediata."""
+    missing_schema = tmp_path / SCHEMA_PATH.name
     with pytest.raises(FileNotFoundError, match="Schema Draft 2020-12 obrigatório ausente"):
         _load_schema(missing_schema)
 
 
 def test_schema_is_valid_draft_2020_12_and_strictly_closed() -> None:
+    """Valida meta-schema Draft 2020-12, 38 flags, 13 campos FASTQ, 7 estados e allowlist."""
     schema = _load_schema()
     assert schema.get("$schema") == DRAFT_2020_12_META_SCHEMA
     assert schema.get("title") == "QgenHg002DatasetLockManifest"
     Draft202012Validator.check_schema(schema)
+
+    assert set(schema["properties"]["final_state_flags"]["required"]) == set(
+        FINAL_STATE_FLAGS.keys()
+    )
+    assert len(schema["properties"]["final_state_flags"]["required"]) == 38
+    assert tuple(schema["$defs"]["epistemic_level"]["enum"]) == EXPECTED_EPISTEMIC_LEVEL_CODES
+    assert tuple(schema["$defs"]["fastq_integrity_state"]["enum"]) == EXPECTED_INTEGRITY_STATES
+    assert "QUARANTINED" in schema["$defs"]["fastq_integrity_state"]["enum"]
+    assert tuple(schema["$defs"]["fastq_entry"]["required"]) == EXPECTED_FASTQ_FIELDS
 
     object_nodes = _iter_object_schemas(schema)
     assert len(object_nodes) >= 28, "Schema deve modelar todos os blocos e artefatos fechados."
@@ -755,9 +767,16 @@ def test_schema_is_valid_draft_2020_12_and_strictly_closed() -> None:
             f"{SCHEMA_PATH.name}:{node_path} deve declarar `additionalProperties: false`."
         )
 
-    assert tuple(schema["$defs"]["epistemic_level"]["enum"]) == EXPECTED_EPISTEMIC_LEVEL_CODES
-    assert tuple(schema["$defs"]["fastq_integrity_state"]["enum"]) == EXPECTED_INTEGRITY_STATES
-    assert tuple(schema["$defs"]["fastq_entry"]["required"]) == EXPECTED_FASTQ_FIELDS
+    raw_schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+    _assert_only_allowlisted_digests(raw_schema_text, SCHEMA_PATH.name)
+
+
+def test_embedded_dataset_lock_manifest_passes_draft_2020_12_schema() -> None:
+    """O manifesto qgen_hg002_dataset_lock.json embutido no contrato passa sem erros no schema."""
+    validator = Draft202012Validator(_load_schema())
+    manifest = _extract_manifest_json(_load_contract_text())
+    errors = list(validator.iter_errors(manifest))
+    assert not errors, f"Manifesto canônico deveria passar validação de schema: {errors}"
 
 
 @pytest.mark.parametrize(
@@ -775,8 +794,10 @@ def test_schema_is_valid_draft_2020_12_and_strictly_closed() -> None:
         ("compatibility", "pipelines", "PIPELINE_B"),
         ("containers",),
         ("containers", "deepvariant"),
+        ("containers", "samtools"),
         ("artifacts",),
         ("artifacts", "DL-001"),
+        ("artifacts", "DL-011"),
         ("artifacts", "DL-013"),
         ("fastq_entries_example", 0),
     ],
@@ -784,10 +805,10 @@ def test_schema_is_valid_draft_2020_12_and_strictly_closed() -> None:
 def test_schema_rejects_additional_properties_at_every_object_level(
     nested_path: tuple[str | int, ...],
 ) -> None:
+    """Propriedades extras são rejeitadas em modo fail-closed em todos os subobjetos."""
     schema = _load_schema()
     validator = Draft202012Validator(schema)
     manifest = copy.deepcopy(_extract_manifest_json(_load_contract_text()))
-
     target: Any = manifest
     for key in nested_path:
         target = target[key]
@@ -946,36 +967,54 @@ def test_schema_rejects_fastq_entry_invariant_violations(
 
 
 @pytest.mark.parametrize(
-    ("case_name", "path_keys", "bad_value"),
+    ("path_keys", "bad_value"),
     [
-        ("tampered_freeze_flag", ("final_state_flags", "FREEZE"), "AUTHORIZED"),
-        ("tampered_dataset_lock_flag", ("final_state_flags", "DATASET_LOCK"), "ESTABLISHED"),
-        ("v50q_track_mixing", ("scope", "truth_set", "version"), "GIAB_V5.0Q"),
+        (("final_state_flags", "DATASET_ACQUISITION"), "AUTHORIZED"),
+        (("final_state_flags", "DATASET_LOCK"), "ESTABLISHED"),
+        (("final_state_flags", "IMPLEMENTATION"), "AUTHORIZED"),
+        (("final_state_flags", "EXECUTION"), "AUTHORIZED"),
+        (("final_state_flags", "FREEZE"), "AUTHORIZED"),
+        (("final_state_flags", "HOMOLOGATION"), "ESTABLISHED"),
+        (("scope", "reference", "assembly"), "T2T_HG002_V1.1"),
+        (("scope", "reference", "local_sha256"), "a" * 64),
+        (("scope", "truth_set", "version"), "GIAB_V5.0Q"),
+        (("scope", "truth_set", "truth_vcf_sha256"), "b" * 64),
+        (("scope", "truth_set", "truth_vcf_source_md5_reported"), "0" * 32),
+        (("scope", "isolated_alternate_track", "cross_track_mixing_allowed"), True),
+        (("containers", "deepvariant", "oci_manifest_digest"), f"sha256:{'1' * 64}"),
+        (("containers", "deepvariant", "model_sha256"), "2" * 64),
+        (("containers", "samtools", "candidate_digest"), f"sha256:{'3' * 64}"),
+        (("containers", "gatk", "oci_digest"), f"sha256:{'4' * 64}"),
+        (("artifacts", "DL-004", "sha256"), "5" * 64),
+        (("fastq_entries_example", 0, "computed_sha256"), "6" * 64),
+        (("fastq_entries_example", 0, "integrity_status"), "SHA256_VERIFIED"),
+        (("fastq_entries_example", 0, "integrity_status"), "QUARANTINED"),
+        (("fastq_entries_example", 0), _build_valid_fastq_entry("SHA256_VERIFIED")),
         (
-            "cross_track_mixing_enabled",
-            ("scope", "isolated_alternate_track", "cross_track_mixing_allowed"),
-            True,
+            ("epistemic_levels",),
+            [
+                "IDENTIDADE_SELECIONADA",
+                "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL",
+                "INTEGRIDADE_VERIFICADA_LOCALMENTE",
+            ],
         ),
         (
-            "draft_example_promoted_to_verified",
-            ("fastq_entries_example", 0),
-            _build_valid_fastq_entry("SHA256_VERIFIED"),
+            ("fastq_integrity_states",),
+            [state for state in EXPECTED_INTEGRITY_STATES if state != "QUARANTINED"],
         ),
     ],
 )
-def test_schema_rejects_draft_manifest_lock_and_track_violations(
-    case_name: str,
+def test_dataset_lock_schema_rejects_adversarial_mutations(
     path_keys: tuple[str | int, ...],
     bad_value: Any,
 ) -> None:
-    schema = _load_schema()
-    validator = Draft202012Validator(schema)
+    """Schema rejeita promoção prematura, digests fora da allowlist, mistura e omissão de estados."""
+    validator = Draft202012Validator(_load_schema())
     manifest = copy.deepcopy(_extract_manifest_json(_load_contract_text()))
-
     target: Any = manifest
     for key in path_keys[:-1]:
         target = target[key]
     target[path_keys[-1]] = bad_value
 
     errors = list(validator.iter_errors(manifest))
-    assert errors, f"Violação de manifesto `{case_name}` deveria falhar em Draft 2020-12."
+    assert errors, f"Mutação {path_keys}={bad_value!r} deveria falhar validação Draft 2020-12."

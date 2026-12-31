@@ -62,6 +62,13 @@ _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX_SIG_RE = re.compile(r"^[0-9a-f]{64,16384}$")
 _RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
+FORBIDDEN_HISTORICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("btc_bech32m_bc1p", re.compile(r"\bbc1p[0-9a-z]{30,}\b", re.IGNORECASE)),
+    ("btc_bech32_bc1q", re.compile(r"\bbc1q[0-9a-z]{25,}\b", re.IGNORECASE)),
+    ("krackpot_ref", re.compile(r"\bkrackpot\b", re.IGNORECASE)),
+    ("puzzle71_ref", re.compile(r"\bpuzzle[\s_#-]*71\b", re.IGNORECASE)),
+)
+
 _REQUIRED_TOP_LEVEL_KEYS = frozenset(
     {
         "schema_version",
@@ -306,7 +313,11 @@ def validate_quantum_execution_envelope(
     return dict(envelope)
 
 
-def parse_quantum_envelope_json(raw_json: str | bytes) -> dict[str, Any]:
+def parse_quantum_envelope_json(
+    raw_json: str | bytes,
+    *,
+    schema_path: Path | None = None,
+) -> dict[str, Any]:
     """Faz parsing estrito de JSON rejeitando chaves duplicadas e valida o envelope."""
 
     def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -324,7 +335,61 @@ def parse_quantum_envelope_json(raw_json: str | bytes) -> dict[str, Any]:
     except Exception as exc:
         raise QuantumEnvelopeError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
 
-    return validate_quantum_execution_envelope(parsed)
+    return validate_quantum_execution_envelope(parsed, schema_path=schema_path)
+
+
+def validate_historical_quantum_envelope(
+    raw_json: str | bytes,
+    *,
+    schema_path: Path | None = None,
+) -> dict[str, Any]:
+    """Valida um envelope quântico histórico arquivado em modo estritamente fail-closed.
+
+    Exige:
+    - Ausência de endereços BTC (`bc1p...`/`bc1q...`) e referências sanitizadas
+      (`krackpot`, `puzzle 71`) em todo o conteúdo serializado.
+    - Conformidade integral com `schemas/quantum-execution-envelope.schema.json`
+      e `authority_eligible === false`.
+    - Marcador explícito `payload.historical_archive === true`.
+    - Integridade criptográfica entre `payload.circuit_source` e `circuit_hash`.
+    """
+    if isinstance(raw_json, bytes):
+        try:
+            raw_text = raw_json.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise QuantumEnvelopeError(f"FAIL_CLOSED: encoding UTF-8 inválido: {exc}") from exc
+    elif isinstance(raw_json, str):
+        raw_text = raw_json
+    else:
+        raise QuantumEnvelopeError("FAIL_CLOSED: envelope histórico deve ser str ou bytes JSON.")
+
+    for label, pattern in FORBIDDEN_HISTORICAL_PATTERNS:
+        if pattern.search(raw_text):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: referência proibida ({label}) detectada no envelope histórico."
+            )
+
+    envelope = parse_quantum_envelope_json(raw_text, schema_path=schema_path)
+    payload = envelope["payload"]
+
+    if payload.get("historical_archive") is not True:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: envelope histórico deve declarar payload.historical_archive === true."
+        )
+
+    circuit_source = payload.get("circuit_source")
+    if not isinstance(circuit_source, str) or not circuit_source.strip():
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: envelope histórico deve incluir payload.circuit_source não vazio."
+        )
+
+    expected_circuit_hash = compute_circuit_ir_hash(circuit_source)
+    if envelope["circuit_hash"] != expected_circuit_hash:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
+        )
+
+    return envelope
 
 
 def build_quantum_execution_envelope(
@@ -680,6 +745,7 @@ class AzureQuantumAdapter:
 __all__ = [
     "AerSimulatorAdapter",
     "AzureQuantumAdapter",
+    "FORBIDDEN_HISTORICAL_PATTERNS",
     "IbmQuantumRuntimeAdapter",
     "QUANTUM_ENVELOPE_SCHEMA_VERSION",
     "QuantumEnvelopeError",
@@ -695,5 +761,6 @@ __all__ = [
     "detect_qiskit_sdk_version",
     "export_circuit_openqasm3",
     "parse_quantum_envelope_json",
+    "validate_historical_quantum_envelope",
     "validate_quantum_execution_envelope",
 ]

@@ -1810,8 +1810,8 @@ pub async fn send_request_from_server(
 /// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
 /// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
 ///    direta sem nunca fazer fallback silencioso.
-/// 4. Para destinos `.onion` v3 sob [`PrivacyMode::TorOnion`], roteia a discagem exclusivamente via
-///    [`PolymorphicOverlayDialer::tor_required`] e [`send_request_with_overlay`].
+/// 4. Sempre que `policy.mode.requires_tor()` e o destino for `.onion`, roteia a discagem exclusivamente
+///    via [`PolymorphicOverlayDialer::tor_required`] e [`send_request_with_overlay`] sobre o proxy SOCKS5 local.
 pub async fn send_request_with_privacy_policy(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
@@ -1822,12 +1822,12 @@ pub async fn send_request_with_privacy_policy(
 ) -> io::Result<OmniNodeResponse> {
     validate_runtime_privacy_overlay(policy, probe, Some(&remote_addr)).await?;
 
-    if policy.mode == PrivacyMode::TorOnion {
+    if policy.mode.requires_tor() {
         if let Ok(OverlayTarget::OnionV3 { .. }) = OverlayTarget::from_multiaddr(&remote_addr) {
             let proxy_addr = policy.tor_socks_addr.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "tor_socks_addr ausente na política TorOnion",
+                    format!("tor_socks_addr ausente na política '{}'", policy.mode),
                 )
             })?;
             let cfg = TorSocks5Config::new(proxy_addr, policy.probe_timeout)
@@ -1857,7 +1857,7 @@ pub async fn send_request_with_privacy_policy(
 }
 
 /// Cliente `libp2p` autenticado protegido por [`OverlayDialer`] polimórfico (`Standard`,
-/// `TorOnion` ou `WireGuard`).
+/// `TorOnion`, `WireGuard` ou `TorOverWireGuard`).
 ///
 /// Em modos restritos, o dial ocorre exclusivamente através do gateway de overlay via ponte
 /// loopback efêmera; qualquer falha do proxy ou perda do túnel aborta em modo fail-closed
@@ -1874,7 +1874,7 @@ pub async fn send_request_with_overlay(
 
     let (effective_addr, bridge_guard) = match dialer.privacy_mode() {
         PrivacyMode::Standard => (remote_addr, None),
-        PrivacyMode::TorOnion | PrivacyMode::WireGuard => {
+        PrivacyMode::TorOnion | PrivacyMode::WireGuard | PrivacyMode::TorOverWireGuard => {
             let target = OverlayTarget::from_multiaddr(&remote_addr)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             let overlay_conn = dialer
