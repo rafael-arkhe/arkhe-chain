@@ -184,35 +184,47 @@ async fn versioned_routes_expose_metrics_with_bounded_cardinality() {
 
 #[tokio::test]
 async fn edge_adapter_routes_enforce_post_method_and_bearer_auth() {
-    let app = edge_adapter_routes(post(guarded), post(guarded));
-    for path in ["/v1/work/simple", "/v1/cognition/handoff"] {
-        let denied = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(path)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path}");
+    let app = edge_adapter_routes(post(guarded));
+    let path = "/v1/cognition/handoff";
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path}");
 
-        let accepted = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(path)
-                    .header("authorization", "Bearer synthetic-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(accepted.status(), StatusCode::OK, "{path}");
-    }
+    let accepted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer synthetic-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK, "{path}");
+
+    let removed = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work/simple")
+                .header("authorization", "Bearer synthetic-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NOT_FOUND, "/v1/work/simple");
 }
 
 #[tokio::test]

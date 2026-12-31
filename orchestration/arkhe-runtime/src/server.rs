@@ -2312,168 +2312,6 @@ async fn commit(
     Ok(Json(response))
 }
 
-/// Payload simplificado enviado pelo adaptador de borda (`arkhe-cli-tui`) para `POST /v1/work/simple`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SimpleWorkRequest {
-    pub prompt: String,
-    pub capability: String,
-    #[serde(default)]
-    pub trust_anchor: Option<String>,
-    #[serde(default)]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default)]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default)]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default)]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default)]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default)]
-    pub phi_c: Option<f64>,
-    #[serde(default)]
-    pub declared_effect: Option<String>,
-}
-
-/// Traduz um `SimpleWorkRequest` em `ProposedWork` canônico sem pular verificação formal ou contenção.
-pub fn build_proposed_work_from_simple(
-    req: SimpleWorkRequest,
-    actor: &str,
-    now: i64,
-) -> Result<ProposedWork, &'static str> {
-    let prompt = req.prompt.trim();
-    if prompt.is_empty() {
-        return Err("prompt must not be empty");
-    }
-    let capability = req.capability.trim();
-    if capability.is_empty() {
-        return Err("capability must not be empty");
-    }
-
-    // Mapeia capacidades conhecidas; o padrão é protegido (`Publish`) para nunca pular
-    // verificação formal nem contenção.
-    let intent_type = match capability.to_ascii_lowercase().as_str() {
-        "publish" | "text_generation" | "infer" | "inference" => WorkIntentType::Publish,
-        "implement" | "code_generation" => WorkIntentType::Implement,
-        "release_software" => WorkIntentType::ReleaseSoftware,
-        "triage_report" => WorkIntentType::TriageReport,
-        "approve_expense" => WorkIntentType::ApproveExpense,
-        "sign_contract" => WorkIntentType::SignContract,
-        _ => WorkIntentType::Publish,
-    };
-
-    let target_seed = req
-        .trust_anchor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(capability);
-    let target = Digest32::blake3(b"AKG:SIMPLE_WORK:TARGET:v1\0", target_seed.as_bytes());
-    let parameters_digest = Digest32::blake3(
-        b"AKG:SIMPLE_WORK:PARAMS:v1\0",
-        format!("{capability}:{prompt}").as_bytes(),
-    );
-    let req_seed = format!("{actor}:{capability}:{prompt}:{now}");
-    let declared_effect = req
-        .declared_effect
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let context_cap = usize::from(req.phi_c.is_some()) + usize::from(declared_effect.is_some());
-    let mut intent = WorkIntent {
-        requested_by: actor.to_string(),
-        intent_type,
-        target,
-        parameters_digest,
-        context: Vec::with_capacity(context_cap),
-        context_refs: vec![],
-        request_identity: RequestIdentity::new(req_seed.as_bytes()),
-        claimed_created_at: now,
-    };
-    match (req.phi_c, declared_effect) {
-        (Some(phi_c), Some(effect)) => {
-            arkhe_kernel::attach_constitutional_signals(&mut intent, phi_c, effect);
-        }
-        (Some(phi_c), None) => {
-            intent.context.push(arkhe_kernel::phi_c_signal_entry(phi_c));
-        }
-        (None, Some(effect)) => {
-            intent
-                .context
-                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
-        }
-        (None, None) => {}
-    }
-
-    let telemetry = req.telemetry.or_else(|| {
-        Some(TelemetryInput {
-            cpu_usage: 25.0,
-            network_latency: 10.0,
-            active_connections: 1.0,
-            memory_usage: 30.0,
-            external_goal: Some(prompt.to_string()),
-            scenario_id: None,
-            scenario_metadata: None,
-        })
-    });
-
-    Ok(ProposedWork {
-        intent,
-        worker_record: req.worker_record,
-        telemetry,
-        telemetry_attestation: req.telemetry_attestation,
-        review_decision: req.review_decision,
-        human_review: req.human_review,
-        required_channels: Vec::new(),
-        payload: None,
-        closed_mandate_hex: None,
-        authenticated_nonce_hex: None,
-        tau_epistemic_label: None,
-        adapter_manifest_id: None,
-    })
-}
-
-async fn commit_simple(
-    State(s): State<Arc<LiveState>>,
-    Extension(auth): Extension<AuthenticatedActor>,
-    headers: HeaderMap,
-    Json(req): Json<SimpleWorkRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
-    let now = current_unix_secs(locale)?;
-    let input_tokens = (req.prompt.chars().count() / 4).max(1);
-
-    let proposed = build_proposed_work_from_simple(req, &auth.actor, now).map_err(|reason| {
-        HttpApiError::new(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_SIMPLE_WORK",
-            "http.error.MISSING_WORKER_OR_TELEMETRY",
-        )
-        .with_field("reason", Value::String(reason.to_string()))
-    })?;
-
-    let mut response = commit_proposed_work_inner(&s, &headers, &auth, locale, proposed).await?;
-    if let Some(obj) = response.as_object_mut() {
-        let verdict = obj
-            .get("formal_verdict")
-            .and_then(Value::as_str)
-            .unwrap_or("OK")
-            .to_string();
-        obj.entry("output")
-            .or_insert_with(|| Value::String(verdict));
-        obj.entry("model_id")
-            .or_insert_with(|| Value::String("arkhe-runtime".into()));
-        obj.entry("cost").or_insert_with(|| json!(0.0));
-        obj.entry("input_tokens")
-            .or_insert_with(|| json!(input_tokens));
-        obj.entry("output_tokens").or_insert_with(|| json!(0));
-    }
-    Ok(Json(response))
-}
-
 /// Aceita um digest no formato nativo `Digest32` (array de 32 bytes) ou string hexadecimal de 64 caracteres
 /// (formato emitido por `arkhe-rsi-jax/arkhe_chain_handoff.py`).
 #[derive(Debug, Clone, Deserialize)]
@@ -3479,10 +3317,9 @@ pub fn build_router_with_readiness_and_slo_guard(
         get(object),
         get(retention),
     )
-    .merge(http_routes::edge_adapter_routes_raw(
-        post(commit_simple),
-        post(cognition_handoff),
-    ))
+    .merge(http_routes::edge_adapter_routes_raw(post(
+        cognition_handoff,
+    )))
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
@@ -4315,24 +4152,18 @@ mod probe_tests {
         let state = build_test_live_state(None, None);
         let app = build_router(state);
 
-        // Both /v1/work/simple and /v1/cognition/handoff must be mounted (returning 401, not 404)
-        for (uri, body) in [
-            (
-                "/v1/work/simple",
-                json!({"prompt": "status", "capability": "simulate"}),
-            ),
-            (
-                "/v1/cognition/handoff",
-                json!({
-                    "module_id": "rsi",
-                    "module_version": "0.1.0",
-                    "input_digest": "11".repeat(32),
-                    "output_digest": "22".repeat(32),
-                    "evidence_refs": ["11".repeat(32), "22".repeat(32)],
-                    "execution_id": "exec-1"
-                }),
-            ),
-        ] {
+        // /v1/cognition/handoff must be mounted (returning 401, not 404)
+        for (uri, body) in [(
+            "/v1/cognition/handoff",
+            json!({
+                "module_id": "rsi",
+                "module_version": "0.1.0",
+                "input_digest": "11".repeat(32),
+                "output_digest": "22".repeat(32),
+                "evidence_refs": ["11".repeat(32), "22".repeat(32)],
+                "execution_id": "exec-1"
+            }),
+        )] {
             let unauth = app
                 .clone()
                 .oneshot(
@@ -4352,6 +4183,85 @@ mod probe_tests {
                 "route {uri} must be mounted and fail-closed on invalid delegated token"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn router_does_not_expose_unverified_work_simple_edge_route() {
+        let key = b"work-simple-removed-consumer-guard-key-32b!".to_vec();
+        let mut state = build_test_live_state(None, None);
+        {
+            let st = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            st.delegation_key = Some(key.clone());
+            st.allow_static_dev_token = false;
+        }
+        let app = build_router(state);
+
+        let payload = json!({
+            "prompt": "tentativa em rota removida",
+            "capability": "text_generation"
+        })
+        .to_string();
+
+        // 1. Sem autenticação: rejeitado fail-closed (401 pelo middleware de auth ou 404).
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                unauth_resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+            ),
+            "POST /v1/work/simple sem autenticação deve falhar fechado (401/404), obtido {}",
+            unauth_resp.status()
+        );
+
+        // 2. Com token HMAC delegado válido e escopo completo: deve retornar 404 NOT_FOUND
+        //    (provando que a rota /v1/work/simple não está montada no router).
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "arkhe-cli-tui".into(),
+            iss: "arkhe-cli-tui".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: format!(
+                "{} {}",
+                arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+                crate::http_auth::SCOPE_EVIDENCE_WRITE
+            ),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-work-simple-removed".into(),
+        };
+        let token = arkhe_runtime_client::sign_delegated_runtime_token(&claims, &key).unwrap();
+        let auth_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_resp.status(),
+            StatusCode::NOT_FOUND,
+            "POST /v1/work/simple autenticada deve retornar 404 após remoção da rota de borda"
+        );
     }
 
     #[tokio::test]
@@ -4523,38 +4433,32 @@ mod probe_tests {
         let token = arkhe_runtime_client::sign_delegated_runtime_token(&claims, &key).unwrap();
         let app = build_router(state);
 
-        // /v1/work/simple com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
-        let simple_resp = app
+        // /v1/work com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let work_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_ne!(
-            simple_resp.status(),
+            work_resp.status(),
             StatusCode::UNAUTHORIZED,
-            "token HMAC delegado válido deve autenticar em /v1/work/simple"
+            "token HMAC delegado válido deve autenticar em /v1/work"
         );
         assert_ne!(
-            simple_resp.status(),
+            work_resp.status(),
             StatusCode::NOT_FOUND,
-            "rota /v1/work/simple deve estar montada no router"
+            "rota /v1/work deve estar montada no router"
         );
-        assert_eq!(simple_resp.status(), StatusCode::BAD_REQUEST);
-        let simple_body: Value =
-            serde_json::from_slice(&to_bytes(simple_resp.into_body(), 4096).await.unwrap())
-                .unwrap();
-        assert_eq!(simple_body["code"], "INVALID_SIMPLE_WORK");
+        assert_eq!(work_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         // /v1/cognition/handoff com novo token HMAC delegado válido passa pela autenticação (não 401 nem 404)
         let handoff_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
@@ -4714,11 +4618,17 @@ mod probe_tests {
         let tampered_token = format!("{valid_token}00");
 
         let app = build_router(state);
+        let valid_work_payload =
+            serde_json::to_string(&arkhe_runtime_client::ProposedWork::from_prompt(
+                "delegated-router-tenant",
+                "status",
+                "simulate",
+                None,
+                now,
+            ))
+            .unwrap();
         let routes = [
-            (
-                "/v1/work/simple",
-                json!({"prompt": "status", "capability": "simulate"}).to_string(),
-            ),
+            ("/v1/work", valid_work_payload),
             (
                 "/v1/cognition/handoff",
                 json!({
@@ -4777,31 +4687,27 @@ mod probe_tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {replay_token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(first_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(first_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         let second_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/work/simple")
+                    .uri("/v1/work")
                     .header("authorization", format!("Bearer {replay_token}"))
                     .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"prompt": "", "capability": "simulate"}).to_string(),
-                    ))
+                    .body(Body::from(json!({}).to_string()))
                     .unwrap(),
             )
             .await
