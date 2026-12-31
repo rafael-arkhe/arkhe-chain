@@ -6,6 +6,7 @@ Compartilhados por pipelines de atestação de memória e progresso (`corvo-arkh
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
@@ -200,14 +201,16 @@ def _require_verify_mldsa65():
     return verify_mldsa65
 
 
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
 def _decode_bytes_field(value: Any) -> bytes | None:
     if isinstance(value, bytes):
         return value
     if isinstance(value, str):
-        try:
-            return bytes.fromhex(value)
-        except ValueError:
+        if len(value) % 2 != 0 or _HEX_RE.fullmatch(value) is None:
             return None
+        return bytes.fromhex(value)
     return None
 
 

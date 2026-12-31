@@ -7,6 +7,7 @@ autorização determinística e assinada criptograficamente com verificação fa
 from __future__ import annotations
 
 import hmac
+import re
 from collections.abc import Iterable, Mapping
 
 try:
@@ -51,6 +52,15 @@ _TELEMETRY_KIND_KEYS: tuple[str, ...] = (
     "attestation_kind",
     "proof_kind",
 )
+
+
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_hex_bytes(raw: str) -> bytes | None:
+    if len(raw) % 2 != 0 or _HEX_RE.fullmatch(raw) is None:
+        return None
+    return bytes.fromhex(raw)
 
 
 def _require_native_gate() -> None:
@@ -197,10 +207,9 @@ class SignedAttestationGate:
             return False
         if len(payload) > MAX_AUTHORIZATION_REQUEST_BYTES:
             return False
-        try:
-            sig = bytes.fromhex(signature_hex)
-            pk = bytes.fromhex(public_key_hex)
-        except ValueError:
+        sig = _decode_hex_bytes(signature_hex)
+        pk = _decode_hex_bytes(public_key_hex)
+        if sig is None or pk is None:
             return False
         if not sig or all(b == 0 for b in sig) or not pk or all(b == 0 for b in pk):
             return False

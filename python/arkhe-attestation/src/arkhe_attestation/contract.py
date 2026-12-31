@@ -1,5 +1,6 @@
 import hmac
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
@@ -78,6 +79,16 @@ _HYBRID_BYTES_FIELDS = (
 )
 
 _AttestationT = TypeVar("_AttestationT", bound="Attestation")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _decode_hex_bytes(raw: str, *, field_name: str) -> bytes:
+    if len(raw) % 2 != 0 or _HEX_RE.fullmatch(raw) is None:
+        raise ValueError(
+            f"campo '{field_name}' inválido (hex): deve conter apenas dígitos "
+            "hexadecimais ASCII ([0-9a-fA-F]) com comprimento par e sem espaços"
+        )
+    return bytes.fromhex(raw)
 
 
 def _require_native():
@@ -592,10 +603,7 @@ class SignedAttestation:
                 continue
             if not isinstance(raw_val, str) or not raw_val.strip():
                 raise ValueError(f"campo '{field_name}' da atestação deve ser hex não vazio")
-            try:
-                hybrid_kwargs[field_name] = bytes.fromhex(raw_val)
-            except ValueError as exc:
-                raise ValueError(f"campo '{field_name}' inválido (hex): {exc}") from exc
+            hybrid_kwargs[field_name] = _decode_hex_bytes(raw_val, field_name=field_name)
 
         extension_kwargs: dict[str, str] = {}
         for field_name in (*_ACAL_OPTIONAL_FIELDS, *_AACA_OPTIONAL_FIELDS):
@@ -621,15 +629,8 @@ class SignedAttestation:
         if not isinstance(signature_hex, str) or not signature_hex.strip():
             raise ValueError("campo 'signature' do envelope deve ser hex não vazio")
 
-        try:
-            public_key = bytes.fromhex(public_key_hex)
-        except ValueError as exc:
-            raise ValueError(f"campo 'public_key' inválido (hex): {exc}") from exc
-
-        try:
-            signature = bytes.fromhex(signature_hex)
-        except ValueError as exc:
-            raise ValueError(f"campo 'signature' inválido (hex): {exc}") from exc
+        public_key = _decode_hex_bytes(public_key_hex, field_name="public_key")
+        signature = _decode_hex_bytes(signature_hex, field_name="signature")
 
         attestation = attestation_cls(
             **{f: att_data[f] for f in _ATTESTATION_FIELDS},
