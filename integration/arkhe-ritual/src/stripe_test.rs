@@ -73,10 +73,41 @@ pub enum StripeCall {
         id: String,
     },
 }
+/// Metadados Arkhe observados em um `PaymentIntent` da API Stripe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePaymentIntentMetadata {
+    #[serde(default)]
+    pub arkhe_effect_id: Option<String>,
+    #[serde(default)]
+    pub arkhe_payload_digest: Option<String>,
+}
+
+/// Subconjunto mínimo observado de um `PaymentIntent` da API Stripe.
+///
+/// Campos sensíveis ou não observados (como `client_secret`) são descartados
+/// durante a desserialização e nunca retidos em memória em [`StripeResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePaymentIntentSubset {
+    pub id: String,
+    pub object: String,
+    #[serde(default)]
+    pub livemode: Option<bool>,
+    #[serde(default)]
+    pub amount: Option<u64>,
+    #[serde(default)]
+    pub amount_received: Option<u64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub metadata: StripePaymentIntentMetadata,
+}
+
+#[derive(Debug, Clone)]
 pub struct StripeResponse {
     pub status: u16,
     pub request_id: Option<String>,
-    pub body: Value,
+    pub body: StripePaymentIntentSubset,
 }
 #[async_trait]
 pub trait StripeTransport: Send + Sync {
@@ -88,7 +119,11 @@ pub struct StripeHttps {
     base_url: String,
 }
 impl StripeHttps {
-    fn build_client(test_key: &str, https_only: bool) -> StripeResult<reqwest::Client> {
+    fn build_client(
+        test_key: &str,
+        https_only: bool,
+        allow_loopback: bool,
+    ) -> StripeResult<reqwest::Client> {
         if !test_key.starts_with("sk_test_") || test_key.len() < 16 {
             return Err(StripeError::TestKeyRequired);
         }
@@ -100,7 +135,7 @@ impl StripeHttps {
         arkhe_core::egress::hardened_http_client_builder(
             Duration::from_secs(15),
             Duration::from_secs(5),
-            !https_only,
+            allow_loopback,
         )
         .default_headers(headers)
         .https_only(https_only)
@@ -110,19 +145,39 @@ impl StripeHttps {
     }
 
     pub fn new(test_key: &str) -> StripeResult<Self> {
-        let client = Self::build_client(test_key, true)?;
+        let client = Self::build_client(test_key, true, false)?;
         Ok(Self {
             client,
             base_url: STRIPE_API_BASE_URL.to_owned(),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_base_url(test_key: &str, base_url: impl Into<String>) -> StripeResult<Self> {
-        let client = Self::build_client(test_key, false)?;
+    /// Constrói `StripeHttps` apontando exclusivamente para um endpoint de loopback
+    /// local (uso em testes de integração), preservando `.no_proxy()` e `SafeEgressResolver`.
+    pub fn with_base_url(test_key: &str, base_url: impl Into<String>) -> StripeResult<Self> {
+        let raw = base_url.into();
+        let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(&raw, true)
+            .map_err(|_| StripeError::Protocol("test base_url must target loopback"))?;
+        let host = parsed
+            .host_str()
+            .ok_or(StripeError::Protocol("test base_url must target loopback"))?;
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+        let is_loopback = lower == "localhost"
+            || lower.ends_with(".localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(arkhe_core::egress::is_loopback_ip);
+        if !is_loopback {
+            return Err(StripeError::Protocol("test base_url must target loopback"));
+        }
+        let client = Self::build_client(test_key, false, true)?;
         Ok(Self {
             client,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url: raw.trim().trim_end_matches('/').to_owned(),
         })
     }
 }
@@ -204,9 +259,9 @@ impl StripeTransport for StripeHttps {
         }
         // Raw body may contain client_secret: never log or persist it.
         let bytes = read_stripe_body_bounded(response, MAX_STRIPE_RESPONSE_BYTES).await?;
-        let body = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes).map_err(|_| {
-            StripeError::Protocol("duplicate or malformed JSON keys in Stripe response")
-        })?;
+        let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes)
+            .map_err(|_| StripeError::Protocol("invalid or duplicate-key JSON response"))?;
+        let body: StripePaymentIntentSubset = serde_json::from_value(value)?;
         Ok(StripeResponse {
             status,
             request_id,
@@ -364,27 +419,30 @@ impl<T: StripeTransport> StripeTestDestination<T> {
             return Err(StripeError::Http(response.status));
         }
         let b = &response.body;
-        let id = b["id"]
-            .as_str()
-            .ok_or(StripeError::Protocol("missing PaymentIntent ID"))?;
+        let id = b.id.as_str();
+        if id.is_empty() {
+            return Err(StripeError::Protocol("missing PaymentIntent ID"));
+        }
+        let expected_effect = hex::encode(effect);
+        let expected_payload = hex::encode(payload);
         if !valid_id(id)
-            || b["object"] != "payment_intent"
-            || b["livemode"] != false
-            || b["amount"].as_u64() != Some(payment.amount_minor as u64)
-            || b["currency"] != payment.currency
-            || b["metadata"]["arkhe_effect_id"] != hex::encode(effect)
-            || b["metadata"]["arkhe_payload_digest"] != hex::encode(payload)
+            || b.object != "payment_intent"
+            || b.livemode != Some(false)
+            || b.amount != Some(u64::from(payment.amount_minor))
+            || b.currency.as_deref() != Some(payment.currency.as_str())
+            || b.metadata.arkhe_effect_id.as_deref() != Some(expected_effect.as_str())
+            || b.metadata.arkhe_payload_digest.as_deref() != Some(expected_payload.as_str())
         {
             return Err(StripeError::Protocol(
                 "provider identity, mode or payload mismatch",
             ));
         }
-        let status = b["status"]
-            .as_str()
-            .ok_or(StripeError::Protocol("missing status"))?
-            .to_owned();
-        let success = status == "succeeded"
-            && b["amount_received"].as_u64() == Some(payment.amount_minor as u64);
+        if b.status.is_empty() {
+            return Err(StripeError::Protocol("missing status"));
+        }
+        let status = b.status.clone();
+        let success =
+            status == "succeeded" && b.amount_received == Some(u64::from(payment.amount_minor));
         let evidence = if success {
             let result = digest(
                 b"AKG:RITUAL:STRIPE-TEST-RESULT:v1\0",
@@ -743,7 +801,7 @@ mod tests {
             matches!(
                 dup_resp,
                 Err(StripeError::Protocol(
-                    "duplicate or malformed JSON keys in Stripe response"
+                    "invalid or duplicate-key JSON response"
                 ))
             ),
             "resposta JSON com chave duplicada livemode deve falhar com StripeError::Protocol; obtido: {:?}",

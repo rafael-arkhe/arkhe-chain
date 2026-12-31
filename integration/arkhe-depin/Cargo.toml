@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+synthetic-adapters = []
+
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }

@@ -270,7 +270,7 @@ jobs:
       - name: Instalar Playwright leve (sem compilar @arkhe/intra, @arkhe/govtech ou @arkhe/enterprise)
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile --filter @arkhe/preflight-ui
+          pnpm install --frozen-lockfile --filter @arkhe/preflight-ui...
           pnpm --filter @arkhe/preflight-ui exec playwright install --with-deps ${{ matrix.browser }}
 
       - name: Executar harness WebExtensions Playwright (${{ matrix.browser }}) e emitir recibo Ed25519

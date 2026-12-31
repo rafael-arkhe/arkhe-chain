@@ -4,7 +4,7 @@ Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
 Escopo: Benchmark reproduzível ponta-a-ponta para mecânica 2D de materiais não-fixos
 comparando modelos especialista vs. unificado contra baselines cinemático e aleatório
 sobre holdout selado (`RC-M11`, `RC-I08`, `RC-I10`, `RC-I15`), com rejeição fail-closed
-de entradas 3D via `DimensionalScopeEnvelope`.
+de entradas 3D via `Lab002DimensionalScopeEnvelope`.
 Módulo autocontido usando exclusivamente a biblioteca padrão do Python 3.11+.
 """
 
@@ -20,10 +20,10 @@ from enum import Enum
 from typing import Any
 
 from reality_compiler.evaluation_revision import (
-    BaselineComparisonRecord,
-    DimensionalScopeEnvelope,
     EmpiricalValidityStatus,
-    HoldoutFailureRateReport,
+    Lab002BaselineComparisonRecord,
+    Lab002DimensionalScopeEnvelope,
+    Lab002HoldoutFailureRateReport,
     NegativeEvidenceLedger,
     ObservationRecord,
     RealityCompilerEvaluationError,
@@ -149,17 +149,17 @@ class RcLab002Report:
 
     lab_id: str
     seed: int
-    dimensional_scope_envelope: DimensionalScopeEnvelope
+    dimensional_scope_envelope: Lab002DimensionalScopeEnvelope
     material_regimes: tuple[MaterialRegime2D, ...]
     train_count: int
     holdout_count: int
     failure_threshold: float
     holdout_commitment_sha256: str
-    specialist_report: HoldoutFailureRateReport
-    unified_report: HoldoutFailureRateReport
-    kinematic_baseline_report: HoldoutFailureRateReport
-    random_baseline_report: HoldoutFailureRateReport
-    baseline_comparisons: tuple[BaselineComparisonRecord, ...]
+    specialist_report: Lab002HoldoutFailureRateReport
+    unified_report: Lab002HoldoutFailureRateReport
+    kinematic_baseline_report: Lab002HoldoutFailureRateReport
+    random_baseline_report: Lab002HoldoutFailureRateReport
+    baseline_comparisons: tuple[Lab002BaselineComparisonRecord, ...]
     specialist_beats_unified: bool
     specialist_vs_unified_rmse_ratio: float
     specialist_vs_unified_failure_rate_delta: float
@@ -169,7 +169,7 @@ class RcLab002Report:
     report_sha256: str
 
     @property
-    def holdout_failure_rates(self) -> dict[str, HoldoutFailureRateReport]:
+    def holdout_failure_rates(self) -> dict[str, Lab002HoldoutFailureRateReport]:
         """Mapa indexado por papel do modelo para os relatórios de taxa de falha em holdout."""
         return {
             "specialist": self.specialist_report,
@@ -211,9 +211,9 @@ class RcLab002Report:
         }
 
 
-def default_2d_scope_envelope() -> DimensionalScopeEnvelope:
+def default_2d_scope_envelope() -> Lab002DimensionalScopeEnvelope:
     """Retorna o envelope dimensional canônico 2D do RC-LAB-002."""
-    return DimensionalScopeEnvelope(
+    return Lab002DimensionalScopeEnvelope(
         domain_id=RC_LAB_002_DOMAIN_ID,
         allowed_dimensions=2,
         coordinate_axes=("x", "y"),
@@ -441,7 +441,7 @@ def _evaluate_model_on_sealed_holdout(
     failure_threshold: float,
     ledger: NegativeEvidenceLedger,
     theory_version: int,
-) -> HoldoutFailureRateReport:
+) -> Lab002HoldoutFailureRateReport:
     """Avalia um modelo 2D sobre o holdout selado com abertura auditada e taxa de falha."""
     records, receipt = vault.open_for_evaluation(audit_token)
     if len(records) != len(holdout_samples):
@@ -491,7 +491,7 @@ def _evaluate_model_on_sealed_holdout(
     else:
         status = EmpiricalValidityStatus.UNDERDETERMINED
 
-    return HoldoutFailureRateReport(
+    return Lab002HoldoutFailureRateReport(
         model_id=model_id,
         model_family=model_family,
         model_role=model_role,
@@ -509,12 +509,12 @@ def _evaluate_model_on_sealed_holdout(
 
 
 def _compare_candidate_to_baseline(
-    candidate: HoldoutFailureRateReport,
-    baseline: HoldoutFailureRateReport,
+    candidate: Lab002HoldoutFailureRateReport,
+    baseline: Lab002HoldoutFailureRateReport,
     *,
     baseline_kind: str,
-) -> BaselineComparisonRecord:
-    """Constrói BaselineComparisonRecord auditável entre modelo candidato e baseline."""
+) -> Lab002BaselineComparisonRecord:
+    """Constrói Lab002BaselineComparisonRecord auditável entre modelo candidato e baseline."""
     rmse_reduction_ratio = (
         (baseline.rmse - candidate.rmse) / baseline.rmse if baseline.rmse > 0.0 else 0.0
     )
@@ -522,7 +522,7 @@ def _compare_candidate_to_baseline(
     beats_baseline = (
         candidate.rmse < baseline.rmse and candidate.failure_rate <= baseline.failure_rate
     )
-    return BaselineComparisonRecord(
+    return Lab002BaselineComparisonRecord(
         candidate_model_id=candidate.model_id,
         candidate_role=candidate.model_role,
         baseline_model_id=baseline.model_id,
@@ -538,7 +538,7 @@ def _compare_candidate_to_baseline(
     )
 
 
-def _run_3d_rejection_probe(envelope: DimensionalScopeEnvelope) -> Rejection3DProbeResult:
+def _run_3d_rejection_probe(envelope: Lab002DimensionalScopeEnvelope) -> Rejection3DProbeResult:
     """Executa probe negativo comprovando rejeição fail-closed de entradas 3D."""
     try:
         envelope.validate_dimensions(3, axes=("x", "y", "z"), context="RC-LAB-002:probe_3d")
@@ -551,7 +551,7 @@ def _run_3d_rejection_probe(envelope: DimensionalScopeEnvelope) -> Rejection3DPr
             error_message=str(exc),
         )
     raise ScopeBoundaryError(
-        "FAIL_CLOSED: probe negativo 3D não foi rejeitado pelo DimensionalScopeEnvelope."
+        "FAIL_CLOSED: probe negativo 3D não foi rejeitado pelo Lab002DimensionalScopeEnvelope."
     )
 
 
@@ -747,9 +747,9 @@ __all__ = [
     "DEFAULT_FAILURE_THRESHOLD",
     "RC_LAB_002_DOMAIN_ID",
     "RC_LAB_002_ID",
-    "BaselineComparisonRecord",
-    "DimensionalScopeEnvelope",
-    "HoldoutFailureRateReport",
+    "Lab002BaselineComparisonRecord",
+    "Lab002DimensionalScopeEnvelope",
+    "Lab002HoldoutFailureRateReport",
     "MaterialRegime2D",
     "MechanicsSample2D",
     "RcLab002Report",

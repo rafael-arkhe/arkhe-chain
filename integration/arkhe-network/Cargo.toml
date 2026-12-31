@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+synthetic-adapters = ["arkhe-depin/synthetic-adapters"]
+
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-depin = { path = "../arkhe-depin" }
