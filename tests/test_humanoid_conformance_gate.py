@@ -697,6 +697,232 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                 fx["repo_shas"]["rafael-arkhe/arkhe"],
             )
 
+    def test_fetch_oidc_attestations_rejects_duplicate_keys_and_non_finite_release_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            out_dir = tmp_dir / "out"
+            src_dir.mkdir()
+            _build_oidc_ledger_fixture(src_dir)
+            manifest_raw = (src_dir / "release_manifest.json").read_text(encoding="utf-8")
+
+            def fail_if_called(url: str, _token: str | None = None) -> dict:
+                raise AssertionError(
+                    f"http_get_json não deve ser chamado para manifesto inválido: {url}"
+                )
+
+            cases = [
+                (
+                    "duplicate_repo_key",
+                    manifest_raw.replace(
+                        '"rafael-arkhe/arkhe":',
+                        f'"rafael-arkhe/arkhe": "{"0" * 40}", "rafael-arkhe/arkhe":',
+                        1,
+                    ),
+                    "duplicada",
+                ),
+                (
+                    "nan_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": NaN, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "infinity_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": Infinity, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+                (
+                    "neg_infinity_constant",
+                    manifest_raw.replace(
+                        '"repositories":',
+                        '"weight": -Infinity, "repositories":',
+                        1,
+                    ),
+                    "não-finita",
+                ),
+            ]
+            for label, raw_json, expected_substr in cases:
+                with self.subTest(case=label):
+                    bad_manifest = tmp_dir / f"release_manifest_{label}.json"
+                    bad_manifest.write_text(raw_json, encoding="utf-8")
+                    fetched, errors = fetcher.fetch_pinned_attestations(
+                        bad_manifest,
+                        out_dir / label,
+                        http_get_json=fail_if_called,
+                    )
+                    self.assertEqual(fetched, {})
+                    self.assertTrue(
+                        any(expected_substr in err for err in errors),
+                        f"{label}: erros={errors}",
+                    )
+
+    def test_extract_predicate_target_rejects_duplicate_keys_and_non_finite_dsse_payload(
+        self,
+    ) -> None:
+        valid_sha = "a" * 40
+
+        def make_bundle(raw_statement: str) -> dict:
+            encoded = base64.b64encode(raw_statement.encode("utf-8")).decode("ascii")
+            return {"dsseEnvelope": {"payload": encoded}}
+
+        valid_statement = (
+            '{"predicate":{"target":'
+            f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+            "}}"
+        )
+        self.assertEqual(
+            fetcher._extract_predicate_target(make_bundle(valid_statement)),
+            ("ProofReleaseVerifier", valid_sha),
+        )
+
+        malicious_statements = [
+            (
+                "duplicate_commit_sha",
+                '{"predicate":{"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{"0" * 40}","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "duplicate_component",
+                '{"predicate":{"target":'
+                f'{{"component":"EvilComponent","component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "nan_in_payload",
+                '{"predicate":{"score":NaN,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "infinity_in_payload",
+                '{"predicate":{"score":Infinity,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+            (
+                "neg_infinity_in_payload",
+                '{"predicate":{"score":-Infinity,"target":'
+                f'{{"component":"ProofReleaseVerifier","commit_sha":"{valid_sha}"}}'
+                "}}",
+            ),
+        ]
+        for label, raw_statement in malicious_statements:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    fetcher._extract_predicate_target(make_bundle(raw_statement)),
+                    (None, None),
+                )
+
+    def test_default_http_get_json_rejects_duplicate_keys_and_non_finite_api_response(
+        self,
+    ) -> None:
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        cases = [
+            (
+                "duplicate_key",
+                b'{"attestations":[],"attestations":[]}',
+                "duplicada",
+            ),
+            (
+                "nan_constant",
+                b'{"attestations":[],"score":NaN}',
+                "não-finita",
+            ),
+            (
+                "infinity_constant",
+                b'{"attestations":[],"score":Infinity}',
+                "não-finita",
+            ),
+            (
+                "neg_infinity_constant",
+                b'{"attestations":[],"score":-Infinity}',
+                "não-finita",
+            ),
+        ]
+        for label, body, expected_substr in cases:
+            with (
+                self.subTest(case=label),
+                mock.patch.object(
+                    fetcher.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResponse(body),
+                ),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    fetcher._default_http_get_json(
+                        "https://api.github.com/repos/rafael-arkhe/arkhe/attestations"
+                    )
+                self.assertIn(expected_substr, str(ctx.exception))
+
+    def test_fetch_oidc_attestations_fails_closed_on_nan_bundle_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            out_dir = tmp_dir / "out"
+            src_dir.mkdir()
+            _build_oidc_ledger_fixture(src_dir)
+
+            arkhe_bundle = json.loads(
+                (src_dir / "proof_release_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            arkhe_bundle["non_finite_metric"] = float("nan")
+            quad_bundle = json.loads(
+                (src_dir / "containment_secondary_conformance_report.sigstore.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            def fake_http_get(url: str, _token: str | None = None) -> dict:
+                if "/repos/rafael-arkhe/arkhe/attestations" in url:
+                    return {"attestations": [{"bundle": arkhe_bundle}]}
+                if "/repos/rafael-arkhe/quadratic-agi/attestations" in url:
+                    return {"attestations": [{"bundle": quad_bundle}]}
+                return {"attestations": []}
+
+            fetched, errors = fetcher.fetch_pinned_attestations(
+                src_dir / "release_manifest.json",
+                out_dir,
+                http_get_json=fake_http_get,
+            )
+            self.assertNotIn("rafael-arkhe/arkhe", fetched)
+            self.assertFalse(
+                (out_dir / "proof_release_conformance_report.sigstore.json").exists(),
+                "Bundle com float('nan') não pode ser gravado em disco",
+            )
+            self.assertTrue(
+                any("rafael-arkhe/arkhe" in err for err in errors),
+                errors,
+            )
+            self.assertIn("rafael-arkhe/quadratic-agi", fetched)
+            self.assertTrue(
+                (out_dir / "containment_secondary_conformance_report.sigstore.json").is_file()
+            )
+
     def test_generate_aae_report_emits_six_real_pipeline_invariants_for_arkhe_chain(self) -> None:
         with mock.patch.object(audit_gen, "_run_cmd", return_value=(True, "test result: ok.")):
             report = audit_gen.generate_aae_report("a" * 40, "2026-12-13T16:00:00Z")
