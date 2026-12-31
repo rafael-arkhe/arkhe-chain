@@ -301,3 +301,27 @@ def test_rc_t001_to_rc_t016_functions_exist_and_align_with_canonical_catalog() -
         assert "RC-I13" not in str(exc)
     else:
         raise AssertionError("ledger.clear() deveria lançar NegativeEvidenceTamperError")
+
+
+def test_no_shadowed_module_level_definitions_in_reality_compiler() -> None:
+    """Garante por análise estática de AST ausência de classes ou funções homônimas no escopo de módulo."""
+    package_root = Path(__file__).resolve().parents[1]
+    py_files = sorted(package_root.rglob("*.py"))
+    assert py_files, f"Nenhum módulo Python encontrado em {package_root}"
+
+    collisions: list[str] = []
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        seen: dict[str, list[int]] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                seen.setdefault(node.name, []).append(node.lineno)
+        for name, lines in sorted(seen.items()):
+            if len(lines) > 1:
+                rel_path = py_file.relative_to(package_root).as_posix()
+                collisions.append(f"{rel_path}: {name} definido nas linhas {lines}")
+
+    assert collisions == [], (
+        "Shadowing de classe/função no escopo de módulo detectado em python/reality_compiler/: "
+        + "; ".join(collisions)
+    )
