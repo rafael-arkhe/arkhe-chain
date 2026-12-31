@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import (
+    CANONICAL_EFFECT_TRANSITIONS,
+    EFFECT_LEDGER_SCHEMA_VERSION,
+    EffectLedgerState,
     ExperimentContractError,
     strict_json_loads,
 )
@@ -32,37 +35,6 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
 )
-
-try:
-    from arkhe_runtime.operational_governance import (
-        CANONICAL_EFFECT_TRANSITIONS,
-        EFFECT_LEDGER_SCHEMA_VERSION,
-        EffectLedgerState,
-    )
-except ImportError:  # pragma: no cover - fallback canônico stdlib-only (arkhe.effect-ledger.v1)
-    EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
-
-    class EffectLedgerState(str, Enum):  # type: ignore[no-redef]
-        """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
-
-        PREPARE = "Prepare"
-        EXECUTE = "Execute"
-        COMMIT = "Commit"
-        COMPENSATE = "Compensate"
-        RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
-
-        def is_terminal(self) -> bool:
-            return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
-
-    CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (  # type: ignore[no-redef]
-        (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
-        (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
-        (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
-        (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
-        (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
-        (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
-        (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
-    )
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_operational_seams import (

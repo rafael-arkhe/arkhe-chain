@@ -99,6 +99,12 @@ from arkhe_runtime.eval_receipt import (
     sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
+    CANONICAL_EFFECT_TRANSITIONS as CANONICAL_EFFECT_TRANSITIONS,
+)
+from arkhe_runtime.experiment_contract import (
+    EFFECT_LEDGER_SCHEMA_VERSION as EFFECT_LEDGER_SCHEMA_VERSION,
+)
+from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
     ExperimentContractError,
@@ -107,6 +113,9 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     VerdictRecord,
     strict_json_loads,
+)
+from arkhe_runtime.experiment_contract import (
+    EffectLedgerState as EffectLedgerState,
 )
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes as jcs_canonical_bytes,
@@ -184,7 +193,6 @@ if TYPE_CHECKING:
     )
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
-EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
 
 EFFECT_LEDGER_SCHEMA_DOMAIN = b"ARKHE:EFFECT_LEDGER:SCHEMA:v1\x00"
 EFFECT_LEDGER_TRANSITION_DOMAIN = b"ARKHE:EFFECT_LEDGER:TRANSITION:v1\x00"
@@ -292,36 +300,12 @@ _METRIC_SOURCE_TYPES = (
 )
 
 
-class EffectLedgerState(str, Enum):
-    """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
-
-    PREPARE = "Prepare"
-    EXECUTE = "Execute"
-    COMMIT = "Commit"
-    COMPENSATE = "Compensate"
-    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
-
-    def is_terminal(self) -> bool:
-        """Indica se o estado do Effect Ledger é terminal (`Commit` ou `Compensate`)."""
-        return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
-
-
 CANONICAL_EFFECT_STATES: tuple[EffectLedgerState, ...] = (
     EffectLedgerState.PREPARE,
     EffectLedgerState.EXECUTE,
     EffectLedgerState.COMMIT,
     EffectLedgerState.COMPENSATE,
     EffectLedgerState.RECONCILIATION_REQUIRED,
-)
-
-CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
-    (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
-    (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
-    (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
-    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
-    (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
 )
 
 

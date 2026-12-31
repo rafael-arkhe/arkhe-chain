@@ -486,8 +486,8 @@ _ALLOWED_BASELINE_KINDS: frozenset[str] = frozenset({"kinematic", "random"})
 
 
 @dataclass(frozen=True)
-class DimensionalScopeEnvelope:
-    """Envelope dimensional fail-closed para escopo de modelos físicos (RC-M11 / RC-I15)."""
+class Lab002DimensionalScopeEnvelope:
+    """Envelope dimensional fail-closed para escopo de modelos físicos do RC-LAB-002 (RC-M11 / RC-I15)."""
 
     domain_id: str
     allowed_dimensions: int = 2
@@ -498,7 +498,7 @@ class DimensionalScopeEnvelope:
     def __post_init__(self) -> None:
         if not isinstance(self.domain_id, str) or not self.domain_id.strip():
             raise ScopeBoundaryError(
-                "FAIL_CLOSED: domain_id do DimensionalScopeEnvelope deve ser string não vazia."
+                "FAIL_CLOSED: domain_id do Lab002DimensionalScopeEnvelope deve ser string não vazia."
             )
         if (
             isinstance(self.allowed_dimensions, bool)
@@ -506,7 +506,7 @@ class DimensionalScopeEnvelope:
             or self.allowed_dimensions <= 0
         ):
             raise ScopeBoundaryError(
-                "FAIL_CLOSED: allowed_dimensions deve ser inteiro positivo no DimensionalScopeEnvelope."
+                "FAIL_CLOSED: allowed_dimensions deve ser inteiro positivo no Lab002DimensionalScopeEnvelope."
             )
         if len(self.coordinate_axes) != self.allowed_dimensions or any(
             not isinstance(ax, str) or not ax.strip() for ax in self.coordinate_axes
@@ -563,8 +563,8 @@ class DimensionalScopeEnvelope:
 
 
 @dataclass(frozen=True)
-class HoldoutFailureRateReport:
-    """Relatório auditável de taxa de falha em holdout selado (RC-M11 / RC-I08)."""
+class Lab002HoldoutFailureRateReport:
+    """Relatório auditável de taxa de falha em holdout selado do RC-LAB-002 (RC-M11 / RC-I08)."""
 
     model_id: str
     model_family: str
@@ -583,15 +583,15 @@ class HoldoutFailureRateReport:
     def __post_init__(self) -> None:
         if not isinstance(self.model_id, str) or not self.model_id.strip():
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: model_id deve ser string não vazia em HoldoutFailureRateReport."
+                "FAIL_CLOSED: model_id deve ser string não vazia em Lab002HoldoutFailureRateReport."
             )
         if not isinstance(self.model_family, str) or not self.model_family.strip():
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: model_family deve ser string não vazia em HoldoutFailureRateReport."
+                "FAIL_CLOSED: model_family deve ser string não vazia em Lab002HoldoutFailureRateReport."
             )
         if self.model_role not in _ALLOWED_MODEL_ROLES:
             raise RealityCompilerEvaluationError(
-                f"FAIL_CLOSED: model_role inválido {self.model_role!r} em HoldoutFailureRateReport."
+                f"FAIL_CLOSED: model_role inválido {self.model_role!r} em Lab002HoldoutFailureRateReport."
             )
         if (
             isinstance(self.total_samples, bool)
@@ -599,7 +599,7 @@ class HoldoutFailureRateReport:
             or self.total_samples <= 0
         ):
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: total_samples deve ser inteiro positivo em HoldoutFailureRateReport."
+                "FAIL_CLOSED: total_samples deve ser inteiro positivo em Lab002HoldoutFailureRateReport."
             )
         if (
             isinstance(self.failed_samples, bool)
@@ -619,7 +619,7 @@ class HoldoutFailureRateReport:
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 raise RealityCompilerEvaluationError(
-                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em HoldoutFailureRateReport."
+                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em Lab002HoldoutFailureRateReport."
                 )
         if not (0.0 <= self.failure_rate <= 1.0):
             raise RealityCompilerEvaluationError(
@@ -641,15 +641,15 @@ class HoldoutFailureRateReport:
             )
         if not _is_valid_sha256_hex(self.holdout_commitment_sha256):
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: holdout_commitment_sha256 inválido em HoldoutFailureRateReport."
+                "FAIL_CLOSED: holdout_commitment_sha256 inválido em Lab002HoldoutFailureRateReport."
             )
         if not _is_valid_sha256_hex(self.audit_token_hash):
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: audit_token_hash inválido em HoldoutFailureRateReport."
+                "FAIL_CLOSED: audit_token_hash inválido em Lab002HoldoutFailureRateReport."
             )
         if not isinstance(self.status, EmpiricalValidityStatus):
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: status deve ser EmpiricalValidityStatus em HoldoutFailureRateReport."
+                "FAIL_CLOSED: status deve ser EmpiricalValidityStatus em Lab002HoldoutFailureRateReport."
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -672,8 +672,8 @@ class HoldoutFailureRateReport:
 
 
 @dataclass(frozen=True)
-class BaselineComparisonRecord:
-    """Registro auditável de comparação direta entre modelo candidato e baseline (RC-M11)."""
+class Lab002BaselineComparisonRecord:
+    """Registro auditável de comparação direta entre modelo candidato e baseline do RC-LAB-002 (RC-M11)."""
 
     candidate_model_id: str
     candidate_role: str
@@ -717,11 +717,11 @@ class BaselineComparisonRecord:
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 raise RealityCompilerEvaluationError(
-                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em BaselineComparisonRecord."
+                    f"FAIL_CLOSED: campo '{field_name}' deve ser número finito em Lab002BaselineComparisonRecord."
                 )
         if self.candidate_rmse < 0.0 or self.baseline_rmse < 0.0:
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: valores de RMSE devem ser >= 0 em BaselineComparisonRecord."
+                "FAIL_CLOSED: valores de RMSE devem ser >= 0 em Lab002BaselineComparisonRecord."
             )
         if not (0.0 <= self.candidate_failure_rate <= 1.0) or not (
             0.0 <= self.baseline_failure_rate <= 1.0
@@ -739,7 +739,7 @@ class BaselineComparisonRecord:
             )
         if not _is_valid_sha256_hex(self.holdout_commitment_sha256):
             raise RealityCompilerEvaluationError(
-                "FAIL_CLOSED: holdout_commitment_sha256 inválido em BaselineComparisonRecord."
+                "FAIL_CLOSED: holdout_commitment_sha256 inválido em Lab002BaselineComparisonRecord."
             )
 
     def to_dict(self) -> dict[str, Any]:
