@@ -503,12 +503,12 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         contracts.AtomRecord.from_dict({**valid_atom, "salience": True})
 
     # 3) Semântica fechada em StageLineageEntry.from_dict()
-    stage_input_sha256 = hashlib.sha256(b"corvo-stage-input-v1").hexdigest()
-    stage_output_sha256 = hashlib.sha256(b"corvo-stage-output-v1").hexdigest()
+    valid_input_sha = hashlib.sha256(b"corvo-arkhe:test_integrity:normalize:input").hexdigest()
+    valid_output_sha = hashlib.sha256(b"corvo-arkhe:test_integrity:normalize:output").hexdigest()
     valid_stage = {
         "stage": "normalize",
-        "input_sha256": stage_input_sha256,
-        "output_sha256": stage_output_sha256,
+        "input_sha256": valid_input_sha,
+        "output_sha256": valid_output_sha,
         "parent_stage_sha256": None,
         "row_count": 5,
         "pii_redacted_count": 1,
@@ -526,14 +526,29 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
         contracts.PipelineLineageManifest.from_dict({**valid_manifest, "placeholder_meta": True})
 
+    # 4b) Rejeição fail-closed de digests SHA-256 placeholder triviais em linhagem
+    for placeholder_digest in ("0" * 64, "a" * 64, "f" * 64):
+        assert contracts.is_placeholder_sha256(placeholder_digest) is True
+        for sha_field in ("input_sha256", "output_sha256", "parent_stage_sha256"):
+            forged_stage = {**valid_stage, sha_field: placeholder_digest}
+            with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+                contracts.StageLineageEntry.from_dict(forged_stage)
+            with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+                contracts.PipelineLineageManifest.from_dict(
+                    {
+                        "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
+                        "stages": [forged_stage],
+                    }
+                )
+
     # 5) Determinismo UTF-8 -> NFC -> JCS e rejeição de NaN / colisão pós-NFC
     manifest_nfc = contracts.PipelineLineageManifest(
         schema_version="corvo-arkhe.vers\u00e3o.v1",
         stages=(
             contracts.StageLineageEntry(
                 stage="normaliza\u00e7\u00e3o",
-                input_sha256=stage_input_sha256,
-                output_sha256=stage_output_sha256,
+                input_sha256=valid_input_sha,
+                output_sha256=valid_output_sha,
                 parent_stage_sha256=None,
                 row_count=2,
                 pii_redacted_count=0,
@@ -545,8 +560,8 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         stages=(
             contracts.StageLineageEntry(
                 stage="normalizac\u0327a\u0303o",
-                input_sha256=stage_input_sha256,
-                output_sha256=stage_output_sha256,
+                input_sha256=valid_input_sha,
+                output_sha256=valid_output_sha,
                 parent_stage_sha256=None,
                 row_count=2,
                 pii_redacted_count=0,

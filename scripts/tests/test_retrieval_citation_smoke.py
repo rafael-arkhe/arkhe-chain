@@ -32,6 +32,28 @@ class RetrievalSmokeTests(unittest.TestCase):
             self.assertEqual(report["B_live_retrieval_adapter"], "NOT_INTEGRATED")
             self.assertEqual(run.call_count, 2)
 
+    def test_run_rejects_non_strict_bridge_json_stdout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.md"
+            source.write_bytes(
+                b"# Source\n\nThe local provider uses Ollama.\nIt runs locally.\n\nOther paragraph.\n"
+            )
+            executable = root / "bridge"
+            executable.write_bytes(b"fixture")
+            for idx, (label, stdout_bytes) in enumerate(
+                (
+                    ("nan", b'{"claims": [], "score": NaN}'),
+                    ("ieee754_overflow", b'{"claims": [], "score": 1e309}'),
+                    ("duplicate_keys", b'{"claims": [], "a": 1, "a": 2}'),
+                )
+            ):
+                with self.subTest(case=label):
+                    response = subprocess.CompletedProcess([], 0, stdout_bytes, b"")
+                    with patch.object(smoke.subprocess, "run", return_value=response):
+                        with self.assertRaises(ValueError):
+                            smoke.run(source, executable, root / f"out-{idx}")
+
 
 if __name__ == "__main__":
     unittest.main()

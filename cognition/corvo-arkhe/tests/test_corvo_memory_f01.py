@@ -297,6 +297,9 @@ def test_lineage_rejects_trivial_placeholder_sha256_digests() -> None:
     valid_out = hashlib.sha256(b"corvo-lineage-output-v1").hexdigest()
     valid_next_out = hashlib.sha256(b"corvo-lineage-stage2-output-v1").hexdigest()
 
+    for hex_digit in "0123456789abcdef":
+        assert contracts.is_placeholder_sha256(hex_digit * 64) is True
+
     trivial_placeholders = (
         "0" * 64,
         "a" * 64,
@@ -358,13 +361,22 @@ def test_lineage_rejects_trivial_placeholder_sha256_digests() -> None:
             )
 
     # Digests reais passam sem falso positivo; entradas inválidas ou com newline final são rejeitadas.
-    assert contracts.is_placeholder_sha256(valid_in) is False
-    assert contracts.is_placeholder_sha256(f"sha256:{valid_out}") is False
-    assert contracts.is_placeholder_sha256("not-a-sha256") is False
-    assert contracts.is_placeholder_sha256(None) is False
+    for non_placeholder in (
+        valid_in,
+        valid_out,
+        f"sha256:{valid_out}",
+        "0" * 63,
+        "0" * 65,
+        "g" * 64,
+        "not-a-sha256",
+        None,
+    ):
+        assert contracts.is_placeholder_sha256(non_placeholder) is False
+
     assert contracts._require_sha256(valid_in, "input_sha256") == valid_in
-    with pytest.raises(contracts.SchemaValidationError):
-        contracts._require_sha256(f"{valid_in}\n", "input_sha256")
+    for invalid_format in (f"{valid_in}\n", "A" * 64, "a" * 64 + "\n"):
+        with pytest.raises(contracts.SchemaValidationError):
+            contracts._require_sha256(invalid_format, "input_sha256")
 
     manifest = contracts.PipelineLineageManifest.from_dict(
         {
