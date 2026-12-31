@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "2efc2056b8a0f73ba733b684c74f52f33e68073e2122cf0e3ef919e724152e01"
+    "manifest_content_sha256": "a8450e7aa4a24fbac1925389ace4c4c426ec31f7e7f39e8a9165f83b4ec1c8c6"
   },
   "interfaces": [
     {
@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "32fc9744f3b515b3209c5bd96759aab7dba0738a18efd55c4c3197d0e8860728",
-          "size_bytes": 33852
+          "sha256": "b2c54f776ead4d3a275955a7798e3d32c6ba0a67ff41224c699717d7922b01ca",
+          "size_bytes": 31365
         },
         {
           "id": "arkhe-ask-openapi",

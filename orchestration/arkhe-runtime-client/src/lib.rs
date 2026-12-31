@@ -1,10 +1,10 @@
 //! SDK cliente compartilhado e contratos tipados para o `arkhe-runtime`.
 //!
 //! Centraliza os DTOs canônicos (`ProposedWork`, `WorkIntent`, `TelemetryInput`,
-//! `SignedHostTelemetryBundle`, `SimpleWorkRequest`, `CognitionHandoffRequest`,
+//! `SignedHostTelemetryBundle`, `CognitionHandoffRequest`,
 //! `FederatedWorkRequest`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`),
 //! autenticação delegada HMAC-SHA256 (`RuntimeCredentialProvider`) e o cliente
-//! assíncrono `ArkheRuntimeClient` para `/v1/work`, `/v1/work/simple`,
+//! assíncrono `ArkheRuntimeClient` para `/v1/work`,
 //! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}`,
 //! `/v1/objects/{kind}/{digest}` e `/v1/acal/snapshot`.
 
@@ -1024,30 +1024,6 @@ impl ProposedWork {
     }
 }
 
-/// Contrato canônico aceito por `POST /v1/work/simple` no `arkhe-runtime`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SimpleWorkRequest {
-    pub prompt: String,
-    pub capability: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust_anchor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phi_c: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_effect: Option<String>,
-}
-
 /// Subestrutura observacional de monitoramento ACAL aninhada em `acal_summary.acal_monitoring`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalMonitoringSummary {
@@ -1067,7 +1043,7 @@ pub struct AcalMonitoringSummary {
     pub metacognition_active: Option<bool>,
 }
 
-/// Resumo observacional ACAL retornado em `acal_summary` por `POST /v1/work` e `POST /v1/work/simple`.
+/// Resumo observacional ACAL retornado em `acal_summary` por `POST /v1/work`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1139,36 +1115,6 @@ impl AcalSummary {
                 .and_then(|m| m.metacognition_active)
         })
     }
-}
-
-/// Resposta tipada retornada por `POST /v1/work/simple`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimpleWorkResponse {
-    pub record_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formal_verdict: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_receipt_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_evaluation: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_summary: Option<AcalSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_snapshot: Option<AcalSnapshot>,
 }
 
 /// Envelope canônico aceito por `POST /v1/cognition/handoff` no `arkhe-runtime`.
@@ -1738,34 +1684,6 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(work), actor)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp, self.policy.max_response_bytes).await
-    }
-
-    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple`.
-    pub async fn submit_simple_work(
-        &self,
-        req: &SimpleWorkRequest,
-    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
-        self.submit_simple_work_for_actor(&self.default_actor, req)
-            .await
-    }
-
-    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple` autenticando como `actor`.
-    pub async fn submit_simple_work_for_actor(
-        &self,
-        actor: &str,
-        req: &SimpleWorkRequest,
-    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
-        let url = format!("{}/v1/work/simple", self.base_url);
-        let resp = self
-            .apply_auth(self.http.post(&url).json(req), actor)
             .await?
             .send()
             .await
@@ -2858,52 +2776,55 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
-                post(
-                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| {
-                        let key_simple = key_simple.clone();
-                        let redirect_location_simple = redirect_location_simple.clone();
-                        async move {
-                            if !verify_hdr(&headers, &key_simple, "tui-operator") {
-                                return (
-                                    StatusCode::UNAUTHORIZED,
-                                    [(LOCATION, String::new())],
-                                    serde_json::json!({"error": "unauth"}).to_string(),
-                                );
-                            }
-                            if req.prompt == "__trigger_redirect_302__" {
-                                return (
-                                    StatusCode::FOUND,
-                                    [(LOCATION, redirect_location_simple)],
-                                    String::new(),
-                                );
-                            }
-                            if req.prompt == "__trigger_oversized__" {
-                                let huge = "z".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
-                                return (
-                                    StatusCode::OK,
-                                    [(LOCATION, String::new())],
-                                    serde_json::json!({
-                                        "record_hash": "aa".repeat(32),
-                                        "formal_verdict": "OK",
-                                        "output": huge,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            (
+                "/v1/work",
+                post(move |headers: HeaderMap, Json(req): Json<ProposedWork>| {
+                    let key_simple = key_simple.clone();
+                    let redirect_location_simple = redirect_location_simple.clone();
+                    async move {
+                        if !verify_hdr(&headers, &key_simple, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(LOCATION, String::new())],
+                                serde_json::json!({"error": "unauth"}).to_string(),
+                            );
+                        }
+                        let goal = req
+                            .telemetry
+                            .as_ref()
+                            .and_then(|t| t.external_goal.as_deref())
+                            .unwrap_or_default();
+                        if goal == "__trigger_redirect_302__" {
+                            return (
+                                StatusCode::FOUND,
+                                [(LOCATION, redirect_location_simple)],
+                                String::new(),
+                            );
+                        }
+                        if goal == "__trigger_oversized__" {
+                            let huge = "z".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
+                            return (
                                 StatusCode::OK,
                                 [(LOCATION, String::new())],
                                 serde_json::json!({
                                     "record_hash": "aa".repeat(32),
                                     "formal_verdict": "OK",
-                                    "output": format!("ack:{}", req.prompt),
+                                    "output": huge,
                                 })
                                 .to_string(),
-                            )
+                            );
                         }
-                    },
-                ),
+                        (
+                            StatusCode::OK,
+                            [(LOCATION, String::new())],
+                            serde_json::json!({
+                                "record_hash": "aa".repeat(32),
+                                "formal_verdict": "OK",
+                                "output": format!("ack:{goal}"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
             )
             .route(
                 "/v1/cognition/handoff",
@@ -2962,37 +2883,27 @@ mod tests {
             ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "tui-operator")
                 .unwrap();
 
-        let simple = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "verificar status".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+        let work_resp = client
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "verificar status",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .unwrap();
-        assert_eq!(simple.output.as_deref(), Some("ack:verificar status"));
+        assert_eq!(work_resp.output.as_deref(), Some("ack:simulate"));
 
         // HTTP 302 com credencial delegada HMAC não deve seguir redirect nem vazar Authorization.
         let redirect_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "__trigger_redirect_302__".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "redirect",
+                "__trigger_redirect_302__",
+                None,
+                1_735_689_601,
+            ))
             .await
             .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
         assert!(
@@ -3013,18 +2924,13 @@ mod tests {
 
         // Resposta > 2 MiB deve ser rejeitada antes de alocar ilimitadamente.
         let oversized_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "__trigger_oversized__".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "oversized",
+                "__trigger_oversized__",
+                None,
+                1_735_689_602,
+            ))
             .await
             .expect_err("resposta > 2 MiB deve ser rejeitada");
         assert!(
@@ -3132,8 +3038,8 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
-                post(move |Json(_req): Json<SimpleWorkRequest>| {
+                "/v1/work",
+                post(move |Json(_req): Json<ProposedWork>| {
                     let snap = snap_for_simple.clone();
                     async move {
                         (
@@ -3168,41 +3074,36 @@ mod tests {
 
         let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
 
-        let simple = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "auditar acal".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+        let work_resp = client
+            .submit_work(&ProposedWork::from_prompt(
+                "acal-auditor",
+                "auditar acal",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .unwrap();
-        assert!(simple.acal_evaluation.is_some());
+        assert!(work_resp.acal_evaluation.is_some());
         assert_eq!(
-            simple
+            work_resp
                 .acal_summary
                 .as_ref()
                 .and_then(AcalSummary::resolved_tau_label),
             Some("DERIVADO")
         );
-        let simple_snap = simple
+        let work_snap = work_resp
             .acal_snapshot
             .expect("acal_snapshot deve ser preservado");
-        assert_eq!(simple_snap.resolved_tau_label(), Some("DERIVADO"));
-        assert!(simple_snap.is_degraded());
-        assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
+        assert_eq!(work_snap.resolved_tau_label(), Some("DERIVADO"));
+        assert!(work_snap.is_degraded());
+        assert_eq!(work_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
         assert_eq!(fetched.resolved_tau_label(), Some("DERIVADO"));
         assert!(fetched.is_degraded());
         assert_eq!(fetched.degraded_modules(), vec!["metacognition"]);
-        assert_eq!(fetched, simple_snap);
+        assert_eq!(fetched, work_snap);
 
         server.abort();
     }
@@ -3235,22 +3136,6 @@ mod tests {
             }
         });
 
-        let simple: SimpleWorkResponse = serde_json::from_value(payload.clone()).unwrap();
-        assert_eq!(
-            simple
-                .acal_summary
-                .as_ref()
-                .and_then(AcalSummary::resolved_tau_label),
-            Some("HIPÓTESE")
-        );
-        assert_eq!(
-            simple
-                .acal_snapshot
-                .as_ref()
-                .map(|s| s.metacognition_active),
-            Some(false)
-        );
-
         let work: WorkExecutionResponse = serde_json::from_value(payload).unwrap();
         assert_eq!(
             work.acal_summary
@@ -3263,7 +3148,7 @@ mod tests {
             Some(false)
         );
 
-        let minimal: SimpleWorkResponse =
+        let minimal: WorkExecutionResponse =
             serde_json::from_value(serde_json::json!({ "record_hash": "cc".repeat(32) })).unwrap();
         assert!(minimal.acal_summary.is_none());
         assert!(minimal.acal_snapshot.is_none());
@@ -3413,7 +3298,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
+                "/v1/work",
                 post(|| async {
                     (
                         StatusCode::FOUND,
@@ -3464,18 +3349,13 @@ mod tests {
                 .unwrap();
 
         let err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "não seguir 302".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "não seguir 302",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .expect_err("redirecionamento 302 com Authorization deve ser bloqueado");
         assert!(
@@ -3519,7 +3399,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
+                "/v1/work",
                 post(move || {
                     let body = oversized_json.clone();
                     async move { (StatusCode::OK, Json(body)) }
@@ -3558,18 +3438,13 @@ mod tests {
             ArkheRuntimeClient::with_policy(format!("http://{addr}"), None, tight_policy).unwrap();
 
         let simple_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "payload grande".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "payload grande",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .expect_err("resposta JSON acima do teto deve falhar fechado");
         assert!(

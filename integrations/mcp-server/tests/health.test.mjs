@@ -124,7 +124,19 @@ test("test_mcp_rejects_unmediated_call", async () => {
   const runtimeMock = http.createServer(async (req, res) => {
     upstreamCalls++;
     assert.equal(req.method, "POST");
-    assert.equal(req.url, "/v1/work/simple");
+    assert.equal(req.url, "/v1/work");
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const submitted = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.equal(submitted.intent?.requested_by, "tenant-prod");
+    assert.equal(submitted.intent?.intent_type, "Publish");
+    assert.equal(submitted.intent?.target?.length, 32);
+    assert.equal(submitted.intent?.parameters_digest?.length, 32);
+    assert.equal(submitted.intent?.request_identity?.length, 32);
+    assert.deepEqual(submitted.intent?.context_refs, []);
+    assert.equal(typeof submitted.intent?.claimed_created_at, "number");
     const claims = verifyDelegatedHmacToken(req.headers.authorization, delegationKey);
     assert.equal(claims.aud, "arkhe-runtime");
     assert.equal(claims.scope, "work:submit");
@@ -484,7 +496,7 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
   const runtimeMock = http.createServer((req, res) => {
     upstreamCalls++;
     assert.equal(req.method, "POST");
-    assert.equal(req.url, "/v1/work/simple");
+    assert.equal(req.url, "/v1/work");
 
     if (upstreamMode === "contradictory") {
       res.writeHead(200, { "content-type": "application/json" });
@@ -775,7 +787,7 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
   const runtimeMock = http.createServer(async (req, res) => {
     upstreamCalls++;
     assert.equal(req.method, "POST");
-    assert.equal(req.url, "/v1/work/simple");
+    assert.equal(req.url, "/v1/work");
     verifyDelegatedHmacToken(req.headers.authorization, delegationKey);
     res.writeHead(nextRuntimeResponse.status, { "content-type": "application/json" });
     res.end(nextRuntimeResponse.rawBody);
