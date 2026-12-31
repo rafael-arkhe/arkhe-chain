@@ -13,7 +13,11 @@ Valida que:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -796,3 +800,104 @@ def test_strict_json_loads_canonical_export_and_boundaries_reject_shadowing_and_
         with pytest.raises(UsfError) as exc_nan_reg:
             load_usf_schema_registry(reg_nan_dir)
         assert exc_nan_reg.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
+
+
+def test_usf_i02_uniform_sha256_placeholder_guard_cross_repo_parity() -> None:
+    """Regressão cross-repo USF-I02: rejeição uniforme de sha256:0000..., aaaa..., ffff..."""
+    repo_root = Path(__file__).resolve().parents[3]
+    uniform_placeholders = tuple(f"sha256:{digit * 64}" for digit in ("0", "a", "f"))
+    valid_digest = "sha256:" + hashlib.sha256(b"usf-i02-cross-repo-parity-valid").hexdigest()
+
+    # 1. arkhe-intra (`apps/arkhe-intra/lib/sha256-digest-guard.mjs`) — sempre presente no SSOT
+    intra_guard = repo_root / "apps" / "arkhe-intra" / "lib" / "sha256-digest-guard.mjs"
+    assert intra_guard.is_file(), f"Guarda USF-I02 ausente em arkhe-intra: {intra_guard}"
+    intra_src = intra_guard.read_text(encoding="utf-8")
+    assert "PLACEHOLDER_SHA256_DIGEST_RE" in intra_src
+    assert "export function isPlaceholderSha256Digest" in intra_src
+    assert "export function isValidCanonicalSha256Digest" in intra_src
+    assert "export function isValidRawSha256Hex" in intra_src
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        node_script = (
+            "import assert from 'node:assert/strict';\n"
+            f"import {{ isPlaceholderSha256Digest, isValidCanonicalSha256Digest, isValidRawSha256Hex }} from {json.dumps(intra_guard.as_uri())};\n"
+            f"const placeholders = {json.dumps(list(uniform_placeholders))};\n"
+            f"const valid = {json.dumps(valid_digest)};\n"
+            "for (const p of placeholders) {\n"
+            "  assert.equal(isPlaceholderSha256Digest(p), true, `esperado placeholder: ${p}`);\n"
+            "  assert.equal(isValidCanonicalSha256Digest(p), false, `deve rejeitar canônico: ${p}`);\n"
+            "  assert.equal(isValidRawSha256Hex(p.slice(7)), false, `deve rejeitar hex bruto: ${p}`);\n"
+            "}\n"
+            "assert.equal(isPlaceholderSha256Digest(valid), false);\n"
+            "assert.equal(isValidCanonicalSha256Digest(valid), true);\n"
+            "assert.equal(isValidRawSha256Hex(valid.slice(7)), true);\n"
+        )
+        proc_node = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_node.returncode == 0, (
+            f"arkhe-intra sha256-digest-guard.mjs falhou paridade USF-I02: {proc_node.stderr}"
+        )
+
+    # 2. quadratic-agi (`packages/agi-core/src/agi_core/usf_p7_studio.py`) — quando checkout irmão existe
+    qagi_src_dir = repo_root.parent / "quadratic-agi" / "packages" / "agi-core" / "src"
+    qagi_studio = qagi_src_dir / "agi_core" / "usf_p7_studio.py"
+    if qagi_studio.is_file():
+        py_script = (
+            "from agi_core.usf_p7_studio import (\n"
+            "    USF_P7_BUNDLE_SCHEMA_VERSION,\n"
+            "    UsfBundleDigestContract,\n"
+            "    UsfBundleIntegrityError,\n"
+            "    UsfP7ContractError,\n"
+            "    _is_trivial_placeholder_sha256_hex,\n"
+            "    _is_valid_sha256_prefixed_digest,\n"
+            "    _normalize_sha256_hex,\n"
+            ")\n"
+            f"placeholders = {json.dumps(list(uniform_placeholders))}\n"
+            f"valid = {json.dumps(valid_digest)}\n"
+            "for p in placeholders:\n"
+            "    assert _is_trivial_placeholder_sha256_hex(p) is True, p\n"
+            "    assert _is_valid_sha256_prefixed_digest(p) is False, p\n"
+            "    try:\n"
+            "        _normalize_sha256_hex(p, field_name='digest', rule_id='USF-I02')\n"
+            "        raise AssertionError(f'_normalize_sha256_hex aceitou {p}')\n"
+            "    except UsfP7ContractError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        UsfBundleDigestContract(schema_version=USF_P7_BUNDLE_SCHEMA_VERSION, bundle_sha256=p)\n"
+            "        raise AssertionError(f'UsfBundleDigestContract aceitou {p}')\n"
+            "    except UsfBundleIntegrityError:\n"
+            "        pass\n"
+            "assert _is_trivial_placeholder_sha256_hex(valid) is False\n"
+            "assert _is_valid_sha256_prefixed_digest(valid) is True\n"
+            "assert _normalize_sha256_hex(valid, field_name='digest', rule_id='USF-I02') == valid[7:]\n"
+            "UsfBundleDigestContract(schema_version=USF_P7_BUNDLE_SCHEMA_VERSION, bundle_sha256=valid)\n"
+        )
+        proc_qagi = subprocess.run(
+            [sys.executable, "-c", py_script],
+            env={"PYTHONPATH": str(qagi_src_dir)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_qagi.returncode == 0, (
+            f"quadratic-agi usf_p7_studio.py falhou paridade USF-I02: {proc_qagi.stderr}"
+        )
+
+    # 3. arkhe-os (`crates/arkhe-usf/src/contracts.rs`) — quando checkout irmão existe
+    arkhe_os_contracts = (
+        repo_root.parent / "arkhe-os" / "crates" / "arkhe-usf" / "src" / "contracts.rs"
+    )
+    if arkhe_os_contracts.is_file():
+        rust_src = arkhe_os_contracts.read_text(encoding="utf-8")
+        assert "enum Sha256DigestValidationError" in rust_src
+        assert "TrivialPlaceholder" in rust_src
+        assert "USF-I02" in rust_src
+        assert "pub fn validate_sha256_digest" in rust_src
+        assert "bytes.iter().all(|&b| b == first)" in rust_src
+        assert "pub fn is_placeholder_sha256_digest" in rust_src
+        assert "pub fn is_valid_sha256_digest" in rust_src
