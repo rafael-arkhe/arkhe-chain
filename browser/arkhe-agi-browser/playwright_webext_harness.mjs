@@ -945,8 +945,14 @@ export function validateExtensionEvidence(
 /**
  * Valida fail-closed o contrato de saída de `AB-AC16` (canonicalização TLV-27
  * `ABSC-CAPABILITY-C14N-1` + assinatura/verificação WebCrypto + rejeição de replay no browser).
+ *
+ * Lança `HarnessEvidenceError` com `HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM`
+ * quando `ed25519_supported === true` e `webcrypto_algorithm !== "Ed25519"` (downgrade ou
+ * algoritmo WebCrypto não suportado). Quando `ed25519_supported === false` com algoritmo
+ * alternativo explícito (≠ `"Ed25519"`), aceita estruturalmente sem promover `AB-AC16`.
  * @param {object} evidence
  * @returns {Readonly<{ valid: true, preimage_sha256: string, ed25519_supported: boolean }>}
+ * @throws {HarnessEvidenceError} `UNSUPPORTED_WEBCRYPTO_ALGORITHM` ou `UNVERIFIED_ACCEPTANCE_CRITERIA`
  */
 export function validateAbAc16Evidence(evidence) {
   if (!isPlainObject(evidence)) {
