@@ -3218,3 +3218,86 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
     proc_unknown = _run_presto_cli(cli_presto_unknown_key_path, "unknown_key")
     assert proc_unknown.returncode == 1
     assert "FAIL_CLOSED:" in proc_unknown.stderr
+
+
+def _load_record_mlops_eval_module() -> Any:
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    spec = importlib.util.spec_from_file_location("record_mlops_eval_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_record_mlops_eval_strict_json_loads_rejects_f01_violations(tmp_path: Path) -> None:
+    """`_read_json_object` usa `f01_jcs_core.strict_json_loads` e rejeita duplicatas, NFC, NaN/overflow e surrogates."""
+    mod = _load_record_mlops_eval_module()
+    bad_payloads = (
+        '{"max_latency_p99_ms": 95.0, "max_latency_p99_ms": 100.0}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"max_latency_p99_ms": NaN}',
+        '{"max_latency_p99_ms": Infinity}',
+        '{"max_latency_p99_ms": 1e309}',
+        '{"label": "\\ud800"}',
+    )
+    for idx, raw_payload in enumerate(bad_payloads):
+        bad_file = tmp_path / f"bad_envelope_{idx}.json"
+        bad_file.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            mod._read_json_object(bad_file, label="envelope")
+        assert exc_info.value.reason == "invalid_envelope_json"
+
+
+def test_record_mlops_eval_null_calibration_scores_raise_mlops_error_even_under_optimize(
+    tmp_path: Path,
+) -> None:
+    """Substitui `assert` por `MlopsTrackingError` para `calibration_nonconformity_scores`/`eval_nonconformity_scores` nulos."""
+    import subprocess
+
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == [], (
+        f"scripts/record_mlops_eval.py não pode conter assert (strippable com -O): "
+        f"linhas {[n.lineno for n in assert_nodes]}"
+    )
+
+    mod = _load_record_mlops_eval_module()
+    envelope = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)
+    for field in ("calibration_nonconformity_scores", "eval_nonconformity_scores"):
+        evidence_path = tmp_path / f"null_{field}.json"
+        payload = {
+            "confidences": [0.9, 0.8, 0.7, 0.6, 0.5],
+            "outcomes": [1, 1, 1, 0, 0],
+            "calibration_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+            "eval_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+        }
+        payload[field] = None
+        evidence_path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(MlopsTrackingError):
+            mod._load_and_audit_calibration_evidence(evidence_path, envelope=envelope)
+
+    # Verifica que sob `python -O` (PYTHONOPTIMIZE=1) o comportamento fail-closed é idêntico.
+    null_cal_path = tmp_path / "null_calibration_nonconformity_scores.json"
+    probe = (
+        "import importlib.util, pathlib, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'cognition' / 'arkhe-runtime')!r})\n"
+        "from arkhe_runtime.mlops_tracking import DriftEnvelope, MlopsTrackingError\n"
+        f"spec = importlib.util.spec_from_file_location('rme', {str(script_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)\n"
+        "try:\n"
+        f"    mod._load_and_audit_calibration_evidence(pathlib.Path({str(null_cal_path)!r}), envelope=env)\n"
+        "except MlopsTrackingError:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Falha sob -O: stdout={proc.stdout!r} stderr={proc.stderr!r}"
