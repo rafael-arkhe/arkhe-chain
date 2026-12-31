@@ -204,7 +204,9 @@ impl StripeTransport for StripeHttps {
         }
         // Raw body may contain client_secret: never log or persist it.
         let bytes = read_stripe_body_bounded(response, MAX_STRIPE_RESPONSE_BYTES).await?;
-        let body = serde_json::from_slice(&bytes)?;
+        let body = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes).map_err(|_| {
+            StripeError::Protocol("duplicate or malformed JSON keys in Stripe response")
+        })?;
         Ok(StripeResponse {
             status,
             request_id,
@@ -635,5 +637,125 @@ mod tests {
                 "StripeHttps::call ({req_line}) deve propagar tracestate W3C"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stripe_https_ignores_env_proxy_and_rejects_duplicate_json_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl ProxyEnvGuard {
+            fn set(proxy_url: &str) -> Self {
+                let keys = [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ];
+                let saved = keys
+                    .iter()
+                    .map(|&k| (k, std::env::var(k).ok()))
+                    .collect::<Vec<_>>();
+                for &k in &keys {
+                    std::env::set_var(k, proxy_url);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind honeypot proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let _proxy_env = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock Stripe server");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                r#"{"id":"pi_test_proxy_ok","object":"payment_intent","livemode":false,"status":"succeeded"}"#,
+                r#"{"id":"pi_test_dup_123","object":"payment_intent","livemode":true,"livemode":false,"status":"succeeded"}"#,
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut stream).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client =
+            StripeHttps::with_base_url("sk_test_1234567890abcdef", format!("http://{addr}"))
+                .expect("construir StripeHttps com base_url de teste");
+
+        let ok_resp = client
+            .call(StripeCall::Retrieve {
+                id: "pi_test_proxy_ok".into(),
+            })
+            .await
+            .expect("StripeHttps deve ignorar HTTP_PROXY/HTTPS_PROXY e alcançar servidor direto");
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição Stripe deve ser desviada para proxy de ambiente"
+        );
+
+        let dup_resp = client
+            .call(StripeCall::Retrieve {
+                id: "pi_test_dup_123".into(),
+            })
+            .await;
+        assert!(
+            matches!(
+                dup_resp,
+                Err(StripeError::Protocol(
+                    "duplicate or malformed JSON keys in Stripe response"
+                ))
+            ),
+            "resposta JSON com chave duplicada livemode deve falhar com StripeError::Protocol; obtido: {:?}",
+            dup_resp.err()
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "honeypot proxy não pode receber nenhuma requisição"
+        );
+
+        server.await.unwrap();
+        proxy_task.abort();
     }
 }
