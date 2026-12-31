@@ -503,13 +503,8 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
     return violations
 
 
-def _validate_bundle_arm_coupling(bundle_payload: Any) -> list[str]:
-    """Valida acoplamento fail-closed da chave ARM entre FC (`modes.arm`) e rádio (`arm_switch`)."""
-    if not isinstance(bundle_payload, dict):
-        return []
-
-    fc_payload = bundle_payload.get("flight_controller")
-    radio_payload = bundle_payload.get("radio")
+def _validate_bundle_arm_coupling(fc_payload: Any, radio_payload: Any) -> list[str]:
+    """Valida o acoplamento fail-closed entre `flight_controller.modes.arm` e `radio.arm_switch`."""
     if not isinstance(fc_payload, dict) or not isinstance(radio_payload, dict):
         return []
 
@@ -536,17 +531,17 @@ def _validate_bundle_arm_coupling(bundle_payload: Any) -> list[str]:
     armed_us = arm_switch.get("armed_us")
 
     if _is_strict_int(range_start) and _is_strict_int(range_end) and range_start < range_end:
+        if _is_strict_int(disarmed_us) and range_start <= disarmed_us <= range_end:
+            violations.append(
+                "bundle.arm_coupling: radio.arm_switch.disarmed_us "
+                f"({disarmed_us} us) cai dentro da faixa ativa de ARM do FC "
+                f"[{range_start}, {range_end}] (always-armed ou chave invertida proibida)"
+            )
         if _is_strict_int(armed_us) and not (range_start <= armed_us <= range_end):
             violations.append(
                 "bundle.arm_coupling: radio.arm_switch.armed_us "
-                f"({armed_us}) fora da faixa ativa de ARM no FC "
-                f"[{range_start}, {range_end}]"
-            )
-        if _is_strict_int(disarmed_us) and (range_start <= disarmed_us <= range_end):
-            violations.append(
-                "bundle.arm_coupling: radio.arm_switch.disarmed_us "
-                f"({disarmed_us}) cai dentro da faixa ativa de ARM no FC "
-                f"[{range_start}, {range_end}] (risco de acionamento desarmado)"
+                f"({armed_us} us) fora da faixa ativa de ARM do FC "
+                f"[{range_start}, {range_end}] (posição armada inalcançável)"
             )
 
     return violations
@@ -582,7 +577,12 @@ def validate_profile(
                 prefix="flight_controller.",
             )
         )
-        formatted.extend(_validate_bundle_arm_coupling(payload))
+        formatted.extend(
+            _validate_bundle_arm_coupling(
+                payload.get("flight_controller"),
+                payload.get("radio"),
+            )
+        )
 
     return formatted
 

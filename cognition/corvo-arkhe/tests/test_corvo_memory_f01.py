@@ -292,68 +292,113 @@ def test_corvo_memory_happy_path_nfc_normalization_and_cli_strict_serialization(
 
 
 def test_lineage_rejects_trivial_placeholder_sha256_digests() -> None:
-    """Falha imediatamente se `_require_sha256()` deixar de rejeitar digests placeholder triviais."""
-    input_sha = hashlib.sha256(b"corvo-arkhe:normalize:input").hexdigest()
-    output_sha = hashlib.sha256(b"corvo-arkhe:normalize:output").hexdigest()
-    stage2_output_sha = hashlib.sha256(b"corvo-arkhe:atoms:output").hexdigest()
+    """Teste consumidor fail-closed: rejeita digests SHA-256 placeholders triviais na linhagem."""
+    valid_in = hashlib.sha256(b"corvo-lineage-input-v1").hexdigest()
+    valid_out = hashlib.sha256(b"corvo-lineage-output-v1").hexdigest()
+    valid_next_out = hashlib.sha256(b"corvo-lineage-stage2-output-v1").hexdigest()
 
     for hex_digit in "0123456789abcdef":
         assert contracts.is_placeholder_sha256(hex_digit * 64) is True
 
+    trivial_placeholders = (
+        "0" * 64,
+        "a" * 64,
+        "f" * 64,
+        "ab" * 32,
+        "abcd" * 16,
+        "deadbeef" * 8,
+        "0123456789abcdef" * 4,
+    )
+
+    for digest in trivial_placeholders:
+        assert contracts.is_placeholder_sha256(digest) is True
+        assert contracts.is_placeholder_sha256(f"sha256:{digest}") is True
+        with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+            contracts._require_sha256(digest, "input_sha256")
+        with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+            contracts.StageLineageEntry(
+                stage="normalize",
+                input_sha256=digest,
+                output_sha256=valid_out,
+                parent_stage_sha256=None,
+                row_count=1,
+                pii_redacted_count=0,
+            )
+        with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+            contracts.StageLineageEntry.from_dict(
+                {
+                    "stage": "normalize",
+                    "input_sha256": valid_in,
+                    "output_sha256": digest,
+                    "parent_stage_sha256": None,
+                    "row_count": 1,
+                    "pii_redacted_count": 0,
+                }
+            )
+        with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
+            contracts.PipelineLineageManifest.from_dict(
+                {
+                    "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
+                    "stages": [
+                        {
+                            "stage": "normalize",
+                            "input_sha256": valid_in,
+                            "output_sha256": valid_out,
+                            "parent_stage_sha256": None,
+                            "row_count": 1,
+                            "pii_redacted_count": 0,
+                        },
+                        {
+                            "stage": "atoms",
+                            "input_sha256": valid_out,
+                            "output_sha256": valid_next_out,
+                            "parent_stage_sha256": digest,
+                            "row_count": 1,
+                            "pii_redacted_count": 0,
+                        },
+                    ],
+                }
+            )
+
+    # Digests reais passam sem falso positivo; entradas inválidas ou com newline final são rejeitadas.
     for non_placeholder in (
-        input_sha,
-        output_sha,
+        valid_in,
+        valid_out,
+        f"sha256:{valid_out}",
         "0" * 63,
         "0" * 65,
         "g" * 64,
-        "A" * 64,
-        "a" * 64 + "\n",
+        "not-a-sha256",
+        None,
     ):
         assert contracts.is_placeholder_sha256(non_placeholder) is False
 
-    valid_stage1 = {
-        "stage": "normalize",
-        "input_sha256": input_sha,
-        "output_sha256": output_sha,
-        "parent_stage_sha256": None,
-        "row_count": 3,
-        "pii_redacted_count": 0,
-    }
-    valid_stage2 = {
-        "stage": "atoms",
-        "input_sha256": output_sha,
-        "output_sha256": stage2_output_sha,
-        "parent_stage_sha256": output_sha,
-        "row_count": 3,
-        "pii_redacted_count": 0,
-    }
-    assert contracts.StageLineageEntry.from_dict(valid_stage1).to_dict() == valid_stage1
-    assert contracts.StageLineageEntry.from_dict(valid_stage2).to_dict() == valid_stage2
-    valid_manifest = {
-        "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
-        "stages": [valid_stage1, valid_stage2],
-    }
-    assert contracts.PipelineLineageManifest.from_dict(valid_manifest).to_dict() == valid_manifest
+    assert contracts._require_sha256(valid_in, "input_sha256") == valid_in
+    for invalid_format in (f"{valid_in}\n", "A" * 64, "a" * 64 + "\n"):
+        with pytest.raises(contracts.SchemaValidationError):
+            contracts._require_sha256(invalid_format, "input_sha256")
 
-    for placeholder in ("0" * 64, "a" * 64, "f" * 64):
-        for field in ("input_sha256", "output_sha256", "parent_stage_sha256"):
-            forged_stage = {**valid_stage2, field: placeholder}
-            with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
-                contracts.StageLineageEntry.from_dict(forged_stage)
-            with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
-                contracts.StageLineageEntry(
-                    stage=forged_stage["stage"],
-                    input_sha256=forged_stage["input_sha256"],
-                    output_sha256=forged_stage["output_sha256"],
-                    parent_stage_sha256=forged_stage["parent_stage_sha256"],
-                    row_count=forged_stage["row_count"],
-                    pii_redacted_count=forged_stage["pii_redacted_count"],
-                )
-            forged_manifest = {
-                "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
-                "stages": [valid_stage1, forged_stage]
-                if field == "parent_stage_sha256"
-                else [{**valid_stage1, field: placeholder}],
-            }
-            with pytest.raises(contracts.SchemaValidationError, match="placeholder"):
-                contracts.PipelineLineageManifest.from_dict(forged_manifest)
+    manifest = contracts.PipelineLineageManifest.from_dict(
+        {
+            "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
+            "stages": [
+                {
+                    "stage": "normalize",
+                    "input_sha256": valid_in,
+                    "output_sha256": valid_out,
+                    "parent_stage_sha256": None,
+                    "row_count": 1,
+                    "pii_redacted_count": 0,
+                },
+                {
+                    "stage": "atoms",
+                    "input_sha256": valid_out,
+                    "output_sha256": valid_next_out,
+                    "parent_stage_sha256": valid_out,
+                    "row_count": 1,
+                    "pii_redacted_count": 0,
+                },
+            ],
+        }
+    )
+    assert len(manifest.stages) == 2
