@@ -176,6 +176,10 @@ fn main() {
     #[cfg(not(feature = "sim-test-only"))]
     let simulate = false;
 
+    let mut ipc_limits = DaemonConfig::default_ipc_limits();
+    ipc_limits.max_concurrent_clients = max_ipc_clients;
+    ipc_limits.idle_read_timeout = Duration::from_millis(ipc_client_idle_timeout_ms);
+
     let config = DaemonConfig {
         socket_path,
         expected_peer_uid,
@@ -187,14 +191,13 @@ fn main() {
             .max(arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS),
         cycle_period_us: cli.cycle_period_us,
         pdu_timeout_us: cli.pdu_timeout_us,
-        max_ipc_clients,
-        ipc_client_idle_timeout_ms,
         simulate,
         upper_primary_interface,
         upper_secondary_interface,
         lower_primary_interface,
         lower_secondary_interface,
         realtime: !cli.no_realtime && !simulate,
+        ipc_limits,
     };
 
     let handle = match EtherCatDaemonHandle::spawn(config) {

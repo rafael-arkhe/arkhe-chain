@@ -1551,129 +1551,105 @@ fn concurrent_daemon_step_budget_and_heartbeat_never_leaks_slots() {
 #[cfg(feature = "sim-test-only")]
 #[test]
 fn ipc_daemon_enforces_max_concurrent_clients_and_reaps_idle_connections_fail_closed() {
+    use arkhe_ethercat_bus::UdsServerLimits;
+
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("ipc_cap_idle_timeout.sock");
     let signing_key = SigningKey::from_bytes(&[96u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
-    // 1. Validação fail-closed: max_ipc_clients == 0 e ipc_client_idle_timeout_ms == 0 são rejeitados
-    let mut zero_clients_cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    zero_clients_cfg.max_ipc_clients = 0;
-    assert!(
-        matches!(
-            EtherCatDaemonHandle::spawn(zero_clients_cfg),
-            Err(DaemonError::InvalidIpcConfig(_))
-        ),
-        "max_ipc_clients = 0 deve falhar fechado com DaemonError::InvalidIpcConfig"
-    );
+    // 1. Limites inválidos devem falhar fechado em EtherCatDaemonHandle::spawn.
+    for invalid_limits in [
+        UdsServerLimits {
+            max_concurrent_clients: 0,
+            ..DaemonConfig::default_ipc_limits()
+        },
+        UdsServerLimits {
+            idle_read_timeout: Duration::ZERO,
+            ..DaemonConfig::default_ipc_limits()
+        },
+        UdsServerLimits {
+            max_line_bytes: 0,
+            ..DaemonConfig::default_ipc_limits()
+        },
+    ] {
+        let mut bad_cfg =
+            DaemonConfig::simulation(dir.path().join("invalid_limits.sock"), verifying_key);
+        bad_cfg.ipc_limits = invalid_limits;
+        match EtherCatDaemonHandle::spawn(bad_cfg) {
+            Ok(handle) => {
+                handle.shutdown();
+                panic!("spawn deve rejeitar fail-closed limites IPC inválidos: {invalid_limits:?}");
+            }
+            Err(DaemonError::InvalidIpcLimits(_)) => {}
+            Err(other) => {
+                panic!("esperado DaemonError::InvalidIpcLimits, obtido {other:?}");
+            }
+        }
+    }
 
-    let mut zero_idle_cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    zero_idle_cfg.ipc_client_idle_timeout_ms = 0;
-    assert!(
-        matches!(
-            EtherCatDaemonHandle::spawn(zero_idle_cfg),
-            Err(DaemonError::InvalidIpcConfig(_))
-        ),
-        "ipc_client_idle_timeout_ms = 0 deve falhar fechado com DaemonError::InvalidIpcConfig"
-    );
-
-    // 2. Sobe daemon com teto explícito de 2 clientes simultâneos e timeout de ociosidade de 250 ms
+    // 2. Configura daemon com teto de 2 clientes simultâneos e idle_read_timeout curto (250 ms).
+    let sock = dir.path().join("ipc_uds_limits.sock");
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    cfg.cycle_period_us = 1_000;
-    cfg.max_ipc_clients = 2;
-    cfg.ipc_client_idle_timeout_ms = 250;
-    let daemon = EtherCatDaemonHandle::spawn(cfg).expect("daemon com teto IPC deve iniciar");
+    cfg.ipc_limits = UdsServerLimits {
+        max_concurrent_clients: 2,
+        idle_read_timeout: Duration::from_millis(250),
+        max_line_bytes: MAX_IPC_FRAME_BYTES,
+    };
+    let daemon =
+        EtherCatDaemonHandle::spawn(cfg).expect("daemon com ipc_limits válidos deve iniciar");
 
-    // Abre 2 conexões silenciosas que ocupam integralmente o teto de clientes ativos
-    let _silent_1 = UnixStream::connect(&sock).unwrap();
-    let _silent_2 = UnixStream::connect(&sock).unwrap();
-    thread::sleep(Duration::from_millis(50));
+    // Abre 2 conexões ociosas (sem enviar '\n'), ocupando os 2 permits do semáforo.
+    let _idle1 = UnixStream::connect(&sock).unwrap();
+    let _idle2 = UnixStream::connect(&sock).unwrap();
+    thread::sleep(Duration::from_millis(40));
 
-    // 3. A 3ª conexão deve ser rejeitada fail-closed (`too_many_clients` ou fechamento imediato) sem travar
-    let mut third = UnixStream::connect(&sock).unwrap();
-    third
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    third
-        .set_write_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-
-    let req_bytes = format!(
-        "{}\n",
-        serde_json::to_string(&IpcRequest::GetSnapshot).unwrap()
-    );
-    let _ = third.write_all(req_bytes.as_bytes());
-    let _ = third.flush();
-
-    let mut third_reader = BufReader::new(third);
-    let mut third_line = String::new();
-    match third_reader.read_line(&mut third_line) {
-        Ok(0) => {
-            // Fechamento imediato pelo servidor ao saturar o teto é aceito como fail-closed.
-        }
-        Ok(_) => {
-            let resp: IpcResponse =
-                serde_json::from_str(&third_line).expect("resposta JSON válida do daemon");
-            match resp {
-                IpcResponse::Error { code, .. } => {
-                    assert_eq!(
-                        code, "too_many_clients",
-                        "3ª conexão acima do teto deve retornar too_many_clients"
-                    );
-                }
-                other => panic!(
-                    "3ª conexão acima de max_ipc_clients=2 deve falhar fechado com too_many_clients, obtido {other:?}"
-                ),
-            }
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            // Conexão encerrada imediatamente pelo servidor sem travar.
-        }
-        Err(err) => {
-            panic!("3ª conexão não deveria travar ou expirar leitura; erro inesperado: {err}");
-        }
-    }
-
-    // 4. Mantendo as 2 conexões silenciosas abertas no cliente, aguarda expiração do timeout de
-    //    ociosidade (250 ms) e confirma que o daemon libera as vagas e volta a responder GetSnapshot.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut recovered = false;
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-        let Ok(mut probe) = UnixStream::connect(&sock) else {
-            continue;
-        };
-        probe
-            .set_read_timeout(Some(Duration::from_millis(500)))
+    // 3. A 3ª conexão simultânea excede max_concurrent_clients = 2 e deve ser rejeitada fail-closed.
+    {
+        let mut excess = UnixStream::connect(&sock).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_millis(150)))
             .unwrap();
-        probe
-            .set_write_timeout(Some(Duration::from_millis(500)))
+        excess
+            .set_write_timeout(Some(Duration::from_millis(150)))
             .unwrap();
-        if probe.write_all(req_bytes.as_bytes()).is_err() || probe.flush().is_err() {
-            continue;
-        }
-        let mut reader = BufReader::new(probe);
+        let _ = excess.write_all(b"{\"op\":\"get_snapshot\"}\n");
+        let _ = excess.flush();
+
+        let mut reader = BufReader::new(excess);
         let mut line = String::new();
-        if let Ok(n) = reader.read_line(&mut line) {
-            if n > 0 {
-                if let Ok(IpcResponse::Telemetry { telemetry }) = serde_json::from_str(&line) {
-                    assert_eq!(telemetry.joints.len(), DOF_COUNT);
-                    recovered = true;
-                    break;
-                }
-            }
-        }
+        let rejected = match reader.read_line(&mut line) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+        };
+        assert!(
+            rejected,
+            "3ª conexão simultânea com max_concurrent_clients=2 deve ser rejeitada fail-closed (line={line:?})"
+        );
     }
 
-    assert!(
-        recovered,
-        "após expiração do timeout de ociosidade (250 ms), novas conexões devem voltar a responder IpcResponse::Telemetry"
-    );
+    // 4. Sem fechar _idle1/_idle2 no lado cliente, aguarda idle_read_timeout para o daemon
+    //    colher (reap) as conexões ociosas e liberar os permits do semáforo.
+    thread::sleep(Duration::from_millis(400));
+
+    let mut healthy = UnixStream::connect(&sock).unwrap();
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    match send_req(&mut healthy, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(telemetry.transport_mode, TransportMode::InMemorySimulation);
+            assert_eq!(telemetry.joints.len(), DOF_COUNT);
+        }
+        other => panic!(
+            "após coleta das conexões ociosas por idle_read_timeout, cliente válido deve receber Telemetry, obtido {other:?}"
+        ),
+    }
 
     daemon.shutdown();
 }
