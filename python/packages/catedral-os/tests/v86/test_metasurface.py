@@ -5,9 +5,15 @@ Testes unitários para o Substrato Metasuperfície.
 Executar: pytest tests/test_metasurface.py -v
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
 from catedral_os.orchestration.v86_orchestrator import CatedralOSv86
+from catedral_os.substrates.epistemic_boundary import (
+    assert_non_authority_analytical_payload,
+)
 from catedral_os.substrates.v86.substrate_metasurface_modulator import (
     EPISTEMIC_LAYER,
     SIMULATION_FIDELITY,
@@ -122,23 +128,38 @@ class TestSiliconMetasurface:
 
 EXPECTED_EPISTEMIC_LOCKS = {
     "evidence_tier": "ANALYTICAL_MODEL",
+    "epistemic_layer": "ANALYTICAL_MODEL",
     "simulation_only": True,
     "fdtd_fem_validated": False,
     "device_fabricated": False,
+    "hardware_backed": False,
     "authority_eligible": False,
 }
 
 
 def test_epistemic_metadata_fail_closed():
-    """Teste consumidor fail-closed: exige travas epistêmicas em get_status() e estimate_throughput()."""
+    """Teste consumidor fail-closed: exige travas epistêmicas em v86 e no snapshot empacotado."""
+    assert assert_non_authority_metasurface_payload is assert_non_authority_analytical_payload
+
     default_ms = SiliconMetasurface()
     custom_ms = SiliconMetasurface(MetasurfaceConfig(modulation_depth=0.4, speed_ps=15.0))
     custom_ms.modulate(PauliSpinor(1.0, 0.0))
 
+    snapshot_path = (
+        Path(__file__).resolve().parents[2]
+        / "catedral_os"
+        / "assets"
+        / "data"
+        / "v86"
+        / "catedral_os_v86_state.json"
+    )
+    snapshot_metasurface = json.loads(snapshot_path.read_text(encoding="utf-8"))["metasurface"]
+
     for ms in (default_ms, custom_ms):
         status = ms.get_status()
         throughput = ms.estimate_throughput()
-        for payload in (status, throughput):
+        for payload in (status, throughput, snapshot_metasurface):
+            assert_non_authority_analytical_payload(payload)
             for key, expected in EXPECTED_EPISTEMIC_LOCKS.items():
                 assert key in payload, f"Trava epistêmica obrigatória ausente: {key}"
                 assert payload[key] == expected, (
@@ -155,3 +176,17 @@ def test_epistemic_metadata_fail_closed():
     fresh = default_ms.get_status()
     assert fresh["authority_eligible"] is False
     assert fresh["evidence_tier"] == "ANALYTICAL_MODEL"
+
+    # Rejeição fail-closed no validador compartilhado contra elevação/adulteração.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        assert_non_authority_analytical_payload("not-a-dict")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="evidence_tier"):
+        assert_non_authority_analytical_payload({**fresh, "evidence_tier": "EXPERIMENTAL"})
+    with pytest.raises(ValueError, match="simulation_only"):
+        assert_non_authority_analytical_payload({**fresh, "simulation_only": False})
+    with pytest.raises(ValueError, match="fdtd_fem_validated"):
+        assert_non_authority_analytical_payload({**fresh, "fdtd_fem_validated": True})
+    with pytest.raises(ValueError, match="device_fabricated"):
+        assert_non_authority_analytical_payload({**fresh, "device_fabricated": True})
+    with pytest.raises(ValueError, match="simulation_fidelity"):
+        assert_non_authority_analytical_payload({**fresh, "simulation_fidelity": ""})

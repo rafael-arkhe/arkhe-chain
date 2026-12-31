@@ -6,6 +6,10 @@ Testes automatizados para Substrato 257 v5 (pytest) — BSTCM Audit-Fixed.
 import numpy as np
 import pytest
 
+from catedral_os.substrates.epistemic_boundary import (
+    EPISTEMIC_LAYER,
+    assert_non_authority_analytical_payload,
+)
 from catedral_os.substrates.v98.substrate_257_v5_bstcm import (
     HarmonicChannel,
     HarmonicCipherSplit,
@@ -162,6 +166,74 @@ def test_full_substrate_pipeline():
     status = sub.get_status()
     assert status["n_signals"] == 1
     assert status["confidence_threshold"] == 0.3
+
+
+def test_stc_metasurface_beam_and_wormgraph_enforce_analytical_non_authority():
+    """Teste consumidor fail-closed: feixes STC v5 e commits no wormgraph não elevam autoridade."""
+
+    class RecordingWormGraph:
+        def __init__(self):
+            self.commits: list[dict] = []
+
+        def commit(self, payload: dict) -> None:
+            self.commits.append(payload)
+
+    ms = STCMetasurface()
+    for harmonic in HarmonicChannel:
+        beam = ms.generate_harmonic_beam(harmonic)
+        assert beam["valid"] is True
+        assert_non_authority_analytical_payload(beam)
+        assert beam["evidence_tier"] == EPISTEMIC_LAYER
+        assert beam["epistemic_layer"] == EPISTEMIC_LAYER
+        assert beam["authority_eligible"] is False
+        assert beam["hardware_backed"] is False
+        assert beam["simulation_only"] is True
+        assert beam["fdtd_fem_validated"] is False
+        assert beam["device_fabricated"] is False
+
+    # Garante cópia defensiva: mutar o feixe retornado não contamina chamadas futuras.
+    tampered_beam = ms.generate_harmonic_beam(HarmonicChannel.PLUS_1ST)
+    tampered_beam["authority_eligible"] = True
+    tampered_beam["evidence_tier"] = "EXPERIMENTAL_MEASUREMENT"
+    fresh_beam = ms.generate_harmonic_beam(HarmonicChannel.PLUS_1ST)
+    assert_non_authority_analytical_payload(fresh_beam)
+
+    wormgraph = RecordingWormGraph()
+    sub = Substrate257BSTCM(wormgraph=wormgraph)
+
+    # Sinal válido (gera feixe + grava no wormgraph)
+    valid_sig = make_signal(8.5, snr=5.0)
+    valid_out = sub.process_signal(valid_sig)
+    assert_non_authority_analytical_payload(valid_out)
+    assert valid_out["beam"] is not None
+    assert_non_authority_analytical_payload(valid_out["beam"])
+
+    # Ruído puro (beam=None, ainda assim grava no wormgraph com travas analíticas)
+    np.random.seed(3)
+    noise_sig = np.random.randn(sub.ssvep.n_samples, 2) * 0.05
+    noise_out = sub.process_signal(noise_sig)
+    assert_non_authority_analytical_payload(noise_out)
+    assert noise_out["beam"] is None
+
+    assert len(wormgraph.commits) == 2
+    for commit_payload in wormgraph.commits:
+        assert_non_authority_analytical_payload(commit_payload)
+        assert commit_payload["evidence_tier"] == EPISTEMIC_LAYER
+        assert commit_payload["authority_eligible"] is False
+
+    assert_non_authority_analytical_payload(wormgraph.commits[0]["beam"])
+
+    # Rejeição fail-closed de payloads adulterados
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_analytical_payload(
+            {**wormgraph.commits[0], "authority_eligible": True}
+        )
+    with pytest.raises(ValueError, match="evidence_tier"):
+        assert_non_authority_analytical_payload(
+            {**fresh_beam, "evidence_tier": "FABRICATED_DEVICE"}
+        )
+    with pytest.raises(ValueError, match="hardware_backed"):
+        assert_non_authority_analytical_payload({**fresh_beam, "hardware_backed": True})
 
 
 if __name__ == "__main__":
