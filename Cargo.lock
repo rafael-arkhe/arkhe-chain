@@ -2289,9 +2289,11 @@ dependencies = [
 name = "arkhe-safety-transport"
 version = "0.1.0"
 dependencies = [
+ "arkhe-safety-protocol",
  "ed25519-dalek",
  "hex",
  "rustix 1.1.7",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
 ]

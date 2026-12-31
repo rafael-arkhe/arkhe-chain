@@ -52,7 +52,7 @@ mod cross_process_consumers {
         CanFdIntentFrame, DualChannelTorqueSample, JointActuationCommand, McuCommandError,
         ProceedToken, DOF_COUNT as MCU_DOF_COUNT, MCU_SESSION_REQ_KEY_DOMAIN,
     };
-    use arkhe_safety_transport::PeerUidPolicy;
+    use arkhe_safety_transport::{PeerUidPolicy, UdsServerLimits};
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use sha2::{Digest as Sha2Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -1063,6 +1063,271 @@ mod cross_process_consumers {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// Teste consumidor `ADR-001` / `CG-7`: comprova que tanto `UnixSocketMcuServer` quanto
+    /// `UnixSocketMcuTransport` rejeitam fail-closed frames JSON com chaves duplicadas ou
+    /// campos desconhecidos (`#[serde(deny_unknown_fields)]` + `decode_json_line`).
+    #[test]
+    fn adr001_uds_mcu_child_rejects_duplicate_json_keys_and_unknown_fields_fail_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("adr001-mcu-strict-json", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xC1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xC2u8; 32]);
+
+        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
+
+        // 1. Servidor rejeita chave JSON duplicada (mesmo em objeto aninhado).
+        {
+            let mut raw = UnixStream::connect(&sock_path)
+                .expect("falha ao conectar UDS bruto para teste de chave duplicada");
+            raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            raw.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            raw.write_all(b"{\"TickWatchdog\":{\"now_ns\":1000,\"now_ns\":2000}}\n")
+                .expect("falha ao enviar frame com chave JSON duplicada");
+            raw.flush().unwrap();
+
+            let mut reader = BufReader::new(raw);
+            let mut resp = String::new();
+            let n = reader
+                .read_line(&mut resp)
+                .expect("falha ao ler resposta para chave JSON duplicada");
+            assert!(
+                n > 0
+                    && resp.contains("\"Err\"")
+                    && resp.contains("BusError")
+                    && resp.contains("chave JSON duplicada"),
+                "servidor UDS deve rejeitar fail-closed chave JSON duplicada via decode_json_line; obtido: {resp:?}"
+            );
+        }
+
+        // 2. Servidor rejeita campo desconhecido (`#[serde(deny_unknown_fields)]`).
+        {
+            let mut raw = UnixStream::connect(&sock_path)
+                .expect("falha ao conectar UDS bruto para teste de campo desconhecido");
+            raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            raw.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            raw.write_all(b"{\"TickWatchdog\":{\"now_ns\":1000,\"rogue_field\":true}}\n")
+                .expect("falha ao enviar frame com campo desconhecido");
+            raw.flush().unwrap();
+
+            let mut reader = BufReader::new(raw);
+            let mut resp = String::new();
+            let n = reader
+                .read_line(&mut resp)
+                .expect("falha ao ler resposta para campo desconhecido");
+            assert!(
+                n > 0
+                    && resp.contains("\"Err\"")
+                    && resp.contains("BusError")
+                    && resp.contains("unknown field"),
+                "servidor UDS deve rejeitar fail-closed campo desconhecido; obtido: {resp:?}"
+            );
+        }
+
+        // Servidor permanece saudável após rejeições fail-closed.
+        let healthy =
+            UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
+                .expect("falha ao criar transporte UDS saudável");
+        healthy
+            .health_check()
+            .expect("servidor UDS deve permanecer saudável após rejeitar frames inválidos");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+
+        // 3. Cliente `UnixSocketMcuTransport` também rejeita fail-closed respostas com chave
+        //    JSON duplicada ou campo desconhecido.
+        for (label, rogue_response, expected_substr) in [
+            (
+                "chave duplicada",
+                "{\"Count\":1,\"Count\":2}\n",
+                "chave JSON duplicada",
+            ),
+            (
+                "campo desconhecido",
+                "{\"Err\":{\"DualChannelTorqueRejected\":{\"PrimaryChannelInvalid\":{\"joint_index\":0,\"kind\":0,\"extra\":1}}}}\n",
+                "unknown field",
+            ),
+        ] {
+            let rogue_sock = temp_path("adr001-mcu-rogue-resp", "sock");
+            let _ = std::fs::remove_file(&rogue_sock);
+            let rogue_listener = std::os::unix::net::UnixListener::bind(&rogue_sock)
+                .expect("falha ao vincular socket UDS malicioso");
+            std::fs::set_permissions(&rogue_sock, std::fs::Permissions::from_mode(0o600))
+                .expect("falha ao restringir permissões 0o600 do socket de teste");
+
+            let resp_bytes = rogue_response.as_bytes().to_vec();
+            let server_handle = std::thread::spawn(move || {
+                let (mut stream, _) = rogue_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let _ = stream.write_all(&resp_bytes);
+                let _ = stream.flush();
+            });
+
+            let client_transport = UnixSocketMcuTransport::new(
+                &rogue_sock,
+                Duration::from_secs(2),
+                current_uid_policy(),
+            )
+            .expect("falha ao criar transporte UDS para teste de resposta maliciosa");
+            let err = client_transport
+                .uptime_ms()
+                .expect_err("cliente UDS deve rejeitar resposta maliciosa fail-closed");
+            assert!(
+                matches!(&err, McuTransportError::BusError(msg) if msg.contains(expected_substr)),
+                "cliente UDS deve retornar BusError contendo '{expected_substr}' para resposta com {label}; obtido: {err:?}"
+            );
+
+            let _ = server_handle.join();
+            let _ = std::fs::remove_file(&rogue_sock);
+        }
+    }
+
+    /// Teste consumidor `ADR-001` / `CG-7`: comprova que `UnixSocketMcuServer` aplica
+    /// `UdsServerLimits` (teto de conexões simultâneas via semáforo e `idle_read_timeout`),
+    /// descartando conexões excedentes e liberando slots após expiração de peers ociosos.
+    #[test]
+    fn adr001_uds_mcu_server_with_uds_limits_enforces_idle_timeout_and_cap() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("adr001-mcu-limits", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xD1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xD2u8; 32]);
+        let limits = UdsServerLimits {
+            max_concurrent_clients: 2,
+            idle_read_timeout: Duration::from_millis(150),
+            max_line_bytes: MAX_RPC_LINE_BYTES,
+        };
+
+        let server_sock = sock_path.clone();
+        let server_thread = std::thread::spawn(move || {
+            let server = UnixSocketMcuServer::new(
+                server_sock,
+                current_uid_policy(),
+                test_joint_limits(),
+                mcu_sk,
+                gov_sk.verifying_key(),
+                true,
+            )
+            .with_limits(limits);
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("falha ao criar runtime Tokio para teste de limites UDS");
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), server.serve()).await;
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket Unix 0o600 do servidor UDS com limites"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Ocupa os 2 slots permitidos pelo semáforo e confirma handshake com HealthCheck.
+        let mut idle_clients = Vec::new();
+        for idx in 0..2 {
+            let mut stream = UnixStream::connect(&sock_path)
+                .unwrap_or_else(|e| panic!("falha ao conectar cliente ocioso {idx}: {e}"));
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(b"\"HealthCheck\"\n").unwrap();
+            stream.flush().unwrap();
+
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut resp = String::new();
+            reader.read_line(&mut resp).unwrap();
+            assert_eq!(
+                resp.trim(),
+                "\"Ok\"",
+                "cliente legítimo {idx} dentro do limite deve receber Ok"
+            );
+            idle_clients.push(stream);
+        }
+
+        // 3ª conexão simultânea excede `max_concurrent_clients = 2` e deve ser rejeitada/fechada.
+        {
+            let mut excess = UnixStream::connect(&sock_path)
+                .expect("falha ao abrir 3ª conexão para testar teto do semáforo");
+            excess
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            excess
+                .set_write_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            let _ = excess.write_all(b"\"HealthCheck\"\n");
+            let mut buf = Vec::new();
+            let read_res = excess.read_to_end(&mut buf);
+            let rejected = match &read_res {
+                Ok(0) => true,
+                Ok(_) => !String::from_utf8_lossy(&buf).contains("\"Ok\""),
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+            };
+            assert!(
+                rejected,
+                "3ª conexão acima de max_concurrent_clients=2 deve ser encerrada fail-closed; read_res={read_res:?}, buf={:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+
+        // As 2 conexões ociosas devem ser encerradas pelo servidor ao exceder `idle_read_timeout` (150 ms).
+        for (idx, mut idle) in idle_clients.into_iter().enumerate() {
+            idle.set_read_timeout(Some(Duration::from_millis(800)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let read_res = idle.read_to_end(&mut buf);
+            let closed_on_idle = match &read_res {
+                Ok(0) => true,
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+                Ok(_) => false,
+            };
+            assert!(
+                closed_on_idle,
+                "conexão ociosa {idx} deve ser encerrada por idle_read_timeout; read_res={read_res:?}, buf={:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+
+        // Após liberação das permissões do semáforo, um novo cliente legítimo deve ser atendido normalmente.
+        let recovered =
+            UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
+                .expect("falha ao criar transporte UDS após expiração dos peers ociosos");
+        recovered
+            .health_check()
+            .expect("servidor UDS deve liberar slots do semáforo após idle_read_timeout e atender novos clientes");
+
+        let _ = server_thread.join();
         let _ = std::fs::remove_file(&sock_path);
     }
 
