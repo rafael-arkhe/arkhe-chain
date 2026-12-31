@@ -242,7 +242,7 @@ class CrosscheckTests(unittest.TestCase):
 
         self.edit("native-evidence.json", update_native)
 
-    def test_strict_json_rejects_float_overflow_nfc_collision_and_surrogates(self):
+    def test_strict_json_enforces_f01_nonfinite_overflow_nfc_and_surrogates(self):
         cases = [
             ("positive_float_overflow", '{"score": 1e309}'),
             ("negative_float_overflow", '{"score": -1e309}'),
@@ -286,7 +286,7 @@ class CrosscheckTests(unittest.TestCase):
                 }
                 self.assertFalse(checker.matches_native(expected, observed, claim))
 
-    def test_check_export_rejects_zero_nli_model_digest(self):
+    def test_nli_v2_rejects_all_zero_digest_and_non_false_raw_prompt(self):
         zero_digest = "0" * 64
         self.assertFalse(checker._is_sha256_hex(zero_digest))
         self._write_v2_export(
@@ -296,23 +296,28 @@ class CrosscheckTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.check_export(self.root)
 
-    def test_check_export_rejects_non_false_or_missing_raw_prompt_in_sampling(self):
-        nli_digest = "b" * 64
-        bad_samplings = [
-            ("string_true", {"raw_prompt": "true"}),
-            ("int_one", {"raw_prompt": 1}),
-            ("int_zero", {"raw_prompt": 0}),
-            ("none_value", {"raw_prompt": None}),
-            ("missing_key", {}),
-            ("non_dict_sampling", "disabled"),
-            ("none_sampling", None),
+        valid_digest = "b" * 64
+        bad_manifests = [
+            (
+                "raw_prompt_true",
+                {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": True}},
+            ),
+            ("string_true", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": "true"}}),
+            (
+                "string_false",
+                {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": "false"}},
+            ),
+            ("int_one", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": 1}}),
+            ("int_zero", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": 0}}),
+            ("none_value", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": None}}),
+            ("missing_key", {"nli_model_digest": valid_digest, "sampling": {}}),
+            ("missing_sampling", {"nli_model_digest": valid_digest}),
+            ("non_dict_sampling", {"nli_model_digest": valid_digest, "sampling": "disabled"}),
+            ("none_sampling", {"nli_model_digest": valid_digest, "sampling": None}),
         ]
-        for label, sampling in bad_samplings:
+        for label, bad_manifest in bad_manifests:
             with self.subTest(case=label):
-                self._write_v2_export(
-                    nli_digest,
-                    {"nli_model_digest": nli_digest, "sampling": sampling},
-                )
+                self._write_v2_export(valid_digest, bad_manifest)
                 with self.assertRaises(ValueError):
                     checker.check_export(self.root)
 

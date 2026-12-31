@@ -1545,6 +1545,61 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
             (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
             self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
 
+    def test_validate_polyglot_cbor_corpus_reconciled_and_fail_closed_on_drift(self) -> None:
+        self.assertEqual(cfl.validate_polyglot_cbor_corpus(ROOT), [])
+
+        def _mut_ssot_ref(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["ssot_reference"] = (
+                "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539"
+            )
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_drop_n002(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["normative_amendments"].pop("CBOR-N002")
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_n018_syntax(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for fx in data["fixtures"]:
+                if fx["id"] == "CBOR-N018":
+                    fx["error_layer"] = "cbor_parser_syntax"
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_corrupt_cbor(corpus_dir: Path) -> None:
+            target = corpus_dir / "fixtures" / "negative" / "CBOR-N002.cbor"
+            target.write_bytes(b"\xa1\x61\x61\x02")
+
+        def _mut_missing_cbor(corpus_dir: Path) -> None:
+            (corpus_dir / "fixtures" / "positive" / "CBOR-V001.cbor").unlink()
+
+        def _mut_dup_json_key(corpus_dir: Path) -> None:
+            path = corpus_dir / "generation-report.json"
+            raw = path.read_text(encoding="utf-8").rstrip()
+            path.write_text(raw[:-1] + ', "status": "FIXTURE_PACKAGE_DRAFT"}\n', encoding="utf-8")
+
+        for label, mutator in (
+            ("ssot_reference_drift", _mut_ssot_ref),
+            ("missing_cbor_n002_amendment", _mut_drop_n002),
+            ("cbor_n018_syntax_layer", _mut_n018_syntax),
+            ("corrupted_cbor_sha256", _mut_corrupt_cbor),
+            ("missing_cbor_fixture", _mut_missing_cbor),
+            ("duplicate_json_key", _mut_dup_json_key),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    tmp_root = Path(td)
+                    dst = tmp_root / cfl.CBOR_CORPUS_REL
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(ROOT / cfl.CBOR_CORPUS_REL, dst)
+                    mutator(dst)
+                    errors = cfl.validate_polyglot_cbor_corpus(tmp_root)
+                    self.assertTrue(errors, msg=f"Esperava erro fail-closed para caso {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

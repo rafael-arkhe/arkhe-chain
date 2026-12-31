@@ -9,11 +9,11 @@ import hashlib
 import json
 import math
 import re
-import unicodedata
 from fractions import Fraction
 from pathlib import Path
 
 from blake3_reference import b3
+from tool_broker import parse_strict_json
 
 CAPITAL_STOPS = set(
     "The This That These Those However Therefore In On At For But And Or A An It We They He She I You If When While Although Because Since After Before During As By Of To With From Yes".split()
@@ -205,48 +205,7 @@ def cbor(value):
 
 
 def strict_json(text):
-    if isinstance(text, (bytes, bytearray)):
-        raw = text.decode("utf-8", errors="strict")
-    elif isinstance(text, str):
-        raw = text
-        raw.encode("utf-8", errors="strict")
-    else:
-        raise ValueError("JSON input must be str or UTF-8 bytes")
-
-    def finite_float(token):
-        val = float(token)
-        if not math.isfinite(val):
-            raise ValueError("nonfinite JSON float")
-        return val
-
-    def unique(pairs):
-        result = {}
-        seen_nfc = set()
-        for key, value in pairs:
-            key.encode("utf-8", errors="strict")
-            nfc_key = unicodedata.normalize("NFC", key)
-            if key in result or nfc_key in seen_nfc:
-                raise ValueError("duplicate JSON key")
-            seen_nfc.add(nfc_key)
-            result[key] = value
-        return result
-
-    parsed = json.loads(
-        raw,
-        object_pairs_hook=unique,
-        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
-        parse_float=finite_float,
-    )
-    stack = [parsed]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            current.encode("utf-8", errors="strict")
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-    return parsed
+    return parse_strict_json(text)
 
 
 def load(path):
@@ -339,10 +298,9 @@ def check_export(directory):
                 raise ValueError("frozen manifest must be a JSON object")
             if manifest.get("nli_model_digest") != nli_digest:
                 raise ValueError("citation report nli_model_digest differs from frozen manifest")
-            if "sampling" in manifest:
-                sampling = manifest["sampling"]
-                if not isinstance(sampling, dict) or sampling.get("raw_prompt") is not False:
-                    raise ValueError("frozen manifest must explicitly disable raw_prompt")
+            sampling = manifest.get("sampling")
+            if not isinstance(sampling, dict) or sampling.get("raw_prompt") is not False:
+                raise ValueError("frozen manifest must explicitly set sampling.raw_prompt to False")
         _validate_nli_v2_claims(predictions, observed, answer["claims"])
         expected_status = (
             "PASS_ENTAILMENT"

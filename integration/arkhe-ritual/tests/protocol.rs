@@ -1807,3 +1807,83 @@ async fn ritual_store_enforces_force_rls_and_tenant_isolation() {
 
     tx_a.commit().await.expect("commit tx_a");
 }
+
+#[tokio::test]
+async fn anchor_gateway_rejects_unknown_and_duplicate_json_fields() {
+    use arkhe_ritual::anchor_gateway::{HttpRitualAnchorGateway, RitualAnchorGateway};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let pk_hex = "aa".repeat(32);
+    let sig_hex = "bb".repeat(64);
+    let imprint_hex = "22".repeat(32);
+
+    let responses = vec![
+        // 1. Campo desconhecido no nível raiz de GatewayCosignResponsePayload.
+        format!(
+            r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"message_imprint_hex":"{imprint_hex}"}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}],"unexpected_extra":true}}"#
+        ),
+        // 2. Campo desconhecido aninhado em timestamp_proof.
+        format!(
+            r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"message_imprint_hex":"{imprint_hex}","rogue_field":1}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}]}}"#
+        ),
+        // 3. Chave duplicada no nível raiz (F0.1).
+        format!(
+            r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"message_imprint_hex":"{imprint_hex}"}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}],"witness_signatures":[]}}"#
+        ),
+        // 4. Chave duplicada aninhada em timestamp_proof (F0.1).
+        format!(
+            r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"gen_time":1700000001,"message_imprint_hex":"{imprint_hex}"}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}]}}"#
+        ),
+        // 5. Resposta canônica válida sem campos desconhecidos ou duplicados.
+        format!(
+            r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"message_imprint_hex":"{imprint_hex}"}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}]}}"#
+        ),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for body in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let gw = HttpRitualAnchorGateway::new(format!("http://{addr}"), "gateway-tok").unwrap();
+
+    for case_label in [
+        "campo desconhecido no nível raiz",
+        "campo desconhecido aninhado em timestamp_proof",
+        "chave JSON duplicada no nível raiz (F0.1)",
+        "chave JSON duplicada aninhada em timestamp_proof (F0.1)",
+    ] {
+        let err = gw
+            .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], b"AKG:RITUAL:WITNESS:v1\0")
+            .await
+            .expect_err(&format!(
+                "{case_label} deve ser rejeitado de forma fail-closed"
+            ));
+        assert!(
+            matches!(err, Error::Rejected("invalid anchor gateway response")),
+            "{case_label}: esperado Error::Rejected(\"invalid anchor gateway response\"), obtido: {err:?}"
+        );
+    }
+
+    let ok = gw
+        .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], b"AKG:RITUAL:WITNESS:v1\0")
+        .await
+        .expect("resposta canônica válida do anchor gateway deve ser aceita");
+    assert_eq!(ok.gen_time, 1_700_000_000);
+    assert_eq!(ok.witness_signatures.len(), 1);
+
+    server.await.unwrap();
+}

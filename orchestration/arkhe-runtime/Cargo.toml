@@ -60,7 +60,7 @@ tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
-metrics = "0.24"
+metrics.workspace = true
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 
 [features]

@@ -9,14 +9,18 @@ use arkhe_provenance_mcp::{
     ZKAGENT_ENVELOPE_MAX_BYTES,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
-use serde::de::DeserializeOwned;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Limite máximo aceito para arquivos JSON lidos pela CLI offline (2 MiB,
-/// alinhado ao `DefaultBodyLimit` do servidor HTTP em `POST /v1/verify`).
+/// Tamanho máximo aceito para arquivos JSON lidos pela CLI (`verify` / `verify-zkagent`, 2 MiB),
+/// alinhado ao `DefaultBodyLimit` do servidor HTTP (`POST /v1/verify`).
 pub(crate) const MAX_CLI_JSON_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) fn read_strict_json_file<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+/// Lê um arquivo JSON com limite explícito de tamanho ([`MAX_CLI_JSON_BYTES`]) e faz
+/// parsing estrito (F0.1) via [`parse_strict_json_slice`], rejeitando chaves duplicadas
+/// em qualquer profundidade.
+pub(crate) fn read_strict_json_file<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> anyhow::Result<T> {
     use std::io::Read;
 
     let file = std::fs::File::open(path).map_err(|err| {
@@ -42,7 +46,7 @@ pub(crate) fn read_strict_json_file<T: DeserializeOwned>(path: &Path) -> anyhow:
     }
     parse_strict_json_slice(&raw).map_err(|err| {
         anyhow::anyhow!(
-            "FAIL_CLOSED: falha ao interpretar JSON estrito '{}': {err}",
+            "FAIL_CLOSED: erro ao interpretar JSON '{}': {err}",
             path.display()
         )
     })
@@ -113,11 +117,10 @@ pub(crate) fn parse_workload_identity(
                         MAX_CLI_JSON_BYTES
                     );
                 }
-                parse_strict_json_slice(trimmed.as_bytes()).map_err(|err| {
-                    anyhow::anyhow!("FAIL_CLOSED: workload_identity JSON inválido: {err}")
-                })?
+                parse_strict_json_slice(trimmed.as_bytes())
+                    .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
             } else {
-                read_strict_json_file(Path::new(trimmed))?
+                read_strict_json_file(std::path::Path::new(trimmed))?
             };
             Ok(Some(wi))
         }

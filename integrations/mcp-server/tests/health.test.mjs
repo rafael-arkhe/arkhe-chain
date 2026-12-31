@@ -1,12 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import http from "node:http";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   createHealthServer,
   createMcpServer,
   createRuntimeContainmentClient,
+  probeReadyz,
 } from "../src/index.js";
 import * as containmentContract from "../src/containment-contract.js";
 import {
@@ -1007,5 +1013,39 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
     await stopServer(mediatedServer);
     await stopServer(runtimeMock);
   }
+});
+
+test("GET /readyz e CLI --probe-readyz validam prontidão fail-closed", async () => {
+  const server = createMcpServer();
+  const url = await startServer(server);
+  const port = server.address().port;
+  const entryPath = fileURLToPath(new URL("../src/index.js", import.meta.url));
+  try {
+    const res = await fetch(`${url}/readyz`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.service, "arkhe-agi-mcp");
+    assert.equal((await fetch(`${url}/readyz`, { method: "POST" })).status, 405);
+
+    await probeReadyz(port);
+
+    // Invocação real do CLI `node src/index.js --probe-readyz` contra instância saudável.
+    await execFileAsync(process.execPath, [entryPath, "--probe-readyz"], {
+      env: { ...process.env, MCP_PORT: String(port) },
+    });
+  } finally {
+    await stopServer(server);
+  }
+
+  // Após encerrar o servidor, `--probe-readyz` deve falhar fechado (exit code != 0).
+  await assert.rejects(() => probeReadyz(port));
+  await assert.rejects(
+    () =>
+      execFileAsync(process.execPath, [entryPath, "--probe-readyz"], {
+        env: { ...process.env, MCP_PORT: String(port) },
+      }),
+    (err) => typeof err?.code === "number" && err.code !== 0,
+  );
 });
 

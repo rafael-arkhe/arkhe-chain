@@ -2,6 +2,8 @@
 // Pure ESM port of scripts/e02_verify.mjs with no Node APIs; all hashing and
 // the inclusion-proof check run in the injected arkhe-verify-wasm instance,
 // which must be the same crate build (scripts/build_verifier.py).
+import { isValidRawSha256Hex } from './sha256-digest-guard.mjs';
+
 const MAX_MEMO_BYTES = 566;
 export const MAX_E02_UPLOAD_BYTES = 262144;
 
@@ -34,7 +36,6 @@ const DOMAINS = Object.freeze({
 const MEMO = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 const DEVNET = 'devnet';
 const LEAF_PREFIX = asciiBytes(DOMAINS.leaf);
-const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
 const PRINTABLE = /^[\x21-\x7E]+$/;
@@ -139,7 +140,7 @@ export function unbase58(value) {
 }
 
 export function isHex64(value) {
-  return typeof value === 'string' && HEX64.test(value);
+  return isValidRawSha256Hex(value);
 }
 
 export function isLeafCount(value) {
