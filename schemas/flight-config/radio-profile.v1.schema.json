@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/flight-config/radio-profile.v1.schema.json",
   "title": "Perfil de Rádio e Enlace FPV (EdgeTX / ExpressLRS)",
-  "description": "Schema JSON normativo fechado (fail-closed) para perfis de rádio EdgeTX e enlace ExpressLRS. Exige protocolo CRSF, ordem AETR, chave ARM em AUX1 e correspondência estrita da versão major (>= 3) entre TX e RX.",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de rádio EdgeTX e enlace ExpressLRS. Exige protocolo CRSF, ordem AETR, chave ARM em AUX1, piso ExpressLRS >= 3.x e correspondência estrita da versão major entre TX e RX.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -79,13 +79,13 @@
         },
         "tx_version": {
           "type": "string",
-          "pattern": "^[3-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
-          "description": "Versão semântica do firmware no módulo TX ExpressLRS (>= 3.0.0)."
+          "pattern": "^[3-9]\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no módulo TX ExpressLRS (>= 3.x)."
         },
         "rx_version": {
           "type": "string",
-          "pattern": "^[3-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
-          "description": "Versão semântica do firmware no receptor RX ExpressLRS (>= 3.0.0)."
+          "pattern": "^[3-9]\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no receptor RX ExpressLRS (>= 3.x)."
         },
         "tx_major": {
           "type": "integer",
@@ -102,7 +102,7 @@
         "major_version_match": {
           "type": "boolean",
           "const": true,
-          "description": "Sinalizador normativo exigindo correspondência de versão major entre TX e RX."
+          "description": "Sinalizador normativo exigindo correspondência de versão major >= 3 entre TX e RX."
         }
       },
       "oneOf": [

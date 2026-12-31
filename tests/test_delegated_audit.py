@@ -1,5 +1,6 @@
 """Adversarial fixtures. The separate run command audits the real checkout."""
 
+import ast
 import concurrent.futures
 import copy
 import json
@@ -229,6 +230,103 @@ class DelegatedAuditTests(unittest.TestCase):
             path.write_bytes(b'{"action":"run_chain_gate","action":"send_money"}')
             with self.assertRaises(ValueError):
                 audit.read_json(path)
+
+    def test_read_json_rejects_nan_infinity_overflow_and_nfc_collision(self):
+        payloads = {
+            "nan": b'{"value": NaN}',
+            "infinity": b'{"value": Infinity}',
+            "neg_infinity": b'{"value": -Infinity}',
+            "overflow": b'{"value": 1e309}',
+            "nfc_collision": '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode("utf-8"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for label, raw in payloads.items():
+                path = Path(directory) / f"{label}.json"
+                path.write_bytes(raw)
+                with self.subTest(case=label), self.assertRaises(ValueError):
+                    audit.read_json(path)
+
+    def test_verify_signature_rejects_hex_whitespace_and_uppercase(self):
+        key = audit.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        public = key.public_key().public_bytes_raw().hex()
+        envelope = audit.sign(self.grant, key)
+        signature = envelope["signature"]
+        self.assertNotEqual(public, public.upper())
+        self.assertNotEqual(signature, signature.upper())
+        self.assertEqual(audit.verify_signature(envelope, public), self.grant)
+
+        bad_publics = {
+            "internal_whitespace": f"{public[:32]} \t\n {public[32:]}",
+            "surrounding_whitespace": f" {public}\n",
+            "uppercase": public.upper(),
+            "0x_prefix": f"0x{public}",
+        }
+        for label, bad_public in bad_publics.items():
+            with self.subTest(field="public", case=label), self.assertRaises(ValueError):
+                audit.verify_signature(envelope, bad_public)
+
+        bad_signatures = {
+            "internal_whitespace": f"{signature[:64]} \t\n {signature[64:]}",
+            "surrounding_whitespace": f"\t{signature} ",
+            "uppercase": signature.upper(),
+            "0x_prefix": f"0x{signature}",
+        }
+        for label, bad_sig in bad_signatures.items():
+            tampered = dict(envelope, signature=bad_sig)
+            with self.subTest(field="signature", case=label), self.assertRaises(ValueError):
+                audit.verify_signature(tampered, public)
+
+    def test_verify_bundle_rejects_duplicate_keys_in_trust_root(self):
+        network_keys_json = json.dumps(self.trust["network_keys"], separators=(",", ":"))
+        real_pub = self.trust["authority_public"]
+        decoy_pub = "00" * 32
+        cases = {
+            "duplicate_authority_public": (
+                f'{{"version":1,"authority_public":"{decoy_pub}",'
+                f'"authority_public":"{real_pub}","network_keys":{network_keys_json}}}'
+            ).encode(),
+            "nan_in_trust_root": (
+                f'{{"version":1,"authority_public":"{real_pub}",'
+                f'"network_keys":{network_keys_json},"extra":NaN}}'
+            ).encode(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for label, raw in cases.items():
+                trust_path = Path(directory) / f"{label}.json"
+                trust_path.write_bytes(raw)
+                pinned = audit.digest(raw)
+                with self.subTest(case=label), self.assertRaises(ValueError):
+                    audit.verify_bundle(self.bundle, trust_path, pinned, self.binary)
+
+    def test_scripts_forbid_bare_json_loads_and_bytes_fromhex(self):
+        repo = Path(__file__).resolve().parents[1]
+        targets = [
+            repo / "scripts/delegated_audit.py",
+            repo / "scripts/exercise_reconciliation.py",
+        ]
+        violations = []
+        for path in targets:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        if alias.name == "loads":
+                            violations.append(f"{path.name}:{node.lineno}: from json import loads")
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    owner = node.func.value
+                    if (
+                        isinstance(owner, ast.Name)
+                        and owner.id == "json"
+                        and node.func.attr == "loads"
+                    ):
+                        violations.append(f"{path.name}:{node.lineno}: json.loads(")
+                    if (
+                        isinstance(owner, ast.Name)
+                        and owner.id in {"bytes", "bytearray"}
+                        and node.func.attr == "fromhex"
+                    ):
+                        violations.append(f"{path.name}:{node.lineno}: {owner.id}.fromhex(")
+        self.assertEqual(violations, [], f"Bare JSON/hex decoders forbidden: {violations}")
 
     def test_reservation_survives_restart_and_refuses_replay(self):
         with tempfile.TemporaryDirectory() as directory:

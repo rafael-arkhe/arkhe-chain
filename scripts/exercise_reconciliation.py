@@ -79,7 +79,10 @@ def main():
         result = subprocess.run(command, cwd=output, capture_output=True, timeout=60)
         if result.returncode:
             raise ValueError("reconciliation failed: " + result.stderr.decode(errors="replace"))
-        verified = _loads_strict_json_object(result.stdout)
+        verified = _loads_strict_json_object(
+            result.stdout,
+            context=f"reconcile-{name} stdout",
+        )
         write_json(output / f"reconcile-{name}.json", verified)
         results.append(verified)
     after = reservation(state)

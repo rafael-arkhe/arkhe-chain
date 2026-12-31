@@ -2,9 +2,9 @@
 """Controlled delegation demo for a real repository audit and portable verification."""
 
 import argparse
+import binascii
 import hashlib
 import json
-import math
 import os
 import re
 import secrets
@@ -13,16 +13,17 @@ import sqlite3
 import subprocess
 import sys
 import time
-import unicodedata
 import uuid
 from contextlib import closing
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from verify_federation_contract import loads_strict_json_object
+
+_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 
 ACTION = "run_chain_gate"
 MAX_JSON_BYTES = 4 * 1024 * 1024
-_STRICT_LOWER_HEX_RE = re.compile(r"\A[0-9a-f]*\Z")
 GRANT_FIELDS = {
     "version",
     "task_id",
@@ -71,33 +72,7 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
-def _reject_non_finite_json_constant(token):
-    raise ValueError(f"non-finite JSON constant: {token}")
-
-
-def _parse_strict_finite_float(token):
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError(f"non-finite JSON float: {token!r}")
-    return value
-
-
-def _validate_decoded_json_utf8_iterative(root):
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as error:
-                raise ValueError("invalid UTF-8 surrogate in JSON string") from error
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-
-
-def _loads_strict_json_object(raw_bytes):
+def _loads_strict_json_object(raw_bytes, *, context="JSON"):
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise ValueError("JSON input must be bytes")
     if len(raw_bytes) > MAX_JSON_BYTES:
@@ -106,65 +81,38 @@ def _loads_strict_json_object(raw_bytes):
         raw_text = raw_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
         raise ValueError("invalid UTF-8 JSON") from error
-
-    def unique_object(pairs):
-        result = {}
-        seen_nfc = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as error:
-                raise ValueError("invalid UTF-8 surrogate in JSON key") from error
-            nfc_key = unicodedata.normalize("NFC", key)
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            if nfc_key in seen_nfc:
-                raise ValueError("NFC-colliding JSON key")
-            seen_nfc.add(nfc_key)
-            result[key] = value
-        return result
-
-    parsed = json.loads(
-        raw_text,
-        parse_constant=_reject_non_finite_json_constant,
-        parse_float=_parse_strict_finite_float,
-        object_pairs_hook=unique_object,
-    )
-    _validate_decoded_json_utf8_iterative(parsed)
-    if not isinstance(parsed, dict):
-        raise ValueError("JSON root must be an object")
-    return parsed
-
-
-def _decode_strict_hex(value, expected_bytes):
-    if not isinstance(value, str):
-        raise ValueError("hex value must be a string")
-    if type(expected_bytes) is not int or expected_bytes < 0:
-        raise ValueError("invalid expected hex length")
-    if len(value) != expected_bytes * 2 or not _STRICT_LOWER_HEX_RE.fullmatch(value):
-        raise ValueError("invalid strict lowercase hex")
-    return bytes.fromhex(value)
+    return loads_strict_json_object(raw_text, context=context)
 
 
 def read_json(path):
     path = Path(path)
     if path.stat().st_size > MAX_JSON_BYTES:
         raise ValueError("JSON resource limit")
-    return _loads_strict_json_object(path.read_bytes())
+    return _loads_strict_json_object(path.read_bytes(), context=str(path))
 
 
 def sign(body, key):
     return {"body": body, "signature": key.sign(canonical(body)).hex()}
 
 
+def _decode_strict_hex(value, expected_bytes):
+    if type(expected_bytes) is not int or expected_bytes < 0:
+        raise ValueError("invalid expected hex length")
+    if (
+        not isinstance(value, str)
+        or len(value) != expected_bytes * 2
+        or not all(ch in _LOWER_HEX_DIGITS for ch in value)
+    ):
+        raise ValueError("invalid hex encoding")
+    return binascii.unhexlify(value.encode("ascii"))
+
+
 def verify_signature(envelope, public):
     if not isinstance(envelope, dict) or set(envelope) != {"body", "signature"}:
         raise ValueError("signed envelope schema")
     try:
-        public_bytes = _decode_strict_hex(public, 32)
-        signature_bytes = _decode_strict_hex(envelope["signature"], 64)
-        Ed25519PublicKey.from_public_bytes(public_bytes).verify(
-            signature_bytes, canonical(envelope["body"])
+        Ed25519PublicKey.from_public_bytes(_decode_strict_hex(public, 32)).verify(
+            _decode_strict_hex(envelope["signature"], 64), canonical(envelope["body"])
         )
     except Exception as error:
         raise ValueError("invalid signature") from error
@@ -367,7 +315,7 @@ def ledger_call(binary, operation, payload, directory=None):
         raise ValueError(
             "ledger rejected evidence: " + result.stderr.decode(errors="replace")[-1000:]
         )
-    return _loads_strict_json_object(result.stdout)
+    return _loads_strict_json_object(result.stdout, context=f"ledger {operation} stdout")
 
 
 def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
@@ -375,7 +323,7 @@ def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
     trust_bytes = Path(trust_path).read_bytes()
     if digest(trust_bytes) != pinned_trust_digest:
         raise ValueError("trust root substitution")
-    trust = _loads_strict_json_object(trust_bytes)
+    trust = _loads_strict_json_object(trust_bytes, context="trust root")
     envelope = read_json(bundle / "grant.json")
     plan = read_json(bundle / "plan.json")
     signed_receipt = read_json(bundle / "receipt.json")
@@ -591,7 +539,9 @@ def run_demo(repo, output, binary, max_seconds):
                 "offline process verification failed: "
                 + verification.stderr.decode(errors="replace")[-1000:]
             )
-        verified = _loads_strict_json_object(verification.stdout)
+        verified = _loads_strict_json_object(
+            verification.stdout, context="offline verification stdout"
+        )
         write_json(output / "verification.json", verified)
         completed = True
         return verified
