@@ -12,7 +12,6 @@ import hmac
 import json
 import math
 import os
-import re
 import socket
 import unicodedata
 from dataclasses import dataclass
@@ -24,6 +23,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from .contract import decode_strict_hex
 
 FIXED_POINT_SCALE = 1_000_000
 METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
@@ -385,7 +386,7 @@ def verify_attestation_signature(
         forgetting_estimate=attestation.forgetting_estimate,
         target_scope=attestation.target_scope,
     )
-    if attestation.proposal_digest_hex.lower() != "0x" + expected_digest.hex():
+    if attestation.proposal_digest_hex != "0x" + expected_digest.hex():
         return False
 
     try:
@@ -400,6 +401,7 @@ def verify_attestation_signature(
             )
             if not hmac.compare_digest(pubkey_bytes, expected_pubkey_bytes):
                 return False
+
         signature_bytes = _parse_ed25519_signature_hex(
             attestation.signature_hex,
             field_name="signature_hex",
@@ -439,45 +441,21 @@ def _strict_json_loads(raw_text: str) -> Any:
         raise ValueError(f"FAIL_CLOSED: payload JSON IPC inválido sob F0.1: {exc}") from exc
 
 
-_STRICT_ASCII_HEX_RE = re.compile(r"\A[0-9a-fA-F]+\Z", re.ASCII)
-
-
-def _decode_strict_ed25519_hex(
-    raw_hex: str,
-    *,
-    expected_bytes: int,
-    field_name: str,
-) -> bytes:
-    """Valida e decodifica hex ASCII estrito (sem whitespace) com comprimento exato em bytes."""
-    if not isinstance(raw_hex, str) or not raw_hex or raw_hex != raw_hex.strip():
-        raise ValueError(
-            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de {expected_bytes} bytes"
-        )
-    normalized = raw_hex[2:] if raw_hex.lower().startswith("0x") else raw_hex
-    if _STRICT_ASCII_HEX_RE.fullmatch(normalized) is None:
-        raise ValueError(f"FAIL_CLOSED: {field_name} contém hexadecimal inválido")
-    expected_chars = expected_bytes * 2
-    if len(normalized) != expected_chars:
-        raise ValueError(
-            f"FAIL_CLOSED: {field_name} deve ter exatamente {expected_bytes} bytes "
-            f"({expected_chars} chars hex), recebido {len(normalized)}"
-        )
-    decoded = bytes.fromhex(normalized)
-    if len(decoded) != expected_bytes:
-        raise ValueError(
-            f"FAIL_CLOSED: {field_name} deve ter exatamente {expected_bytes} bytes, "
-            f"recebido {len(decoded)}"
-        )
-    return decoded
-
-
 def _parse_ed25519_signature_hex(
     signature_hex: str,
     *,
     field_name: str = "signature_hex",
 ) -> bytes:
     """Valida e decodifica uma assinatura Ed25519 hexadecimal de 64 bytes (fail-closed)."""
-    return _decode_strict_ed25519_hex(signature_hex, expected_bytes=64, field_name=field_name)
+    if not isinstance(signature_hex, str) or not signature_hex:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de 64 bytes"
+        )
+    normalized = signature_hex.removeprefix("0x")
+    try:
+        return decode_strict_hex(normalized, field_name=field_name, expected_bytes=64)
+    except ValueError as exc:
+        raise ValueError(f"FAIL_CLOSED: {field_name} contém hexadecimal inválido: {exc}") from exc
 
 
 def _parse_ed25519_pubkey_hex(
@@ -486,12 +464,17 @@ def _parse_ed25519_pubkey_hex(
     field_name: str = "expected_pubkey_hex",
 ) -> bytes:
     """Valida e decodifica uma chave pública Ed25519 hexadecimal de 32 bytes (fail-closed)."""
-    raw = _decode_strict_ed25519_hex(pubkey_hex, expected_bytes=32, field_name=field_name)
+    if not isinstance(pubkey_hex, str) or not pubkey_hex:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de 32 bytes"
+        )
+    normalized = pubkey_hex.removeprefix("0x")
     try:
+        raw = decode_strict_hex(normalized, field_name=field_name, expected_bytes=32)
         Ed25519PublicKey.from_public_bytes(raw)
     except ValueError as exc:
         raise ValueError(
-            f"FAIL_CLOSED: {field_name} contém chave pública Ed25519 inválida"
+            f"FAIL_CLOSED: {field_name} contém chave pública Ed25519 inválida: {exc}"
         ) from exc
     return raw
 
