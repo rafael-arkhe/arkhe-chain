@@ -3,9 +3,9 @@
 import argparse
 import hashlib
 import json
+import math
+import unicodedata
 from pathlib import Path
-
-from tool_broker import parse_strict_json
 
 
 def sha_file(path):
@@ -17,7 +17,65 @@ def sha_file(path):
 
 
 def parse(text):
-    return parse_strict_json(text)
+    if isinstance(text, bytes):
+        try:
+            decoded = text.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8") from exc
+    elif isinstance(text, str):
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8 without surrogates") from exc
+        decoded = text
+    else:
+        raise ValueError("JSON input must be str or bytes")
+
+    def unique(pairs):
+        result = {}
+        seen_nfc = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("JSON object key contains invalid UTF-8/surrogate") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            if nfc_key in seen_nfc:
+                raise ValueError("duplicate JSON key after NFC normalization")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def nonfinite(_):
+        raise ValueError("nonfinite JSON")
+
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite JSON float overflow")
+        return value
+
+    parsed = json.loads(
+        decoded,
+        object_pairs_hook=unique,
+        parse_constant=nonfinite,
+        parse_float=finite_float,
+    )
+    stack = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
 
 
 def read(path):
