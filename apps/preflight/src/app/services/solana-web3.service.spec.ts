@@ -86,6 +86,24 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect(() => service.computeAnchorCommitment('short', 'b'.repeat(64))).toThrow(
       'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
     );
+    expect(() =>
+      service.computeAnchorCommitment(
+        '0'.repeat(64),
+        '4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a'
+      )
+    ).toThrow('O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.');
+    expect(() =>
+      service.computeAnchorCommitment(
+        'dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986',
+        '0'.repeat(64)
+      )
+    ).toThrow('O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.');
+    expect(() => service.computeAnchorCommitment('a'.repeat(64), 'b'.repeat(64))).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
+    expect(() => service.computeAnchorCommitment('A'.repeat(64), 'B'.repeat(64))).toThrow(
+      'O content_hash e a raiz MMR devem ser resumos hexadecimais de 32 bytes.'
+    );
     expect(() => memoMessage(base58Encode(new Uint8Array(16).fill(1)), validBlockhash, 'ok')).toThrow(
       'Chave pública Solana ou blockhash inválido.'
     );

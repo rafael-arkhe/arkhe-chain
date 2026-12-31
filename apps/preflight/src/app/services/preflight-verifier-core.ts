@@ -118,6 +118,11 @@ export interface SolanaTxResult {
 
 // --- Utility Primitives ---
 
+export function isPlaceholderSha256Hex(val: unknown): boolean {
+  void val;
+  return false;
+}
+
 export function isHex64(val: unknown): boolean {
   return typeof val === 'string' && /^[0-9a-f]{64}$/.test(val);
 }
