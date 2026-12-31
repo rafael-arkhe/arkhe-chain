@@ -12,7 +12,10 @@ import {
   validateE02UploadFile,
   verifyE02Browser,
   createMmr,
+  isHex64,
   parseArtifact,
+  parseDataset,
+  parseMemo,
   unbase58,
   base58,
 } from '../lib/e02-browser.mjs';
@@ -52,8 +55,10 @@ test('the browser WASM engine agrees with the server engine', () => {
   assert.deepEqual(browser, server);
 });
 
+const TAMPERED_NON_PLACEHOLDER_ROOT = '0123456789abcdef'.repeat(4);
+
 test('a tampered root fails closed in both engines', () => {
-  const tampered = dataset.replace(/"root": "[0-9a-f]{64}"/, `"root": "${'0'.repeat(64)}"`);
+  const tampered = dataset.replace(/"root": "[0-9a-f]{64}"/, `"root": "${TAMPERED_NON_PLACEHOLDER_ROOT}"`);
   const server = verifyE02({ dataset: tampered, ref, anchor });
   const browser = browserVerify({ datasetText: tampered });
   assert.equal(server.outcome, 'NOT_VERIFIABLE');
@@ -105,7 +110,7 @@ test('detailed browser result records actual stages and portable MMR path', () =
 });
 
 test('detailed failure never marks subsequent stages as passed', () => {
-  const tampered = dataset.replace(/"root": "[0-9a-f]{64}"/, `"root": "${'0'.repeat(64)}"`);
+  const tampered = dataset.replace(/"root": "[0-9a-f]{64}"/, `"root": "${TAMPERED_NON_PLACEHOLDER_ROOT}"`);
   const result = browserVerify({ includeDetails: true, datasetText: tampered });
   assert.equal(result.reason, 'ROOT_MISMATCH');
   assert.equal(result.complete, false);
@@ -341,4 +346,55 @@ test('E02Verifier unifies report JSON via formatE02ReportJson, exposes clearAll 
 
   assert.match(verifierSrc, /onClick=\{clearAll\}/);
   assert.match(verifierSrc, /<CopyButton[\s\S]*?value=\{formattedReport\}/);
+});
+
+test('e02-browser rejeita digests SHA-256 placeholder triviais em modo fail-closed', () => {
+  const placeholders = ['0'.repeat(64), 'a'.repeat(64), 'f'.repeat(64)];
+  const artifact = JSON.parse(readFileSync(resolve(dir, 'artifacts/stage10-gguf.json'), 'utf8'));
+  const validDataset = JSON.parse(dataset);
+  const validHex = validDataset.root;
+
+  assert.equal(isHex64(validHex), true);
+  for (const placeholder of placeholders) {
+    assert.equal(isHex64(placeholder), false, `isHex64 deve rejeitar placeholder ${placeholder.slice(0, 8)}...`);
+
+    const badAnchorMemo = parseMemo(`ARKHE:ANCHOR:v1:${placeholder}:2:${validHex}`);
+    assert.equal(badAnchorMemo.ok, false);
+    assert.equal(badAnchorMemo.reason, 'MEMO_MALFORMED');
+    assert.equal(badAnchorMemo.detail, 'root');
+
+    const badDatasetDigestMemo = parseMemo(`ARKHE:ANCHOR:v1:${validHex}:2:${placeholder}`);
+    assert.equal(badDatasetDigestMemo.ok, false);
+    assert.equal(badDatasetDigestMemo.reason, 'MEMO_MALFORMED');
+    assert.equal(badDatasetDigestMemo.detail, 'dataset_digest');
+
+    const badProducer = parseArtifact({ ...artifact, producer: placeholder });
+    assert.equal(badProducer.ok, false);
+    assert.equal(badProducer.reason, 'ARTIFACT_INVALID');
+    assert.equal(badProducer.detail, 'producer');
+
+    const badSubject = parseArtifact({ ...artifact, subject: placeholder });
+    assert.equal(badSubject.ok, false);
+    assert.equal(badSubject.reason, 'ARTIFACT_INVALID');
+    assert.equal(badSubject.detail, 'subject');
+
+    const badDatasetRoot = parseDataset(JSON.stringify({ ...validDataset, root: placeholder }));
+    assert.equal(badDatasetRoot.ok, false);
+    assert.equal(badDatasetRoot.reason, 'DATASET_INVALID');
+    assert.equal(badDatasetRoot.detail, 'root');
+
+    const badDatasetProof = parseDataset(JSON.stringify({
+      ...validDataset,
+      proofs: [{ index: 0, steps: [{ kind: 'node', direction: 'right', hash: placeholder }] }],
+    }));
+    assert.equal(badDatasetProof.ok, false);
+    assert.equal(badDatasetProof.reason, 'DATASET_INVALID');
+    assert.equal(badDatasetProof.detail, 'proof_hash');
+  }
+
+  const placeholderRootDataset = dataset.replace(/"root": "[0-9a-f]{64}"/, `"root": "${'0'.repeat(64)}"`);
+  const browserResult = browserVerify({ includeDetails: true, datasetText: placeholderRootDataset });
+  assert.equal(browserResult.outcome, 'NOT_VERIFIABLE');
+  assert.equal(browserResult.reason, 'DATASET_INVALID');
+  assert.equal(browserResult.aborted, 2);
 });

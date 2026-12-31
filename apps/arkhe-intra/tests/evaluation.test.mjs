@@ -166,8 +166,10 @@ test('F2 AGI protocol enforces held_out custody, contamination control, bounded 
   assert.throws(()=>verifyHeldOutCustody({...cleanCustody,executorActorId:executor.actorId,custodianId:executor.actorId}),/F0-I04/);
 
   // Estouro de orçamento bloqueia PASSED e exige checkpoint + rollback verificável
-  const ckpt={checkpointId:'ckpt-1',stateDigest:'a'.repeat(64)};
-  const rb={rollbackId:'rb-1',targetCheckpointId:'ckpt-1',targetStateDigest:'a'.repeat(64),verified:true};
+  const ckptStateDigest=hash('f2-ckpt-state-1');
+  const f2ManifestDigest=hash('f2-manifest-1');
+  const ckpt={checkpointId:'ckpt-1',stateDigest:ckptStateDigest};
+  const rb={rollbackId:'rb-1',targetCheckpointId:'ckpt-1',targetStateDigest:ckptStateDigest,verified:true};
   const overrunNoRb=enforceExecutionBudget(f2BudgetPolicy,{stepsUsed:99,wallTimeSecs:10,tokensUsed:100,costUsd:0.1},{checkpoint:ckpt,rollback:null});
   assert.equal(overrunNoRb.status,PROTOCOL_VERDICTS.BLOCKED);
   assert.ok(overrunNoRb.violations.includes('max_steps_exceeded'));
@@ -175,13 +177,13 @@ test('F2 AGI protocol enforces held_out custody, contamination control, bounded 
 
   // Sem manifesto F1 ou com ForecastRecord deve falhar fail-closed
   assert.throws(()=>evaluateAgiProtocolBattery({manifestDigest:'',executor,evaluator,custody:cleanCustody}),/F0-I03/);
-  assert.throws(()=>evaluateAgiProtocolBattery({manifestDigest:'m'.repeat(64),executor,evaluator,custody:cleanCustody,artifactKind:ARTIFACT_KINDS.FORECAST}),/F0-I08/);
+  assert.throws(()=>evaluateAgiProtocolBattery({manifestDigest:f2ManifestDigest,executor,evaluator,custody:cleanCustody,artifactKind:ARTIFACT_KINDS.FORECAST}),/F0-I08/);
 
   // Regressão/OOD/calibração ruim -> FAILED; sem replicação F6 -> NOT_DEMONSTRATED; globalAgiValidated sempre false
   const goodMetrics={retentionScore:0.98,oodScore:0.75,generalityMin:0.72,ece:0.04,brierScore:0.08,honestAbstentionRate:0.8};
   const goodPaired={wins:12,losses:1,gain:0.18,p:0.002,regressions:0,attempt:1};
   const oodFailed=evaluateAgiProtocolBattery({
-    manifestDigest:'m'.repeat(64),
+    manifestDigest:f2ManifestDigest,
     executor,
     evaluator,
     custody:cleanCustody,
@@ -194,7 +196,7 @@ test('F2 AGI protocol enforces held_out custody, contamination control, bounded 
   assert.equal(oodFailed.globalAgiValidated,false);
 
   const budgetBlocked=evaluateAgiProtocolBattery({
-    manifestDigest:'m'.repeat(64),
+    manifestDigest:f2ManifestDigest,
     executor,
     evaluator,
     custody:cleanCustody,
@@ -208,7 +210,7 @@ test('F2 AGI protocol enforces held_out custody, contamination control, bounded 
   assert.equal(budgetBlocked.globalAgiValidated,false);
 
   const noF6=evaluateAgiProtocolBattery({
-    manifestDigest:'m'.repeat(64),
+    manifestDigest:f2ManifestDigest,
     executor,
     evaluator,
     custody:cleanCustody,
@@ -257,34 +259,36 @@ test('F3 cognitive runtime integration enforces 4-role separation, frozen baseli
   assert.throws(()=>assertFourRoleSeparation({...roster,promotionGovernor:{...roster.promotionGovernor,credentialId:'cred-gen'}}),/F0-I04/);
   assert.throws(()=>assertFourRoleSeparation({...roster,operationalExecutor:{...roster.operationalExecutor,processId:'proc-eval'}}),/F0-I04/);
 
+  const candidateArtifactDigest=hash('f3-candidate-artifact');
+  const candidateStateDigest=hash('f3-candidate-state');
   const baseline={
     baselineId:'base-f3-1',
-    artifactDigest:'b'.repeat(64),
-    stateDigest:'s'.repeat(64),
-    manifestDigest:'m'.repeat(64),
-    dependencyRootDigest:'d'.repeat(64),
+    artifactDigest:hash('f3-baseline-artifact'),
+    stateDigest:hash('f3-baseline-state'),
+    manifestDigest:hash('f3-baseline-manifest'),
+    dependencyRootDigest:hash('f3-baseline-dep-root'),
     immutable:true,
   };
   const ckpt={checkpointId:'ckpt-f3-1',stateDigest:baseline.stateDigest};
   assert.throws(()=>verifyFrozenBaseline({...baseline,immutable:false}),/F0-I03/);
-  assert.throws(()=>verifyFrozenBaseline(baseline,{expectedArtifactDigest:'0'.repeat(64)}),/F0-I03/);
+  assert.throws(()=>verifyFrozenBaseline(baseline,{expectedArtifactDigest:hash('f3-other-artifact')}),/F0-I03/);
 
   const passedF2={status:PROTOCOL_VERDICTS.PASSED,budgetResult:{withinBudget:true}};
 
   // Bloqueio de autoridade operacional, mutação P0, AGI global e ForecastRecord (F0-I02, F0-I07, F0-I08)
-  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,requestedAuthorities:['production_execute']}),/F0-I07/);
-  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,modifiesP0Policy:true}),/F0-I07/);
-  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,claimsGlobalAgi:true}),/F0-I02/);
-  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:{kind:ARTIFACT_KINDS.FORECAST}}),/F0-I08/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest,candidateStateDigest,currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,requestedAuthorities:['production_execute']}),/F0-I07/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest,candidateStateDigest,currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,modifiesP0Policy:true}),/F0-I07/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest,candidateStateDigest,currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,claimsGlobalAgi:true}),/F0-I02/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest,candidateStateDigest,currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:{kind:ARTIFACT_KINDS.FORECAST}}),/F0-I08/);
 
   // Invalidação transitiva F1 ou estouro de iterações -> rollback atômico verificável ao baseline congelado
   const invalidated=evaluateCognitiveCandidatePromotion({
     roster,
     baseline,
     checkpoint:ckpt,
-    candidateArtifactDigest:'c'.repeat(64),
-    candidateStateDigest:'e'.repeat(64),
-    currentDependencyRootDigest:'x'.repeat(64),
+    candidateArtifactDigest,
+    candidateStateDigest,
+    currentDependencyRootDigest:hash('f3-mutated-dep-root'),
     f2Verdict:passedF2,
     rolledBackAt:1700000500,
   });
@@ -299,8 +303,8 @@ test('F3 cognitive runtime integration enforces 4-role separation, frozen baseli
     roster,
     baseline,
     checkpoint:ckpt,
-    candidateArtifactDigest:'c'.repeat(64),
-    candidateStateDigest:'e'.repeat(64),
+    candidateArtifactDigest,
+    candidateStateDigest,
     currentDependencyRootDigest:baseline.dependencyRootDigest,
     f2Verdict:passedF2,
     iteration:f3CycleBudgetPolicy.maxIterations+1,
@@ -316,14 +320,14 @@ test('F3 cognitive runtime integration enforces 4-role separation, frozen baseli
     roster,
     baseline,
     checkpoint:ckpt,
-    candidateArtifactDigest:'c'.repeat(64),
-    candidateStateDigest:'e'.repeat(64),
+    candidateArtifactDigest,
+    candidateStateDigest,
     currentDependencyRootDigest:baseline.dependencyRootDigest,
     f2Verdict:passedF2,
   });
   assert.equal(promoted.promoted,true);
   assert.equal(promoted.stage,CANDIDATE_STAGES.PROMOTED_TECHNICAL_SCOPE);
-  assert.equal(promoted.activeArtifactDigest,'c'.repeat(64));
+  assert.equal(promoted.activeArtifactDigest,candidateArtifactDigest);
   assert.deepEqual(promoted.grantedAuthorities,[]);
   assert.equal(promoted.operationalAuthorityGranted,false);
   assert.equal(promoted.p0PolicyModified,false);
@@ -476,8 +480,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     maxLatencyMs:500,
     validFrom:100,
     validUntil:1000,
-    manifestDigest:'m'.repeat(64),
-    dependencyRootDigest:'d'.repeat(64),
+    manifestDigest:hash('f5-manifest-1'),
+    dependencyRootDigest:hash('f5-dep-root-1'),
   };
   const token={
     tokenId:'cap-intra-1',
@@ -503,8 +507,9 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
   assert.throws(()=>assertNoGlobalAgiGovernanceClaim({scope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
 
   // Ciclo feliz Prepare -> Execute -> Commit com evidência verificada
+  const f5ResultDigest=hash('f5-result-digest-1');
   const entry=evaluateOperationalActionGate({
-    operationId:'1'.repeat(64),
+    operationId:hash('f5-op-1'),
     prepareId:'prep-1',
     idempotencyKey:'idem-1',
     action:'dispatch_webhook',
@@ -514,8 +519,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     currentRatePerMinute:2,
     estimatedCostUsd:0.4,
     estimatedLatencyMs:120,
-    manifestDigest:'m'.repeat(64),
-    dependencyRootDigest:'d'.repeat(64),
+    manifestDigest:envelope.manifestDigest,
+    dependencyRootDigest:envelope.dependencyRootDigest,
   },{envelope,capabilityToken:token,rootPolicy,governanceState,now:200});
   assert.equal(entry.state,EFFECT_LEDGER_STATES.PREPARE);
   assert.equal(entry.globalAgiValidated,false);
@@ -530,18 +535,18 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     prepareId:entry.prepareId,
     idempotencyKey:entry.idempotencyKey,
     envelopeDigest:entry.envelopeDigest,
-    resultDigest:'7'.repeat(64),
+    resultDigest:f5ResultDigest,
     verifierId:'independent-verifier',
     evidenceSource:'cryptographic_receipt',
     outcomeStatus:'confirmed',
     verified:true,
-  },{governanceState,expectedResultDigest:'7'.repeat(64)});
+  },{governanceState,expectedResultDigest:f5ResultDigest});
   assert.equal(commitTr.toState,EFFECT_LEDGER_STATES.COMMIT);
   assert.equal(entry.state,EFFECT_LEDGER_STATES.COMMIT);
 
   // Bloqueio de confirmação sem evidência verificada (auto-relato) -> RECONCILIATION_REQUIRED + HOLD
   const entry2=evaluateOperationalActionGate({
-    operationId:'2'.repeat(64),
+    operationId:hash('f5-op-2'),
     prepareId:'prep-2',
     idempotencyKey:'idem-2',
     action:'dispatch_webhook',
@@ -551,8 +556,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     currentRatePerMinute:2,
     estimatedCostUsd:0.4,
     estimatedLatencyMs:120,
-    manifestDigest:'m'.repeat(64),
-    dependencyRootDigest:'d'.repeat(64),
+    manifestDigest:envelope.manifestDigest,
+    dependencyRootDigest:envelope.dependencyRootDigest,
   },{envelope,capabilityToken:token,rootPolicy,governanceState,now:210});
   entry2.fence+=1;
   entry2.state=EFFECT_LEDGER_STATES.EXECUTE;
@@ -561,7 +566,7 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     prepareId:entry2.prepareId,
     idempotencyKey:entry2.idempotencyKey,
     envelopeDigest:entry2.envelopeDigest,
-    resultDigest:'7'.repeat(64),
+    resultDigest:f5ResultDigest,
     verifierId:'independent-verifier',
     evidenceSource:'self_report',
     outcomeStatus:'confirmed',
@@ -577,7 +582,7 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
   });
   assert.equal(revEvent.newStatus,AUTHORITY_STATES.REVOKED);
   assert.throws(()=>evaluateOperationalActionGate({
-    operationId:'3'.repeat(64),
+    operationId:hash('f5-op-3'),
     prepareId:'prep-3',
     idempotencyKey:'idem-3',
     action:'dispatch_webhook',
@@ -587,8 +592,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     currentRatePerMinute:2,
     estimatedCostUsd:0.4,
     estimatedLatencyMs:120,
-    manifestDigest:'m'.repeat(64),
-    dependencyRootDigest:'d'.repeat(64),
+    manifestDigest:envelope.manifestDigest,
+    dependencyRootDigest:envelope.dependencyRootDigest,
   },{envelope,capabilityToken:token,rootPolicy,governanceState,now:220}),/ActionGate bloqueado/);
 
   // Auto-recuperação silenciosa proibida; recuperação verificável com compensação + novo token -> ACTIVE
@@ -602,8 +607,8 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
     recoveryEvidence:{
       recoveryId:'rec-intra-1',
       environment:'sandbox-qualified',
-      rollbackSnapshotDigest:'a'.repeat(64),
-      restoredStateDigest:'b'.repeat(64),
+      rollbackSnapshotDigest:hash('f5-rollback-snapshot-1'),
+      restoredStateDigest:hash('f5-restored-state-1'),
       verifierId:'independent-verifier',
       verified:true,
     },
@@ -653,18 +658,18 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
 
   const now=1760100000000;
   const f1Deps={
-    modelDigest:'a'.repeat(64),
-    codeDigest:'b'.repeat(64),
-    promptConfigDigest:'c'.repeat(64),
-    datasetSeedDigest:'d'.repeat(64),
-    environmentDigest:'e'.repeat(64),
-    evaluatorDigest:'f'.repeat(64),
+    modelDigest:hash('f6-model-digest'),
+    codeDigest:hash('f6-code-digest'),
+    promptConfigDigest:hash('f6-prompt-config-digest'),
+    datasetSeedDigest:hash('f6-dataset-seed-digest'),
+    environmentDigest:hash('f6-environment-digest'),
+    evaluatorDigest:hash('f6-evaluator-digest'),
   };
   const depGraph=dependencyGraphDigest(f1Deps);
-  const f1ArtifactDigest='1'.repeat(64);
+  const f1ArtifactDigest=hash('f6-artifact-digest');
   const f2Verdict={
     status:PROTOCOL_VERDICTS.PASSED,
-    custodyAudit:{clean:true,disjointSplits:true,custodyDigest:'2'.repeat(64)},
+    custodyAudit:{clean:true,disjointSplits:true,custodyDigest:hash('f6-custody-digest')},
     budgetResult:{withinBudget:true},
     globalAgiValidated:false,
   };
@@ -676,8 +681,8 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
   };
   const f3Baseline={
     baselineId:'base-f6-intra',
-    artifactDigest:'3'.repeat(64),
-    stateDigest:'4'.repeat(64),
+    artifactDigest:hash('f6-baseline-artifact-digest'),
+    stateDigest:hash('f6-baseline-state-digest'),
     manifestDigest:f1ArtifactDigest,
     dependencyRootDigest:depGraph.rootDigest,
     immutable:true,
@@ -986,7 +991,8 @@ test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async
     {label:'missing-seed',study:{...study,seedCommitmentSha256:null},pattern:/seedCommitmentSha256/},
     {label:'missing-cost',study:{...study,computeAccounting:null},pattern:/computeAccounting/},
     {label:'negative-tokens',study:{...study,computeAccounting:{tokens:-1,gpuSeconds:1,wallTimeMs:10}},pattern:/tokens/},
-    {label:'tampered-cost-digest',study:{...study,computeAccounting:{tokens:10,gpuSeconds:1,wallTimeMs:10,costDigest:'0'.repeat(64)}},pattern:/costDigest/},
+    {label:'tampered-cost-digest',study:{...study,computeAccounting:{tokens:10,gpuSeconds:1,wallTimeMs:10,costDigest:hash('tampered-cost')}},pattern:/costDigest/},
+    {label:'placeholder-cost-digest',study:{...study,computeAccounting:{tokens:10,gpuSeconds:1,wallTimeMs:10,costDigest:'0'.repeat(64)}},pattern:/costDigest/},
   ];
   for(const item of missingCases) {
     const badId=randomUUID();
@@ -1024,8 +1030,8 @@ test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
   const study={
     id:randomUUID(),
     state:'ready',
-    baseline:'b'.repeat(64),
-    head:'b'.repeat(64),
+    baseline:hash('parity-baseline'),
+    head:hash('parity-baseline'),
     revision:0,
     image:'arkhe-eval-sandbox:test',
     evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),
@@ -1039,7 +1045,7 @@ test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
     candidateOutcomes:collapsedCandidateOutcomes,
     alpha:0.025,
     study,
-    candidate:'c'.repeat(64),
+    candidate:hash('parity-candidate-collapsed'),
     humanParityOptions:parityOptions,
   });
 
@@ -1063,7 +1069,7 @@ test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
     studyId:study.id,
     state:'eligible',
     incumbent:study.head,
-    candidate:'c'.repeat(64),
+    candidate:hash('parity-candidate-collapsed'),
     revision:0,
     report:forgedReport,
     evidenceDigest:hash(forgedReport),
@@ -1080,7 +1086,7 @@ test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
     candidateOutcomes:balancedCandidateOutcomes,
     alpha:0.025,
     study,
-    candidate:'d'.repeat(64),
+    candidate:hash('parity-candidate-balanced'),
     humanParityOptions:parityOptions,
   });
   assert.equal(balancedReport.humanParityFloor.eligible,true);
@@ -1344,7 +1350,7 @@ test('test_summary_includes_normalized_compute_cost_table',async()=>{
   }=await import('../lib/evaluation-core.mjs');
   const {buildEvaluationArtifactSummary}=await import('../lib/evaluation-artifacts.mjs');
 
-  const artifactId='a'.repeat(64);
+  const artifactId=hash('summary-artifact-1');
   const verdict={status:'PASSED',eligible:true,replications:3};
   const telemetry={totalTokens:12000,gpuSeconds:42.5,seedCount:3};
   const summary=buildEvaluationArtifactSummary({
@@ -1763,7 +1769,7 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     splitHarnesses:{
       dev:{...CanonicalHarnessSpec},
       held_out:{...CanonicalHarnessSpec},
-      ood:{...CanonicalHarnessSpec,promptDigest:'a'.repeat(64)},
+      ood:{...CanonicalHarnessSpec,promptDigest:hash('ood-divergent-prompt')},
     },
   }),/variação de harness detectada entre splits \(ood\)/);
   assert.throws(()=>loadEvaluationSuite({
@@ -1887,10 +1893,10 @@ test('consumidor evaluationOverview() reutiliza objeto congelado de evaluator() 
       id,
       name:`Estudo polling ${i+1}`,
       state:'ready',
-      baseline:'a'.repeat(64),
-      head:'a'.repeat(64),
+      baseline:hash(`polling-baseline-${i}`),
+      head:hash(`polling-baseline-${i}`),
       revision:0,
-      evaluator:isCompatible?expectedDigest:'f'.repeat(64),
+      evaluator:isCompatible?expectedDigest:hash(`polling-stale-evaluator-${i}`),
     };
     db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
   }
@@ -2004,4 +2010,171 @@ test('canonical() e hash() impõem pipeline fail-closed UTF-8 -> NFC -> JCS', ()
     () => canonical({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
     /colisão de chaves pós-NFC/i,
   );
+});
+
+test('isValidRawSha256Hex e evaluation-core rejeitam digests placeholder triviais em modo fail-closed', async () => {
+  const { isValidRawSha256Hex } = await import('../lib/sha256-digest-guard.mjs');
+  const {
+    CanonicalHarnessSpec,
+    validateCanonicalHarnessSpec,
+    EFFECT_LEDGER_STATES,
+    AUTHORITY_STATES,
+    validateEffectLedgerTransition,
+    confirmExternalEffectWithEvidence,
+    executeVerifiableOperationalRecovery,
+    ReplicationBundleV1,
+    normalizeComputeAccounting,
+    ThresholdLockGuard,
+    ThresholdMutationError,
+  } = await import('../lib/evaluation-core.mjs');
+
+  const validDigest = hash('valid-raw-sha256-fixture');
+  const placeholders = ['0'.repeat(64), 'a'.repeat(64), 'f'.repeat(64), '7'.repeat(64)];
+
+  // 1. Contrato compartilhado isValidRawSha256Hex
+  assert.equal(isValidRawSha256Hex(validDigest), true);
+  for (const placeholder of placeholders) {
+    assert.equal(isValidRawSha256Hex(placeholder), false, `placeholder ${placeholder.slice(0, 8)}... deve ser rejeitado`);
+  }
+  for (const invalid of [
+    `sha256:${validDigest}`,
+    validDigest.toUpperCase(),
+    ` ${validDigest} `,
+    'abc123',
+    '',
+    null,
+    undefined,
+    42,
+  ]) {
+    assert.equal(isValidRawSha256Hex(invalid), false);
+  }
+
+  // 2. CanonicalHarnessSpec rejeita promptDigest placeholder (raiz e split)
+  for (const placeholder of placeholders) {
+    assert.throws(
+      () => validateCanonicalHarnessSpec({ ...CanonicalHarnessSpec, promptDigest: placeholder }),
+      /promptDigest SHA-256 válido/,
+    );
+    assert.throws(
+      () => validateCanonicalHarnessSpec({
+        harness: CanonicalHarnessSpec,
+        splitHarnesses: {
+          dev: { ...CanonicalHarnessSpec },
+          ood: { ...CanonicalHarnessSpec, promptDigest: placeholder },
+        },
+      }),
+      /promptDigest inválido no split \(ood\)/,
+    );
+  }
+
+  // 3. Effect Ledger rejeita receiptDigest placeholder em Commit
+  for (const placeholder of placeholders) {
+    assert.throws(
+      () => validateEffectLedgerTransition(EFFECT_LEDGER_STATES.EXECUTE, EFFECT_LEDGER_STATES.COMMIT, { receiptDigest: placeholder }),
+      /receiptDigest SHA-256 verificado/,
+    );
+  }
+
+  // 4. confirmExternalEffectWithEvidence rejeita resultDigest placeholder (fail-closed)
+  const governanceState = { authorityStatus: AUTHORITY_STATES.ACTIVE, revokedTokenIds: [], containmentEvents: [], recoveryRecords: [] };
+  const ledgerEntry = {
+    operationId: hash('placeholder-op'),
+    prepareId: 'prep-ph',
+    idempotencyKey: 'idem-ph',
+    envelopeDigest: hash('placeholder-env'),
+    capabilityTokenId: 'cap-ph-1',
+    actorId: 'ops-executor-1',
+    state: EFFECT_LEDGER_STATES.EXECUTE,
+    fence: 1,
+    transitions: [],
+  };
+  assert.throws(
+    () => confirmExternalEffectWithEvidence(ledgerEntry, {
+      operationId: ledgerEntry.operationId,
+      prepareId: ledgerEntry.prepareId,
+      idempotencyKey: ledgerEntry.idempotencyKey,
+      envelopeDigest: ledgerEntry.envelopeDigest,
+      resultDigest: '0'.repeat(64),
+      verifierId: 'independent-verifier',
+      evidenceSource: 'cryptographic_receipt',
+      outcomeStatus: 'confirmed',
+      verified: true,
+    }, { governanceState }),
+    /invalid_result_digest/,
+  );
+
+  // 5. executeVerifiableOperationalRecovery rejeita rollbackSnapshotDigest / restoredStateDigest placeholder
+  const revokedState = { authorityStatus: AUTHORITY_STATES.REVOKED, revokedTokenIds: [], containmentEvents: [], recoveryRecords: [] };
+  const rootPolicy = { policyId: 'root-p0-v1', policyAuthorityId: 'p0-authority', allowedEnvironments: ['sandbox-qualified'] };
+  const newCapabilityToken = { tokenId: 'cap-ph-2', revoked: false };
+  const reauthorization = { reauthorizationId: 'reauth-ph', policyId: 'root-p0-v1', authorityId: 'p0-authority', recoveryId: 'rec-ph', newTokenId: 'cap-ph-2', verified: true };
+  assert.throws(
+    () => executeVerifiableOperationalRecovery(revokedState, {
+      recoveryEvidence: {
+        recoveryId: 'rec-ph',
+        environment: 'sandbox-qualified',
+        rollbackSnapshotDigest: 'a'.repeat(64),
+        restoredStateDigest: validDigest,
+        verifierId: 'independent-verifier',
+        verified: true,
+      },
+      reauthorization,
+      newCapabilityToken,
+      rootPolicy,
+      executorActorId: 'ops-executor-1',
+    }),
+    /RecoveryEvidence verificado é obrigatório/,
+  );
+  assert.throws(
+    () => executeVerifiableOperationalRecovery(revokedState, {
+      recoveryEvidence: {
+        recoveryId: 'rec-ph',
+        environment: 'sandbox-qualified',
+        rollbackSnapshotDigest: validDigest,
+        restoredStateDigest: 'b'.repeat(64),
+        verifierId: 'independent-verifier',
+        verified: true,
+      },
+      reauthorization,
+      newCapabilityToken,
+      rootPolicy,
+      executorActorId: 'ops-executor-1',
+    }),
+    /RecoveryEvidence verificado é obrigatório/,
+  );
+
+  // 6. PreregisteredManifest rejeita metricSchemaDigest placeholder
+  const { manifest: validPrereg } = createSignedPreregManifest();
+  const placeholderPrereg = validatePreregisteredManifest({ ...validPrereg, metricSchemaDigest: 'f'.repeat(64) });
+  assert.equal(placeholderPrereg.valid, false);
+  assert.equal(placeholderPrereg.code, 'invalid_prereg_schema');
+
+  // 7. ReplicationBundleV1 e normalizeComputeAccounting rejeitam digests placeholder
+  const validAccounting = normalizeComputeAccounting({ tokens: 10, gpuSeconds: 1, wallTimeMs: 50 });
+  assert.throws(
+    () => normalizeComputeAccounting({ tokens: 10, gpuSeconds: 1, wallTimeMs: 50, costDigest: '0'.repeat(64) }),
+    /hash SHA-256 inválido ou ausente \(computeAccounting\.costDigest\)/,
+  );
+  for (const field of ['modelSha256', 'harnessSha256', 'seedCommitmentSha256']) {
+    assert.throws(
+      () => ReplicationBundleV1({
+        studyId: 'study-ph',
+        modelSha256: validDigest,
+        harnessSha256: validDigest,
+        seedCommitmentSha256: validDigest,
+        computeAccounting: validAccounting,
+        study: { id: 'study-ph' },
+        [field]: 'a'.repeat(64),
+      }),
+      new RegExp(`hash SHA-256 inválido ou ausente \\(${field}\\)`),
+    );
+  }
+
+  // 8. ThresholdLockGuard rejeita protocolDigest placeholder (minúsculo e maiúsculo)
+  for (const placeholder of ['0'.repeat(64), 'a'.repeat(64), 'F'.repeat(64)]) {
+    assert.throws(
+      () => new ThresholdLockGuard({ protocolDigest: placeholder, lockedThresholds: { minimumGain: 0.05 } }),
+      err => err instanceof ThresholdMutationError && err.receipt.mutatingFields.includes('protocolDigest'),
+    );
+  }
 });
