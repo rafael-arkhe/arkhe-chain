@@ -8,13 +8,18 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
-from tool_broker import parse_strict_json, strict_https_or_loopback_url
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import tool_broker  # noqa: E402
 
 
 def _validate_url(url, label):
-    return strict_https_or_loopback_url(url, label)
+    return tool_broker.strict_https_or_loopback_url(url, label)
 
 
 def _validate_pubkey_hex(value, label):
@@ -62,7 +67,7 @@ def qualify(
             json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
 
-    trust = parse_strict_json(Path(trust_path).read_bytes())
+    trust = tool_broker.parse_strict_json(Path(trust_path).read_bytes())
 
     def command(*args):
         return subprocess.run(
@@ -112,7 +117,7 @@ def qualify(
     sealed = command(*seal_args)
     if sealed.returncode:
         raise RuntimeError(sealed.stderr.decode(errors="replace"))
-    receipt = parse_strict_json(sealed.stdout)
+    receipt = tool_broker.parse_strict_json(sealed.stdout)
     save("receipt.json", receipt)
 
     verified = command(
@@ -120,11 +125,11 @@ def qualify(
     )
     if verified.returncode:
         raise RuntimeError(verified.stderr.decode(errors="replace"))
-    verification = parse_strict_json(verified.stdout)
+    verification = tool_broker.parse_strict_json(verified.stdout)
     save("verification.json", verification)
 
     # Negative check 1: tampered WER output digest must be rejected.
-    tampered = parse_strict_json((output / "portable-wer.json").read_bytes())
+    tampered = tool_broker.parse_strict_json((output / "portable-wer.json").read_bytes())
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
     rejected = command(
@@ -134,7 +139,7 @@ def qualify(
         raise AssertionError("tampered WER accepted")
 
     # Negative check 2: mismatched worker trust key must be rejected.
-    wrong_trust = parse_strict_json(json.dumps(trust, allow_nan=False))
+    wrong_trust = tool_broker.parse_strict_json(json.dumps(trust, allow_nan=False))
     if wrong_trust.get("worker_keys"):
         for entry in wrong_trust["worker_keys"]:
             entry["public_key"][0] ^= 1

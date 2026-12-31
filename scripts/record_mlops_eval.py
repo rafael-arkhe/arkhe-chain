@@ -716,9 +716,9 @@ def _load_and_audit_calibration_evidence(
     )
     if cal_scores is None or eval_scores is None:
         raise MlopsTrackingError(
-            "CalibrationShiftEvidence exige listas 'calibration_nonconformity_scores' e "
-            "'eval_nonconformity_scores' não nulas.",
-            reason="invalid_calibration_nonconformity_scores",
+            "CalibrationShiftEvidence exige listas não nulas em "
+            "'calibration_nonconformity_scores' e 'eval_nonconformity_scores'.",
+            reason="missing_conformal_scores",
         )
 
     evidence = CalibrationShiftEvidence(

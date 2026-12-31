@@ -23,6 +23,8 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any, Protocol, runtime_checkable
 
+from reality_compiler.canonical_ids import loads_strict_json_object
+
 # ---------------------------------------------------------------------------
 # Exceções tipadas (fail-closed)
 # ---------------------------------------------------------------------------
@@ -2309,8 +2311,10 @@ class ShaclShapeValidator:
                 )
 
         try:
-            payload = json.loads(node.payload_jcs)
-        except json.JSONDecodeError as exc:
+            payload = loads_strict_json_object(
+                node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+            )
+        except ValueError as exc:
             violations.append(f"payload_jcs inválido no nó {node.node_id!r}: {exc}")
             payload = None
 
@@ -2456,8 +2460,12 @@ class RealityIRGraph:
                 "is_synthetic": node.is_synthetic,
                 "source_id": node.source_id,
                 "observation_digest_sha256": node.observation_digest_sha256,
-                "payload": json.loads(node.payload_jcs),
-                "metadata": json.loads(node.metadata_jcs),
+                "payload": loads_strict_json_object(
+                    node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+                ),
+                "metadata": loads_strict_json_object(
+                    node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+                ),
             }
             for node in sorted(self.nodes, key=lambda n: n.node_id)
         ]
@@ -2466,7 +2474,10 @@ class RealityIRGraph:
                 "source_id": edge.source_id,
                 "target_id": edge.target_id,
                 "relation": edge.relation.value,
-                "metadata": json.loads(edge.metadata_jcs),
+                "metadata": loads_strict_json_object(
+                    edge.metadata_jcs,
+                    context=f"metadata_jcs da aresta ({edge.source_id!r} -> {edge.target_id!r})",
+                ),
             }
             for edge in sorted(
                 self.edges,
@@ -2501,7 +2512,9 @@ class RealityIRGraph:
             "edges": sorted_edges,
             "agents": sorted_agents,
             "activities": sorted_activities,
-            "metadata": json.loads(self.metadata_jcs),
+            "metadata": loads_strict_json_object(
+                self.metadata_jcs, context=f"metadata_jcs do grafo {self.graph_id!r}"
+            ),
         }
 
     def to_canonical_jcs(self) -> str:
@@ -3217,12 +3230,14 @@ class ExperimentalNanophotonicsProfile:
                 f"Nó inválido fornecido ao perfil experimental: {type(node).__name__}."
             )
         try:
-            parsed_meta = json.loads(node.metadata_jcs)
-        except json.JSONDecodeError as exc:
+            parsed_meta = loads_strict_json_object(
+                node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+            )
+        except ValueError as exc:
             raise EpistemicLaunderingError(
                 f"metadata_jcs inválido no nó {node.node_id!r}: {exc}."
             ) from exc
-        if not isinstance(parsed_meta, dict) or "evidence_tier" not in parsed_meta:
+        if "evidence_tier" not in parsed_meta:
             raise EpistemicLaunderingError(
                 f"Nó {node.node_id!r} não possui 'evidence_tier' declarado em metadata_jcs."
             )

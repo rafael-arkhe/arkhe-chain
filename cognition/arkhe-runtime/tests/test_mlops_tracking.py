@@ -3301,3 +3301,42 @@ def test_record_mlops_eval_null_calibration_scores_raise_mlops_error_even_under_
         check=False,
     )
     assert proc.returncode == 0, f"Falha sob -O: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_record_mlops_eval_read_json_object_and_conformal_scores_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Rejeita JSON frouxo em `_read_json_object` e scores conformais nulos mesmo sob `python -O`."""
+    record_mlops_eval = _load_record_mlops_eval_module()
+
+    # 1. `_read_json_object` deve rejeitar chaves duplicadas, colisão NFC, overflow 1e309 e lone surrogate.
+    bad_json_cases = (
+        ("duplicate_key", '{"a": 1, "a": 2}'),
+        ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+        ("float_overflow", '{"value": 1e309}'),
+        ("lone_surrogate", '{"note": "\\ud800"}'),
+    )
+    for case_name, raw_payload in bad_json_cases:
+        json_file = tmp_path / f"{case_name}.json"
+        json_file.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            record_mlops_eval._read_json_object(json_file, label="envelope")
+        assert exc_info.value.reason == "invalid_envelope_json"
+
+    # 2. `calibration_nonconformity_scores` ou `eval_nonconformity_scores` nulos devem falhar
+    #    explicitamente com `MlopsTrackingError(reason="missing_conformal_scores")` mesmo sob `python -O`.
+    base_cal_payload: dict[str, Any] = {
+        "confidences": [0.9, 0.8, 0.7, 0.6, 0.5],
+        "outcomes": [1, 1, 1, 0, 0],
+        "calibration_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+        "eval_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+    }
+    envelope = DriftEnvelope(max_ece=0.25, min_conformal_coverage_under_shift=0.50)
+    for null_field in ("calibration_nonconformity_scores", "eval_nonconformity_scores"):
+        payload = dict(base_cal_payload)
+        payload[null_field] = None
+        cal_file = tmp_path / f"null_{null_field}.json"
+        cal_file.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            record_mlops_eval._load_and_audit_calibration_evidence(cal_file, envelope=envelope)
+        assert exc_info.value.reason == "missing_conformal_scores"

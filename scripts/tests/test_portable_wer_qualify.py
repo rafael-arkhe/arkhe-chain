@@ -206,6 +206,53 @@ class PortableWerQualifyTests(unittest.TestCase):
                 journal=self.root / "journal.jsonl",
             )
 
+    def test_rejects_ssrf_credential_empty_host_and_crlf_urls(self):
+        bad_urls = [
+            "http://localhost.evil.com/sign",
+            "http://127.0.0.1.evil.com/sign",
+            "https://",
+            "https://user:pass@kms.example/sign",
+            "https://kms.example/sign\r\nX-Injected: 1",
+        ]
+        for field in ("worker_kms_url", "log_kms_url", "tsa_url"):
+            for idx, bad_url in enumerate(bad_urls):
+                with self.subTest(field=field, bad_url=bad_url):
+                    kwargs = {
+                        "worker_kms_url": "https://kms.example/sign",
+                        "worker_key_id": "w-1",
+                        "worker_public_key_hex": "11" * 32,
+                        "log_kms_url": "https://kms.example/sign",
+                        "log_key_id": "l-1",
+                        "log_public_key_hex": "22" * 32,
+                        "tsa_url": "https://tsa.example/rfc3161",
+                        "journal": self.root / "journal.jsonl",
+                    }
+                    kwargs[field] = bad_url
+                    with self.assertRaises(ValueError):
+                        harness.qualify(
+                            self.exe,
+                            self.native,
+                            self.trust,
+                            self.root / f"bad-url-{field}-{idx}",
+                            **kwargs,
+                        )
+
+    def test_rejects_all_zero_ed25519_public_key(self):
+        with self.assertRaises(ValueError):
+            harness.qualify(
+                self.exe,
+                self.native,
+                self.trust,
+                self.root / "zero-worker-key",
+                worker_kms_url="https://kms.example/sign",
+                worker_key_id="w-1",
+                worker_public_key_hex="0" * 64,
+                log_kms_url="https://kms.example/sign",
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
+                journal=self.root / "journal.jsonl",
+            )
+
     def test_qualify_rejects_non_strict_json_in_trust_and_cli_outputs(self):
         bad_trust = self.root / "bad-trust.json"
         bad_trust.write_text(
@@ -235,13 +282,13 @@ class PortableWerQualifyTests(unittest.TestCase):
         ):
             with self.subTest(bad_stdout=bad_stdout):
 
-                def fake_run(cmd, **kwargs):
+                def fake_run(cmd, _bad_stdout=bad_stdout, **kwargs):
                     bundle_path = Path(cmd[cmd.index("--output") + 1])
                     bundle_path.write_text(
                         json.dumps({"signed_wer": {"worker": {"output_digest": [5] * 32}}}),
                         encoding="utf-8",
                     )
-                    return subprocess.CompletedProcess(cmd, 0, bad_stdout, b"")
+                    return subprocess.CompletedProcess(cmd, 0, _bad_stdout, b"")
 
                 with patch.object(harness.subprocess, "run", side_effect=fake_run):
                     with self.assertRaises(ValueError):
@@ -250,6 +297,51 @@ class PortableWerQualifyTests(unittest.TestCase):
                             self.native,
                             self.trust,
                             self.root / f"out-bad-stdout-{idx}",
+                            worker_kms_url="https://kms.example/sign",
+                            worker_key_id="w-1",
+                            worker_public_key_hex="11" * 32,
+                            log_kms_url="https://kms.example/sign",
+                            log_key_id="l-1",
+                            log_public_key_hex="22" * 32,
+                            journal=self.root / "journal.jsonl",
+                        )
+
+    def test_rejects_duplicate_keys_and_float_overflow_in_trust_and_stdout(self):
+        bad_payloads = [
+            ("duplicate_key", '{"worker_public_key": [0], "worker_public_key": [1]}'),
+            ("float_overflow", '{"worker_public_key": [1e309]}'),
+        ]
+        for label, raw_json in bad_payloads:
+            with self.subTest(source="trust.json", case=label):
+                bad_trust = self.root / f"bad-trust-{label}.json"
+                bad_trust.write_text(raw_json, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    harness.qualify(
+                        self.exe,
+                        self.native,
+                        bad_trust,
+                        self.root / f"out-trust-{label}",
+                        worker_kms_url="https://kms.example/sign",
+                        worker_key_id="w-1",
+                        worker_public_key_hex="11" * 32,
+                        log_kms_url="https://kms.example/sign",
+                        log_key_id="l-1",
+                        log_public_key_hex="22" * 32,
+                        journal=self.root / "journal.jsonl",
+                    )
+
+            with self.subTest(source="seal_stdout", case=label):
+
+                def fake_seal_run(cmd, _raw=raw_json, **kwargs):
+                    return subprocess.CompletedProcess(cmd, 0, _raw.encode("utf-8"), b"")
+
+                with patch.object(harness.subprocess, "run", side_effect=fake_seal_run):
+                    with self.assertRaises(ValueError):
+                        harness.qualify(
+                            self.exe,
+                            self.native,
+                            self.trust,
+                            self.root / f"out-stdout-{label}",
                             worker_kms_url="https://kms.example/sign",
                             worker_key_id="w-1",
                             worker_public_key_hex="11" * 32,
@@ -313,13 +405,13 @@ class PortableWerQualifyTests(unittest.TestCase):
         ):
             with self.subTest(bad_stdout=bad_stdout):
 
-                def fake_run(cmd, **kwargs):
+                def fake_run(cmd, _bad_stdout=bad_stdout, **kwargs):
                     bundle_path = Path(cmd[cmd.index("--output") + 1])
                     bundle_path.write_text(
                         json.dumps({"signed_wer": {"worker": {"output_digest": [5] * 32}}}),
                         encoding="utf-8",
                     )
-                    return subprocess.CompletedProcess(cmd, 0, bad_stdout, b"")
+                    return subprocess.CompletedProcess(cmd, 0, _bad_stdout, b"")
 
                 with (
                     patch.dict(sys.modules, fake_modules),

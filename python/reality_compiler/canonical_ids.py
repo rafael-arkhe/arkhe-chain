@@ -11,9 +11,12 @@ Núcleo 100% Python 3.12 stdlib, imutável e determinístico.
 
 from __future__ import annotations
 
+import json
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Any, NoReturn
 
 CANONICAL_SPEC_DOCUMENT_ID: str = "REALITY-COMPILER-ARCHITECTURE-v0.1-draft"
 CANONICAL_SPEC_VERSION: str = "0.1.0-draft"
@@ -344,6 +347,56 @@ def canonical_test_ids_for_criterion(criterion_id: str) -> tuple[str, ...]:
     return tuple(TEST_BY_INVARIANT_ID[inv_id].test_id for inv_id in spec.invariant_ids)
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: valor numérico não finito proibido em JSON (AACA/F0.1): {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida (AACA/F0.1): {key!r}")
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            prev = seen_nfc[nfc_key]
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON duplicada (colisão NFC) proibida (AACA/F0.1): "
+                f"{prev!r} e {key!r}"
+            )
+        seen_nfc[nfc_key] = key
+        result[key] = value
+    return result
+
+
+def loads_strict_json_object(raw: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo fail-closed (AACA/F0.1).
+
+    Rejeita constantes não finitas (``NaN``, ``Infinity``, ``-Infinity``),
+    chaves duplicadas (incluindo colisões Unicode pós-NFC), JSON malformado
+    e raízes que não sejam objetos JSON (``dict``).
+    """
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"FAIL_CLOSED: {context} deve ser uma string JSON (recebido {type(raw).__name__})."
+        )
+    try:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FAIL_CLOSED: {context} inválido: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON na raiz.")
+    return parsed
+
+
 __all__ = [
     "ACCEPTANCE_CRITERIA_IDS",
     "ACCEPTANCE_CRITERIA_MANIFEST",
@@ -361,4 +414,5 @@ __all__ = [
     "InvariantSpec",
     "TestSpec",
     "canonical_test_ids_for_criterion",
+    "loads_strict_json_object",
 ]
