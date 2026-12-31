@@ -189,5 +189,93 @@
       "test_forged_match_flag": true,
       "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MATCH"
     }
+  ],
+  "bundle_vectors": [
+    {
+      "id": "bundle_valid_coupled_arm",
+      "description": "Pacote integrado válido com chave ARM do rádio (disarmed=1000, armed=2000) acoplada à faixa ativa [1700, 2100] do FC.",
+      "fc_arm_range": [1700, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "bundle_valid_armed_us_at_lower_bound",
+      "description": "Limite inclusivo: armed_us exatamente igual a range_start (1700) com disarmed_us fora da faixa deve ser aprovado.",
+      "fc_arm_range": [1700, 2000],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 1700
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "bundle_arm_coupling_armed_us_below_fc_range",
+      "description": "Acoplamento FC↔Rádio inválido: armed_us (1750) abaixo de modes.arm.range_start (1800) deve falhar fechado.",
+      "fc_arm_range": [1800, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 1750
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "bundle.arm_coupling"
+    },
+    {
+      "id": "bundle_arm_coupling_armed_us_above_fc_range",
+      "description": "Acoplamento FC↔Rádio inválido: armed_us (2000) acima de modes.arm.range_end (1900) deve falhar fechado.",
+      "fc_arm_range": [1700, 1900],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "bundle.arm_coupling"
+    },
+    {
+      "id": "bundle_arm_coupling_disarmed_us_inside_fc_range",
+      "description": "Acoplamento FC↔Rádio inseguro: disarmed_us (1000) dentro da faixa ativa de ARM [900, 2100] causaria acionamento desarmado e deve falhar fechado.",
+      "fc_arm_range": [900, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "bundle.arm_coupling"
+    },
+    {
+      "id": "bundle_arm_coupling_disarmed_us_at_range_start_boundary",
+      "description": "Limite inclusivo inseguro: disarmed_us (1000) igual a modes.arm.range_start (1000) sobrepõe a faixa ativa e deve falhar fechado.",
+      "fc_arm_range": [1000, 2100],
+      "radio_arm_switch": {
+        "aux_channel": "AUX1",
+        "disarmed_us": 1000,
+        "armed_us": 2000
+      },
+      "expected": "schema_error",
+      "expected_error_substring": "bundle.arm_coupling"
+    },
+    {
+      "id": "bundle_betaflight_manual_json_missing_motor_protocol_rejected",
+      "description": "Bypass por source_format=manual_json com firmware.family=Betaflight sem motor_protocol deve falhar fechado.",
+      "fc_source_format": "manual_json",
+      "fc_delete_fields": ["motor_protocol"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol"
+    },
+    {
+      "id": "bundle_betaflight_omitted_source_format_empty_serial_rx_rejected",
+      "description": "Bypass omitindo source_format com firmware.family=Betaflight e serial_rx_uarts vazio deve falhar fechado.",
+      "fc_delete_fields": ["source_format"],
+      "fc_serial_rx_uarts": [],
+      "expected": "schema_error",
+      "expected_error_substring": "serial_rx_uarts"
+    }
   ]
 }
