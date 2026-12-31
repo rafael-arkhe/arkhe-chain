@@ -63,8 +63,30 @@ OID_FULCIO_SOURCE_REPOSITORY_URI = ObjectIdentifier("1.3.6.1.4.1.57264.1.12")
 OID_FULCIO_SOURCE_REPOSITORY_DIGEST = ObjectIdentifier("1.3.6.1.4.1.57264.1.13")
 OID_FULCIO_SOURCE_REPOSITORY_REF = ObjectIdentifier("1.3.6.1.4.1.57264.1.16")
 
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada detectada: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não-finita rejeitada: {token!r}")
+
+
+def loads_strict_json(raw: str) -> Any:
+    """Decodifica JSON em modo estrito, rejeitando chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
 
 
 def utc_now_iso() -> str:
