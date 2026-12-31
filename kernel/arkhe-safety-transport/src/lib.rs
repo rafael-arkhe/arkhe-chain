@@ -16,6 +16,14 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::Semaphore;
 
+pub mod hardened_listener;
+#[cfg(unix)]
+pub use hardened_listener::{current_effective_uid, HardenedUnixConnection};
+pub use hardened_listener::{
+    HardenedConnectionGuard, HardenedUnixListener, HardenedUnixListenerConfig,
+    DEFAULT_HARDENED_SOCKET_MODE,
+};
+
 /// Limite padrão de clientes simultâneos aceitos por um servidor UDS do plano de segurança.
 pub const DEFAULT_UDS_MAX_CONCURRENT_CLIENTS: usize = 64;
 
