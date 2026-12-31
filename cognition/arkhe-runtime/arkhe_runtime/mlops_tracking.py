@@ -37,7 +37,12 @@ from typing import Any, Protocol, runtime_checkable
 from arkhe_runtime.aaca_algorithm_card import EpistemicState
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.f01_jcs_core import is_strict_hex
-from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
+from arkhe_runtime.http_egress import (
+    HttpEgressError,
+    fetch_bounded_bytes,
+    read_bounded_bytes,
+    validate_http_url_syntax,
+)
 from arkhe_runtime.model_artifact_manifest import (
     HarnessArtifactBlock,
     ModelArtifactManifest,
@@ -1763,8 +1768,16 @@ class MlflowOrLocalTracker:
             handle.write(line)
 
     def _log_to_mlflow(self, canonical_record: Mapping[str, Any], record_digest: str) -> None:
-        assert self._mlflow is not None
-        assert self._tracking_uri is not None
+        if self._mlflow is None:
+            raise MlopsTrackingError(
+                "FAIL_CLOSED: cliente MLflow não inicializado para _log_to_mlflow.",
+                reason="mlflow_unavailable",
+            )
+        if self._tracking_uri is None:
+            raise MlopsTrackingError(
+                "FAIL_CLOSED: MLFLOW_TRACKING_URI não definido para _log_to_mlflow.",
+                reason="mlflow_tracking_uri_missing",
+            )
         self._mlflow.set_tracking_uri(self._tracking_uri)
         self._mlflow.set_experiment(canonical_record["experiment_name"])
 
@@ -2078,10 +2091,13 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
         raise MlopsConfigError(
             f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
         )
-    if not (endpoint_url.startswith("http://") or endpoint_url.startswith("https://")):
+    try:
+        endpoint_url = validate_http_url_syntax(endpoint_url)
+    except HttpEgressError as exc:
         raise MlopsConfigError(
-            f"Remote DVC '{remote_name}' deve definir 'endpointurl' HTTP(S); recebido {endpoint_url!r}."
-        )
+            f"Remote DVC '{remote_name}' deve definir 'endpointurl' HTTP(S) válido; "
+            f"recebido {endpoint_url!r}: {exc}"
+        ) from exc
 
     return DvcRemoteConfig(
         remote_name=remote_name,
@@ -2283,12 +2299,13 @@ class MlflowHttpTracker:
             if tracking_uri is not None
             else os.environ.get("MLFLOW_TRACKING_URI", DEFAULT_MLFLOW_TRACKING_URI)
         )
-        cleaned = raw_uri.strip().rstrip("/")
-        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        try:
+            validated_uri = validate_http_url_syntax(raw_uri)
+        except HttpEgressError as exc:
             raise MlopsConfigError(
-                f"MLFLOW_TRACKING_URI deve ser uma URL HTTP(S) válida; recebido {raw_uri!r}."
-            )
-        self.tracking_uri = cleaned
+                f"MLFLOW_TRACKING_URI deve ser uma URL HTTP(S) válida; recebido {raw_uri!r}: {exc}"
+            ) from exc
+        self.tracking_uri = validated_uri.rstrip("/")
         self.timeout_seconds = float(timeout_seconds)
 
     def _request_json(

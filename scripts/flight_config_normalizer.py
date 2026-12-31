@@ -482,6 +482,16 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
         if isinstance(arm, dict):
             start = arm.get("range_start")
             end = arm.get("range_end")
+            if isinstance(start, float):
+                violations.append(
+                    f"{prefix}modes.arm.range_start: "
+                    f"range_start ({start}) deve ser inteiro estrito (float proibido)"
+                )
+            if isinstance(end, float):
+                violations.append(
+                    f"{prefix}modes.arm.range_end: "
+                    f"range_end ({end}) deve ser inteiro estrito (float proibido)"
+                )
             if _is_strict_int(start) and _is_strict_int(end) and start >= end:
                 violations.append(
                     f"{prefix}modes.arm.range_start: "
@@ -495,6 +505,16 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
                     continue
                 start = entry.get("range_start")
                 end = entry.get("range_end")
+                if isinstance(start, float):
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_start: "
+                        f"range_start ({start}) deve ser inteiro estrito (float proibido)"
+                    )
+                if isinstance(end, float):
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.range_end: "
+                        f"range_end ({end}) deve ser inteiro estrito (float proibido)"
+                    )
                 if _is_strict_int(start) and _is_strict_int(end) and start >= end:
                     violations.append(
                         f"{prefix}modes.additional_modes.{idx}.range_start: "
@@ -530,6 +550,17 @@ def _validate_bundle_arm_coupling(fc_payload: Any, radio_payload: Any) -> list[s
     range_end = arm.get("range_end")
     disarmed_us = arm_switch.get("disarmed_us")
     armed_us = arm_switch.get("armed_us")
+
+    for field_path, value in (
+        ("flight_controller.modes.arm.range_start", range_start),
+        ("flight_controller.modes.arm.range_end", range_end),
+        ("radio.arm_switch.disarmed_us", disarmed_us),
+        ("radio.arm_switch.armed_us", armed_us),
+    ):
+        if isinstance(value, float):
+            violations.append(
+                f"bundle.arm_coupling: {field_path} ({value}) deve ser inteiro estrito (float proibido)"
+            )
 
     if _is_strict_int(range_start) and _is_strict_int(range_end) and range_start < range_end:
         if _is_strict_int(disarmed_us) and range_start <= disarmed_us <= range_end:
@@ -584,10 +615,12 @@ def _build_strict_draft202012_validator() -> type[Any]:
     return validator_cls
 
 
-def __getattr__(name: str) -> Any:
-    if name == "StrictDraft202012Validator":
-        return _build_strict_draft202012_validator()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+try:
+    StrictDraft202012Validator: Any = _build_strict_draft202012_validator()
+    STRICT_INT_TYPE_CHECKER: Any = StrictDraft202012Validator.TYPE_CHECKER
+except ImportError:  # pragma: no cover - permite uso sem jsonschema na normalização pura
+    STRICT_INT_TYPE_CHECKER = None
+    StrictDraft202012Validator = None
 
 
 def validate_profile(
@@ -602,7 +635,11 @@ def validate_profile(
             f"FAIL_CLOSED: schema `{schema_filename}` não encontrado em {schemas_dir}"
         )
 
-    strict_validator_cls = _build_strict_draft202012_validator()
+    strict_validator_cls = (
+        StrictDraft202012Validator
+        if StrictDraft202012Validator is not None
+        else _build_strict_draft202012_validator()
+    )
     validator = strict_validator_cls(schemas_by_file[schema_filename], registry=registry)
     errors = sorted(validator.iter_errors(payload), key=lambda err: list(err.absolute_path))
     formatted: list[str] = []

@@ -167,6 +167,26 @@ class CognitionEvidenceTests(unittest.TestCase):
         self.assertIn("unittest", conformance_text)
         self.assertIn("discover", conformance_text)
 
+    def test_cognition_conformance_isolates_arkhe_perception_single_threaded(self):
+        import cognition_conformance as conf
+
+        commands = conf.build_cargo_test_commands("cargo")
+        perception_cmds = [cmd for cmd in commands if "arkhe-perception" in cmd]
+        self.assertEqual(
+            len(perception_cmds),
+            1,
+            f"arkhe-perception deve aparecer em exatamente um comando Cargo: {perception_cmds}",
+        )
+        perception_cmd = perception_cmds[0]
+        self.assertEqual(
+            perception_cmd,
+            ["cargo", "test", "-p", "arkhe-perception", "--locked", "--", "--test-threads=1"],
+            "arkhe-perception deve executar isolado com --test-threads=1 para preservar o orçamento EKF 1 kHz",
+        )
+        for cmd in commands:
+            if cmd is not perception_cmd:
+                self.assertNotIn("arkhe-perception", cmd)
+
 
 class AgiPreflightContractTests(unittest.TestCase):
     """Testes consumidores fail-closed para o preflight unificado cross-repo da AGI."""
