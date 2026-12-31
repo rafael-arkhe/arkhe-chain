@@ -200,7 +200,9 @@ impl RitualAnchorGateway for HttpRitualAnchorGateway {
             return Err(Error::Rejected("anchor gateway rejected request"));
         }
         let body_bytes = read_gateway_body_bounded(resp, MAX_GATEWAY_RESPONSE_BYTES).await?;
-        let body: GatewayCosignResponsePayload = serde_json::from_slice(&body_bytes)
+        let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&body_bytes)
+            .map_err(|_| Error::Rejected("invalid anchor gateway response"))?;
+        let body: GatewayCosignResponsePayload = serde_json::from_value(value)
             .map_err(|_| Error::Rejected("invalid anchor gateway response"))?;
         let (timestamp_proof, gen_time) = match body.timestamp_proof {
             AnchorTimestampProof::Rfc3161Cms {

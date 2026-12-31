@@ -119,7 +119,11 @@ pub struct StripeHttps {
     base_url: String,
 }
 impl StripeHttps {
-    fn build_client(test_key: &str, https_only: bool) -> StripeResult<reqwest::Client> {
+    fn build_client(
+        test_key: &str,
+        https_only: bool,
+        allow_loopback: bool,
+    ) -> StripeResult<reqwest::Client> {
         if !test_key.starts_with("sk_test_") || test_key.len() < 16 {
             return Err(StripeError::TestKeyRequired);
         }
@@ -128,31 +132,52 @@ impl StripeHttps {
         header.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, header);
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .https_only(https_only)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .user_agent("arkhe-ritual-stripe-test/0.1")
-            .build()
-            .map_err(|_| StripeError::Transport)
+        arkhe_core::egress::hardened_http_client_builder(
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            allow_loopback,
+        )
+        .default_headers(headers)
+        .https_only(https_only)
+        .user_agent("arkhe-ritual-stripe-test/0.1")
+        .build()
+        .map_err(|_| StripeError::Transport)
     }
 
     pub fn new(test_key: &str) -> StripeResult<Self> {
-        let client = Self::build_client(test_key, true)?;
+        let client = Self::build_client(test_key, true, false)?;
         Ok(Self {
             client,
             base_url: STRIPE_API_BASE_URL.to_owned(),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_base_url(test_key: &str, base_url: impl Into<String>) -> StripeResult<Self> {
-        let client = Self::build_client(test_key, false)?;
+    /// Constrói `StripeHttps` apontando exclusivamente para um endpoint de loopback
+    /// local (uso em testes de integração), preservando `.no_proxy()` e `SafeEgressResolver`.
+    pub fn with_base_url(test_key: &str, base_url: impl Into<String>) -> StripeResult<Self> {
+        let raw = base_url.into();
+        let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(&raw, true)
+            .map_err(|_| StripeError::Protocol("test base_url must target loopback"))?;
+        let host = parsed
+            .host_str()
+            .ok_or(StripeError::Protocol("test base_url must target loopback"))?;
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+        let is_loopback = lower == "localhost"
+            || lower.ends_with(".localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(arkhe_core::egress::is_loopback_ip);
+        if !is_loopback {
+            return Err(StripeError::Protocol("test base_url must target loopback"));
+        }
+        let client = Self::build_client(test_key, false, true)?;
         Ok(Self {
             client,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url: raw.trim().trim_end_matches('/').to_owned(),
         })
     }
 }
@@ -234,7 +259,9 @@ impl StripeTransport for StripeHttps {
         }
         // Raw body may contain client_secret: never log or persist it.
         let bytes = read_stripe_body_bounded(response, MAX_STRIPE_RESPONSE_BYTES).await?;
-        let body = serde_json::from_slice(&bytes)?;
+        let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes)
+            .map_err(|_| StripeError::Protocol("invalid or duplicate-key JSON response"))?;
+        let body: StripePaymentIntentSubset = serde_json::from_value(value)?;
         Ok(StripeResponse {
             status,
             request_id,
