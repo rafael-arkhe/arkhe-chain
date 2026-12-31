@@ -41,7 +41,9 @@ mod cross_process_consumers {
         SafetyLimits, SafetyPlaneClient, SafetyRejection, UnixSocketMcuServer,
         UnixSocketMcuTransport, WatchdogStage,
     };
-    use arkhe_kernel::mcu_unix_transport::MAX_RPC_LINE_BYTES;
+    use arkhe_kernel::mcu_unix_transport::{
+        DEFAULT_SERVER_IDLE_TIMEOUT, MAX_CONCURRENT_MCU_CLIENTS, MAX_RPC_LINE_BYTES,
+    };
     use arkhe_kernel::rt_frame_shm::rt_frame_shm_path_for_journal;
     use arkhe_safety_mcu::{
         compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
@@ -1125,6 +1127,338 @@ mod cross_process_consumers {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// Teste consumidor `ADR-001`/`AACA F0.1`: valida rejeição fail-closed de campos
+    /// desconhecidos (`#[serde(deny_unknown_fields)]`) e chaves JSON duplicadas tanto no
+    /// servidor (`UnixSocketMcuServer`) quanto no cliente (`UnixSocketMcuTransport`).
+    #[test]
+    fn adr001_uds_mcu_rejects_duplicate_json_keys_and_unknown_fields_fail_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        // 1. Lado servidor: UnixSocketMcuServer deve rejeitar campo desconhecido e chave duplicada.
+        let server_sock = temp_path("adr001-mcu-wire-server", "sock");
+        let _ = std::fs::remove_file(&server_sock);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xC1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xC2u8; 32]);
+        let server = UnixSocketMcuServer::new(
+            &server_sock,
+            current_uid_policy(),
+            test_joint_limits(),
+            mcu_sk,
+            gov_sk.verifying_key(),
+            true,
+        );
+        assert_eq!(server.max_concurrent_clients(), MAX_CONCURRENT_MCU_CLIENTS);
+        assert_eq!(server.idle_timeout(), DEFAULT_SERVER_IDLE_TIMEOUT);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("falha ao criar runtime Tokio para teste wire UDS");
+            rt.block_on(async move {
+                tokio::select! {
+                    _ = server.serve() => {}
+                    _ = shutdown_rx => {}
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server_sock.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket UDS do servidor MCU"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut raw = UnixStream::connect(&server_sock)
+            .expect("falha ao conectar cliente UDS bruto ao servidor MCU");
+        raw.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("falha ao configurar read_timeout");
+        raw.set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("falha ao configurar write_timeout");
+        let mut reader = BufReader::new(raw.try_clone().expect("falha ao clonar UnixStream"));
+
+        let mut send_and_read = |payload: &str| -> String {
+            raw.write_all(payload.as_bytes())
+                .expect("falha ao enviar frame NDJSON ao servidor MCU");
+            raw.flush().expect("falha ao flush no socket UDS");
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .expect("falha ao ler resposta NDJSON do servidor MCU");
+            assert!(n > 0, "servidor MCU encerrou conexão antes da resposta");
+            line
+        };
+
+        // Campo desconhecido em variante de McuRpcRequest deve ser rejeitado fail-closed.
+        let unknown_req_resp =
+            send_and_read("{\"TickWatchdog\":{\"now_ns\":1000,\"injected\":\"bypass\"}}\n");
+        assert!(
+            unknown_req_resp.contains("\"Err\"") && unknown_req_resp.contains("BusError"),
+            "servidor MCU deve rejeitar campo desconhecido na requisição RPC: {unknown_req_resp}"
+        );
+
+        // Chave JSON duplicada em requisição RPC deve ser rejeitada fail-closed via decode_json_line.
+        let dup_req_resp = send_and_read("{\"TickWatchdog\":{\"now_ns\":1000,\"now_ns\":2000}}\n");
+        assert!(
+            dup_req_resp.contains("\"Err\"")
+                && dup_req_resp.contains("BusError")
+                && dup_req_resp.contains("chave JSON duplicada"),
+            "servidor MCU deve rejeitar chave JSON duplicada via decode_json_line: {dup_req_resp}"
+        );
+
+        // Requisição legítima continua sendo atendida normalmente.
+        let ok_resp = send_and_read("\"HealthCheck\"\n");
+        assert_eq!(
+            ok_resp.trim(),
+            "\"Ok\"",
+            "servidor MCU deve continuar atendendo HealthCheck legítimo"
+        );
+
+        drop(reader);
+        drop(raw);
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.join();
+        let _ = std::fs::remove_file(&server_sock);
+
+        // 2. Lado cliente: UnixSocketMcuTransport deve rejeitar resposta com campo desconhecido
+        // e resposta com chave JSON duplicada.
+        let valid_limit = "{\"max_torque_nm\":20.0,\"max_velocity_radps\":2.0,\"min_position_rad\":-0.5,\"max_position_rad\":0.5}";
+        let mut unknown_limits = Vec::with_capacity(MCU_DOF_COUNT);
+        unknown_limits.push(
+            "{\"max_torque_nm\":20.0,\"max_velocity_radps\":2.0,\"min_position_rad\":-0.5,\"max_position_rad\":0.5,\"injected\":true}",
+        );
+        unknown_limits.extend(std::iter::repeat_n(valid_limit, MCU_DOF_COUNT - 1));
+        let unknown_resp_line = format!("{{\"JointLimits\":[{}]}}\n", unknown_limits.join(","));
+
+        let mut dup_limits = Vec::with_capacity(MCU_DOF_COUNT);
+        dup_limits.push(
+            "{\"max_torque_nm\":20.0,\"max_torque_nm\":999.0,\"max_velocity_radps\":2.0,\"min_position_rad\":-0.5,\"max_position_rad\":0.5}",
+        );
+        dup_limits.extend(std::iter::repeat_n(valid_limit, MCU_DOF_COUNT - 1));
+        let dup_resp_line = format!("{{\"JointLimits\":[{}]}}\n", dup_limits.join(","));
+
+        for (label, malformed_response) in [
+            ("campo desconhecido", unknown_resp_line),
+            ("chave JSON duplicada", dup_resp_line),
+        ] {
+            let rogue_sock = temp_path("adr001-mcu-wire-client", "sock");
+            let _ = std::fs::remove_file(&rogue_sock);
+            let rogue_sock_server = rogue_sock.clone();
+
+            let rogue_handle = std::thread::spawn(move || {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("falha ao criar runtime Tokio para servidor malformado");
+                rt.block_on(async move {
+                    let listener =
+                        arkhe_safety_transport::bind_restricted_unix_listener(&rogue_sock_server)
+                            .expect("falha ao abrir listener UDS 0o600 para teste cliente");
+                    if let Ok((stream, _)) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .expect("timeout aguardando conexão do cliente MCU")
+                    {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut r = TokioBufReader::new(read_half);
+                        let mut req_line = String::new();
+                        let _ = r.read_line(&mut req_line).await;
+                        let _ = write_half.write_all(malformed_response.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                    }
+                });
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !rogue_sock.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout aguardando socket UDS do servidor malformado ({label})"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            let transport = UnixSocketMcuTransport::new(
+                &rogue_sock,
+                Duration::from_secs(2),
+                current_uid_policy(),
+            )
+            .expect("falha ao criar UnixSocketMcuTransport");
+            let err = transport.joint_limits().expect_err(&format!(
+                "UnixSocketMcuTransport deve rejeitar resposta com {label} fail-closed"
+            ));
+            match err {
+                McuTransportError::BusError(detail) => {
+                    if label == "chave JSON duplicada" {
+                        assert!(
+                            detail.contains("chave JSON duplicada"),
+                            "rejeição de {label} deve passar por decode_json_line, obtido: {detail}"
+                        );
+                    }
+                }
+                other => panic!(
+                    "erro para {label} deve ser McuTransportError::BusError, obtido: {other:?}"
+                ),
+            }
+
+            let _ = rogue_handle.join();
+            let _ = std::fs::remove_file(&rogue_sock);
+        }
+    }
+
+    /// Teste consumidor `ADR-001`/`AACA F0.1`: valida que `UnixSocketMcuServer` aplica limite de
+    /// conexões simultâneas (`Semaphore::try_acquire_owned`) fechando excesso de forma fail-closed
+    /// e encerra conexões ociosas ao expirar `idle_timeout`, liberando os slots para novos clientes.
+    #[test]
+    fn adr001_uds_mcu_server_enforces_idle_timeout_and_connection_cap() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("adr001-mcu-limits", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xD1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xD2u8; 32]);
+        let idle_timeout = Duration::from_millis(120);
+        let server = UnixSocketMcuServer::new(
+            &sock_path,
+            current_uid_policy(),
+            test_joint_limits(),
+            mcu_sk,
+            gov_sk.verifying_key(),
+            true,
+        )
+        .with_server_limits(2, idle_timeout);
+        assert_eq!(server.max_concurrent_clients(), 2);
+        assert_eq!(server.idle_timeout(), idle_timeout);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("falha ao criar runtime Tokio para teste de limites UDS");
+            rt.block_on(async move {
+                tokio::select! {
+                    _ = server.serve() => {}
+                    _ = shutdown_rx => {}
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket UDS do servidor MCU com limites"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Abre 2 conexões válidas (atinge o teto max_concurrent_clients = 2) e confirma que
+        // ambas estão ativas e segurando permissões no servidor.
+        let connect_and_ping = |path: &Path| -> UnixStream {
+            let mut stream = UnixStream::connect(path).expect("falha ao conectar cliente UDS");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("falha ao configurar read_timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_millis(500)))
+                .expect("falha ao configurar write_timeout");
+            stream
+                .write_all(b"\"HealthCheck\"\n")
+                .expect("falha ao enviar HealthCheck");
+            stream.flush().expect("falha ao flush");
+            let mut reader = BufReader::new(stream.try_clone().expect("falha ao clonar stream"));
+            let mut resp = String::new();
+            let n = reader.read_line(&mut resp).expect("falha ao ler resposta");
+            assert!(
+                n > 0 && resp.trim() == "\"Ok\"",
+                "esperado Ok, obtido {resp:?}"
+            );
+            stream
+        };
+
+        let mut c1 = connect_and_ping(&sock_path);
+        let mut c2 = connect_and_ping(&sock_path);
+
+        // 3ª conexão simultânea excede max_concurrent_clients = 2 e deve ser fechada fail-closed.
+        let mut c3 = UnixStream::connect(&sock_path).expect("falha ao iniciar 3ª conexão UDS");
+        c3.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("falha ao configurar read_timeout em c3");
+        c3.set_write_timeout(Some(Duration::from_millis(500)))
+            .expect("falha ao configurar write_timeout em c3");
+        let write_res = c3.write_all(b"\"HealthCheck\"\n");
+        let mut c3_buf = Vec::new();
+        let c3_rejected = match write_res {
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            Ok(()) => match c3.read_to_end(&mut c3_buf) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+            },
+        };
+        assert!(
+            c3_rejected,
+            "3ª conexão acima de max_concurrent_clients=2 deve ser encerrada fail-closed; resposta={:?}",
+            String::from_utf8_lossy(&c3_buf)
+        );
+        drop(c3);
+
+        // Mantém c1 e c2 ociosas além do idle_timeout (120 ms) e verifica encerramento pelo servidor.
+        std::thread::sleep(Duration::from_millis(260));
+        for (idx, conn) in [(1usize, &mut c1), (2usize, &mut c2)] {
+            let mut buf = [0u8; 64];
+            let read_res = conn.read(&mut buf);
+            let closed_on_idle = match &read_res {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+            };
+            assert!(
+                closed_on_idle,
+                "conexão ociosa c{idx} deve ser encerrada pelo servidor após idle_timeout; read_res={read_res:?}"
+            );
+        }
+        drop(c1);
+        drop(c2);
+
+        // Após expiração das conexões ociosas, os permits do semáforo devem ter sido liberados
+        // e um novo cliente legítimo deve conseguir realizar health_check.
+        let healthy =
+            UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
+                .expect("falha ao criar UnixSocketMcuTransport pós-timeout");
+        healthy
+            .health_check()
+            .expect("servidor MCU deve liberar slots e atender novo cliente após idle_timeout");
+
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.join();
         let _ = std::fs::remove_file(&sock_path);
     }
 }
