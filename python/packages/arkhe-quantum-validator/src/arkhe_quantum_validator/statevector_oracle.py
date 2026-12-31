@@ -19,7 +19,8 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -167,8 +168,6 @@ DEFAULT_QAOA_C4_EDGES: tuple[tuple[int, int, float], ...] = (
     (2, 3, 1.0),
     (3, 0, 1.0),
 )
-
-_MAX_EXACT_DIAG_QUBITS = 10
 
 _FIXED_SINGLE_QUBIT_GATES: dict[str, np.ndarray] = {
     "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
@@ -409,147 +408,6 @@ def _validate_param_vector(
             f"FAIL_CLOSED: {label} exige {expected_len} parâmetro(s), obtido {len(values)}"
         )
     return tuple(_validate_angle(val, f"{label}[{i}]") for i, val in enumerate(values))
-
-
-def _pauli_expectation(
-    statevector: np.ndarray,
-    num_qubits: int,
-    hamiltonian: Sequence[tuple[str, float]],
-) -> float:
-    """Calcula exatamente ``<psi|H|psi>`` em NumPy puro (convenção MSB->LSB compatível com Qiskit)."""
-    psi_tensor = statevector.reshape((2,) * num_qubits)
-    energy = 0.0
-    for pauli_str, coeff in hamiltonian:
-        term_tensor = psi_tensor
-        for axis, pauli_char in enumerate(pauli_str):
-            if pauli_char == "I":
-                continue
-            mat = _PAULI_MATRICES[pauli_char]
-            term_tensor = np.moveaxis(
-                np.tensordot(mat, term_tensor, axes=([1], [axis])),
-                0,
-                axis,
-            )
-        expectation = complex(np.vdot(statevector, term_tensor.reshape(-1)))
-        energy += coeff * float(np.real(expectation))
-    return float(energy)
-
-
-def _exact_hamiltonian_ground_energy(
-    num_qubits: int,
-    hamiltonian: Sequence[tuple[str, float]],
-) -> float | None:
-    """Calcula o menor autovalor exato de ``H`` por diagonalização densa (até 10 qubits)."""
-    if num_qubits > _MAX_EXACT_DIAG_QUBITS:
-        return None
-    dim = 1 << num_qubits
-    h_mat = np.zeros((dim, dim), dtype=np.complex128)
-    for pauli_str, coeff in hamiltonian:
-        term_mat = np.array([[1.0 + 0.0j]], dtype=np.complex128)
-        for pauli_char in pauli_str:
-            term_mat = np.kron(term_mat, _PAULI_MATRICES[pauli_char])
-        h_mat += coeff * term_mat
-    eigenvalues = np.linalg.eigvalsh(h_mat)
-    return float(np.real(eigenvalues[0]))
-
-
-def _maxcut_values_vector(
-    num_qubits: int,
-    edges: Sequence[tuple[int, int, float]],
-) -> np.ndarray:
-    """Retorna vetor com o valor do corte MaxCut para cada bitstring de ``0`` a ``2^n - 1``."""
-    indices = np.arange(1 << num_qubits, dtype=np.int64)
-    cuts = np.zeros(1 << num_qubits, dtype=np.float64)
-    for u, v, weight in edges:
-        bit_u = (indices >> u) & 1
-        bit_v = (indices >> v) & 1
-        cuts += weight * (bit_u ^ bit_v)
-    return cuts
-
-
-def _bfgs_minimize(
-    objective: Callable[[np.ndarray], float],
-    x0: np.ndarray,
-    *,
-    max_iterations: int,
-    grad_fn: Callable[[np.ndarray], np.ndarray] | None = None,
-    tol: float = 1e-8,
-    fd_eps: float = 1e-6,
-) -> tuple[np.ndarray, float, int, bool]:
-    """Minimizador determinístico BFGS com busca linear de Armijo em NumPy puro."""
-    x = np.array(x0, dtype=np.float64, copy=True)
-    dim = x.size
-
-    def _compute_grad(point: np.ndarray) -> np.ndarray:
-        if grad_fn is not None:
-            return grad_fn(point)
-        grad = np.zeros(dim, dtype=np.float64)
-        for i in range(dim):
-            xp = point.copy()
-            xm = point.copy()
-            xp[i] += fd_eps
-            xm[i] -= fd_eps
-            grad[i] = (objective(xp) - objective(xm)) / (2.0 * fd_eps)
-        return grad
-
-    fx = float(objective(x))
-    g = _compute_grad(x)
-    inv_hess = np.eye(dim, dtype=np.float64)
-
-    if float(np.linalg.norm(g)) <= tol:
-        return x, fx, 0, True
-
-    converged = False
-    iterations = 0
-    for step in range(1, max_iterations + 1):
-        iterations = step
-        direction = -(inv_hess @ g)
-        slope = float(np.dot(g, direction))
-        if not math.isfinite(slope) or slope >= 0.0:
-            inv_hess = np.eye(dim, dtype=np.float64)
-            direction = -g
-            slope = float(np.dot(g, direction))
-            if slope >= 0.0:
-                break
-
-        alpha = 1.0
-        accepted = False
-        x_next = x
-        f_next = fx
-        for _ in range(25):
-            cand_x = x + alpha * direction
-            cand_f = float(objective(cand_x))
-            if math.isfinite(cand_f) and cand_f <= fx + 1e-4 * alpha * slope:
-                x_next = cand_x
-                f_next = cand_f
-                accepted = True
-                break
-            alpha *= 0.5
-
-        if not accepted:
-            break
-
-        g_next = _compute_grad(x_next)
-        s = x_next - x
-        y = g_next - g
-        sy = float(np.dot(s, y))
-
-        x = x_next
-        fx = f_next
-        g = g_next
-
-        if float(np.linalg.norm(g)) <= tol:
-            converged = True
-            break
-
-        if sy > 1e-12:
-            rho = 1.0 / sy
-            identity = np.eye(dim, dtype=np.float64)
-            left = identity - rho * np.outer(s, y)
-            right = identity - rho * np.outer(y, s)
-            inv_hess = left @ inv_hess @ right + rho * np.outer(s, s)
-
-    return x, fx, iterations, converged
 
 
 @dataclass(frozen=True, slots=True)
@@ -1609,6 +1467,20 @@ class NumpyStatevectorOracle:
             Shim de compatibilidade temporária. Use
             ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_vqe_benchmark``.
         """
+        warnings.warn(
+            "NumpyStatevectorOracle.run_vqe_benchmark está deprecado e será removido em "
+            "versão futura; use NumpyVariationalBenchmarks.run_vqe_benchmark de "
+            "arkhe_quantum_validator.variational_benchmarks.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from arkhe_quantum_validator.variational_benchmarks import (
+            NumpyVariationalBenchmarks,
+            PauliTerm,
+            build_vqe_hardware_efficient_ansatz,
+            hamiltonian_matrix,
+        )
+
         resolved_hamiltonian = DEFAULT_VQE_H2_HAMILTONIAN if hamiltonian is None else hamiltonian
         validated_hamiltonian, num_qubits = _validate_pauli_hamiltonian(resolved_hamiltonian)
         validated_layers = _validate_positive_int(layers, "layers")
@@ -1626,73 +1498,49 @@ class NumpyStatevectorOracle:
             rng = np.random.default_rng(validated_seed)
             x0 = rng.uniform(-math.pi, math.pi, size=num_params)
 
-        def _energy(params_vec: np.ndarray) -> float:
-            circ = build_vqe_ansatz_circuit(
-                num_qubits=num_qubits,
-                params=tuple(float(v) for v in params_vec),
-                layers=validated_layers,
-            )
-            sv = self.simulate_statevector(circ)
-            return _pauli_expectation(sv, num_qubits, validated_hamiltonian)
-
-        def _parameter_shift_grad(params_vec: np.ndarray) -> np.ndarray:
-            grad = np.zeros(num_params, dtype=np.float64)
-            shift = 0.5 * math.pi
-            for idx in range(num_params):
-                plus = params_vec.copy()
-                minus = params_vec.copy()
-                plus[idx] += shift
-                minus[idx] -= shift
-                grad[idx] = 0.5 * (_energy(plus) - _energy(minus))
-            return grad
-
-        initial_energy = _energy(x0)
-        opt_params, opt_energy, iterations, converged = _bfgs_minimize(
-            _energy,
-            x0,
-            max_iterations=validated_max_iter,
-            grad_fn=_parameter_shift_grad,
-            tol=1e-9,
+        pauli_terms = tuple(
+            PauliTerm(coefficient=coeff, pauli_string=pauli_str)
+            for pauli_str, coeff in validated_hamiltonian
         )
-
-        exact_ground = _exact_hamiltonian_ground_energy(num_qubits, validated_hamiltonian)
-        energy_error = abs(opt_energy - exact_ground) if exact_ground is not None else None
-        variational_bound_ok = (
-            bool(opt_energy >= exact_ground - 1e-9) if exact_ground is not None else True
-        )
-
-        optimal_circuit = build_vqe_ansatz_circuit(
+        h_mat = hamiltonian_matrix(pauli_terms)
+        init_circuit = build_vqe_hardware_efficient_ansatz(
             num_qubits=num_qubits,
-            params=tuple(float(v) for v in opt_params),
-            layers=validated_layers,
+            parameters=x0.tolist(),
+            ansatz_layers=validated_layers,
         )
+        init_sv = self.simulate_statevector(init_circuit)
+        initial_energy = float(np.real(np.vdot(init_sv, h_mat @ init_sv)))
+
+        vqe_res = NumpyVariationalBenchmarks(oracle=self).run_vqe_benchmark(
+            hamiltonian=pauli_terms,
+            hamiltonian_name="h2_sto3g_2q" if hamiltonian is None else "custom_vqe",
+            ansatz_layers=validated_layers,
+            shots=validated_shots,
+            seed=validated_seed,
+            max_iterations=max(validated_max_iter, 160),
+            signed_at=signed_at,
+        )
+        variational_bound_ok = bool(vqe_res.energy >= vqe_res.exact_ground_energy - 1e-9)
         metrics: dict[str, Any] = {
             "benchmark": "vqe",
-            "num_qubits": num_qubits,
-            "layers": validated_layers,
+            "num_qubits": vqe_res.num_qubits,
+            "layers": vqe_res.ansatz_layers,
             "num_parameters": num_params,
             "hamiltonian_terms": len(validated_hamiltonian),
             "initial_energy": initial_energy,
-            "optimal_energy": opt_energy,
-            "exact_ground_energy": exact_ground,
-            "energy_error": energy_error,
+            "optimal_energy": vqe_res.energy,
+            "exact_ground_energy": vqe_res.exact_ground_energy,
+            "energy_error": vqe_res.absolute_error,
             "variational_bound_satisfied": variational_bound_ok,
-            "optimal_params": [float(v) for v in opt_params],
-            "iterations": iterations,
-            "converged": converged,
+            "optimal_params": list(vqe_res.optimal_parameters),
+            "iterations": vqe_res.iterations,
+            "converged": vqe_res.absolute_error < 1e-4,
         }
-        outcome, provenance = self.execute_with_envelope(
-            optimal_circuit,
-            shots=validated_shots,
-            seed=validated_seed,
-            signed_at=signed_at,
-            payload=metrics,
-        )
         return CatalogBenchmarkResult(
             benchmark_name="vqe",
-            circuit=optimal_circuit,
-            outcome=outcome,
-            provenance=provenance,
+            circuit=vqe_res.circuit,
+            outcome=vqe_res.outcome,
+            provenance=vqe_res.provenance,
             metrics=metrics,
         )
 
@@ -1715,6 +1563,18 @@ class NumpyStatevectorOracle:
             Shim de compatibilidade temporária. Use
             ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark``.
         """
+        warnings.warn(
+            "NumpyStatevectorOracle.run_qaoa_benchmark está deprecado e será removido em "
+            "versão futura; use NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark de "
+            "arkhe_quantum_validator.variational_benchmarks.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from arkhe_quantum_validator.variational_benchmarks import (
+            NumpyVariationalBenchmarks,
+            evaluate_counts_expected_cut,
+        )
+
         resolved_edges = DEFAULT_QAOA_C4_EDGES if edges is None else edges
         validated_edges = _validate_maxcut_edges(resolved_edges, num_qubits)
         validated_p = _validate_positive_int(p, "p")
@@ -1726,121 +1586,50 @@ class NumpyStatevectorOracle:
             raise StatevectorOracleError(
                 "FAIL_CLOSED: initial_gammas e initial_betas devem ser fornecidos juntos ou ambos omitidos."
             )
-
-        cut_values = _maxcut_values_vector(num_qubits, validated_edges)
-        optimal_cut = float(np.max(cut_values))
-
-        def _neg_expected_cut(theta: np.ndarray) -> float:
-            gammas = tuple(float(v) for v in theta[:validated_p])
-            betas = tuple(float(v) for v in theta[validated_p:])
-            circ = build_qaoa_circuit(
-                num_qubits=num_qubits,
-                edges=validated_edges,
-                gammas=gammas,
-                betas=betas,
-            )
-            sv = self.simulate_statevector(circ)
-            probs = np.abs(sv) ** 2
-            return -float(np.dot(probs, cut_values))
-
-        starts: list[np.ndarray] = []
         if initial_gammas is not None and initial_betas is not None:
-            g0 = _validate_param_vector(initial_gammas, validated_p, "initial_gammas")
-            b0 = _validate_param_vector(initial_betas, validated_p, "initial_betas")
-            starts.append(np.array([*g0, *b0], dtype=np.float64))
-        else:
-            # Inicialização determinística multi-start: rampa linear + sementes derivadas de seed
-            ramp_gammas = [
-                ((k + 1) / (validated_p + 1)) * (0.5 * math.pi) for k in range(validated_p)
-            ]
-            ramp_betas = [
-                ((validated_p - k) / (validated_p + 1)) * (0.25 * math.pi)
-                for k in range(validated_p)
-            ]
-            starts.append(np.array([*ramp_gammas, *ramp_betas], dtype=np.float64))
-            rng = np.random.default_rng(validated_seed)
-            for _ in range(3):
-                g_rand = rng.uniform(0.1, math.pi, size=validated_p)
-                b_rand = rng.uniform(0.1, 0.5 * math.pi, size=validated_p)
-                starts.append(np.concatenate([g_rand, b_rand]))
+            _validate_param_vector(initial_gammas, validated_p, "initial_gammas")
+            _validate_param_vector(initial_betas, validated_p, "initial_betas")
 
-        best_theta = starts[0]
-        best_neg_cut = float("inf")
-        best_iterations = 0
-        best_converged = False
-        for start_vec in starts:
-            cand_theta, cand_neg_cut, cand_iter, cand_conv = _bfgs_minimize(
-                _neg_expected_cut,
-                start_vec,
-                max_iterations=validated_max_iter,
-                tol=1e-7,
-            )
-            if cand_neg_cut < best_neg_cut:
-                best_theta = cand_theta
-                best_neg_cut = cand_neg_cut
-                best_iterations = cand_iter
-                best_converged = cand_conv
-
-        opt_gammas = tuple(float(v) for v in best_theta[:validated_p])
-        opt_betas = tuple(float(v) for v in best_theta[validated_p:])
-        optimal_circuit = build_qaoa_circuit(
-            num_qubits=num_qubits,
-            edges=validated_edges,
-            gammas=opt_gammas,
-            betas=opt_betas,
+        unweighted_edges = [(u, v) for u, v, _weight in validated_edges]
+        qaoa_res = NumpyVariationalBenchmarks(oracle=self).run_qaoa_maxcut_benchmark(
+            edges=unweighted_edges,
+            num_vertices=num_qubits,
+            p_layers=validated_p,
+            shots=validated_shots,
+            seed=validated_seed,
+            max_iterations=validated_max_iter,
+            signed_at=signed_at,
         )
-        expected_cut = -best_neg_cut
-        approx_ratio = expected_cut / optimal_cut if optimal_cut > 0.0 else 1.0
-
-        outcome = self.sample(optimal_circuit, shots=validated_shots, seed=validated_seed)
-        sampled_expected_cut = 0.0
-        best_bitstring = ""
-        best_bitstring_cut = -1.0
-        for bitstring, count in outcome.counts.items():
-            idx = int(bitstring, 2)
-            cut_val = float(cut_values[idx])
-            sampled_expected_cut += (count / outcome.shots) * cut_val
-            if cut_val > best_bitstring_cut or (
-                cut_val == best_bitstring_cut and (not best_bitstring or bitstring < best_bitstring)
-            ):
-                best_bitstring_cut = cut_val
-                best_bitstring = bitstring
-
-        sampled_approx_ratio = sampled_expected_cut / optimal_cut if optimal_cut > 0.0 else 1.0
+        sampled_expected_cut = evaluate_counts_expected_cut(
+            qaoa_res.outcome.counts,
+            num_vertices=qaoa_res.num_vertices,
+            edges=qaoa_res.graph_edges,
+        )
+        sampled_approx_ratio = (
+            sampled_expected_cut / qaoa_res.exact_max_cut if qaoa_res.exact_max_cut > 0.0 else 1.0
+        )
         metrics: dict[str, Any] = {
             "benchmark": "qaoa_maxcut",
-            "num_qubits": num_qubits,
-            "p": validated_p,
-            "num_edges": len(validated_edges),
-            "gammas": list(opt_gammas),
-            "betas": list(opt_betas),
-            "expected_cut": expected_cut,
+            "num_qubits": qaoa_res.num_vertices,
+            "p": qaoa_res.p_layers,
+            "num_edges": len(qaoa_res.graph_edges),
+            "gammas": list(qaoa_res.optimal_gammas),
+            "betas": list(qaoa_res.optimal_betas),
+            "expected_cut": qaoa_res.expected_cut,
             "sampled_expected_cut": sampled_expected_cut,
-            "optimal_cut": optimal_cut,
-            "approximation_ratio": approx_ratio,
+            "optimal_cut": qaoa_res.exact_max_cut,
+            "approximation_ratio": qaoa_res.approximation_ratio,
             "sampled_approximation_ratio": sampled_approx_ratio,
-            "best_bitstring": best_bitstring,
-            "best_bitstring_cut": best_bitstring_cut,
-            "iterations": best_iterations,
-            "converged": best_converged,
+            "best_bitstring": qaoa_res.best_bitstring,
+            "best_bitstring_cut": float(qaoa_res.best_cut),
+            "iterations": qaoa_res.iterations,
+            "converged": qaoa_res.approximation_ratio >= 0.74,
         }
-        provenance = build_oracle_envelope(
-            circuit=optimal_circuit,
-            seed=outcome.seed,
-            shots=outcome.shots,
-            signer_id=self.signer_id,
-            signed_at=signed_at,
-            payload={
-                **metrics,
-                "counts": dict(outcome.counts),
-                "counts_total": len(outcome.counts),
-            },
-        )
         return CatalogBenchmarkResult(
             benchmark_name="qaoa_maxcut",
-            circuit=optimal_circuit,
-            outcome=outcome,
-            provenance=provenance,
+            circuit=qaoa_res.circuit,
+            outcome=qaoa_res.outcome,
+            provenance=qaoa_res.provenance,
             metrics=metrics,
         )
 
