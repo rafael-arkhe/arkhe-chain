@@ -5680,6 +5680,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-safety-transport",
  "arkhe-telemetry",
  "arkhe-warden",
  "arkhe-zkvm-prover",
