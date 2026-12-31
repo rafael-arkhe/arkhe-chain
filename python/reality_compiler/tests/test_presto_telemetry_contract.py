@@ -27,12 +27,16 @@ from reality_compiler.ir_contracts import (  # noqa: E402
     EpistemicLaunderingError,
 )
 from reality_compiler.presto_telemetry_contract import (  # noqa: E402
+    CANONICAL_SDLC_PHASES,
     DORA_TO_PRESTO_METRIC_ID,
+    DORA_TO_PRESTO_PHASE_MAP,
     EXPECTED_PRESTO_METRIC_COUNT,
     EXPECTED_SDLC_PHASE_COUNT,
     PDM_CONTRACT_VERSION,
+    PRESTO_MAPPING_SCHEMA_VERSION,
     PRESTO_METRIC_CATALOG,
     PRESTO_METRICS_BY_ID,
+    PRESTO_PHASE_METRIC_COUNTS,
     PROXY_ADAPTERS,
     REAL_PROXY_DATASETS,
     ClaimScope,
@@ -89,6 +93,22 @@ def test_taxonomy_has_164_metrics_across_8_sdlc_phases() -> None:
         "lead_time",
         "change_failure_rate",
         "mttr",
+    }
+    assert dict(PRESTO_PHASE_METRIC_COUNTS) == {
+        SdlcPhase.PLANNING: 18,
+        SdlcPhase.DESIGN: 18,
+        SdlcPhase.IMPLEMENTATION: 24,
+        SdlcPhase.CODE_REVIEW: 20,
+        SdlcPhase.BUILD_CI: 22,
+        SdlcPhase.TESTING_QA: 22,
+        SdlcPhase.RELEASE_DEPLOYMENT: 20,
+        SdlcPhase.OPERATIONS_MAINTENANCE: 20,
+    }
+    assert dict(DORA_TO_PRESTO_PHASE_MAP) == {
+        "lead_time": SdlcPhase.CODE_REVIEW,
+        "change_failure_rate": SdlcPhase.BUILD_CI,
+        "deployment_frequency": SdlcPhase.RELEASE_DEPLOYMENT,
+        "mttr": SdlcPhase.OPERATIONS_MAINTENANCE,
     }
 
     with pytest.raises(PrestoSchemaValidationError):
@@ -385,6 +405,138 @@ def test_dora_v1_readonly_bridge_projects_metrics_without_mutation() -> None:
     extra_root["unexpected_key"] = 123
     with pytest.raises(PrestoSchemaValidationError):
         project_dora_v1_report_readonly(extra_root)
+    assert projection.presto_phase_mapping_validated is False
+
+
+def _sample_sdlc_presto_phase_mapping() -> dict[str, Any]:
+    """Constrói bloco `sdlc_presto_phase_mapping` conforme emitido por `dora_metrics.py --include-presto-mapping`."""
+    metrics_by_phase: dict[SdlcPhase, list[str]] = {phase: [] for phase in CANONICAL_SDLC_PHASES}
+    for dora_metric, phase in DORA_TO_PRESTO_PHASE_MAP.items():
+        metrics_by_phase[phase].append(dora_metric)
+
+    return {
+        "schema_version": PRESTO_MAPPING_SCHEMA_VERSION,
+        "taxonomy_total_metrics": 164,
+        "taxonomy_phases_count": 8,
+        "registered_proxy_adapters": ["GHALogs", "Perfherder", "SQuaD", "TravisTorrent"],
+        "active_proxy_adapters": ["GHALogs"],
+        "evidence_origin": "fixture",
+        "epistemic_guard": {
+            "anti_overclaim_enforced": True,
+            "production_uptime_supported": False,
+            "production_uptime_claim_status": "forbidden_proxy_only",
+            "scope_boundary": "ci_delivery_proxy_only",
+            "reality_compiler_invariants": ["RC-I01", "RC-I15"],
+            "forbids_origins_for_production_uptime": [
+                "external_proxy",
+                "fixture",
+                "github_proxy",
+                "synthetic",
+            ],
+        },
+        "phases": [
+            {
+                "phase": phase.value,
+                "catalog_metric_count": PRESTO_PHASE_METRIC_COUNTS[phase],
+                "mapped_dora_metrics": metrics_by_phase[phase],
+                "coverage_status": "proxy_mapped"
+                if metrics_by_phase[phase]
+                else "unmapped_in_dora",
+                "proxy_adapter": "GHALogs" if metrics_by_phase[phase] else None,
+                "production_uptime_claim_allowed": False,
+            }
+            for phase in CANONICAL_SDLC_PHASES
+        ],
+        "dora_metric_bindings": [
+            {
+                "dora_metric": dora_metric,
+                "presto_phase": DORA_TO_PRESTO_PHASE_MAP[dora_metric].value,
+                "proxy_adapter": "GHALogs",
+                "evidence_origin": "fixture",
+                "is_proxy": True,
+                "allows_production_uptime_claim": False,
+                "repositories_observed": 1,
+                "windows_observed": ["7d", "30d"],
+            }
+            for dora_metric in (
+                "lead_time",
+                "change_failure_rate",
+                "deployment_frequency",
+                "mttr",
+            )
+        ],
+    }
+
+
+def test_dora_v1_readonly_bridge_accepts_and_validates_presto_phase_mapping_block() -> None:
+    """Consumidor valida `dora-report.v1` com bloco `sdlc_presto_phase_mapping` e bloqueia overclaim/chaves desconhecidas."""
+    payload = _sample_dora_v1_report()
+    payload["sdlc_presto_phase_mapping"] = _sample_sdlc_presto_phase_mapping()
+    snapshot_before = copy.deepcopy(payload)
+
+    projection = project_dora_v1_report_readonly(payload)
+    assert payload == snapshot_before
+    assert projection.presto_phase_mapping_validated is True
+    assert projection.repositories_count == 1
+    assert len(projection.projected_metrics) == 4
+
+    # 1) Bloqueia overclaim epistêmico (PrestoClaimBoundaryError)
+    overclaim_uptime = copy.deepcopy(payload)
+    overclaim_uptime["sdlc_presto_phase_mapping"]["epistemic_guard"][
+        "production_uptime_supported"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_uptime)
+
+    overclaim_status = copy.deepcopy(payload)
+    overclaim_status["sdlc_presto_phase_mapping"]["epistemic_guard"][
+        "production_uptime_claim_status"
+    ] = "production_uptime_claimed"
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_status)
+
+    overclaim_phase = copy.deepcopy(payload)
+    overclaim_phase["sdlc_presto_phase_mapping"]["phases"][-1][
+        "production_uptime_claim_allowed"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_phase)
+
+    overclaim_binding = copy.deepcopy(payload)
+    overclaim_binding["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0][
+        "allows_production_uptime_claim"
+    ] = True
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_binding)
+
+    overclaim_launder = copy.deepcopy(payload)
+    overclaim_launder["sdlc_presto_phase_mapping"]["evidence_origin"] = "production_telemetry"
+    with pytest.raises(PrestoClaimBoundaryError):
+        project_dora_v1_report_readonly(overclaim_launder)
+
+    # 2) Bloqueia chaves desconhecidas em qualquer nível do bloco (PrestoSchemaValidationError)
+    extra_block_key = copy.deepcopy(payload)
+    extra_block_key["sdlc_presto_phase_mapping"]["unexpected_mapping_key"] = True
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(extra_block_key)
+
+    extra_guard_key = copy.deepcopy(payload)
+    extra_guard_key["sdlc_presto_phase_mapping"]["epistemic_guard"]["unexpected_guard_key"] = "x"
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(extra_guard_key)
+
+    # 3) Bloqueia divergência de taxonomia SDLC (ex.: fase legada 'requirements' ou mapa DORA divergente)
+    legacy_phase_name = copy.deepcopy(payload)
+    legacy_phase_name["sdlc_presto_phase_mapping"]["phases"][0]["phase"] = "requirements"
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(legacy_phase_name)
+
+    wrong_dora_phase = copy.deepcopy(payload)
+    wrong_dora_phase["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0]["presto_phase"] = (
+        "implementation"
+    )
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(wrong_dora_phase)
 
 
 # ---------------------------------------------------------------------------

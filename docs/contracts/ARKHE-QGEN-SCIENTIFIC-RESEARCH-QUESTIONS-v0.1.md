@@ -3,24 +3,44 @@
 - **document_id:** `ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1`
 - **architecture_ref:** `ARKHE-QGEN-QUANTUM-GENOMICS-ARCHITECTURE-v0.1`
 - **loop_canonico:** `5AbRU8ztsm4` — `ARKHE-QGEN — Quantum Genomics & Molecular Observatory (QG-I01..I10)`
-- **repositorio_canonico:** `rafael-arkhe/arkhe-chain`
+- **repositorio_canonico:** `rafael-arkhe/arkhe-chain` (paridade normativa espelhada com `rafael-arkhe/arkhe-os@14ac3fa`)
 - **teste_consumidor:** `tests/test_arkhe_qgen_research_questions_contract.py`
 - **idioma:** `pt-BR`
+- **fase_epistemica:** `PHASE_0` (Fase 0 — Especificação e Travas Epistêmicas *Fail-Closed*)
 - **proximo_artefato_recomendado:** `ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1`
+
+<!-- BEGIN: ARKHE-QGEN-EPISTEMIC-STATE -->
+> **ESTADO NORMATIVO OBRIGATÓRIO (FAIL-CLOSED — NÃO REMOVER NEM ATENUAR)**
+>
+> - **Identificador do Documento:** `ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1`
+> - **Versão:** `0.1.0-draft`
+> - **Fase Atual:** `Fase 0` (Delimitação Epistêmica e Especificação de Questões de Pesquisa)
+> - **Estado Arquitetural:** `ARCHITECTURE_DRAFT`
+> - **Estado das Questões de Pesquisa:** `RESEARCH_QUESTIONS=SPECIFIED_DRAFT`
+> - **Estado da Revisão de Literatura:** `LITERATURE_REVIEW=TARGETED_INITIAL_REVIEW`
+> - **Escopo da Revisão de Literatura:** `TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW`
+> - **Autorização de Implementação:** `IMPLEMENTATION=NOT_AUTHORIZED`
+> - **Autorização de Experimentos:** `EXPERIMENTS=NOT_AUTHORIZED`
+> - **Autorização de Dados Genômicos Humanos:** `HUMAN_GENOMIC_DATA=NOT_AUTHORIZED`
+> - **Estado de Vantagem Quântica:** `QUANTUM_ADVANTAGE=NOT_DEMONSTRATED`
+> - **Autorização de Congelamento Normativo:** `FREEZE=NOT_AUTHORIZED`
+> - **Veredito Padrão em Caso de Violação ou Ausência de Evidência:** `INDETERMINATE` (modo *fail-closed*)
+<!-- END: ARKHE-QGEN-EPISTEMIC-STATE -->
 
 ---
 
-## 1. Princípio Estruturante e Cabeçalho de Travas de Não-Autorização
+## 1. Princípio Estruturante e Cabeçalho de Travas de Fase 0 (Não-Autorização)
 
 > **Princípio Estruturante Obrigatório:** **`Integração de infraestrutura ≠ equivalência científica`**
 
 A coexistência de componentes de genômica clássica, computação quântica/híbrida, química quântica molecular, inteligência artificial e trilha de evidência em uma mesma infraestrutura **não** implica equivalência científica entre domínios, **não** demonstra vantagem quântica, **não** substitui evidência experimental e **não** autoriza implementação, execução experimental ou uso de dados genômicos humanos.
 
-### 1.1 Bloco Normativo Legível por Máquina (Travas de Não-Autorização)
+### 1.1 Bloco Normativo Legível por Máquina (Travas Epistêmicas de Fase 0)
 
 ```text
 DOCUMENT_ID=ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1
 ARCHITECTURE_REF=ARKHE-QGEN-QUANTUM-GENOMICS-ARCHITECTURE-v0.1
+PHASE=PHASE_0
 STATUS=RESEARCH_QUESTIONS_SPECIFIED_DRAFT
 ESTADO=ARCHITECTURE_DRAFT
 SPECIFICATION=PROPOSED
@@ -42,9 +62,14 @@ HOMOLOGATION=NOT_ESTABLISHED
 FREEZE=NOT_AUTHORIZED
 ```
 
-### 1.2 Regra de Enforcement *Fail-Closed* (`INDETERMINATE`)
+### 1.2 Regra de Enforcement *Fail-Closed* (`INDETERMINATE`) e Travas de Fase 0
 
-Qualquer entrada obrigatória ausente, trava normativa relaxada ou omitida, identidade não verificada, consentimento incompatível ou proveniência incompleta **impede promoção de estado** e gera obrigatoriamente o veredito **`INDETERMINATE`**. Nenhuma etapa subsequente (implementação, experimento computacional, experimento em hardware quântico, simulação molecular, integração de IA ou processamento de dados humanos) pode ser desbloqueada por inferência implícita, ausência de erro ou auto-relato.
+Qualquer entrada obrigatória ausente, trava normativa de Fase 0 relaxada ou omitida, identidade não verificada, consentimento incompatível ou proveniência incompleta **impede promoção de estado** e gera obrigatoriamente o veredito **`INDETERMINATE`**. Nenhuma etapa subsequente (implementação, experimento computacional, experimento em hardware quântico, simulação molecular, integração de IA ou processamento de dados humanos) pode ser desbloqueada por inferência implícita, ausência de erro ou auto-relato.
+
+Enquanto vigorar **`PHASE=PHASE_0`**:
+1. Todas as 12 perguntas científicas (`QGEN-SRQ-001..012`) permanecem estritamente no estado inicial **`HYPOTHESIS`**.
+2. Todos os 12 testes de aceitação e validação adversarial (`QG-AT-001..012`) permanecem estritamente bloqueados sob **`TESTS: NOT_RUN`**.
+3. Nenhuma evidência empírica, benchmark clássico, execução em QPU/simulador, simulação molecular ou uso de dados genômicos humanos pode ser declarado como autorizado, executado ou validado (`AOS-I20`).
 
 ---
 
@@ -63,6 +88,7 @@ Qualquer entrada obrigatória ausente, trava normativa relaxada ou omitida, iden
 
 ### 2.2 Os 10 Invariantes Normativos (`QG-I01`–`QG-I10`)
 
+<!-- BEGIN: ARKHE-QGEN-INVARIANTS -->
 | Invariante | Regra Normativa *Fail-Closed* |
 | --- | --- |
 | `QG-I01` | **Objetos distintos:** variantes genômicas, formulações matemáticas QUBO/HOBO, fragmentos moleculares, hipóteses de IA e evidências experimentais são objetos epistemicamente distintos e nunca equivalentes por mera coexistência na infraestrutura. |
@@ -75,10 +101,11 @@ Qualquer entrada obrigatória ausente, trava normativa relaxada ou omitida, iden
 | `QG-I08` | **IA não aprova próprios resultados:** nenhum modelo ou agente de IA pode adjudicar, validar ou promover automaticamente suas próprias hipóteses ou saídas científicas. |
 | `QG-I09` | **Hardware quântico opcional com fallback clássico:** toda arquitetura e fluxo científico deve operar integralmente com fallback clássico determinístico, sem dependência crítica de disponibilidade de QPU. |
 | `QG-I10` | **Nenhuma saída autoriza automaticamente diagnóstico, tratamento ou intervenção:** nenhuma saída do `ARKHE-QGEN` autoriza automaticamente diagnóstico clínico, prescrição, tratamento ou intervenção externa via `ActionGate`. |
+<!-- END: ARKHE-QGEN-INVARIANTS -->
 
 ### 2.3 Os 8 Contratos da Família `ARKHE-QGEN`
 
-1. **`ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1`** (este documento) — Perguntas científicas testáveis e falsificáveis (`QGEN-SRQ-001..012`), travas de não-autorização e regras de decisão.
+1. **`ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1`** (este documento) — Perguntas científicas testáveis e falsificáveis (`QGEN-SRQ-001..012`), travas de Fase 0, critérios `QG-AT-001..012` e regras de decisão.
 2. **`ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1`** (próximo artefato recomendado) — Contrato de baseline clássico (`QG-1`, GIAB HG002 v5.0q, GA4GH VRS v2.0, formatos `FASTA`/`FASTQ`/`SAM/BAM`/`CRAM`/`VCF/BCF`/`BED`).
 3. **`ARKHE-QGEN-QUANTUM-HYBRID-BENCHMARK-CONTRACT-v0.1`** — Contrato de formulação QUBO/HOBO, gate `QNT-08` (`T_total`), comparação contra CP-SAT/OR-Tools e separação estrita dos 4 estados de backend (`QG-2`).
 4. **`ARKHE-QGEN-MOLECULAR-QUANTUM-CHEMISTRY-CONTRACT-v0.1`** — Contrato de química quântica molecular (`QG-3`: `Hartree–Fock`, `DFT`, `Coupled Cluster`, espaço ativo, `VQE`, 32 duplexes e efeitos de ambiente).
@@ -100,7 +127,26 @@ Todo experimento computacional futuro vinculado a `QG-2` ou `QG-3` deve declarar
 
 ## 3. As 12 Perguntas Científicas Testáveis e Falsificáveis (`QGEN-SRQ-001`–`QGEN-SRQ-012`)
 
-Todas as perguntas iniciam obrigatoriamente no estado **`HYPOTHESIS`** e permanecem bloqueadas para execução enquanto vigorarem as travas `IMPLEMENTATION=NOT_AUTHORIZED` e `EXPERIMENTS=NOT_AUTHORIZED`.
+Todas as perguntas iniciam obrigatoriamente no estado **`HYPOTHESIS`** e permanecem bloqueadas para execução enquanto vigorarem as travas de Fase 0 (`PHASE=PHASE_0`, `IMPLEMENTATION=NOT_AUTHORIZED` e `EXPERIMENTS=NOT_AUTHORIZED`).
+
+### 3.0 Tabela Normativa Consolidada das 12 Questões (`QGEN-SRQ-001..012`)
+
+<!-- BEGIN: ARKHE-QGEN-SRQ-CATALOG -->
+| ID | Prioridade / Grupo | Questão Científica Falsificável | Critério Mínimo de Falsificação / Saída |
+| --- | --- | --- | --- |
+| `QGEN-SRQ-001` | `P0` | Reprodutibilidade determinística de chamada e normalização de variantes em genômica clássica (`GIAB HG002 v5.0q` + `GA4GH VRS v2.0`). | Divergência não explicada de variantes ou quebra do `Evidence Ledger` impõe `EXPERIMENT_NOT_REPRODUCIBLE` ou `FORMULATION_INVALID`. |
+| `QGEN-SRQ-002` | `P0` | Caracterização quantitativa de regiões genômicas difíceis (regiões repetitivas, variações estruturais e montagem *de novo*) no baseline clássico. | Ausência de gargalo combinatório reproduzível ou baseline irreprodutível impõe `CLASSICAL_METHOD_SUPERIOR` ou `EXPERIMENT_NOT_REPRODUCIBLE`. |
+| `QGEN-SRQ-003` | `P1` Otimização Quântica | Equivalência matemática e custo estrutural de tradução QUBO/HOBO sob `QNT-08` frente a MILP/`CP-SAT/OR-Tools`. | Violação de equivalência ou overhead inviável de *minor-embedding* impõe `FORMULATION_INVALID` ou `NO_ADVANTAGE_DEMONSTRATED`. |
+| `QGEN-SRQ-004` | `P1` Otimização Quântica | Comparação justa entre *Quantum Annealing* e `CP-SAT/OR-Tools` sob `T_total` completo (`QNT-08`). | Igualdade ou inferioridade frente a `CP-SAT/OR-Tools` impõe `CLASSICAL_METHOD_SUPERIOR` ou `NO_ADVANTAGE_DEMONSTRATED`. |
+| `QGEN-SRQ-005` | `P1` Otimização Quântica | Viabilidade operacional de circuitos variacionais baseados em portas (`VQE`/`QAOA`) sob ruído NISQ, *barren plateaus* e custo `T_total`. | Custo de mitigação/*shots* dominante ou perda de fidelidade em `QUANTUM_HARDWARE` impõe `NO_ADVANTAGE_DEMONSTRATED` ou `INSUFFICIENT_EVIDENCE`. |
+| `QGEN-SRQ-006` | `P1` Otimização Quântica | Comparação rigorosa de QML frente a `DNA Foundation Models`, `CNNs`, `XGBoost` e `LogReg` sem *overclaiming* ou *data leakage*. | Igualdade/inferioridade frente aos baselines clássicos ou compressão assimétrica impõe `CLASSICAL_METHOD_SUPERIOR` ou `NO_ADVANTAGE_DEMONSTRATED`. |
+| `QGEN-SRQ-007` | `P1` Ciência Molecular | Estabilidade molecular dependente de sequência via `DFT` nos 32 duplexes frente a `Coupled Cluster` (fragmento ≠ cromossomo/célula/organismo). | Divergência sistemática de ordenação energética ou quebra de proveniência impõe `FORMULATION_INVALID` ou `DATA_INSUFFICIENT`. |
+| `QGEN-SRQ-008` | `P1` Ciência Molecular | Quantificação de efeitos ambientais (solvente, contraíons e esqueleto açúcar-fosfato) sobre fragmentos moleculares isolados. | Diferença abaixo do ruído numérico ou erro de aproximação não isolável impõe `FORMULATION_INVALID` ou `INSUFFICIENT_EVIDENCE`. |
+| `QGEN-SRQ-009` | `P1` Ciência Molecular | Viabilidade de simulação molecular quântica (`VQE`/espaço ativo) em precisão química frente a `Hartree–Fock`, `DFT` e `Coupled Cluster`. | Erro acima de `1.6 mHa` ou superioridade clássica em precisão/`T_total` impõe `CLASSICAL_METHOD_SUPERIOR` ou `NO_ADVANTAGE_DEMONSTRATED`. |
+| `QGEN-SRQ-010` | `P2` Integração | Ponte tipada do *Cross-Domain Knowledge Graph* (`GENOMIC_VARIANT → ... → EXPERIMENTAL_EVIDENCE`) preservando separação entre correlação e causalidade (`QG-I07`). | Promoção indevida de correlação a causalidade ou quebra de proveniência impõe `EXPERIMENT_NOT_REPRODUCIBLE` ou `INSUFFICIENT_EVIDENCE`. |
+| `QGEN-SRQ-011` | `P2` Integração | Calibração epistêmica de IA com abstenção *fail-closed* (`INDETERMINATE`) e bloqueio absoluto de autoaprovação (`QG-I08`, `QG-I03`). | Descalibração OOD ou qualquer autoaprovação por IA impõe contenção `INDETERMINATE`. |
+| `QGEN-SRQ-012` | `P2` Integração | Reprodutibilidade científica auditável com preservação de privacidade sob LGPD Lei 13.709/2018 art. 11 e política NIH GDS (`QG-I06`). | Vazamento de dados sensíveis ou ausência de consentimento compatível impõe `OUT_OF_SCOPE` ou `DATA_INSUFFICIENT`. |
+<!-- END: ARKHE-QGEN-SRQ-CATALOG -->
 
 ### Grupo P0 — Fundamentos (`QGEN-SRQ-001`–`QGEN-SRQ-002`)
 
@@ -305,21 +351,25 @@ Todo resultado ou pergunta científica avança estritamente na ordem linear abai
 6. `REPLICATED` — Replicado com sucesso sob novas execuções, sementes ou amostras independentes pela equipe original.
 7. `INDEPENDENTLY_REPRODUCED` — Reproduzido por avaliador independente externo com cadeia completa de proveniência verificada.
 
-### 4.4 Os 7 Critérios de Encerramento Negativo Explícitos
+### 4.4 Os 7 Estados de Encerramento Negativo Explícitos
 
-Resultados negativos são saídas científicas de primeira classe e **devem** ser publicados no Observatório Científico (`QG-6`) sem supressão. Uma SRQ pode ser encerrada formalmente sob um dos 7 critérios abaixo:
+Resultados negativos são saídas científicas de primeira classe e **devem** ser publicados no Observatório Científico (`QG-6`) sem supressão. Uma SRQ pode ser encerrada formalmente sob um dos 7 estados de encerramento negativo abaixo:
 
-1. `NO_ADVANTAGE_DEMONSTRATED` — O método quântico/híbrido ou de IA não demonstrou vantagem estatisticamente significativa sobre o baseline clássico sob `T_total`.
-2. `CLASSICAL_METHOD_SUPERIOR` — O baseline clássico (`CP-SAT/OR-Tools`, `DFT`/`Coupled Cluster`, `XGBoost`/`CNNs`/`DNA Foundation Models`) superou de forma inequívoca a abordagem proposta.
-3. `FORMULATION_INVALID` — A formulação matemática (ex.: mapeamento QUBO/HOBO ou espaço ativo) não preserva equivalência com o problema científico original.
-4. `INSUFFICIENT_EVIDENCE` — Os resultados obtidos não permitem rejeitar `H0` com poder estatístico ou rigor metodológico suficiente.
-5. `DATA_INSUFFICIENT` — Os dados disponíveis (públicos ou autorizados) não possuem cobertura, qualidade ou tamanho amostral suficientes para teste conclusivo.
-6. `EXPERIMENT_NOT_REPRODUCIBLE` — O experimento falhou na replicação ou na verificação independente da cadeia `Evidence Ledger`.
-7. `OUT_OF_SCOPE` — A investigação extrapola os limites físicos, legais ou de segurança do escopo autorizado (ex.: inferência clínica ou extrapolação de fragmento para organismo).
+<!-- BEGIN: ARKHE-QGEN-NEGATIVE-CLOSURE-STATES -->
+| Estado de Encerramento Negativo | Condição Normativa de Emissão | Efeito de Governança (*Fail-Closed*) |
+| --- | --- | --- |
+| `NO_ADVANTAGE_DEMONSTRATED` | O método quântico/híbrido ou de IA não demonstrou vantagem estatisticamente significativa sobre o baseline clássico sob `T_total`. | Mantém `QUANTUM_ADVANTAGE=NOT_DEMONSTRATED` e bloqueia promoção de fase baseada em ganho de desempenho. |
+| `CLASSICAL_METHOD_SUPERIOR` | O baseline clássico (`CP-SAT/OR-Tools`, `DFT`/`Coupled Cluster`, `XGBoost`/`CNNs`/`DNA Foundation Models`) superou de forma inequívoca a abordagem proposta. | Encerra a frente como dominada por método clássico e preserva o benchmark como referência negativa no `QG-6`. |
+| `FORMULATION_INVALID` | A formulação matemática (ex.: mapeamento QUBO/HOBO ou espaço ativo) não preserva equivalência com o problema científico original. | Impede avanço para experimentação até reformulação completa sujeita a novo gate da `Fase 0`. |
+| `INSUFFICIENT_EVIDENCE` | Os resultados obtidos não permitem rejeitar `H0` com poder estatístico ou rigor metodológico suficiente. | Classifica a alegação como `INDETERMINATE` e bloqueia qualquer promoção ou congelamento normativo. |
+| `DATA_INSUFFICIENT` | Os dados disponíveis (públicos ou autorizados) não possuem cobertura, qualidade ou tamanho amostral suficientes para teste conclusivo. | Bloqueia execução experimental mantendo `HUMAN_GENOMIC_DATA=NOT_AUTHORIZED`. |
+| `EXPERIMENT_NOT_REPRODUCIBLE` | O experimento falhou na replicação ou na verificação independente da cadeia `Evidence Ledger`. | Invalida o experimento como evidência e exige correção de rastreabilidade antes de qualquer reavaliação. |
+| `OUT_OF_SCOPE` | A investigação extrapola os limites físicos, legais ou de segurança do escopo autorizado (ex.: inferência clínica, dados genômicos humanos ou extrapolação de fragmento para organismo). | Encerra imediatamente a linha de investigação sem autorização de implementação ou coleta. |
+<!-- END: ARKHE-QGEN-NEGATIVE-CLOSURE-STATES -->
 
 ### 4.5 Ordem de Execução Recomendada
 
-**Ordem recomendada:** **`QGEN-SRQ-001 → QGEN-SRQ-007 → QGEN-SRQ-004/009`**
+**Ordem recomendada:** **`QGEN-SRQ-001 → QGEN-SRQ-007 → QGEN-SRQ-004/009`** (`SRQ-001 -> SRQ-007 -> SRQ-004/009`)
 
 **Justificativa científica:**
 1. **`QGEN-SRQ-001` primeiro:** sem um baseline clássico determinístico, reproduzível e auditável (`GIAB HG002 v5.0q` + `GA4GH VRS v2.0`), não existe referência válida para avaliar qualquer ganho posterior (`QG-I04`, `QG-I05`).
@@ -339,7 +389,28 @@ O loop `5AbRU8ztsm4` (`ARKHE-QGEN`) **não duplica** infraestrutura horizontal j
 | `u9d5cRrs1Gw` | `AACA` | Consome contratos de auditoria, proveniência e verificação independente da arquitetura AACA sem criar trilha paralela incompatível. |
 | `7JuoNEQC2Xs` | `ActionGate` | Consome a barreira *fail-closed* do `ActionGate` garantindo que nenhuma saída do `ARKHE-QGEN` autorize automaticamente diagnóstico, tratamento ou intervenção (`QG-I10`). |
 
-### 4.7 Bibliografia Prioritária (`TARGETED_INITIAL_REVIEW` — `TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW`)
+### 4.7 Matriz de Rastreabilidade e Testes de Aceitação / Validação Adversarial (`QG-I01..I10 → QG-AT-001..012 → Fases 0..6`)
+
+Todos os 12 critérios abaixo vinculam integralmente os 10 invariantes (`QG-I01..I10`), as 12 questões (`QGEN-SRQ-001..012`) e as 7 fases do ciclo de vida (`Fase 0` até `Fase 6`), permanecendo estritamente bloqueados sob **`TESTS: NOT_RUN`** durante a **Fase 0** (`PHASE=PHASE_0`, `IMPLEMENTATION=NOT_AUTHORIZED`, `EXPERIMENTS=NOT_AUTHORIZED`). Qualquer promoção prematura fora de `TESTS: NOT_RUN` sem encerramento formal de Fase 0 viola o contrato em modo *fail-closed*.
+
+<!-- BEGIN: ARKHE-QGEN-TRACEABILITY-MATRIX -->
+| Critério de Aceitação | Invariante(s) Vinculado(s) | Questão(ões) Associada(s) | Fase(s) Aplicável(is) | Regra de Verificação / Teste Adversarial (*Fail-Closed*) | Estado Fase 0 |
+| --- | --- | --- | --- | --- | --- |
+| `QG-AT-001` | `QG-I01`, `QG-I05` | `QGEN-SRQ-001` | `Fase 0`, `Fase 1` | Verificar reprodutibilidade determinística de chamada e normalização `GA4GH VRS v2.0` sobre GIAB HG002 v5.0q com digest idêntico no `Evidence Ledger` e falha fechada (`INDETERMINATE`) diante de divergência de variante. | `TESTS: NOT_RUN` |
+| `QG-AT-002` | `QG-I01`, `QG-I04`, `QG-I05` | `QGEN-SRQ-002` | `Fase 0`, `Fase 2` | Verificar estratificação reproduzível de regiões genômicas difíceis (`BED`) sem presumir tratabilidade quântica e bloqueando métricas sem baseline clássico documentado. | `TESTS: NOT_RUN` |
+| `QG-AT-003` | `QG-I01`, `QG-I02`, `QG-I04` | `QGEN-SRQ-003` | `Fase 1`, `Fase 2` | Rejeitar com `FORMULATION_INVALID` qualquer tradução QUBO/HOBO cujo mínimo global divirja da solução ótima exata em MILP/`CP-SAT` ou omita overhead de *minor-embedding*. | `TESTS: NOT_RUN` |
+| `QG-AT-004` | `QG-I02`, `QG-I04`, `QG-I09` | `QGEN-SRQ-004` | `Fase 2`, `Fase 3` | Bloquear qualquer alegação de vantagem de *Quantum Annealing* que exclua parcelas de `T_total` (`QNT-08`), use contagem de qubits como métrica ou falhe em superar `CP-SAT/OR-Tools`. | `TESTS: NOT_RUN` |
+| `QG-AT-005` | `QG-I02`, `QG-I04`, `QG-I05` | `QGEN-SRQ-005` | `Fase 3` | Rejeitar em modo *fail-closed* qualquer resultado `VQE`/`QAOA` obtido em `CLASSICAL_SIMULATOR` que tente se declarar `QUANTUM_HARDWARE` ou omita custo `T_mitigação` e contagem de *shots*. | `TESTS: NOT_RUN` |
+| `QG-AT-006` | `QG-I02`, `QG-I03`, `QG-I04`, `QG-I08` | `QGEN-SRQ-006` | `Fase 3`, `Fase 4` | Bloquear *overclaiming* de QML contra `DNA Foundation Models`/`CNNs`/`XGBoost`/`LogReg`, rejeitando reduções dimensionais assimétricas ou vazamento de dados (*data leakage*). | `TESTS: NOT_RUN` |
+| `QG-AT-007` | `QG-I01`, `QG-I05`, `QG-I10` | `QGEN-SRQ-007` | `Fase 1`, `Fase 2` | Verificar estabilidade dependente de sequência em 32 duplexes `DFT` frente a `Coupled Cluster`, rejeitando extrapolação de fragmento molecular para cromossomo/célula/organismo. | `TESTS: NOT_RUN` |
+| `QG-AT-008` | `QG-I01`, `QG-I05`, `QG-I07` | `QGEN-SRQ-008` | `Fase 2`, `Fase 4` | Verificar sensibilidade a solvente, contraíons e esqueleto açúcar-fosfato, bloqueando promoção de cálculos em vácuo isolado como representação fisiológica completa. | `TESTS: NOT_RUN` |
+| `QG-AT-009` | `QG-I02`, `QG-I04`, `QG-I09` | `QGEN-SRQ-009` | `Fase 3`, `Fase 4` | Rejeitar simulação molecular quântica `VQE`/espaço ativo acima da precisão química (`> 1.6 mHa`) ou sem comparação justa contra `Hartree–Fock`/`DFT`/`Coupled Cluster` sob `T_total`. | `TESTS: NOT_RUN` |
+| `QG-AT-010` | `QG-I01`, `QG-I03`, `QG-I07`, `QG-I10` | `QGEN-SRQ-010` | `Fase 5` | Rejeitar qualquer aresta no grafo `GENOMIC_VARIANT → ... → EXPERIMENTAL_EVIDENCE` que promova correlação a causalidade biológica sem evidência experimental ou tente acionar `ActionGate`. | `TESTS: NOT_RUN` |
+| `QG-AT-011` | `QG-I03`, `QG-I08`, `QG-I10` | `QGEN-SRQ-011` | `Fase 5`, `Fase 6` | Bloquear 100% das tentativas de autoaprovação por IA (`QG-I08`), exigir abstenção `INDETERMINATE` sob deslocamento OOD e rejeitar classificação de saída de IA como evidência experimental (`QG-I03`). | `TESTS: NOT_RUN` |
+| `QG-AT-012` | `QG-I05`, `QG-I06`, `QG-I10` | `QGEN-SRQ-012` | `Fase 0`, `Fase 6` | Bloquear em modo *fail-closed* qualquer ingestão de dados genômicos humanos sob `HUMAN_GENOMIC_DATA=NOT_AUTHORIZED`, exigindo base legal LGPD Lei 13.709/2018 art. 11, NIH GDS e zero vazamento na trilha `Evidence Ledger`. | `TESTS: NOT_RUN` |
+<!-- END: ARKHE-QGEN-TRACEABILITY-MATRIX -->
+
+### 4.8 Bibliografia Prioritária (`TARGETED_INITIAL_REVIEW` — `TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW`)
 
 Esta revisão bibliográfica é estritamente uma revisão inicial direcionada (`TARGETED_INITIAL_REVIEW`, explicitamente `TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW`) e serve como âncora inicial para formulação das hipóteses:
 
@@ -351,7 +422,7 @@ Esta revisão bibliográfica é estritamente uma revisão inicial direcionada (`
 6. **Referências base de DFT e Química Quântica Molecular** — Fundamentos de `Hartree–Fock`, `DFT` com correções de dispersão para empilhamento de pares de bases/duplexes de DNA, `Coupled Cluster` (CCSD(T)) e métodos de espaço ativo (`CASSCF`/`VQE`) com efeitos de solvente e contraíons.
 7. **Referências base de Otimização Clássica (`CP-SAT` / `OR-Tools`)** — Solvers clássicos de programação por restrições e programação inteira mista (Google OR-Tools CP-SAT) como referência obrigatória de desempenho clássico frente a QUBO/HOBO e *Quantum Annealing*.
 
-### 4.8 Próximo Artefato Recomendado e Roadmap de Contratos
+### 4.9 Próximo Artefato Recomendado e Roadmap de Contratos
 
 - **Próximo artefato recomendado:** **`ARKHE-QGEN-CLASSICAL-GENOMICS-BASELINE-CONTRACT-v0.1`**
 - **Sequência subsequente recomendada:**
@@ -362,7 +433,25 @@ Esta revisão bibliográfica é estritamente uma revisão inicial direcionada (`
 
 ---
 
-## 5. Guardrail Mecânico
+## 5. Estágios de Maturidade do Observatório Científico (`QG-6`)
 
-- **Se o contrato `docs/contracts/ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1.md` for removido, ou se qualquer trava de não-autorização, pergunta científica (`QGEN-SRQ-001..012`), invariante (`QG-I01..I10`), critério negativo ou fronteira de loop for removida ou relaxada, qual teste consumidor falha imediatamente?**
+O Observatório `QG-6` rastreia o estado epistêmico consolidado do programa Arkhe-QGEN por meio de **7 estágios fechados de maturidade (`QG6-S0` até `QG6-S6`)**, sempre em modo *fail-closed* e preservando visibilidade integral de resultados negativos. O estado atual permanece estritamente travado em `QG6-S0`.
+
+<!-- BEGIN: ARKHE-QGEN-QG6-MATURITY-STAGES -->
+| Estágio `QG-6` | Nome do Estágio | Escopo Epistêmico Permitido | Condição de Entrada / Estado Atual |
+| --- | --- | --- | --- |
+| `QG6-S0` | **Especificação Epistêmica Inicial (Fase 0)** | Delimitação de `QGEN-SRQ-001..012`, travas `NOT_AUTHORIZED` / `NOT_DEMONSTRATED` e guarda contratual automatizada. | **Estágio Atual** (`ARCHITECTURE_DRAFT`, `FREEZE=NOT_AUTHORIZED`). |
+| `QG6-S1` | **Revisão Sistemática e Formalização** | Revisão sistemática auditável e formalização matemática verificada para `SRQ-001` e `SRQ-007`. | Bloqueado até fechamento de `QG-AT-001..003` e superação formal de `TARGETED_REVIEW_NOT_SYSTEMATIC_REVIEW`. |
+| `QG6-S2` | **Baselines Clássicos e Datasets Não Humanos** | Catálogo reproduzível de baselines clássicos (`SRQ-002`) e datasets sintéticos/públicos não humanos (`SRQ-009`). | Bloqueado até fechamento de `QG-AT-004..005` mantendo `HUMAN_GENOMIC_DATA=NOT_AUTHORIZED`. |
+| `QG6-S3` | **Simulação Controlada e Perfil de Ruído** | Execução pré-registrada em simuladores com modelos de ruído NISQ (`SRQ-003..005`) e registro de encerramentos negativos. | Bloqueado até autorização formal de experimentos fora da `Fase 0` e fechamento de `QG-AT-008`. |
+| `QG6-S4` | **Validação Físico-Química e Fronteira Prática** | Confronto de aproximações moleculares (`SRQ-008`) e custo ponta a ponta (`SRQ-006`) contra baselines clássicos. | Bloqueado até fechamento de `QG-AT-006` e `QG-AT-009`. |
+| `QG6-S5` | **Auditoria de Integração e Reprodução Independente** | Verificação independente de reprodutibilidade, telemetria e contenção `INDETERMINATE` (`SRQ-010..011`). | Bloqueado até fechamento de `QG-AT-010..011`. |
+| `QG6-S6` | **Observatório Consolidado e Decisão de Fase** | Publicação de parecer consolidado (`SRQ-012`), mantendo histórico completo de resultados negativos e trilha de auditoria. | Bloqueado até fechamento integral de `QG-AT-001..012` e deliberação explícita de congelamento. |
+<!-- END: ARKHE-QGEN-QG6-MATURITY-STAGES -->
+
+---
+
+## 6. Guardrail Mecânico
+
+- **Se o contrato `docs/contracts/ARKHE-QGEN-SCIENTIFIC-RESEARCH-QUESTIONS-v0.1.md` for removido, ou se qualquer trava epistêmica de Fase 0, pergunta científica (`QGEN-SRQ-001..012`), invariante (`QG-I01..I10`), estado de encerramento negativo, critério `QG-AT-001..012`, estágio `QG6-S0..S6` ou fronteira de loop for removida ou relaxada, qual teste consumidor falha imediatamente?**
   - `tests/test_arkhe_qgen_research_questions_contract.py` falha imediatamente em modo *fail-closed* (retornando `INDETERMINATE` nas verificações estruturais e de mutação negativa).
