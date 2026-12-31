@@ -1,7 +1,7 @@
 use arkhe_ritual::{crypto::*, protocol::Request, store::Acquired, stripe_test::*};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -11,7 +11,7 @@ struct Remote {
     gets: usize,
     executions: usize,
     key: Option<String>,
-    body: Option<Value>,
+    body: Option<StripePaymentIntentSubset>,
     lose_first: bool,
     live: bool,
     pending: bool,
@@ -36,9 +36,23 @@ impl StripeTransport for Fake {
                 } else {
                     s.key = Some(key);
                     s.executions += 1;
-                    s.body = Some(
-                        json!({"id":"pi_local_test_1","object":"payment_intent","livemode":s.live,"amount":amount,"amount_received":if s.pending{0}else{amount},"currency":currency,"status":if s.pending{"processing"}else{"succeeded"},"metadata":{"arkhe_effect_id":effect,"arkhe_payload_digest":payload}}),
-                    );
+                    s.body = Some(StripePaymentIntentSubset {
+                        id: "pi_local_test_1".into(),
+                        object: "payment_intent".into(),
+                        livemode: Some(s.live),
+                        amount: Some(u64::from(amount)),
+                        amount_received: Some(if s.pending { 0 } else { u64::from(amount) }),
+                        currency: Some(currency),
+                        status: if s.pending {
+                            "processing".into()
+                        } else {
+                            "succeeded".into()
+                        },
+                        metadata: StripePaymentIntentMetadata {
+                            arkhe_effect_id: Some(effect),
+                            arkhe_payload_digest: Some(payload),
+                        },
+                    });
                 }
                 if s.lose_first && s.posts == 1 {
                     return Err(StripeError::Transport);
@@ -220,6 +234,172 @@ async fn mismatched_provider_metadata_is_rejected(pool: PgPool) {
     let fake = Fake::default();
     let d = adapter(pool.clone(), fake.clone());
     d.deliver(&a).await.unwrap();
-    fake.0.lock().unwrap().body.as_mut().unwrap()["metadata"]["arkhe_effect_id"] = json!("wrong");
+    fake.0
+        .lock()
+        .unwrap()
+        .body
+        .as_mut()
+        .unwrap()
+        .metadata
+        .arkhe_effect_id = Some("wrong".into());
     assert!(matches!(d.lookup(&a).await, Err(StripeError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn stripe_https_ignores_env_proxy_and_strips_client_secret() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct ProxyEnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+    impl ProxyEnvGuard {
+        fn set(proxy_url: &str) -> Self {
+            let keys = [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ];
+            let saved = keys
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect::<Vec<_>>();
+            for &k in &keys {
+                std::env::set_var(k, proxy_url);
+            }
+            Self { saved }
+        }
+    }
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    // Rejeita destinos fora de loopback ou metadata de nuvem em with_base_url.
+    for bad_url in [
+        "https://api.stripe.com",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal",
+    ] {
+        assert!(
+            matches!(
+                StripeHttps::with_base_url("sk_test_1234567890abcdef", bad_url),
+                Err(StripeError::Protocol(_))
+            ),
+            "with_base_url deve rejeitar destino fora de loopback: {bad_url}"
+        );
+    }
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = proxy_listener.accept().await {
+            proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+        }
+    });
+    let _proxy_env = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
+
+    let secret_marker = "pi_test_strip_secret_secret_must_never_be_retained";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let responses = [
+            format!(
+                r#"{{"id":"pi_test_strip_secret","object":"payment_intent","livemode":false,"amount":50,"amount_received":50,"currency":"usd","status":"succeeded","client_secret":"{secret_marker}","created":1700000000,"metadata":{{"arkhe_effect_id":"aa","arkhe_payload_digest":"bb","extra_ignored":"x"}}}}"#
+            ),
+            r#"{"id":"pi_test_dup_key","object":"payment_intent","livemode":false,"amount":50,"currency":"usd","status":"succeeded","status":"canceled"}"#.to_string(),
+        ];
+        for body in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nrequest-id: req_egress_test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let client = StripeHttps::with_base_url("sk_test_1234567890abcdef", format!("http://{addr}"))
+        .expect("construir StripeHttps endurecido em loopback");
+
+    // 1. Requisição ignora HTTP_PROXY/HTTPS_PROXY/ALL_PROXY e descarta client_secret.
+    let resp = client
+        .call(StripeCall::Retrieve {
+            id: "pi_test_strip_secret".into(),
+        })
+        .await
+        .expect("chamada Retrieve direta deve suceder sem passar pelo proxy");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.request_id.as_deref(), Some("req_egress_test"));
+    assert_eq!(resp.body.id, "pi_test_strip_secret");
+    assert_eq!(resp.body.object, "payment_intent");
+    assert_eq!(resp.body.livemode, Some(false));
+    assert_eq!(resp.body.amount, Some(50));
+    assert_eq!(resp.body.amount_received, Some(50));
+    assert_eq!(resp.body.currency.as_deref(), Some("usd"));
+    assert_eq!(resp.body.status, "succeeded");
+    assert_eq!(resp.body.metadata.arkhe_effect_id.as_deref(), Some("aa"));
+    assert_eq!(
+        resp.body.metadata.arkhe_payload_digest.as_deref(),
+        Some("bb")
+    );
+
+    let serialized = serde_json::to_string(&resp.body).unwrap();
+    let debugged = format!("{resp:?}");
+    assert!(
+        !serialized.contains("client_secret") && !serialized.contains(secret_marker),
+        "StripePaymentIntentSubset não pode reter nem serializar client_secret: {serialized}"
+    );
+    assert!(
+        !debugged.contains("client_secret") && !debugged.contains(secret_marker),
+        "StripeResponse Debug não pode reter client_secret: {debugged}"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "StripeHttps deve aplicar .no_proxy() e ignorar HTTP_PROXY/HTTPS_PROXY/ALL_PROXY"
+    );
+
+    // 2. F0.1: resposta JSON com chave duplicada deve ser rejeitada de forma fail-closed.
+    let dup_err = client
+        .call(StripeCall::Retrieve {
+            id: "pi_test_dup_key".into(),
+        })
+        .await
+        .expect_err("resposta JSON com chave duplicada deve falhar fechado (F0.1)");
+    assert!(
+        matches!(dup_err, StripeError::Protocol(_)),
+        "esperado StripeError::Protocol para chave JSON duplicada, obtido: {dup_err:?}"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada de StripeHttps pode ser desviada para o proxy de ambiente"
+    );
+
+    server.await.unwrap();
+    proxy_task.abort();
 }
