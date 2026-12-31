@@ -39,6 +39,7 @@ CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
 GATE_EVIDENCE_SCHEMA_VERSION: str = "arkhe-reality-compiler-gate/v1"
 DEFAULT_MAX_BODY_BYTES: int = 1 * 1024 * 1024
+DEFAULT_MAX_REQUEST_BODY_BYTES: int = DEFAULT_MAX_BODY_BYTES
 
 EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
@@ -3064,7 +3065,7 @@ def _validate_max_body_bytes(max_body_bytes: int) -> int:
         or not isinstance(max_body_bytes, int)
         or max_body_bytes <= 0
     ):
-        raise ValueError("max_body_bytes deve ser um inteiro estritamente positivo.")
+        raise ValueError("max_body_bytes deve ser um inteiro positivo.")
     return max_body_bytes
 
 
@@ -3095,7 +3096,7 @@ def _validate_content_length_header(
         return None, None
     try:
         content_length = int(content_length_raw)
-    except ValueError:
+    except (TypeError, ValueError):
         return None, ApiResponse(
             status_code=400,
             body={
@@ -3248,7 +3249,6 @@ class RealityCompilerHTTPServer(ThreadingHTTPServer):
 
 def build_fastapi_app(
     service: RealityCompilerService,
-    *,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> Any:
     """Cria adaptador lazy FastAPI para a superfície /reality-compiler/v1."""
@@ -3288,29 +3288,50 @@ def build_fastapi_app(
         )
 
     async def _dispatch_post(subpath: str, request: Any) -> Any:
+        headers = getattr(request, "headers", None)
+        content_length_raw: str | None = None
+        if isinstance(headers, Mapping):
+            content_length_raw = next(
+                (
+                    val
+                    for key, val in headers.items()
+                    if isinstance(key, str) and key.lower() == "content-length"
+                ),
+                None,
+            )
         _, content_length_error = _validate_content_length_header(
-            request.headers.get("content-length"),
+            content_length_raw,
             max_body_bytes=validated_max_body_bytes,
         )
         if content_length_error is not None:
             return _to_json_response(content_length_error)
 
-        chunks: list[bytes] = []
-        total_bytes = 0
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total_bytes += len(chunk)
-            if total_bytes > validated_max_body_bytes:
+        if hasattr(request, "stream"):
+            chunks: list[bytes] = []
+            total_bytes = 0
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > validated_max_body_bytes:
+                    return _to_json_response(
+                        _payload_too_large_response(
+                            received_bytes=total_bytes,
+                            max_body_bytes=validated_max_body_bytes,
+                        )
+                    )
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        else:
+            raw = await request.body()
+            if len(raw) > validated_max_body_bytes:
                 return _to_json_response(
                     _payload_too_large_response(
-                        received_bytes=total_bytes,
+                        received_bytes=len(raw),
                         max_body_bytes=validated_max_body_bytes,
                     )
                 )
-            chunks.append(chunk)
 
-        raw = b"".join(chunks)
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
@@ -3328,14 +3349,20 @@ def build_fastapi_app(
                 )
             body_obj = decoded
 
+        query_params_obj = getattr(request, "query_params", None)
+        query_params = (
+            tuple(query_params_obj.multi_items())
+            if query_params_obj is not None and hasattr(query_params_obj, "multi_items")
+            else ()
+        )
         return _to_json_response(
             service.handle(
                 ApiRequest(
                     method="POST",
                     path=f"{API_PREFIX}/{subpath}",
                     body=body_obj,
-                    headers=tuple(request.headers.items()),
-                    query_params=tuple(request.query_params.multi_items()),
+                    headers=tuple(headers.items()) if isinstance(headers, Mapping) else (),
+                    query_params=query_params,
                 )
             )
         )
