@@ -32,13 +32,19 @@ from reality_compiler.ir_contracts import (
     SYNTHETIC_ORIGINS,
     CalibrationMetadata,
     DataOrigin,
+    DimensionalMismatchError,
     DimensionVector,
     EpistemicCategory,
+    EpistemicLaunderingError,
     EpistemicMaturity,
     EpistemicNode,
+    EpistemicParser,
     MeasurementQuantity,
+    OntologyRegistry,
+    OntologyValidationError,
     RawObservationRecord,
     RealityExtension,
+    ShaclShapeValidator,
     canonicalize_jcs,
     sha256_jcs_digest,
 )
@@ -608,6 +614,481 @@ class SpintronicsValidatorProtocol(Protocol):
     ) -> SpintronicsVvuqComparisonResult: ...
 
 
+# ---------------------------------------------------------------------------
+# Implementação fail-closed do validador e mapeador `emw_spintronics_magnonics`
+# ---------------------------------------------------------------------------
+
+_NON_EMPIRICAL_METADATA_TOKENS: frozenset[str] = frozenset(
+    {
+        "simulation",
+        "simulated",
+        "synthetic",
+        "theoretical",
+        "mock",
+        "generated",
+        "msp",
+        "msp_atomistic",
+        "eosp",
+        "eosp_effective",
+        "fem",
+        "fem_2d",
+        "mumax",
+        "mumax+",
+        "mumax_plus_3d",
+    }
+)
+
+
+def _metadata_contains_non_empirical_marker(metadata: Mapping[str, Any]) -> bool:
+    if metadata.get("is_synthetic") is True or metadata.get("synthetic") is True:
+        return True
+    raw_origin = metadata.get("origin")
+    if isinstance(raw_origin, DataOrigin):
+        return raw_origin in FORBIDDEN_FMR_EVIDENCE_ORIGINS
+    if isinstance(raw_origin, str) and raw_origin.strip().lower() in _NON_EMPIRICAL_METADATA_TOKENS:
+        return True
+    for key in ("solver", "model", "backend"):
+        raw_val = metadata.get(key)
+        if isinstance(raw_val, str) and raw_val.strip().lower() in _NON_EMPIRICAL_METADATA_TOKENS:
+            return True
+    return False
+
+
+class SpintronicsMagnonicsValidator:
+    """Validador fail-closed e mapeador do perfil ``emw_spintronics_magnonics``.
+
+    Impede epistemic laundering bloqueando ``DataOrigin.SIMULATION``,
+    ``DataOrigin.THEORETICAL`` (e qualquer origem fora de ``{EXPERIMENT, SENSOR}``),
+    ``FORBIDDEN_PROMOTION_SOURCES`` e qualquer promoção dos backends numéricos
+    ``MSP_ATOMISTIC``, ``EOSP_EFFECTIVE``, ``FEM_2D`` e ``MUMAX_PLUS_3D`` para
+    ``EpistemicCategory.EVIDENCE`` experimental FMR/BLS.
+    """
+
+    def __init__(
+        self,
+        *,
+        parser: EpistemicParser | None = None,
+        registry: OntologyRegistry | None = None,
+    ) -> None:
+        self._parser = parser if parser is not None else EpistemicParser()
+        self._registry = registry if registry is not None else OntologyRegistry(load_defaults=True)
+        self._shacl = ShaclShapeValidator(self._registry)
+
+    def resolve_mapping_rule(
+        self,
+        artifact: SpintronicsMagnonicsArtifact,
+    ) -> SpintronicsMappingRule:
+        """Resolve fail-closed a regra de mapeamento para ``PhysicalMeasurement`` + ``DataOrigin``."""
+        if not isinstance(artifact, SpintronicsMagnonicsArtifact):
+            raise OntologyValidationError(
+                f"Artefato inválido para perfil {EMW_SPINTRONICS_MAGNONICS_PROFILE_ID!r}: "
+                f"{type(artifact).__name__}."
+            )
+        if artifact.profile_id != EMW_SPINTRONICS_MAGNONICS_PROFILE_ID:
+            raise OntologyValidationError(
+                f"profile_id incompatível: esperado {EMW_SPINTRONICS_MAGNONICS_PROFILE_ID!r}, "
+                f"recebido {artifact.profile_id!r}."
+            )
+
+        allowed_backends = FRONT_ALLOWED_BACKENDS.get(artifact.front, frozenset())
+        if artifact.backend not in allowed_backends:
+            raise OntologyValidationError(
+                f"Backend {artifact.backend.value!r} incompatível com a frente "
+                f"{artifact.front.value!r} no artefato {artifact.artifact_id!r}."
+            )
+
+        allowed_regimes = FRONT_ALLOWED_REGIMES.get(artifact.front, frozenset())
+        if artifact.regime not in allowed_regimes:
+            raise OntologyValidationError(
+                f"Regime {artifact.regime.value!r} incompatível com a frente "
+                f"{artifact.front.value!r} no artefato {artifact.artifact_id!r}."
+            )
+
+        allowed_origins = BACKEND_ALLOWED_ORIGINS.get(artifact.backend, frozenset())
+        if artifact.origin not in allowed_origins:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: backend {artifact.backend.value!r} não pode "
+                f"declarar DataOrigin={artifact.origin.value!r} no artefato "
+                f"{artifact.artifact_id!r}."
+            )
+
+        rule = SPINTRONICS_MAPPING_RULES.get((artifact.backend, artifact.origin))
+        if rule is None:
+            raise EpistemicLaunderingError(
+                f"Regra de mapeamento inexistente para ({artifact.backend.value!r}, "
+                f"{artifact.origin.value!r}) no artefato {artifact.artifact_id!r}."
+            )
+        return rule
+
+    def validate_artifact(
+        self,
+        artifact: SpintronicsMagnonicsArtifact,
+    ) -> SpintronicsMappingRule:
+        """Valida fail-closed proveniência, categoria epistêmica, parâmetros físicos e metadados."""
+        rule = self.resolve_mapping_rule(artifact)
+
+        if (
+            artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+            and artifact.origin in FORBIDDEN_FMR_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: origem {artifact.origin.value!r} não pode ser "
+                f"rotulada como {artifact.epistemic_category.value} no artefato "
+                f"{artifact.artifact_id!r}."
+            )
+
+        if artifact.epistemic_category not in rule.allowed_categories:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: categoria {artifact.epistemic_category.value} "
+                f"não permitida para ({artifact.backend.value!r}, {artifact.origin.value!r}) "
+                f"no artefato {artifact.artifact_id!r}."
+            )
+
+        if (
+            artifact.front is SpintronicsFront.FRONT_3_NANOMAGNET_NUTATION
+            and artifact.backend
+            in {SpintronicsBackend.MSP_ATOMISTIC, SpintronicsBackend.EOSP_EFFECTIVE}
+            and artifact.envelope.inertial_relaxation_fs is None
+        ):
+            raise OntologyValidationError(
+                f"Artefato de nutação inercial ({artifact.backend.value!r}, "
+                f"{artifact.artifact_id!r}) exige inertial_relaxation_fs explícito (> 0 fs)."
+            )
+
+        parsed_meta = artifact.parsed_metadata()
+        if (
+            artifact.origin in ALLOWED_FMR_EVIDENCE_ORIGINS
+            or artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+        ) and _metadata_contains_non_empirical_marker(parsed_meta):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: metadados do artefato {artifact.artifact_id!r} "
+                "contêm marcador de dado simulado/sintético/teórico ou solver numérico."
+            )
+
+        return rule
+
+    def to_measurement_quantities(
+        self,
+        artifact: SpintronicsMagnonicsArtifact,
+    ) -> tuple[MeasurementQuantity, MeasurementQuantity, MeasurementQuantity]:
+        """Projeta frequência de ressonância (GHz), campo aplicado (mT) e métrica primária em SI."""
+        self.validate_artifact(artifact)
+        env = artifact.envelope
+        metric_dim, metric_scale = SUPPORTED_METRIC_UNITS[env.metric_unit]
+
+        resonance_qty = MeasurementQuantity(
+            value=env.resonance_freq_ghz,
+            uncertainty=env.resonance_uncertainty_ghz,
+            dimension=DIM_FREQUENCY,
+            unit_label="GHz",
+            calibration=artifact.calibration,
+            scale_to_si=GHZ_TO_HZ_SCALE,
+        )
+        field_qty = MeasurementQuantity(
+            value=env.applied_field_mt,
+            uncertainty=0.0,
+            dimension=DIM_MAGNETIC_FIELD,
+            unit_label="mT",
+            calibration=artifact.calibration,
+            scale_to_si=MT_TO_TESLA_SCALE,
+        )
+        metric_qty = MeasurementQuantity(
+            value=env.metric_value,
+            uncertainty=env.metric_uncertainty,
+            dimension=metric_dim,
+            unit_label=env.metric_unit,
+            calibration=artifact.calibration,
+            scale_to_si=metric_scale,
+        )
+        return resonance_qty, field_qty, metric_qty
+
+    def to_physical_measurement_node(
+        self,
+        artifact: SpintronicsMagnonicsArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+    ) -> EpistemicNode:
+        """Mapeia ``SpintronicsMagnonicsArtifact`` para ``EpistemicNode`` em ``RealityExtension.PHYSICAL``."""
+        rule = self.validate_artifact(artifact)
+        if (
+            rule.requires_observation_record
+            and artifact.epistemic_category is EpistemicCategory.EVIDENCE
+            and observation_record is None
+        ):
+            raise EpistemicLaunderingError(
+                f"Artefato experimental FMR/BLS {artifact.artifact_id!r} em "
+                "EpistemicCategory.EVIDENCE exige RawObservationRecord íntegro."
+            )
+
+        env = artifact.envelope
+        node_metadata: dict[str, Any] = artifact.parsed_metadata()
+        node_metadata.update(
+            {
+                "profile_id": artifact.profile_id,
+                "schema_version": EMW_SPINTRONICS_MAGNONICS_SCHEMA_VERSION,
+                "artifact_id": artifact.artifact_id,
+                "front": artifact.front.value,
+                "regime": artifact.regime.value,
+                "backend": artifact.backend.value,
+                "freq_min_ghz": env.freq_min_ghz,
+                "freq_max_ghz": env.freq_max_ghz,
+                "freq_uncertainty_ghz": env.freq_uncertainty_ghz,
+                "bandwidth_ghz": env.bandwidth_ghz,
+                "center_freq_ghz": env.center_freq_ghz,
+                "resonance_freq_ghz": env.resonance_freq_ghz,
+                "resonance_uncertainty_ghz": env.resonance_uncertainty_ghz,
+                "applied_field_mt": env.applied_field_mt,
+                "damping_alpha": env.damping_alpha,
+                "temperature_k": env.temperature_k,
+                "metric_name": env.metric_name,
+                "reference_id": artifact.reference_id,
+            }
+        )
+        if env.inertial_relaxation_fs is not None:
+            node_metadata["inertial_relaxation_fs"] = env.inertial_relaxation_fs
+        if artifact.observed_at_utc is not None:
+            node_metadata["observed_at_utc"] = artifact.observed_at_utc
+        if artifact.calibration is not None:
+            node_metadata["calibration_instrument_id"] = artifact.calibration.instrument_id
+            node_metadata["calibrated_at_utc"] = artifact.calibration.calibrated_at_utc
+
+        node = self._parser.parse_node(
+            node_id=artifact.artifact_id,
+            category=artifact.epistemic_category,
+            maturity=artifact.maturity,
+            extension=rule.target_extension,
+            symbol_type=rule.target_symbol_type,
+            payload=env.to_physical_measurement_payload(),
+            origin=artifact.origin,
+            is_synthetic=artifact.origin in SYNTHETIC_ORIGINS,
+            source_id=artifact.source_id,
+            observation_record=observation_record,
+            metadata=node_metadata,
+        )
+        self._shacl.validate_node(
+            node,
+            frozenset({RealityExtension.PHYSICAL}),
+            fail_closed=True,
+        )
+        return node
+
+    def promote_to_fmr_evidence(
+        self,
+        artifact: SpintronicsMagnonicsArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+        target_maturity: EpistemicMaturity = EpistemicMaturity.VERIFIED_IN_SCOPE,
+    ) -> EpistemicNode:
+        """Promove artefato experimental FMR/BLS válido a ``EpistemicCategory.EVIDENCE`` fail-closed.
+
+        Rejeita explicitamente ``DataOrigin.SIMULATION``, ``DataOrigin.THEORETICAL`` (e qualquer
+        origem fora de ``{EXPERIMENT, SENSOR}``), os backends numéricos ``MSP_ATOMISTIC``,
+        ``EOSP_EFFECTIVE``, ``FEM_2D`` e ``MUMAX_PLUS_3D``, e qualquer categoria em
+        ``FORBIDDEN_PROMOTION_SOURCES``.
+        """
+        if not isinstance(artifact, SpintronicsMagnonicsArtifact):
+            raise OntologyValidationError(
+                f"Artefato inválido para promoção a EVIDENCE FMR: {type(artifact).__name__}."
+            )
+        if (
+            artifact.origin in FORBIDDEN_FMR_EVIDENCE_ORIGINS
+            or artifact.origin not in ALLOWED_FMR_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: DataOrigin={artifact.origin.value!r} "
+                f"(backend={artifact.backend.value!r}, artefato={artifact.artifact_id!r}) "
+                "não pode ser promovido a EpistemicCategory.EVIDENCE FMR experimental."
+            )
+        if artifact.backend in NUMERICAL_SPINTRONICS_BACKENDS:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: backend numérico {artifact.backend.value!r} "
+                f"(artefato {artifact.artifact_id!r}) não pode ser promovido a "
+                "EpistemicCategory.EVIDENCE FMR experimental."
+            )
+        if artifact.epistemic_category in FORBIDDEN_PROMOTION_SOURCES:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: categoria {artifact.epistemic_category.value} "
+                f"(artefato {artifact.artifact_id!r}) pertence a FORBIDDEN_PROMOTION_SOURCES "
+                "e não pode ser promovida a EpistemicCategory.EVIDENCE FMR experimental."
+            )
+
+        rule = self.validate_artifact(artifact)
+        if not rule.can_promote_to_fmr_evidence:
+            raise EpistemicLaunderingError(
+                f"Regra de mapeamento bloqueia promoção do artefato {artifact.artifact_id!r} "
+                "para EpistemicCategory.EVIDENCE FMR experimental."
+            )
+        if observation_record is None:
+            raise EpistemicLaunderingError(
+                f"Promoção do artefato experimental {artifact.artifact_id!r} a "
+                "EpistemicCategory.EVIDENCE FMR exige RawObservationRecord íntegro."
+            )
+
+        base_node = self.to_physical_measurement_node(
+            artifact,
+            observation_record=observation_record,
+        )
+        promoted = self._parser.promote_node(
+            base_node,
+            EpistemicCategory.EVIDENCE,
+            target_maturity=target_maturity,
+        )
+        self._shacl.validate_node(
+            promoted,
+            frozenset({RealityExtension.PHYSICAL}),
+            fail_closed=True,
+        )
+        return promoted
+
+    def compare_numerical_vs_fmr(
+        self,
+        numerical_artifact: SpintronicsMagnonicsArtifact,
+        experimental_artifact: SpintronicsMagnonicsArtifact,
+        *,
+        max_resonance_shift_ghz: float = 1.5,
+        max_metric_delta: float = 10.0,
+        max_temperature_delta_k: float | None = None,
+    ) -> SpintronicsVvuqComparisonResult:
+        """Compara envelope numérico (MSP/EOSP ou FEM 2D/MuMax+ 3D) contra medição FMR/BLS (VVUQ)."""
+        tol_res = _require_finite_float(max_resonance_shift_ghz, "max_resonance_shift_ghz")
+        tol_metric = _require_finite_float(max_metric_delta, "max_metric_delta")
+        if tol_res < 0.0:
+            raise ValueError(f"max_resonance_shift_ghz deve ser >= 0; recebido {tol_res!r}.")
+        if tol_metric < 0.0:
+            raise ValueError(f"max_metric_delta deve ser >= 0; recebido {tol_metric!r}.")
+
+        tol_temp: float | None = None
+        if max_temperature_delta_k is not None:
+            tol_temp = _require_finite_float(max_temperature_delta_k, "max_temperature_delta_k")
+            if tol_temp < 0.0:
+                raise ValueError(f"max_temperature_delta_k deve ser >= 0; recebido {tol_temp!r}.")
+
+        self.validate_artifact(numerical_artifact)
+        self.validate_artifact(experimental_artifact)
+
+        if (
+            numerical_artifact.backend not in NUMERICAL_SPINTRONICS_BACKENDS
+            or numerical_artifact.origin not in NUMERICAL_SPINTRONICS_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Envelope numérico para comparação VVUQ exige backend em "
+                "{msp_atomistic, eosp_effective, fem_2d, mumax_plus_3d} com DataOrigin em "
+                f"{{simulation, theoretical}}; recebido "
+                f"({numerical_artifact.backend.value!r}, {numerical_artifact.origin.value!r})."
+            )
+
+        if (
+            experimental_artifact.backend not in EXPERIMENTAL_FMR_BACKENDS
+            or experimental_artifact.origin not in ALLOWED_FMR_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Envelope experimental para comparação VVUQ exige backend FMR/BLS com "
+                f"DataOrigin em {{experiment, sensor}}; recebido "
+                f"({experimental_artifact.backend.value!r}, {experimental_artifact.origin.value!r})."
+            )
+
+        if numerical_artifact.front is not experimental_artifact.front:
+            raise OntologyValidationError(
+                f"Frentes incompatíveis na comparação VVUQ: "
+                f"{numerical_artifact.front.value} != {experimental_artifact.front.value}."
+            )
+        if numerical_artifact.regime is not experimental_artifact.regime:
+            raise OntologyValidationError(
+                f"Regimes magnéticos incompatíveis na comparação VVUQ: "
+                f"{numerical_artifact.regime.value} != {experimental_artifact.regime.value}."
+            )
+
+        num_env = numerical_artifact.envelope
+        exp_env = experimental_artifact.envelope
+        if num_env.metric_name != exp_env.metric_name or num_env.metric_unit != exp_env.metric_unit:
+            raise DimensionalMismatchError(
+                f"Métricas incompatíveis na comparação VVUQ: "
+                f"{num_env.metric_name} [{num_env.metric_unit}] vs "
+                f"{exp_env.metric_name} [{exp_env.metric_unit}]."
+            )
+
+        overlap_min = max(num_env.freq_min_ghz, exp_env.freq_min_ghz)
+        overlap_max = min(num_env.freq_max_ghz, exp_env.freq_max_ghz)
+        overlap_bw = max(0.0, overlap_max - overlap_min)
+
+        resonance_shift = abs(exp_env.resonance_freq_ghz - num_env.resonance_freq_ghz)
+        combined_res_unc = math.hypot(
+            num_env.resonance_uncertainty_ghz,
+            exp_env.resonance_uncertainty_ghz,
+        )
+        effective_res_tol = tol_res + combined_res_unc
+
+        metric_delta = abs(exp_env.metric_value - num_env.metric_value)
+        combined_metric_unc = math.hypot(num_env.metric_uncertainty, exp_env.metric_uncertainty)
+        effective_metric_tol = tol_metric + combined_metric_unc
+
+        temp_delta = abs(exp_env.temperature_k - num_env.temperature_k)
+
+        reasons: list[str] = []
+        if overlap_bw <= 0.0:
+            reasons.append("Sobreposição espectral nula entre envelopes numérico e experimental.")
+        if resonance_shift > effective_res_tol:
+            reasons.append(
+                f"Desvio da frequência de ressonância ({resonance_shift:.4f} GHz) excede "
+                f"tolerância efetiva ({effective_res_tol:.4f} GHz)."
+            )
+        if metric_delta > effective_metric_tol:
+            reasons.append(
+                f"Delta de {num_env.metric_name} ({metric_delta:.4f} {num_env.metric_unit}) "
+                f"excede tolerância efetiva ({effective_metric_tol:.4f} {num_env.metric_unit})."
+            )
+        if tol_temp is not None and temp_delta > tol_temp:
+            reasons.append(
+                f"Divergência de temperatura ({temp_delta:.2f} K) excede tolerância "
+                f"declarada ({tol_temp:.2f} K)."
+            )
+
+        verdict = (
+            SpintronicsVvuqVerdict.CONSISTENT_WITHIN_ENVELOPE
+            if not reasons
+            else SpintronicsVvuqVerdict.DISCREPANT_OUT_OF_ENVELOPE
+        )
+
+        digest_payload = {
+            "profile_id": EMW_SPINTRONICS_MAGNONICS_PROFILE_ID,
+            "numerical_artifact_id": numerical_artifact.artifact_id,
+            "experimental_artifact_id": experimental_artifact.artifact_id,
+            "front": numerical_artifact.front.value,
+            "regime": numerical_artifact.regime.value,
+            "numerical_backend": numerical_artifact.backend.value,
+            "experimental_backend": experimental_artifact.backend.value,
+            "overlap_freq_min_ghz": overlap_min,
+            "overlap_freq_max_ghz": overlap_max,
+            "overlap_bandwidth_ghz": overlap_bw,
+            "resonance_shift_ghz": resonance_shift,
+            "metric_delta": metric_delta,
+            "combined_metric_uncertainty": combined_metric_unc,
+            "temperature_delta_k": temp_delta,
+            "verdict": verdict.value,
+            "reasons": reasons,
+        }
+        comparison_digest = sha256_jcs_digest(digest_payload)
+
+        return SpintronicsVvuqComparisonResult(
+            numerical_artifact_id=numerical_artifact.artifact_id,
+            experimental_artifact_id=experimental_artifact.artifact_id,
+            front=numerical_artifact.front,
+            regime=numerical_artifact.regime,
+            numerical_backend=numerical_artifact.backend,
+            experimental_backend=experimental_artifact.backend,
+            overlap_freq_min_ghz=overlap_min,
+            overlap_freq_max_ghz=overlap_max,
+            overlap_bandwidth_ghz=overlap_bw,
+            resonance_shift_ghz=resonance_shift,
+            metric_delta=metric_delta,
+            combined_metric_uncertainty=combined_metric_unc,
+            temperature_delta_k=temp_delta,
+            verdict=verdict,
+            reasons=tuple(reasons),
+            comparison_digest_sha256=comparison_digest,
+        )
+
+
 __all__ = [
     "ALLOWED_FMR_EVIDENCE_ORIGINS",
     "BACKEND_ALLOWED_ORIGINS",
@@ -645,6 +1126,7 @@ __all__ = [
     "SpintronicsBackend",
     "SpintronicsFront",
     "SpintronicsMagnonicsArtifact",
+    "SpintronicsMagnonicsValidator",
     "SpintronicsMapperProtocol",
     "SpintronicsMappingRule",
     "SpintronicsValidatorProtocol",
