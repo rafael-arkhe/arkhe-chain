@@ -21,6 +21,7 @@ use arkhe_safety_mcu::{
 };
 use arkhe_safety_transport::{
     load_required_signing_key, load_required_verifying_key, PeerUidPolicy, TransportError,
+    UdsServerLimits,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ pub const MCU_VERIFYING_KEY_FILE_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_FILE";
 pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireSafetyLimits {
     max_torque_nm: f64,
     max_velocity_radps: f64,
@@ -70,6 +72,7 @@ impl From<WireSafetyLimits> for SafetyLimits {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireProceedToken {
     intent_digest: [u8; 32],
     policy_digest: [u8; 32],
@@ -111,6 +114,7 @@ impl TryFrom<WireProceedToken> for ProceedToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireCanFdIntentFrame {
     kind: u8,
     sequence: u64,
@@ -154,6 +158,7 @@ impl TryFrom<WireCanFdIntentFrame> for CanFdIntentFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireJointCommand {
     joint_index: u8,
     torque_nm: f64,
@@ -162,6 +167,7 @@ struct WireJointCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireClampedJoint {
     joint_index: u8,
     torque_nm: f64,
@@ -172,6 +178,7 @@ struct WireClampedJoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireReceipt {
     cycle_seq: u64,
     mcu_uptime_ms: u64,
@@ -223,6 +230,7 @@ impl TryFrom<WireReceipt> for EtherCatMailboxReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireCycleOutcome {
     cycle_seq: u64,
     mcu_uptime_ms: u64,
@@ -273,6 +281,7 @@ fn stage_from_u8(raw: u8) -> Result<WatchdogStage, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireTorqueChannelReading {
     kind: u8,
     torque_nm: f64,
@@ -281,6 +290,7 @@ struct WireTorqueChannelReading {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelTorqueSample {
     joint_index: u8,
     topology: u8,
@@ -290,6 +300,7 @@ struct WireDualChannelTorqueSample {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelCycleInput {
     brake_state: u8,
     torque_samples: Vec<WireDualChannelTorqueSample>,
@@ -297,6 +308,7 @@ struct WireDualChannelCycleInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireDualChannelAdmitReceipt {
     receipt_hash: [u8; 32],
     verified_joints: usize,
@@ -306,6 +318,7 @@ struct WireDualChannelAdmitReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum WireSafetyLayerViolation {
     BrakeOrEStopBlocked {
         estop: u8,
@@ -337,6 +350,7 @@ enum WireSafetyLayerViolation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum WireMcuError {
     AuthorityViolation,
     HardwareEStopActive,
@@ -645,6 +659,7 @@ impl From<WireMcuError> for McuTransportError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum McuRpcRequest {
     HealthCheck,
     JointLimits,
@@ -683,6 +698,7 @@ enum McuRpcRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum McuRpcResponse {
     Ok,
     JointLimits(Vec<WireSafetyLimits>),
@@ -1239,6 +1255,7 @@ fn advance_server_clock(state: &mut ServerMcuState) {
 pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
+    limits: UdsServerLimits,
     mcu: Arc<Mutex<ServerMcuState>>,
 }
 
@@ -1264,11 +1281,26 @@ impl UnixSocketMcuServer {
         Self {
             socket_path: socket_path.into(),
             peer_uid_policy,
+            limits: UdsServerLimits {
+                max_line_bytes: MAX_RPC_LINE_BYTES,
+                ..UdsServerLimits::default()
+            },
             mcu: Arc::new(Mutex::new(ServerMcuState {
                 controller,
                 last_tick: std::time::Instant::now(),
             })),
         }
+    }
+
+    /// Sobrescreve explicitamente os limites operacionais do servidor UDS (`UdsServerLimits`).
+    pub fn with_limits(mut self, limits: UdsServerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Retorna os limites operacionais UDS configurados no servidor.
+    pub fn limits(&self) -> UdsServerLimits {
+        self.limits
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via `SO_PEERCRED`.

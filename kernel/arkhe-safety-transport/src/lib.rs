@@ -7,8 +7,76 @@
 //! - Carregamento obrigatório de `SigningKey` e verificação obrigatória de `VerifyingKey` Ed25519.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::de::DeserializeOwned;
+use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncBufRead;
+use tokio::sync::Semaphore;
+
+/// Limite padrão de clientes simultâneos aceitos por um servidor UDS do plano de segurança.
+pub const DEFAULT_UDS_MAX_CONCURRENT_CLIENTS: usize = 64;
+
+/// Timeout padrão de leitura ociosa por linha NDJSON em conexões UDS.
+pub const DEFAULT_UDS_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Limite padrão de bytes por linha NDJSON em conexões UDS (64 KiB).
+pub const DEFAULT_UDS_MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Limites operacionais fail-closed para servidores e leitores IPC sobre Unix Domain Socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdsServerLimits {
+    /// Número máximo de clientes UDS simultâneos atendidos pelo servidor (semáforo).
+    pub max_concurrent_clients: usize,
+    /// Tempo máximo de espera (ocioso/leitura) para conclusão de uma linha NDJSON delimitada por `\n`.
+    pub idle_read_timeout: Duration,
+    /// Limite máximo de bytes por linha NDJSON (incluindo delimitador `\n`).
+    pub max_line_bytes: usize,
+}
+
+impl Default for UdsServerLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_clients: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+            idle_read_timeout: DEFAULT_UDS_IDLE_READ_TIMEOUT,
+            max_line_bytes: DEFAULT_UDS_MAX_LINE_BYTES,
+        }
+    }
+}
+
+impl UdsServerLimits {
+    /// Valida fail-closed os limites configurados para o servidor UDS.
+    pub fn validate(&self) -> Result<(), TransportError> {
+        if self.max_concurrent_clients == 0 {
+            return Err(TransportError::InvalidLimits(
+                "max_concurrent_clients deve ser maior que zero".into(),
+            ));
+        }
+        if self.idle_read_timeout.is_zero() {
+            return Err(TransportError::InvalidLimits(
+                "idle_read_timeout deve ser maior que zero".into(),
+            ));
+        }
+        if self.max_line_bytes == 0
+            || self.max_line_bytes > arkhe_safety_protocol::MAX_CANONICAL_LINE_BYTES
+        {
+            return Err(TransportError::InvalidLimits(format!(
+                "max_line_bytes deve estar entre 1 e {} bytes (recebido {})",
+                arkhe_safety_protocol::MAX_CANONICAL_LINE_BYTES,
+                self.max_line_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Constrói o semáforo de controle de concorrência validando os limites fail-closed.
+    pub fn connection_semaphore(&self) -> Result<Arc<Semaphore>, TransportError> {
+        self.validate()?;
+        Ok(Arc::new(Semaphore::new(self.max_concurrent_clients)))
+    }
+}
 
 /// Erros fail-closed da camada compartilhada de transporte e credenciais do plano de segurança.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -35,6 +103,20 @@ pub enum TransportError {
     InvalidEd25519Key(String),
     #[error("transporte Unix SO_PEERCRED não suportado nesta plataforma")]
     UnsupportedPlatform,
+    #[error("limites UDS inválidos: {0}")]
+    InvalidLimits(String),
+    #[error("timeout de leitura UDS após {timeout_ms} ms")]
+    ReadTimeout { timeout_ms: u64 },
+    #[error(
+        "linha NDJSON excede limite máximo de {max_bytes} bytes ou não possui delimitador '\\n'"
+    )]
+    LineTooLargeOrUnterminated { max_bytes: usize },
+    #[error("linha JSON inválida na fronteira UDS: {0}")]
+    InvalidJsonLine(String),
+    #[error("peer UDS desconectado: {0}")]
+    Disconnected(String),
+    #[error("limite máximo de {max_concurrent_clients} conexões UDS simultâneas atingido")]
+    ConnectionLimitReached { max_concurrent_clients: usize },
 }
 
 /// Credenciais OS autenticadas pelo kernel via `SO_PEERCRED`.
@@ -101,7 +183,8 @@ impl PeerUidPolicy {
 
 /// Decodifica uma seed Ed25519 de 32 bytes em hexadecimal para [`SigningKey`].
 pub fn parse_signing_key_hex(raw: &str) -> Result<SigningKey, TransportError> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| TransportError::InvalidKeyHex(e.to_string()))?;
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| TransportError::InvalidKeyHex(e.to_string()))?;
     let actual = bytes.len();
     let arr: [u8; 32] = bytes
         .try_into()
@@ -114,7 +197,8 @@ pub fn parse_signing_key_hex(raw: &str) -> Result<SigningKey, TransportError> {
 
 /// Decodifica uma chave pública Ed25519 de 32 bytes em hexadecimal para [`VerifyingKey`].
 pub fn parse_verifying_key_hex(raw: &str) -> Result<VerifyingKey, TransportError> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| TransportError::InvalidKeyHex(e.to_string()))?;
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| TransportError::InvalidKeyHex(e.to_string()))?;
     let actual = bytes.len();
     let arr: [u8; 32] = bytes
         .try_into()
@@ -140,7 +224,10 @@ pub fn load_required_signing_key(
     }
     if let Some(path) = file_arg {
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            TransportError::Io(format!("falha ao ler arquivo de chave {}: {e}", path.display()))
+            TransportError::Io(format!(
+                "falha ao ler arquivo de chave {}: {e}",
+                path.display()
+            ))
         })?;
         return parse_signing_key_hex(&raw);
     }
@@ -297,6 +384,52 @@ pub fn read_std_peer_credentials(
         let _ = stream;
         Err(TransportError::UnsupportedPlatform)
     }
+}
+
+/// Lê e decodifica estritamente uma única linha JSON delimitada por `\n` em leitor assíncrono,
+/// aplicando teto de bytes (`max_line_bytes`), timeout de leitura (`timeout`) e rejeição
+/// fail-closed de chaves JSON duplicadas via [`arkhe_safety_protocol::decode_json_line`].
+///
+/// - Retorna `Ok(None)` em EOF limpo antes de qualquer byte do próximo frame.
+/// - Retorna `Err(TransportError::ReadTimeout)` se `timeout` expirar antes do `\n`.
+/// - Retorna `Err(TransportError::LineTooLargeOrUnterminated)` se o frame exceder `max_line_bytes`
+///   ou terminar em EOF sem delimitador `\n`.
+/// - Retorna `Err(TransportError::InvalidJsonLine)` para JSON malformado, vazio, com chaves
+///   duplicadas ou campos desconhecidos (quando o tipo `T` declara `#[serde(deny_unknown_fields)]`).
+pub async fn read_strict_json_line_with_timeout<R, T>(
+    reader: &mut R,
+    line_buf: &mut String,
+    max_line_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<T>, TransportError>
+where
+    R: AsyncBufRead + Unpin,
+    T: DeserializeOwned,
+{
+    let _ = (reader, line_buf, max_line_bytes, timeout);
+    Err(TransportError::Io(
+        "read_strict_json_line_with_timeout ainda não implementado (contrato Commit 1)".into(),
+    ))
+}
+
+/// Lê e decodifica estritamente uma única linha JSON delimitada por `\n` em leitor síncrono
+/// (ex.: [`std::os::unix::net::UnixStream`] com `read_timeout` configurado), aplicando teto de
+/// bytes (`max_line_bytes`) e rejeição fail-closed de chaves JSON duplicadas via
+/// [`arkhe_safety_protocol::decode_json_line`].
+pub fn read_strict_json_line_std<R, T>(
+    reader: &mut R,
+    line_buf: &mut String,
+    max_line_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<T>, TransportError>
+where
+    R: BufRead,
+    T: DeserializeOwned,
+{
+    let _ = (reader, line_buf, max_line_bytes, timeout);
+    Err(TransportError::Io(
+        "read_strict_json_line_std ainda não implementado (contrato Commit 1)".into(),
+    ))
 }
 
 #[cfg(test)]
