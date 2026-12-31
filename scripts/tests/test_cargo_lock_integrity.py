@@ -1027,7 +1027,12 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
 
         self.assertGreater(len(cognition_crates), 0)
 
-        commands = extract_check_call_commands(COGNITION_CONFORMANCE.read_text(encoding="utf-8"))
+        import cognition_conformance as cognition_conformance_mod
+
+        commands = [
+            *extract_check_call_commands(COGNITION_CONFORMANCE.read_text(encoding="utf-8")),
+            *cognition_conformance_mod.build_cargo_test_commands("cargo"),
+        ]
         self.assertGreater(len(commands), 0)
 
         # Ensure no identical subprocess.check_call commands are duplicated.

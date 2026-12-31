@@ -428,6 +428,51 @@ def run_acal_runtime_http_anti_mimicry(
     return run_a
 
 
+def build_cargo_test_commands(cargo: str) -> list[list[str]]:
+    """Retorna a sequência ordenada de comandos Cargo da conformidade cognitiva."""
+    return [
+        [cargo, "test", "-p", "arkhe-cognition-sdk", "--locked"],
+        [
+            cargo,
+            "test",
+            "-p",
+            "arkhe-agi-invariant-plane",
+            "-p",
+            "arkhe-learning",
+            "-p",
+            "arkhe-metacognition",
+            "-p",
+            "arkhe-world-model",
+            "-p",
+            "arkhe-perception",
+            "-p",
+            "arkhe-perception-posix",
+            "-p",
+            "arkhe-rag",
+            "-p",
+            "arkhe-agent",
+            "--locked",
+        ],
+        [cargo, "test", "-p", "arkhe-cognition-bridge", "--locked"],
+        [cargo, "build", "-p", "arkhe-python-bridge", "--locked"],
+        [
+            cargo,
+            "test",
+            "-p",
+            "arkhe-runtime",
+            "--test",
+            "cognition_conformance",
+            "--test",
+            "acal_metrics_e2e",
+            "--test",
+            "canonical_agi_pipeline",
+            "--test",
+            "acal_provenance_binding",
+            "--locked",
+        ],
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Executa conformidade cognitiva em memória e perfil HTTP anti-mimetismo ACAL."
@@ -462,59 +507,8 @@ def main() -> int:
 
     subprocess.check_call([sys.executable, str(root / "scripts/check_boundaries.py")])
 
-    subprocess.check_call(
-        [cargo, "test", "-p", "arkhe-cognition-sdk", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [
-            cargo,
-            "test",
-            "-p",
-            "arkhe-agi-invariant-plane",
-            "-p",
-            "arkhe-learning",
-            "-p",
-            "arkhe-metacognition",
-            "-p",
-            "arkhe-world-model",
-            "-p",
-            "arkhe-perception",
-            "-p",
-            "arkhe-perception-posix",
-            "-p",
-            "arkhe-rag",
-            "-p",
-            "arkhe-agent",
-            "--locked",
-        ],
-        cwd=root,
-        env=bridge_env,
-    )
-    subprocess.check_call(
-        [cargo, "test", "-p", "arkhe-cognition-bridge", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [cargo, "build", "-p", "arkhe-python-bridge", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [
-            cargo,
-            "test",
-            "-p",
-            "arkhe-runtime",
-            "--test",
-            "cognition_conformance",
-            "--test",
-            "acal_metrics_e2e",
-            "--test",
-            "canonical_agi_pipeline",
-            "--test",
-            "acal_provenance_binding",
-            "--locked",
-        ],
-        cwd=root,
-        env=bridge_env,
-    )
+    for cmd in build_cargo_test_commands(cargo):
+        subprocess.check_call(cmd, cwd=root, env=bridge_env)
 
     py_runtime_dir = root / "cognition/arkhe-runtime"
     py_env = os.environ.copy()
