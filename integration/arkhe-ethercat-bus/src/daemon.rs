@@ -51,6 +51,12 @@ pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
 pub const MAX_STEP_ACTIONS_PER_TICK: usize = 1;
 /// Limite máximo de slots de controle consumidos por tick de 1 ms no laço RT.
 pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
+/// Limite padrão de clientes IPC simultâneos aceitos pelo servidor UDS do daemon.
+pub const DEFAULT_MAX_IPC_CLIENTS: usize =
+    arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS;
+/// Timeout padrão de ociosidade por conexão IPC em milissegundos.
+pub const DEFAULT_IPC_CLIENT_IDLE_TIMEOUT_MS: u64 =
+    arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT.as_millis() as u64;
 
 // Máquina de estados fechada de cada `CommandSlot` (todas as transições concorrentes via CAS):
 // - `SLOT_FREE -> SLOT_WRITING`: produtor reivindica slot livre (`CAS AcqRel/Relaxed`).
