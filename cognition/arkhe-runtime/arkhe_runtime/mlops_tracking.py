@@ -69,7 +69,9 @@ _ensure_canonical_reality_compiler_on_path()
 
 from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     ClaimScope,
+    PrestoClaimBoundaryError,
     ProxyDatasetKind,
+    enforce_presto_claim_boundary,
 )
 
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
@@ -1019,6 +1021,7 @@ def evaluate_drift_envelope(
     metrics: dict[str, float] = canonical_record["metrics"]
     reasons: list[str] = []
     has_missing = False
+    has_presto_overclaim = False
     has_presto_violation = False
     has_drift_violation = False
     has_latency_violation = False
@@ -1191,6 +1194,62 @@ def evaluate_drift_envelope(
                     reasons.append("presto_recoverable_r2_exceeds_envelope")
                 has_presto_violation = True
 
+    record_dataset_kind = canonical_record.get("presto_dataset_kind")
+    record_claimed_scope = canonical_record.get("presto_claimed_scope")
+    envelope_dataset_kind = canonical_envelope.get("presto_dataset_kind")
+    envelope_claimed_scope = canonical_envelope.get("presto_claimed_scope")
+
+    if (
+        record_dataset_kind is not None
+        and envelope_dataset_kind is not None
+        and record_dataset_kind != envelope_dataset_kind
+    ):
+        reasons.append("presto_dataset_kind_mismatch")
+        has_missing = True
+
+    if (
+        record_claimed_scope is not None
+        and envelope_claimed_scope is not None
+        and record_claimed_scope != envelope_claimed_scope
+    ):
+        reasons.append("presto_claimed_scope_mismatch")
+        has_missing = True
+
+    effective_dataset_kinds = tuple(
+        dict.fromkeys(
+            kind for kind in (record_dataset_kind, envelope_dataset_kind) if kind is not None
+        )
+    )
+    effective_claimed_scopes = tuple(
+        dict.fromkeys(
+            scope for scope in (record_claimed_scope, envelope_claimed_scope) if scope is not None
+        )
+    )
+
+    if effective_dataset_kinds and not effective_claimed_scopes:
+        reasons.append("missing_presto_claimed_scope")
+        has_missing = True
+    elif effective_claimed_scopes and not effective_dataset_kinds:
+        reasons.append("missing_presto_dataset_kind")
+        has_missing = True
+        if ClaimScope.PRODUCTION_UPTIME_CAUSAL.value in effective_claimed_scopes:
+            if PRESTO_EPISTEMIC_OVERCLAIM_REASON not in reasons:
+                reasons.append(PRESTO_EPISTEMIC_OVERCLAIM_REASON)
+            has_presto_overclaim = True
+    elif effective_dataset_kinds and effective_claimed_scopes:
+        for ds_kind_val in effective_dataset_kinds:
+            for scope_val in effective_claimed_scopes:
+                try:
+                    enforce_presto_claim_boundary(
+                        model_or_report_id=canonical_record["run_id"],
+                        dataset_kind=ProxyDatasetKind(ds_kind_val),
+                        claimed_scope=ClaimScope(scope_val),
+                    )
+                except PrestoClaimBoundaryError:
+                    if PRESTO_EPISTEMIC_OVERCLAIM_REASON not in reasons:
+                        reasons.append(PRESTO_EPISTEMIC_OVERCLAIM_REASON)
+                    has_presto_overclaim = True
+
     derived_state = _derive_epistemic_state(
         canonical_record,
         passed_artifact_checks=not reasons,
@@ -1213,6 +1272,9 @@ def evaluate_drift_envelope(
     if not reasons:
         status = DriftVerdictStatus.PASS
         passed = True
+    elif has_presto_overclaim:
+        status = DriftVerdictStatus.REJECTED_PRESTO_EPISTEMIC_OVERCLAIM
+        passed = False
     elif has_presto_violation:
         status = DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
         passed = False
