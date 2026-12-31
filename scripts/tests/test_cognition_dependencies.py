@@ -259,7 +259,12 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors_wrong_source)
 
     def test_repository_cognition_boundaries_pass(self):
-        self.assertEqual(check_boundaries.check_boundaries(self.root), [])
+        self.assertEqual(
+            check_boundaries.check_boundaries(self.root),
+            [],
+            "nenhuma dependência resolvida no Cargo.lock para o fechamento de cognition/ "
+            "pode ficar fora da allowlist config/cognition-dependencies.json",
+        )
 
     def test_forbidden_barrier_and_crypto_crates_never_enter_cognition(self):
         forbidden = {"arkhe-barrier", "arkhe-safety-mcu", "x25519-dalek"}
