@@ -164,3 +164,106 @@ def test_evaluate_hybrid_catches_verification_exceptions_fail_closed(monkeypatch
     )
     assert dec.allowed is False
     assert "falha simulada no kernel" in dec.reason
+
+
+@pytest.mark.parametrize(
+    ("location", "field_name"),
+    [
+        ("envelope", "public_key"),
+        ("envelope", "signature"),
+        ("attestation", "ed25519_public_key"),
+        ("attestation", "ed25519_signature"),
+        ("attestation", "mldsa65_public_key"),
+        ("attestation", "mldsa65_signature"),
+    ],
+)
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
+        pytest.param(lambda value: f"\t{value}", id="tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_signed_attestation_from_dict_rejects_non_strict_hex(location, field_name, mutator):
+    base = _sample_base_attestation()
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    hybrid = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+    envelope = SignedAttestation.sign_mldsa65(hybrid, pq_sk, pq_pk)
+    env_dict = envelope.to_dict()
+
+    target = env_dict if location == "envelope" else env_dict["attestation"]
+    original = target[field_name]
+    mutated = mutator(original)
+    if mutated == original:
+        mutated = "AA" + original[2:]
+    target[field_name] = mutated
+
+    with pytest.raises(ValueError, match=field_name):
+        SignedAttestation.from_dict(env_dict)
+
+
+@pytest.mark.parametrize("field_name", ["public_key", "signature"])
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value[:4]}\t{value[4:]}", id="internal-tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_verify_ovb_bundle_rejects_non_strict_hex_signatures(field_name, mutator):
+    from arkhe_attestation import (
+        BUNDLE_VERSION,
+        build_wormgraph_node,
+        canonical_agent_identity,
+        compute_ovb_mmr_root,
+        sign_ovb_bundle,
+        verify_ovb_bundle,
+    )
+    from arkhe_native import blake3_hex
+
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    content = "strict-hex-ovb"
+    node = build_wormgraph_node(
+        state_id=blake3_hex(content.encode("utf-8")),
+        intent_id="intent-1",
+        verdict="Allow",
+        transition_id="t-1",
+        reject_reason=None,
+        parent_ids=[],
+        timestamp=1,
+        content=content,
+    )
+    nodes = [node]
+    ovb = {
+        "bundle_version": BUNDLE_VERSION,
+        "agent_identity": canonical_agent_identity(nodes),
+        "mmr_root": compute_ovb_mmr_root([node["node_id"]]),
+        "trust_root_id": "rekor:prod:anchor-strict-hex",
+        "wormgraph_nodes": nodes,
+    }
+    sig_entry = sign_ovb_bundle(ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    assert verify_ovb_bundle(
+        {**ovb, "signatures": [sig_entry]},
+        creator_key_id="creator",
+        trusted_keys=[ed_pk],
+    )["ok"]
+
+    original = sig_entry[field_name]
+    mutated = mutator(original)
+    if mutated == original:
+        mutated = "AA" + original[2:]
+    bad_sig_entry = {**sig_entry, field_name: mutated}
+
+    report = verify_ovb_bundle(
+        {**ovb, "signatures": [bad_sig_entry]},
+        creator_key_id="creator",
+        trusted_keys=[ed_pk],
+    )
+    assert report["ok"] is False
+    assert report["signature_ok"] is False
