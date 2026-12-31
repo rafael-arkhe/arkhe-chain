@@ -259,11 +259,26 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             [t["name"] for t in by_id["DB-T09"]["tests"]],
             [
-                "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions"
+                "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+                "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
             ],
         )
         self.assertEqual(
             by_id["DB-T09"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-verify-core",
+                "--lib",
+                "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T09"]["tests"][1]["command"],
             [
                 "cargo",
                 "test",
@@ -314,10 +329,28 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(by_id["DB-T14"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T14"]["tests"]],
-            ["outbox_actor_bloom_false_positive_clears_via_authoritative_store"],
+            [
+                "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+                "outbox_actor_bloom_false_positive_clears_via_authoritative_store",
+            ],
         )
         self.assertEqual(
             by_id["DB-T14"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-runtime",
+                "--test",
+                "exec_dispatch_outbox_reconciliation",
+                "--",
+                "--exact",
+                "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T14"]["tests"][1]["command"],
             [
                 "cargo",
                 "test",
@@ -666,6 +699,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
             ),
             (
                 "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
+                "jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+                ("DB-T09",),
+            ),
+            (
+                "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
                 "rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
                 ("DB-T09",),
             ),
@@ -678,6 +716,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
                 "rejects_stale_fencing_epoch_and_replayed_mutating_token",
                 ("DB-T12",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+                ("DB-T14",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -809,9 +852,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_default["not_run_protocols"], 11)
             self.assertEqual(summary_default["mapped_coverage"], round(21 / 32, 6))
             self.assertEqual(summary_default["failure_injection_coverage"], round(21 / 32, 6))
-            self.assertEqual(len(cmds_default), 28)
+            self.assertEqual(len(cmds_default), 30)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 7)
+            self.assertEqual(len(lib_cmds), 8)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn(cmd[4], {"arkhe-wormgraph", "arkhe-runtime", "arkhe-verify-core"})

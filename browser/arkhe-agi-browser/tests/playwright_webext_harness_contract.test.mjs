@@ -1020,13 +1020,24 @@ test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash r
   assert.equal(validatedFallbackAc16.valid, true);
   assert.equal(validatedFallbackAc16.ed25519_supported, false);
 
+  assert.throws(
+    () =>
+      validateAbAc16Evidence({
+        ...validAc16,
+        ed25519_supported: true,
+        webcrypto_algorithm: "ECDSA-P256-SHA256",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+  );
+
   for (const mutation of [
     { passed: false },
     { field_count: 26 },
     { canonical_preimage_sha256: "f".repeat(64) },
     { ed25519_supported: undefined },
     { ed25519_supported: "true" },
-    { ed25519_supported: true, webcrypto_algorithm: "ECDSA-P256-SHA256" },
     { ed25519_supported: false, webcrypto_algorithm: "Ed25519" },
     { signature_verified: false },
     { tampered_signature_rejected: false },
@@ -1241,12 +1252,12 @@ test("buildAcceptanceCriteriaResults mantém AB-AC16 em NOT_TESTED quando WebCry
 
 test("AB-AC16 fail-closed rejeita downgrade ECDSA-P256-SHA256 e exige Ed25519", () => {
   assert.equal(
-    "UNSUPPORTED_WEBCRYPTO_ALGORITHM" in HARNESS_REJECTION_CODES,
-    false,
-    "Constante morta UNSUPPORTED_WEBCRYPTO_ALGORITHM não deve existir em HARNESS_REJECTION_CODES",
+    HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+    "FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
   );
 
   const validAc16 = buildSampleAbAc16Evidence();
+  const validAc17 = buildSampleAbAc17Evidence();
   assert.equal(validateAbAc16Evidence(validAc16).valid, true);
 
   for (const downgradedAlgorithm of [
@@ -1265,29 +1276,97 @@ test("AB-AC16 fail-closed rejeita downgrade ECDSA-P256-SHA256 e exige Ed25519", 
         }),
       (err) =>
         err instanceof HarnessEvidenceError &&
-        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
-      `AB-AC16 deve rejeitar fail-closed webcrypto_algorithm=${JSON.stringify(downgradedAlgorithm)}`,
+        err.code === HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+      `AB-AC16 deve rejeitar fail-closed com UNSUPPORTED_WEBCRYPTO_ALGORITHM para webcrypto_algorithm=${JSON.stringify(downgradedAlgorithm)}`,
     );
   }
 
-  // Recibo contendo downgrade ECDSA-P256-SHA256 NÃO pode promover AB-AC16 para VERIFIED_IN_REAL_BROWSER
-  const downgradedReceipt = issueSignedBrowserEvidenceReceipt({
+  // Emissão de recibo contendo downgrade contraditório ECDSA-P256-SHA256 (com ed25519_supported=true) falha fechado
+  assert.throws(
+    () =>
+      issueSignedBrowserEvidenceReceipt({
+        browserRuns: {
+          chromium: buildSampleBrowserRun("chromium", {
+            ab_ac16_tlv27_webcrypto: buildSampleAbAc16Evidence({
+              webcrypto_algorithm: "ECDSA-P256-SHA256",
+            }),
+          }),
+        },
+        verifiedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
+  );
+
+  // Emissão de recibo contendo ab_ac17_sw_crash_recovery inválido falha fechado
+  assert.throws(
+    () =>
+      issueSignedBrowserEvidenceReceipt({
+        browserRuns: {
+          chromium: buildSampleBrowserRun("chromium", {
+            ab_ac17_sw_crash_recovery: buildSampleAbAc17Evidence({
+              storage_backend: "chrome.storage.session",
+            }),
+          }),
+        },
+        verifiedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+  );
+
+  // Recibo válido adulterado pós-assinatura com downgrade AB-AC16 ou AB-AC17 inválido falha fechado na verificação
+  const validReceipt = issueSignedBrowserEvidenceReceipt({
     browserRuns: {
       chromium: buildSampleBrowserRun("chromium", {
-        ab_ac16_tlv27_webcrypto: buildSampleAbAc16Evidence({
-          webcrypto_algorithm: "ECDSA-P256-SHA256",
-        }),
+        ab_ac16_tlv27_webcrypto: validAc16,
+        ab_ac17_sw_crash_recovery: validAc17,
       }),
     },
     verifiedAt: "2026-12-30T00:00:00.000Z",
   });
-  assert.equal(
-    downgradedReceipt.acceptance_criteria_results["AB-AC16"].status,
-    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  assert.equal(verifySignedBrowserEvidenceReceipt(validReceipt).valid, true);
+
+  const tamperedAc16Receipt = {
+    ...validReceipt,
+    browser_runs: {
+      ...validReceipt.browser_runs,
+      chromium: {
+        ...validReceipt.browser_runs.chromium,
+        ab_ac16_tlv27_webcrypto: {
+          ...validAc16,
+          webcrypto_algorithm: "ECDSA-P256-SHA256",
+        },
+      },
+    },
+  };
+  assert.throws(
+    () => verifySignedBrowserEvidenceReceipt(tamperedAc16Receipt),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNSUPPORTED_WEBCRYPTO_ALGORITHM,
   );
-  assert.deepEqual(
-    downgradedReceipt.acceptance_criteria_results["AB-AC16"].verified_browsers,
-    [],
+
+  const tamperedAc17Receipt = {
+    ...validReceipt,
+    browser_runs: {
+      ...validReceipt.browser_runs,
+      chromium: {
+        ...validReceipt.browser_runs.chromium,
+        ab_ac17_sw_crash_recovery: {
+          ...validAc17,
+          blind_retry_rejected: false,
+        },
+      },
+    },
+  };
+  assert.throws(
+    () => verifySignedBrowserEvidenceReceipt(tamperedAc17Receipt),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
   );
 });
 
@@ -1389,69 +1468,83 @@ test("INITIAL_COMPATIBILITY_STATE.firefox.note_pt_br não afirma validação ant
   }
 });
 
-test("especificação §11 e §11.2 reflete montagem Firefox via RDP, AB-AC16, AB-AC17 e ausência de UNSUPPORTED_WEBCRYPTO_ALGORITHM", () => {
+test("paridade especificação-código §11 e §11.2: AB-AC01..AB-AC25, AB-AC16/AB-AC17 executáveis e Firefox RDP documentado", () => {
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
   const specPath = path.resolve(
     thisDir,
     "../../../specs/arkhe-agi-browser/ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
   );
-  const specContent = readFileSync(specPath, "utf8");
+  const specText = readFileSync(specPath, "utf8");
 
-  const section11Start = specContent.indexOf("## 11.");
-  assert.notEqual(
-    section11Start,
-    -1,
-    "Seção §11 ausente em ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
-  );
-  const section11 = specContent.slice(section11Start);
+  const section11Idx = specText.indexOf("## 11.");
+  assert.ok(section11Idx !== -1, "Seção 11 deve existir na especificação normativa");
+  const section11 = specText.slice(section11Idx);
 
-  // §11 deve documentar montagem temporária da extensão Firefox via DevTools RDP e fallback fail-closed
+  // §11 documenta a montagem temporária de extensão Firefox via DevTools RDP e fallback fail-closed
   assert.match(section11, /DevTools RDP/);
-  assert.match(section11, /installTemporaryAddon/);
-  assert.match(section11, /firefox_rdp_installTemporaryAddon/);
+  assert.match(
+    section11,
+    /installTemporaryAddon/,
+    "§11 deve documentar montagem temporária da extensão Firefox via RDP (installTemporaryAddon)",
+  );
+  assert.match(
+    section11,
+    /firefox_rdp_installTemporaryAddon/,
+    "§11 deve documentar extension_evidence.load_method=firefox_rdp_installTemporaryAddon",
+  );
   assert.match(section11, /extension_loaded:\s*false/);
   assert.match(section11, /extension_runtime_id:\s*null/);
 
-  // §11.2 deve listar integralmente os 25 identificadores AB-AC01..AB-AC25 do catálogo canônico
-  const section112Start = section11.indexOf("### 11.2");
-  assert.notEqual(
-    section112Start,
-    -1,
-    "Subseção §11.2 ausente em ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
-  );
-  const section112 = section11.slice(section112Start);
-  const tableLines = section112.split(/\r?\n/);
-
-  for (const criterionId of ACCEPTANCE_CRITERIA_IDS) {
-    const row = tableLines.find((line) =>
-      line.startsWith(`| \`${criterionId}\` |`),
-    );
-    assert.ok(row, `Linha da tabela §11.2 ausente para ${criterionId}`);
+  // Tabela §11.2 cobre integralmente ACCEPTANCE_CRITERIA_IDS (AB-AC01..AB-AC25)
+  const tableRows = new Map();
+  for (const line of section11.split(/\r?\n/)) {
+    const match = line.match(/^\|\s*`(AB-AC\d{2})`\s*\|/);
+    if (match) {
+      tableRows.set(match[1], line);
+    }
   }
+  assert.deepEqual(
+    [...tableRows.keys()],
+    [...ACCEPTANCE_CRITERIA_IDS],
+    "Tabela §11.2 deve mapear exatamente todos os critérios em ACCEPTANCE_CRITERIA_IDS",
+  );
 
-  // AB-AC16 não pode declarar estado obsoleto "NOT_TESTED no harness atual; coberto apenas em Node puro"
-  const abAc16Row = tableLines.find((line) => line.startsWith("| `AB-AC16` |"));
-  assert.ok(abAc16Row);
-  assert.doesNotMatch(abAc16Row, /NOT_TESTED no harness atual/i);
-  assert.doesNotMatch(abAc16Row, /coberto apenas em Node puro/i);
-  assert.match(abAc16Row, /TLV-27/);
-  assert.match(abAc16Row, /Ed25519/);
-  assert.match(abAc16Row, /ABSC_REPLAY_DETECTED/);
-  assert.match(abAc16Row, /FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA/);
+  // AB-AC16 e AB-AC17 não podem mais ser declarados como NOT_TESTED fixo na tabela §11.2
+  const ac16Row = tableRows.get("AB-AC16");
+  const ac17Row = tableRows.get("AB-AC17");
+  assert.doesNotMatch(
+    ac16Row,
+    /\bNOT_TESTED\b/,
+    "§11.2 AB-AC16 não deve declarar NOT_TESTED fixo",
+  );
+  assert.match(ac16Row, /TLV-27/);
+  assert.match(
+    ac16Row,
+    /Ed25519/,
+    "§11.2 AB-AC16 deve exigir Ed25519 via WebCrypto",
+  );
+  assert.match(
+    ac16Row,
+    /FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM/,
+    "§11.2 AB-AC16 deve referenciar FAIL_CLOSED:UNSUPPORTED_WEBCRYPTO_ALGORITHM",
+  );
+  assert.match(ac16Row, /ABSC_REPLAY_DETECTED/);
 
-  // AB-AC17 não pode declarar estado obsoleto "(`NOT_TESTED`)" incondicional
-  const abAc17Row = tableLines.find((line) => line.startsWith("| `AB-AC17` |"));
-  assert.ok(abAc17Row);
-  assert.doesNotMatch(abAc17Row, /\(`NOT_TESTED`\)/);
-  assert.match(abAc17Row, /Service Worker MV3/);
-  assert.match(abAc17Row, /IndexedDB/);
-  assert.match(abAc17Row, /UNCONFIRMED/);
-  assert.match(abAc17Row, /ABSC_BLIND_RETRY_FORBIDDEN/);
-
-  // Constante morta removida não pode ser referenciada na §11
-  assert.equal(
-    section11.includes("UNSUPPORTED_WEBCRYPTO_ALGORITHM"),
-    false,
-    "§11 não deve referenciar a constante morta UNSUPPORTED_WEBCRYPTO_ALGORITHM",
+  assert.doesNotMatch(
+    ac17Row,
+    /\bNOT_TESTED\b/,
+    "§11.2 AB-AC17 não deve declarar NOT_TESTED fixo",
+  );
+  assert.match(ac17Row, /Service Worker MV3/);
+  assert.match(
+    ac17Row,
+    /IndexedDB/,
+    "§11.2 AB-AC17 deve exigir recuperação via IndexedDB P0-01",
+  );
+  assert.match(ac17Row, /UNCONFIRMED/);
+  assert.match(
+    ac17Row,
+    /ABSC_BLIND_RETRY_FORBIDDEN/,
+    "§11.2 AB-AC17 deve exigir bloqueio de blind retry (ABSC_BLIND_RETRY_FORBIDDEN)",
   );
 });
