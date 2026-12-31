@@ -16,6 +16,7 @@ Define no domínio do Reality Compiler (stdlib-only):
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +33,9 @@ from reality_compiler.ir_contracts import (
 )
 
 PRESTO_CONTRACT_VERSION = "presto-telemetry-contract.v1"
+PRESTO_MAPPING_SCHEMA_VERSION = "presto-sdlc-mapping.v1"
+PRESTO_SCOPE_BOUNDARY_PROXY_ONLY = "ci_delivery_proxy_only"
+REALITY_COMPILER_INVARIANTS: tuple[str, ...] = ("RC-I01", "RC-I15")
 EXPECTED_SDLC_PHASE_COUNT = 8
 EXPECTED_PRESTO_METRIC_COUNT = 164
 DORA_REPORT_SCHEMA_VERSION = "dora-report.v1"
@@ -66,6 +70,9 @@ class SdlcPhase(str, Enum):
     TESTING_QA = "testing_qa"
     RELEASE_DEPLOYMENT = "release_deployment"
     OPERATIONS_MAINTENANCE = "operations_maintenance"
+
+
+CANONICAL_SDLC_PHASES: tuple[SdlcPhase, ...] = tuple(SdlcPhase)
 
 
 class ProxyDatasetKind(str, Enum):
@@ -184,6 +191,7 @@ class DoraV1BridgeProjection:
     repositories_count: int
     projected_metrics: tuple[DoraProjectedMetric, ...]
     source_digest_sha256: str
+    presto_phase_mapping_validated: bool = False
 
 
 @runtime_checkable
@@ -1610,6 +1618,13 @@ DORA_TO_PRESTO_METRIC_ID: Mapping[str, str] = MappingProxyType(
     }
 )
 
+DORA_TO_PRESTO_PHASE_MAP: Mapping[str, SdlcPhase] = MappingProxyType(
+    {
+        dora_metric: PRESTO_METRICS_BY_ID[metric_id].phase
+        for dora_metric, metric_id in DORA_TO_PRESTO_METRIC_ID.items()
+    }
+)
+
 
 def validate_presto_taxonomy_catalog(
     catalog: Sequence[PrestoMetricSpec] = PRESTO_METRIC_CATALOG,
@@ -1651,6 +1666,11 @@ def validate_presto_taxonomy_catalog(
             f"Fases SDLC sem métricas no catálogo PRESTO: {empty_phases}."
         )
     return MappingProxyType(counts)
+
+
+PRESTO_PHASE_METRIC_COUNTS: Mapping[SdlcPhase, int] = validate_presto_taxonomy_catalog(
+    PRESTO_METRIC_CATALOG
+)
 
 
 def get_presto_metric_spec(metric_id: str) -> PrestoMetricSpec:
@@ -2007,6 +2027,71 @@ _GHA_CONCLUSIONS: frozenset[str] = frozenset(
 _DORA_REPORT_ROOT_KEYS: frozenset[str] = frozenset(
     {"schema_version", "generated_at", "windows_days", "repositories", "summary"}
 )
+_DORA_REPORT_OPTIONAL_ROOT_KEYS: frozenset[str] = frozenset({"sdlc_presto_phase_mapping"})
+_DORA_REPORT_ALLOWED_ROOT_KEYS: frozenset[str] = (
+    _DORA_REPORT_ROOT_KEYS | _DORA_REPORT_OPTIONAL_ROOT_KEYS
+)
+_PRESTO_MAPPING_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "taxonomy_total_metrics",
+        "taxonomy_phases_count",
+        "registered_proxy_adapters",
+        "active_proxy_adapters",
+        "evidence_origin",
+        "epistemic_guard",
+        "phases",
+        "dora_metric_bindings",
+    }
+)
+_PRESTO_EPISTEMIC_GUARD_KEYS: frozenset[str] = frozenset(
+    {
+        "anti_overclaim_enforced",
+        "production_uptime_supported",
+        "production_uptime_claim_status",
+        "scope_boundary",
+        "reality_compiler_invariants",
+        "forbids_origins_for_production_uptime",
+    }
+)
+_PRESTO_PHASE_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "phase",
+        "catalog_metric_count",
+        "mapped_dora_metrics",
+        "coverage_status",
+        "proxy_adapter",
+        "production_uptime_claim_allowed",
+    }
+)
+_PRESTO_METRIC_BINDING_KEYS: frozenset[str] = frozenset(
+    {
+        "dora_metric",
+        "presto_phase",
+        "proxy_adapter",
+        "evidence_origin",
+        "is_proxy",
+        "allows_production_uptime_claim",
+        "repositories_observed",
+        "windows_observed",
+    }
+)
+_PRESTO_MAPPING_PROXY_ADAPTER_NAMES: tuple[str, ...] = (
+    "GHALogs",
+    "Perfherder",
+    "SQuaD",
+    "TravisTorrent",
+)
+_PRESTO_MAPPING_NON_PRODUCTION_ORIGINS: frozenset[str] = frozenset(
+    {"github_proxy", "external_proxy", "fixture", "synthetic"}
+)
+_PRESTO_MAPPING_VALID_ORIGINS: frozenset[str] = _PRESTO_MAPPING_NON_PRODUCTION_ORIGINS | frozenset(
+    {"production_telemetry"}
+)
+_PRESTO_MAPPING_CLAIM_STATUSES: frozenset[str] = frozenset(
+    {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
+)
+_WINDOW_KEY_PATTERN = re.compile(r"^[1-9]\d*d$")
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
     {"data_origin", "metric_ids"}
@@ -2268,6 +2353,13 @@ def validate_report_epistemic_claims(
     return tuple(assessments)
 
 
+def validate_sdlc_presto_phase_mapping(
+    mapping_payload: Mapping[str, Any],
+) -> None:
+    """Valida o bloco opcional `sdlc_presto_phase_mapping` em `dora-report.v1` (fail-closed)."""
+    raise NotImplementedError("validate_sdlc_presto_phase_mapping será implementado no Commit 2.")
+
+
 def project_dora_v1_report_readonly(
     report_payload: Mapping[str, Any],
 ) -> DoraV1BridgeProjection:
@@ -2375,16 +2467,22 @@ def project_dora_v1_report_readonly(
 
 
 __all__ = [
+    "CANONICAL_SDLC_PHASES",
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
+    "DORA_TO_PRESTO_PHASE_MAP",
     "EXPECTED_PRESTO_METRIC_COUNT",
     "EXPECTED_SDLC_PHASE_COUNT",
     "NON_PRODUCTION_CAUSAL_DATASETS",
     "PRESTO_CONTRACT_VERSION",
+    "PRESTO_MAPPING_SCHEMA_VERSION",
     "PRESTO_METRICS_BY_ID",
     "PRESTO_METRIC_CATALOG",
+    "PRESTO_PHASE_METRIC_COUNTS",
+    "PRESTO_SCOPE_BOUNDARY_PROXY_ONLY",
     "PROXY_ADAPTERS",
     "PROXY_DATASET_DEFAULT_ORIGIN",
+    "REALITY_COMPILER_INVARIANTS",
     "REAL_PROXY_DATASETS",
     "ClaimScope",
     "DoraProjectedMetric",
@@ -2408,4 +2506,5 @@ __all__ = [
     "validate_presto_taxonomy_catalog",
     "validate_proxy_record",
     "validate_report_epistemic_claims",
+    "validate_sdlc_presto_phase_mapping",
 ]
