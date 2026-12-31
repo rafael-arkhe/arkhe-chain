@@ -39,6 +39,10 @@ pub const MCU_VERIFYING_KEY_HEX_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_HEX";
 pub const MCU_VERIFYING_KEY_FILE_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_FILE";
 /// Limite máximo de bytes por frame NDJSON no transporte IPC UDS da MCU (64 KiB).
 pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
+/// Limite padrão de clientes UDS simultâneos aceitos pelo servidor da MCU (fail-closed).
+pub const MAX_CONCURRENT_MCU_CLIENTS: usize = 16;
+/// Timeout padrão de ociosidade por conexão UDS no servidor da MCU (fail-closed).
+pub const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1299,8 +1303,9 @@ impl UnixSocketMcuServer {
             socket_path: socket_path.into(),
             peer_uid_policy,
             limits: UdsServerLimits {
+                max_concurrent_clients: MAX_CONCURRENT_MCU_CLIENTS,
+                idle_read_timeout: DEFAULT_SERVER_IDLE_TIMEOUT,
                 max_line_bytes: MAX_RPC_LINE_BYTES,
-                ..UdsServerLimits::default()
             },
             mcu: Arc::new(Mutex::new(ServerMcuState {
                 controller,
@@ -1318,6 +1323,30 @@ impl UnixSocketMcuServer {
     /// Retorna os limites operacionais UDS configurados no servidor.
     pub fn limits(&self) -> UdsServerLimits {
         self.limits
+    }
+
+    /// Configura os limites fail-closed de concorrência e timeout de ociosidade do servidor UDS.
+    ///
+    /// Valores inferiores ao piso mínimo são ajustados de forma conservadora (`>= 1` cliente e
+    /// `>= 5 ms` de timeout de ociosidade).
+    pub fn with_server_limits(
+        mut self,
+        max_concurrent_clients: usize,
+        idle_timeout: Duration,
+    ) -> Self {
+        self.limits.max_concurrent_clients = max_concurrent_clients.max(1);
+        self.limits.idle_read_timeout = idle_timeout.max(Duration::from_millis(5));
+        self
+    }
+
+    /// Retorna o limite máximo de clientes UDS simultâneos configurado neste servidor.
+    pub fn max_concurrent_clients(&self) -> usize {
+        self.limits.max_concurrent_clients
+    }
+
+    /// Retorna o timeout de ociosidade por conexão configurado neste servidor.
+    pub fn idle_timeout(&self) -> Duration {
+        self.limits.idle_read_timeout
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via
@@ -1398,11 +1427,13 @@ impl UnixSocketMcuServer {
                             let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
                                 "requisição RPC inválida: {reason}"
                             )));
-                            if let Ok(mut out) = serde_json::to_vec(&resp) {
-                                out.push(b'\n');
-                                let _ = write_half.write_all(&out).await;
+                            let Ok(mut out) = serde_json::to_vec(&resp) else {
+                                break;
+                            };
+                            out.push(b'\n');
+                            if write_half.write_all(&out).await.is_err() {
+                                break;
                             }
-                            break;
                         }
                         Err(_) => break,
                     }
