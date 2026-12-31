@@ -34,6 +34,7 @@ if _PYTHON_ROOT not in sys.path:
 from reality_compiler.service_cli import (  # noqa: E402
     API_PREFIX,
     CONTRACT_VERSION,
+    DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_REQUEST_BODY_BYTES,
     EXIT_EPISTEMIC_OR_GATE_REJECTED,
     EXIT_OK,
@@ -145,7 +146,7 @@ class _ReadyStubBackend(Wave1DynamicBackend):
 def _running_http_server(
     service: RealityCompilerService | None = None,
     *,
-    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> Iterator[RealityCompilerHTTPServer]:
     server = RealityCompilerHTTPServer(
         ("127.0.0.1", 0),
@@ -877,8 +878,149 @@ def test_export_evidence_cli_compatible_with_arkhe_gate(tmp_path: Path) -> None:
     assert len(cli_exported["acceptance_criteria"]) == 25
 
 
+def _raw_http_request(
+    host: str,
+    port: int,
+    raw_request: bytes,
+) -> tuple[int, dict[str, Any]]:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    raw_response = b"".join(chunks)
+    head, _, body = raw_response.partition(b"\r\n\r\n")
+    status_line = head.splitlines()[0].decode("ascii")
+    status_code = int(status_line.split(" ", 2)[1])
+    return status_code, json.loads(body.decode("utf-8"))
+
+
+async def _asgi_request(
+    app: Any,
+    method: str,
+    path: str,
+    *,
+    body_chunks: tuple[bytes, ...] = (b"",),
+    headers: tuple[tuple[bytes, bytes], ...] = (),
+) -> tuple[int, dict[str, Any]]:
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": list(headers),
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+    chunk_iter = iter(body_chunks)
+
+    async def receive() -> dict[str, Any]:
+        try:
+            chunk = next(chunk_iter)
+            return {"type": "http.request", "body": chunk, "more_body": True}
+        except StopIteration:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+    status_code = 0
+    response_chunks: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+        elif message["type"] == "http.response.body":
+            response_chunks.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status_code, json.loads(b"".join(response_chunks).decode("utf-8"))
+
+
+def test_http_server_rejects_negative_content_length_and_oversized_body() -> None:
+    """Valida Content-Length < 0 (400), não numérico (400) e max_body_bytes (413) no servidor stdlib."""
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    for bad_limit in (0, -1, True):
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            RealityCompilerHTTPServer(("127.0.0.1", 0), service=service, max_body_bytes=bad_limit)
+
+    with _running_http_server(service, max_body_bytes=256) as server:
+        host, port = server.server_address[:2]
+
+        # 1. Content-Length negativo -> 400 INVALID_PAYLOAD
+        st_neg, body_neg = _raw_http_request(
+            host,
+            port,
+            (
+                f"POST {API_PREFIX}/observations HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Length: -1\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert st_neg == 400
+        assert body_neg["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 2. Content-Length não numérico -> 400 INVALID_PAYLOAD
+        st_nan, body_nan = _raw_http_request(
+            host,
+            port,
+            (
+                f"POST {API_PREFIX}/observations HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Length: abc\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert st_nan == 400
+        assert body_nan["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 3. Content-Length acima de max_body_bytes -> 413 PAYLOAD_TOO_LARGE (sem ler corpo)
+        st_413, body_413 = _raw_http_request(
+            host,
+            port,
+            (
+                f"POST {API_PREFIX}/observations HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Length: 1024\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert st_413 == 413
+        assert body_413["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_413["error"]["details"] == {
+            "content_length": 1024,
+            "max_body_bytes": 256,
+        }
+
+        # 4. Payload válido dentro do limite -> 201
+        st_ok, body_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "source_id": "sensor-bounded-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"temp_k": 300.0},
+            },
+        )
+        assert st_ok == 201
+        assert len(body_ok["raw_digest_sha256"]) == 64
+
+
 def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    for bad_limit in (0, -10, True):
+        with pytest.raises(ValueError, match="max_body_bytes"):
+            build_fastapi_app(service, max_body_bytes=bad_limit)
 
     # Simula ambiente sem fastapi instalado -> ImportError claro
     real_import_module = importlib.import_module
@@ -892,19 +1034,122 @@ def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(ImportError, match="fastapi"):
         build_fastapi_app(service)
 
-    # Restaura import_module: se fastapi estiver disponível, deve montar rotas corretamente
+    # Restaura import_module: se fastapi estiver disponível, deve montar roteador dinâmico POST
     monkeypatch.undo()
     if importlib.util.find_spec("fastapi") is not None:
-        app = build_fastapi_app(service)
+        app = build_fastapi_app(service, max_body_bytes=256)
         paths = {route.path for route in app.routes}
         assert f"{API_PREFIX}/health" in paths
         assert f"{API_PREFIX}/readiness" in paths
-        assert f"{API_PREFIX}/observations" in paths
-        assert f"{API_PREFIX}/hypotheses/validate" in paths
-        assert f"{API_PREFIX}/compile" in paths
-        assert f"{API_PREFIX}/evaluate" in paths
-        assert f"{API_PREFIX}/lab/rc-lab-001" in paths
-        assert f"{API_PREFIX}/lab/rc-lab-002" in paths
+        assert f"{API_PREFIX}/{{subpath:path}}" in paths
+
+        # Delegação dinâmica para todas as rotas POST (incluindo /lab/rc-lab-002 antes ausente)
+        obs_bytes = json.dumps(
+            {
+                "source_id": "fastapi-sensor-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"temp_k": 298.15},
+            }
+        ).encode("utf-8")
+        st_obs, body_obs = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/observations",
+                body_chunks=(obs_bytes,),
+                headers=(
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(obs_bytes)).encode("ascii")),
+                ),
+            )
+        )
+        assert st_obs == 201
+        assert len(body_obs["raw_digest_sha256"]) == 64
+
+        lab2_bytes = json.dumps({"seed": 42, "dimensions": 2}).encode("utf-8")
+        st_lab2, body_lab2 = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/lab/rc-lab-002",
+                body_chunks=(lab2_bytes,),
+                headers=(
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(lab2_bytes)).encode("ascii")),
+                ),
+            )
+        )
+        assert st_lab2 == 200
+        assert body_lab2["lab_id"] == "RC-LAB-002"
+
+        # Rota inexistente -> 404 NOT_FOUND; método não permitido em rota GET -> 405
+        st_404, body_404 = asyncio.run(
+            _asgi_request(app, "POST", f"{API_PREFIX}/unknown", body_chunks=(b"{}",))
+        )
+        assert st_404 == 404
+        assert body_404["error"]["code"] == "NOT_FOUND"
+
+        st_405, body_405 = asyncio.run(
+            _asgi_request(app, "POST", f"{API_PREFIX}/health", body_chunks=(b"{}",))
+        )
+        assert st_405 == 405
+        assert body_405["error"]["code"] == "METHOD_NOT_ALLOWED"
+
+        # Content-Length < 0 e não numérico -> 400 INVALID_PAYLOAD
+        st_neg, body_neg = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/observations",
+                headers=((b"content-length", b"-1"),),
+            )
+        )
+        assert st_neg == 400
+        assert body_neg["error"]["code"] == "INVALID_PAYLOAD"
+
+        st_nan, body_nan = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/observations",
+                headers=((b"content-length", b"not-an-int"),),
+            )
+        )
+        assert st_nan == 400
+        assert body_nan["error"]["code"] == "INVALID_PAYLOAD"
+
+        # Content-Length acima de max_body_bytes -> 413 PAYLOAD_TOO_LARGE
+        st_413_hdr, body_413_hdr = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/observations",
+                headers=((b"content-length", b"512"),),
+            )
+        )
+        assert st_413_hdr == 413
+        assert body_413_hdr["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_413_hdr["error"]["details"] == {
+            "content_length": 512,
+            "max_body_bytes": 256,
+        }
+
+        # Corpo streamed sem Content-Length excedendo max_body_bytes -> 413 PAYLOAD_TOO_LARGE
+        st_413_stream, body_413_stream = asyncio.run(
+            _asgi_request(
+                app,
+                "POST",
+                f"{API_PREFIX}/observations",
+                body_chunks=(b"a" * 150, b"b" * 150),
+            )
+        )
+        assert st_413_stream == 413
+        assert body_413_stream["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_413_stream["error"]["details"] == {
+            "content_length": 300,
+            "max_body_bytes": 256,
+        }
 
 
 def test_canonical_criteria_ids_match_spec() -> None:
@@ -1554,22 +1799,6 @@ def test_ast_guard_no_direct_json_loads_outside_canonical_ids() -> None:
     )
 
 
-def _raw_http_request(host: str, port: int, raw_request: bytes) -> tuple[int, dict[str, Any]]:
-    with socket.create_connection((host, port), timeout=5.0) as sock:
-        sock.sendall(raw_request)
-        chunks: list[bytes] = []
-        while True:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    response_bytes = b"".join(chunks)
-    header_blob, _, body_blob = response_bytes.partition(b"\r\n\r\n")
-    status_line = header_blob.split(b"\r\n", 1)[0].decode("ascii")
-    status_code = int(status_line.split(" ", 2)[1])
-    return status_code, json.loads(body_blob.decode("utf-8"))
-
-
 def test_http_rejects_negative_content_length_and_oversized_payload() -> None:
     """HTTP rejeita Content-Length negativo (400) e payload acima do limite (413) fail-closed."""
     assert DEFAULT_MAX_REQUEST_BODY_BYTES == 1_048_576
@@ -1744,29 +1973,40 @@ def test_fastapi_adapter_route_parity_with_service_handle(
 
     app = build_fastapi_app(service, max_body_bytes=256)
     expected_routes = _extract_service_handle_routes()
+    expected_get_routes = {route for route in expected_routes if route[0] == "GET"}
+    expected_post_routes = {route for route in expected_routes if route[0] == "POST"}
     registered_routes = set(app.handlers.keys())
 
-    assert registered_routes == expected_routes, (
-        f"Drift de rotas entre build_fastapi_app e RealityCompilerService.handle(): "
-        f"faltando={sorted(expected_routes - registered_routes)}, "
-        f"extras={sorted(registered_routes - expected_routes)}"
-    )
-    assert ("POST", f"{API_PREFIX}/lab/rc-lab-002") in registered_routes
+    assert registered_routes == expected_get_routes | {("POST", f"{API_PREFIX}/{{subpath:path}}")}
+    assert ("POST", f"{API_PREFIX}/lab/rc-lab-002") in expected_post_routes
+
+    dynamic_post_handler = app.handlers[("POST", f"{API_PREFIX}/{{subpath:path}}")]
+
+    # Todas as rotas POST de RealityCompilerService.handle() devem ser alcançáveis pelo roteador dinâmico (nunca 404)
+    for _, post_path in sorted(expected_post_routes):
+        subpath = post_path.removeprefix(f"{API_PREFIX}/")
+        resp_route = asyncio.run(dynamic_post_handler(subpath, _StubRequest(b"{}")))
+        assert resp_route.status_code != 404, f"Rota POST {post_path} não alcançada"
 
     # Corpo acima de max_body_bytes (mesmo com JSON inválido) -> 413 PAYLOAD_TOO_LARGE antes do decode JSON
-    lab_002_handler = app.handlers[("POST", f"{API_PREFIX}/lab/rc-lab-002")]
-    resp_413 = asyncio.run(lab_002_handler(_StubRequest(b"{" + b"x" * 300)))
+    resp_413 = asyncio.run(dynamic_post_handler("lab/rc-lab-002", _StubRequest(b"{" + b"x" * 300)))
     assert resp_413.status_code == 413
     assert resp_413.content["error"]["code"] == "PAYLOAD_TOO_LARGE"
     assert resp_413.content["error"]["details"]["max_body_bytes"] == 256
 
     # Content-Length negativo no cabeçalho -> 400 INVALID_PAYLOAD
-    resp_neg = asyncio.run(lab_002_handler(_StubRequest(b"{}", headers={"Content-Length": "-5"})))
+    resp_neg = asyncio.run(
+        dynamic_post_handler(
+            "lab/rc-lab-002", _StubRequest(b"{}", headers={"Content-Length": "-5"})
+        )
+    )
     assert resp_neg.status_code == 400
     assert resp_neg.content["error"]["code"] == "INVALID_PAYLOAD"
 
     # Delegação válida de /lab/rc-lab-002 para RealityCompilerService.handle()
-    resp_valid = asyncio.run(lab_002_handler(_StubRequest(b'{"seed": 7, "dimensions": 2}')))
+    resp_valid = asyncio.run(
+        dynamic_post_handler("lab/rc-lab-002", _StubRequest(b'{"seed": 7, "dimensions": 2}'))
+    )
     assert resp_valid.status_code in {200, 503}
     if resp_valid.status_code == 200:
         assert resp_valid.content["lab_id"] == "RC-LAB-002"
