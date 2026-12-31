@@ -1791,9 +1791,36 @@ pub async fn send_request_from_server(
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
     }
 
-    let policy = server.privacy_overlay_policy();
-    let probe = server.overlay_probe();
-    validate_runtime_privacy_overlay(policy, probe.as_ref(), Some(&remote_addr)).await?;
+    send_request_with_privacy_policy(
+        server.identity(),
+        remote_peer_id,
+        remote_addr,
+        request,
+        server.privacy_overlay_policy(),
+        server.overlay_probe().as_ref(),
+    )
+    .await
+}
+
+/// Envia uma requisição `OmniNodeRequest` substituindo o dialer direto quando
+/// `policy.mode != PrivacyMode::Standard` (`I-06`, `P2P-AC13..AC15`).
+///
+/// Antes de abrir qualquer conexão de saída:
+/// 1. Valida `policy` em modo fail-closed (rejeitando `allow_clearnet_fallback=true` fora de `Standard`).
+/// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
+/// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
+///    direta sem nunca fazer fallback silencioso.
+/// 4. Para destinos `.onion` v3 sob [`PrivacyMode::TorOnion`], roteia a discagem exclusivamente via
+///    [`PolymorphicOverlayDialer::tor_required`] e [`send_request_with_overlay`].
+pub async fn send_request_with_privacy_policy(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    policy: &PrivacyOverlayPolicy,
+    probe: &dyn OverlayProbe,
+) -> io::Result<OmniNodeResponse> {
+    validate_runtime_privacy_overlay(policy, probe, Some(&remote_addr)).await?;
 
     if policy.mode == PrivacyMode::TorOnion {
         if let Ok(OverlayTarget::OnionV3 { .. }) = OverlayTarget::from_multiaddr(&remote_addr) {
@@ -1807,7 +1834,7 @@ pub async fn send_request_from_server(
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             let dialer = PolymorphicOverlayDialer::tor_required(cfg);
             return send_request_with_overlay(
-                server.identity(),
+                client_identity,
                 remote_peer_id,
                 remote_addr,
                 request,
@@ -1816,36 +1843,6 @@ pub async fn send_request_from_server(
             .await;
         }
     }
-
-    let is_relayed = TransportRoute::classify_multiaddr(&remote_addr, true).is_relayed();
-    execute_rpc_over_multiaddr(
-        server.identity(),
-        remote_peer_id,
-        remote_addr,
-        request,
-        None,
-        is_relayed,
-    )
-    .await
-}
-
-/// Envia uma requisição `OmniNodeRequest` substituindo o dialer direto quando
-/// `policy.mode != PrivacyMode::Standard` (`I-06`, `P2P-AC13..AC15`).
-///
-/// Antes de abrir qualquer conexão de saída:
-/// 1. Valida `policy` em modo fail-closed (rejeitando `allow_clearnet_fallback=true` fora de `Standard`).
-/// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
-/// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
-///    direta sem nunca fazer fallback silencioso.
-pub async fn send_request_with_privacy_policy(
-    client_identity: &Keypair,
-    remote_peer_id: PeerId,
-    remote_addr: Multiaddr,
-    request: &OmniNodeRequest,
-    policy: &PrivacyOverlayPolicy,
-    probe: &dyn OverlayProbe,
-) -> io::Result<OmniNodeResponse> {
-    validate_runtime_privacy_overlay(policy, probe, Some(&remote_addr)).await?;
 
     let is_relayed = TransportRoute::classify_multiaddr(&remote_addr, true).is_relayed();
     execute_rpc_over_multiaddr(
