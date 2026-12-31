@@ -12,6 +12,7 @@ import {
   MCP_MEDIATION_POLICY,
   RUNTIME_SCOPE_WORK_SUBMIT,
   assertContainmentDecision,
+  buildProposedWorkPayload,
   normalizeContainmentTimeoutMs,
   parseStrictJsonF01,
   signDelegatedRuntimeToken,
@@ -83,13 +84,7 @@ export function createRuntimeContainmentClient({
         },
         delegationKey,
       );
-      const body = {
-        prompt: mediatedRequest.prompt,
-        capability: mediatedRequest.capability,
-      };
-      if (mediatedRequest.trustAnchor) {
-        body.trust_anchor = mediatedRequest.trustAnchor;
-      }
+      const body = buildProposedWorkPayload(mediatedRequest);
 
       let response;
       try {
