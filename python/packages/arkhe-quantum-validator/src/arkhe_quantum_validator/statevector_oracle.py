@@ -824,7 +824,12 @@ class QuantumCatalogProtocol(Protocol):
         seed: int = 42,
         signed_at: str | None = None,
     ) -> CatalogBenchmarkResult:
-        """Executa o benchmark variacional VQE em álgebra linear pura com NumPy."""
+        """Executa o benchmark variacional VQE (deprecado: use ``NumpyVariationalBenchmarks.run_vqe_benchmark``).
+
+        .. deprecated::
+            Assinatura mantida apenas como shim de compatibilidade temporária;
+            novos consumidores devem utilizar ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks``.
+        """
         ...
 
     def run_qaoa_benchmark(
@@ -840,7 +845,12 @@ class QuantumCatalogProtocol(Protocol):
         seed: int = 42,
         signed_at: str | None = None,
     ) -> CatalogBenchmarkResult:
-        """Executa o benchmark QAOA MaxCut em álgebra linear pura com NumPy."""
+        """Executa o benchmark QAOA MaxCut (deprecado: use ``NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark``).
+
+        .. deprecated::
+            Assinatura mantida apenas como shim de compatibilidade temporária;
+            novos consumidores devem utilizar ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks``.
+        """
         ...
 
 
@@ -1593,7 +1603,12 @@ class NumpyStatevectorOracle:
         seed: int = 42,
         signed_at: str | None = None,
     ) -> CatalogBenchmarkResult:
-        """Executa o benchmark variacional VQE em álgebra linear pura com NumPy."""
+        """Executa o benchmark variacional VQE em álgebra linear pura com NumPy.
+
+        .. deprecated::
+            Shim de compatibilidade temporária. Use
+            ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_vqe_benchmark``.
+        """
         resolved_hamiltonian = DEFAULT_VQE_H2_HAMILTONIAN if hamiltonian is None else hamiltonian
         validated_hamiltonian, num_qubits = _validate_pauli_hamiltonian(resolved_hamiltonian)
         validated_layers = _validate_positive_int(layers, "layers")
@@ -1694,7 +1709,12 @@ class NumpyStatevectorOracle:
         seed: int = 42,
         signed_at: str | None = None,
     ) -> CatalogBenchmarkResult:
-        """Executa o benchmark QAOA MaxCut em álgebra linear pura com NumPy."""
+        """Executa o benchmark QAOA MaxCut em álgebra linear pura com NumPy.
+
+        .. deprecated::
+            Shim de compatibilidade temporária. Use
+            ``arkhe_quantum_validator.variational_benchmarks.NumpyVariationalBenchmarks.run_qaoa_maxcut_benchmark``.
+        """
         resolved_edges = DEFAULT_QAOA_C4_EDGES if edges is None else edges
         validated_edges = _validate_maxcut_edges(resolved_edges, num_qubits)
         validated_p = _validate_positive_int(p, "p")
