@@ -350,9 +350,13 @@ def is_placeholder_sha256(value: Any) -> bool:
 
 
 def _require_sha256(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _SHA256_RE.match(value):
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
         raise SchemaValidationError(
             f"campo '{field}' deve ser hash SHA-256 hexadecimal de 64 chars"
+        )
+    if is_placeholder_sha256(value):
+        raise SchemaValidationError(
+            f"campo '{field}' rejeita digest SHA-256 placeholder trivial: {value!r}"
         )
     return value
 
