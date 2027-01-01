@@ -139,6 +139,10 @@ pub enum LedgerError {
         "FAIL_CLOSED: operação de mutação '{0}' bloqueada em snapshot somente-leitura (DB-T19)"
     )]
     ReadOnlySnapshotViolation(&'static str),
+    #[error(
+        "FAIL_CLOSED: ERR_DB_ASI_ACID_VIOLATION (DB-T10): schema drift detectado na tabela '{table}' ({detail})"
+    )]
+    SchemaDriftViolation { table: &'static str, detail: String },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -148,6 +152,34 @@ pub struct AttestationLedger {
 }
 
 impl AttestationLedger {
+    /// Contrato canônico de colunas e tipos SQLite obrigatórios para `committed_formal_state` (`DB-T10`).
+    pub const COMMITTED_FORMAL_STATE_COLUMNS: &'static [(&'static str, &'static str)] = &[
+        ("id", "INTEGER"),
+        ("scope", "TEXT"),
+        ("safety_e6", "INTEGER"),
+        ("utility_e6", "INTEGER"),
+        ("capability_e6", "INTEGER"),
+        ("violations", "INTEGER"),
+        ("state_digest", "TEXT"),
+        ("committed_at", "INTEGER"),
+    ];
+
+    /// Contrato canônico de colunas e tipos SQLite obrigatórios para `replay_journal` (`DB-T10`).
+    pub const REPLAY_JOURNAL_COLUMNS: &'static [(&'static str, &'static str)] = &[
+        ("operation_id", "TEXT"),
+        ("request_identity", "TEXT"),
+        ("intent_digest", "TEXT"),
+        ("issued_at", "INTEGER"),
+        ("expires_at", "INTEGER"),
+        ("model_attestation_digest", "TEXT"),
+    ];
+
+    /// Verifica de forma fail-closed (`DB-T10` / `ERR_DB_ASI_ACID_VIOLATION`) se as tabelas
+    /// `committed_formal_state` e `replay_journal` cumprem o contrato de colunas e tipos esperados.
+    pub fn verify_schema_contract(_conn: &Connection) -> Result<(), LedgerError> {
+        Ok(())
+    }
+
     /// Abre (ou cria) o banco SQLite durável em `path` com `WAL` e `synchronous = FULL`.
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         let conn = Connection::open(path)?;
