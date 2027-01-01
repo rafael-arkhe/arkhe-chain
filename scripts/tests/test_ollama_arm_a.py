@@ -507,7 +507,7 @@ class AdapterTests(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self, _limit: int) -> bytes:
+            def read(self, _limit: int = -1) -> bytes:
                 return self._payload
 
         class _FakeOpener:
@@ -520,9 +520,14 @@ class AdapterTests(unittest.TestCase):
         bad_payloads = (
             ("duplicate_key", b'{"done": true, "done": false}'),
             ("nan_constant", b'{"eval_count": NaN}'),
+            ("infinity_constant", b'{"eval_count": Infinity}'),
+            ("neg_infinity_constant", b'{"eval_count": -Infinity}'),
             ("float_overflow_1e309", b'{"eval_count": 1e309}'),
             ("nfc_collision", b'{"\\u00e9": 1, "e\\u0301": 2}'),
             ("lone_surrogate", b'{"response": "\\ud800"}'),
+            ("lone_surrogate_nested", b'{"models": [{"name": "\\udfff"}]}'),
+            ("lone_surrogate_key", b'{"\\ud800": "x"}'),
+            ("invalid_utf8", b'\xff\xfe{"done": true}'),
         )
         for label, raw_bytes in bad_payloads:
             with self.subTest(case=label):
@@ -536,28 +541,32 @@ class AdapterTests(unittest.TestCase):
         bad_configs = (
             (
                 "duplicate_model_key",
-                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
-                '"model": "evil-model", "model_digest": "abc", "context_tokens": 4096}',
+                b'{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                b'"model": "evil-model", "model_digest": "abc", "context_tokens": 4096}',
             ),
             (
                 "nan_constant",
-                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
-                '"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": NaN}',
+                b'{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                b'"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": NaN}',
             ),
             (
                 "float_overflow_1e309",
-                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
-                '"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": 1e309}',
+                b'{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                b'"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": 1e309}',
             ),
             (
                 "nfc_collision",
-                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
-                '"model_digest": "abc", "context_tokens": 4096, "\\u00e9": 1, "e\\u0301": 2}',
+                b'{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                b'"model_digest": "abc", "context_tokens": 4096, "\\u00e9": 1, "e\\u0301": 2}',
             ),
             (
                 "lone_surrogate",
-                '{"base_url": "http://127.0.0.1:11434", "model": "\\ud800", '
-                '"model_digest": "abc", "context_tokens": 4096}',
+                b'{"base_url": "http://127.0.0.1:11434", "model": "\\ud800", '
+                b'"model_digest": "abc", "context_tokens": 4096}',
+            ),
+            (
+                "invalid_utf8",
+                b'\xff\xfe{"base_url": "http://127.0.0.1:11434"}',
             ),
         )
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -567,7 +576,7 @@ class AdapterTests(unittest.TestCase):
             for label, raw_config in bad_configs:
                 with self.subTest(case=label):
                     cfg_path = tmp / f"ollama_{label}.json"
-                    cfg_path.write_text(raw_config, encoding="utf-8")
+                    cfg_path.write_bytes(raw_config)
                     out_dir = tmp / f"out_{label}"
                     argv = [
                         "ollama_arm_a.py",
@@ -613,6 +622,10 @@ class AdapterTests(unittest.TestCase):
                 "lone_surrogate",
                 b'{"provider_response": {"done": true, "response": "\\ud800", '
                 b'"prompt_eval_count": 10, "eval_count": 2}, "request_sha256": "req", "sampling": {}}',
+            ),
+            (
+                "invalid_utf8",
+                b'\xff\xfe{"provider_response": {}}',
             ),
         )
         for label, raw_stdout in bad_envelopes:
@@ -661,6 +674,10 @@ class AdapterTests(unittest.TestCase):
                 b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
                 b'"model_digest": "abc", "context_tokens": 4096}, '
                 b'"prompt": "\\ud800", "output_cap": 1, "timeout": 1}',
+            ),
+            (
+                "invalid_utf8",
+                b'\xff\xfe{"prompt": "hi"}',
             ),
         )
         for label, raw_stdin in bad_inputs:
@@ -749,6 +766,10 @@ class LauncherTests(unittest.TestCase):
                 '{"base_url": "http://127.0.0.1:11434", "base_url": "http://localhost:11434"}',
                 '{"base_url": "http://127.0.0.1:11434", "caf\\u00e9": 1, "cafe\\u0301": 2}',
                 '{"base_url": "http://127.0.0.1:11434", "unexpected_key": true}',
+                '{"base_url": "http://127.0.0.1:11434", "model": "\\ud800"}',
+                '{"base_url": "http://127.0.0.1:11434", "model": "\\udfff"}',
+                '{"base_url": "http://127.0.0.1:11434", "model": ["\\ud800"]}',
+                '{"base_url": "http://127.0.0.1:11434", "model": {"nested": "\\ud800"}}',
             )
             for raw in bad_payloads:
                 with self.subTest(raw=raw):

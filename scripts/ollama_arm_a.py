@@ -292,7 +292,7 @@ def main():
         "--device-placement", choices=("provider-default", "cpu"), default="provider-default"
     )
     args = parser.parse_args()
-    config = parse_strict_json(args.config.read_text(encoding="utf-8"))
+    config = parse_strict_json(args.config.read_bytes())
     prompt = args.prompt_file.read_text(encoding="utf-8")
     limits = {
         "max_tokens": args.max_tokens,
