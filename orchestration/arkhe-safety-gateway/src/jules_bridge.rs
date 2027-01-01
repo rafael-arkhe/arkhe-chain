@@ -12,9 +12,7 @@ use crate::jules_wire::{
     read_frame, sign_rejection_receipt, write_frame, ContentHash, SidecarEvalRequest,
     SidecarEvalResponse, MAX_IPC_FRAME_BYTES,
 };
-use arkhe_safety_transport::{
-    HardenedUnixListener, HardenedUnixListenerConfig, DEFAULT_HARDENED_SOCKET_MODE,
-};
+use arkhe_safety_transport::{HardenedUnixListener, HardenedUnixListenerConfig};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,7 +147,7 @@ impl JulesBridge {
             .await
             .map_err(|e| format!("sidecar_read_failed:{e}"))?;
 
-        serde_json::from_slice::<SidecarEvalResponse>(&raw_resp)
+        arkhe_core::canonical::from_strict_json_slice::<SidecarEvalResponse>(&raw_resp)
             .map_err(|e| format!("sidecar_invalid_json:{e}"))
     }
 }
@@ -164,26 +162,36 @@ pub async fn serve_jules_bridge(
     bridge: Arc<JulesBridge>,
     allowed_peer_uids: Vec<u32>,
     max_concurrent_connections: usize,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
-    let listener = HardenedUnixListener::bind(
-        socket_path,
-        HardenedUnixListenerConfig {
-            socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
-            allowed_peer_uids,
-            max_concurrent_connections,
-            read_timeout: io_timeout,
-        },
-    )
-    .map_err(|e| {
+    let config = HardenedUnixListenerConfig {
+        allowed_peer_uids,
+        max_concurrent_connections,
+        read_timeout: io_timeout,
+        ..HardenedUnixListenerConfig::default()
+    };
+    serve_jules_bridge_with_config(socket_path, bridge, config, shutdown_rx, drain_timeout).await
+}
+
+/// Abre o socket Unix endurecido do gateway federado com configuração explícita de
+/// [`HardenedUnixListenerConfig`].
+pub async fn serve_jules_bridge_with_config(
+    socket_path: &Path,
+    bridge: Arc<JulesBridge>,
+    listener_config: HardenedUnixListenerConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = HardenedUnixListener::bind(socket_path, listener_config).map_err(|e| {
         format!(
             "falha ao vincular socket Unix endurecido do gateway {}: {e}",
             socket_path.display()
         )
     })?;
 
+    let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -204,8 +212,9 @@ pub async fn serve_jules_bridge(
                     let bridge = Arc::clone(&bridge);
                     tasks.spawn(async move {
                         let started = std::time::Instant::now();
-                        let (mut reader, mut writer, _guard) = conn.into_split();
-                        let Ok(raw_req) = read_frame(&mut reader, MAX_IPC_FRAME_BYTES, io_timeout).await
+                        let (mut reader, mut writer, guard) = conn.into_split();
+                        let read_timeout = guard.read_timeout();
+                        let Ok(raw_req) = read_frame(&mut reader, MAX_IPC_FRAME_BYTES, read_timeout).await
                         else {
                             let elapsed = started.elapsed();
                             arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
@@ -218,7 +227,9 @@ pub async fn serve_jules_bridge(
                             return;
                         };
                         let Ok(req) =
-                            arkhe_verify_core::from_json_slice_strict::<SidecarEvalRequest>(&raw_req)
+                            arkhe_core::canonical::from_strict_json_slice::<SidecarEvalRequest>(
+                                &raw_req,
+                            )
                         else {
                             let elapsed = started.elapsed();
                             arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
@@ -248,6 +259,7 @@ pub async fn serve_jules_bridge(
                             status,
                             elapsed,
                         );
+                        drop(guard);
                     });
                 }
             }

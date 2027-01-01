@@ -7,7 +7,6 @@ use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
 pub use arkhe_safety_daemon::ipc::MAX_SAFETY_IPC_LINE_BYTES;
 use arkhe_safety_transport::{
     HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig,
-    DEFAULT_HARDENED_SOCKET_MODE,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -65,6 +64,23 @@ pub enum GatewayAdminCommand {
     TriggerEStop { reason: String },
 }
 
+/// Analisa um comando administrativo em modo estrito F0.1 (`from_strict_json_slice`),
+/// rejeitando chaves duplicadas (literais, escapes Unicode ou colisões NFC), bytes residuais
+/// e campos desconhecidos inclusive na variante unitária `status`.
+pub fn parse_admin_command(raw: &str) -> Result<GatewayAdminCommand, String> {
+    let map: serde_json::Map<String, serde_json::Value> =
+        arkhe_core::canonical::from_strict_json_slice(raw.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some("status") = map.get("command").and_then(|v| v.as_str()) {
+        if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
+            return Err(format!(
+                "unknown field `{extra_key}`, expected only `command` for `status`"
+            ));
+        }
+    }
+    serde_json::from_value::<GatewayAdminCommand>(serde_json::Value::Object(map))
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayAdminResponse {
     pub ok: bool,
@@ -98,6 +114,10 @@ impl AdminEndpoint {
 
     pub fn is_authorized_uid(&self, uid: u32) -> bool {
         self.allowed_uids.contains(&uid)
+    }
+
+    pub fn allowed_uids(&self) -> &[u32] {
+        &self.allowed_uids
     }
 
     pub async fn handle_command(
@@ -203,27 +223,36 @@ pub const DEFAULT_ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration:
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Abre o socket Unix endurecido (`0o600`, `SO_PEERCRED` obrigatório e semáforo pré-spawn)
+/// Abre o socket Unix autenticado e endurecido (`0o600` + `SO_PEERCRED` + semáforo pré-spawn)
 /// para clientes Python (`arkhe`).
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
     allowed_peer_uids: Vec<u32>,
     max_concurrent_connections: usize,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     read_timeout: std::time::Duration,
     drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let listener = HardenedUnixListener::bind(
-        socket_path,
-        HardenedUnixListenerConfig {
-            socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
-            allowed_peer_uids,
-            max_concurrent_connections,
-            read_timeout,
-        },
-    )
-    .map_err(|e| {
+    let config = HardenedUnixListenerConfig {
+        allowed_peer_uids,
+        max_concurrent_connections,
+        read_timeout,
+        ..HardenedUnixListenerConfig::default()
+    };
+    serve_admin_socket_with_config(socket_path, endpoint, config, shutdown_rx, drain_timeout).await
+}
+
+/// Abre o socket Unix administrativo endurecido com configuração explícita de
+/// [`HardenedUnixListenerConfig`].
+pub async fn serve_admin_socket_with_config(
+    socket_path: &Path,
+    endpoint: Arc<AdminEndpoint>,
+    listener_config: HardenedUnixListenerConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: std::time::Duration,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = HardenedUnixListener::bind(socket_path, listener_config).map_err(|e| {
         format!(
             "falha ao vincular socket admin endurecido {}: {e}",
             socket_path.display()
@@ -249,7 +278,7 @@ pub async fn serve_admin_socket(
                     };
                     let ep = Arc::clone(&endpoint);
                     tasks.spawn(async move {
-                        let _ = handle_admin_peer(conn, &ep, read_timeout).await;
+                        let _ = handle_admin_peer(conn, &ep).await;
                     });
                 }
             }
@@ -266,35 +295,17 @@ pub async fn serve_admin_socket(
     Ok(handle)
 }
 
-fn parse_admin_command_strict(raw: &str) -> Result<GatewayAdminCommand, String> {
-    let value =
-        arkhe_verify_core::parse_json_str_no_duplicate_keys(raw).map_err(|e| e.to_string())?;
-    let Some(map) = value.as_object() else {
-        return Err("esperado objeto JSON para comando admin do gateway".to_owned());
-    };
-    if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
-        if cmd == "status" {
-            if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
-                return Err(format!(
-                    "campo desconhecido `{extra_key}`, esperado apenas `command` para `status`"
-                ));
-            }
-        }
-    }
-    serde_json::from_value::<GatewayAdminCommand>(value).map_err(|e| e.to_string())
-}
-
 async fn handle_admin_peer(
     conn: HardenedUnixConnection,
     endpoint: &AdminEndpoint,
-    read_timeout: std::time::Duration,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     let peer_uid = conn.peer_credentials().uid;
-    let (reader_half, mut writer_half, _guard) = conn.into_split();
+    let read_timeout = conn.read_timeout();
 
+    let (reader_half, mut writer_half, guard) = conn.into_split();
     let (rpc_method, response) = match read_bounded_ipc_line(reader_half, read_timeout).await {
-        Ok(Some(line)) => match parse_admin_command_strict(line.trim()) {
+        Ok(Some(line)) => match parse_admin_command(line.trim()) {
             Ok(cmd) => {
                 let method = match cmd {
                     GatewayAdminCommand::Status => "admin_status",
@@ -383,6 +394,7 @@ async fn handle_admin_peer(
     };
     arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
     arkhe_observability::record_rpc_request("arkhe-safety-gateway", rpc_method, status, elapsed);
+    drop(guard);
     write_res
 }
 
@@ -415,5 +427,6 @@ pub async fn send_admin_command(
         }
         Err(BoundedIpcReadError::Io(e)) => return Err(e.to_string()),
     };
-    serde_json::from_str(line.trim()).map_err(|e| format!("resposta JSON inválida: {e}"))
+    arkhe_core::canonical::from_strict_json_slice(line.trim().as_bytes())
+        .map_err(|e| format!("resposta JSON inválida: {e}"))
 }
