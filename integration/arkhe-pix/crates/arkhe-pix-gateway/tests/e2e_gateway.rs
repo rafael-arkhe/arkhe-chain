@@ -1,5 +1,5 @@
 use arkhe_pix_bcb::certificates::{
-    CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
+    CertificateError, CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
 };
 use arkhe_pix_bcb::{
     BcbClient, BcbError, CobCalendario, CobRequest, CobStatus, CobValor, GatewayClientAuth,
@@ -931,10 +931,17 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     let app_client = BcbClient::new("gateway://pix", gw_client);
     let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
     assert_eq!(attestations.len(), 1);
+    let attested_at = attestations[0].payload.attested_at;
     let verify_now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+        .max(attested_at);
+    assert!(verify_now >= attested_at);
+    assert_eq!(
+        CertificateRegistry::new(attestations.clone(), &broker_keys, attested_at - 1).err(),
+        Some(CertificateError::AttestationExpired)
+    );
     let app_registry = CertificateRegistry::new(attestations, &broker_keys, verify_now).unwrap();
 
     // 1. POST /v1/sign returns HTTP 200 with a cryptographically valid ECDSA P-256 signature.
