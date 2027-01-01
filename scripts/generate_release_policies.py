@@ -20,13 +20,21 @@ Uses only the Python 3.12 standard library (zero external dependencies).
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from verify_federation_contract import (  # noqa: E402
+    StrictJsonF01Error,
+    loads_strict_json_object,
+)
+
 METADATA_REL = "config/release-policy.json"
 POLICY_YAML_REL = "ops/verification/kubernetes/admission-policy/policy.yaml"
 VALUES_AWS_REL = "ops/multicloud/charts/arkhe-service/values-aws.yaml"
@@ -68,7 +76,14 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
     if not metadata_path.is_file():
         raise ValueError(f"Missing release policy metadata file: {metadata_path}")
     try:
-        raw = json.loads(metadata_path.read_text(encoding="utf-8"))
+        raw = loads_strict_json_object(
+            metadata_path.read_text(encoding="utf-8"),
+            context=str(metadata_path),
+        )
+    except StrictJsonF01Error as exc:
+        raise ValueError(
+            f"Strict JSON violation in release policy metadata {metadata_path}: {exc}"
+        ) from exc
     except Exception as exc:
         raise ValueError(f"Invalid JSON in release policy metadata {metadata_path}: {exc}") from exc
     if not isinstance(raw, dict):
@@ -90,6 +105,12 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
     if not SHA256_DIGEST_RE.match(image_digest):
         raise ValueError(
             f"Missing or malformed image_digest {image_digest!r}: must match 'sha256:<64 lowercase hex>'"
+        )
+    hex_part = image_digest.removeprefix("sha256:")
+    if len(set(hex_part)) == 1:
+        raise ValueError(
+            f"Placeholder uniform image_digest {image_digest!r} is forbidden: "
+            "must not repeat a single hex character"
         )
 
     oidc_issuer = str(raw.get("oidc_issuer", "")).strip()
