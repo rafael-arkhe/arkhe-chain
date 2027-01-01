@@ -4,6 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -176,7 +177,56 @@ impl AttestationLedger {
 
     /// Verifica de forma fail-closed (`DB-T10` / `ERR_DB_ASI_ACID_VIOLATION`) se as tabelas
     /// `committed_formal_state` e `replay_journal` cumprem o contrato de colunas e tipos esperados.
-    pub fn verify_schema_contract(_conn: &Connection) -> Result<(), LedgerError> {
+    pub fn verify_schema_contract(conn: &Connection) -> Result<(), LedgerError> {
+        let contracts: [(&'static str, &'static [(&'static str, &'static str)]); 2] = [
+            (
+                "committed_formal_state",
+                Self::COMMITTED_FORMAL_STATE_COLUMNS,
+            ),
+            ("replay_journal", Self::REPLAY_JOURNAL_COLUMNS),
+        ];
+
+        for (table, expected_columns) in contracts {
+            let pragma_sql = format!("PRAGMA table_info({table});");
+            let mut stmt = conn.prepare(&pragma_sql)?;
+            let actual_columns: HashMap<String, String> = stmt
+                .query_map([], |row| {
+                    let name: String = row.get(1)?;
+                    let col_type: String = row.get(2)?;
+                    Ok((name, col_type.trim().to_ascii_uppercase()))
+                })?
+                .collect::<Result<HashMap<_, _>, _>>()?;
+
+            if actual_columns.is_empty() {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: "tabela obrigatória ausente no banco SQLite".to_string(),
+                });
+            }
+
+            for (expected_name, expected_type) in expected_columns {
+                match actual_columns.get(*expected_name) {
+                    None => {
+                        return Err(LedgerError::SchemaDriftViolation {
+                            table,
+                            detail: format!(
+                                "coluna obrigatória ausente: '{expected_name}' (esperado tipo {expected_type})"
+                            ),
+                        });
+                    }
+                    Some(actual_type) if actual_type != *expected_type => {
+                        return Err(LedgerError::SchemaDriftViolation {
+                            table,
+                            detail: format!(
+                                "tipo incompatível na coluna '{expected_name}': efetivo='{actual_type}', esperado='{expected_type}'"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -208,6 +258,7 @@ impl AttestationLedger {
             ));
         }
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        Self::verify_schema_contract(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: true,
@@ -258,6 +309,7 @@ impl AttestationLedger {
              );",
         )?;
         Self::ensure_replay_journal_model_attestation_column(&conn)?;
+        Self::verify_schema_contract(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: false,
