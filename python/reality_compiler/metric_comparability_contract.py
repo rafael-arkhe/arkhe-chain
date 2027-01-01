@@ -101,6 +101,7 @@ REASON_LIT_ALARM_RELIABILITY_7729 = "axis4_lit_alarm_reliability_7729"
 REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444 = "axis4_lit_sync_subset_ground_truth_7444"
 REASON_LIT_BENCHMARK_RUNTIME_APP16042024 = "axis4_lit_benchmark_runtime_app16042024"
 REASON_LIT_SUBGROUP_CONFUSION_S25123762 = "axis4_lit_subgroup_confusion_s25123762"
+REASON_CONFLICTING_LITERATURE_SPEC = "conflicting_literature_controls_and_evaluation_inflation"
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +506,12 @@ class RunComparabilityProfile:
 
 @dataclass(frozen=True)
 class ComparabilityPolicy:
-    """Política fail-closed parametrizando limiares dos 6 controles do Eixo 4."""
+    """Política fail-closed parametrizando limiares dos 6 controles do Eixo 4.
+
+    Quando ``require_literature_controls=True``, exige os 6 controles da literatura
+    (``7718``, ``7733/7734``, ``7729``, ``7444``, ``app16042024``, ``s25123762``)
+    fornecidos exclusivamente via ``evaluation_inflation`` ou ``literature_controls``.
+    """
 
     max_wall_clock_regression_pct: float = 0.0
     allow_disclosed_precision_change: bool = False
@@ -534,7 +540,7 @@ class ControlAuditFinding:
 
 @dataclass(frozen=True)
 class LiteratureControlsBundle:
-    """Pacote imutável opcional dos 6 controles da literatura (Bloco A) acoplados ao payload do Bloco B."""
+    """Pacote imutável opcional dos 6 controles da literatura (Bloco A) normalizado em ``EvaluationInflationSpec`` (mutuamente exclusivo com ``evaluation_inflation``)."""
 
     granularity: GranularityHoldoutSpec | None = None
     domain_split: DomainBarrierSplitSpec | None = None
@@ -817,7 +823,13 @@ class MetricComparabilityReceiptProtocol(Protocol):
 
 @runtime_checkable
 class RunComparabilityAuditorProtocol(Protocol):
-    """Protocolo fechado para auditores unificados dos 6 controles do Eixo 4."""
+    """Protocolo fechado para auditores unificados dos 6 controles do Eixo 4.
+
+    Regra fail-closed de exclusividade mútua (SSOT): ``evaluation_inflation`` (incluindo
+    ``baseline.evaluation_inflation`` / ``candidate.evaluation_inflation``) e
+    ``literature_controls`` são mutuamente exclusivos; fornecer ambos simultaneamente
+    deve falhar fechado com ``MetricComparabilityError(reason=REASON_CONFLICTING_LITERATURE_SPEC)``.
+    """
 
     def audit(
         self,
@@ -3140,6 +3152,7 @@ __all__ = [
     "REASON_C6_MISSING_STRATIFICATION",
     "REASON_C6_UNMATCHED_STRATA",
     "REASON_C6_WORST_GROUP_FLOOR",
+    "REASON_CONFLICTING_LITERATURE_SPEC",
     "REASON_LIT_ALARM_RELIABILITY_7729",
     "REASON_LIT_BENCHMARK_RUNTIME_APP16042024",
     "REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734",
