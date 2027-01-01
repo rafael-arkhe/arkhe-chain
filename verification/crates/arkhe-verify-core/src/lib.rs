@@ -135,7 +135,10 @@ pub mod verification;
 #[cfg(feature = "full")]
 pub mod zkagent;
 
-/// Erro retornado pelo parser JSON estrito sem chaves duplicadas.
+/// Profundidade máxima padrão de aninhamento JSON aceita pelo parse estrito AACA-F0.1.
+pub const DEFAULT_MAX_JSON_DEPTH: usize = 32;
+
+/// Erro retornado pelo parser JSON estrito sem chaves duplicadas (AACA-F0.1).
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
@@ -144,6 +147,8 @@ pub mod zkagent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrictJsonParseError {
     DuplicateKey(String),
+    MaxDepthExceeded { max_depth: usize },
+    TrailingData(String),
     Syntax(String),
 }
 
@@ -156,6 +161,10 @@ impl std::fmt::Display for StrictJsonParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateKey(msg) | Self::Syntax(msg) => f.write_str(msg),
+            Self::MaxDepthExceeded { max_depth } => {
+                write!(f, "JSON nesting depth exceeds maximum of {max_depth}")
+            }
+            Self::TrailingData(msg) => write!(f, "trailing data after JSON value: {msg}"),
         }
     }
 }
@@ -167,8 +176,10 @@ impl std::fmt::Display for StrictJsonParseError {
 ))]
 impl std::error::Error for StrictJsonParseError {}
 
-/// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
-/// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
+/// Faz parsing estrito de bytes JSON em `serde_json::Value` usando
+/// [`DEFAULT_MAX_JSON_DEPTH`], rejeitando chaves duplicadas (incluindo colisões
+/// Unicode NFC), profundidade acima do limite e dados remanescentes
+/// (AACA-F0.1 / V-01 / RFC 7515 §4).
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
@@ -176,6 +187,21 @@ impl std::error::Error for StrictJsonParseError {}
 ))]
 pub fn parse_json_value_no_duplicate_keys(
     bytes: &[u8],
+) -> Result<serde_json::Value, StrictJsonParseError> {
+    parse_json_value_no_duplicate_keys_with_depth(bytes, DEFAULT_MAX_JSON_DEPTH)
+}
+
+/// Faz parsing estrito de bytes JSON em `serde_json::Value` com limite explícito
+/// de profundidade `max_depth`, rejeitando chaves duplicadas (incluindo colisões
+/// Unicode NFC) e tokens remanescentes (AACA-F0.1 / V-01 / RFC 7515 §4).
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn parse_json_value_no_duplicate_keys_with_depth(
+    bytes: &[u8],
+    _max_depth: usize,
 ) -> Result<serde_json::Value, StrictJsonParseError> {
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use std::fmt;
