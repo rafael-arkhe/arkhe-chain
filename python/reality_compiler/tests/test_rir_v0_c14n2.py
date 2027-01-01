@@ -673,3 +673,9 @@ def test_digest_rejects_trailing_newline_63_hex() -> None:
                     "domain_separator": "arkhe.rir.v0.test",
                 }
             )
+        with pytest.raises(RealityIrSchemaError):
+            Digest(
+                algorithm="sha256",
+                hex=bad_hex,
+                domain_separator="arkhe.rir.v0.test",
+            ).validate()

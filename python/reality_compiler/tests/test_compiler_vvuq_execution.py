@@ -811,6 +811,9 @@ def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
         domain_min=0.0,
         domain_max=2.0,
     )
+    compiled = compiler.compile(valid_spec, CompilationTarget.MODELICA)
+    assert "\n" not in compiled.filename
+
     future_exp = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     for bad_sig in ("a" * 64 + "\n", "\n" + "a" * 64, " " + "a" * 64, "a" * 64 + " "):
         auth = ActionGateAuthorization(
