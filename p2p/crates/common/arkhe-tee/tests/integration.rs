@@ -1521,15 +1521,49 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
     verify_model_attestation_quote(&aaca_meta, &aaca_valid, &policy)
         .expect("quote TDX com aaca_binding FORMALLY_VERIFIED válido deve passar");
 
-    let mut aaca_missing_proof = valid_att;
+    let mut aaca_missing_proof = valid_att.clone();
     aaca_missing_proof.aaca_binding = Some(AacaModelBinding {
         epistemic_state: AacaEpistemicState::FormallyVerified,
         formal_proof: None,
     });
-    let mut aaca_missing_meta = meta;
+    let mut aaca_missing_meta = meta.clone();
     aaca_missing_meta.report_data = derive_model_attestation_report_data(&aaca_missing_proof);
     assert!(matches!(
         verify_model_attestation_quote(&aaca_missing_meta, &aaca_missing_proof, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    // 5. Hexadecimal não canônico (maiúsculas ou espaços) em signer_pubkey_hex ou signature_hex
+    //    deve falhar fechado mesmo com report_data recomputado.
+    let mut upper_pubkey_att = valid_att.clone();
+    upper_pubkey_att.active_adapters[0].signer_pubkey_hex = upper_pubkey_att.active_adapters[0]
+        .signer_pubkey_hex
+        .to_ascii_uppercase();
+    let mut upper_pubkey_meta = meta.clone();
+    upper_pubkey_meta.report_data = derive_model_attestation_report_data(&upper_pubkey_att);
+    assert!(matches!(
+        verify_model_attestation_quote(&upper_pubkey_meta, &upper_pubkey_att, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    let mut spaced_sig_att = valid_att.clone();
+    spaced_sig_att.active_adapters[0].signature_hex =
+        format!(" {} ", spaced_sig_att.active_adapters[0].signature_hex);
+    let mut spaced_sig_meta = meta.clone();
+    spaced_sig_meta.report_data = derive_model_attestation_report_data(&spaced_sig_att);
+    assert!(matches!(
+        verify_model_attestation_quote(&spaced_sig_meta, &spaced_sig_att, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    let mut upper_sig_att = valid_att;
+    upper_sig_att.active_adapters[0].signature_hex = upper_sig_att.active_adapters[0]
+        .signature_hex
+        .to_ascii_uppercase();
+    let mut upper_sig_meta = meta;
+    upper_sig_meta.report_data = derive_model_attestation_report_data(&upper_sig_att);
+    assert!(matches!(
+        verify_model_attestation_quote(&upper_sig_meta, &upper_sig_att, &policy),
         Err(TeeError::VerificationFailed { .. })
     ));
 }

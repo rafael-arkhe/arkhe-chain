@@ -125,6 +125,103 @@ fn contract_rejects_unsigned_and_forged_active_adapters_fail_closed() {
 }
 
 #[test]
+fn contract_rejects_noncanonical_hex_and_whitespace_in_adapter_fields() {
+    let expected = digest_byte(0x23);
+    let signer = SigningKey::from_bytes(&[0x42u8; 32]);
+    let canonical_vk = hex::encode(signer.verifying_key().to_bytes());
+    let policy = ModelAttestationPolicy::with_expected_model_digest(expected)
+        .expect("política válida")
+        .with_trusted_adapter_signers(vec![canonical_vk.clone()]);
+
+    // Controle positivo: campos em hexadecimal canônico minúsculo sem espaços passam.
+    let valid_att = valid_model_attestation(expected, &signer);
+    valid_att
+        .verify(&policy)
+        .expect("adaptador em hexadecimal canônico minúsculo deve ser aceito");
+
+    // 1. signer_pubkey_hex em maiúsculas -> fail-closed.
+    let mut upper_vk_att = valid_att.clone();
+    upper_vk_att.active_adapters[0].signer_pubkey_hex = canonical_vk.to_ascii_uppercase();
+    let err = upper_vk_att
+        .verify(&policy)
+        .expect_err("signer_pubkey_hex em maiúsculas deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignerKey { .. }),
+        "esperado InvalidAdapterSignerKey para pubkey em maiúsculas, obtido: {err:?}"
+    );
+
+    // 2. signer_pubkey_hex com whitespace externo -> fail-closed.
+    let mut padded_vk_att = valid_att.clone();
+    padded_vk_att.active_adapters[0].signer_pubkey_hex = format!(" {canonical_vk}\n");
+    let err = padded_vk_att
+        .verify(&policy)
+        .expect_err("signer_pubkey_hex com whitespace deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignerKey { .. }),
+        "esperado InvalidAdapterSignerKey para pubkey com whitespace, obtido: {err:?}"
+    );
+
+    // 3. signature_hex em maiúsculas -> fail-closed.
+    let mut upper_sig_att = valid_att.clone();
+    upper_sig_att.active_adapters[0].signature_hex = upper_sig_att.active_adapters[0]
+        .signature_hex
+        .to_ascii_uppercase();
+    let err = upper_sig_att
+        .verify(&policy)
+        .expect_err("signature_hex em maiúsculas deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignature { .. }),
+        "esperado InvalidAdapterSignature para assinatura em maiúsculas, obtido: {err:?}"
+    );
+
+    // 4. signature_hex com whitespace externo -> fail-closed.
+    let mut padded_sig_att = valid_att.clone();
+    padded_sig_att.active_adapters[0].signature_hex =
+        format!(" {}\t", padded_sig_att.active_adapters[0].signature_hex);
+    let err = padded_sig_att
+        .verify(&policy)
+        .expect_err("signature_hex com whitespace deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignature { .. }),
+        "esperado InvalidAdapterSignature para assinatura com whitespace, obtido: {err:?}"
+    );
+
+    // 5. signature_hex contendo apenas espaços -> fail-closed (não canônico).
+    let mut whitespace_only_sig = valid_att.clone();
+    whitespace_only_sig.active_adapters[0].signature_hex = "   ".to_string();
+    let err = whitespace_only_sig
+        .verify(&policy)
+        .expect_err("signature_hex apenas com espaços deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignature { .. }),
+        "esperado InvalidAdapterSignature para assinatura apenas com espaços, obtido: {err:?}"
+    );
+
+    // 6. trusted_adapter_signers na política também rejeita maiúsculas e whitespace.
+    let upper_policy = ModelAttestationPolicy::with_expected_model_digest(expected)
+        .expect("política válida")
+        .with_trusted_adapter_signers(vec![canonical_vk.to_ascii_uppercase()]);
+    let err = valid_att
+        .verify(&upper_policy)
+        .expect_err("trusted_adapter_signers em maiúsculas deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignerKey { .. }),
+        "esperado InvalidAdapterSignerKey para trusted_adapter_signers em maiúsculas, obtido: {err:?}"
+    );
+
+    let padded_policy = ModelAttestationPolicy::with_expected_model_digest(expected)
+        .expect("política válida")
+        .with_trusted_adapter_signers(vec![format!(" {canonical_vk} ")]);
+    let err = valid_att
+        .verify(&padded_policy)
+        .expect_err("trusted_adapter_signers com whitespace deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignerKey { .. }),
+        "esperado InvalidAdapterSignerKey para trusted_adapter_signers com whitespace, obtido: {err:?}"
+    );
+}
+
+#[test]
 fn contract_rejects_disabled_memory_patch_guard_and_missing_attestation_fail_closed() {
     let expected = digest_byte(0x33);
     let signer = SigningKey::from_bytes(&[0x61u8; 32]);

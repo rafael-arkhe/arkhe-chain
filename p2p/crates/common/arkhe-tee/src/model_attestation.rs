@@ -203,6 +203,10 @@ pub struct AacaModelBinding {
 }
 
 /// Adaptador ativo (ex.: LoRA/PEFT) carregado sobre o modelo base, com assinatura Ed25519.
+///
+/// Invariante canônica de codificação hexadecimal:
+/// - `signer_pubkey_hex` deve conter exatamente 64 caracteres `[0-9a-f]` minúsculos, sem espaços;
+/// - `signature_hex` deve conter exatamente 128 caracteres `[0-9a-f]` minúsculos, sem espaços.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedModelAdapter {
@@ -210,9 +214,11 @@ pub struct SignedModelAdapter {
     pub adapter_id: String,
     /// Resumo SHA-256 (32 bytes) dos pesos imutáveis do adaptador.
     pub adapter_sha256: Digest32,
-    /// Chave pública Ed25519 (32 bytes em hexadecimal) do signatário autorizado.
+    /// Chave pública Ed25519 (32 bytes) em hexadecimal canônico minúsculo estrito
+    /// (`[0-9a-f]`, exatamente 64 caracteres, sem whitespace).
     pub signer_pubkey_hex: String,
-    /// Assinatura Ed25519 (64 bytes em hexadecimal) sobre [`Self::signing_digest`].
+    /// Assinatura Ed25519 (64 bytes) em hexadecimal canônico minúsculo estrito
+    /// (`[0-9a-f]`, exatamente 128 caracteres, sem whitespace) sobre [`Self::signing_digest`].
     pub signature_hex: String,
 }
 
@@ -261,8 +267,10 @@ impl SignedModelAdapter {
         })
     }
 
-    /// Verifica em modo estritamente fail-closed a integridade do adaptador, a chave pública
-    /// Ed25519 (rejeitando pontos de ordem fraca) e a assinatura via `verify_strict`.
+    /// Verifica em modo estritamente fail-closed a integridade do adaptador, a codificação
+    /// hexadecimal canônica minúscula estrita (`[0-9a-f]`, sem whitespace, 64 chars para
+    /// `signer_pubkey_hex` e 128 chars para `signature_hex`), a chave pública Ed25519
+    /// (rejeitando pontos de ordem fraca) e a assinatura via `verify_strict`.
     pub fn verify_signature(
         &self,
         base_model_sha256: Digest32,
@@ -469,8 +477,9 @@ pub struct ModelAttestationPolicy {
     /// Resumo SHA-256 esperado do modelo base (`--expected-model-digest`).
     /// Quando `Some(_)`, a presença de [`ModelAttestation`] na requisição torna-se obrigatória.
     pub expected_model_digest: Option<Digest32>,
-    /// Lista opcional de chaves públicas Ed25519 (hexadecimal de 32 bytes) autorizadas a assinar
-    /// adaptadores. Quando vazia, qualquer chave pública Ed25519 válida e não fraca é aceita.
+    /// Lista opcional de chaves públicas Ed25519 (hexadecimal canônico minúsculo de 32 bytes,
+    /// exatamente 64 caracteres `[0-9a-f]`, sem whitespace) autorizadas a assinar adaptadores.
+    /// Quando vazia, qualquer chave pública Ed25519 válida e não fraca é aceita.
     pub trusted_adapter_signers: Vec<String>,
 }
 
