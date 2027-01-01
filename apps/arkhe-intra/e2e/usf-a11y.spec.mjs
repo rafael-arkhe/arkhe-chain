@@ -274,4 +274,78 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
   });
+
+  test('Composer Cognitivo (/assistente): seletor BitLLM/Ollama fail-closed, streaming SSE, DPG S1 REJECTED_UNGROUNDED, citação JCS -> agi-evidence-inspector, WormGraph (NEG) e WCAG 2.2 AA', async ({ page }) => {
+    const sampleDigest = `sha256:${'a'.repeat(64)}`;
+    const parentDigest = `sha256:${'b'.repeat(64)}`;
+
+    await page.route('**/api/assistant?health=1&runtime=*', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          runtime: 'bitllm-local-7778',
+          healthy: true,
+          endpointUrl: 'http://127.0.0.1:7778/health',
+          checkedAtUtc: '2027-01-01T12:00:00Z',
+          detailPtBr: 'Runtime local saudável em http://127.0.0.1:7778/health.',
+        }),
+      });
+    });
+
+    await page.route('**/api/assistant', async route => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const sseBody = [
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'reasoning_delta', delta: 'Avaliando evidência JCS e política DPG S1.' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Resposta em streaming tipado para revisão.' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: sampleDigest, source_uri: 'arkhe://receipts/e2e-01', signature_status: 'VERIFIED', label: 'Recibo E2E-01' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'dpg_reject', code: 'REJECTED_UNGROUNDED', reason_pt_br: 'Trecho bloqueado por ausência de evidência suficiente na política DPG S1.' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'wormgraph_edge', node_id: 'wg-neg-e2e-01', parent_jcs_sha256: parentDigest, polarity: 'NEG', label_pt_br: 'Aresta NEG DPG S1' })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      await route.fulfill({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        body: sseBody,
+      });
+    });
+
+    await loginAs(page, 'owner', '/assistente');
+
+    // Default fail-closed: botão de envio permanece desabilitado sem seleção de runtime saudável
+    const submitBtn = page.getByTestId('composer-submit-btn');
+    await expect(submitBtn).toBeDisabled();
+    await expect(page.getByText('INTELIGÊNCIA / OLLAMA LOCAL')).toHaveCount(0);
+
+    // Seleciona BitLLM Local (127.0.0.1:7778) e aguarda health check saudável
+    await page.getByTestId('runtime-option-bitllm-local-7778').click();
+    await expect(page.getByTestId('runtime-health-bitllm-local-7778')).toContainText('Saudável');
+
+    await page.locator('#prompt').fill('Verificar lastro JCS e DPG S1.');
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+
+    // Verifica banner vermelho DPG S1, <details> colapsável, citação clicável e WormGraph (NEG)
+    await expect(page.getByTestId('dpg-s1-reject-banner')).toContainText('DPG · S1 REJECTED_UNGROUNDED');
+    await expect(page.getByTestId('composer-reasoning-details')).toBeVisible();
+    await expect(page.getByTestId('wormgraph-edge-NEG')).toContainText('wg-neg-e2e-01');
+
+    await assertNoWcag22AaViolations(page, '/assistente (Composer Cognitivo streaming + DPG S1 + WormGraph NEG)');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/assistente-cognitive-composer.png', fullPage: true });
+    }
+
+    // Abre agi-evidence-inspector ao clicar no selo de citação JCS
+    await page.getByTestId('composer-citation-badge').first().click();
+    const inspectorDialog = page.locator('#agi-evidence-inspector');
+    await expect(inspectorDialog).toBeVisible();
+    await expect(inspectorDialog).toContainText(sampleDigest);
+    await assertNoWcag22AaViolations(page, '/assistente modal agi-evidence-inspector');
+    await page.keyboard.press('Escape');
+    await expect(inspectorDialog).toHaveCount(0);
+  });
 });

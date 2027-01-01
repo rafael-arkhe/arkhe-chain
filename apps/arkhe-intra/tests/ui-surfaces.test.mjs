@@ -102,6 +102,19 @@ import {
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
 import {
+  assertLocalLoopbackUrl,
+  buildCitationEvidencePayload,
+  canDispatchCognitivePrompt,
+  COGNITIVE_RUNTIMES,
+  consumeCognitiveSseStream,
+  createInitialRuntimeHealthMap,
+  createInitialTurnState,
+  filterWormGraphEdges,
+  isLocalLoopbackUrl,
+  parseCognitiveStreamEvent,
+  reduceCognitiveStreamState,
+} from '../lib/cognitive-stream.ts';
+import {
   canonicalizeUsfJcs,
   computeUsfAcMatrixJcsSha256,
   evaluateUsfAcMatrixTelemetryJson,
@@ -3875,8 +3888,8 @@ test('test_assistant_supports_client_cancel_via_abort_controller', async () => {
   );
   assert.match(
     assistantPage,
-    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    'send() deve criar AbortController, armazenar em abortControllerRef e repassar { signal: controller.signal } para api()',
+    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    'send() deve criar AbortController, armazenar em abortControllerRef e repassar signal: controller.signal para fetch/SSE',
   );
   const catchMatch = assistantPage.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
   assert.ok(catchMatch, 'send() deve possuir bloco catch seguido de finally');
@@ -3974,8 +3987,8 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   );
   assert.match(
     assistenteSrc,
-    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
+    /fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    '/assistente deve encaminhar signal: controller.signal na chamada streaming fetch(\'/api/assistant\', ...) e consumeCognitiveSseStream',
   );
   assert.match(
     assistenteSrc,
@@ -8653,3 +8666,109 @@ test('offline verifier #download handler fails closed with pt-BR status feedback
     restoreGlobal('Blob', prevBlob);
   }
 });
+
+test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/Ollama fail-closed, DPG S1 REJECTED_UNGROUNDED, citações JCS e WormGraph (NEG)', async () => {
+  // 1. Loopback estrito e default fail-closed do seletor de runtime
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
+  assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
+  assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
+
+  const initialHealth = createInitialRuntimeHealthMap();
+  assert.equal(canDispatchCognitivePrompt(null, initialHealth), false, 'default null deve ser fail-closed');
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', initialHealth),
+    false,
+    'runtime selecionado sem health check healthy deve permanecer bloqueado',
+  );
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', {
+      ...initialHealth,
+      'bitllm-local-7778': { ...initialHealth['bitllm-local-7778'], status: 'healthy' },
+    }),
+    true,
+    'runtime explicitamente selecionado com health check healthy habilita despacho',
+  );
+  assert.equal(COGNITIVE_RUNTIMES['bitllm-local-7778'].baseUrl, 'http://127.0.0.1:7778');
+
+  // 2. Parser fail-closed para CognitiveStreamEventV1
+  const badRuntime = parseCognitiveStreamEvent({ runtime: 'cloud-gpt', type: 'output_delta', delta: 'x' });
+  assert.equal(badRuntime.ok, false);
+  const badCitation = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'citation',
+    jcs_sha256: 'not-a-sha256',
+    source_uri: 'arkhe://doc/1',
+    signature_status: 'VERIFIED',
+  });
+  assert.equal(badCitation.ok, false);
+  const badDpg = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'dpg_reject',
+    code: 'OTHER',
+    reason_pt_br: 'motivo',
+  });
+  assert.equal(badDpg.ok, false);
+
+  // 3. Consumo executável de ReadableStream SSE com todos os eventos discriminados
+  const digest = makeTestSha256Digest('citation-jcs-1');
+  const parentDigest = makeTestSha256Digest('wormgraph-parent-1');
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'reasoning_delta', delta: 'Verificando lastro JCS...' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Proposta auditável emitida.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'tool_call', call_id: 'tc-1', tool_name: 'verify_jcs', arguments_jcs: '{}', status: 'executed' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: digest, source_uri: 'arkhe://receipts/r-01', signature_status: 'VERIFIED', label: 'Recibo R-01' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'dpg_reject', code: 'REJECTED_UNGROUNDED', reason_pt_br: 'Afirmação sem evidência verificável na política DPG S1.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'wormgraph_edge', node_id: 'wg-neg-01', parent_jcs_sha256: parentDigest, polarity: 'NEG', label_pt_br: 'Aresta negativa DPG S1' })}\n\n`,
+    'data: [DONE]\n\n',
+  ];
+  const sseStream = new ReadableStream({
+    start(controller) {
+      for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+
+  let state = createInitialTurnState('bitllm-local-7778');
+  const consumed = await consumeCognitiveSseStream(sseStream, ev => {
+    state = reduceCognitiveStreamState(state, ev);
+  });
+  assert.equal(consumed.eventsProcessed, 6);
+  assert.equal(state.reasoning, 'Verificando lastro JCS...');
+  assert.equal(state.output, 'Proposta auditável emitida.');
+  assert.equal(state.toolCalls.length, 1);
+  assert.equal(state.citations.length, 1);
+  assert.equal(state.dpgReject?.code, 'REJECTED_UNGROUNDED');
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'NEG').length, 1);
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'POS').length, 0);
+
+  const evidencePayload = buildCitationEvidencePayload(state.citations[0], 'req-01');
+  assert.equal(evidencePayload.rfc, 'RFC-8785-JCS');
+  assert.ok(evidencePayload.canonical_json.includes(digest));
+
+  // 4. Contrato consumidor em app/assistente/page.tsx (falha se deletado)
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.equal(
+    assistenteSrc.includes('INTELIGÊNCIA / OLLAMA LOCAL'),
+    false,
+    'app/assistente/page.tsx deve remover o rótulo hardcoded OLLAMA LOCAL',
+  );
+  assert.equal(
+    assistenteSrc.includes("api<AssistantResponse>('assistant'"),
+    false,
+    'app/assistente/page.tsx deve remover o POST síncrono único api<AssistantResponse>',
+  );
+  assert.ok(assistenteSrc.includes('cognitive-runtime-selector'), '/assistente deve renderizar seletor de runtime BitLLM/Ollama');
+  assert.ok(assistenteSrc.includes('canDispatchCognitivePrompt'), '/assistente deve bloquear envio em modo fail-closed até health check');
+  assert.ok(assistenteSrc.includes('composer-reasoning-details'), '/assistente deve renderizar reasoning_delta em <details> colapsável');
+  assert.ok(assistenteSrc.includes('composer-citation-badge'), '/assistente deve renderizar selos clicáveis de citações JCS');
+  assert.ok(assistenteSrc.includes('id="agi-evidence-inspector"'), '/assistente deve abrir modal agi-evidence-inspector ao clicar em citação');
+  assert.ok(assistenteSrc.includes('dpg-s1-reject-banner') && assistenteSrc.includes('DPG · S1'), '/assistente deve renderizar banner vermelho fail-closed DPG · S1 REJECTED_UNGROUNDED');
+  assert.ok(
+    assistenteSrc.includes('WormGraph (NEG) + Timeline Causal JCS (RFC 8785)'),
+    '/assistente deve expor aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)',
+  );
+});
+
