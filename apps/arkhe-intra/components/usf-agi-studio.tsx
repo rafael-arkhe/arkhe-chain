@@ -14,6 +14,7 @@ import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import {
   buildAgiJcsExportPayload,
   canonicalizeUsfAgiJcs,
+  computeUsfAgiModelHashDiff,
   defaultUsfAgiNormativeGates,
   filterAgiItems,
   isUsfAgiTelemetryVerified,
@@ -23,6 +24,7 @@ import {
   USF_AGI_FREEZE_GATE_STATUS,
   USF_AGI_FRESHNESS_LABELS_PT_BR,
   USF_AGI_NO_SECURITY_AUTHORITY,
+  USF_AGI_O06_REQUIRED_COUNT,
   USF_AGI_ORIGINAL_RC4_LABEL,
   USF_AGI_POLICY_ENGINE_ID,
   USF_AGI_VIEWS,
@@ -52,6 +54,7 @@ import {
   SearchFilterField,
   TauBadge,
 } from '@/components/ui';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export interface UsfAgiStudioProps {
@@ -131,6 +134,7 @@ export function UsfAgiStudio({
   const containmentTriggerRef = useRef<HTMLButtonElement | null>(null);
   const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const promotionTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const promoSubmitTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Estado do modal 1: agi-dispatch-action (sem placeholders hardcoded)
   const [dispatchScope, setDispatchScope] = useState('');
@@ -155,12 +159,14 @@ export function UsfAgiStudio({
     DEFAULT_EVIDENCE_COPY_FEEDBACK,
   );
 
-  // Estado do modal 4: agi-model-promotion
+  // Estado do modal 4: agi-model-promotion (confirmação em 2 etapas + O-06 + diff de hash)
   const [promoModelId, setPromoModelId] = useState('');
   const [promoOp, setPromoOp] = useState<UsfAgiModelRegistryOp>('promote');
   const [promoExpr, setPromoExpr] = useState<UsfAgiExpressivityClass>('Hybrid');
   const [promoDigest, setPromoDigest] = useState('');
   const [promoResult, setPromoResult] = useState<UsfAgiModalValidationResult | null>(null);
+  const [promoConfirmOpen, setPromoConfirmOpen] = useState(false);
+  const [promoConfirmError, setPromoConfirmError] = useState<string | null>(null);
 
   const verified = isUsfAgiTelemetryVerified(agiTelemetry) ? agiTelemetry : null;
   const telemetryStatus = agiTelemetry?.status ?? 'MISSING';
@@ -343,26 +349,59 @@ export function UsfAgiStudio({
     }
   }
 
+  const matchedPromoModel = useMemo(
+    () => modelEntries.find(m => m.model_id === promoModelId.trim()) ?? null,
+    [modelEntries, promoModelId],
+  );
+  const promoHashDiff = useMemo(
+    () => computeUsfAgiModelHashDiff(matchedPromoModel?.pinned_digest ?? null, promoDigest),
+    [matchedPromoModel, promoDigest],
+  );
+  const promoO06Passed = o06Checklist?.passed_count ?? 0;
+  const promoO06Total = o06Checklist?.total_count ?? USF_AGI_O06_REQUIRED_COUNT;
+  const promoO06Satisfied =
+    promoO06Passed >= USF_AGI_O06_REQUIRED_COUNT && promoO06Total >= USF_AGI_O06_REQUIRED_COUNT;
+
+  function evaluatePromotionProposal(): UsfAgiModalValidationResult {
+    const pendingGates = verified
+      ? verified.snapshot.execution.action_gates.filter(g => g.decision !== 'ALLOW').length
+      : 4;
+    return validateAgiModelPromotion({
+      modelId: promoModelId,
+      operation: promoOp,
+      expressivity: promoExpr,
+      pendingGatesCount: pendingGates,
+      freezeGateStatus: repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS,
+      evidenceDigest: promoDigest,
+      currentPinnedDigest: matchedPromoModel?.pinned_digest ?? null,
+      o06PassedCount: promoO06Passed,
+      o06TotalCount: promoO06Total,
+    });
+  }
+
   function handleSubmitPromotion(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!promoModelId.trim() || promoHashDiff.status === 'INVALID_CANDIDATE') {
+      const result = evaluatePromotionProposal();
+      setPromoConfirmOpen(false);
+      setPromoResult(result);
+      setLiveMessage(result.summary_pt_br);
+      return;
+    }
+    setPromoConfirmError(null);
+    setPromoConfirmOpen(true);
+    setLiveMessage(
+      'Etapa 1 concluída. Revise o gate O-06 (48/48) e o diff de hash no ConfirmDialog para concluir a etapa 2.',
+    );
+  }
+
+  function executeConfirmPromotion() {
     setBusyModal(true);
     try {
-      const pendingGates = verified
-        ? verified.snapshot.execution.action_gates.filter(g => g.decision !== 'ALLOW').length
-        : 4;
-      const matchedModel = modelEntries.find(m => m.model_id === promoModelId.trim());
-      const result = validateAgiModelPromotion({
-        modelId: promoModelId,
-        operation: promoOp,
-        expressivity: promoExpr,
-        pendingGatesCount: pendingGates,
-        freezeGateStatus: repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS,
-        evidenceDigest: promoDigest,
-        currentPinnedDigest: matchedModel?.pinned_digest ?? null,
-        o06PassedCount: o06Checklist?.passed_count ?? 0,
-        o06TotalCount: o06Checklist?.total_count,
-      });
+      const result = evaluatePromotionProposal();
       setPromoResult(result);
+      setPromoConfirmError(null);
+      setPromoConfirmOpen(false);
       setLiveMessage(result.summary_pt_br);
     } finally {
       setBusyModal(false);
@@ -1465,16 +1504,19 @@ export function UsfAgiStudio({
         </div>
       </SlideOverDialog>
 
-      {/* MODAL 4: agi-model-promotion */}
+      {/* MODAL 4: agi-model-promotion (endurecido com O-06 48/48, diff de hash e ConfirmDialog 2 etapas) */}
       <SlideOverDialog
         id="agi-model-promotion"
         open={activeModal === 'agi-model-promotion'}
         onOpenChange={open => {
-          if (!open) setActiveModal(null);
+          if (!open) {
+            setPromoConfirmOpen(false);
+            setActiveModal(null);
+          }
         }}
         eyebrow="MODELREGISTRY · EXPRESSIVIDADE TC0/NC1/HYBRID"
         title="Promoção no ModelRegistry"
-        description="Proposta validada para pin, promote ou resolve com bloqueio normativo quando Freeze Gate: NOT_AUTHORIZED."
+        description="Proposta validada em 2 etapas para pin, promote ou resolve com verificação O-06 (48/48), diff de hash SHA-256 e bloqueio normativo quando Freeze Gate: NOT_AUTHORIZED."
         busy={busyModal}
         returnFocusTo={promotionTriggerRef}
       >
@@ -1484,6 +1526,18 @@ export function UsfAgiStudio({
             <code>{USF_AGI_POLICY_ENGINE_ID}</code> ·{' '}
             <code>{USF_AGI_ORIGINAL_RC4_LABEL}</code>.
           </Notice>
+          <div data-testid="agi-promo-o06-status">
+            <Notice error={!promoO06Satisfied}>
+              Gate O-06 ({USF_AGI_O06_REQUIRED_COUNT}/{USF_AGI_O06_REQUIRED_COUNT}):{' '}
+              <strong>
+                {promoO06Passed}/{promoO06Total}
+              </strong>{' '}
+              {promoO06Satisfied
+                ? '(satisfeito para avaliação)'
+                : '(bloqueio fail-closed: exige 48/48)'}
+              .
+            </Notice>
+          </div>
           <label htmlFor="agi-promo-model-id">
             Identificador do modelo (ModelRegistry)
             <input
@@ -1528,13 +1582,35 @@ export function UsfAgiStudio({
               type="text"
               value={promoDigest}
               disabled={busyModal}
-              aria-invalid={Boolean(promoResult && !promoDigest.trim())}
+              aria-invalid={Boolean(promoResult && promoHashDiff.status === 'INVALID_CANDIDATE')}
               onChange={event => setPromoDigest(event.target.value)}
             />
           </label>
-          <button type="submit" className="button" disabled={busyModal}>
+          <div className="usf-step-list" data-testid="agi-promo-hash-diff">
+            <Notice error={promoHashDiff.status === 'INVALID_CANDIDATE'}>
+              <strong>Diff de hash ({promoHashDiff.status}):</strong> {promoHashDiff.labelPtBr}
+            </Notice>
+            <div className="usf-mono">
+              <div>
+                <strong>Atual fixado:</strong>{' '}
+                <code>
+                  {promoHashDiff.currentPinnedDigest ?? 'Nenhum digest fixado no ModelRegistry'}
+                </code>
+              </div>
+              <div>
+                <strong>Candidato:</strong>{' '}
+                <code>{promoHashDiff.candidateDigest || 'Não informado ou inválido'}</code>
+              </div>
+            </div>
+          </div>
+          <button
+            ref={promoSubmitTriggerRef}
+            type="submit"
+            className="button"
+            disabled={busyModal}
+          >
             <Layers size={15} aria-hidden="true" />{' '}
-            {busyModal ? 'Validando...' : 'Validar Proposta'}
+            {busyModal ? 'Validando...' : 'Revisar e Confirmar (Etapa 1/2)'}
           </button>
           {promoResult ? (
             <>
@@ -1554,6 +1630,47 @@ export function UsfAgiStudio({
           ) : null}
         </form>
       </SlideOverDialog>
+
+      <ConfirmDialog
+        id="agi-model-promotion-confirm-dialog"
+        open={promoConfirmOpen}
+        onOpenChange={setPromoConfirmOpen}
+        eyebrow="ETAPA 2 DE 2 · CONFIRMAÇÃO DE GOVERNANÇA MODELREGISTRY"
+        title="Confirmar proposta no ModelRegistry"
+        description="Revise o portão O-06 (48/48) e o diff de hash SHA-256 antes de executar a validação fail-closed."
+        details={[
+          { label: 'Modelo', value: promoModelId.trim() || 'Não informado', mono: true },
+          { label: 'Operação / Expressividade', value: `${promoOp} · ${promoExpr}` },
+          {
+            label: 'Portão O-06 (48/48)',
+            value: `${promoO06Passed}/${promoO06Total} (${promoO06Satisfied ? 'SATISFEITO' : 'BLOQUEADO'})`,
+          },
+          {
+            label: 'Digest atual fixado',
+            value: promoHashDiff.currentPinnedDigest ?? 'Nenhum digest fixado',
+            mono: true,
+          },
+          {
+            label: 'Digest candidato',
+            value: promoHashDiff.candidateDigest || promoDigest.trim(),
+            mono: true,
+          },
+          { label: 'Status do diff', value: promoHashDiff.status, mono: true },
+        ]}
+        warning={
+          !promoO06Satisfied
+            ? `Portão O-06 incompleto (${promoO06Passed}/${promoO06Total}). A confirmação manterá bloqueio fail-closed até atingir 48/48.`
+            : `Esta operação não concede autoridade de execução enquanto ${USF_AGI_FREEZE_GATE_LABEL}.`
+        }
+        confirmLabel="Confirmar e Validar Promoção (Etapa 2/2)"
+        pendingLabel="Validando..."
+        cancelLabel="Voltar para revisão"
+        tone="danger"
+        busy={busyModal}
+        error={promoConfirmError}
+        returnFocusTo={promoSubmitTriggerRef}
+        onConfirm={executeConfirmPromotion}
+      />
     </section>
   );
 }

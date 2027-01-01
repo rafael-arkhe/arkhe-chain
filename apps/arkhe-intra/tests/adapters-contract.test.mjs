@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash, generateKeyPairSync, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   blake3Hex,
   computeRequestDigest,
@@ -555,5 +558,55 @@ test('usf.telemetry.agi-studio.v1 unified contract rejects legacy drift and enfo
   assert.equal(blockedByO06.allowed, false);
   assert.equal(blockedByO06.blockedByO06Gate, true);
   assert.equal(blockedByO06.hashDiff.status, 'CHANGED');
+
+  const unchangedDiff = agi.computeUsfAgiModelHashDiff(
+    signed.governance.model_registry[0].pinned_digest,
+    signed.governance.model_registry[0].pinned_digest,
+  );
+  assert.equal(unchangedDiff.status, 'UNCHANGED');
+
+  const newPinDiff = agi.computeUsfAgiModelHashDiff(null, candidateDigest);
+  assert.equal(newPinDiff.status, 'NEW_PIN');
+
+  const placeholderDiff = agi.computeUsfAgiModelHashDiff(
+    signed.governance.model_registry[0].pinned_digest,
+    `sha256:${'0'.repeat(64)}`,
+  );
+  assert.equal(placeholderDiff.status, 'INVALID_CANDIDATE');
+
+  const allowedPromotion = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-hybrid-v3',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: candidateDigest,
+    currentPinnedDigest: signed.governance.model_registry[0].pinned_digest,
+    o06PassedCount: 48,
+    o06TotalCount: 48,
+  });
+  assert.equal(allowedPromotion.allowed, true);
+  assert.equal(allowedPromotion.blockedByO06Gate, false);
+  assert.equal(allowedPromotion.hashDiff.status, 'CHANGED');
+
+  // Consumer check: Modal 4 (agi-model-promotion) must enforce 2-step ConfirmDialog + O-06 + hash diff
+  const intraRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const agiStudioSrc = readFileSync(join(intraRoot, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.ok(
+    agiStudioSrc.includes('id="agi-model-promotion-confirm-dialog"'),
+    'usf-agi-studio.tsx deve montar ConfirmDialog 2 etapas para agi-model-promotion',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-o06-status"'),
+    'usf-agi-studio.tsx deve exibir estado do gate O-06 (48/48) em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-hash-diff"'),
+    'usf-agi-studio.tsx deve exibir diff de hash SHA-256 em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('onConfirm={executeConfirmPromotion}'),
+    'ConfirmDialog de Modal 4 deve delegar validação final a executeConfirmPromotion',
+  );
 });
 
