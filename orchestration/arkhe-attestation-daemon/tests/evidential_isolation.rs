@@ -154,14 +154,14 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_out_of_process() {
             & 0o777;
         assert_eq!(mode, 0o600, "socket evidencial deve ter permissão 0o600");
 
-        let resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+        let err = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
             .await
-            .expect("daemon deve responder JSON fail-closed para UID não autorizado");
-        assert!(!resp.ok, "UID não autorizado jamais deve ser aceito");
-        let err = resp.error.unwrap_or_default();
+            .expect_err(
+                "HardenedUnixListener deve encerrar conexão fail-closed para UID não autorizado",
+            );
         assert!(
-            err.contains("SO_PEERCRED"),
-            "erro deve citar SO_PEERCRED, obtido: {err}"
+            matches!(err, EvidentialError::Ipc(_)),
+            "UID não autorizado deve falhar fechado na fronteira de transporte IPC, obtido: {err:?}"
         );
         daemon.stop();
     }
