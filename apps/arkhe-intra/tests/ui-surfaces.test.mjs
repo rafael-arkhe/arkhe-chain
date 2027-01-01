@@ -6819,7 +6819,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         },
       },
       containment: {
-        action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
+        action_gates: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'].map((gateId, idx) => ({
           gate_id: gateId,
           name: `ActionGate ${gateId}`,
           verdict: 'PASS',
@@ -6827,6 +6827,16 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
           summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
         })),
+        virtax_firecracker: {
+          runtime_id: 'virtax-fc-intra-01',
+          microvm_state: 'ROLLBACK_READY',
+          active_microvms: 2,
+          snapshots_count: 4,
+          last_snapshot_id: 'snap-fc-20261228-004',
+          rollback_ready: true,
+          jailer_enforced: true,
+          tau: 'VERIFIED',
+        },
         safety_plane: {
           budget_remaining_units: 750,
           budget_limit_units: 1000,
@@ -6896,8 +6906,68 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   assert.equal(verified.status, 'VERIFIED');
   assert.equal(verified.age_seconds, 300);
   assert.equal(verified.summary?.verified_asm_count, 7);
-  assert.equal(verified.summary?.passed_action_gates, 4);
+  assert.equal(verified.summary?.passed_action_gates, 6);
+  assert.equal(verified.summary?.g_fail_hold_count, 0);
   assert.equal(verified.summary?.verified_formal_invariants, 18);
+
+  // Snapshot truncado para G1..G4 deve falhar fechado (INVALID)
+  const truncatedG1G4 = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      action_gates: validSnap.containment.action_gates.filter(
+        g => g.gate_id !== 'G0' && g.gate_id !== 'G5',
+      ),
+    },
+  });
+  const truncatedEval = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(truncatedG1G4),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(truncatedEval.status, 'INVALID');
+  assert.match(truncatedEval.reason_pt_br, /G0\.\.G5/);
+
+  // Fila G_FAIL / Hold derivada de portões bloqueados em G0..G5
+  const heldSnap = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      action_gates: validSnap.containment.action_gates.map(g =>
+        g.gate_id === 'G3'
+          ? { ...g, verdict: 'HOLD', blocking_reason_pt_br: 'Evidência pendente em G3.' }
+          : g.gate_id === 'G5'
+            ? { ...g, verdict: 'G_FAIL', blocking_reason_pt_br: 'Prova TEE/ZK ausente em G5.' }
+            : g,
+      ),
+    },
+  });
+  const heldEval = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(heldSnap),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(heldEval.status, 'VERIFIED');
+  assert.equal(heldEval.summary?.passed_action_gates, 4);
+  assert.equal(heldEval.summary?.g_fail_hold_count, 2);
+  const derivedQueue = agi.deriveUsfAgiFailHoldQueue(heldEval.snapshot.containment.action_gates);
+  assert.equal(derivedQueue.length, 2);
+  assert.equal(derivedQueue[0].queue_state, 'HOLD');
+  assert.equal(derivedQueue[1].queue_state, 'G_FAIL');
+
+  // Virtax / Firecracker com VERIFIED e jailer_enforced=false deve falhar fechado (INVALID)
+  const unsafeVf = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      virtax_firecracker: {
+        ...validSnap.containment.virtax_firecracker,
+        jailer_enforced: false,
+        tau: 'VERIFIED',
+      },
+    },
+  });
+  const unsafeVfEval = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(unsafeVf),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(unsafeVfEval.status, 'INVALID');
+  assert.match(unsafeVfEval.reason_pt_br, /jailer_enforced=true/);
 
   const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
   assert.equal(missing.status, 'MISSING');
@@ -7298,7 +7368,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     budgetRemainingUnits: 750,
     consentScopeLgpd: 'lgpd:operacional:auditado',
     piiDetected: false,
-    gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+    gatesPassed: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'],
     safetyVetoActive: false,
     freezeGateStatus: 'NOT_AUTHORIZED',
   });
@@ -7419,6 +7489,10 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'Limpar filtros',
     'REJECTED_INDETERMINATE',
     'SAFETY_VETO',
+    'G0-G5',
+    'usf-agi-gfail-hold-table',
+    'usf-agi-virtax-summary-table',
+    'Virtax / Firecracker',
     'INV-ARKHE-',
     'ModelRegistry',
     'ReceiptAnchor',
