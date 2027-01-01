@@ -871,12 +871,21 @@ MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 MEMO_PREFIX = "ARKHE:v1:"
 
 
-def compute_anchor_commitment(content_hash, mmr_root):
-    return hashlib.sha256(
-        COMMITMENT_DOMAIN
-        + parse_strict_hex_bytes(content_hash, expected_bytes=32)
-        + parse_strict_hex_bytes(mmr_root, expected_bytes=32)
-    ).digest()
+def compute_anchor_commitment(content_hash: str, mmr_root: str) -> bytes:
+    """Calcula o commitment SHA-256 de ancoragem (`ARKHE:v1`) exigindo `content_hash` e `mmr_root` em hex64 canônico (fail-closed com `ValueError`)."""
+    try:
+        content_bytes = parse_strict_hex_bytes(content_hash, expected_bytes=32)
+    except ValueError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: content_hash deve ser hex64 minúsculo canônico de 64 caracteres"
+        ) from exc
+    try:
+        mmr_root_bytes = parse_strict_hex_bytes(mmr_root, expected_bytes=32)
+    except ValueError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: mmr_root deve ser hex64 minúsculo canônico de 64 caracteres"
+        ) from exc
+    return hashlib.sha256(COMMITMENT_DOMAIN + content_bytes + mmr_root_bytes).digest()
 
 
 def expected_memo(content_hash, mmr_root):

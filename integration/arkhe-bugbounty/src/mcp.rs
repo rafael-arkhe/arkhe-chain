@@ -360,6 +360,12 @@ impl AuthenticatedMcp {
                             arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
                                 error("MCP SSE JSON contains duplicate keys")
                             }
+                            arkhe_verify_core::StrictJsonParseError::MaxDepthExceeded { .. } => {
+                                error("MCP SSE JSON exceeds maximum depth")
+                            }
+                            arkhe_verify_core::StrictJsonParseError::TrailingData(_) => {
+                                error("MCP SSE JSON contains trailing data")
+                            }
                             arkhe_verify_core::StrictJsonParseError::Syntax(_) => {
                                 error("invalid MCP SSE JSON")
                             }
@@ -384,6 +390,12 @@ impl AuthenticatedMcp {
         arkhe_verify_core::parse_json_value_no_duplicate_keys(&body).map_err(|e| match e {
             arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
                 error("MCP JSON contains duplicate keys")
+            }
+            arkhe_verify_core::StrictJsonParseError::MaxDepthExceeded { .. } => {
+                error("MCP JSON exceeds maximum depth")
+            }
+            arkhe_verify_core::StrictJsonParseError::TrailingData(_) => {
+                error("MCP JSON contains trailing data")
             }
             arkhe_verify_core::StrictJsonParseError::Syntax(_) => error("invalid MCP JSON"),
         })

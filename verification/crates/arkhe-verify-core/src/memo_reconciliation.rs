@@ -68,6 +68,8 @@ pub struct MemoObservation {
 fn result(raw: &[u8]) -> Result<Value, &'static str> {
     let v = crate::parse_json_value_no_duplicate_keys(raw).map_err(|e| match e {
         crate::StrictJsonParseError::DuplicateKey(_) => "duplicate key in RPC JSON",
+        crate::StrictJsonParseError::MaxDepthExceeded { .. } => "RPC JSON exceeds maximum depth",
+        crate::StrictJsonParseError::TrailingData(_) => "trailing data in RPC JSON",
         crate::StrictJsonParseError::Syntax(_) => "invalid RPC JSON",
     })?;
     if v["jsonrpc"] != "2.0"
