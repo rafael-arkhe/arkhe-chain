@@ -2232,12 +2232,110 @@ export const USF_API_ERROR_CODES = Object.freeze({
   FORBIDDEN: 'USF_FORBIDDEN',
   RATE_LIMITED: 'USF_RATE_LIMITED',
   SNAPSHOT_UNAVAILABLE: 'USF_SNAPSHOT_UNAVAILABLE',
+  TARGET_AUTH_REJECTED: 'TARGET_AUTH_REJECTED',
 } as const);
 
 export type UsfApiErrorCode =
   (typeof USF_API_ERROR_CODES)[keyof typeof USF_API_ERROR_CODES];
 
-export type UsfApiErrorStatus = 403 | 429 | 503;
+export type UsfApiErrorStatus = 403 | 422 | 429 | 503;
+
+/**
+ * Contrato de interface fail-closed (`ADV-SA-02` / `FC-10`) para submissões
+ * em `POST /api/usf`: a UI web nunca atua como fonte de verdade de `τ`.
+ */
+export const USF_SUBMISSION_SCHEMA_VERSION = 'usf.execution-submission.v1' as const;
+export const USF_TAU_ATTESTATION_VERSION = 'usf.backend-tau.v1' as const;
+export const USF_TAU_ATTESTATION_ALGORITHM = 'HMAC-SHA256' as const;
+export const USF_TAU_TARGET_AUTH_REJECTED_CODE = 'TARGET_AUTH_REJECTED' as const;
+export const USF_TAU_DEFAULT_TTL_SECONDS = 300 as const;
+export const USF_TAU_MAX_TTL_SECONDS = 900 as const;
+export const USF_AUDIT_SUBMISSION_REJECTED_ACTION = 'usf_submission_rejected' as const;
+export const USF_AUDIT_SUBMISSION_ACCEPTED_ACTION = 'usf_submission_accepted' as const;
+
+export type UsfSubmissionTauVerdict = 'VERIFIED' | 'INVALID';
+
+export type UsfSubmissionRejectionReason =
+  | 'non_owner'
+  | 'invalid_submission_payload'
+  | 'missing_backend_tau_signature'
+  | 'malformed_backend_tau_signature'
+  | 'signing_key_unavailable'
+  | 'expired_backend_tau_signature'
+  | 'future_backend_tau_signature'
+  | 'actor_mismatch'
+  | 'payload_mismatch'
+  | 'invalid_backend_tau_signature'
+  | 'replayed_backend_tau_nonce';
+
+/**
+ * Atestado criptográfico de `τ` emitido exclusivamente pelo backend de `/api/usf`
+ * (HMAC-SHA256 verificado em tempo constante no servidor).
+ */
+export type UsfBackendTauAttestation = {
+  readonly version: typeof USF_TAU_ATTESTATION_VERSION;
+  readonly algorithm: typeof USF_TAU_ATTESTATION_ALGORITHM;
+  readonly tau: 'VERIFIED';
+  readonly actorId: string;
+  readonly labId: string;
+  readonly isolationProfile: string;
+  readonly projectScope: string;
+  readonly issuedAtUtc: string;
+  readonly expiresAtUtc: string;
+  readonly nonce: string;
+  readonly signature: string;
+};
+
+/**
+ * Payload de submissão enviado a `POST /api/usf`.
+ * O campo opcional `tau` vindo do cliente web nunca possui autoridade de segurança
+ * e é ignorado pelo servidor na ausência de `tauAttestation` criptograficamente válida.
+ */
+export type UsfSubmissionRequest = {
+  readonly labId: string;
+  readonly isolationProfile: string;
+  readonly projectScope: string;
+  readonly tau?: string;
+  readonly tauAttestation?: UsfBackendTauAttestation | null;
+};
+
+export type UsfSubmissionAcceptedResponse = {
+  readonly schema_version: typeof USF_SUBMISSION_SCHEMA_VERSION;
+  readonly status: 'QUEUED_FOR_POLICY_ENGINE';
+  readonly tau: 'VERIFIED';
+  readonly dispatched: true;
+  readonly dispatchCountDelta: 1;
+  readonly dispatchId: string;
+  readonly labId: string;
+  readonly isolationProfile: string;
+  readonly projectScope: string;
+  readonly actorId: string;
+  readonly attestedAtUtc: string;
+  readonly receivedAtUtc: string;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+};
+
+export type UsfSubmissionRejectedResponse = {
+  readonly schema_version: typeof USF_SUBMISSION_SCHEMA_VERSION;
+  readonly error: string;
+  readonly code: typeof USF_TAU_TARGET_AUTH_REJECTED_CODE;
+  readonly status: 403 | 422;
+  readonly tau: 'INVALID';
+  readonly dispatched: false;
+  readonly dispatchCountDelta: 0;
+  readonly reason: UsfSubmissionRejectionReason;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+};
+
+export type UsfSubmissionResponse =
+  | UsfSubmissionAcceptedResponse
+  | UsfSubmissionRejectedResponse;
 
 /**
  * Contrato tipado de resposta de erro fail-closed de `GET /api/usf/snapshot`
