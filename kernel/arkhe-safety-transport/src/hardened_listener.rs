@@ -191,6 +191,15 @@ impl HardenedUnixConnection {
         let (reader, writer) = self.stream.into_split();
         (reader, writer, self.guard)
     }
+
+    /// Converte o stream Tokio em [`std::os::unix::net::UnixStream`] preservando o
+    /// [`HardenedConnectionGuard`] (permit do semáforo, `SO_PEERCRED` e timeouts).
+    pub fn into_std(
+        self,
+    ) -> std::io::Result<(std::os::unix::net::UnixStream, HardenedConnectionGuard)> {
+        let stream = self.stream.into_std()?;
+        Ok((stream, self.guard))
+    }
 }
 
 /// Listener Unix Domain Socket endurecido com permissões `0o600`, validação `SO_PEERCRED`,
