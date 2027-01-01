@@ -20,11 +20,10 @@ pub use agi_protocol::{
     CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard, HybridLogicalClock,
     IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
     IdentityLifecycleState, ImmutableCoreContractRefs, OutboxStatus, ProtocolIdentityClaim,
-    ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation,
-    TransactionalOutboxRecord, VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID,
-    AOS_CAUSALITY_SCHEMA_VERSION, AOS_CORE_AUTH_CONTRACT_ID, AOS_CORE_EFFECT_CONTRACT_ID,
-    AOS_CORE_RECOVERY_CONTRACT_ID, AOS_IDENTITY_BINDING_CONTRACT_ID,
-    AOS_IDENTITY_BINDING_SCHEMA_VERSION, AOS_INTENT_CONTRACT_ID,
+    ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation, TransactionalOutboxRecord,
+    VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID, AOS_CAUSALITY_SCHEMA_VERSION,
+    AOS_CORE_AUTH_CONTRACT_ID, AOS_CORE_EFFECT_CONTRACT_ID, AOS_CORE_RECOVERY_CONTRACT_ID,
+    AOS_IDENTITY_BINDING_CONTRACT_ID, AOS_IDENTITY_BINDING_SCHEMA_VERSION, AOS_INTENT_CONTRACT_ID,
     AOS_INTENT_K_IDEM_DOMAIN_SEPARATOR, AOS_INTENT_SCHEMA_VERSION, USF_FREEZE_GATE_CODE,
 };
 
@@ -873,6 +872,24 @@ impl std::fmt::Display for TauEpistemicLabel {
     }
 }
 
+impl std::str::FromStr for TauEpistemicLabel {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            "REPORTADO" => Ok(Self::Reportado),
+            "DERIVADO" => Ok(Self::Derivado),
+            "HIPÓTESE" => Ok(Self::Hipotese),
+            "INCONCLUSIVO" => Ok(Self::Inconclusivo),
+            "NÃO ENCONTRADO" => Ok(Self::NaoEncontrado),
+            other => Err(format!(
+                "rótulo epistêmico τ inválido ou auto-autorizante `{other}` (esperado um de: {})",
+                Self::ALLOWED_SUBMISSION_LABELS.join(", ")
+            )),
+        }
+    }
+}
+
 /// Valida em modo fail-closed o identificador lexical P9 (`adapter_manifest_id`).
 ///
 /// Aceita apenas identificadores ASCII canônicos de 1 a 128 bytes compostos por
@@ -917,18 +934,13 @@ pub struct ProposedWork {
 }
 
 impl ProposedWork {
-    /// Constrói um `ProposedWork` canônico a partir de prompt, capacidade e ator.
-    ///
-    /// Gera digests determinísticos BLAKE3 para `target`, `parameters_digest` e
-    /// `request_identity`, e inclui telemetria inicial para avaliação cognitiva.
-    #[must_use]
-    pub fn from_prompt(
+    fn build_prompt_intent_and_worker(
         requested_by: impl Into<String>,
         prompt: &str,
         capability: &str,
         trust_anchor: Option<&str>,
         claimed_created_at: i64,
-    ) -> Self {
+    ) -> (WorkIntent, WorkerExecutionRecord) {
         let actor = requested_by.into();
         let intent_type = map_capability_to_intent_type(capability);
         let target_input = format!(
@@ -966,6 +978,28 @@ impl ProposedWork {
             execution_id: format!("client:{}", output_digest.to_hex()),
             formal_invariant_proof: None,
         };
+        (intent, worker_record)
+    }
+
+    /// Constrói um `ProposedWork` canônico a partir de prompt, capacidade e ator.
+    ///
+    /// Gera digests determinísticos BLAKE3 para `target`, `parameters_digest` e
+    /// `request_identity`.
+    #[must_use]
+    pub fn from_prompt(
+        requested_by: impl Into<String>,
+        prompt: &str,
+        capability: &str,
+        trust_anchor: Option<&str>,
+        claimed_created_at: i64,
+    ) -> Self {
+        let (intent, worker_record) = Self::build_prompt_intent_and_worker(
+            requested_by,
+            prompt,
+            capability,
+            trust_anchor,
+            claimed_created_at,
+        );
         Self {
             intent,
             worker_record: Some(worker_record),
@@ -982,12 +1016,53 @@ impl ProposedWork {
         }
     }
 
+    /// Constrói um `ProposedWork` protegido canônico em modo fail-closed.
+    ///
+    /// Exige explicitamente `tau_epistemic_label`, `adapter_manifest_id` válido sob P9,
+    /// `AgiProtocolDispatchEnvelope` verificado (`P9 -> P8 -> P7-HLC -> P6`) e
+    /// `Option<TelemetryInput>` explícito (sem injeção de `TelemetryInput::default()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_from_protected_prompt(
+        requested_by: impl Into<String>,
+        prompt: &str,
+        capability: &str,
+        trust_anchor: Option<&str>,
+        claimed_created_at: i64,
+        tau_epistemic_label: TauEpistemicLabel,
+        adapter_manifest_id: impl Into<String>,
+        agi_protocol_envelope: AgiProtocolDispatchEnvelope,
+        telemetry: Option<TelemetryInput>,
+    ) -> Result<Self, RuntimeClientError> {
+        let manifest_id = adapter_manifest_id.into();
+        validate_adapter_manifest_id(&manifest_id)?;
+        StatefulAgiProtocolVerifier::new().verify_chain(
+            &agi_protocol_envelope,
+            agi_protocol_envelope.observed_physical_ms,
+        )?;
+
+        let (intent, worker_record) = Self::build_prompt_intent_and_worker(
+            requested_by,
+            prompt,
+            capability,
+            trust_anchor,
+            claimed_created_at,
+        );
+        Ok(Self {
+            intent,
+            worker_record: Some(worker_record),
+            telemetry,
+            telemetry_attestation: None,
+            review_decision: None,
+            human_review: None,
+            tau_epistemic_label: Some(tau_epistemic_label),
+            adapter_manifest_id: Some(manifest_id),
+            agi_protocol_envelope: Some(agi_protocol_envelope),
+        })
+    }
+
     /// Anexa um `AgiProtocolDispatchEnvelope` canônico (`P9 -> P8 -> P7-HLC -> P6`) à submissão `POST /v1/work`.
     #[must_use]
-    pub fn with_agi_protocol_envelope(
-        mut self,
-        envelope: AgiProtocolDispatchEnvelope,
-    ) -> Self {
+    pub fn with_agi_protocol_envelope(mut self, envelope: AgiProtocolDispatchEnvelope) -> Self {
         self.agi_protocol_envelope = Some(envelope);
         self
     }
@@ -1440,6 +1515,8 @@ pub enum RuntimeClientError {
     InvalidObjectKind(String),
     #[error("adapter_manifest_id inválido: {0}")]
     InvalidAdapterManifestId(String),
+    #[error("envelope do protocolo AGI inválido: {0}")]
+    InvalidAgiProtocolEnvelope(#[from] AgiProtocolError),
     #[error("erro de configuração de credencial do arkhe-runtime: {0}")]
     CredentialError(String),
     #[error("autenticação rejeitada pelo arkhe-runtime: {0}")]
@@ -3695,5 +3772,88 @@ mod tests {
                 "adapter_manifest_id inválido `{invalid_id}` deve ser rejeitado"
             );
         }
+    }
+
+    #[test]
+    fn try_from_protected_prompt_requires_valid_manifest_and_envelope_without_synthetic_telemetry()
+    {
+        let envelope = build_scoped_dispatch_envelope(
+            "arkhe-capability-broker",
+            "auth-dec-protected-001",
+            "payment-gateway",
+            "payment",
+            "tenant-prod",
+            1_735_689_600_000,
+            1,
+            1,
+        );
+
+        let work = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "AOS.UCF.ADAPTER:ARKHE-BROKER-01",
+            envelope.clone(),
+            None,
+        )
+        .expect("proposta protegida canônica deve ser construída");
+
+        assert_eq!(work.tau_epistemic_label, Some(TauEpistemicLabel::Derivado));
+        assert_eq!(
+            work.adapter_manifest_id.as_deref(),
+            Some("AOS.UCF.ADAPTER:ARKHE-BROKER-01")
+        );
+        assert!(work.agi_protocol_envelope.is_some());
+        assert!(
+            work.telemetry.is_none(),
+            "try_from_protected_prompt não pode injetar TelemetryInput::default()"
+        );
+
+        // adapter_manifest_id inválido deve falhar fechado.
+        let bad_manifest = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "../invalid",
+            envelope.clone(),
+            None,
+        );
+        assert!(matches!(
+            bad_manifest,
+            Err(RuntimeClientError::InvalidAdapterManifestId(_))
+        ));
+
+        // AgiProtocolDispatchEnvelope fora de VERIFIED_IN_SCOPE deve falhar fechado.
+        let mut unverified_envelope = envelope;
+        unverified_envelope.identity_binding.binding_lifecycle_state =
+            IdentityLifecycleState::Authenticated;
+        let bad_envelope = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "AOS.UCF.ADAPTER:ARKHE-BROKER-01",
+            unverified_envelope,
+            None,
+        );
+        assert!(matches!(
+            bad_envelope,
+            Err(RuntimeClientError::InvalidAgiProtocolEnvelope(_))
+        ));
+
+        // TauEpistemicLabel::from_str aceita rótulos canônicos e rejeita auto-autorizantes.
+        assert_eq!(
+            "HIPÓTESE".parse::<TauEpistemicLabel>().unwrap(),
+            TauEpistemicLabel::Hipotese
+        );
+        assert!("CONFIRMADO".parse::<TauEpistemicLabel>().is_err());
     }
 }
