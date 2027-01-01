@@ -135,6 +135,8 @@ pub enum LedgerError {
     },
     #[error("FAIL_CLOSED: violação de faixa de inteiro no campo {field} (valor={value})")]
     IntegerRangeViolation { field: &'static str, value: String },
+    #[error("FAIL_CLOSED: modo snapshot somente-leitura bloqueou mutação em {0}")]
+    ReadOnlySnapshotViolation(&'static str),
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -153,6 +155,13 @@ impl AttestationLedger {
     pub fn open_in_memory() -> Result<Self, LedgerError> {
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn)
+    }
+
+    /// Abre um snapshot estritamente somente-leitura de um banco SQLite existente em `path`
+    /// (`OpenFlags::SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), bloqueando qualquer
+    /// operação de mutação em modo fail-closed (`DB-ASI-I04`, `DB-ASI-I09` / `TM-DB-09`).
+    pub fn open_read_only_snapshot(_path: &Path) -> Result<Self, LedgerError> {
+        unimplemented!("open_read_only_snapshot ainda não implementado (Commit 1 interface)")
     }
 
     fn init_connection(conn: Connection) -> Result<Self, LedgerError> {
