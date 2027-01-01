@@ -249,6 +249,9 @@ jobs:
       - name: Run PdM Industry 4.0 epistemic contract consumer suite (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_pdm_epistemic_contract.py
 
+      - name: Run Axis 4 metric comparability contract consumer suite (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_metric_comparability_contract.py
+
       - name: Run EMW Fronts 1-7 fail-closed VVUQ and multiscale auditor suites (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
 
