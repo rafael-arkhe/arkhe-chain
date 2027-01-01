@@ -19,22 +19,9 @@ def _load_schema() -> dict:
 
 
 def _canonical_provenance_sha256(envelope: dict) -> str:
-    metadata = {
-        "authority_eligible": envelope["authority_eligible"],
-        "backend_name": envelope["backend_name"],
-        "calibration_timestamp": envelope["calibration_timestamp"],
-        "circuit_hash": envelope["circuit_hash"],
-        "circuit_ir_format": envelope["circuit_ir_format"],
-        "execution_regime": envelope["execution_regime"],
-        "noise_model_applied": envelope["noise_model_applied"],
-        "provider": envelope["provider"],
-        "schema_version": envelope["schema_version"],
-        "sdk_version": envelope["sdk_version"],
-        "seed": envelope["seed"],
-        "shots": envelope["shots"],
-    }
-    raw = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    from arkhe_rf.quantum_envelope import compute_provenance_payload_sha256
+
+    return compute_provenance_payload_sha256(envelope)
 
 
 def _valid_envelope(
@@ -46,7 +33,7 @@ def _valid_envelope(
 ) -> dict:
     circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[1] q; h q[0];").hexdigest()
     env = {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "execution_regime": execution_regime,
         "provider": provider,
         "backend_name": "statevector_sampler",
@@ -470,7 +457,6 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
         QuantumEnvelopeError,
         build_quantum_execution_envelope,
         compute_circuit_ir_hash,
-        compute_observational_payload_sha256,
         validate_historical_quantum_envelope,
     )
 
@@ -497,20 +483,14 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
 
     tampered = copy.deepcopy(env)
     tampered["payload"]["circuit_source"] = circuit_src + "x q[0];\n"
-    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
-        validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
-
-    tampered["provenance_signature"]["observational_payload_sha256"] = compute_observational_payload_sha256(
-        tampered["payload"]
-    )
     with pytest.raises(QuantumEnvelopeError, match="divergência entre circuit_hash"):
         validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
 
     missing_flag = copy.deepcopy(env)
     missing_flag["payload"]["historical_archive"] = False
-    missing_flag["provenance_signature"]["observational_payload_sha256"] = (
-        compute_observational_payload_sha256(missing_flag["payload"])
-    )
+    resigned_digest = _canonical_provenance_sha256(missing_flag)
+    missing_flag["provenance_signature"]["payload_sha256"] = resigned_digest
+    missing_flag["provenance_signature"]["signature_hex"] = resigned_digest
     with pytest.raises(QuantumEnvelopeError, match="historical_archive"):
         validate_historical_quantum_envelope(json.dumps(missing_flag), schema_path=SCHEMA_PATH)
 
@@ -535,28 +515,13 @@ def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
 
     schema_validator = jsonschema.Draft202012Validator(_load_schema())
     validated_by_name: dict[str, dict] = {}
-    from arkhe_rf.quantum_envelope import (
-        QuantumEnvelopeError,
-        compute_observational_payload_sha256,
-    )
-
     for path in envelope_files:
         raw_text = path.read_text(encoding="utf-8")
         env = validate_historical_quantum_envelope(raw_text, schema_path=SCHEMA_PATH)
         schema_validator.validate(env)
         assert env["authority_eligible"] is False
         assert env["provenance_signature"]["payload_sha256"] == _canonical_provenance_sha256(env)
-        assert env["provenance_signature"]["observational_payload_sha256"] == (
-            compute_observational_payload_sha256(env["payload"])
-        )
         validated_by_name[path.name] = env
-
-    # Mutação observacional em circuit_513_encoding.envelope.json deve falhar fechado.
-    mutated_513 = copy.deepcopy(validated_by_name["circuit_513_encoding.envelope.json"])
-    mutated_513["payload"]["fidelity"] = 0.999999
-    mutated_513["payload"]["fake_claim"] = "unverified"
-    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
-        validate_historical_quantum_envelope(json.dumps(mutated_513), schema_path=SCHEMA_PATH)
 
     noisy_archive = validated_by_name["grover_6_011001_nisq_noisy_archive.envelope.json"]
     assert noisy_archive["execution_regime"] == "local_aer_noisy"
@@ -568,87 +533,77 @@ def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
     assert sum(noisy_archive["payload"]["counts"].values()) == 128
 
 
-def test_observational_payload_sha256_rejects_payload_mutation_and_enforces_strict_mode() -> None:
+def test_payload_tampering_breaks_provenance_sha256() -> None:
+    """Teste consumidor fail-closed: mutação de payload sem re-assinar é rejeitada em v1.1.0."""
     from arkhe_rf.quantum_envelope import (
         QuantumEnvelopeError,
-        build_quantum_execution_envelope,
-        compute_observational_payload_sha256,
+        compute_provenance_payload_sha256,
         parse_quantum_envelope_json,
         validate_quantum_execution_envelope,
     )
 
-    circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[1] q; h q[0];").hexdigest()
-    env = build_quantum_execution_envelope(
-        execution_regime="local_aer_ideal",
-        provider="qiskit_statevector_sampler",
-        backend_name="statevector_sampler",
-        sdk_version="qiskit==2.0.0",
-        circuit_ir_format="openqasm3",
-        circuit_hash=circuit_hash,
-        seed=42,
-        shots=256,
-        payload={"fidelity": 0.95, "note": "codificação canônica"},
+    env = _valid_envelope()
+    validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+    tampered_fidelity = copy.deepcopy(env)
+    tampered_fidelity["payload"]["fidelity"] = 0.999999
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        validate_quantum_execution_envelope(tampered_fidelity, schema_path=SCHEMA_PATH)
+
+    injected_claim = copy.deepcopy(env)
+    injected_claim["payload"]["fake_claim"] = "forged_qpu_advantage"
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256 divergente"):
+        parse_quantum_envelope_json(json.dumps(injected_claim), schema_path=SCHEMA_PATH)
+
+    # Rejeição fail-closed de NaN/Inf na canonicalização de payload.
+    nan_env = copy.deepcopy(env)
+    nan_env["payload"]["bad_metric"] = float("nan")
+    with pytest.raises(QuantumEnvelopeError, match="não finito"):
+        compute_provenance_payload_sha256(nan_env)
+
+    # Rejeição fail-closed de schema_version 1.0.0 legado.
+    legacy_env = copy.deepcopy(env)
+    legacy_env["schema_version"] = "1.0.0"
+    with pytest.raises(QuantumEnvelopeError, match="schema_version não suportada"):
+        validate_quantum_execution_envelope(legacy_env, schema_path=SCHEMA_PATH)
+
+
+def test_schema_and_python_reject_plasma_noise_in_ideal_and_empty_historical_source() -> None:
+    """Garante paridade entre JSON Schema v1.1.0 e Python para plasma_noise, density_perturb e histórico."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
     )
-    assert env["provenance_signature"]["observational_payload_sha256"] == (
-        compute_observational_payload_sha256(env["payload"])
-    )
 
-    mutated = copy.deepcopy(env)
-    mutated["payload"]["fidelity"] = 0.999999
-    mutated["payload"]["fake_claim"] = True
-    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
-        validate_quantum_execution_envelope(mutated)
-    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
-        parse_quantum_envelope_json(json.dumps(mutated))
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
 
-    # Envelope legado v1.0.0 sem observational_payload_sha256: retrocompatível por padrão,
-    # rejeitado em modo estrito.
-    legacy = _valid_envelope()
-    validate_quantum_execution_envelope(legacy)
-    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 ausente"):
-        validate_quantum_execution_envelope(legacy, require_observational_payload_sha256=True)
-
-
-def test_schema_enforces_plasma_noise_density_perturb_and_historical_archive_fail_closed() -> None:
-    validator = jsonschema.Draft202012Validator(_load_schema())
-
-    ideal_plasma = _valid_envelope()
-    ideal_plasma["payload"]["plasma_noise"] = True
+    plasma_ideal = _valid_envelope(execution_regime="local_aer_ideal")
+    plasma_ideal["payload"]["plasma_noise"] = True
+    digest = _canonical_provenance_sha256(plasma_ideal)
+    plasma_ideal["provenance_signature"]["payload_sha256"] = digest
+    plasma_ideal["provenance_signature"]["signature_hex"] = digest
     with pytest.raises(jsonschema.ValidationError):
-        validator.validate(ideal_plasma)
+        schema_validator.validate(plasma_ideal)
+    with pytest.raises(QuantumEnvelopeError, match="local_aer_noisy"):
+        validate_quantum_execution_envelope(plasma_ideal, schema_path=SCHEMA_PATH)
 
-    ideal_dp = _valid_envelope()
-    ideal_dp["payload"]["density_perturb"] = 0.25
+    density_ideal = _valid_envelope(execution_regime="local_aer_ideal")
+    density_ideal["payload"]["density_perturb"] = 0.25
+    digest = _canonical_provenance_sha256(density_ideal)
+    density_ideal["provenance_signature"]["payload_sha256"] = digest
+    density_ideal["provenance_signature"]["signature_hex"] = digest
     with pytest.raises(jsonschema.ValidationError):
-        validator.validate(ideal_dp)
+        schema_validator.validate(density_ideal)
+    with pytest.raises(QuantumEnvelopeError, match="local_aer_noisy"):
+        validate_quantum_execution_envelope(density_ideal, schema_path=SCHEMA_PATH)
 
-    noisy_neg_dp = _valid_envelope(
-        execution_regime="local_aer_noisy",
-        provider="qiskit_aer_simulator",
-        noise_model_applied=True,
-        calibration_timestamp="2026-12-30T00:00:00Z",
-    )
-    noisy_neg_dp["payload"]["density_perturb"] = -0.1
+    empty_hist = _valid_envelope(execution_regime="local_aer_ideal")
+    empty_hist["payload"]["historical_archive"] = True
+    empty_hist["payload"]["circuit_source"] = "   "
+    digest = _canonical_provenance_sha256(empty_hist)
+    empty_hist["provenance_signature"]["payload_sha256"] = digest
+    empty_hist["provenance_signature"]["signature_hex"] = digest
     with pytest.raises(jsonschema.ValidationError):
-        validator.validate(noisy_neg_dp)
-
-    noisy_valid_plasma = _valid_envelope(
-        execution_regime="local_aer_noisy",
-        provider="qiskit_aer_simulator",
-        noise_model_applied=True,
-        calibration_timestamp="2026-12-30T00:00:00Z",
-    )
-    noisy_valid_plasma["payload"]["plasma_noise"] = True
-    noisy_valid_plasma["payload"]["density_perturb"] = 0.25
-    validator.validate(noisy_valid_plasma)
-
-    hist_missing_src = _valid_envelope()
-    hist_missing_src["payload"]["historical_archive"] = True
-    with pytest.raises(jsonschema.ValidationError):
-        validator.validate(hist_missing_src)
-
-    hist_blank_src = _valid_envelope()
-    hist_blank_src["payload"]["historical_archive"] = True
-    hist_blank_src["payload"]["circuit_source"] = "   \n  "
-    with pytest.raises(jsonschema.ValidationError):
-        validator.validate(hist_blank_src)
+        schema_validator.validate(empty_hist)
+    with pytest.raises(QuantumEnvelopeError, match="circuit_source"):
+        validate_quantum_execution_envelope(empty_hist, schema_path=SCHEMA_PATH)

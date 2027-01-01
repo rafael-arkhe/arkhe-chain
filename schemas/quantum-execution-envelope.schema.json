@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/quantum-execution-envelope.schema.json",
-  "title": "Arkhe Quantum Execution Envelope v1",
-  "description": "Contrato JSON Schema versionado e fail-closed para envelopes de execução quântica, governando provedores (local_aer_ideal, local_aer_noisy, ibm_quantum_qpu, azure_quantum_qpu), proveniência de circuito (OpenQASM 3 / QIR hash, seed, shots, calibration_timestamp, sdk_version) e barreira de autoridade (authority_eligible: false).",
+  "title": "Arkhe Quantum Execution Envelope v1.1",
+  "description": "Contrato JSON Schema versionado (1.1.0) e fail-closed para envelopes de execução quântica, governando provedores (local_aer_ideal, local_aer_noisy, ibm_quantum_qpu, azure_quantum_qpu), proveniência de circuito (OpenQASM 3 / QIR hash, seed, shots, calibration_timestamp, sdk_version), vínculo criptográfico canônico de payload (payload_canonical_sha256) e barreira de autoridade (authority_eligible: false).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,8 +24,8 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.0.0",
-      "description": "Versão canônica do contrato do envelope de execução quântica."
+      "const": "1.1.0",
+      "description": "Versão canônica do contrato do envelope de execução quântica (v1.1.0 com vínculo criptográfico de payload)."
     },
     "execution_regime": {
       "type": "string",
@@ -126,12 +126,7 @@
         "payload_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
-          "description": "SHA-256 canônico dos metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible)."
-        },
-        "observational_payload_sha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "SHA-256 canônico (JSON com chaves ordenadas, sem espaços e UTF-8 sem escape ASCII) do objeto `payload` observacional. Obrigatório para novos emissores a partir de 2027-01-01 (janela de transição legada até 2027-06-30; verificado fail-closed sempre que presente e exigido por padrão em `arkhe-verify-cli`)."
+          "description": "SHA-256 canônico da pré-imagem de proveniência contendo os 12 metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible) e payload_canonical_sha256 (SHA-256 da canonicalização JSON determinística de payload com chaves ordenadas, UTF-8 sem escapes ASCII, números normalizados RFC 8785/JCS e rejeição de NaN/Inf)."
         },
         "signature_hex": {
           "type": "string",
@@ -151,28 +146,28 @@
           "description": "Timestamp RFC 3339 da geração da assinatura de proveniência."
         }
       },
-      "description": "Assinatura de proveniência vinculada aos metadados do circuito e, opcionalmente na transição v1.0.0 (obrigatório para novos emissores a partir de 2027-01-01), ao digest criptográfico do payload observacional."
+      "description": "Assinatura de proveniência vinculada aos metadados do circuito."
     },
     "payload": {
       "type": "object",
-      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos).",
+      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos), vinculados criptograficamente a provenance_signature.payload_sha256 via payload_canonical_sha256.",
       "properties": {
         "plasma_noise": {
           "type": "boolean",
-          "description": "Indica perturbação de ruído de plasma ativa; quando true, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
+          "description": "Indica perturbação de ruído de plasma; quando true, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
         },
         "density_perturb": {
           "type": "number",
           "minimum": 0,
-          "description": "Amplitude não negativa de perturbação de densidade de plasma; valores > 0 exigem execution_regime='local_aer_noisy' e noise_model_applied=true."
+          "description": "Magnitude da perturbação de densidade (>= 0); quando > 0, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
         },
         "historical_archive": {
           "type": "boolean",
-          "description": "Marca envelope arquivado historicamente; quando true, exige payload.circuit_source não vazio cujo SHA-256 coincida com circuit_hash."
+          "description": "Marca artefatos históricos arquivados; quando true, exige payload.circuit_source não vazio com SHA-256 igual a circuit_hash."
         },
         "circuit_source": {
           "type": "string",
-          "description": "Código-fonte OpenQASM / QIR associado ao circuito (obrigatório e não vazio quando historical_archive=true)."
+          "description": "Representação textual OpenQASM/QIR do circuito arquivado."
         }
       }
     }

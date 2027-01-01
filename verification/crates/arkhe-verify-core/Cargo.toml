@@ -24,7 +24,7 @@ p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha
 postcard = { workspace = true, optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 sha2 = { workspace = true, optional = true }
 sha3 = { version = "=0.10.8", optional = true }
 spki = { version = "0.7.3", optional = true }

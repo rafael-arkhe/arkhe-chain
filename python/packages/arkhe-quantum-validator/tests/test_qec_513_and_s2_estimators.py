@@ -82,7 +82,7 @@ def _assert_valid_envelope(envelope: dict[str, Any]) -> None:
     schema_validator = _load_schema_validator()
     schema_validator.validate(envelope)
     validate_quantum_execution_envelope(envelope)
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["authority_eligible"] is False
 
 

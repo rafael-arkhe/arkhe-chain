@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-QUANTUM_ENVELOPE_SCHEMA_VERSION = "1.0.0"
+QUANTUM_ENVELOPE_SCHEMA_VERSION = "1.1.0"
 
 VALID_EXECUTION_REGIMES = frozenset(
     {
@@ -99,10 +99,7 @@ _REQUIRED_SIG_KEYS = frozenset(
     }
 )
 
-_OPTIONAL_SIG_KEYS = frozenset({"observational_payload_sha256"})
-_ALLOWED_SIG_KEYS = _REQUIRED_SIG_KEYS | _OPTIONAL_SIG_KEYS
-
-SCHEMA_PATH = Path(__file__).resolve().parents[4] / "schemas" / "quantum-execution-envelope.schema.json"
+SCHEMA_PATH = Path(__file__).resolve().parents[5] / "schemas" / "quantum-execution-envelope.schema.json"
 
 
 class QuantumEnvelopeError(ValueError):
@@ -166,8 +163,90 @@ def compute_circuit_ir_hash(ir_source: str) -> str:
     return hashlib.sha256(ir_source.encode("utf-8")).hexdigest()
 
 
+def _format_jcs_float(value: float) -> str:
+    """Formata float IEEE-754 segundo RFC 8785 (JCS / ECMAScript) com paridade Python↔Rust."""
+    if not math.isfinite(value):
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: valor numérico não finito rejeitado na canonicalização JSON: {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    if value.is_integer() and abs(value) < 9_007_199_254_740_992.0:
+        return str(int(value))
+
+    sign = "-" if value < 0.0 else ""
+    raw = repr(abs(value))
+    if "e" in raw or "E" in raw:
+        mantissa_str, exp_str = raw.lower().split("e", 1)
+        exp = int(exp_str)
+    else:
+        mantissa_str = raw
+        exp = 0
+
+    if "." in mantissa_str:
+        int_part, frac_part = mantissa_str.split(".", 1)
+        combined = int_part + frac_part
+        first_nonzero = 0
+        while first_nonzero < len(combined) and combined[first_nonzero] == "0":
+            first_nonzero += 1
+        digits = combined[first_nonzero:].rstrip("0")
+        exp += len(int_part) - first_nonzero - 1
+    else:
+        stripped = mantissa_str.lstrip("0")
+        digits = stripped.rstrip("0")
+        exp += len(stripped) - 1
+
+    k = len(digits)
+    n = exp + 1
+    if k <= n <= 21:
+        return f"{sign}{digits}{'0' * (n - k)}"
+    if 0 < n <= 21:
+        return f"{sign}{digits[:n]}.{digits[n:]}"
+    if -6 < n <= 0:
+        return f"{sign}0.{'0' * (-n)}{digits}"
+    exp_sign = "+" if exp >= 0 else "-"
+    if k == 1:
+        return f"{sign}{digits}e{exp_sign}{abs(exp)}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{exp_sign}{abs(exp)}"
+
+
+def _canonicalize_json_value(value: Any) -> str:
+    """Serializa valor JSON em forma canônica determinística (paridade byte-a-byte Python↔Rust)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _format_jcs_float(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonicalize_json_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for key in sorted(value.keys()):
+            if not isinstance(key, str):
+                raise QuantumEnvelopeError(
+                    f"FAIL_CLOSED: chave JSON não textual rejeitada na canonicalização: {key!r}"
+                )
+            parts.append(f"{json.dumps(key, ensure_ascii=False)}:{_canonicalize_json_value(value[key])}")
+        return "{" + ",".join(parts) + "}"
+    raise QuantumEnvelopeError(f"FAIL_CLOSED: tipo não serializável em JSON canônico: {type(value).__name__}")
+
+
+def compute_payload_canonical_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 canônico determinístico do objeto `payload` (paridade com Rust)."""
+    if not isinstance(payload, Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
+    canonical = _canonicalize_json_value(payload).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 canônico dos metadados de proveniência (paridade com Rust)."""
+    """Calcula SHA-256 canônico dos metadados de proveniência + hash canônico de `payload` (v1.1.0)."""
+    payload_canonical_sha256 = compute_payload_canonical_sha256(envelope["payload"])
     metadata = {
         "authority_eligible": envelope["authority_eligible"],
         "backend_name": envelope["backend_name"],
@@ -176,30 +255,14 @@ def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
         "circuit_ir_format": envelope["circuit_ir_format"],
         "execution_regime": envelope["execution_regime"],
         "noise_model_applied": envelope["noise_model_applied"],
+        "payload_canonical_sha256": payload_canonical_sha256,
         "provider": envelope["provider"],
         "schema_version": envelope["schema_version"],
         "sdk_version": envelope["sdk_version"],
         "seed": envelope["seed"],
         "shots": envelope["shots"],
     }
-    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
-def compute_observational_payload_sha256(payload: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 canônico do objeto `payload` observacional (paridade byte-a-byte com Rust)."""
-    if not isinstance(payload, Mapping):
-        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
-    try:
-        canonical = json.dumps(
-            dict(payload),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise QuantumEnvelopeError(f"FAIL_CLOSED: payload não serializável em JSON canônico: {exc}") from exc
+    canonical = _canonicalize_json_value(metadata).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -207,7 +270,6 @@ def validate_quantum_execution_envelope(
     envelope: Mapping[str, Any],
     *,
     schema_path: Path | None = None,
-    require_observational_payload_sha256: bool = False,
 ) -> dict[str, Any]:
     """Valida um envelope de execução quântica em modo estritamente fail-closed."""
     if not isinstance(envelope, Mapping):
@@ -288,9 +350,7 @@ def validate_quantum_execution_envelope(
     if not isinstance(sig, Mapping):
         raise QuantumEnvelopeError("FAIL_CLOSED: provenance_signature deve ser um objeto.")
     sig_keys = set(sig.keys())
-    missing_sig = _REQUIRED_SIG_KEYS - sig_keys
-    extra_sig = sig_keys - _ALLOWED_SIG_KEYS
-    if missing_sig or extra_sig:
+    if sig_keys != _REQUIRED_SIG_KEYS:
         raise QuantumEnvelopeError(
             f"FAIL_CLOSED: chaves inválidas em provenance_signature: {sorted(sig_keys)}"
         )
@@ -307,37 +367,10 @@ def validate_quantum_execution_envelope(
     if not isinstance(sig["signature_hex"], str) or not _HEX_SIG_RE.fullmatch(sig["signature_hex"]):
         raise QuantumEnvelopeError("FAIL_CLOSED: provenance_signature.signature_hex inválido.")
 
-    expected_digest = compute_provenance_payload_sha256(envelope)
-    if sig["payload_sha256"] != expected_digest:
-        raise QuantumEnvelopeError(
-            f"FAIL_CLOSED: payload_sha256 divergente (esperado {expected_digest}, obtido {sig['payload_sha256']})"
-        )
-    if sig["algorithm"] == "sha256-envelope-digest-v1" and sig["signature_hex"] != expected_digest:
-        raise QuantumEnvelopeError(
-            "FAIL_CLOSED: signature_hex deve coincidir com payload_sha256 em sha256-envelope-digest-v1"
-        )
-
     if not isinstance(envelope["payload"], Mapping):
         raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
 
     payload_obj = envelope["payload"]
-    if "observational_payload_sha256" in sig:
-        obs_sha256 = sig["observational_payload_sha256"]
-        if not _is_non_placeholder_sha256(obs_sha256):
-            raise QuantumEnvelopeError(
-                "FAIL_CLOSED: provenance_signature.observational_payload_sha256 inválido ou placeholder."
-            )
-        expected_obs_digest = compute_observational_payload_sha256(payload_obj)
-        if obs_sha256 != expected_obs_digest:
-            raise QuantumEnvelopeError(
-                f"FAIL_CLOSED: observational_payload_sha256 divergente "
-                f"(esperado {expected_obs_digest}, obtido {obs_sha256})"
-            )
-    elif require_observational_payload_sha256:
-        raise QuantumEnvelopeError(
-            "FAIL_CLOSED: provenance_signature.observational_payload_sha256 ausente (obrigatório em modo estrito)."
-        )
-
     has_plasma_noise = False
     if "plasma_noise" in payload_obj:
         plasma_flag = payload_obj["plasma_noise"]
@@ -390,6 +423,16 @@ def validate_quantum_execution_envelope(
                     "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
                 )
 
+    expected_digest = compute_provenance_payload_sha256(envelope)
+    if sig["payload_sha256"] != expected_digest:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: payload_sha256 divergente (esperado {expected_digest}, obtido {sig['payload_sha256']})"
+        )
+    if sig["algorithm"] == "sha256-envelope-digest-v1" and sig["signature_hex"] != expected_digest:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: signature_hex deve coincidir com payload_sha256 em sha256-envelope-digest-v1"
+        )
+
     resolved_schema = schema_path if schema_path is not None else SCHEMA_PATH
     if resolved_schema.is_file():
         try:
@@ -411,7 +454,6 @@ def parse_quantum_envelope_json(
     raw_json: str | bytes,
     *,
     schema_path: Path | None = None,
-    require_observational_payload_sha256: bool = False,
 ) -> dict[str, Any]:
     """Faz parsing estrito de JSON rejeitando chaves duplicadas e valida o envelope."""
 
@@ -430,11 +472,7 @@ def parse_quantum_envelope_json(
     except Exception as exc:
         raise QuantumEnvelopeError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
 
-    return validate_quantum_execution_envelope(
-        parsed,
-        schema_path=schema_path,
-        require_observational_payload_sha256=require_observational_payload_sha256,
-    )
+    return validate_quantum_execution_envelope(parsed, schema_path=schema_path)
 
 
 def validate_historical_quantum_envelope(
@@ -542,7 +580,6 @@ def build_quantum_execution_envelope(
         "provenance_signature": {
             "algorithm": "sha256-envelope-digest-v1",
             "payload_sha256": "",
-            "observational_payload_sha256": "",
             "signature_hex": "",
             "signer_id": signer_id,
             "signed_at": resolved_signed_at,
@@ -551,12 +588,10 @@ def build_quantum_execution_envelope(
     }
 
     digest = compute_provenance_payload_sha256(envelope)
-    obs_digest = compute_observational_payload_sha256(merged_payload)
     envelope["provenance_signature"]["payload_sha256"] = digest
-    envelope["provenance_signature"]["observational_payload_sha256"] = obs_digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    return validate_quantum_execution_envelope(envelope, require_observational_payload_sha256=True)
+    return validate_quantum_execution_envelope(envelope)
 
 
 class StatevectorSamplerAdapter:
@@ -866,7 +901,7 @@ __all__ = [
     "VALID_PROVIDERS",
     "build_quantum_execution_envelope",
     "compute_circuit_ir_hash",
-    "compute_observational_payload_sha256",
+    "compute_payload_canonical_sha256",
     "compute_provenance_payload_sha256",
     "detect_qiskit_sdk_version",
     "export_circuit_openqasm3",

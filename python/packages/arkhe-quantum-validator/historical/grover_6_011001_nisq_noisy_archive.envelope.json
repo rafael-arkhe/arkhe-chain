@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "execution_regime": "local_aer_noisy",
   "provider": "qiskit_aer_simulator",
   "backend_name": "historical_nisq_noisy_archive",
@@ -13,9 +13,8 @@
   "authority_eligible": false,
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "2a3fa4df63968682cbc44fb667531b3cabae0a3f92abe2a5da75e3928cf39a4f",
-    "observational_payload_sha256": "2237733fd03c2db2ff5e749deeccc579c5e2b528e588a03f67946458b1417703",
-    "signature_hex": "2a3fa4df63968682cbc44fb667531b3cabae0a3f92abe2a5da75e3928cf39a4f",
+    "payload_sha256": "d7d7f65e8549439fcfe8ccee1c7692fbdc8e61dd74ea598df5edcdbf50257a2b",
+    "signature_hex": "d7d7f65e8549439fcfe8ccee1c7692fbdc8e61dd74ea598df5edcdbf50257a2b",
     "signer_id": "arkhe-historical-quantum-archive",
     "signed_at": "2026-12-30T00:00:00Z"
   },

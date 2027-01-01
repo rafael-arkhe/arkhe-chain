@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "execution_regime": "local_aer_ideal",
   "provider": "qiskit_aer_simulator",
   "backend_name": "historical_static_circuit",
@@ -13,9 +13,8 @@
   "authority_eligible": false,
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "ca5bc9e597c8cab58c49265203cdbd31251896de2b1a480bc5015de7a39e23e9",
-    "observational_payload_sha256": "884ca46bf3a196e9832fe87eba7b23304d492ebb19f8f91a1c9259deeee66fdf",
-    "signature_hex": "ca5bc9e597c8cab58c49265203cdbd31251896de2b1a480bc5015de7a39e23e9",
+    "payload_sha256": "2eaddd07ec12c1fed5e3ae8e6880cd2570c172117ae333a14018a823c87c0eb7",
+    "signature_hex": "2eaddd07ec12c1fed5e3ae8e6880cd2570c172117ae333a14018a823c87c0eb7",
     "signer_id": "arkhe-historical-quantum-archive",
     "signed_at": "2026-12-30T00:00:00Z"
   },
