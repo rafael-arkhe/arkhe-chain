@@ -373,19 +373,29 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
         py_steps = py_job.get("steps", [])
         self.assertIsInstance(py_steps, list)
 
-        expected_cmd = (
-            "PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py"
-        )
+        expected_cmd = "PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests"
         matching_steps = [
             step
             for step in py_steps
-            if isinstance(step, dict) and expected_cmd in str(step.get("run", ""))
+            if isinstance(step, dict) and str(step.get("run", "")).strip() == expected_cmd
         ]
         self.assertEqual(
             len(matching_steps),
             1,
-            "Job `reality-compiler-tests` deve manter passo dedicado com `python -O` "
-            "para as suítes `python/reality_compiler/tests/test_emw_*.py`.",
+            "Job `reality-compiler-tests` deve executar toda a suíte "
+            "`python/reality_compiler/tests` (incluindo `test_emw_*.py`) em passo único sob `python -O`.",
+        )
+        redundant_steps = [
+            step
+            for step in py_steps
+            if isinstance(step, dict)
+            and "python/reality_compiler/tests/test_" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            redundant_steps,
+            [],
+            "Job `reality-compiler-tests` não deve duplicar sub-suítes individuais de "
+            "`python/reality_compiler/tests/` fora do passo único sob `python -O`.",
         )
 
 
