@@ -3325,7 +3325,8 @@ pub fn build_mounted_router_with_options(
             cfg.trust_store_path.display()
         )
     })?;
-    let trust_cfg: GovernedTrustStoreConfig = serde_json::from_str(&trust_raw).map_err(|e| {
+    let trust_cfg: GovernedTrustStoreConfig = arkhe_verify_core::from_json_str_strict(&trust_raw)
+        .map_err(|e| {
         format!(
             "invalid ARKHE_GOVERNED_TRUST_STORE {}: {e}",
             cfg.trust_store_path.display()
@@ -3383,12 +3384,13 @@ pub fn build_mounted_router_with_options(
             cfg.signing_keys_path.display()
         )
     })?;
-    let keys_cfg: GovernedSigningKeysConfig = serde_json::from_str(&keys_raw).map_err(|e| {
-        format!(
-            "invalid ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
-            cfg.signing_keys_path.display()
-        )
-    })?;
+    let keys_cfg: GovernedSigningKeysConfig = arkhe_verify_core::from_json_str_strict(&keys_raw)
+        .map_err(|e| {
+            format!(
+                "invalid ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
+                cfg.signing_keys_path.display()
+            )
+        })?;
     if keys_cfg.receipt_key_id.trim().is_empty() || keys_cfg.checkpoint_key_id.trim().is_empty() {
         return Err("receipt_key_id and checkpoint_key_id must be non-empty".into());
     }

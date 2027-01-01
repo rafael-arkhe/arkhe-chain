@@ -98,9 +98,12 @@ pub fn parse_shadow_rsi_evaluator_pubkeys(raw: &str) -> Result<HashMap<String, [
     }
     let mut keys = HashMap::new();
     if trimmed.starts_with('{') {
-        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| {
-            format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})")
-        })?;
+        let parsed: BTreeMap<String, String> = arkhe_verify_core::from_json_str_strict(trimmed)
+            .map_err(|e| {
+                format!(
+                    "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})"
+                )
+            })?;
         for (key_id, hex_value) in parsed {
             let pubkey = decode_ed25519_pubkey_hex(&key_id, &hex_value)?;
             keys.insert(key_id, pubkey);

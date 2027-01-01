@@ -370,9 +370,10 @@ fn load_local_workload_identity_from_env() -> Result<WorkloadIdentityBinding, St
         "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
         "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
     )?;
-    let parsed: WorkloadIdentityBindingJson = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
-    })?;
+    let parsed: WorkloadIdentityBindingJson = arkhe_verify_core::from_json_str_strict(&raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
+        })?;
     parsed.into_validated_binding("FederationConfig.local_workload_identity")
 }
 
@@ -381,9 +382,10 @@ fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, Str
         "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
         "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
     )?;
-    let parsed: Vec<WorkloadIdentityBindingJson> = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
-    })?;
+    let parsed: Vec<WorkloadIdentityBindingJson> = arkhe_verify_core::from_json_str_strict(&raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
+        })?;
     if parsed.is_empty() {
         return Err(
             "FAIL_CLOSED: ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve conter ao menos um workload confiável".into(),
