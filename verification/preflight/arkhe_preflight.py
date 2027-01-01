@@ -191,7 +191,8 @@ KNOWN_SCHEMAS = set(CONTENT_FIELDS.keys())
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _is_hex64(v):
+def _is_hex64(v: object) -> bool:
+    """Valida de forma estrita que `v` é uma string hexadecimal canônica de exatamente 64 caracteres minúsculos (`\\A[0-9a-f]{64}\\Z`)."""
     return isinstance(v, str) and HEX64_RE.match(v) is not None
 
 
@@ -834,7 +835,8 @@ MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 MEMO_PREFIX = "ARKHE:v1:"
 
 
-def compute_anchor_commitment(content_hash, mmr_root):
+def compute_anchor_commitment(content_hash: str, mmr_root: str) -> bytes:
+    """Calcula o commitment SHA-256 de ancoragem (`ARKHE:v1`) exigindo `content_hash` e `mmr_root` em hex64 canônico (fail-closed com `ValueError`)."""
     return hashlib.sha256(
         COMMITMENT_DOMAIN + bytes.fromhex(content_hash) + bytes.fromhex(mmr_root)
     ).digest()
