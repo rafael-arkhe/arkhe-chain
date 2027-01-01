@@ -220,6 +220,12 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     for (const tab of agiTabs) {
       await agiSection.getByRole('tab', { name: tab.label }).click();
       await expect(agiSection.getByRole('heading', { name: tab.heading })).toBeVisible();
+      if (tab.slug === 'evaluation') {
+        const auditPanel = agiSection.getByTestId('usf-audit-o06-panel');
+        await expect(auditPanel).toBeVisible();
+        await expect(auditPanel).toContainText('O-06 (48/48) · 12 Sinais AGITB · Xu-TGR · O-05');
+        await expect(auditPanel).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
+      }
       await assertNoWcag22AaViolations(page, `/usf AGI tab ${tab.slug}`);
     }
 
@@ -253,11 +259,17 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(containmentDialog).toHaveCount(0);
 
-    // Modal 3: agi-evidence-inspector (CopyButton + aria-live="polite" + Escape)
+    // Modal 3: agi-evidence-inspector (CopyButton + PQC Ed25519/ML-DSA-65 + C2PA/Rekor + aria-live="polite" + Escape)
     const evidenceBtn = agiSection.getByRole('button', { name: /Inspetor de Evidência/i });
     await evidenceBtn.click();
     const evidenceDialog = page.locator('#agi-evidence-inspector');
     await expect(evidenceDialog).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-ed25519-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-mldsa65-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-c2pa-manifest')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-rekor-index')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-pqc-rejection')).toBeVisible();
+    await expect(evidenceDialog.locator('p[aria-live="polite"]')).toBeVisible();
     await expect(evidenceDialog.getByRole('button', { name: /Copiar recibo JCS/i })).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-evidence-inspector');
     await page.keyboard.press('Escape');
@@ -369,8 +381,8 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await expect(topbar).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
     await expect(topbar).not.toContainText(/Tor\/Onion|WireGuard/i);
 
-    // 2. Paleta Global Cmd/Ctrl + K (abertura por teclado, busca e WCAG 2.2 AA)
-    await page.keyboard.press('Control+k');
+    // 2. Paleta AGI (9 + 4 Visões) — abertura via gatilho/teclado Alt+K, busca e WCAG 2.2 AA
+    await page.keyboard.press('Alt+k');
     const cmdDialog = page.locator('#agi-command-palette');
     await expect(cmdDialog).toBeVisible();
     await expect(cmdDialog).toContainText('Paleta de Comandos AGI (9 + 4 Visões)');
@@ -419,5 +431,54 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
       await page.screenshot({ path: '/tmp/usf-agi-mobile-360.png', fullPage: false });
     }
+  });
+
+  test('EpistemicTopBar fail-closed (BitLLM: UNPROBED_OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const topBar = page.getByTestId('epistemic-topbar');
+    await expect(topBar).toBeVisible();
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
+    await expect(topBar).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(topBar).toContainText('Freeze Gate: NOT_AUTHORIZED');
+    await expect(topBar).toContainText('Sem autoridade de segurança');
+
+    // Abre CommandPalette global via atalho Ctrl+K
+    await page.keyboard.press('Control+k');
+    const paletteDialog = page.getByTestId('command-palette-dialog');
+    await expect(paletteDialog).toBeVisible();
+    const paletteInput = page.getByTestId('command-palette-input');
+    await expect(paletteInput).toBeFocused();
+
+    // Filtra e tenta executar ação mutante bloqueada (fail-closed) via Enter
+    await paletteInput.fill('BitLLM');
+    const lockedAction = page.getByTestId('command-palette-item-bitllm-local-dispatch');
+    await expect(lockedAction).toBeVisible();
+    await expect(lockedAction).toHaveAttribute('aria-disabled', 'true');
+    await page.keyboard.press('Enter');
+    const blockedAlert = page.getByTestId('command-palette-blocked-alert');
+    await expect(blockedAlert).toBeVisible();
+    await expect(blockedAlert).toContainText('BitLLM: UNPROBED_OFFLINE');
+
+    await assertNoWcag22AaViolations(page, '/usf EpistemicTopBar + CommandPalette aberta');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/arkhe-intra-command-palette.png', fullPage: false });
+    }
+
+    // Fecha com Escape e valida fechamento limpo
+    await page.keyboard.press('Escape');
+    await expect(paletteDialog).toHaveCount(0);
+
+    // Reabre via botão da EpistemicTopBar, filtra e navega para /verificar
+    await page.getByTestId('command-palette-trigger').click();
+    await expect(paletteDialog).toBeVisible();
+    await paletteInput.fill('Verificação offline');
+    const verifyOption = page.getByTestId('command-palette-item-route--verificar');
+    await expect(verifyOption).toBeVisible();
+    await verifyOption.click();
+    await expect(page).toHaveURL(/\/verificar/);
+    await expect(page.getByTestId('epistemic-topbar')).toBeVisible();
   });
 });
