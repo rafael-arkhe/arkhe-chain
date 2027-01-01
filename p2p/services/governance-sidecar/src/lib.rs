@@ -40,8 +40,9 @@ pub use ipc::{
 #[cfg(unix)]
 pub use job_protocol::WardenIpcJobGate;
 pub use job_protocol::{
-    build_sidecar_job_engine, AllowlistAddressChecker, BoxedSidecarJobProtocolEngine,
-    BoxedWardenGate, Ed25519JobProtocolCrypto, SidecarJobProtocolEngine, SqliteWardenJobGate,
+    build_sidecar_job_engine, AllowlistAddressChecker, BitstringStatusWardenGate,
+    BoxedSidecarJobProtocolEngine, BoxedWardenGate, Ed25519JobProtocolCrypto,
+    SidecarJobProtocolEngine, SqliteWardenJobGate,
 };
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,

@@ -5712,6 +5712,8 @@ dependencies = [
  "arkhe-governance-journal",
  "arkhe-health",
  "arkhe-heartbeat-bridge",
+ "arkhe-kya-primitives",
+ "arkhe-kya-status",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-openclaw",
