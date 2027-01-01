@@ -25,9 +25,11 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from reality_compiler.ir_contracts import (
+    CanonicalizationError,
     DataOrigin,
     EpistemicLaunderingError,
     RealityCompilerError,
+    sha256_jcs_digest,
 )
 
 # ---------------------------------------------------------------------------
@@ -39,6 +41,10 @@ AREZ_2026_REFERENCE = (
     "Arez, Navas & Gaspar, Appl. Sci. 2026, 16(10), 4882 (PRISMA 2020, 123 studies)"
 )
 MIN_LONGITUDINAL_FIELD_DAYS = 30
+MIN_OBSERVED_FAILURE_CYCLES = 1
+CRITICAL_MIN_ASSET_COHORT = 2
+CRITICAL_MIN_OBSERVED_FAILURE_CYCLES = 3
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +86,9 @@ class PdmClaimScope(str, Enum):
     """Escopo epistêmico reivindicado por um modelo, relatório ou promoção de PdM."""
 
     LAB_BENCHMARK_ONLY = "LAB_BENCHMARK_ONLY"
+    SYNTHETIC_FAULT_STRESS_TEST = "SYNTHETIC_FAULT_STRESS_TEST"
+    XAI_CORRELATIONAL_EXPLANATION = "XAI_CORRELATIONAL_EXPLANATION"
+    XAI_CAUSAL_ROOT_CAUSE = "XAI_CAUSAL_ROOT_CAUSE"
     OPERATIONAL_FIELD_READY = "OPERATIONAL_FIELD_READY"
     CRITICAL_DOMAIN_DEPLOYMENT = "CRITICAL_DOMAIN_DEPLOYMENT"
 
@@ -198,6 +207,18 @@ class PdmXaiDisclosure:
     auditable_artifact_uri: str
     human_operator_reviewed: bool
     feature_attribution_summary: tuple[str, ...] = ()
+    causal_field_verified: bool = False
+
+
+@dataclass(frozen=True)
+class PdmFieldValidationEvidence:
+    """Metadados auditáveis de validação longitudinal em campo para ativos industriais."""
+
+    asset_cohort_size: int
+    longitudinal_duration_days: int
+    observed_failure_cycles: int
+    field_evidence_digest_sha256: str
+    independent_maintenance_log_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,6 +236,9 @@ class PdmEpistemicAssessment:
     allowed: bool
     boundary_note: str
     reference_standard: str = AREZ_2026_REFERENCE
+    contract_version: str = PDM_CONTRACT_VERSION
+    field_validation: PdmFieldValidationEvidence | None = None
+    assessment_digest_sha256: str = ""
 
 
 @runtime_checkable
@@ -232,6 +256,7 @@ class PdmEpistemicBoundaryProtocol(Protocol):
         data_origin: DataOrigin | None = None,
         longitudinal_field_days: int = 0,
         xai_disclosure: PdmXaiDisclosure | None = None,
+        field_validation: PdmFieldValidationEvidence | None = None,
     ) -> PdmEpistemicAssessment: ...
 
 
@@ -243,12 +268,75 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
     return value.strip()
 
 
-def _require_strict_non_negative_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+def _require_strict_non_negative_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
         raise PdmSchemaValidationError(
-            f"Campo {field_name!r} deve ser inteiro >= 0 (não booleano); recebido {value!r}."
+            f"Campo {field_name!r} deve ser inteiro >= {min_value} (não booleano); recebido {value!r}."
         )
     return value
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise PdmSchemaValidationError(
+            f"Campo {field_name!r} deve ser booleano; recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _require_sha256_hex(value: Any, field_name: str) -> str:
+    raw = _require_non_empty_str(value, field_name)
+    if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
+        raise PdmSchemaValidationError(
+            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres; "
+            f"recebido {value!r}."
+        )
+    return raw
+
+
+def _compute_pdm_digest_fail_closed(payload: Mapping[str, Any], context: str) -> str:
+    try:
+        return sha256_jcs_digest(payload)
+    except CanonicalizationError as exc:
+        raise PdmSchemaValidationError(
+            f"Falha ao canonicalizar payload de {context} em RFC 8785 JCS: {exc}"
+        ) from exc
+
+
+def _validate_field_validation_evidence(evidence: Any) -> PdmFieldValidationEvidence:
+    if not isinstance(evidence, PdmFieldValidationEvidence):
+        raise PdmSchemaValidationError(
+            "Campo 'field_validation' deve ser instância de PdmFieldValidationEvidence; "
+            f"recebido {type(evidence).__name__}."
+        )
+    cohort = _require_strict_non_negative_int(
+        evidence.asset_cohort_size, "field_validation.asset_cohort_size", min_value=1
+    )
+    days = _require_strict_non_negative_int(
+        evidence.longitudinal_duration_days,
+        "field_validation.longitudinal_duration_days",
+        min_value=1,
+    )
+    cycles = _require_strict_non_negative_int(
+        evidence.observed_failure_cycles,
+        "field_validation.observed_failure_cycles",
+        min_value=0,
+    )
+    digest = _require_sha256_hex(
+        evidence.field_evidence_digest_sha256,
+        "field_validation.field_evidence_digest_sha256",
+    )
+    verified = _require_bool(
+        evidence.independent_maintenance_log_verified,
+        "field_validation.independent_maintenance_log_verified",
+    )
+    return PdmFieldValidationEvidence(
+        asset_cohort_size=cohort,
+        longitudinal_duration_days=days,
+        observed_failure_cycles=cycles,
+        field_evidence_digest_sha256=digest,
+        independent_maintenance_log_verified=verified,
+    )
 
 
 def _validate_optional_finite_metric(
@@ -356,6 +444,31 @@ def _validate_auditable_xai_disclosure(
     return xai_disclosure
 
 
+def _validate_xai_method(
+    xai_disclosure: PdmXaiDisclosure | None, report_id: str
+) -> PdmXaiDisclosure:
+    if xai_disclosure is None:
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: relatório {report_id!r} exige divulgação XAI explicável "
+            "(PdmXaiDisclosure)."
+        )
+    if not isinstance(xai_disclosure, PdmXaiDisclosure):
+        raise PdmSchemaValidationError(
+            f"Campo 'xai_disclosure' deve ser PdmXaiDisclosure; recebido {type(xai_disclosure).__name__}."
+        )
+    if not isinstance(xai_disclosure.method, str) or not xai_disclosure.method.strip():
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: divulgação XAI em {report_id!r} sem método explicável válido."
+        )
+    method_norm = xai_disclosure.method.strip().lower()
+    if method_norm in FORBIDDEN_OPAQUE_XAI_METHODS:
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: método XAI opaco/proibido {xai_disclosure.method!r} em {report_id!r} "
+            "não satisfaz explicabilidade auditável."
+        )
+    return xai_disclosure
+
+
 def enforce_pdm_epistemic_boundary(
     *,
     model_or_report_id: str,
@@ -366,6 +479,7 @@ def enforce_pdm_epistemic_boundary(
     data_origin: DataOrigin | None = None,
     longitudinal_field_days: int = 0,
     xai_disclosure: PdmXaiDisclosure | None = None,
+    field_validation: PdmFieldValidationEvidence | None = None,
 ) -> PdmEpistemicAssessment:
     """Aplica a fronteira epistêmica fail-closed de PdM Indústria 4.0 (Arez et al. 2026)."""
     report_id = _require_non_empty_str(model_or_report_id, "model_or_report_id")
@@ -387,10 +501,16 @@ def enforce_pdm_epistemic_boundary(
     if not isinstance(resolved_origin, DataOrigin):
         raise PdmSchemaValidationError(f"data_origin inválido: {resolved_origin!r}.")
 
-    if xai_disclosure is not None and not isinstance(xai_disclosure, PdmXaiDisclosure):
-        raise PdmSchemaValidationError(
-            f"xai_disclosure inválido: esperado PdmXaiDisclosure, recebido {type(xai_disclosure).__name__}."
-        )
+    if xai_disclosure is not None:
+        if not isinstance(xai_disclosure, PdmXaiDisclosure):
+            raise PdmSchemaValidationError(
+                f"xai_disclosure inválido: esperado PdmXaiDisclosure, recebido {type(xai_disclosure).__name__}."
+            )
+        _require_bool(xai_disclosure.causal_field_verified, "xai_disclosure.causal_field_verified")
+
+    validated_field = (
+        None if field_validation is None else _validate_field_validation_evidence(field_validation)
+    )
 
     # 1) Anti-lavagem de DataOrigin para benchmark simulado C-MAPSS
     if (
@@ -402,7 +522,46 @@ def enforce_pdm_epistemic_boundary(
             f"{dataset_context.value!r} com origem empírica de campo ({resolved_origin.value!r})."
         )
 
-    # 2) Fronteira fail-closed para promoção operacional ou deploy em domínio crítico
+    # 2) Validação estrutural e epistêmica de `field_validation` quando fornecido
+    is_critical_context = claimed_scope is PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT or (
+        dataset_context is PdmDatasetContext.CRITICAL_DOMAIN_MARITIME
+        and claimed_scope in OPERATIONAL_CLAIM_SCOPES
+    )
+    if validated_field is not None:
+        if dataset_context in LAB_ONLY_DATASET_CONTEXTS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: fonte laboratorial/benchmark {dataset_context.value!r} em "
+                f"{report_id!r} não pode anexar evidência de validação longitudinal em campo."
+            )
+        if not validated_field.independent_maintenance_log_verified:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} exige registro "
+                "independente de manutenção verificado (independent_maintenance_log_verified=True)."
+            )
+        if field_days > 0 and field_days != validated_field.longitudinal_duration_days:
+            raise PdmSchemaValidationError(
+                f"Inconsistência entre longitudinal_field_days ({field_days}) e "
+                f"field_validation.longitudinal_duration_days ({validated_field.longitudinal_duration_days})."
+            )
+        if field_days == 0:
+            field_days = validated_field.longitudinal_duration_days
+        if validated_field.observed_failure_cycles < MIN_OBSERVED_FAILURE_CYCLES:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: validação longitudinal em {report_id!r} observou "
+                f"{validated_field.observed_failure_cycles} ciclos de falha "
+                f"(< mínimo de {MIN_OBSERVED_FAILURE_CYCLES})."
+            )
+        if is_critical_context and (
+            validated_field.observed_failure_cycles < CRITICAL_MIN_OBSERVED_FAILURE_CYCLES
+            or validated_field.asset_cohort_size < CRITICAL_MIN_ASSET_COHORT
+        ):
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: domínio crítico em {report_id!r} exige validação longitudinal "
+                f"reforçada (>= {CRITICAL_MIN_OBSERVED_FAILURE_CYCLES} ciclos de falha observados "
+                f"e coorte >= {CRITICAL_MIN_ASSET_COHORT} ativos)."
+            )
+
+    # 3) Fronteira fail-closed para promoção operacional ou deploy em domínio crítico
     if claimed_scope in OPERATIONAL_CLAIM_SCOPES:
         if dataset_context in LAB_ONLY_DATASET_CONTEXTS:
             raise PdmEpistemicOverclaimError(
@@ -433,13 +592,65 @@ def enforce_pdm_epistemic_boundary(
                 "(métricas laboratoriais isoladas não autorizam promoção operacional)."
             )
 
-    # 3) Exigência de XAI auditável para domínios críticos
-    requires_xai = claimed_scope is PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT or (
-        dataset_context is PdmDatasetContext.CRITICAL_DOMAIN_MARITIME
-        and claimed_scope in OPERATIONAL_CLAIM_SCOPES
-    )
-    if requires_xai:
+    # 4) Separação epistêmica de XAI (correlacional post-hoc != causa raiz causal) e domínios críticos
+    if (
+        xai_disclosure is not None
+        and xai_disclosure.causal_field_verified
+        and dataset_context in LAB_ONLY_DATASET_CONTEXTS
+    ):
+        raise PdmEpistemicOverclaimError(
+            f"FAIL_CLOSED: XAI com causal_field_verified=True incompatível com contexto "
+            f"laboratorial/benchmark {dataset_context.value!r} em {report_id!r}."
+        )
+
+    if claimed_scope is PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION:
+        _validate_xai_method(xai_disclosure, report_id)
+
+    if claimed_scope is PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE:
+        if dataset_context in LAB_ONLY_DATASET_CONTEXTS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: alegação XAI_CAUSAL_ROOT_CAUSE bloqueada em {report_id!r} — "
+                f"contexto {dataset_context.value!r} não sustenta diagnóstico causal de causa raiz em campo."
+            )
+        if resolved_origin not in ALLOWED_FIELD_ORIGINS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: alegação XAI_CAUSAL_ROOT_CAUSE bloqueada em {report_id!r} — "
+                f"origem {resolved_origin.value!r} não sustenta verificação causal em campo."
+            )
+        if field_days < MIN_LONGITUDINAL_FIELD_DAYS:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: validação longitudinal insuficiente em {report_id!r} — "
+                f"registrados {field_days} dias em campo, mínimo exigido é "
+                f"{MIN_LONGITUDINAL_FIELD_DAYS} dias para {claimed_scope.value}."
+            )
+        validated_xai = _validate_auditable_xai_disclosure(xai_disclosure, report_id)
+        if not validated_xai.causal_field_verified:
+            raise PdmEpistemicOverclaimError(
+                f"FAIL_CLOSED: explicação XAI {validated_xai.method!r} em {report_id!r} é "
+                "correlacional/post-hoc (causal_field_verified=False) e não sustenta XAI_CAUSAL_ROOT_CAUSE."
+            )
+
+    if is_critical_context:
         _validate_auditable_xai_disclosure(xai_disclosure, report_id)
+
+    digest_payload: dict[str, Any] = {
+        "contract_version": PDM_CONTRACT_VERSION,
+        "model_or_report_id": report_id,
+        "dataset_context": dataset_context.value,
+        "task_output": task_output.value,
+        "data_origin": resolved_origin.value,
+        "claimed_scope": claimed_scope.value,
+        "longitudinal_field_days": field_days,
+        "lab_metrics_present": list(metrics.lab_metrics_present),
+        "operational_kpis_present": list(metrics.operational_kpis_present),
+        "xai_method": None if xai_disclosure is None else xai_disclosure.method.strip(),
+        "xai_causal_field_verified": (
+            False if xai_disclosure is None else xai_disclosure.causal_field_verified
+        ),
+        "field_evidence_digest_sha256": (
+            None if validated_field is None else validated_field.field_evidence_digest_sha256
+        ),
+    }
 
     return PdmEpistemicAssessment(
         model_or_report_id=report_id,
@@ -456,17 +667,25 @@ def enforce_pdm_epistemic_boundary(
             f"(saída={task_output.value}, origem={resolved_origin.value}, "
             f"campo_longitudinal={field_days}d)."
         ),
+        contract_version=PDM_CONTRACT_VERSION,
+        field_validation=validated_field,
+        assessment_digest_sha256=_compute_pdm_digest_fail_closed(
+            digest_payload, "PdmEpistemicAssessment"
+        ),
     )
 
 
 __all__ = [
     "ALLOWED_FIELD_ORIGINS",
     "AREZ_2026_REFERENCE",
+    "CRITICAL_MIN_ASSET_COHORT",
+    "CRITICAL_MIN_OBSERVED_FAILURE_CYCLES",
     "FIELD_VALIDATED_DATASET_CONTEXTS",
     "FORBIDDEN_OPAQUE_XAI_METHODS",
     "LAB_METRIC_NAMES",
     "LAB_ONLY_DATASET_CONTEXTS",
     "MIN_LONGITUDINAL_FIELD_DAYS",
+    "MIN_OBSERVED_FAILURE_CYCLES",
     "OPERATIONAL_CLAIM_SCOPES",
     "OPERATIONAL_KPI_NAMES",
     "PDM_CONTRACT_VERSION",
@@ -476,6 +695,7 @@ __all__ = [
     "PdmEpistemicAssessment",
     "PdmEpistemicBoundaryProtocol",
     "PdmEpistemicOverclaimError",
+    "PdmFieldValidationEvidence",
     "PdmMetricReport",
     "PdmSchemaValidationError",
     "PdmTaskOutput",
