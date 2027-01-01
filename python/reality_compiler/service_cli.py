@@ -3098,43 +3098,55 @@ def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> 
     )
 
 
-def _validate_content_length_header(
-    content_length_raw: str | None,
+def _invalid_payload_response(
+    message: str,
     *,
-    max_body_bytes: int,
-) -> tuple[int | None, ApiResponse | None]:
-    if content_length_raw is None:
-        return None, None
-    try:
-        content_length = int(content_length_raw)
-    except (TypeError, ValueError):
-        return None, ApiResponse(
-            status_code=400,
-            body={
-                "error": {
-                    "code": "INVALID_PAYLOAD",
-                    "message": "Cabeçalho Content-Length inválido.",
-                    "details": {},
-                }
-            },
-        )
-    if content_length < 0:
-        return None, ApiResponse(
-            status_code=400,
-            body={
-                "error": {
-                    "code": "INVALID_PAYLOAD",
-                    "message": "Cabeçalho Content-Length inválido.",
-                    "details": {},
-                }
-            },
-        )
-    if content_length > max_body_bytes:
-        return None, _payload_too_large_response(
-            received_bytes=content_length,
-            max_body_bytes=max_body_bytes,
-        )
-    return content_length, None
+    details: Mapping[str, Any] | None = None,
+) -> ApiResponse:
+    return ApiResponse(
+        status_code=400,
+        body={
+            "error": {
+                "code": "INVALID_PAYLOAD",
+                "message": message,
+                "details": dict(details) if details is not None else {},
+            }
+        },
+    )
+
+
+def _decode_header_part(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.decode("latin-1")
+    return value
+
+
+def _extract_header_values(headers: Any, target_name: str) -> tuple[Any, ...]:
+    if headers is None:
+        return ()
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw_values = get_all(target_name)
+        if not raw_values:
+            return ()
+        return tuple(_decode_header_part(item) for item in raw_values)
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        raw_values = getlist(target_name)
+        if not raw_values:
+            return ()
+        return tuple(_decode_header_part(item) for item in raw_values)
+    target_lower = target_name.lower()
+    pairs = headers.items() if isinstance(headers, Mapping) else headers
+    extracted: list[Any] = []
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            continue
+        key, val = pair
+        decoded_key = _decode_header_part(key)
+        if isinstance(decoded_key, str) and decoded_key.lower() == target_lower:
+            extracted.append(_decode_header_part(val))
+    return tuple(extracted)
 
 
 def _validate_http_framing_headers(
@@ -3148,9 +3160,64 @@ def _validate_http_framing_headers(
     Aceita ``http.client.HTTPMessage`` (``get_all``), ``Headers`` ASGI (``getlist``),
     ``Mapping`` ou iteráveis de pares ``(name, value)``.
     """
-    _validate_max_body_bytes(max_body_bytes)
-    _ = (headers, allow_chunked)
-    raise NotImplementedError("Implementação RFC 9112 de _validate_http_framing_headers pendente.")
+    validated_max = _validate_max_body_bytes(max_body_bytes)
+    cl_values = _extract_header_values(headers, "Content-Length")
+    te_values = _extract_header_values(headers, "Transfer-Encoding")
+
+    # RFC 9112 §6.3: rejeita combinação Content-Length + Transfer-Encoding (CL+TE)
+    if te_values and cl_values:
+        return None, _invalid_payload_response(
+            "Cabeçalhos Content-Length e Transfer-Encoding conflitantes (RFC 9112)."
+        )
+
+    if te_values:
+        if not allow_chunked:
+            return None, ApiResponse(
+                status_code=501,
+                body={
+                    "error": {
+                        "code": "NOT_IMPLEMENTED",
+                        "message": "Transfer-Encoding não suportado por este servidor HTTP.",
+                        "details": {},
+                    }
+                },
+            )
+        codings: list[str] = []
+        for raw_te in te_values:
+            if not isinstance(raw_te, str):
+                return None, _invalid_payload_response(
+                    "Cabeçalho Transfer-Encoding inválido (RFC 9112)."
+                )
+            for token in raw_te.split(","):
+                normalized = token.strip(" \t").lower()
+                if normalized:
+                    codings.append(normalized)
+        if not codings or codings[-1] != "chunked":
+            return None, _invalid_payload_response(
+                "Cabeçalho Transfer-Encoding inválido (RFC 9112)."
+            )
+        return None, None
+
+    # RFC 9112 §6.3: rejeita múltiplos cabeçalhos Content-Length
+    if len(cl_values) > 1:
+        return None, _invalid_payload_response("Cabeçalho Content-Length duplicado.")
+
+    if len(cl_values) == 1:
+        raw_cl = cl_values[0]
+        if not isinstance(raw_cl, str):
+            return None, _invalid_payload_response("Cabeçalho Content-Length inválido.")
+        stripped_cl = raw_cl.strip(" \t")
+        if re.fullmatch(r"[0-9]+", stripped_cl, flags=re.ASCII) is None:
+            return None, _invalid_payload_response("Cabeçalho Content-Length inválido.")
+        content_length = int(stripped_cl)
+        if content_length > validated_max:
+            return None, _payload_too_large_response(
+                received_bytes=content_length,
+                max_body_bytes=validated_max,
+            )
+        return content_length, None
+
+    return None, None
 
 
 def _make_request_handler(
@@ -3186,15 +3253,27 @@ def _make_request_handler(
         def _dispatch(self, method: str) -> None:
             parsed = urlsplit(self.path)
             body_obj: Mapping[str, Any] | None = None
-            content_length, content_length_error = _validate_content_length_header(
-                self.headers.get("Content-Length"),
+            content_length, framing_error = _validate_http_framing_headers(
+                self.headers,
                 max_body_bytes=validated_max_body_bytes,
+                allow_chunked=False,
             )
-            if content_length_error is not None:
-                self._send_api_response(content_length_error)
+            if framing_error is not None:
+                self._send_api_response(framing_error)
                 return
             if content_length is not None and content_length > 0:
                 raw_body = self.rfile.read(content_length)
+                if len(raw_body) != content_length:
+                    self._send_api_response(
+                        _invalid_payload_response(
+                            "Corpo da requisição truncado em relação ao cabeçalho Content-Length.",
+                            details={
+                                "content_length": content_length,
+                                "received_bytes": len(raw_body),
+                            },
+                        )
+                    )
+                    return
                 try:
                     decoded = loads_strict_json_object(
                         raw_body.decode("utf-8"), context="Corpo JSON"
@@ -3316,22 +3395,13 @@ def build_fastapi_app(
 
     async def _dispatch_post(subpath: str, request: Any) -> Any:
         headers = getattr(request, "headers", None)
-        content_length_raw: str | None = None
-        if isinstance(headers, Mapping):
-            content_length_raw = next(
-                (
-                    val
-                    for key, val in headers.items()
-                    if isinstance(key, str) and key.lower() == "content-length"
-                ),
-                None,
-            )
-        _, content_length_error = _validate_content_length_header(
-            content_length_raw,
+        content_length, framing_error = _validate_http_framing_headers(
+            headers,
             max_body_bytes=validated_max_body_bytes,
+            allow_chunked=True,
         )
-        if content_length_error is not None:
-            return _to_json_response(content_length_error)
+        if framing_error is not None:
+            return _to_json_response(framing_error)
 
         if hasattr(request, "stream"):
             chunks: list[bytes] = []
@@ -3359,6 +3429,17 @@ def build_fastapi_app(
                     )
                 )
 
+        if content_length is not None and len(raw) != content_length:
+            return _to_json_response(
+                _invalid_payload_response(
+                    "Corpo da requisição truncado em relação ao cabeçalho Content-Length.",
+                    details={
+                        "content_length": content_length,
+                        "received_bytes": len(raw),
+                    },
+                )
+            )
+
         body_obj: Mapping[str, Any] | None = {}
         if raw:
             try:
@@ -3382,13 +3463,22 @@ def build_fastapi_app(
             if query_params_obj is not None and hasattr(query_params_obj, "multi_items")
             else ()
         )
+        request_headers: tuple[tuple[str, str], ...]
+        if isinstance(headers, Mapping):
+            request_headers = tuple(headers.items())
+        elif headers is not None:
+            request_headers = tuple(
+                (str(_decode_header_part(k)), str(_decode_header_part(v))) for k, v in headers
+            )
+        else:
+            request_headers = ()
         return _to_json_response(
             service.handle(
                 ApiRequest(
                     method="POST",
                     path=f"{API_PREFIX}/{subpath}",
                     body=body_obj,
-                    headers=tuple(headers.items()) if isinstance(headers, Mapping) else (),
+                    headers=request_headers,
                     query_params=query_params,
                 )
             )
@@ -3753,7 +3843,12 @@ def main(
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "serve":
-        server = RealityCompilerHTTPServer((args.host, args.port), service=svc, quiet=False)
+        server = RealityCompilerHTTPServer(
+            (args.host, args.port),
+            service=svc,
+            quiet=False,
+            max_body_bytes=args.max_body_bytes,
+        )
         out.write(
             json.dumps(
                 {
