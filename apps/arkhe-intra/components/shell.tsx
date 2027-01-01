@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -23,7 +23,6 @@ import {
   KeyRound,
   ReceiptText,
   Users,
-  Command,
 } from 'lucide-react';
 import {
   AppLauncher,
@@ -40,15 +39,13 @@ import {
 } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import {
-  buildDefaultCommandPaletteActions,
-  DEFAULT_EPISTEMIC_TOP_BAR_STATE,
+  buildUsfEpistemicCommandActions,
+  createFailClosedEpistemicTopBarState,
   DEFAULT_WORKSPACE_ID,
-  resolveCommandPaletteHref,
   type CommandPaletteAction,
-  type EpistemicTopBarState,
-} from '@/lib/epistemic-top-bar';
+} from '@/lib/epistemic-topbar';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
-import { CommandPalette } from './CommandPalette';
+import { CommandPalette, EpistemicTopBar } from './epistemic-topbar';
 import { useConnectivityState } from './providers';
 import { Badge, LiveStatus, Notice } from './ui';
 
@@ -127,33 +124,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
   const [workspaceId, setWorkspaceId] = useState<string>(DEFAULT_WORKSPACE_ID);
-  const connectivity = useConnectivityState();
-  const commandActions = useMemo(() => buildDefaultCommandPaletteActions(), []);
-  const epistemicState = useMemo<EpistemicTopBarState>(
-    () => ({
-      ...DEFAULT_EPISTEMIC_TOP_BAR_STATE,
-      tau: connectivity.offline ? 'HOLD' : DEFAULT_EPISTEMIC_TOP_BAR_STATE.tau,
-      workspaceId,
-    }),
-    [connectivity.offline, workspaceId],
-  );
-  const handleSelectCommandAction = useCallback(
-    (action: CommandPaletteAction) => {
-      const target = action.target;
-      if (!target) return;
-      if (target.kind === 'workspace') {
-        setWorkspaceId(target.workspaceId);
-        return;
-      }
-      const href = resolveCommandPaletteHref(target);
-      if (href) {
-        router.push(href);
-      }
-    },
-    [router],
-  );
   const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
     onLogout: async () => {
       await api('logout', {});
@@ -164,9 +135,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
+  const commandPaletteTriggerRef = useRef<HTMLButtonElement>(null);
+  const commandPaletteId = useId();
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [search, setSearch] = useState(() =>
     pathname === '/documentos' ? (searchParams.get('q') ?? '') : '',
   );
+  const connectivity = useConnectivityState();
   const publicAccess =
     pathname === '/arkhe-chain' ||
     pathname === '/login' ||
@@ -205,6 +180,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     setMenuOpen(false);
+    setCommandPaletteOpen(false);
   }, [pathname]);
 
   useEffect(() => {
@@ -214,15 +190,86 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, [pathname, searchParams]);
 
   useEffect(() => {
+    if (publicAccess) return;
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
-        setPaletteOpen(open => !open);
+        setCommandPaletteOpen(open => !open);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [publicAccess]);
+
+  const userRole = user.data?.role;
+  const epistemicState = useMemo(
+    () =>
+      createFailClosedEpistemicTopBarState({
+        tau: dashboard.isError ? 'INVALID' : connectivity.offline ? 'HOLD' : 'HOLD',
+        activeSurface: 'Arkhe-Intra',
+        workspaceId,
+      }),
+    [connectivity.offline, dashboard.isError, workspaceId],
+  );
+
+  const commandActions = useMemo<readonly CommandPaletteAction[]>(() => {
+    const actions: CommandPaletteAction[] = [];
+
+    for (const section of sections) {
+      for (const [href, label] of section.links) {
+        if (!canAccessRoute(href, userRole)) continue;
+        const idSlug = href === '/' ? 'home' : href.replace(/\//g, '-');
+        actions.push({
+          id: `route-${idSlug}`,
+          label,
+          description: `Navegar para ${href}`,
+          category: href === '/verificar' ? 'verification' : 'navigation',
+          keywords: [href, section.label, label],
+          onSelect: () => {
+            router.push(href);
+          },
+        });
+      }
+    }
+
+    actions.push(
+      ...buildUsfEpistemicCommandActions({
+        includeUsfTargets: canAccessRoute('/usf', userRole),
+        onNavigate: href => {
+          router.push(href);
+        },
+        onSelectWorkspace: nextWorkspaceId => {
+          setWorkspaceId(nextWorkspaceId);
+        },
+      }),
+    );
+
+    actions.push({
+      id: 'focus-document-search',
+      label: 'Pesquisar documentos na barra superior',
+      description: 'Focar campo global de pesquisa de documentos',
+      category: 'navigation',
+      keywords: ['buscar', 'pesquisar', 'documentos', 'filtro'],
+      onSelect: () => {
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      },
+    });
+
+    actions.push({
+      id: 'bitllm-local-dispatch',
+      label: 'Despachar inferência BitLLM local (127.0.0.1:7778)',
+      description: 'Sonda Rust adiada — bloqueado em modo fail-closed (UNPROBED_OFFLINE)',
+      category: 'governance',
+      requiresVerifiedTau: true,
+      keywords: ['bitllm', '127.0.0.1', '7778', 'inferência', 'fail-closed'],
+      onSelect: () => {
+        // Fail-closed: bloqueado por canExecuteCommandPaletteAction enquanto UNPROBED_OFFLINE.
+      },
+    });
+
+    return actions;
+  }, [router, userRole]);
 
   if (publicAccess)
     return (
@@ -322,57 +369,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
           Arkhe<span className="brand-light">-Intra</span>
         </Link>
         <span className="environment">AMBIENTE LOCAL</span>
-        <div
-          className="epistemic-top-bar"
-          role="group"
-          aria-label="Top Bar Epistêmica"
-          data-testid="epistemic-top-bar"
-        >
-          <span
-            className={
-              epistemicState.tau === 'HOLD'
-                ? 'epistemic-badge epistemic-badge--warn epistemic-tabular'
-                : 'epistemic-badge epistemic-badge--fail-closed epistemic-tabular'
-            }
-            data-testid="epistemic-tau-badge"
-            data-epistemic-tau={epistemicState.tau}
-          >
-            τ: {epistemicState.tau}
-          </span>
-          <span
-            className="epistemic-badge epistemic-badge--fail-closed epistemic-tabular"
-            data-testid="epistemic-freeze-gate"
-            data-freeze-gate={epistemicState.freezeGate}
-          >
-            Freeze Gate: {epistemicState.freezeGate}
-          </span>
-          <span
-            className="epistemic-badge epistemic-badge--fail-closed epistemic-tabular"
-            data-testid="epistemic-bitllm-health"
-            data-bitllm-health={epistemicState.bitllmHealth}
-          >
-            BitLLM: {epistemicState.bitllmHealth}
-          </span>
-          <span
-            className="epistemic-badge epistemic-tabular"
-            data-testid="epistemic-workspace-id"
-            data-workspace-id={epistemicState.workspaceId}
-          >
-            WS: {epistemicState.workspaceId}
-          </span>
-          <button
-            type="button"
-            className="epistemic-command-trigger"
-            data-testid="epistemic-command-palette-trigger"
-            aria-label="Abrir Command Palette (Ctrl+K)"
-            aria-haspopup="dialog"
-            aria-expanded={paletteOpen}
-            onClick={() => setPaletteOpen(true)}
-          >
-            <Command size={13} aria-hidden="true" />
-            <kbd className="epistemic-tabular">Ctrl K</kbd>
-          </button>
-        </div>
         <form
           className="global-search"
           onSubmit={event => {
@@ -469,6 +465,21 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <span>Sem atestação de tenant</span>
         </span>
       </div>
+      <EpistemicTopBar
+        state={epistemicState}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        commandPaletteOpen={commandPaletteOpen}
+        commandPaletteId={commandPaletteId}
+        commandPaletteTriggerRef={commandPaletteTriggerRef}
+      />
+      <CommandPalette
+        id={commandPaletteId}
+        open={commandPaletteOpen}
+        onOpenChange={setCommandPaletteOpen}
+        actions={commandActions}
+        epistemicState={epistemicState}
+        returnFocusRef={commandPaletteTriggerRef}
+      />
       <div className="workspace">
         {isMobileViewport ? (
           <Dialog.Root open={menuOpen} onOpenChange={setMenuOpen}>
@@ -613,13 +624,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
         ) : null}
         <span>v0.1.0 · Local</span>
       </footer>
-      <CommandPalette
-        open={paletteOpen}
-        actions={commandActions}
-        workspaceId={epistemicState.workspaceId}
-        onClose={() => setPaletteOpen(false)}
-        onSelectAction={handleSelectCommandAction}
-      />
     </>
   );
 }
