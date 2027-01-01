@@ -2850,6 +2850,10 @@ mod tests {
             parse_shadow_rsi_evaluator_pubkeys(&format!("eval-a={pk1_hex},eval-a={pk2_hex}"))
                 .is_err()
         );
+        assert!(parse_shadow_rsi_evaluator_pubkeys(&format!(
+            r#"{{"eval-a":"{pk1_hex}","eval-a":"{pk2_hex}"}}"#
+        ))
+        .is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=not-hex").is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=deadbeef").is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys(&format!("={pk1_hex}")).is_err());

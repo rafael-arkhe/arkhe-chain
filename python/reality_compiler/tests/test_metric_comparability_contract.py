@@ -37,6 +37,12 @@ from reality_compiler.metric_comparability_contract import (
     REASON_C6_MISSING_STRATIFICATION,
     REASON_C6_UNMATCHED_STRATA,
     REASON_C6_WORST_GROUP_FLOOR,
+    REASON_LIT_ALARM_RELIABILITY_7729,
+    REASON_LIT_BENCHMARK_RUNTIME_APP16042024,
+    REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734,
+    REASON_LIT_GRANULARITY_HOLDOUT_7718,
+    REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+    REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
     RUN_COMPARABILITY_CONTRACT_VERSION,
     AlarmReliabilitySpec,
     BenchmarkComparabilityError,
@@ -52,6 +58,7 @@ from reality_compiler.metric_comparability_contract import (
     EvaluationProtocolProfile,
     GranularityHoldoutSpec,
     GroundTruthReferenceType,
+    LiteratureControlsBundle,
     MetricAggregationMode,
     MetricComparabilityAuditor,
     MetricComparabilityAuditorProtocol,
@@ -1026,11 +1033,22 @@ def test_receipt_tampering_and_payload_schema_rejection_fail_closed() -> None:
 
 
 def test_zero_production_asserts_and_no_direct_json_loads() -> None:
-    """Módulo de produção não pode conter `assert` (seguro sob `python -O`) nem `json.loads` direto."""
+    """Módulo de produção não pode conter `assert` (seguro sob `python -O`), `json.loads` direto nem helpers duplicados."""
     contract_path = Path(__file__).resolve().parents[1] / "metric_comparability_contract.py"
     tree = ast.parse(contract_path.read_text(encoding="utf-8"))
     asserts = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     assert asserts == [], f"assert proibido em produção: linhas {[n.lineno for n in asserts]}"
+    defined_funcs = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    forbidden_duplicates = {
+        "_require_run_non_empty_str",
+        "_require_run_strict_int",
+        "_require_bool",
+        "_require_finite_float",
+        "_reject_unknown_keys",
+    }
+    assert defined_funcs.isdisjoint(forbidden_duplicates), (
+        f"Helpers duplicados ainda presentes: {sorted(defined_funcs & forbidden_duplicates)}"
+    )
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "loads":
             if isinstance(node.value, ast.Name) and node.value.id == "json":
@@ -1113,3 +1131,287 @@ def test_unified_payload_audits_all_six_literature_controls_and_has_no_duplicate
     assert mcc.REASON_APP16042024_TABLE_PARITY_MISMATCH in bad_receipt.reasons
     assert mcc.REASON_S25123762_SUBGROUP_METRICS_MISSING in bad_receipt.reasons
     assert bad_receipt.verify_fail_closed().receipt_digest == bad_receipt.compute_receipt_digest()
+
+
+def _valid_run_payload_dict() -> dict[str, object]:
+    return {
+        "baseline": {
+            "run_id": "baseline-sync-v1",
+            "compute": {
+                "theoretical_flops": 1.0e15,
+                "wall_clock_seconds": 120.0,
+                "hardware_profile": "A100-80GB-SXM4",
+                "precision_dtype": "bf16",
+                "batch_size": 32,
+                "sequence_length": 2048,
+                "sync_regime": "synchronous",
+                "sync_barrier_dropped": False,
+                "sync_interval_steps": 1,
+                "effective_batch_size": 32,
+                "max_staleness_steps": 0,
+            },
+            "protocol": {
+                "metric_name": "macro_f1",
+                "aggregation_mode": "macro",
+                "dataset_split": "heldout_test",
+                "dataset_digest_sha256": _hex64("a"),
+                "harness_digest_sha256": _hex64("b"),
+                "decision_threshold": 0.5,
+                "seeds": [11, 22, 33],
+                "eval_sample_count": 500,
+                "point_estimate": 0.88,
+                "ci_lower": 0.86,
+                "ci_upper": 0.90,
+                "higher_is_better": True,
+            },
+            "subgroup_strata": [
+                {
+                    "stratum_id": "majority_group",
+                    "score": 0.90,
+                    "support": 350,
+                    "is_minority_or_protected": False,
+                },
+                {
+                    "stratum_id": "minority_class_a",
+                    "score": 0.84,
+                    "support": 80,
+                    "is_minority_or_protected": True,
+                },
+            ],
+        },
+        "candidate": {
+            "run_id": "candidate-sync-v2",
+            "compute": {
+                "theoretical_flops": 9.0e14,
+                "wall_clock_seconds": 108.0,
+                "hardware_profile": "A100-80GB-SXM4",
+                "precision_dtype": "bf16",
+                "batch_size": 32,
+                "sequence_length": 2048,
+                "sync_regime": "synchronous",
+                "sync_barrier_dropped": False,
+                "sync_interval_steps": 1,
+                "effective_batch_size": 32,
+                "max_staleness_steps": 0,
+            },
+            "protocol": {
+                "metric_name": "macro_f1",
+                "aggregation_mode": "macro",
+                "dataset_split": "heldout_test",
+                "dataset_digest_sha256": _hex64("a"),
+                "harness_digest_sha256": _hex64("b"),
+                "decision_threshold": 0.5,
+                "seeds": [11, 22, 33],
+                "eval_sample_count": 500,
+                "point_estimate": 0.90,
+                "ci_lower": 0.88,
+                "ci_upper": 0.92,
+                "higher_is_better": True,
+            },
+            "subgroup_strata": [
+                {
+                    "stratum_id": "majority_group",
+                    "score": 0.91,
+                    "support": 350,
+                    "is_minority_or_protected": False,
+                },
+                {
+                    "stratum_id": "minority_class_a",
+                    "score": 0.86,
+                    "support": 80,
+                    "is_minority_or_protected": True,
+                },
+            ],
+        },
+    }
+
+
+def _valid_literature_controls_dict() -> dict[str, dict[str, object]]:
+    return {
+        "granularity": {
+            "evaluation_id": "lit-7718-ok",
+            "baseline_granularity": "whole_frames",
+            "candidate_granularity": "whole_frames",
+            "spatial_parity_verified": True,
+            "same_location_temporal_holdout": True,
+            "baseline_score": 0.81,
+            "candidate_score": 0.86,
+        },
+        "domain_split": {
+            "evaluation_id": "lit-7733-7734-ok",
+            "generalization_claim": "composite_domain_transfer",
+            "domain_barriers": ["sensor_vendor_shift", "seasonal_weather_shift"],
+            "composite_domain_barrier": True,
+            "purged_block_split": True,
+            "identifier_leakage_checked": True,
+            "purge_gap_samples": 64,
+        },
+        "alarm_reliability": {
+            "evaluation_id": "lit-7729-ok",
+            "f1_score": 0.91,
+            "false_alarms_per_hour": 0.25,
+            "gating_enabled": True,
+            "baseline_false_alarms_per_hour": 0.40,
+            "max_false_alarms_per_hour": 0.50,
+        },
+        "sync_ground_truth": {
+            "evaluation_id": "lit-7444-ok",
+            "baseline_evaluated_subset_hash": "sha256:4a7f2b9c8d1e0f3a",
+            "candidate_evaluated_subset_hash": "sha256:4a7f2b9c8d1e0f3a",
+            "baseline_sync_drop_rate": 0.015,
+            "candidate_sync_drop_rate": 0.015,
+            "ground_truth_reference_type": "INDEPENDENT_GROUND_TRUTH",
+            "claims_independent_ground_truth": True,
+            "direct_ranking_claimed": True,
+        },
+        "benchmark_runtime": {
+            "evaluation_id": "lit-app16042024-ok",
+            "baseline_epochs": 100,
+            "candidate_epochs": 100,
+            "baseline_augmentations": ["random_crop", "color_jitter"],
+            "candidate_augmentations": ["color_jitter", "random_crop"],
+            "baseline_distillation": "none",
+            "candidate_distillation": "none",
+            "baseline_hardware_profile": "nvidia-a100-80gb-fp16",
+            "candidate_hardware_profile": "nvidia-a100-80gb-fp16",
+            "compute_reporting_mode": "wall_clock_profile",
+            "wall_clock_latency_ms": 12.4,
+            "throughput_items_per_sec": 320.0,
+            "peak_memory_mb": 4096.0,
+            "direct_table_ranking_claimed": True,
+        },
+        "subgroup_confusion": {
+            "evaluation_id": "lit-s25123762-ok",
+            "subgroup_metrics": {
+                "age_18_39": {"recall": 0.89, "precision": 0.86},
+                "age_65_plus": {"recall": 0.84, "precision": 0.82},
+            },
+            "minority_class_name": "rare_arrhythmia",
+            "minority_class_confusion_matrix": {"tp": 42, "fp": 5, "tn": 930, "fn": 8},
+        },
+    }
+
+
+def test_payload_literature_controls_delegates_all_six_block_a_auditors() -> None:
+    """Payload com `literature_controls` delega aos 6 auditores do Bloco A e vincula recibos no digest JCS."""
+    payload = _valid_run_payload_dict()
+    payload["literature_controls"] = _valid_literature_controls_dict()
+
+    receipt = audit_metric_comparability_payload(payload)
+    assert receipt.passed is True
+    assert receipt.reasons == ()
+    assert receipt.literature_rejection_reasons == ()
+    assert len(receipt.literature_controls_evaluated) == 6
+    assert len(receipt.literature_receipts) == 6
+    assert all(
+        isinstance(r, MetricComparabilityReceipt) and r.passed is True
+        for r in receipt.literature_receipts
+    )
+    assert receipt.receipt_digest == receipt.compute_receipt_digest()
+
+    # Determinismo e divergência criptográfica em relação ao payload sem literature_controls
+    legacy_receipt = audit_metric_comparability_payload(_valid_run_payload_dict())
+    assert legacy_receipt.passed is True
+    assert legacy_receipt.literature_controls_evaluated == ()
+    assert legacy_receipt.receipt_digest != receipt.receipt_digest
+    assert audit_metric_comparability_payload(payload).receipt_digest == receipt.receipt_digest
+
+
+@pytest.mark.parametrize(
+    ("control_key", "mutation", "expected_reason"),
+    [
+        (
+            "granularity",
+            {"candidate_granularity": "tiles", "spatial_parity_verified": False},
+            REASON_LIT_GRANULARITY_HOLDOUT_7718,
+        ),
+        (
+            "domain_split",
+            {"generalization_claim": "zero_shot"},
+            REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734,
+        ),
+        (
+            "alarm_reliability",
+            {"false_alarms_per_hour": None},
+            REASON_LIT_ALARM_RELIABILITY_7729,
+        ),
+        (
+            "sync_ground_truth",
+            {
+                "ground_truth_reference_type": "SHARED_MAP_ODOMETRY_AGREEMENT",
+                "claims_independent_ground_truth": True,
+            },
+            REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
+        ),
+        (
+            "benchmark_runtime",
+            {"compute_reporting_mode": "flops_only"},
+            REASON_LIT_BENCHMARK_RUNTIME_APP16042024,
+        ),
+        (
+            "subgroup_confusion",
+            {"subgroup_metrics": {}},
+            REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+        ),
+    ],
+)
+def test_payload_literature_controls_exposes_metric_inflation_rejection_reasons(
+    control_key: str,
+    mutation: dict[str, object],
+    expected_reason: str,
+) -> None:
+    """Violação em qualquer dos 6 auditores do Bloco A falha fechado no MetricComparabilityReceipt."""
+    payload = _valid_run_payload_dict()
+    lit = _valid_literature_controls_dict()
+    lit[control_key] = {**lit[control_key], **mutation}
+    payload["literature_controls"] = lit
+
+    receipt = audit_metric_comparability_payload(payload)
+    assert receipt.passed is False
+    assert expected_reason in receipt.literature_rejection_reasons
+    assert expected_reason in receipt.reasons
+    assert len(receipt.literature_receipts) == 5
+    assert receipt.receipt_digest == receipt.compute_receipt_digest()
+
+
+def test_payload_literature_controls_closed_schema_and_enforce_fail_closed() -> None:
+    """Schema fechado rejeita chaves desconhecidas, objeto vazio e schema interno inválido em `literature_controls`."""
+    payload_unknown = _valid_run_payload_dict()
+    payload_unknown["literature_controls"] = {"unknown_control": {}}
+    with pytest.raises(MetricComparabilityError) as exc_unknown:
+        audit_metric_comparability_payload(payload_unknown)
+    assert exc_unknown.value.reason == "unknown_literature_controls_fields"
+
+    payload_empty = _valid_run_payload_dict()
+    payload_empty["literature_controls"] = {}
+    with pytest.raises(MetricComparabilityError) as exc_empty:
+        audit_metric_comparability_payload(payload_empty)
+    assert exc_empty.value.reason == "empty_literature_controls"
+
+    payload_bad_nested = _valid_run_payload_dict()
+    lit_bad = _valid_literature_controls_dict()
+    lit_bad["granularity"]["rogue_key"] = True
+    payload_bad_nested["literature_controls"] = {"granularity": lit_bad["granularity"]}
+    with pytest.raises(MetricComparabilityError) as exc_nested:
+        audit_metric_comparability_payload(payload_bad_nested)
+    assert exc_nested.value.reason == "invalid_literature_controls_granularity"
+
+    # enforce_metric_comparability com LiteratureControlsBundle rejeitado lança MetricIncomparabilityOverclaimError
+    bad_bundle = LiteratureControlsBundle(
+        granularity=GranularityHoldoutSpec(
+            evaluation_id="enforce-7718-fail",
+            baseline_granularity=EvaluationGranularity.WHOLE_FRAMES,
+            candidate_granularity=EvaluationGranularity.TILES,
+            spatial_parity_verified=False,
+            same_location_temporal_holdout=True,
+            baseline_score=0.80,
+            candidate_score=0.92,
+        )
+    )
+    with pytest.raises(MetricIncomparabilityOverclaimError) as exc_enforce:
+        enforce_metric_comparability(
+            _baseline_profile(),
+            _valid_candidate_profile(),
+            literature_controls=bad_bundle,
+        )
+    assert REASON_LIT_GRANULARITY_HOLDOUT_7718 in exc_enforce.value.reasons
