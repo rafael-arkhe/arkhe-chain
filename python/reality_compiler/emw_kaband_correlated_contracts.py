@@ -1,8 +1,9 @@
 """Contratos de domínio `emw_kaband_correlated_phases` para o Reality Compiler (Frentes 5–7).
 
-Espelha o SSOT consolidado em ``rafael-arkhe/arkhe-os``
-(``ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1``, ``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` e
-``ARKHE-EMW-CORRELATED-PHASES-v0.1``) no perfil executável ``RealityIR.Physical``,
+Espelha o SSOT modular consolidado em ``rafael-arkhe/arkhe-os``
+(``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5 e
+``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7) no perfil executável
+``RealityIR.Physical``,
 definindo estruturas imutáveis (``dataclass(frozen=True)``), protocolos ``runtime_checkable``,
 regras de mapeamento para ``PhysicalMeasurement`` + ``DataOrigin`` e validação fail-closed
 (com zero usos de ``assert``, seguro sob ``python -O``) para:
@@ -36,6 +37,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from reality_compiler.canonical_ids import loads_strict_json_object
@@ -69,6 +71,12 @@ from reality_compiler.ir_contracts import (
 
 EMW_KABAND_CORRELATED_PROFILE_ID = "emw_kaband_correlated_phases"
 EMW_KABAND_CORRELATED_SCHEMA_VERSION = "0.1.0"
+EMW_KABAND_MTM_ANTENNA_CONTRACT_ID = "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"
+EMW_CORRELATED_PHASES_CONTRACT_ID = "ARKHE-EMW-CORRELATED-PHASES-v0.1"
+EMW_KABAND_CORRELATED_CONTRACT_IDS: tuple[str, str] = (
+    EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
+    EMW_CORRELATED_PHASES_CONTRACT_ID,
+)
 EMW_KABAND_CORRELATED_CONTRACT_ID = "ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1"
 
 HASSAN_2025_SENSORS_DOI = "doi:10.3390/s25113545"
@@ -161,6 +169,24 @@ class KaBandCorrelatedFront(str, Enum):
     FRONT_5_KA_BAND_MTM_ANTENNA = "front_5_ka_band_mtm_antenna"
     FRONT_6_C4_MIRRORLESS_ALTERMAGNET = "front_6_c4_mirrorless_altermagnet"
     FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW = "front_7_rhombohedral_hexalayer_cdw"
+
+
+FRONT_TO_CANONICAL_CONTRACT_ID: Mapping[KaBandCorrelatedFront, str] = MappingProxyType(
+    {
+        KaBandCorrelatedFront.FRONT_5_KA_BAND_MTM_ANTENNA: EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
+        KaBandCorrelatedFront.FRONT_6_C4_MIRRORLESS_ALTERMAGNET: EMW_CORRELATED_PHASES_CONTRACT_ID,
+        KaBandCorrelatedFront.FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW: EMW_CORRELATED_PHASES_CONTRACT_ID,
+    }
+)
+
+
+def resolve_canonical_contract_id(front: KaBandCorrelatedFront) -> str:
+    """Resolve o ``contract_id`` modular canônico (SSOT em ``arkhe-os``) para a frente."""
+    if not isinstance(front, KaBandCorrelatedFront):
+        raise OntologyValidationError(
+            f"Frente inválida para resolução de contract_id canônico: {front!r}."
+        )
+    return FRONT_TO_CANONICAL_CONTRACT_ID[front]
 
 
 class KaBandCorrelatedBackend(str, Enum):
@@ -1568,9 +1594,12 @@ __all__ = [
     "DIM_FREQUENCY",
     "DIM_MAGNETIC_FIELD",
     "DIM_TEMPERATURE",
+    "EMW_CORRELATED_PHASES_CONTRACT_ID",
     "EMW_KABAND_CORRELATED_CONTRACT_ID",
+    "EMW_KABAND_CORRELATED_CONTRACT_IDS",
     "EMW_KABAND_CORRELATED_PROFILE_ID",
     "EMW_KABAND_CORRELATED_SCHEMA_VERSION",
+    "EMW_KABAND_MTM_ANTENNA_CONTRACT_ID",
     "EXPERIMENTAL_BACKENDS",
     "FORBIDDEN_EXPERIMENTAL_ORIGINS",
     "FORBIDDEN_PROMOTION_SOURCES",
@@ -1579,6 +1608,7 @@ __all__ = [
     "FRONT_7_NUMERICAL_BACKENDS",
     "FRONT_ALLOWED_BACKENDS",
     "FRONT_EXPECTED_ENVELOPE_TYPE",
+    "FRONT_TO_CANONICAL_CONTRACT_ID",
     "GAIN_DIRECTIVITY_DB_TOLERANCE",
     "GHZ_TO_HZ_SCALE",
     "HASSAN_2025_KA_BAND_MTM_CST_ENVELOPE",
@@ -1618,5 +1648,6 @@ __all__ = [
     "KaBandCorrelatedVvuqVerdict",
     "KaBandMtmAntennaEnvelope",
     "RhombohedralHexalayerCdwEnvelope",
+    "resolve_canonical_contract_id",
     "sha256_jcs_digest",
 ]
