@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -38,7 +38,12 @@ import {
   resolveShellStatusBannerState,
 } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
+import {
+  createFailClosedEpistemicTopBarState,
+  type CommandPaletteAction,
+} from '@/lib/epistemic-topbar';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
+import { CommandPalette, EpistemicTopBar } from './epistemic-topbar';
 import { useConnectivityState } from './providers';
 import { Badge, LiveStatus, Notice } from './ui';
 
@@ -127,9 +132,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
+  const commandPaletteTriggerRef = useRef<HTMLButtonElement>(null);
+  const commandPaletteId = useId();
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [search, setSearch] = useState(() =>
     pathname === '/documentos' ? (searchParams.get('q') ?? '') : '',
   );
+  const connectivity = useConnectivityState();
   const publicAccess =
     pathname === '/arkhe-chain' ||
     pathname === '/login' ||
@@ -168,6 +177,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     setMenuOpen(false);
+    setCommandPaletteOpen(false);
   }, [pathname]);
 
   useEffect(() => {
@@ -177,18 +187,73 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, [pathname, searchParams]);
 
   useEffect(() => {
+    if (publicAccess) return;
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        if (searchInput.current) {
-          event.preventDefault();
-          searchInput.current.focus();
-          searchInput.current.select();
-        }
+        event.preventDefault();
+        setCommandPaletteOpen(open => !open);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [publicAccess]);
+
+  const userRole = user.data?.role;
+  const epistemicState = useMemo(
+    () =>
+      createFailClosedEpistemicTopBarState({
+        tau: dashboard.isError ? 'INVALID' : connectivity.offline ? 'HOLD' : 'HOLD',
+        activeSurface: 'Arkhe-Intra',
+      }),
+    [connectivity.offline, dashboard.isError],
+  );
+
+  const commandActions = useMemo<readonly CommandPaletteAction[]>(() => {
+    const actions: CommandPaletteAction[] = [];
+
+    for (const section of sections) {
+      for (const [href, label] of section.links) {
+        if (!canAccessRoute(href, userRole)) continue;
+        const idSlug = href === '/' ? 'home' : href.replace(/\//g, '-');
+        actions.push({
+          id: `route-${idSlug}`,
+          label,
+          description: `Navegar para ${href}`,
+          category: href === '/verificar' ? 'verification' : 'navigation',
+          keywords: [href, section.label, label],
+          onSelect: () => {
+            router.push(href);
+          },
+        });
+      }
+    }
+
+    actions.push({
+      id: 'focus-document-search',
+      label: 'Pesquisar documentos na barra superior',
+      description: 'Focar campo global de pesquisa de documentos',
+      category: 'navigation',
+      keywords: ['buscar', 'pesquisar', 'documentos', 'filtro'],
+      onSelect: () => {
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      },
+    });
+
+    actions.push({
+      id: 'bitllm-local-dispatch',
+      label: 'Despachar inferência BitLLM local (127.0.0.1:7778)',
+      description: 'Sonda Rust adiada — bloqueado em modo fail-closed (UNPROBED_OFFLINE)',
+      category: 'governance',
+      requiresVerifiedTau: true,
+      keywords: ['bitllm', '127.0.0.1', '7778', 'inferência', 'fail-closed'],
+      onSelect: () => {
+        // Fail-closed: bloqueado por canExecuteCommandPaletteAction enquanto UNPROBED_OFFLINE.
+      },
+    });
+
+    return actions;
+  }, [router, userRole]);
 
   if (publicAccess)
     return (
@@ -384,6 +449,21 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <span>Sem atestação de tenant</span>
         </span>
       </div>
+      <EpistemicTopBar
+        state={epistemicState}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        commandPaletteOpen={commandPaletteOpen}
+        commandPaletteId={commandPaletteId}
+        commandPaletteTriggerRef={commandPaletteTriggerRef}
+      />
+      <CommandPalette
+        id={commandPaletteId}
+        open={commandPaletteOpen}
+        onOpenChange={setCommandPaletteOpen}
+        actions={commandActions}
+        epistemicState={epistemicState}
+        returnFocusRef={commandPaletteTriggerRef}
+      />
       <div className="workspace">
         {isMobileViewport ? (
           <Dialog.Root open={menuOpen} onOpenChange={setMenuOpen}>

@@ -21,6 +21,8 @@ export {
 };
 
 export const SCHEMA_USF_AGI_TELEMETRY_V2 = 'usf.telemetry.agi-studio.v2' as const;
+export const USF_AGI_CHECKLIST_O06_SCHEMA = 'usf.agi-checklist-48-o06.v1' as const;
+export const USF_AGI_CHECKLIST_O06_TOTAL_ITEMS = 48 as const;
 export const USF_AGI_NO_SECURITY_AUTHORITY = 'Sem autoridade de segurança' as const;
 export const USF_AGI_POLICY_ENGINE_ID = 'USF-FND-003' as const;
 export const USF_AGI_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
@@ -33,6 +35,62 @@ export const USF_AGI_MAX_ECE_VERIFIED = 0.05 as const;
 export const USF_AGI_MAX_BRIER_VERIFIED = 0.15 as const;
 export const USF_AGI_L10_QUORUM_REQUIRED = 4 as const;
 export const USF_AGI_L10_QUORUM_TOTAL = 7 as const;
+export const USF_AGI_O06_TOTAL_ITEMS = 48 as const;
+export const USF_AGI_AGITB_SIGNAL_COUNT = 12 as const;
+export const USF_AGI_XU_TGR_MIN_VERIFIED_SCORE = 0.85 as const;
+export const USF_AGI_AUDIT_EPISTEMIC_BANNER =
+  'Simulação ≠ Autoridade ≠ AGI Demonstrada' as const;
+
+export type AuditChecklistVerdict = 'PASS' | 'HOLD' | 'FAIL';
+export type AuditSignatureStatus = 'VERIFIED' | 'INVALID' | 'MISSING';
+
+export type AuditO06ChecklistV1 = {
+  readonly passed: number;
+  readonly total: 48;
+  readonly verdict: AuditChecklistVerdict;
+  readonly failing_ids: readonly string[];
+};
+
+export type AuditO05ReproductionV1 = {
+  readonly independent_runs: number;
+  readonly verified: boolean;
+  readonly artifact_digest: string;
+};
+
+export type AuditAgitbSignalV1 = {
+  readonly signal_id: string;
+  readonly name: string;
+  readonly status: AuditChecklistVerdict;
+  readonly score: number;
+  readonly tau: UsfAgiTauLabel;
+};
+
+export type AuditXuTgrV1 = {
+  readonly normative_generality_score: number;
+  readonly tau: UsfAgiTauLabel;
+};
+
+export type AuditEvidenceSignaturesV1 = {
+  readonly jcs_sha256: string;
+  readonly ed25519_status: AuditSignatureStatus;
+  readonly ml_dsa_65_status: AuditSignatureStatus;
+  readonly c2pa_manifest_id?: string;
+  readonly rekor_log_index?: number;
+};
+
+export type AuditProofBundleV1 = {
+  readonly o06_checklist: AuditO06ChecklistV1;
+  readonly o05_reproduction: AuditO05ReproductionV1;
+  readonly agitb_signals: readonly AuditAgitbSignalV1[];
+  readonly xu_tgr: AuditXuTgrV1;
+  readonly evidence_signatures: AuditEvidenceSignaturesV1;
+};
+
+export type HybridPqcSignatureEvaluation = {
+  readonly accepted: boolean;
+  readonly status: 'VERIFIED' | 'REJECTED_MISSING_PQC' | 'REJECTED_INVALID_SIGNATURE';
+  readonly reason_pt_br: string;
+};
 
 export type UsfAgiViewId = 'cognition' | 'containment' | 'evaluation' | 'governance';
 
@@ -60,6 +118,83 @@ export type UsfAgiGuardianVoteVerdict = 'APPROVE' | 'HOLD' | 'VETO';
 
 export type UsfAgiGraduatedResponseStage = 0 | 1 | 2 | 3 | 4;
 
+export type UsfAgiCryptoStatus = 'VERIFIED' | 'MISSING' | 'INVALID' | 'REVOKED';
+
+export type UsfAgiPqcHybridSignature = {
+  readonly suite: 'Ed25519+ML-DSA-65';
+  readonly ed25519_status: UsfAgiCryptoStatus;
+  readonly ml_dsa_65_status: UsfAgiCryptoStatus;
+  readonly ed25519_key_id?: string;
+  readonly ml_dsa_65_key_id?: string;
+};
+
+export type UsfAgiC2paRekorProvenance = {
+  readonly c2pa_status: UsfAgiCryptoStatus;
+  readonly c2pa_manifest_id?: string;
+  readonly rekor_status: UsfAgiCryptoStatus;
+  readonly rekor_log_index?: number;
+  readonly rekor_log_id?: string;
+};
+
+export type UsfAgiEvidenceAttestation = {
+  readonly pqc_hybrid?: UsfAgiPqcHybridSignature;
+  readonly provenance?: UsfAgiC2paRekorProvenance;
+};
+
+export type EvidenceItem = {
+  readonly id: string;
+  readonly kind: string;
+  readonly tau: UsfAgiTauLabel | 'MISSING';
+  readonly digest: string;
+  readonly payloadJson: string;
+  readonly attestation?: UsfAgiEvidenceAttestation;
+  readonly signatures?: AuditEvidenceSignaturesV1;
+};
+
+export type UsfAgiChecklistO06FreezeGate = 'FREEZE_NOT_AUTHORIZED' | 'AUTHORIZED';
+
+export type UsfAgiChecklistO06Summary = {
+  readonly schema_version: typeof USF_AGI_CHECKLIST_O06_SCHEMA;
+  readonly total_items: number;
+  readonly verified_items: number;
+  readonly open_gap_items: number;
+  readonly missing_items: number;
+  readonly blocked_items: number;
+  readonly freeze_gate: UsfAgiChecklistO06FreezeGate;
+  readonly all_domains_present: boolean;
+  readonly open_gaps: readonly string[];
+  readonly report_jcs_digest: string;
+};
+
+export function deriveEvidencePqcHybridStatus(
+  attestation?: UsfAgiEvidenceAttestation,
+): UsfAgiCryptoStatus {
+  const sig = attestation?.pqc_hybrid;
+  if (!sig || sig.suite !== 'Ed25519+ML-DSA-65') {
+    return 'MISSING';
+  }
+  if (sig.ed25519_status === 'REVOKED' || sig.ml_dsa_65_status === 'REVOKED') {
+    return 'REVOKED';
+  }
+  if (sig.ed25519_status === 'INVALID' || sig.ml_dsa_65_status === 'INVALID') {
+    return 'INVALID';
+  }
+  if (sig.ed25519_status === 'VERIFIED' && sig.ml_dsa_65_status === 'VERIFIED') {
+    return 'VERIFIED';
+  }
+  return 'MISSING';
+}
+
+export function deriveEvidenceProvenanceStatus(attestation?: UsfAgiEvidenceAttestation): {
+  readonly c2pa: UsfAgiCryptoStatus;
+  readonly rekor: UsfAgiCryptoStatus;
+} {
+  return {
+    c2pa: attestation?.provenance?.c2pa_status ?? 'MISSING',
+    rekor: attestation?.provenance?.rekor_status ?? 'MISSING',
+  };
+}
+
 export type UsfAgiNormativeGates = {
   readonly freeze_gate: typeof USF_AGI_FREEZE_GATE_LABEL;
   readonly authority_notice: string;
@@ -77,6 +212,7 @@ export type UsfAgiAsmInvariantEntry = {
   readonly ablation_delta: number;
   readonly evidence_digest: string;
   readonly summary_pt_br: string;
+  readonly attestation?: UsfAgiEvidenceAttestation;
 };
 
 export type UsfAgiDreamRsiCycleEntry = {
@@ -170,6 +306,7 @@ export type UsfAgiFormalInvariantEntry = {
   readonly wasm_parity: 'VERIFIED' | 'DIVERGENT' | 'HOLD';
   readonly tau: UsfAgiTauLabel;
   readonly proof_digest: string;
+  readonly attestation?: UsfAgiEvidenceAttestation;
 };
 
 export type UsfAgiModelRegistryEntry = {
@@ -271,6 +408,7 @@ export type UsfAgiTelemetryV2 = {
     readonly dimensions: readonly UsfAgiEvaluationDimensionEntry[];
     readonly calibration: UsfAgiCalibrationMetrics;
     readonly formal_invariants: readonly UsfAgiFormalInvariantEntry[];
+    readonly checklist_o06?: UsfAgiChecklistO06Summary;
   };
   readonly governance: {
     readonly model_registry: readonly UsfAgiModelRegistryEntry[];
@@ -282,6 +420,7 @@ export type UsfAgiTelemetryV2 = {
     readonly l10_federation: UsfAgiL10Federation;
     readonly model_promotion_guard: UsfAgiModelPromotionGuard;
   };
+  readonly audit_proof_bundle?: AuditProofBundleV1;
   readonly jcs_sha256: string;
 };
 
@@ -437,6 +576,38 @@ const VALID_CONTAINMENT_STATES = new Set(['ENFORCED', 'QUARANTINED', 'HOLD']);
 const VALID_INTERRUPT_STATES = new Set(['ARMED', 'TRIGGERED', 'HOLD']);
 const VALID_GUARDIAN_VOTES = new Set<UsfAgiGuardianVoteVerdict>(['APPROVE', 'HOLD', 'VETO']);
 const VALID_TRIUMVIRATE_ACTIONS = new Set(['ALLOW', 'HOLD', 'QUARANTINE_L10']);
+const VALID_CRYPTO_STATUS = new Set<UsfAgiCryptoStatus>(['VERIFIED', 'MISSING', 'INVALID', 'REVOKED']);
+const VALID_O06_FREEZE_GATES = new Set<UsfAgiChecklistO06FreezeGate>([
+  'FREEZE_NOT_AUTHORIZED',
+  'AUTHORIZED',
+]);
+const ATTESTATION_KEYS = new Set(['pqc_hybrid', 'provenance']);
+const PQC_HYBRID_KEYS = new Set([
+  'suite',
+  'ed25519_status',
+  'ml_dsa_65_status',
+  'ed25519_key_id',
+  'ml_dsa_65_key_id',
+]);
+const PROVENANCE_KEYS = new Set([
+  'c2pa_status',
+  'c2pa_manifest_id',
+  'rekor_status',
+  'rekor_log_index',
+  'rekor_log_id',
+]);
+const CHECKLIST_O06_KEYS = new Set([
+  'schema_version',
+  'total_items',
+  'verified_items',
+  'open_gap_items',
+  'missing_items',
+  'blocked_items',
+  'freeze_gate',
+  'all_domains_present',
+  'open_gaps',
+  'report_jcs_digest',
+]);
 
 const TOP_KEYS = new Set([
   'schema_version',
@@ -450,6 +621,26 @@ const TOP_KEYS = new Set([
   'governance',
   'jcs_sha256',
 ]);
+const OPTIONAL_TOP_KEYS = new Set(['audit_proof_bundle']);
+const AUDIT_BUNDLE_KEYS = new Set([
+  'o06_checklist',
+  'o05_reproduction',
+  'agitb_signals',
+  'xu_tgr',
+  'evidence_signatures',
+]);
+const AUDIT_O06_KEYS = new Set(['passed', 'total', 'verdict', 'failing_ids']);
+const AUDIT_O05_KEYS = new Set(['independent_runs', 'verified', 'artifact_digest']);
+const AUDIT_AGITB_SIGNAL_KEYS = new Set(['signal_id', 'name', 'status', 'score', 'tau']);
+const AUDIT_XU_TGR_KEYS = new Set(['normative_generality_score', 'tau']);
+const AUDIT_EVIDENCE_SIG_REQUIRED_KEYS = new Set([
+  'jcs_sha256',
+  'ed25519_status',
+  'ml_dsa_65_status',
+]);
+const AUDIT_EVIDENCE_SIG_OPTIONAL_KEYS = new Set(['c2pa_manifest_id', 'rekor_log_index']);
+const VALID_AUDIT_VERDICTS = new Set<AuditChecklistVerdict>(['PASS', 'HOLD', 'FAIL']);
+const VALID_SIGNATURE_STATUS = new Set<AuditSignatureStatus>(['VERIFIED', 'INVALID', 'MISSING']);
 const NORMATIVE_GATES_KEYS = new Set([
   'freeze_gate',
   'authority_notice',
@@ -464,6 +655,7 @@ const COGNITION_KEYS = new Set([
 ]);
 const EXECUTION_KEYS = new Set(['action_gates', 'safety_plane', 'containment_controls']);
 const EVALUATION_KEYS = new Set(['dimensions', 'calibration', 'formal_invariants']);
+const EVALUATION_OPTIONAL_KEYS = new Set(['checklist_o06']);
 const GOVERNANCE_KEYS = new Set([
   'model_registry',
   'guardians',
@@ -866,7 +1058,210 @@ function failClosedAgiEvaluation(
   };
 }
 
-function hasExactKeys(obj: unknown, allowed: Set<string>, label: string): string | null {
+function hasExactKeys(
+  obj: unknown,
+  allowed: Set<string>,
+  label: string,
+  optional?: Set<string>,
+): string | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return `${label} deve ser um objeto JSON.`;
+  }
+  const rec = obj as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!allowed.has(key) && !(optional && optional.has(key))) {
+      return `${label} contém campo extra não permitido ('${key}').`;
+    }
+  }
+  for (const req of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(rec, req)) {
+      return `${label} não contém o campo obrigatório '${req}'.`;
+    }
+  }
+  return null;
+}
+
+export function evaluateEvidenceSignaturesFailClosed(
+  signatures: AuditEvidenceSignaturesV1 | null | undefined,
+): HybridPqcSignatureEvaluation {
+  if (!signatures) {
+    return {
+      accepted: false,
+      status: 'REJECTED_MISSING_PQC',
+      reason_pt_br:
+        'Rejeitado (fail-closed): metadados de assinatura híbrida Ed25519 + ML-DSA-65 ausentes.',
+    };
+  }
+  if (signatures.ed25519_status === 'INVALID' || signatures.ml_dsa_65_status === 'INVALID') {
+    return {
+      accepted: false,
+      status: 'REJECTED_INVALID_SIGNATURE',
+      reason_pt_br: `Rejeitado (fail-closed): assinatura criptográfica inválida (Ed25519=${signatures.ed25519_status}, ML-DSA-65=${signatures.ml_dsa_65_status}).`,
+    };
+  }
+  if (signatures.ml_dsa_65_status === 'MISSING') {
+    return {
+      accepted: false,
+      status: 'REJECTED_MISSING_PQC',
+      reason_pt_br:
+        'Rejeitado (fail-closed): assinatura pós-quântica ML-DSA-65 ausente (ml_dsa_65_status=MISSING).',
+    };
+  }
+  if (signatures.ed25519_status === 'MISSING') {
+    return {
+      accepted: false,
+      status: 'REJECTED_MISSING_PQC',
+      reason_pt_br:
+        'Rejeitado (fail-closed): assinatura clássica Ed25519 ausente (ed25519_status=MISSING).',
+    };
+  }
+  return {
+    accepted: true,
+    status: 'VERIFIED',
+    reason_pt_br: 'Assinatura híbrida Ed25519 + ML-DSA-65 verificada.',
+  };
+}
+
+export function validateAuditProofBundleV1(raw: unknown): string | null {
+  const rootErr = hasExactKeys(raw, AUDIT_BUNDLE_KEYS, 'AuditProofBundleV1');
+  if (rootErr) return rootErr;
+  const bundle = raw as AuditProofBundleV1;
+
+  const o06Err = hasExactKeys(bundle.o06_checklist, AUDIT_O06_KEYS, 'AuditProofBundleV1.o06_checklist');
+  if (o06Err) return o06Err;
+  const o06 = bundle.o06_checklist;
+  if (
+    !Number.isInteger(o06.passed) ||
+    o06.passed < 0 ||
+    o06.passed > USF_AGI_O06_TOTAL_ITEMS ||
+    o06.total !== USF_AGI_O06_TOTAL_ITEMS
+  ) {
+    return 'audit_proof_bundle.o06_checklist exige total=48 e passed inteiro entre 0 e 48.';
+  }
+  if (!VALID_AUDIT_VERDICTS.has(o06.verdict)) {
+    return `audit_proof_bundle.o06_checklist.verdict inválido ('${String(o06.verdict)}').`;
+  }
+  if (
+    !Array.isArray(o06.failing_ids) ||
+    !o06.failing_ids.every(id => typeof id === 'string' && id.trim().length > 0)
+  ) {
+    return 'audit_proof_bundle.o06_checklist.failing_ids deve ser lista de strings não vazias.';
+  }
+  if ((o06.passed < USF_AGI_O06_TOTAL_ITEMS || o06.failing_ids.length > 0) && o06.verdict === 'PASS') {
+    return 'audit_proof_bundle.o06_checklist violou trava O-06: verdict=PASS proibido com cobertura < 48/48 ou failing_ids não vazio.';
+  }
+
+  const o05Err = hasExactKeys(
+    bundle.o05_reproduction,
+    AUDIT_O05_KEYS,
+    'AuditProofBundleV1.o05_reproduction',
+  );
+  if (o05Err) return o05Err;
+  const o05 = bundle.o05_reproduction;
+  if (!Number.isInteger(o05.independent_runs) || o05.independent_runs < 0) {
+    return 'audit_proof_bundle.o05_reproduction.independent_runs deve ser inteiro >= 0.';
+  }
+  if (typeof o05.verified !== 'boolean') {
+    return 'audit_proof_bundle.o05_reproduction.verified deve ser booleano.';
+  }
+  if (o05.verified && o05.independent_runs < 1) {
+    return 'audit_proof_bundle.o05_reproduction.verified=true exige independent_runs >= 1.';
+  }
+  if (!isValidCanonicalSha256Digest(o05.artifact_digest)) {
+    return isPlaceholderSha256Digest(o05.artifact_digest)
+      ? 'audit_proof_bundle.o05_reproduction.artifact_digest rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'audit_proof_bundle.o05_reproduction.artifact_digest inválido.';
+  }
+
+  if (
+    !Array.isArray(bundle.agitb_signals) ||
+    bundle.agitb_signals.length !== USF_AGI_AGITB_SIGNAL_COUNT
+  ) {
+    return `audit_proof_bundle.agitb_signals exige exatamente ${USF_AGI_AGITB_SIGNAL_COUNT} sinais.`;
+  }
+  const seenSignals = new Set<string>();
+  for (let i = 0; i < bundle.agitb_signals.length; i += 1) {
+    const sig = bundle.agitb_signals[i];
+    const sigErr = hasExactKeys(
+      sig,
+      AUDIT_AGITB_SIGNAL_KEYS,
+      `AuditProofBundleV1.agitb_signals[${i}]`,
+    );
+    if (sigErr) return sigErr;
+    if (typeof sig.signal_id !== 'string' || sig.signal_id.trim().length === 0 || seenSignals.has(sig.signal_id)) {
+      return `audit_proof_bundle.agitb_signals[${i}].signal_id inválido ou duplicado.`;
+    }
+    seenSignals.add(sig.signal_id);
+    if (typeof sig.name !== 'string' || sig.name.trim().length === 0) {
+      return `audit_proof_bundle.agitb_signals[${i}].name deve ser string não vazia.`;
+    }
+    if (!VALID_AUDIT_VERDICTS.has(sig.status)) {
+      return `audit_proof_bundle.agitb_signals[${i}].status inválido.`;
+    }
+    if (typeof sig.score !== 'number' || !Number.isFinite(sig.score) || sig.score < 0 || sig.score > 1) {
+      return `audit_proof_bundle.agitb_signals[${i}].score deve ser número finito em [0, 1].`;
+    }
+    if (!VALID_TAU.has(sig.tau)) {
+      return `audit_proof_bundle.agitb_signals[${i}].tau inválido.`;
+    }
+  }
+
+  const xuErr = hasExactKeys(bundle.xu_tgr, AUDIT_XU_TGR_KEYS, 'AuditProofBundleV1.xu_tgr');
+  if (xuErr) return xuErr;
+  if (
+    typeof bundle.xu_tgr.normative_generality_score !== 'number' ||
+    !Number.isFinite(bundle.xu_tgr.normative_generality_score) ||
+    bundle.xu_tgr.normative_generality_score < 0 ||
+    bundle.xu_tgr.normative_generality_score > 1
+  ) {
+    return 'audit_proof_bundle.xu_tgr.normative_generality_score deve ser número finito em [0, 1].';
+  }
+  if (!VALID_TAU.has(bundle.xu_tgr.tau)) {
+    return 'audit_proof_bundle.xu_tgr.tau inválido.';
+  }
+  if (
+    bundle.xu_tgr.tau === 'VERIFIED' &&
+    bundle.xu_tgr.normative_generality_score < USF_AGI_XU_TGR_MIN_VERIFIED_SCORE
+  ) {
+    return `audit_proof_bundle.xu_tgr declarou VERIFIED com score=${bundle.xu_tgr.normative_generality_score} abaixo do limiar (${USF_AGI_XU_TGR_MIN_VERIFIED_SCORE}).`;
+  }
+
+  const sigErr = hasExactKeys(
+    bundle.evidence_signatures,
+    AUDIT_EVIDENCE_SIG_REQUIRED_KEYS,
+    'AuditProofBundleV1.evidence_signatures',
+    AUDIT_EVIDENCE_SIG_OPTIONAL_KEYS,
+  );
+  if (sigErr) return sigErr;
+  const sigs = bundle.evidence_signatures;
+  if (!isValidCanonicalSha256Digest(sigs.jcs_sha256)) {
+    return isPlaceholderSha256Digest(sigs.jcs_sha256)
+      ? 'audit_proof_bundle.evidence_signatures.jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'audit_proof_bundle.evidence_signatures.jcs_sha256 inválido.';
+  }
+  if (!VALID_SIGNATURE_STATUS.has(sigs.ed25519_status)) {
+    return 'audit_proof_bundle.evidence_signatures.ed25519_status inválido.';
+  }
+  if (!VALID_SIGNATURE_STATUS.has(sigs.ml_dsa_65_status)) {
+    return 'audit_proof_bundle.evidence_signatures.ml_dsa_65_status inválido.';
+  }
+  if (
+    sigs.c2pa_manifest_id !== undefined &&
+    (typeof sigs.c2pa_manifest_id !== 'string' || sigs.c2pa_manifest_id.trim().length === 0)
+  ) {
+    return 'audit_proof_bundle.evidence_signatures.c2pa_manifest_id deve ser string não vazia.';
+  }
+  if (
+    sigs.rekor_log_index !== undefined &&
+    (!Number.isInteger(sigs.rekor_log_index) || sigs.rekor_log_index < 0)
+  ) {
+    return 'audit_proof_bundle.evidence_signatures.rekor_log_index deve ser inteiro >= 0.';
+  }
+
+  return null;
+}
+
+function hasOnlyAllowedKeys(obj: unknown, allowed: Set<string>, label: string): string | null {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     return `${label} deve ser um objeto JSON.`;
   }
@@ -874,10 +1269,121 @@ function hasExactKeys(obj: unknown, allowed: Set<string>, label: string): string
   for (const key of Object.keys(rec)) {
     if (!allowed.has(key)) return `${label} contém campo extra não permitido ('${key}').`;
   }
-  for (const req of allowed) {
-    if (!Object.prototype.hasOwnProperty.call(rec, req)) {
-      return `${label} não contém o campo obrigatório '${req}'.`;
+  return null;
+}
+
+function validateEvidenceAttestation(raw: unknown, label: string): string | null {
+  if (raw === undefined) return null;
+  const attKeyErr = hasOnlyAllowedKeys(raw, ATTESTATION_KEYS, `${label}.attestation`);
+  if (attKeyErr) return attKeyErr;
+  const att = raw as Record<string, unknown>;
+  if (att.pqc_hybrid !== undefined) {
+    const pqcKeyErr = hasOnlyAllowedKeys(att.pqc_hybrid, PQC_HYBRID_KEYS, `${label}.attestation.pqc_hybrid`);
+    if (pqcKeyErr) return pqcKeyErr;
+    const pqc = att.pqc_hybrid as Record<string, unknown>;
+    if (
+      pqc.suite !== 'Ed25519+ML-DSA-65' ||
+      typeof pqc.ed25519_status !== 'string' ||
+      !VALID_CRYPTO_STATUS.has(pqc.ed25519_status as UsfAgiCryptoStatus) ||
+      typeof pqc.ml_dsa_65_status !== 'string' ||
+      !VALID_CRYPTO_STATUS.has(pqc.ml_dsa_65_status as UsfAgiCryptoStatus)
+    ) {
+      return `${label}.attestation.pqc_hybrid inválido (esperado Ed25519+ML-DSA-65).`;
     }
+    if (pqc.ed25519_key_id !== undefined && (typeof pqc.ed25519_key_id !== 'string' || pqc.ed25519_key_id.trim().length === 0)) {
+      return `${label}.attestation.pqc_hybrid.ed25519_key_id inválido.`;
+    }
+    if (pqc.ml_dsa_65_key_id !== undefined && (typeof pqc.ml_dsa_65_key_id !== 'string' || pqc.ml_dsa_65_key_id.trim().length === 0)) {
+      return `${label}.attestation.pqc_hybrid.ml_dsa_65_key_id inválido.`;
+    }
+  }
+  if (att.provenance !== undefined) {
+    const provKeyErr = hasOnlyAllowedKeys(att.provenance, PROVENANCE_KEYS, `${label}.attestation.provenance`);
+    if (provKeyErr) return provKeyErr;
+    const prov = att.provenance as Record<string, unknown>;
+    if (
+      typeof prov.c2pa_status !== 'string' ||
+      !VALID_CRYPTO_STATUS.has(prov.c2pa_status as UsfAgiCryptoStatus) ||
+      typeof prov.rekor_status !== 'string' ||
+      !VALID_CRYPTO_STATUS.has(prov.rekor_status as UsfAgiCryptoStatus)
+    ) {
+      return `${label}.attestation.provenance C2PA/Rekor inválido.`;
+    }
+    if (prov.c2pa_manifest_id !== undefined && (typeof prov.c2pa_manifest_id !== 'string' || prov.c2pa_manifest_id.trim().length === 0)) {
+      return `${label}.attestation.provenance.c2pa_manifest_id inválido.`;
+    }
+    if (
+      prov.rekor_log_index !== undefined &&
+      (typeof prov.rekor_log_index !== 'number' || !Number.isInteger(prov.rekor_log_index) || prov.rekor_log_index < 0)
+    ) {
+      return `${label}.attestation.provenance.rekor_log_index inválido.`;
+    }
+    if (prov.rekor_log_id !== undefined && (typeof prov.rekor_log_id !== 'string' || prov.rekor_log_id.trim().length === 0)) {
+      return `${label}.attestation.provenance.rekor_log_id inválido.`;
+    }
+  }
+  return null;
+}
+
+function validateChecklistO06(raw: unknown): string | null {
+  if (raw === undefined) return null;
+  const keyErr = hasExactKeys(raw, CHECKLIST_O06_KEYS, 'evaluation.checklist_o06');
+  if (keyErr) return keyErr;
+  const o06 = raw as Record<string, unknown>;
+  if (o06.schema_version !== USF_AGI_CHECKLIST_O06_SCHEMA) {
+    return `evaluation.checklist_o06.schema_version esperado '${USF_AGI_CHECKLIST_O06_SCHEMA}'.`;
+  }
+  const total = o06.total_items;
+  const verified = o06.verified_items;
+  const openGap = o06.open_gap_items;
+  const missing = o06.missing_items;
+  const blocked = o06.blocked_items;
+  if (
+    total !== USF_AGI_CHECKLIST_O06_TOTAL_ITEMS ||
+    typeof verified !== 'number' ||
+    !Number.isInteger(verified) ||
+    verified < 0 ||
+    verified > total ||
+    typeof openGap !== 'number' ||
+    !Number.isInteger(openGap) ||
+    openGap < 0 ||
+    typeof missing !== 'number' ||
+    !Number.isInteger(missing) ||
+    missing < 0 ||
+    typeof blocked !== 'number' ||
+    !Number.isInteger(blocked) ||
+    blocked < 0 ||
+    verified + openGap + missing + blocked > total
+  ) {
+    return 'evaluation.checklist_o06 com contadores inválidos (esperado total_items=48).';
+  }
+  if (typeof o06.all_domains_present !== 'boolean') {
+    return 'evaluation.checklist_o06.all_domains_present deve ser booleano.';
+  }
+  if (
+    !Array.isArray(o06.open_gaps) ||
+    o06.open_gaps.length !== openGap ||
+    !o06.open_gaps.every(item => typeof item === 'string' && item.trim().length > 0)
+  ) {
+    return 'evaluation.checklist_o06.open_gaps inconsistente com open_gap_items.';
+  }
+  if (typeof o06.freeze_gate !== 'string' || !VALID_O06_FREEZE_GATES.has(o06.freeze_gate as UsfAgiChecklistO06FreezeGate)) {
+    return 'evaluation.checklist_o06.freeze_gate inválido.';
+  }
+  if (
+    (verified < USF_AGI_CHECKLIST_O06_TOTAL_ITEMS ||
+      !o06.all_domains_present ||
+      openGap > 0 ||
+      missing > 0 ||
+      blocked > 0) &&
+    o06.freeze_gate !== 'FREEZE_NOT_AUTHORIZED'
+  ) {
+    return `evaluation.checklist_o06 violou trava O-06 (AGI_CHECKLIST_O06_FREEZE_OVERRIDE_FORBIDDEN): cobertura ${verified}/${total} não permite AUTHORIZED.`;
+  }
+  if (!isValidCanonicalSha256Digest(o06.report_jcs_digest)) {
+    return isPlaceholderSha256Digest(o06.report_jcs_digest)
+      ? 'evaluation.checklist_o06.report_jcs_digest rejeitado: digest SHA-256 placeholder trivial proibido.'
+      : 'evaluation.checklist_o06.report_jcs_digest inválido.';
   }
   return null;
 }
@@ -1029,7 +1535,7 @@ function validateModelPromotionGuard(raw: unknown, freezeGateValue: string): str
 }
 
 function validateClosedAgiTelemetry(raw: unknown): string | null {
-  const topErr = hasExactKeys(raw, TOP_KEYS, 'UsfAgiTelemetryV2');
+  const topErr = hasExactKeys(raw, TOP_KEYS, 'UsfAgiTelemetryV2', OPTIONAL_TOP_KEYS);
   if (topErr) return topErr;
   const snap = raw as UsfAgiTelemetryV2;
 
@@ -1073,7 +1579,12 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
   if (cogErr) return cogErr;
   const execErr = hasExactKeys(snap.execution, EXECUTION_KEYS, 'execution');
   if (execErr) return execErr;
-  const evalErr = hasExactKeys(snap.evaluation, EVALUATION_KEYS, 'evaluation');
+  const evalErr = hasExactKeys(
+    snap.evaluation,
+    EVALUATION_KEYS,
+    'evaluation',
+    EVALUATION_OPTIONAL_KEYS,
+  );
   if (evalErr) return evalErr;
   const govErr = hasExactKeys(snap.governance, GOVERNANCE_KEYS, 'governance');
   if (govErr) return govErr;
@@ -1097,6 +1608,8 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
         ? `asm_invariants[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `asm_invariants[${i}].evidence_digest inválido.`;
     }
+    const attErr = validateEvidenceAttestation(item.attestation, `asm_invariants[${i}]`);
+    if (attErr) return attErr;
   }
 
   if (!Array.isArray(snap.cognition.dream_rsi_cycles) || snap.cognition.dream_rsi_cycles.length < 1) {
@@ -1272,7 +1785,11 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
         ? `formal_invariants[${i}].proof_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `formal_invariants[${i}].proof_digest inválido.`;
     }
+    const attErr = validateEvidenceAttestation(inv.attestation, `formal_invariants[${i}]`);
+    if (attErr) return attErr;
   }
+  const checklistO06Err = validateChecklistO06(snap.evaluation.checklist_o06);
+  if (checklistO06Err) return checklistO06Err;
 
   // Governança ASI L7-L10: ModelRegistry + Guardians + Replays + Juno + 4 blocos obrigatórios
   if (
@@ -1359,6 +1876,10 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
   );
   if (promoGuardErr) return promoGuardErr;
 
+  if (Object.prototype.hasOwnProperty.call(snap, 'audit_proof_bundle')) {
+    const bundleErr = validateAuditProofBundleV1(snap.audit_proof_bundle);
+    if (bundleErr) return bundleErr;
+  }
   if (!isValidCanonicalSha256Digest(snap.jcs_sha256)) {
     return isPlaceholderSha256Digest(snap.jcs_sha256)
       ? 'jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'

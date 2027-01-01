@@ -291,6 +291,29 @@ class ExternalReproductionReport:
             "report_jcs_digest": self.report_jcs_digest,
         }
 
+    def to_o05_reproduction_bundle_dict(self, independent_runs: int = 1) -> dict[str, Any]:
+        """Serializa o relatório O-05 no formato fechado ``AuditProofBundleV1.o05_reproduction``."""
+        if not _is_strict_int(independent_runs) or independent_runs < 0:
+            raise ExternalReproductionError(
+                O05FailureCode.CLOSED_SCHEMA_VIOLATION,
+                "independent_runs deve ser inteiro >= 0.",
+            )
+        is_verified = (
+            self.status == VerificationStatus.VERIFIED
+            and independent_runs >= 1
+            and self.payload_jcs_digest is not None
+        )
+        artifact_digest = (
+            self.payload_jcs_digest
+            if self.payload_jcs_digest is not None
+            else self.report_jcs_digest
+        )
+        return {
+            "independent_runs": independent_runs,
+            "verified": is_verified,
+            "artifact_digest": artifact_digest,
+        }
+
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
