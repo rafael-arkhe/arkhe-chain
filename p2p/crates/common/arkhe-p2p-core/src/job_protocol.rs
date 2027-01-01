@@ -344,7 +344,9 @@ pub trait AddressChecker: Send + Sync {
 /// (`I-12`, `I-15`).
 pub trait WardenGate: Send + Sync {
     /// Consulta `W1` (`CheckGrant`): falha fechado com [`JobProtocolError::WardenHalted`],
-    /// [`JobProtocolError::WardenUnavailable`] ou [`JobProtocolError::TokenRevoked`].
+    /// [`JobProtocolError::WardenUnavailable`], [`JobProtocolError::TokenRevoked`] ou
+    /// [`JobProtocolError::ProviderQuarantined`] quando o `principal` estiver em quarentena no
+    /// `arkhe-warden` (`P4-R3` / `ADV-SA-06`).
     fn check_warden_allowance(
         &self,
         grant_id: &str,
