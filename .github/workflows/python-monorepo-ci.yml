@@ -157,7 +157,7 @@ jobs:
       - name: Run ARKHE-QGEN contract pytest suites
         run: |
           uv run --no-project --with pytest==9.2.0 --with jsonschema==4.23.0 \
-            pytest tests/test_arkhe_qgen_*.py -v
+            python -O -m pytest tests/test_arkhe_qgen_*.py -v
 
   pretraining-shard-verifier:
     name: Pretraining Shard Verifier & Formal Model Pin Gate
@@ -546,7 +546,7 @@ jobs:
 
       - name: Run ARKHE-QGEN fail-closed contract test suites
         run: |
-          uv run --frozen --no-sync pytest tests/test_arkhe_qgen_*.py -v
+          uv run --frozen --no-sync python -O -m pytest tests/test_arkhe_qgen_*.py -v
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:
