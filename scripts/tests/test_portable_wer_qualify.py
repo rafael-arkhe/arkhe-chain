@@ -135,6 +135,77 @@ class PortableWerQualifyTests(unittest.TestCase):
         self.assertTrue(result["tampered_wer_rejected"])
         self.assertTrue(result["wrong_signer_rejected"])
 
+    def test_rejects_url_bypasses_and_all_zero_pubkey_hex(self):
+        for idx, bad_url in enumerate(
+            (
+                "http://127.0.0.1.evil.example/sign",
+                "http://localhost.evil.example/sign",
+                "http://127.0.0.1@evil.example/sign",
+                "https://user:pass@kms.example/sign",
+                "https://",
+                "https://kms.example/sign\r\nX-Injected: 1",
+            )
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    harness.qualify(
+                        self.exe,
+                        self.native,
+                        self.trust,
+                        self.root / f"out-bad-worker-url-{idx}",
+                        worker_kms_url=bad_url,
+                        worker_key_id="w-1",
+                        worker_public_key_hex="11" * 32,
+                        log_kms_url="https://kms.example/sign",
+                        log_key_id="l-1",
+                        log_public_key_hex="22" * 32,
+                        journal=self.root / "journal.jsonl",
+                    )
+                with self.assertRaises(ValueError):
+                    harness.qualify(
+                        self.exe,
+                        self.native,
+                        self.trust,
+                        self.root / f"out-bad-tsa-url-{idx}",
+                        worker_kms_url="https://kms.example/sign",
+                        worker_key_id="w-1",
+                        worker_public_key_hex="11" * 32,
+                        log_kms_url="https://kms.example/sign",
+                        log_key_id="l-1",
+                        log_public_key_hex="22" * 32,
+                        tsa_url=bad_url,
+                        journal=self.root / "journal.jsonl",
+                    )
+
+        with self.assertRaises(ValueError):
+            harness.qualify(
+                self.exe,
+                self.native,
+                self.trust,
+                self.root / "out-zero-worker-key",
+                worker_kms_url="https://kms.example/sign",
+                worker_key_id="w-1",
+                worker_public_key_hex="0" * 64,
+                log_kms_url="https://kms.example/sign",
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
+                journal=self.root / "journal.jsonl",
+            )
+        with self.assertRaises(ValueError):
+            harness.qualify(
+                self.exe,
+                self.native,
+                self.trust,
+                self.root / "out-zero-log-key",
+                worker_kms_url="https://kms.example/sign",
+                worker_key_id="w-1",
+                worker_public_key_hex="11" * 32,
+                log_kms_url="https://kms.example/sign",
+                log_key_id="l-1",
+                log_public_key_hex="0" * 64,
+                journal=self.root / "journal.jsonl",
+            )
+
     def test_rejects_ssrf_credential_empty_host_and_crlf_urls(self):
         bad_urls = [
             "http://localhost.evil.com/sign",
@@ -182,6 +253,59 @@ class PortableWerQualifyTests(unittest.TestCase):
                 journal=self.root / "journal.jsonl",
             )
 
+    def test_qualify_rejects_non_strict_json_in_trust_and_cli_outputs(self):
+        bad_trust = self.root / "bad-trust.json"
+        bad_trust.write_text(
+            '{"worker_public_key": [1], "worker_public_key": [2]}', encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            harness.qualify(
+                self.exe,
+                self.native,
+                bad_trust,
+                self.root / "out-dup-trust",
+                worker_kms_url="https://kms.example/sign",
+                worker_key_id="w-1",
+                worker_public_key_hex="11" * 32,
+                log_kms_url="https://kms.example/sign",
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
+                journal=self.root / "journal.jsonl",
+            )
+
+        for idx, bad_stdout in enumerate(
+            (
+                b'{"trusted_timestamp": "OK", "trusted_timestamp": "DUP"}',
+                b'{"score": NaN}',
+                b'{"score": 1e309}',
+            )
+        ):
+            with self.subTest(bad_stdout=bad_stdout):
+
+                def fake_run(cmd, _bad_stdout=bad_stdout, **kwargs):
+                    bundle_path = Path(cmd[cmd.index("--output") + 1])
+                    bundle_path.write_text(
+                        json.dumps({"signed_wer": {"worker": {"output_digest": [5] * 32}}}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, _bad_stdout, b"")
+
+                with patch.object(harness.subprocess, "run", side_effect=fake_run):
+                    with self.assertRaises(ValueError):
+                        harness.qualify(
+                            self.exe,
+                            self.native,
+                            self.trust,
+                            self.root / f"out-bad-stdout-{idx}",
+                            worker_kms_url="https://kms.example/sign",
+                            worker_key_id="w-1",
+                            worker_public_key_hex="11" * 32,
+                            log_kms_url="https://kms.example/sign",
+                            log_key_id="l-1",
+                            log_public_key_hex="22" * 32,
+                            journal=self.root / "journal.jsonl",
+                        )
+
     def test_rejects_duplicate_keys_and_float_overflow_in_trust_and_stdout(self):
         bad_payloads = [
             ("duplicate_key", '{"worker_public_key": [0], "worker_public_key": [1]}'),
@@ -226,6 +350,75 @@ class PortableWerQualifyTests(unittest.TestCase):
                             log_public_key_hex="22" * 32,
                             journal=self.root / "journal.jsonl",
                         )
+
+    def test_portable_wer_smoke_rejects_non_strict_json_outputs(self):
+        import types
+
+        import portable_wer_smoke as smoke
+
+        class _FakePubKey:
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+
+            def public_bytes(self, *_args, **_kwargs) -> bytes:
+                return self._raw
+
+        class _FakePrivKey:
+            _counter = 0
+
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+
+            @classmethod
+            def generate(cls):
+                cls._counter += 1
+                return cls(bytes([cls._counter]) * 32)
+
+            def public_key(self):
+                return _FakePubKey(self._raw)
+
+            def private_bytes(self, *_args, **_kwargs) -> bytes:
+                return self._raw
+
+        fake_ed25519 = types.SimpleNamespace(Ed25519PrivateKey=_FakePrivKey)
+        fake_ser = types.SimpleNamespace(
+            Encoding=types.SimpleNamespace(Raw="Raw"),
+            NoEncryption=lambda: None,
+            PrivateFormat=types.SimpleNamespace(Raw="Raw"),
+            PublicFormat=types.SimpleNamespace(Raw="Raw"),
+        )
+        fake_modules = {
+            "cryptography": types.SimpleNamespace(),
+            "cryptography.hazmat": types.SimpleNamespace(),
+            "cryptography.hazmat.primitives": types.SimpleNamespace(),
+            "cryptography.hazmat.primitives.asymmetric": types.SimpleNamespace(),
+            "cryptography.hazmat.primitives.asymmetric.ed25519": fake_ed25519,
+            "cryptography.hazmat.primitives.serialization": fake_ser,
+        }
+
+        for idx, bad_stdout in enumerate(
+            (
+                b'{"status": "OK", "status": "DUP"}',
+                b'{"metric": NaN}',
+                b'{"metric": 1e309}',
+            )
+        ):
+            with self.subTest(bad_stdout=bad_stdout):
+
+                def fake_run(cmd, _bad_stdout=bad_stdout, **kwargs):
+                    bundle_path = Path(cmd[cmd.index("--output") + 1])
+                    bundle_path.write_text(
+                        json.dumps({"signed_wer": {"worker": {"output_digest": [5] * 32}}}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, _bad_stdout, b"")
+
+                with (
+                    patch.dict(sys.modules, fake_modules),
+                    patch.object(smoke.subprocess, "run", side_effect=fake_run),
+                ):
+                    with self.assertRaises(ValueError):
+                        smoke.run(self.exe, self.native, self.root / f"smoke-out-{idx}")
 
 
 if __name__ == "__main__":
