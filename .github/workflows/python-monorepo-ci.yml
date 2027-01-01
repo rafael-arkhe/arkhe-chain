@@ -75,6 +75,7 @@ jobs:
           extra-paths: |
             schemas/flight-config/**
             scripts/flight_config_normalizer.py
+            scripts/verify_fpv_gate_parity.py
             tests/test_flight_config_schemas.py
             ops/aerial-sim/**
             scripts/tests/test_aerial_sim.py
@@ -152,7 +153,12 @@ jobs:
       - name: Run FPV flight config schema and aerial-sim pytest suites
         run: |
           uv run --no-project --with pytest==9.2.0 --with jsonschema==4.23.0 \
-            pytest tests/test_flight_config_schemas.py scripts/tests/test_aerial_sim.py -v
+            python -O -m pytest tests/test_flight_config_schemas.py scripts/tests/test_aerial_sim.py -v
+
+      - name: Verify FPV gate rule catalog and differential parity (fail-closed)
+        run: |
+          uv run --no-project --with jsonschema==4.23.0 \
+            python -O scripts/verify_fpv_gate_parity.py
 
   arkhe-qgen-contracts:
     name: ARKHE-QGEN Contract Suites (Fail-Closed)

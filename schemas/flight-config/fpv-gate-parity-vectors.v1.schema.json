@@ -1,0 +1,377 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/flight-config/fpv-gate-parity-vectors.v1.schema.json",
+  "title": "Contrato Fechado de Vetores de Paridade e Catálogo de Regras `arkhe-fpv-gate`",
+  "description": "Schema JSON Draft 2020-12 fechado (fail-closed) para `fpv-gate-parity-vectors.v1.json`, impondo o conjunto fechado de `canonical_rule_ids` e `canonical_error_codes` sincronizado com `rafael-arkhe/arkhe-os` (`crates/arkhe-fpv-gate/src/betaflight_elrs.rs@cd805df`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "description",
+    "canonical_authority",
+    "canonical_rule_ids",
+    "canonical_error_codes",
+    "policy",
+    "base_valid_diff_all",
+    "diff_all_vectors",
+    "radio_profile_vectors",
+    "bundle_vectors"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "arkhe.flight-config.fpv-gate-parity-vectors.v1"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "canonical_authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "crate",
+        "source_file",
+        "pinned_commit"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "const": "rafael-arkhe/arkhe-os"
+        },
+        "crate": {
+          "type": "string",
+          "const": "arkhe-fpv-gate"
+        },
+        "source_file": {
+          "type": "string",
+          "const": "crates/arkhe-fpv-gate/src/betaflight_elrs.rs"
+        },
+        "pinned_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "canonical_rule_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/canonical_rule_id"
+      }
+    },
+    "canonical_error_codes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/canonical_error_code"
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min_elrs_major_version",
+        "aux_conflict_resolution",
+        "aux_active_range_us",
+        "strict_directives",
+        "forbid_utf8_bom",
+        "require_unicode_nfc"
+      ],
+      "properties": {
+        "min_elrs_major_version": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "aux_conflict_resolution": {
+          "type": "string",
+          "const": "last_write_wins_by_slot_index"
+        },
+        "aux_active_range_us": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 900,
+            "maximum": 2100
+          }
+        },
+        "strict_directives": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "forbid_utf8_bom": {
+          "type": "boolean",
+          "const": true
+        },
+        "require_unicode_nfc": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "base_valid_diff_all": {
+      "type": "string",
+      "minLength": 1
+    },
+    "diff_all_vectors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/diff_all_vector"
+      }
+    },
+    "radio_profile_vectors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/radio_profile_vector"
+      }
+    },
+    "bundle_vectors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/bundle_vector"
+      }
+    }
+  },
+  "$defs": {
+    "canonical_rule_id": {
+      "type": "string",
+      "enum": [
+        "BF_AUX_ANGLE_MODE",
+        "BF_AUX_ARM_ALWAYS_ARMED",
+        "BF_AUX_ARM_AUX1",
+        "BF_AUX_ARM_INVERTED_LOGIC",
+        "BF_AUX_ARM_MULTIPLE_SLOTS",
+        "BF_CHANNEL_MAP",
+        "BF_DSHOT_BIDIR",
+        "BF_FAILSAFE_PROCEDURE",
+        "BF_FEATURE_RX_SERIAL",
+        "BF_MOTOR_PWM_PROTOCOL",
+        "BF_PROPS_OFF_FAILSAFE_TEST",
+        "BF_SERIALRX_PROVIDER",
+        "BF_SERIAL_RX_UART",
+        "BF_VBAT_CELL_LIMITS",
+        "CROSS_CHANNEL_MAP_CONSISTENCY",
+        "ELRS_AUX1_ALL_PACKETS",
+        "ELRS_BINDING_PHRASE",
+        "ELRS_BINDING_PHRASE_NO_PLAINTEXT",
+        "ELRS_CHANNEL_ORDER",
+        "ELRS_INTERNAL_RF",
+        "ELRS_MAJOR_VERSION_MATCH",
+        "ELRS_PACKET_RATE_HZ"
+      ]
+    },
+    "canonical_error_code": {
+      "type": "string",
+      "enum": [
+        "BF_PARSE_ERROR",
+        "ELRS_DUPLICATE_KEY",
+        "ELRS_STRICT_PARSE_ERROR",
+        "IO_ERROR"
+      ]
+    },
+    "diff_all_vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "expected"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "append_lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expected": {
+          "type": "string",
+          "enum": [
+            "valid",
+            "schema_error",
+            "parse_error"
+          ]
+        },
+        "expected_error_substring": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arkhe_fpv_gate_rule": {
+          "$ref": "#/$defs/canonical_rule_id"
+        },
+        "arkhe_fpv_gate_error": {
+          "$ref": "#/$defs/canonical_error_code"
+        }
+      }
+    },
+    "radio_profile_vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "edgetx_version",
+        "elrs_tx_version",
+        "elrs_rx_version",
+        "expected",
+        "expected_major_version_match"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "edgetx_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "elrs_tx_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "elrs_rx_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected": {
+          "type": "string",
+          "enum": [
+            "valid",
+            "schema_error"
+          ]
+        },
+        "expected_major_version_match": {
+          "type": "boolean"
+        },
+        "test_forged_match_flag": {
+          "type": "boolean"
+        },
+        "arkhe_fpv_gate_rule": {
+          "$ref": "#/$defs/canonical_rule_id"
+        }
+      }
+    },
+    "bundle_vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "description",
+        "expected"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fc_arm_range": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "fc_additional_mode_range": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "fc_source_format": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fc_serial_rx_uarts": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "fc_delete_fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "radio_arm_switch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "aux_channel": {
+              "type": "string",
+              "minLength": 1
+            },
+            "disarmed_us": {
+              "type": "number"
+            },
+            "armed_us": {
+              "type": "number"
+            }
+          }
+        },
+        "raw_json_replace": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "string"
+          }
+        },
+        "raw_json_prefix": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "string",
+          "enum": [
+            "valid",
+            "schema_error",
+            "parse_error"
+          ]
+        },
+        "expected_error_substring": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arkhe_fpv_gate_rule": {
+          "$ref": "#/$defs/canonical_rule_id"
+        }
+      }
+    }
+  }
+}
