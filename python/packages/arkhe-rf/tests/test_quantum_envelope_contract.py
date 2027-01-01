@@ -500,8 +500,8 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
     with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
         validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
 
-    tampered["provenance_signature"]["observational_payload_sha256"] = (
-        compute_observational_payload_sha256(tampered["payload"])
+    tampered["provenance_signature"]["observational_payload_sha256"] = compute_observational_payload_sha256(
+        tampered["payload"]
     )
     with pytest.raises(QuantumEnvelopeError, match="divergência entre circuit_hash"):
         validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
@@ -535,13 +535,28 @@ def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
 
     schema_validator = jsonschema.Draft202012Validator(_load_schema())
     validated_by_name: dict[str, dict] = {}
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        compute_observational_payload_sha256,
+    )
+
     for path in envelope_files:
         raw_text = path.read_text(encoding="utf-8")
         env = validate_historical_quantum_envelope(raw_text, schema_path=SCHEMA_PATH)
         schema_validator.validate(env)
         assert env["authority_eligible"] is False
         assert env["provenance_signature"]["payload_sha256"] == _canonical_provenance_sha256(env)
+        assert env["provenance_signature"]["observational_payload_sha256"] == (
+            compute_observational_payload_sha256(env["payload"])
+        )
         validated_by_name[path.name] = env
+
+    # Mutação observacional em circuit_513_encoding.envelope.json deve falhar fechado.
+    mutated_513 = copy.deepcopy(validated_by_name["circuit_513_encoding.envelope.json"])
+    mutated_513["payload"]["fidelity"] = 0.999999
+    mutated_513["payload"]["fake_claim"] = "unverified"
+    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
+        validate_historical_quantum_envelope(json.dumps(mutated_513), schema_path=SCHEMA_PATH)
 
     noisy_archive = validated_by_name["grover_6_011001_nisq_noisy_archive.envelope.json"]
     assert noisy_archive["execution_regime"] == "local_aer_noisy"
@@ -551,3 +566,89 @@ def test_archived_historical_quantum_envelopes_satisfy_contract() -> None:
     assert noisy_archive["shots"] == 128
     assert noisy_archive["payload"]["sanitized"] is True
     assert sum(noisy_archive["payload"]["counts"].values()) == 128
+
+
+def test_observational_payload_sha256_rejects_payload_mutation_and_enforces_strict_mode() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        build_quantum_execution_envelope,
+        compute_observational_payload_sha256,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[1] q; h q[0];").hexdigest()
+    env = build_quantum_execution_envelope(
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="statevector_sampler",
+        sdk_version="qiskit==2.0.0",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=256,
+        payload={"fidelity": 0.95, "note": "codificação canônica"},
+    )
+    assert env["provenance_signature"]["observational_payload_sha256"] == (
+        compute_observational_payload_sha256(env["payload"])
+    )
+
+    mutated = copy.deepcopy(env)
+    mutated["payload"]["fidelity"] = 0.999999
+    mutated["payload"]["fake_claim"] = True
+    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
+        validate_quantum_execution_envelope(mutated)
+    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
+        parse_quantum_envelope_json(json.dumps(mutated))
+
+    # Envelope legado v1.0.0 sem observational_payload_sha256: retrocompatível por padrão,
+    # rejeitado em modo estrito.
+    legacy = _valid_envelope()
+    validate_quantum_execution_envelope(legacy)
+    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 ausente"):
+        validate_quantum_execution_envelope(legacy, require_observational_payload_sha256=True)
+
+
+def test_schema_enforces_plasma_noise_density_perturb_and_historical_archive_fail_closed() -> None:
+    validator = jsonschema.Draft202012Validator(_load_schema())
+
+    ideal_plasma = _valid_envelope()
+    ideal_plasma["payload"]["plasma_noise"] = True
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(ideal_plasma)
+
+    ideal_dp = _valid_envelope()
+    ideal_dp["payload"]["density_perturb"] = 0.25
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(ideal_dp)
+
+    noisy_neg_dp = _valid_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        noise_model_applied=True,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+    )
+    noisy_neg_dp["payload"]["density_perturb"] = -0.1
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(noisy_neg_dp)
+
+    noisy_valid_plasma = _valid_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        noise_model_applied=True,
+        calibration_timestamp="2026-12-30T00:00:00Z",
+    )
+    noisy_valid_plasma["payload"]["plasma_noise"] = True
+    noisy_valid_plasma["payload"]["density_perturb"] = 0.25
+    validator.validate(noisy_valid_plasma)
+
+    hist_missing_src = _valid_envelope()
+    hist_missing_src["payload"]["historical_archive"] = True
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(hist_missing_src)
+
+    hist_blank_src = _valid_envelope()
+    hist_blank_src["payload"]["historical_archive"] = True
+    hist_blank_src["payload"]["circuit_source"] = "   \n  "
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(hist_blank_src)

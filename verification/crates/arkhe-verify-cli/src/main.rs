@@ -1824,4 +1824,118 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cli_verify_quantum_envelope_requires_bound_observational_payload() {
+        assert!(Cli::try_parse_from([
+            "arkhe-verify",
+            "verify-quantum-envelope",
+            "envelope.json",
+            "--allow-legacy-unbound-payload",
+        ])
+        .is_ok());
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-quantum-envelope-bound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Envelope legado v1.0.0 sem observational_payload_sha256: rejeitado por padrão,
+        // aceito apenas com --allow-legacy-unbound-payload.
+        let legacy_json = r#"{
+  "authority_eligible": false,
+  "backend_name": "aer_simulator",
+  "calibration_timestamp": "2026-12-30T12:00:00Z",
+  "circuit_hash": "dd3c9a0f5ca76638791446e5eaea7dd2ebe950aa662d7cc57e7402acb0a5f8aa",
+  "circuit_ir_format": "openqasm3",
+  "execution_regime": "local_aer_noisy",
+  "noise_model_applied": true,
+  "payload": {"counts_total": 2},
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
+    "signature_hex": "e3b424e23659a30bd19f1571f25d8904cb59863bcd0d4cecc0edbafe15733146",
+    "signed_at": "2026-12-30T12:00:00Z",
+    "signer_id": "arkhe-rf-aer-simulator"
+  },
+  "provider": "qiskit_aer_simulator",
+  "schema_version": "1.0.0",
+  "sdk_version": "qiskit==2.6.3",
+  "seed": 7,
+  "shots": 128
+}"#;
+        let legacy_path = dir.join("legacy_unbound.json");
+        std::fs::write(&legacy_path, legacy_json).unwrap();
+
+        let err = run_verify_quantum_envelope(legacy_path.to_str().unwrap(), None, false, false)
+            .expect_err("modo padrão do CLI deve exigir observational_payload_sha256");
+        assert!(format!("{err:#}").contains("observational_payload_sha256 ausente"));
+
+        let legacy_verdict =
+            run_verify_quantum_envelope(legacy_path.to_str().unwrap(), None, false, true)
+                .expect("opt-in --allow-legacy-unbound-payload deve aceitar envelope legado");
+        assert_eq!(legacy_verdict["status"], "verified");
+        assert_eq!(legacy_verdict["legacy_unbound_payload_allowed"], true);
+        assert!(legacy_verdict["observational_payload_sha256"].is_null());
+
+        // 2. Mutação em payload quando observational_payload_sha256 está presente falha fechado
+        // mesmo se --allow-legacy-unbound-payload for passado.
+        let mut bound_mutated: serde_json::Value = serde_json::from_str(legacy_json).unwrap();
+        bound_mutated["provenance_signature"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "observational_payload_sha256".to_string(),
+                serde_json::Value::String(
+                    "3b42e3480ab52e3862685befe6fe60385666fc41c4155df96148165330150f9c".to_string(),
+                ),
+            );
+        bound_mutated["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("fidelity".to_string(), serde_json::json!(0.999999));
+        let mutated_path = dir.join("bound_mutated.json");
+        std::fs::write(&mutated_path, bound_mutated.to_string()).unwrap();
+
+        let err = run_verify_quantum_envelope(mutated_path.to_str().unwrap(), None, false, false)
+            .expect_err("mutação de payload deve falhar fechado no CLI");
+        assert!(format!("{err:#}").contains("observational_payload_sha256 divergente"));
+
+        let err = run_verify_quantum_envelope(mutated_path.to_str().unwrap(), None, false, true)
+            .expect_err("mutação de payload deve falhar fechado mesmo com flag legada");
+        assert!(format!("{err:#}").contains("observational_payload_sha256 divergente"));
+
+        // 3. Divergência de plasma_noise/density_perturb em local_aer_ideal falha fechado no CLI.
+        let ideal_plasma_json = r#"{
+  "authority_eligible": false,
+  "backend_name": "statevector_sampler",
+  "calibration_timestamp": null,
+  "circuit_hash": "dd3c9a0f5ca76638791446e5eaea7dd2ebe950aa662d7cc57e7402acb0a5f8aa",
+  "circuit_ir_format": "openqasm3",
+  "execution_regime": "local_aer_ideal",
+  "noise_model_applied": false,
+  "payload": {"counts_total": 2, "density_perturb": 0.25, "plasma_noise": true},
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "33ee2efba53cc56931b4a81cc9fb58668f00bdb791f4a08ce27c35bdf0cf98a2",
+    "signature_hex": "33ee2efba53cc56931b4a81cc9fb58668f00bdb791f4a08ce27c35bdf0cf98a2",
+    "signed_at": "2026-12-30T12:00:00Z",
+    "signer_id": "arkhe-rf-statevector-sampler"
+  },
+  "provider": "qiskit_statevector_sampler",
+  "schema_version": "1.0.0",
+  "sdk_version": "qiskit==2.6.3",
+  "seed": 7,
+  "shots": 128
+}"#;
+        let plasma_path = dir.join("ideal_plasma.json");
+        std::fs::write(&plasma_path, ideal_plasma_json).unwrap();
+        let err = run_verify_quantum_envelope(plasma_path.to_str().unwrap(), None, false, true)
+            .expect_err("local_aer_ideal com plasma_noise=true deve falhar fechado no CLI");
+        assert!(format!("{err:#}").contains("metadados de perturbação de plasma inválidos"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

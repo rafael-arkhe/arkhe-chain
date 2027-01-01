@@ -199,9 +199,7 @@ def compute_observational_payload_sha256(payload: Mapping[str, Any]) -> str:
             allow_nan=False,
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise QuantumEnvelopeError(
-            f"FAIL_CLOSED: payload não serializável em JSON canônico: {exc}"
-        ) from exc
+        raise QuantumEnvelopeError(f"FAIL_CLOSED: payload não serializável em JSON canônico: {exc}") from exc
     return hashlib.sha256(canonical).hexdigest()
 
 
