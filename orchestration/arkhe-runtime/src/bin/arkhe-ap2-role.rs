@@ -16,7 +16,7 @@ use arkhe_runtime::{
     ap2_role_connector::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
-    canonical_submission::{CanonicalRuntimeSubmissionConfig, ProtectedActionEnvelopeInputs},
+    canonical_submission::{CanonicalRuntimeSubmissionConfig, ProtectedActionSubmission},
     http_auth::{FencingEpochGuard, HttpAuthConfig, JtiReplayCache},
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
@@ -66,15 +66,15 @@ struct Cli {
     /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
     #[arg(long)]
     submit_protected_action: Option<String>,
-    /// Rótulo epistêmico `τ` não auto-autorizante para `--submit-protected-action` (ou ARKHE_TAU_EPISTEMIC_LABEL).
-    #[arg(long)]
-    tau_epistemic_label: Option<String>,
-    /// Identificador lexical P9 do manifesto do adaptador para `--submit-protected-action` (ou ARKHE_ADAPTER_MANIFEST_ID).
+    /// Rótulo epistêmico `τ` não auto-autorizante obrigatório para `--submit-protected-action` (ou ARKHE_TAU_LABEL / ARKHE_TAU_EPISTEMIC_LABEL).
+    #[arg(long, alias = "tau-epistemic-label")]
+    tau_label: Option<String>,
+    /// Identificador lexical P9 (`adapter_manifest_id`) obrigatório para `--submit-protected-action` (ou ARKHE_ADAPTER_MANIFEST_ID).
     #[arg(long)]
     adapter_manifest_id: Option<String>,
-    /// Caminho para arquivo JSON com `AgiProtocolDispatchEnvelope` (`P9->P8->P7-HLC->P6`) (ou ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
-    #[arg(long)]
-    agi_protocol_envelope: Option<PathBuf>,
+    /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório para `--submit-protected-action` (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE / ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+    #[arg(long, alias = "agi-protocol-envelope")]
+    agi_protocol_envelope_file: Option<PathBuf>,
     /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
     #[arg(long)]
     telemetry_json: Option<PathBuf>,
@@ -186,25 +186,20 @@ async fn run(cli: Cli) -> Result<(), String> {
             "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório para --submit-protected-action"
                 .to_string()
         })?;
-        let protected_inputs = ProtectedActionEnvelopeInputs::from_cli_or_env(
-            cli.tau_epistemic_label,
-            cli.adapter_manifest_id,
-            cli.agi_protocol_envelope,
-            cli.telemetry_json,
+        let submission = ProtectedActionSubmission::from_cli_or_env(
+            "payment",
+            action_summary,
+            Some("ap2-role".to_string()),
+            cli.tau_label.clone(),
+            cli.adapter_manifest_id.clone(),
+            cli.agi_protocol_envelope_file.clone(),
+            cli.telemetry_json.clone(),
         )?;
         let client = cfg
             .build_client()
             .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
         let resp = client
-            .submit_protected_action(
-                "payment",
-                action_summary,
-                Some("ap2-role"),
-                protected_inputs.tau_epistemic_label,
-                &protected_inputs.adapter_manifest_id,
-                protected_inputs.agi_protocol_envelope,
-                protected_inputs.telemetry,
-            )
+            .submit_protected_action(&submission)
             .await
             .map_err(|e| format!("falha ao submeter ação AP2 ao pipeline canônico: {e}"))?;
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());

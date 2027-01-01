@@ -1,17 +1,20 @@
 //! Testes de integração validando `CanonicalPipelineClient` (usado pelos binários em `src/bin/`)
 //! e `ArkheRuntimeClient` contra os contratos canônicos fail-closed de `arkhe-runtime`.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_core::evidence::EvidenceEnvelope;
 use arkhe_runtime::canonical_submission::{
-    CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig,
+    CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig, ProtectedActionSubmission,
 };
 use arkhe_runtime_client::{
     build_scoped_dispatch_envelope, validate_adapter_manifest_id, AgiProtocolRejectionCode,
-    AgiProtocolVerifier, ArkheRuntimeClient, ProposedWork, RuntimeClientError,
-    StatefulAgiProtocolVerifier, TauEpistemicLabel,
+    AgiProtocolVerifier, ArkheRuntimeClient, IdentityLifecycleState, ProposedWork,
+    RuntimeClientError, StatefulAgiProtocolVerifier, TauEpistemicLabel,
 };
 use axum::{
     extract::Path,
@@ -22,18 +25,21 @@ use axum::{
 use serde_json::{json, Value};
 
 #[tokio::test]
-async fn canonical_pipeline_client_uses_protected_prompt_with_envelope_and_no_synthetic_telemetry()
+async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_synthetic_telemetry()
 {
+    let work_requests_seen = Arc::new(AtomicUsize::new(0));
+    let seen_for_handler = Arc::clone(&work_requests_seen);
     let verifier = Arc::new(StatefulAgiProtocolVerifier::new());
-    let work_verifier = Arc::clone(&verifier);
 
     let app = Router::new()
         .route(
             "/v1/work",
             post(
                 move |headers: HeaderMap, Json(work): Json<ProposedWork>| {
-                    let verifier = Arc::clone(&work_verifier);
+                    let seen = Arc::clone(&seen_for_handler);
+                    let verifier = Arc::clone(&verifier);
                     async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
                         let auth = headers
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
@@ -51,10 +57,11 @@ async fn canonical_pipeline_client_uses_protected_prompt_with_envelope_and_no_sy
                                 StatusCode::FORBIDDEN,
                                 Json(json!({
                                     "code": AgiProtocolRejectionCode::UnverifiedIdentityScope.as_str(),
-                                    "reason": "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: agi_protocol_envelope ausente"
+                                    "reason": "FAIL_CLOSED [UNVERIFIED_IDENTITY_SCOPE]: efeito externo protegido exige AgiProtocolDispatchEnvelope verificado"
                                 })),
                             );
                         };
+
                         let observed_physical_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
@@ -155,20 +162,53 @@ async fn canonical_pipeline_client_uses_protected_prompt_with_envelope_and_no_sy
         let _ = axum::serve(listener, app).await;
     });
 
-    let now_ms = SystemTime::now()
+    let sdk =
+        ArkheRuntimeClient::new(format!("http://{addr}"), Some("segredo-canonico".into())).unwrap();
+
+    // 1. ProposedWork::from_prompt não fabrica telemetria sintética e sem envelope falha fechado com 403.
+    let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(1_735_689_600_000);
-    let envelope = build_scoped_dispatch_envelope(
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let naked_work = ProposedWork::from_prompt(
         "arkhe-capability-broker",
-        "auth-dec-sdk-001",
-        "payment-gateway",
+        "liquidar pagamento AP2 sem envelope",
         "payment",
-        "tenant-prod",
-        now_ms,
-        1,
-        1,
+        Some("policy:ap2-v1"),
+        now_secs,
     );
+    assert!(
+        naked_work.telemetry.is_none(),
+        "ProposedWork::from_prompt não deve injetar TelemetryInput::default()"
+    );
+    assert!(naked_work.agi_protocol_envelope.is_none());
+    let naked_err = sdk
+        .submit_work(&naked_work)
+        .await
+        .expect_err("submissão protegida sem envelope deve ser rejeitada com 403");
+    match naked_err {
+        RuntimeClientError::HttpStatus { status: 403, body } => {
+            assert!(
+                body.contains("UNVERIFIED_IDENTITY_SCOPE"),
+                "esperado UNVERIFIED_IDENTITY_SCOPE, obtido: {body}"
+            );
+        }
+        other => panic!("esperado RuntimeClientError::HttpStatus 403, obtido: {other:?}"),
+    }
+    assert_eq!(work_requests_seen.load(Ordering::SeqCst), 1);
+
+    // 2. Carregamento CLI/env falha fechado se envelope, tau_label ou adapter_manifest_id estiverem ausentes.
+    let missing_envelope_err = ProtectedActionSubmission::from_cli_or_env(
+        "payment",
+        "liquidar pagamento AP2 verificado",
+        Some("policy:ap2-v1".into()),
+        Some("HIPÓTESE".into()),
+        Some("AOS.UCF.ADAPTER:ARKHE-CAPABILITY-BROKER-01".into()),
+        None,
+        None,
+    )
+    .expect_err("ausência de --agi-protocol-envelope-file deve falhar fechado");
+    assert!(missing_envelope_err.contains("FAIL_CLOSED"));
 
     let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
         Some(format!("http://{addr}")),
@@ -178,49 +218,102 @@ async fn canonical_pipeline_client_uses_protected_prompt_with_envelope_and_no_sy
     .expect("configuração canônica válida");
     let pipeline_client: CanonicalPipelineClient = cfg.build_client().unwrap();
 
-    let resp = pipeline_client
-        .submit_protected_action(
-            "payment",
-            "liquidar pagamento AP2 verificado",
-            Some("policy:ap2-v1"),
-            TauEpistemicLabel::Derivado,
-            "AOS.UCF.ADAPTER:ARKHE-CAPABILITY-BROKER-01",
-            envelope,
-            None,
-        )
-        .await
-        .expect("submissão protegida canônica deve ser aceita sem telemetria sintética");
-    assert_eq!(resp.record_hash, "aa".repeat(32));
-    assert_eq!(resp.formal_verdict.as_deref(), Some("OK"));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
 
-    // ProposedWork::from_prompt (observacional) não injeta telemetria sintética
-    // e falha fechado na fronteira protegida por ausência de AgiProtocolDispatchEnvelope.
-    let observational_work = ProposedWork::from_prompt(
+    // 3. Envelope fora de VERIFIED_IN_SCOPE é rejeitado localmente antes de qualquer envio HTTP.
+    let mut unverified_envelope = build_scoped_dispatch_envelope(
         "arkhe-capability-broker",
-        "simular pagamento",
-        "simulate",
-        None,
-        (now_ms / 1000) as i64,
+        "auth-dec-broker-bad",
+        "ap2-payment-rail",
+        "payment",
+        "tenant-ap2",
+        now_ms,
+        1,
+        5,
     );
-    assert!(
-        observational_work.telemetry.is_none(),
-        "ProposedWork::from_prompt não pode injetar TelemetryInput::default()"
-    );
-    let sdk =
-        ArkheRuntimeClient::new(format!("http://{addr}"), Some("segredo-canonico".into())).unwrap();
-    let rejected = sdk
-        .submit_work(&observational_work)
+    unverified_envelope.identity_binding.binding_lifecycle_state =
+        IdentityLifecycleState::Authenticated;
+    let bad_envelope_submission = ProtectedActionSubmission {
+        capability: "payment".into(),
+        action_summary: "liquidar pagamento AP2 não verificado".into(),
+        trust_anchor: Some("policy:ap2-v1".into()),
+        tau_epistemic_label: TauEpistemicLabel::Hipotese,
+        adapter_manifest_id: "AOS.UCF.ADAPTER:ARKHE-CAPABILITY-BROKER-01".into(),
+        agi_protocol_envelope: unverified_envelope,
+        telemetry: None,
+    };
+    let bad_env_err = pipeline_client
+        .submit_protected_action(&bad_envelope_submission)
         .await
-        .expect_err("from_prompt sem envelope protegido deve ser rejeitado com 403");
+        .expect_err("envelope P8 não verificado deve falhar fechado antes do envio HTTP");
     assert!(
         matches!(
-            rejected,
-            RuntimeClientError::HttpStatus { status: 403, ref body }
-                if body.contains("UNVERIFIED_IDENTITY_SCOPE")
+            bad_env_err,
+            RuntimeClientError::InvalidAgiProtocolEnvelope(ref err)
+                if err.code() == AgiProtocolRejectionCode::UnverifiedIdentityScope
         ),
-        "esperado 403 UNVERIFIED_IDENTITY_SCOPE, obtido: {rejected:?}"
+        "esperado InvalidAgiProtocolEnvelope(UnverifiedIdentityScope), obtido: {bad_env_err:?}"
+    );
+    assert_eq!(
+        work_requests_seen.load(Ordering::SeqCst),
+        1,
+        "envelope inválido não deve disparar requisição HTTP"
     );
 
+    // 4. adapter_manifest_id inválido é rejeitado localmente antes do envio HTTP.
+    let valid_envelope = build_scoped_dispatch_envelope(
+        "arkhe-capability-broker",
+        "auth-dec-broker-ok",
+        "ap2-payment-rail",
+        "payment",
+        "tenant-ap2",
+        now_ms,
+        2,
+        5,
+    );
+    let bad_manifest_submission = ProtectedActionSubmission {
+        capability: "payment".into(),
+        action_summary: "liquidar pagamento AP2 verificado".into(),
+        trust_anchor: Some("policy:ap2-v1".into()),
+        tau_epistemic_label: TauEpistemicLabel::Hipotese,
+        adapter_manifest_id: "../escape".into(),
+        agi_protocol_envelope: valid_envelope.clone(),
+        telemetry: None,
+    };
+    let bad_manifest_err = pipeline_client
+        .submit_protected_action(&bad_manifest_submission)
+        .await
+        .expect_err("adapter_manifest_id inválido deve falhar fechado antes do envio HTTP");
+    assert!(matches!(
+        bad_manifest_err,
+        RuntimeClientError::InvalidAdapterManifestId(_)
+    ));
+    assert_eq!(
+        work_requests_seen.load(Ordering::SeqCst),
+        1,
+        "adapter_manifest_id inválido não deve disparar requisição HTTP"
+    );
+
+    // 5. Submissão completa e válida com envelope P8->P7-HLC->P6, tau e manifest sem telemetria sintética.
+    let valid_submission = ProtectedActionSubmission {
+        capability: "payment".into(),
+        action_summary: "liquidar pagamento AP2 verificado".into(),
+        trust_anchor: Some("policy:ap2-v1".into()),
+        tau_epistemic_label: TauEpistemicLabel::Hipotese,
+        adapter_manifest_id: "AOS.UCF.ADAPTER:ARKHE-CAPABILITY-BROKER-01".into(),
+        agi_protocol_envelope: valid_envelope,
+        telemetry: None,
+    };
+    let resp = pipeline_client
+        .submit_protected_action(&valid_submission)
+        .await
+        .expect("submissão protegida com envelope válido deve ter sucesso");
+    assert_eq!(work_requests_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(resp.record_hash, "aa".repeat(32));
+    assert_eq!(resp.formal_verdict.as_deref(), Some("OK"));
     let evidence = sdk
         .get_evidence(&resp.record_hash)
         .await
