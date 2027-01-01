@@ -643,3 +643,41 @@ console.log(JSON.stringify({{
         assert report.canonicalization_profile == RIR_C14N_2_PROFILE
         c14n = canonicalize_rir_c14n_2(envelope)
         assert c14n.digest == report.digest
+
+
+def test_digest_rejects_trailing_newline_63_hex() -> None:
+    """Digest deve rejeitar fail-closed 63 hex + '\\n' (len=64) e 64 hex + '\\n'."""
+    with pytest.raises(RealityIrSchemaError, match="hexadecimal"):
+        Digest.from_mapping(
+            {
+                "algorithm": "sha256",
+                "hex": ("a" * 63) + "\n",
+                "domain_separator": "arkhe.rir.v0.test",
+            }
+        )
+
+    with pytest.raises(RealityIrSchemaError, match="hexadecimal"):
+        Digest(
+            algorithm="sha256",
+            hex=("a" * 63) + "\n",
+            domain_separator="arkhe.rir.v0.test",
+        ).validate()
+
+    with pytest.raises(RealityIrSchemaError, match="hexadecimal"):
+        Digest.from_mapping(
+            {
+                "algorithm": "sha256",
+                "hex": ("a" * 64) + "\n",
+                "domain_separator": "arkhe.rir.v0.test",
+            }
+        )
+
+    # Caso positivo: 64 caracteres hex lowercase válidos sem quebra de linha
+    valid_digest = Digest.from_mapping(
+        {
+            "algorithm": "sha256",
+            "hex": "a" * 64,
+            "domain_separator": "arkhe.rir.v0.test",
+        }
+    )
+    assert valid_digest.hex == "a" * 64

@@ -734,3 +734,75 @@ def test_rc_t016_reproducibility_metadata_enforcement_and_receipt() -> None:
     assert res.reproducibility_metadata == meta
     assert len(res.reproducibility_metadata.input_digest_sha256) == 64
     assert res.execution_id.startswith("sim-")
+
+
+def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
+    """VerifiedCompiler deve rejeitar fail-closed '\\n' em name, input_var, output_var e parâmetros nos 5 alvos."""
+    compiler = VerifiedCompiler()
+    all_targets = (
+        CompilationTarget.MODELICA,
+        CompilationTarget.FMI_3_0_2,
+        CompilationTarget.SED_ML,
+        CompilationTarget.OPENQASM_3,
+        CompilationTarget.QIR,
+    )
+
+    for target in all_targets:
+        bad_name_spec = ModelSpec(
+            model_id="mdl-nl-name",
+            name="InjectedModel\n",
+            expression="2.0 * x + 1.0",
+            domain_min=0.0,
+            domain_max=5.0,
+        )
+        with pytest.raises(CompilationVerificationError, match="Nome de modelo inválido"):
+            compiler.compile(bad_name_spec, target)
+
+        bad_output_spec = ModelSpec(
+            model_id="mdl-nl-out",
+            name="ValidModel",
+            expression="2.0 * x + 1.0",
+            input_var="x",
+            output_var="y\n",
+            domain_min=0.0,
+            domain_max=5.0,
+        )
+        with pytest.raises(CompilationVerificationError, match="identificadores"):
+            compiler.compile(bad_output_spec, target)
+
+        bad_input_spec = ModelSpec(
+            model_id="mdl-nl-in",
+            name="ValidModel",
+            expression="2.0 * x + 1.0",
+            input_var="x\n",
+            output_var="y",
+            domain_min=0.0,
+            domain_max=5.0,
+        )
+        with pytest.raises(CompilationVerificationError, match="identificadores"):
+            compiler.compile(bad_input_spec, target)
+
+        bad_param_spec = ModelSpec(
+            model_id="mdl-nl-param",
+            name="ValidModel",
+            expression="k * x + 1.0",
+            parameters=(("k\n", 2.0),),
+            domain_min=0.0,
+            domain_max=5.0,
+        )
+        with pytest.raises(CompilationVerificationError, match="Parâmetro inválido"):
+            compiler.compile(bad_param_spec, target)
+
+    # Caso positivo: identificadores ASCII sem quebra de linha continuam compilando
+    valid_spec = ModelSpec(
+        model_id="mdl-nl-valid",
+        name="ValidModel",
+        expression="k * x + 1.0",
+        input_var="x",
+        output_var="y",
+        parameters=(("k", 2.0),),
+        domain_min=0.0,
+        domain_max=5.0,
+    )
+    compiled = compiler.compile(valid_spec, CompilationTarget.MODELICA)
+    assert "\n" not in compiled.filename
