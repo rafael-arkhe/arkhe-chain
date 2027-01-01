@@ -1047,11 +1047,59 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             .published
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        let Some(order_ids) = guard.instance_index.get(&normalized) else {
-            return Ok(Vec::new());
-        };
-        let mut active = Vec::with_capacity(order_ids.len());
-        for order_id in order_ids {
+
+        // Checagem autoritativa de equivalência índice–tabela (DB-ASI-I05 / DB-T13):
+        // o conjunto de order_ids no índice secundário para `normalized` deve coincidir
+        // estritamente com a varredura autoritativa em `guard.entries`.
+        let authoritative_ids: BTreeSet<&str> = guard
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.target_instance_id.as_deref() == Some(normalized.as_str())
+                    && entry.state != EffectLedgerState::Compensate
+            })
+            .map(|entry| entry.order_id.as_str())
+            .collect();
+
+        let indexed_entry = guard.instance_index.get(&normalized);
+        if let Some(order_ids) = indexed_entry {
+            if order_ids.is_empty() {
+                return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                    "chave '{normalized}' presente com conjunto vazio no índice secundário"
+                )));
+            }
+            for order_id in order_ids {
+                let Some(entry) = guard.entries.get(order_id) else {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' presente no índice secundário para '{normalized}' ausente da tabela autoritativa"
+                    )));
+                };
+                if entry.target_instance_id.as_deref() != Some(normalized.as_str()) {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' indexado sob '{normalized}' pertence a target_instance_id={:?} na tabela autoritativa",
+                        entry.target_instance_id
+                    )));
+                }
+                if entry.state == EffectLedgerState::Compensate {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' em estado Compensate permaneceu no índice secundário para '{normalized}'"
+                    )));
+                }
+            }
+        }
+
+        let indexed_ids: BTreeSet<&str> = indexed_entry
+            .map(|set| set.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        if indexed_ids != authoritative_ids {
+            return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                "divergência entre índice secundário ({:?}) e tabela autoritativa ({:?}) para '{normalized}'",
+                indexed_ids, authoritative_ids
+            )));
+        }
+
+        let mut active = Vec::with_capacity(indexed_ids.len());
+        for order_id in indexed_ids {
             if let Some(entry) = guard.entries.get(order_id) {
                 if entry.is_quarantine_active(now_unix) {
                     active.push(entry.clone());

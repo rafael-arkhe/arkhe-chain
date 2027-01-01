@@ -591,56 +591,220 @@ pub struct PitrBackupManifest {
     pub leaf_count: u64,
 }
 
+fn compute_backup_digests(raw_bytes: &[u8]) -> (String, String) {
+    let sha256_hex = hex::encode(Sha256::digest(raw_bytes));
+    let blake3_hex = blake3::hash(raw_bytes).to_hex().to_string();
+    (sha256_hex, blake3_hex)
+}
+
+fn write_bytes_fsync(path: &Path, bytes: &[u8]) -> Result<(), PitrError> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| PitrError::Io(format!("falha ao criar '{}': {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| PitrError::Io(format!("falha ao gravar '{}': {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| PitrError::Io(format!("falha ao sincronizar '{}': {e}", path.display())))?;
+    Ok(())
+}
+
 /// Executa restauração Point-in-Time (`DB-T24`) para `target_append_sequence` após verificar
 /// integralmente o backup contra `backup_checkpoint` e, opcionalmente, contra
 /// `expected_target_checkpoint`.
 pub fn restore_point_in_time(
-    _backup_checkpoint: &CheckpointBinding,
-    _backup_records: &[SequencedRecord],
-    _target_append_sequence: u64,
-    _expected_target_checkpoint: Option<&CheckpointBinding>,
+    backup_checkpoint: &CheckpointBinding,
+    backup_records: &[SequencedRecord],
+    target_append_sequence: u64,
+    expected_target_checkpoint: Option<&CheckpointBinding>,
 ) -> Result<PitrRestoreResult, PitrError> {
-    let _ = (Sha256::new(), blake3::Hasher::new());
-    Err(PitrError::InvalidFormat(
-        "restore_point_in_time ainda não implementado".into(),
-    ))
+    let full_report = verify_checkpoint(backup_checkpoint, backup_records);
+    if full_report.status != RegenerationStatus::Verified {
+        return Err(PitrError::RecoveryDivergence(full_report.status));
+    }
+
+    let first_seq = backup_records
+        .first()
+        .expect("backup verificado contém ao menos 1 registro")
+        .append_sequence;
+    let max_seq = backup_records
+        .last()
+        .expect("backup verificado contém ao menos 1 registro")
+        .append_sequence;
+
+    if target_append_sequence == 0
+        || target_append_sequence < first_seq
+        || target_append_sequence > max_seq
+    {
+        return Err(PitrError::TargetSequenceOutOfRange {
+            target_sequence: target_append_sequence,
+            available_max_sequence: Some(max_seq),
+        });
+    }
+
+    let restored_records: Vec<SequencedRecord> = backup_records
+        .iter()
+        .copied()
+        .take_while(|record| record.append_sequence <= target_append_sequence)
+        .collect();
+    if restored_records.is_empty() {
+        return Err(PitrError::TargetSequenceOutOfRange {
+            target_sequence: target_append_sequence,
+            available_max_sequence: Some(max_seq),
+        });
+    }
+
+    if let Some(target_cp) = expected_target_checkpoint {
+        let target_report = verify_checkpoint(target_cp, &restored_records);
+        if target_report.status != RegenerationStatus::Verified {
+            return Err(PitrError::RecoveryDivergence(target_report.status));
+        }
+    }
+
+    let record_hashes: Vec<Digest32> = restored_records.iter().map(|r| r.record_hash).collect();
+    let snapshot = rebuild(&record_hashes).map_err(PitrError::RecoveryDivergence)?;
+    let covered_up_to = restored_records
+        .last()
+        .expect("prefixo restaurado não vazio")
+        .record_hash;
+
+    Ok(PitrRestoreResult {
+        target_sequence: target_append_sequence,
+        restored_records,
+        snapshot,
+        covered_up_to,
+    })
 }
 
 /// Serializa o backup verificado em `backup_path` e grava seu manifesto `SHA-256`/`BLAKE3`
 /// em `manifest_path` com `sync_all`.
 pub fn write_pitr_backup_with_manifest(
-    _backup_path: &Path,
-    _manifest_path: &Path,
-    _checkpoint: &CheckpointBinding,
-    _records: &[SequencedRecord],
+    backup_path: &Path,
+    manifest_path: &Path,
+    checkpoint: &CheckpointBinding,
+    records: &[SequencedRecord],
 ) -> Result<PitrBackupManifest, PitrError> {
-    Err(PitrError::InvalidFormat(
-        "write_pitr_backup_with_manifest ainda não implementado".into(),
-    ))
+    let report = verify_checkpoint(checkpoint, records);
+    if report.status != RegenerationStatus::Verified {
+        return Err(PitrError::RecoveryDivergence(report.status));
+    }
+
+    let envelope = SerializedPitrBackup {
+        schema_version: PITR_BACKUP_SCHEMA_VERSION.to_owned(),
+        checkpoint: checkpoint.clone(),
+        records: records.to_vec(),
+    };
+    let payload_bytes = serde_json::to_vec(&envelope)
+        .map_err(|e| PitrError::InvalidFormat(format!("falha ao serializar backup PITR: {e}")))?;
+    let (sha256_hex, blake3_hex) = compute_backup_digests(&payload_bytes);
+
+    let manifest = PitrBackupManifest {
+        schema_version: PITR_BACKUP_MANIFEST_SCHEMA_VERSION.to_owned(),
+        payload_bytes: payload_bytes.len() as u64,
+        sha256_hex,
+        blake3_hex,
+        checkpoint_root_hex: checkpoint.root.to_hex(),
+        leaf_count: checkpoint.leaf_count,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
+        PitrError::InvalidFormat(format!("falha ao serializar manifesto PITR: {e}"))
+    })?;
+
+    write_bytes_fsync(backup_path, &payload_bytes)?;
+    write_bytes_fsync(manifest_path, &manifest_bytes)?;
+    Ok(manifest)
 }
 
 /// Carrega o manifesto e os bytes brutos do backup em disco, validando `SHA-256` e `BLAKE3`
 /// antes da desserialização (`deny_unknown_fields`).
 pub fn load_and_verify_pitr_backup(
-    _backup_path: &Path,
-    _manifest_path: &Path,
+    backup_path: &Path,
+    manifest_path: &Path,
 ) -> Result<SerializedPitrBackup, PitrError> {
-    Err(PitrError::InvalidFormat(
-        "load_and_verify_pitr_backup ainda não implementado".into(),
-    ))
+    let manifest_bytes = std::fs::read(manifest_path).map_err(|e| {
+        PitrError::Io(format!(
+            "falha ao ler manifesto '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: PitrBackupManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        PitrError::InvalidFormat(format!("manifesto PITR inválido ou malformado: {e}"))
+    })?;
+    if manifest.schema_version != PITR_BACKUP_MANIFEST_SCHEMA_VERSION {
+        return Err(PitrError::InvalidFormat(format!(
+            "schema_version do manifesto PITR divergente: esperado '{}', obtido '{}'",
+            PITR_BACKUP_MANIFEST_SCHEMA_VERSION, manifest.schema_version
+        )));
+    }
+
+    let raw_backup = std::fs::read(backup_path).map_err(|e| {
+        PitrError::Io(format!(
+            "falha ao ler arquivo de backup '{}': {e}",
+            backup_path.display()
+        ))
+    })?;
+    let (actual_sha256, actual_blake3) = compute_backup_digests(&raw_backup);
+    if actual_sha256 != manifest.sha256_hex {
+        return Err(PitrError::BackupDigestMismatch {
+            algorithm: "SHA-256",
+            expected: manifest.sha256_hex,
+            actual: actual_sha256,
+        });
+    }
+    if actual_blake3 != manifest.blake3_hex {
+        return Err(PitrError::BackupDigestMismatch {
+            algorithm: "BLAKE3",
+            expected: manifest.blake3_hex,
+            actual: actual_blake3,
+        });
+    }
+    if raw_backup.len() as u64 != manifest.payload_bytes {
+        return Err(PitrError::InvalidFormat(format!(
+            "tamanho do backup PITR divergente: esperado {}, obtido {}",
+            manifest.payload_bytes,
+            raw_backup.len()
+        )));
+    }
+
+    let backup: SerializedPitrBackup = serde_json::from_slice(&raw_backup).map_err(|e| {
+        PitrError::InvalidFormat(format!(
+            "payload de backup PITR inválido ou malformado: {e}"
+        ))
+    })?;
+    if backup.schema_version != PITR_BACKUP_SCHEMA_VERSION {
+        return Err(PitrError::InvalidFormat(format!(
+            "schema_version do backup PITR divergente: esperado '{}', obtido '{}'",
+            PITR_BACKUP_SCHEMA_VERSION, backup.schema_version
+        )));
+    }
+    if backup.checkpoint.root.to_hex() != manifest.checkpoint_root_hex
+        || backup.checkpoint.leaf_count != manifest.leaf_count
+    {
+        return Err(PitrError::InvalidFormat(format!(
+            "metadados do checkpoint no backup (root={}, leaf_count={}) divergem do manifesto (root={}, leaf_count={})",
+            backup.checkpoint.root.to_hex(),
+            backup.checkpoint.leaf_count,
+            manifest.checkpoint_root_hex,
+            manifest.leaf_count
+        )));
+    }
+    Ok(backup)
 }
 
 /// Carrega e valida o backup serializado em disco com manifesto `SHA-256`/`BLAKE3` e executa
 /// a restauração Point-in-Time (`DB-T24`) para `target_append_sequence`.
 pub fn restore_point_in_time_from_backup_file(
-    _backup_path: &Path,
-    _manifest_path: &Path,
-    _target_append_sequence: u64,
-    _expected_target_checkpoint: Option<&CheckpointBinding>,
+    backup_path: &Path,
+    manifest_path: &Path,
+    target_append_sequence: u64,
+    expected_target_checkpoint: Option<&CheckpointBinding>,
 ) -> Result<PitrRestoreResult, PitrError> {
-    Err(PitrError::InvalidFormat(
-        "restore_point_in_time_from_backup_file ainda não implementado".into(),
-    ))
+    let backup = load_and_verify_pitr_backup(backup_path, manifest_path)?;
+    restore_point_in_time(
+        &backup.checkpoint,
+        &backup.records,
+        target_append_sequence,
+        expected_target_checkpoint,
+    )
 }
 
 #[cfg(test)]
@@ -1140,7 +1304,7 @@ mod tests {
 
         // 4. Adulteração de folha MMR em memória (mesmo após o ponto alvo) deve ser rejeitada fail-closed.
         let mut tampered_records = all_records.clone();
-        tampered_records[5].record_hash.0[31] ^= 0x01;
+        tampered_records[5].record_hash.0[0] ^= 0x01;
         let mem_err = restore_point_in_time(&full_checkpoint, &tampered_records, target_seq, None)
             .expect_err("folha MMR adulterada em memória deve falhar fechado na restauração PITR");
         assert!(
