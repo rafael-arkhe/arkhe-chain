@@ -2770,12 +2770,25 @@ EXPERIMENTAL_NANOPHOTONICS_RAY_TRACING_TOKENS: frozenset[str] = frozenset(
         "zemax",
     }
 )
+EXPERIMENTAL_NANOPHOTONICS_JOINT_PRODUCT_AXES: tuple[str, ...] = (
+    "rate",
+    "fidelity",
+    "coupling",
+)
+EXPERIMENTAL_NANOPHOTONICS_QUBIT_SOURCE_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {
+        "physical_photonic_qubit_source",
+        "physical_qubit_source",
+        "photonic_qubit_source",
+    }
+)
 EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS: frozenset[str] = frozenset(
     {
         "post_selected_regime_forbids_deterministic_scalable_generation",
         "optical_bench_only_forbids_quantum_gate_fidelity_measured",
         "ray_tracing_ideal_not_equal_bench_prism_dichroic",
         "hardware_rd_h03_boundary_requires_mt50aplf6ha_without_pv_qualification",
+        "qubit_source_requires_simultaneous_rate_fidelity_coupling_joint_product",
     }
 )
 
@@ -2793,6 +2806,11 @@ class ExperimentalRegimeLocks:
     hardware_rd_loop_id: str | None = None
     hardware_rd_domain: str | None = None
     h03_pv_module_qualified: bool = False
+    physical_photonic_qubit_source: bool = False
+    joint_product_rate: float | None = None
+    joint_product_fidelity: float | None = None
+    joint_product_coupling: float | None = None
+    single_axis_optimization_claimed: bool = False
 
 
 class ExperimentalEvidenceTier(str, Enum):
@@ -3427,6 +3445,11 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
         hardware_rd_loop_id: str | None = None,
         hardware_rd_domain: str | None = None,
         h03_pv_module_qualified: bool | None = None,
+        physical_photonic_qubit_source: bool | None = None,
+        joint_product_rate: float | None = None,
+        joint_product_fidelity: float | None = None,
+        joint_product_coupling: float | None = None,
+        single_axis_optimization_claimed: bool | None = None,
     ) -> EpistemicNode: ...
 
     def promote_node(
@@ -3610,6 +3633,11 @@ class ExperimentalNanophotonicsProfile:
         hardware_rd_loop_id: str | None = None,
         hardware_rd_domain: str | None = None,
         h03_pv_module_qualified: bool | None = None,
+        physical_photonic_qubit_source: bool | None = None,
+        joint_product_rate: float | None = None,
+        joint_product_fidelity: float | None = None,
+        joint_product_coupling: float | None = None,
+        single_axis_optimization_claimed: bool | None = None,
     ) -> EpistemicNode:
         """Valida o contrato fail-closed da camada experimental e delega a criação ao ``EpistemicParser``."""
         resolved_tier = _coerce_experimental_tier(tier)
