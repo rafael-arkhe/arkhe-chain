@@ -871,4 +871,37 @@ mod tests {
         let zero_ttl = env_opts.with_snapshot_ttl_seconds(0);
         assert!(parse_trust_store_json_with_options(&v2_payload, zero_ttl).is_err());
     }
+
+    #[test]
+    fn parse_trust_store_rejects_duplicate_revocation_epoch_and_unknown_v2_fields() {
+        let signer = SigningKey::from_bytes(&[19u8; 32]);
+        let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+        let now = 1_750_000_000i64;
+        let opts = TrustStoreLoadOptions::production(now);
+
+        // Chave `revocation_epoch` duplicada deve falhar fechado (sem last-key-wins).
+        let dup_epoch_json = format!(
+            r#"{{"version":2,"revocation_epoch":1,"revocation_epoch":9,"snapshot_issued_at":{},"snapshot_ttl_seconds":600,"keys":{{"gov-1":"{pubkey_hex}"}}}}"#,
+            now - 10
+        );
+        let dup_err = parse_trust_store_json_with_options(&dup_epoch_json, opts)
+            .expect_err("revocation_epoch duplicado deve ser rejeitado (F0.1)");
+        assert!(
+            dup_err.contains("duplicate JSON object key"),
+            "esperava erro de chave JSON duplicada, obtido: {dup_err}"
+        );
+
+        // Campo desconhecido no nível raiz do payload Trust Registry v2 deve falhar fechado.
+        let unknown_v2_json = format!(
+            r#"{{"version":2,"revocation_epoch":3,"snapshot_issued_at":{},"snapshot_ttl_seconds":600,"unknown_v2_field":true,"keys":{{"gov-1":"{pubkey_hex}"}}}}"#,
+            now - 10
+        );
+        let unknown_err = parse_trust_store_json_with_options(&unknown_v2_json, opts).expect_err(
+            "campo top-level desconhecido em Trust Registry v2 deve ser rejeitado (F0.1)",
+        );
+        assert!(
+            unknown_err.contains("unknown") && unknown_err.contains("unknown_v2_field"),
+            "esperava erro de campo desconhecido em Trust Registry v2, obtido: {unknown_err}"
+        );
+    }
 }

@@ -563,4 +563,93 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn verify_release_spdx_rejects_duplicate_bundle_keys() {
+        use arkhe_governance::license_policy::{
+            adopted_obligation_table, sign_license_policy_bundle, LicensePolicy,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-spdx-dup-bundle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+        let sbom_key = SigningKey::from_bytes(&[52u8; 32]);
+        let (obligations, permitted_obligations) = adopted_obligation_table();
+        let policy = LicensePolicy {
+            version: 1,
+            obligations,
+            permitted_obligations,
+            require_zk: false,
+            zk_config: None,
+            require_tee: false,
+            tee_config: None,
+            trusted_sbom_issuers: BTreeMap::from([(
+                "release-sbom-issuer-v1".into(),
+                sbom_key.verifying_key().to_bytes(),
+            )]),
+            sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
+        };
+        let bundle = sign_license_policy_bundle(
+            &policy,
+            1,
+            1,
+            "arkhe-governance",
+            "gov-root-v1",
+            1_000,
+            2_000,
+            &gov_key,
+        )
+        .unwrap();
+
+        let trust_path = dir.join("trust.json");
+        std::fs::write(
+            &trust_path,
+            serde_json::json!({
+                "gov-root-v1": hex::encode(gov_key.verifying_key().to_bytes())
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Injetar chave duplicada dentro de `payload.statements` (onde `serde_json::Value`
+        // aceitaria last-key-wins sem o parser F0.1 `parse_json_value_no_duplicate_keys`).
+        let canonical_json = serde_json::to_string(&bundle).unwrap();
+        let dup_json = canonical_json.replacen(
+            r#""require_zk":false"#,
+            r#""require_zk":true,"require_zk":false"#,
+            1,
+        );
+        assert_ne!(canonical_json, dup_json);
+        let bundle_path = dir.join("bundle-dup.json");
+        std::fs::write(&bundle_path, dup_json).unwrap();
+
+        let err = run_verify_spdx(
+            bundle_path.to_str().unwrap(),
+            trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect_err("run_verify_spdx deve rejeitar chaves duplicadas no SignedPolicyBundle (F0.1)");
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "esperava rejeição por chave JSON duplicada no bundle, obtido: {err_chain}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
