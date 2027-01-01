@@ -72,7 +72,7 @@ _ALLOWED_DIGEST_ALGORITHMS: dict[str, int] = {
     "blake2b": 128,
     "blake2s": 64,
 }
-_LOWERCASE_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]+$")
+_LOWERCASE_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 _ALLOWED_ROOT_FIELDS: frozenset[str] = frozenset(
     {
@@ -464,7 +464,7 @@ class Digest:
             raise RealityIrSchemaError(
                 f"Algoritmo de digest em '{context}' deve estar em minúsculas: '{self.algorithm}'."
             )
-        if not isinstance(self.hex, str) or not _LOWERCASE_HEX_RE.match(self.hex):
+        if not isinstance(self.hex, str) or not _LOWERCASE_HEX_RE.fullmatch(self.hex):
             raise RealityIrSchemaError(
                 f"Campo '{context}.hex' deve ser hexadecimal em minúsculas válido."
             )
