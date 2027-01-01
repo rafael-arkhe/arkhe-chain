@@ -616,3 +616,16 @@ fn pol_g1_concentration_card_rejects_zero_hhi_or_top_actor_share_bps() {
         Err(expected_deser_top)
     );
 }
+
+#[test]
+fn compliance_card_input_rejects_unknown_fields_fail_closed() {
+    let mut obj = serde_json::to_value(valid_input())
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    obj.insert("shadow_override".into(), serde_json::json!(true));
+    let err = serde_json::from_value::<ComplianceCardInput>(serde_json::Value::Object(obj))
+        .expect_err("ComplianceCardInput deve rejeitar campo desconhecido");
+    assert!(err.to_string().contains("unknown field"), "erro: {err}");
+}
