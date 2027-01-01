@@ -176,20 +176,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setSearch(current => (current.trim() === nextQuery.trim() ? current : nextQuery));
   }, [pathname, searchParams]);
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        if (searchInput.current) {
-          event.preventDefault();
-          searchInput.current.focus();
-          searchInput.current.select();
-        }
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   if (publicAccess)
     return (
       <>
