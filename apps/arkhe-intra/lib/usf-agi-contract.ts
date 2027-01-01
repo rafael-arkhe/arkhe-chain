@@ -78,6 +78,49 @@ export function isP2CanonicalErrorCode(value: unknown): value is P2CanonicalErro
   );
 }
 
+export type P2FailClosedViolationKind =
+  | 'bypass_attempt'
+  | 'target_auth_rejected'
+  | 'revoked_at_use'
+  | 'econ_isolation_violation'
+  | 'ledger_persistence_failure';
+
+/**
+ * Mapeia determinística e exaustivamente uma falha fail-closed de runtime para o
+ * envelope canônico P2 correspondente (`P4-R5`).
+ */
+export function classifyP2FailClosedError(
+  kind: P2FailClosedViolationKind,
+  reasonPtBr: string,
+): P2FailClosedErrorEnvelope {
+  let code: P2CanonicalErrorCode;
+  switch (kind) {
+    case 'bypass_attempt':
+      code = P2_CANONICAL_ERROR_CODES.BYPASS_ATTEMPT_DENIED;
+      break;
+    case 'target_auth_rejected':
+      code = P2_CANONICAL_ERROR_CODES.TARGET_AUTH_REJECTED;
+      break;
+    case 'revoked_at_use':
+      code = P2_CANONICAL_ERROR_CODES.REVOKED_AT_USE;
+      break;
+    case 'econ_isolation_violation':
+      code = P2_CANONICAL_ERROR_CODES.ECON_ISOLATION_VIOLATION;
+      break;
+    case 'ledger_persistence_failure':
+      code = P2_CANONICAL_ERROR_CODES.LEDGER_PERSISTENCE_FAILURE;
+      break;
+  }
+  const normalizedReason = reasonPtBr.trim().length > 0 ? reasonPtBr.trim() : code;
+  return Object.freeze({
+    code,
+    fail_closed: true,
+    reason_pt_br: normalizedReason.includes(code)
+      ? normalizedReason
+      : `${code}: ${normalizedReason}`,
+  });
+}
+
 // Isolamento econômico fail-closed (FC-07 / ADV-SA-09: ECON -.-> V4)
 export const ECON_ISOLATION_TAG = 'RESOURCE_PROVISIONING_ONLY' as const;
 export const ECON_ISOLATION_REQUIRED_VOTE_WEIGHT = 0 as const;

@@ -573,3 +573,76 @@ test('FC-07 / ADV-SA-09: rejeita payloads econômicos (vuRjRlhmN9M, billing, DeP
   assert.equal(missingTag.error_code, 'ECON_ISOLATION_VIOLATION');
   assert.equal(missingTag.effective_vote_weight, 0);
 });
+
+test('P4-R5: códigos canônicos literais P2 unificados e integridade executável do manifesto ADV-SA-01..ADV-SA-14', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const agi = await import('../lib/usf-agi-contract.ts');
+  const studio = await import('../lib/usf-studio.ts');
+  const dev = await import('../lib/development.mjs');
+  const manifestMod = await import('../../../scripts/adv_sa_manifest.mjs');
+
+  const expectedCodes = [
+    'BYPASS_ATTEMPT_DENIED',
+    'TARGET_AUTH_REJECTED',
+    'REVOKED_AT_USE',
+    'ECON_ISOLATION_VIOLATION',
+    'LEDGER_PERSISTENCE_FAILURE',
+  ];
+
+  // 1. Paridade literal dos 5 códigos P2 entre usf-agi-contract.ts, usf-studio.ts, development.mjs e manifesto.
+  assert.deepEqual([...agi.P2_CANONICAL_ERROR_CODE_LIST], expectedCodes);
+  assert.deepEqual([...manifestMod.P2_CANONICAL_ERROR_CODE_LIST], expectedCodes);
+  for (const code of expectedCodes) {
+    assert.equal(agi.P2_CANONICAL_ERROR_CODES[code], code);
+    assert.equal(studio.USF_API_ERROR_CODES[code], code);
+    assert.equal(dev.P2_CANONICAL_ERROR_CODES[code], code);
+    assert.equal(agi.isP2CanonicalErrorCode(code), true);
+  }
+  assert.equal(agi.isP2CanonicalErrorCode('UNKNOWN_P2_CODE'), false);
+
+  // 2. Classificação fail-closed determinística dos 5 tipos de violação em runtime.
+  const runtimeChecks = [
+    ['bypass_attempt', 'BYPASS_ATTEMPT_DENIED'],
+    ['target_auth_rejected', 'TARGET_AUTH_REJECTED'],
+    ['revoked_at_use', 'REVOKED_AT_USE'],
+    ['econ_isolation_violation', 'ECON_ISOLATION_VIOLATION'],
+    ['ledger_persistence_failure', 'LEDGER_PERSISTENCE_FAILURE'],
+  ];
+  for (const [kind, expectedCode] of runtimeChecks) {
+    const envelope = agi.classifyP2FailClosedError(kind, `falha fail-closed ${kind}`);
+    assert.equal(envelope.code, expectedCode);
+    assert.equal(envelope.fail_closed, true);
+    assert.ok(envelope.reason_pt_br.includes(expectedCode));
+    assert.equal(dev.classifyUsfFailClosedP2Code(kind), expectedCode);
+  }
+
+  // 3. Validação negativa do contrato do manifesto (falha ao remover uma entrada ADV-SA).
+  const incompleteManifest = {
+    ...manifestMod.ADV_SA_MANIFEST,
+    entries: manifestMod.ADV_SA_MANIFEST.entries.slice(0, 13),
+  };
+  const negativeContract = manifestMod.validateAdvSaManifestContract(incompleteManifest);
+  assert.equal(negativeContract.ok, false);
+  assert.ok(negativeContract.errors.some((err) => err.includes('ADV-SA-14')));
+
+  // 4. Integridade executável real via CLI `node scripts/adv_sa_manifest.mjs --check --json`.
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+  const stdout = execFileSync(
+    process.execPath,
+    [path.join(repoRoot, 'scripts/adv_sa_manifest.mjs'), '--check', '--json'],
+    { cwd: repoRoot, encoding: 'utf8' },
+  );
+  const report = JSON.parse(stdout);
+  assert.equal(report.ok, true, `Erros no manifesto ADV-SA: ${JSON.stringify(report.errors)}`);
+  assert.equal(report.schema_version, 'arkhe.adv-sa-manifest.v1');
+  assert.equal(report.total_entries, 14);
+  assert.equal(report.verified_entries.length, 14);
+  assert.deepEqual(report.p2_codes, expectedCodes);
+  assert.equal(
+    report.verified_p2_contract_files.length,
+    manifestMod.P2_RUNTIME_CONTRACT_FILES.length,
+  );
+});
+

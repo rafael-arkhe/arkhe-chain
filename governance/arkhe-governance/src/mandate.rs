@@ -111,6 +111,26 @@ pub enum MandateError {
     JurisdictionNotPermitted(String),
 }
 
+impl crate::P2CanonicalError for MandateError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::ReservedDecisionDelegated(_)
+            | Self::EffectNotPermitted(_)
+            | Self::CeilingExceeded { .. }
+            | Self::JurisdictionNotPermitted(_) => crate::P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::SchemaMismatch { .. }
+            | Self::ConstitutionMismatch { .. }
+            | Self::ParentMismatch { .. }
+            | Self::EmptyScope
+            | Self::CurrencyMismatch { .. }
+            | Self::WindowTooLong { .. }
+            | Self::MalformedWindow
+            | Self::EmptyJurisdictions
+            | Self::InvalidJurisdiction(_) => crate::P2CanonicalErrorCode::TargetAuthRejected,
+        }
+    }
+}
+
 impl Constitution {
     /// Reject a constitution that cannot be applied: wrong schema, no effects,
     /// an effect it also reserves, empty or malformed ISO-3166-1 alpha-2

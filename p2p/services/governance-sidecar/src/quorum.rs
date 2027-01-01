@@ -160,6 +160,27 @@ pub enum GovernanceError {
     EconIsolationViolation(String),
 }
 
+impl P2CanonicalError for GovernanceError {
+    fn p2_canonical_code(&self) -> P2CanonicalErrorCode {
+        match self {
+            Self::Ledger(err) => err.p2_canonical_code(),
+            Self::ReplayJournal(_) => P2CanonicalErrorCode::LedgerPersistenceFailure,
+            Self::Lease(err) => err.p2_canonical_code(),
+            Self::EpQuorum(err) => err.p2_canonical_code(),
+            Self::Gate(_) | Self::WeightGate(_) => P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::EconIsolationViolation(_) => P2CanonicalErrorCode::EconIsolationViolation,
+            Self::Bft(_)
+            | Self::ProposalNotFound(_)
+            | Self::InvalidProposal(_)
+            | Self::InvalidHumanQuorumConfig(_)
+            | Self::InvalidEvidence(_)
+            | Self::InvalidPolicy(_)
+            | Self::WeightUpload(_)
+            | Self::Receipt(_) => P2CanonicalErrorCode::TargetAuthRejected,
+        }
+    }
+}
+
 impl From<L4PipelineError> for GovernanceError {
     fn from(err: L4PipelineError) -> Self {
         match err {
