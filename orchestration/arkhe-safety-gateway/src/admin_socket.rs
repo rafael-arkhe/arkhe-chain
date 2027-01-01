@@ -5,12 +5,15 @@
 use crate::daemon_client::SafetyDaemonClient;
 use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
 pub use arkhe_safety_daemon::ipc::MAX_SAFETY_IPC_LINE_BYTES;
+use arkhe_safety_transport::{
+    HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig,
+    DEFAULT_HARDENED_SOCKET_MODE,
+};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 
 /// Código fail-closed emitido quando uma linha Unix IPC excede [`MAX_SAFETY_IPC_LINE_BYTES`].
 pub const FAIL_CLOSED_PAYLOAD_TOO_LARGE: &str = "FAIL_CLOSED_PAYLOAD_TOO_LARGE";
@@ -200,35 +203,33 @@ pub const DEFAULT_ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration:
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Abre o socket Unix autenticado (`0o600` + `SO_PEERCRED`) para clientes Python (`arkhe`).
+/// Abre o socket Unix endurecido (`0o600`, `SO_PEERCRED` obrigatório e semáforo pré-spawn)
+/// para clientes Python (`arkhe`).
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
-    _allowed_peer_uids: Vec<u32>,
-    _max_concurrent_connections: usize,
+    allowed_peer_uids: Vec<u32>,
+    max_concurrent_connections: usize,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     read_timeout: std::time::Duration,
     drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("falha ao criar diretório do socket admin: {e}"))?;
-        }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
+    let listener = HardenedUnixListener::bind(
+        socket_path,
+        HardenedUnixListenerConfig {
+            socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids,
+            max_concurrent_connections,
+            read_timeout,
+        },
+    )
+    .map_err(|e| {
         format!(
-            "falha ao vincular socket admin {}: {e}",
+            "falha ao vincular socket admin endurecido {}: {e}",
             socket_path.display()
         )
     })?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("falha ao restringir permissões do socket admin: {e}"))?;
 
-    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -243,12 +244,12 @@ pub async fn serve_admin_socket(
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
+                    let Ok(conn) = accepted else {
                         break;
                     };
                     let ep = Arc::clone(&endpoint);
                     tasks.spawn(async move {
-                        let _ = handle_admin_peer(stream, &ep, read_timeout).await;
+                        let _ = handle_admin_peer(conn, &ep, read_timeout).await;
                     });
                 }
             }
@@ -260,26 +261,40 @@ pub async fn serve_admin_socket(
         .await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-        let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
+fn parse_admin_command_strict(raw: &str) -> Result<GatewayAdminCommand, String> {
+    let value =
+        arkhe_verify_core::parse_json_str_no_duplicate_keys(raw).map_err(|e| e.to_string())?;
+    let Some(map) = value.as_object() else {
+        return Err("esperado objeto JSON para comando admin do gateway".to_owned());
+    };
+    if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+        if cmd == "status" {
+            if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
+                return Err(format!(
+                    "campo desconhecido `{extra_key}`, esperado apenas `command` para `status`"
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<GatewayAdminCommand>(value).map_err(|e| e.to_string())
+}
+
 async fn handle_admin_peer(
-    mut stream: UnixStream,
+    conn: HardenedUnixConnection,
     endpoint: &AdminEndpoint,
     read_timeout: std::time::Duration,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let cred = stream
-        .peer_cred()
-        .map_err(|e| format!("falha ao ler SO_PEERCRED: {e}"))?;
-    let peer_uid = cred.uid();
+    let peer_uid = conn.peer_credentials().uid;
+    let (reader_half, mut writer_half, _guard) = conn.into_split();
 
-    let (reader_half, mut writer_half) = stream.split();
     let (rpc_method, response) = match read_bounded_ipc_line(reader_half, read_timeout).await {
-        Ok(Some(line)) => match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
+        Ok(Some(line)) => match parse_admin_command_strict(line.trim()) {
             Ok(cmd) => {
                 let method = match cmd {
                     GatewayAdminCommand::Status => "admin_status",
