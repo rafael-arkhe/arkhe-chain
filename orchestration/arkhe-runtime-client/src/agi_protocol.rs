@@ -1703,4 +1703,47 @@ mod tests {
         serde_json::from_value::<AgiProtocolDispatchEnvelope>(val)
             .expect_err("campos desconhecidos devem falhar fechado");
     }
+
+    #[test]
+    fn verify_chain_for_actor_rejects_mismatched_or_empty_actor_without_mutating_watermarks() {
+        let verifier = StatefulAgiProtocolVerifier::new();
+        let now_ms = 1_798_500_000_000;
+
+        let env = build_scoped_dispatch_envelope(
+            "agent-other",
+            "dec-actor-01",
+            "prod-api",
+            "publish",
+            "domain.arkhe.prod",
+            now_ms,
+            10,
+            7,
+        );
+
+        let err = verifier
+            .verify_chain_for_actor(&env, now_ms, "agent-prod")
+            .expect_err("canonical_agent_id divergente deve falhar com ActorIdentityMismatch");
+        assert_eq!(err.code(), AgiProtocolRejectionCode::ActorIdentityMismatch);
+        assert_eq!(err.code().as_str(), "ACTOR_IDENTITY_MISMATCH");
+        assert_eq!(verifier.last_causal_hlc("domain.arkhe.prod"), None);
+        assert_eq!(verifier.current_fencing_generation("prod-api"), 1);
+
+        let empty_err = verifier
+            .verify_chain_for_actor(&env, now_ms, "   ")
+            .expect_err("expected_actor vazio deve falhar com ActorIdentityMismatch");
+        assert_eq!(
+            empty_err.code(),
+            AgiProtocolRejectionCode::ActorIdentityMismatch
+        );
+
+        let verified = verifier
+            .verify_chain_for_actor(&env, now_ms, "agent-other")
+            .expect("ator correspondente deve ser aceito");
+        assert_eq!(verified.canonical_agent_id, "agent-other");
+        assert_eq!(
+            verifier.last_causal_hlc("domain.arkhe.prod"),
+            Some((now_ms, 10))
+        );
+        assert_eq!(verifier.current_fencing_generation("prod-api"), 7);
+    }
 }

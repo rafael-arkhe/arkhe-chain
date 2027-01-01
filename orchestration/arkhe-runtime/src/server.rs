@@ -1972,10 +1972,17 @@ async fn commit_proposed_work_inner(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let verified = if let Some(verifier) = s.agi_protocol_verifier.as_deref() {
-                verifier.verify_chain(envelope, observed_physical_ms)
+                verifier.verify_chain_for_actor(
+                    envelope,
+                    observed_physical_ms,
+                    &work.intent.requested_by,
+                )
             } else {
-                arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
-                    .verify_chain(envelope, observed_physical_ms)
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new().verify_chain_for_actor(
+                    envelope,
+                    observed_physical_ms,
+                    &work.intent.requested_by,
+                )
             };
             match verified {
                 Ok(v) => Some(v),

@@ -225,6 +225,16 @@ fn build_fixture(
         },
     );
 
+    let valid_envelope = arkhe_runtime_client::agi_protocol::build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-cp-fixture",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        (now as u64) * 1_000,
+        1,
+        1,
+    );
     let req = ProtectedAdmissionRequest {
         policy_bundle: bundle,
         intent,
@@ -241,7 +251,7 @@ fn build_fixture(
         payload: json!({"target": "prod-api", "artifact": "release-1"}),
         closed_mandate: None,
         authenticated_nonce: None,
-        agi_protocol_envelope: None,
+        agi_protocol_envelope: Some(valid_envelope),
     };
     (req, Arc::new(MemoryEvidence { records }))
 }
