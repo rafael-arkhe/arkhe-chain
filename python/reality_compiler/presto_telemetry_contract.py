@@ -2133,6 +2133,7 @@ _PRESTO_MAPPING_VALID_ORIGINS: frozenset[str] = _PRESTO_MAPPING_NON_PRODUCTION_O
 _PRESTO_MAPPING_CLAIM_STATUSES: frozenset[str] = frozenset(
     {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
 )
+# Invariante de contrato: chave de janela deve casar a string inteira sem quebra de linha (\A[1-9]\d*d\Z).
 _WINDOW_KEY_PATTERN = re.compile(r"^[1-9]\d*d$")
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(

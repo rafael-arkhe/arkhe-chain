@@ -53,6 +53,7 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     validate_presto_taxonomy_catalog,
     validate_proxy_record,
     validate_report_epistemic_claims,
+    validate_sdlc_presto_phase_mapping,
 )
 
 # ---------------------------------------------------------------------------
@@ -756,6 +757,29 @@ def test_dora_v1_readonly_bridge_translates_arkhe_presto_mapping() -> None:
         binding["evidence_origin"] = "production_telemetry"
     with pytest.raises(PrestoClaimBoundaryError):
         project_dora_v1_report_readonly(launder_origin)
+
+
+def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
+    """Rejeita bypass de trailing newline (`"7d\\n"`) em `windows_observed` nos caminhos canônico e legado."""
+    # 1) Caminho direto `validate_sdlc_presto_phase_mapping()` (taxonomia canônica)
+    canonical_mapping = _sample_sdlc_presto_phase_mapping()
+    canonical_mapping["dora_metric_bindings"][0]["windows_observed"] = ["7d\n", "30d"]
+    with pytest.raises(PrestoSchemaValidationError):
+        validate_sdlc_presto_phase_mapping(canonical_mapping)
+
+    # 2) Ponte `project_dora_v1_report_readonly()` com bloco canônico contendo "7d\n"
+    canonical_report = _sample_dora_v1_report()
+    canonical_report["sdlc_presto_phase_mapping"] = copy.deepcopy(canonical_mapping)
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(canonical_report)
+
+    # 3) Ponte `project_dora_v1_report_readonly()` com bloco legado `arkhe` contendo "7d\n"
+    legacy_report = _sample_dora_v1_report()
+    legacy_mapping = _sample_arkhe_presto_phase_mapping()
+    legacy_mapping["dora_metric_bindings"][0]["windows_observed"] = ["7d\n", "30d"]
+    legacy_report["sdlc_presto_phase_mapping"] = legacy_mapping
+    with pytest.raises(PrestoSchemaValidationError):
+        project_dora_v1_report_readonly(legacy_report)
 
 
 # ---------------------------------------------------------------------------
