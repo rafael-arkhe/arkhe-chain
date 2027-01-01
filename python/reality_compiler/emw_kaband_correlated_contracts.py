@@ -73,7 +73,6 @@ EMW_KABAND_CORRELATED_PROFILE_ID = "emw_kaband_correlated_phases"
 EMW_KABAND_CORRELATED_SCHEMA_VERSION = "0.1.0"
 EMW_KABAND_MTM_ANTENNA_CONTRACT_ID = "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"
 EMW_CORRELATED_PHASES_CONTRACT_ID = "ARKHE-EMW-CORRELATED-PHASES-v0.1"
-EMW_KABAND_CORRELATED_CONTRACT_ID = "ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1"
 
 HASSAN_2025_SENSORS_DOI = "doi:10.3390/s25113545"
 MAZUMDAR_2026_ARXIV_ID = "arXiv:2612.45355v1"
@@ -1366,7 +1365,7 @@ class KaBandCorrelatedValidator:
         node_metadata.update(
             {
                 "profile_id": artifact.profile_id,
-                "contract_id": EMW_KABAND_CORRELATED_CONTRACT_ID,
+                "contract_id": canonical_contract_id_for_front(artifact.front),
                 "schema_version": EMW_KABAND_CORRELATED_SCHEMA_VERSION,
                 "artifact_id": artifact.artifact_id,
                 "front": artifact.front.value,
@@ -1544,7 +1543,7 @@ class KaBandCorrelatedValidator:
 
         digest_payload = {
             "profile_id": EMW_KABAND_CORRELATED_PROFILE_ID,
-            "contract_id": EMW_KABAND_CORRELATED_CONTRACT_ID,
+            "contract_id": canonical_contract_id_for_front(numerical_artifact.front),
             "numerical_artifact_id": numerical_artifact.artifact_id,
             "experimental_artifact_id": experimental_artifact.artifact_id,
             "front": numerical_artifact.front.value,
