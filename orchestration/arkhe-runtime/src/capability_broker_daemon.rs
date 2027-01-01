@@ -1969,6 +1969,7 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             allowed_peer_uids: self.allowed_admin_uids.clone(),
             max_concurrent_connections: self.uds_limits.max_concurrent_connections,
             read_timeout: self.uds_limits.io_timeout,
+            write_timeout: self.uds_limits.io_timeout,
         };
         cfg.validate()
             .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener admin: {e}"))?;
@@ -1988,6 +1989,7 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             allowed_peer_uids: self.allowed_dispatch_uids.clone(),
             max_concurrent_connections: self.uds_limits.max_concurrent_connections,
             read_timeout: self.uds_limits.io_timeout,
+            write_timeout: self.uds_limits.io_timeout,
         };
         cfg.validate()
             .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener dispatch: {e}"))?;

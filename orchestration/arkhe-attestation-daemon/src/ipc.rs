@@ -1036,6 +1036,7 @@ where
         allowed_peer_uids: peer_policy.allowed_uids.clone(),
         max_concurrent_connections: limits.max_concurrent_clients,
         read_timeout: limits.idle_read_timeout,
+        write_timeout,
     };
     let listener =
         HardenedUnixListener::bind(socket_path, listener_config).map_err(transport_error_to_io)?;

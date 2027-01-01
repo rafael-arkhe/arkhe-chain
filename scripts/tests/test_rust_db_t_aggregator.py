@@ -527,15 +527,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "retention::tests::retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock"
             ],
         )
-        self.assertEqual(by_id["DB-T22"]["test_kind"], "lib")
+        self.assertEqual(by_id["DB-T22"]["test_kind"], "integration")
         self.assertEqual(by_id["DB-T22"]["invariant_ids"], ["DB-ASI-I03", "DB-ASI-I15"])
         self.assertEqual(by_id["DB-T22"]["threat_id"], "TM-DB-13")
         self.assertEqual(by_id["DB-T22"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T22"]["tests"]],
-            [
-                "retention::tests::wal_truncation_guard_blocks_above_min_checkpoint_and_replication_ack_with_err_unsafe_reclaim_seq"
-            ],
+            ["outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq"],
         )
         self.assertEqual(
             by_id["DB-T22"]["tests"][0]["command"],
@@ -544,11 +542,12 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "test",
                 "--locked",
                 "-p",
-                "arkhe-wormgraph",
-                "--lib",
-                "retention::tests::wal_truncation_guard_blocks_above_min_checkpoint_and_replication_ack_with_err_unsafe_reclaim_seq",
+                "arkhe-runtime",
+                "--test",
+                "exec_dispatch_outbox_reconciliation",
                 "--",
                 "--exact",
+                "outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq",
             ],
         )
         self.assertEqual(by_id["DB-T23"]["test_kind"], "lib")
@@ -874,8 +873,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T21",),
             ),
             (
-                "evidence/arkhe-wormgraph/src/retention.rs",
-                "wal_truncation_guard_blocks_above_min_checkpoint_and_replication_ack_with_err_unsafe_reclaim_seq",
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq",
                 ("DB-T22",),
             ),
             (
@@ -975,7 +974,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_default["failure_injection_coverage"], round(25 / 32, 6))
             self.assertEqual(len(cmds_default), 34)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 11)
+            self.assertEqual(len(lib_cmds), 10)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn(cmd[4], {"arkhe-wormgraph", "arkhe-runtime", "arkhe-verify-core"})

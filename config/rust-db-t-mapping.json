@@ -349,7 +349,7 @@
         "DB-ASI-I09"
       ],
       "threat_id": "TM-DB-09",
-      "description": "Modo snapshot somente-leitura (AttestationLedger::open_read_only_snapshot com OpenFlags::SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON) bloqueia todas as mutações fail-closed com LedgerError::ReadOnlySnapshotViolation mantendo leituras e health_check operacionais (orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs).",
+      "description": "Snapshot somente-leitura via AttestationLedger::open_read_only_snapshot (OpenFlags::SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON) bloqueia fail-closed todas as mutações preservando leituras e estado intactos.",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
         "test_kind": "integration",
@@ -415,14 +415,14 @@
         "DB-ASI-I15"
       ],
       "threat_id": "TM-DB-13",
-      "description": "Barreira de truncamento WAL SafeReclaimWatermark::validate_wal_truncation bloqueando fail-closed qualquer sequência acima de min(checkpoint_seq, replication_ack_seq) com WatermarkError::UnsafeReclaimSeq e ERR_UNSAFE_RECLAIM_SEQ sem mutar segmentos (evidence/arkhe-wormgraph/src/retention.rs).",
+      "description": "Barreira fail-closed validate_wal_truncation (ERR_UNSAFE_RECLAIM_SEQ) acoplada ao comando CompactWalBounded do actor WAL do FileDurableDispatchOutbox bloqueia truncamento acima de min(checkpoint_seq, replication_ack_seq) preservando segmentos intactos.",
       "cargo_test": {
-        "package": "arkhe-wormgraph",
-        "test_kind": "lib",
-        "test_target": null,
-        "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "retention::tests::wal_truncation_guard_blocks_above_min_checkpoint_and_replication_ack_with_err_unsafe_reclaim_seq"
+          "outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq"
         ],
         "requires_ignored": false,
         "external_dependencies": []

@@ -8,7 +8,8 @@ use std::fmt;
 // not a finding of PCI applicability or operational compliance.
 pub const MIN_RETENTION_DAYS: u32 = 366;
 pub const MIN_IMMEDIATE_DAYS: u32 = 92;
-/// Código canônico fail-closed emitido ao bloquear truncamento de WAL acima de `safe_reclaim_seq`.
+/// Código normativo fail-closed emitido ao bloquear truncamento/reclaim acima de
+/// `safe_reclaim_seq = min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / `DB-ASI-I15`).
 pub const ERR_UNSAFE_RECLAIM_SEQ: &str = "ERR_UNSAFE_RECLAIM_SEQ";
 
 /// Posição lógica monotônica baseada exclusivamente na tupla `(protocol_epoch, commit_seq)`.
@@ -49,7 +50,8 @@ pub enum WatermarkError {
         proposed: LogicalCommitPosition,
         anchored: LogicalCommitPosition,
     },
-    /// Tentativa de truncamento de WAL acima de `min(checkpoint_seq, replication_ack_seq)`.
+    /// Tentativa de truncamento de WAL acima de `min(checkpoint_seq, replication_ack_seq)`
+    /// (`DB-T22` / `DB-ASI-I15`).
     UnsafeReclaimSeq {
         requested_seq: u64,
         checkpoint_seq: u64,
@@ -239,6 +241,45 @@ impl SafeReclaimWatermark {
         }
         Ok(safe_reclaim_seq)
     }
+
+    /// Valida de forma fail-closed o truncamento WAL respeitando simultaneamente o
+    /// `commit_seq` desta marca d'água e `min(checkpoint_seq, replication_ack_seq)` (`DB-T22`).
+    pub fn validate_wal_truncation_with_watermark(
+        &self,
+        requested_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+    ) -> Result<u64, WatermarkError> {
+        let barrier = checkpoint_seq.min(replication_ack_seq).min(self.commit_seq);
+        if requested_seq > barrier {
+            return Err(WatermarkError::UnsafeReclaimSeq {
+                requested_seq,
+                checkpoint_seq,
+                replication_ack_seq,
+                safe_reclaim_seq: barrier,
+            });
+        }
+        Ok(barrier)
+    }
+}
+
+/// Valida de forma fail-closed (`DB-T22` / `DB-ASI-I15` / `TM-DB-13`) se o truncamento
+/// do WAL até `requested_truncate_seq` respeita a barreira
+/// `safe_reclaim_seq = min(checkpoint_seq, replication_ack_seq)`.
+///
+/// Retorna `Ok(safe_reclaim_seq)` quando `requested_truncate_seq <= safe_reclaim_seq`,
+/// ou `Err(WatermarkError::UnsafeReclaimSeq { .. })` (contendo [`ERR_UNSAFE_RECLAIM_SEQ`])
+/// caso contrário.
+pub fn validate_wal_truncation(
+    requested_truncate_seq: u64,
+    checkpoint_seq: u64,
+    replication_ack_seq: u64,
+) -> Result<u64, WatermarkError> {
+    SafeReclaimWatermark::validate_wal_truncation(
+        requested_truncate_seq,
+        checkpoint_seq,
+        replication_ack_seq,
+    )
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -448,6 +489,74 @@ mod tests {
             wm_err.to_string().contains("unknown field"),
             "erro esperado de campo desconhecido em SafeReclaimWatermark, recebido: {wm_err}"
         );
+    }
+
+    #[test]
+    fn validate_wal_truncation_blocks_above_min_checkpoint_and_replication_ack_seq() {
+        // Caso 1: checkpoint_seq < replication_ack_seq -> barreira é checkpoint_seq (10).
+        assert_eq!(validate_wal_truncation(0, 10, 25), Ok(10));
+        assert_eq!(validate_wal_truncation(10, 10, 25), Ok(10));
+        let err_checkpoint = validate_wal_truncation(11, 10, 25)
+            .expect_err("truncamento acima de checkpoint_seq deve falhar fechado");
+        assert_eq!(
+            err_checkpoint,
+            WatermarkError::UnsafeReclaimSeq {
+                requested_seq: 11,
+                checkpoint_seq: 10,
+                replication_ack_seq: 25,
+                safe_reclaim_seq: 10,
+            }
+        );
+        assert!(
+            err_checkpoint.to_string().contains("FAIL_CLOSED")
+                && err_checkpoint.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ),
+            "erro deve conter FAIL_CLOSED e ERR_UNSAFE_RECLAIM_SEQ, obtido: {err_checkpoint}"
+        );
+
+        // Caso 2: replication_ack_seq < checkpoint_seq -> barreira é replication_ack_seq (7).
+        assert_eq!(validate_wal_truncation(7, 20, 7), Ok(7));
+        let err_repl = validate_wal_truncation(8, 20, 7)
+            .expect_err("truncamento acima de replication_ack_seq deve falhar fechado");
+        assert_eq!(
+            err_repl,
+            WatermarkError::UnsafeReclaimSeq {
+                requested_seq: 8,
+                checkpoint_seq: 20,
+                replication_ack_seq: 7,
+                safe_reclaim_seq: 7,
+            }
+        );
+        assert!(err_repl.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ));
+
+        // Caso 3: borda extrema sem overflow (u64::MAX).
+        assert_eq!(validate_wal_truncation(0, 0, 0), Ok(0));
+        assert!(matches!(
+            validate_wal_truncation(1, 0, 100),
+            Err(WatermarkError::UnsafeReclaimSeq {
+                safe_reclaim_seq: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_wal_truncation(u64::MAX, u64::MAX, u64::MAX - 1),
+            Err(WatermarkError::UnsafeReclaimSeq {
+                safe_reclaim_seq,
+                ..
+            }) if safe_reclaim_seq == u64::MAX - 1
+        ));
+
+        // Caso 4: SafeReclaimWatermark aplica também seu próprio commit_seq como teto.
+        let wm = SafeReclaimWatermark::new(2, 5).unwrap();
+        assert_eq!(wm.validate_wal_truncation_with_watermark(5, 10, 20), Ok(5));
+        assert!(matches!(
+            wm.validate_wal_truncation_with_watermark(6, 10, 20),
+            Err(WatermarkError::UnsafeReclaimSeq {
+                requested_seq: 6,
+                checkpoint_seq: 10,
+                replication_ack_seq: 20,
+                safe_reclaim_seq: 5,
+            })
+        ));
     }
 
     #[test]

@@ -3051,3 +3051,130 @@ async fn outbox_actor_bloom_false_positive_clears_via_authoritative_store() {
     let _ = fs::remove_file(&outbox_path);
     let _ = fs::remove_file(&anchor_path);
 }
+
+#[tokio::test]
+async fn outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq() {
+    use arkhe_runtime::exec_dispatch::{OutboxWalTailAnchor, ERR_UNSAFE_RECLAIM_SEQ};
+
+    let outbox_path = temp_outbox_path("db-t22-wal-truncation-barrier");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t22-19";
+    let compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 100,
+    };
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, compaction)
+            .expect("abertura do outbox com compactação sob demanda deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    // Gera 2 operações completas (Prepare->Execute + Execute->Commit = 4 registros WAL, 2 obsoletos).
+    let intent_1 = local_intent("db-t22-alice", b"req-db-t22-1");
+    let intent_2 = local_intent("db-t22-bob", b"req-db-t22-2");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    let key_2 = deterministic_idempotency_key(&intent_2);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser efetivado no outbox");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve ser efetivado no outbox");
+
+    let pre_loaded = load_outbox_file(&outbox_path).expect("carregar WAL pré-compactação");
+    assert_eq!(pre_loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(pre_loaded.entries.len(), 2);
+    assert_eq!(pre_loaded.wal_record_count, 4);
+    assert_eq!(pre_loaded.obsolete_records, 2);
+    let wal_bytes_before = fs::read(&outbox_path).expect("ler bytes originais do WAL");
+    let anchor_bytes_before = fs::read(&anchor_path).expect("ler bytes originais do sidecar");
+
+    // 1. Bloqueio quando requested_truncate_seq > checkpoint_seq (checkpoint_seq < replication_ack_seq).
+    let err_above_checkpoint = outbox
+        .compact_wal_bounded(4, 3, 10)
+        .await
+        .expect_err("truncamento WAL acima de checkpoint_seq deve falhar fechado");
+    assert!(
+        matches!(
+            &err_above_checkpoint,
+            DispatchOutboxError::UnsafeWalTruncation(msg)
+                if msg.contains("FAIL_CLOSED") && msg.contains(ERR_UNSAFE_RECLAIM_SEQ)
+        ),
+        "esperado UnsafeWalTruncation com FAIL_CLOSED e ERR_UNSAFE_RECLAIM_SEQ, obtido: {err_above_checkpoint:?}"
+    );
+    assert_eq!(
+        fs::read(&outbox_path).expect("ler WAL após bloqueio #1"),
+        wal_bytes_before,
+        "WAL em disco deve permanecer byte-a-byte intacto quando truncamento é bloqueado"
+    );
+    assert_eq!(
+        fs::read(&anchor_path).expect("ler sidecar após bloqueio #1"),
+        anchor_bytes_before,
+        "sidecar .anchor.json deve permanecer byte-a-byte intacto quando truncamento é bloqueado"
+    );
+
+    // 2. Bloqueio quando requested_truncate_seq > replication_ack_seq (replication_ack_seq < checkpoint_seq).
+    let err_above_repl = outbox
+        .compact_wal_bounded(4, 10, 2)
+        .await
+        .expect_err("truncamento WAL acima de replication_ack_seq deve falhar fechado");
+    assert!(
+        matches!(
+            &err_above_repl,
+            DispatchOutboxError::UnsafeWalTruncation(msg)
+                if msg.contains("FAIL_CLOSED") && msg.contains(ERR_UNSAFE_RECLAIM_SEQ)
+        ),
+        "esperado UnsafeWalTruncation com FAIL_CLOSED e ERR_UNSAFE_RECLAIM_SEQ, obtido: {err_above_repl:?}"
+    );
+    assert_eq!(
+        fs::read(&outbox_path).expect("ler WAL após bloqueio #2"),
+        wal_bytes_before,
+        "WAL em disco deve permanecer intacto quando replication_ack_seq segura a barreira"
+    );
+
+    // 3. Controle positivo: requested_truncate_seq == min(checkpoint_seq, replication_ack_seq) permite compactação.
+    let safe_seq = outbox.compact_wal_bounded(4, 4, 6).await.expect(
+        "truncamento WAL na fronteira segura min(checkpoint_seq, replication_ack_seq) deve suceder",
+    );
+    assert_eq!(safe_seq, 4);
+
+    let post_loaded = load_outbox_file(&outbox_path).expect("carregar WAL pós-compactação");
+    assert_eq!(post_loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(post_loaded.entries.len(), 2);
+    assert_eq!(post_loaded.wal_record_count, 2);
+    assert_eq!(post_loaded.obsolete_records, 0);
+
+    // 4. Reabertura do outbox pós-compactação confirma integridade das entradas e da âncora da cauda.
+    drop(executor);
+    drop(outbox);
+    let reopened = FileDurableDispatchOutbox::open_with_compaction(&outbox_path, compaction)
+        .expect("reabertura do outbox após compactação segura deve suceder");
+    assert_eq!(
+        reopened
+            .get_entry(&key_1)
+            .await
+            .expect("consultar key_1 pós-compactação")
+            .map(|e| e.state),
+        Some(EffectLedgerState::Commit)
+    );
+    assert_eq!(
+        reopened
+            .get_entry(&key_2)
+            .await
+            .expect("consultar key_2 pós-compactação")
+            .map(|e| e.state),
+        Some(EffectLedgerState::Commit)
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}

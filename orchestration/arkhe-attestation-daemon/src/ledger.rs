@@ -135,7 +135,9 @@ pub enum LedgerError {
     },
     #[error("FAIL_CLOSED: violação de faixa de inteiro no campo {field} (valor={value})")]
     IntegerRangeViolation { field: &'static str, value: String },
-    #[error("FAIL_CLOSED: modo snapshot somente-leitura bloqueou mutação em {0}")]
+    #[error(
+        "FAIL_CLOSED: operação de mutação '{0}' bloqueada em snapshot somente-leitura (DB-T19)"
+    )]
     ReadOnlySnapshotViolation(&'static str),
 }
 
@@ -158,11 +160,14 @@ impl AttestationLedger {
         Self::init_connection(conn)
     }
 
-    /// Abre um snapshot estritamente somente-leitura de um banco SQLite existente em `path`
-    /// (`OpenFlags::SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), bloqueando qualquer
-    /// operação de mutação em modo fail-closed (`DB-ASI-I04`, `DB-ASI-I09` / `TM-DB-09`).
+    /// Abre um snapshot estritamente somente-leitura (`DB-T19` / `DB-ASI-I04` / `DB-ASI-I09` / `TM-DB-09`)
+    /// sobre o banco SQLite existente em `path`, usando `OpenFlags::SQLITE_OPEN_READ_ONLY`
+    /// e `PRAGMA query_only = ON`, rejeitando fail-closed qualquer tentativa de mutação.
     pub fn open_read_only_snapshot(path: &Path) -> Result<Self, LedgerError> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
         let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
         if query_only != 1 {
@@ -170,12 +175,25 @@ impl AttestationLedger {
                 "open_read_only_snapshot",
             ));
         }
+        let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: true,
         })
     }
 
+    /// Indica se esta instância do razão foi aberta em modo snapshot somente-leitura (`DB-T19`).
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Consulta diretamente no SQLite se `PRAGMA query_only` está ativo (`1`).
+    pub fn query_only_enabled(&self) -> Result<bool, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
+        Ok(query_only == 1)
+    }
     fn ensure_writable(&self, operation: &'static str) -> Result<(), LedgerError> {
         if self.read_only {
             return Err(LedgerError::ReadOnlySnapshotViolation(operation));
