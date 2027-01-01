@@ -196,34 +196,11 @@ pub fn load_verified_license_policy(
     Ok((binding, policy))
 }
 
-/// Load a deployment [`TrustStore`] from a JSON object mapping `key_id -> 64-char hex Ed25519 public key`.
+/// Load a deployment [`TrustStore`] from a JSON object (legacy flat map or Trust Registry v2),
+/// delegating to the canonical SSOT parser in [`crate::policy_bundle::parse_trust_store_json`].
 pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, LicensePolicyLoadError> {
-    let value =
-        arkhe_verify_core::parse_json_value_no_duplicate_keys(raw.as_bytes()).map_err(|e| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}"))
-        })?;
-    let map: BTreeMap<String, String> = serde_json::from_value(value).map_err(|e| {
-        LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}"))
-    })?;
-    let mut store = TrustStore::new();
-    for (key_id, key_hex) in map {
-        let bytes = hex::decode(key_hex.trim()).map_err(|e| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!(
-                "invalid key hex for {key_id}: {e}"
-            ))
-        })?;
-        let key: [u8; 32] = bytes.try_into().map_err(|_| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!(
-                "Ed25519 public key for {key_id} must be 32 bytes"
-            ))
-        })?;
-        store.insert(key_id, key).map_err(|e| {
-            LicensePolicyLoadError::InvalidLicensePolicy(format!(
-                "trust store insert failed: {e:?}"
-            ))
-        })?;
-    }
-    Ok(store)
+    crate::policy_bundle::parse_trust_store_json(raw)
+        .map_err(LicensePolicyLoadError::InvalidLicensePolicy)
 }
 
 #[cfg(test)]
@@ -323,6 +300,39 @@ mod tests {
         assert!(policy.obligations.contains_key("MIT"));
         assert!(policy.obligations.contains_key("Apache-2.0"));
         assert!(!policy.permitted_obligations.contains("strong-copyleft"));
+    }
+
+    #[test]
+    fn load_trust_store_from_json_rejects_duplicate_keys_and_unknown_v2_fields() {
+        let k1 = hex::encode(SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes());
+        let k2 = hex::encode(SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes());
+
+        let dup_flat = format!(r#"{{"gov-root-v1":"{k1}","gov-root-v1":"{k2}"}}"#);
+        let err = load_trust_store_from_json(&dup_flat)
+            .expect_err("key_id duplicado em TrustStore de licença deve falhar fechado");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "erro inesperado: {err}"
+        );
+
+        let unknown_v2 = serde_json::json!({
+            "version": 2,
+            "revocation_epoch": 1,
+            "snapshot_ttl_seconds": 300,
+            "unexpected_field": "bypass",
+            "keys": [{
+                "key_id": "gov-root-v1",
+                "public_key_hex": k1,
+                "active": true
+            }]
+        })
+        .to_string();
+        let err = load_trust_store_from_json(&unknown_v2)
+            .expect_err("campo desconhecido em TrustStore v2 de licença deve falhar fechado");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado: {err}"
+        );
     }
 
     #[test]
