@@ -30,11 +30,7 @@ export const ALLOWED_MCP_TOP_LEVEL_KEYS = Object.freeze([
   "tenantId",
   "fencing_epoch",
   "fencingEpoch",
-  "capability",
-  "prompt",
-  "intent",
-  "trust_anchor",
-  "trustAnchor",
+  "proposed_work",
 ]);
 
 export const ALLOWED_MCP_PARAMS_KEYS = Object.freeze([
@@ -45,11 +41,7 @@ export const ALLOWED_MCP_PARAMS_KEYS = Object.freeze([
   "tenantId",
   "fencing_epoch",
   "fencingEpoch",
-  "capability",
-  "prompt",
-  "intent",
-  "trust_anchor",
-  "trustAnchor",
+  "proposed_work",
 ]);
 
 export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
@@ -58,11 +50,43 @@ export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
   "tenantId",
   "fencing_epoch",
   "fencingEpoch",
-  "capability",
-  "prompt",
+  "proposed_work",
+]);
+
+/**
+ * Schema fechado de chaves canônicas aceitas em `POST /v1/work` (`ProposedWork` em Rust).
+ * Preserva integralmente campos de governança e protocolo (`tau_epistemic_label`,
+ * `adapter_manifest_id`, `agi_protocol_envelope`) sem sintetizar telemetria no proxy Node.
+ */
+export const ALLOWED_PROPOSED_WORK_KEYS = Object.freeze([
   "intent",
-  "trust_anchor",
-  "trustAnchor",
+  "worker_record",
+  "telemetry",
+  "telemetry_attestation",
+  "review_decision",
+  "human_review",
+  "required_channels",
+  "payload",
+  "closed_mandate_hex",
+  "authenticated_nonce_hex",
+  "tau_epistemic_label",
+  "adapter_manifest_id",
+  "agi_protocol_envelope",
+]);
+
+/**
+ * Schema fechado de chaves canônicas aceitas em `ProposedWork.intent` (`WorkIntent` em Rust),
+ * preservando `context_refs` sem sobrescrita sintética.
+ */
+export const ALLOWED_WORK_INTENT_KEYS = Object.freeze([
+  "requested_by",
+  "intent_type",
+  "target",
+  "parameters_digest",
+  "context",
+  "context_refs",
+  "request_identity",
+  "claimed_created_at",
 ]);
 export const FORBIDDEN_BYPASS_FIELDS = Object.freeze([
   "bypassContainment",
@@ -569,10 +593,40 @@ function assertNoUnmediatedFlags(obj, contextLabel) {
 }
 
 /**
+ * Valida em modo pass-through estrito que `proposed_work` é um objeto canônico
+ * conforme o contrato Rust de `POST /v1/work`, sem sintetizar campos ausentes
+ * (como `telemetry` ou `context_refs`) nem remover `tau_epistemic_label`,
+ * `adapter_manifest_id` ou `agi_protocol_envelope`.
+ */
+export function validateProposedWorkPassThrough(proposedWork) {
+  if (!isPlainObject(proposedWork)) {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: objeto canônico proposed_work obrigatório conforme schema de POST /v1/work",
+      400,
+    );
+  }
+  assertNoUnmediatedFlags(proposedWork, "proposed_work");
+  assertClosedKeys(proposedWork, ALLOWED_PROPOSED_WORK_KEYS, "proposed_work");
+
+  if (!isPlainObject(proposedWork.intent)) {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: proposed_work.intent obrigatório deve ser um objeto WorkIntent canônico",
+      400,
+    );
+  }
+  assertNoUnmediatedFlags(proposedWork.intent, "proposed_work.intent");
+  assertClosedKeys(proposedWork.intent, ALLOWED_WORK_INTENT_KEYS, "proposed_work.intent");
+
+  return proposedWork;
+}
+
+/**
  * Valida cabeçalhos HTTP e payload de chamada MCP antes de encaminhar ao `ContainmentGate`.
  * Rejeita em modo fail-closed qualquer tentativa de chamada não mediada (autoridade fora de
- * `ALLOWED_AUTHORITY_MODES`, flags de bypass, chaves desconhecidas no envelope fechado, ou
- * ausência de `tenant_id` / `fencing_epoch`).
+ * `ALLOWED_AUTHORITY_MODES`, flags de bypass, chaves desconhecidas no envelope fechado,
+ * ausência de `tenant_id` / `fencing_epoch`, ou ausência do objeto canônico `proposed_work`).
  */
 export function validateMediationRequest(payload, headers = {}) {
   const normalizedHeaders = {};
@@ -677,43 +731,14 @@ export function validateMediationRequest(payload, headers = {}) {
     );
   }
 
-  const capability = String(
-    args.capability ?? params.capability ?? params.name ?? payload.capability ?? "",
-  ).trim();
-  if (!capability) {
-    throw new ContainmentMediationError(
-      "INVALID_MCP_REQUEST",
-      "FAIL_CLOSED: capability ou nome de ferramenta obrigatório ausente",
-      400,
-    );
-  }
-
-  const prompt = String(
-    args.prompt ??
-      args.intent ??
-      params.prompt ??
-      payload.prompt ??
-      JSON.stringify(args),
-  ).trim();
-  if (!prompt) {
-    throw new ContainmentMediationError(
-      "INVALID_MCP_REQUEST",
-      "FAIL_CLOSED: prompt/intent obrigatório ausente para avaliação no ContainmentGate",
-      400,
-    );
-  }
-
-  const trustAnchor =
-    typeof (args.trust_anchor ?? args.trustAnchor) === "string"
-      ? String(args.trust_anchor ?? args.trustAnchor).trim() || undefined
-      : undefined;
+  const proposedWork = validateProposedWorkPassThrough(
+    args.proposed_work ?? params.proposed_work ?? payload.proposed_work,
+  );
 
   return {
     tenantId,
     fencingEpoch,
-    capability,
-    prompt,
-    trustAnchor,
+    proposedWork,
   };
 }
 
