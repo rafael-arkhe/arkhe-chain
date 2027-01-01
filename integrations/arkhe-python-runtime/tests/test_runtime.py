@@ -352,10 +352,15 @@ def test_signed_gate_verify_receipt_rejects_non_strict_hex(field_name, mutator):
     "mutator",
     [
         pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value} ", id="trailing-space"),
         pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
         pytest.param(lambda value: f"\t{value}", id="tab"),
         pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: f"{value}\r", id="carriage-return"),
         pytest.param(lambda value: value.upper(), id="uppercase"),
+        pytest.param(lambda value: f"0x{value}", id="0x-prefix"),
+        pytest.param(lambda value: value[:-2], id="too-short"),
+        pytest.param(lambda value: f"{value}00", id="too-long"),
     ],
 )
 def test_mmr_verifier_rejects_non_strict_hex_hashes(proof, mutator):

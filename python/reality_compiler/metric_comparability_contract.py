@@ -1,13 +1,26 @@
 """Contrato executável SSOT fail-closed do Eixo 4 (Protocolo Anti-Inflação de Métrica & Comparabilidade Justa).
 
-Consolida em fonte única de verdade (stdlib-only, Python 3.12+, zero ``assert`` em produção)
-os 6 controles normativos da literatura e a auditoria run-vs-run acoplada ao ``DriftEnvelope``:
-1. Granularidade & holdout temporal (``7718``) + wall-clock vs. FLOPs (``app16042024``).
-2. Descarte de sincronização & verdade terrestre independente (``7444`` §5.3.1/§5.2).
-3. Domínio composto vs. zero-shot, splits purgados e paridade de hardware/precisão/tabela (``7733``, ``7734``, ``app16042024``).
-4. Confiabilidade de alarme vs. F1 e paridade de protocolo (``7729``).
-5. Poder estatístico multi-seed, tamanho amostral mínimo e IC válido.
-6. Estratificação demográfica & classes minoritárias (``s25123762``).
+SSOT único em stdlib-only (Python 3.12+, zero ``assert`` em produção, seguro sob ``python -O``)
+que unifica os 6 controles normativos da literatura (``7718/7733/7734/7729/7444/app16042024/s25123762``)
+e a auditoria run-vs-run acoplada ao ``DriftEnvelope`` / MLOps (6 controles canônicos ``AXIS4_C1..C6``),
+todos emitindo o mesmo recibo canônico ``MetricComparabilityReceipt`` com digest SHA-256 JCS:
+1. ``C1_WALL_CLOCK_VS_FLOPS`` (``7718``, ``app16042024``): bloqueia comparações ``flops_only``,
+   regressão de wall-clock mascarada por redução teórica de FLOPs e falta de paridade de
+   granularidade/holdout temporal.
+2. ``C2_SYNC_REGIME_PARITY`` (``7444`` §5.3.1/§5.2): bloqueia remoção de barreiras de sincronização
+   (``sync_drop``), divergência de regime/staleness, desalinhamento de ``effective_batch_size`` e
+   lavagem de verdade terrestre independente.
+3. ``C3_HARDWARE_PRECISION_PARITY`` (``7733``, ``7734``, ``app16042024``): exige paridade de
+   hardware, precisão numérica (salvo mudança explicitamente autorizada e divulgada), geometria de
+   lote/sequência, domínio composto vs. zero-shot e splits purgados.
+4. ``C4_METRIC_PROTOCOL_PARITY`` (``7729``): exige paridade de definição/direção da métrica,
+   agregação, limiar operacional, split/digest SHA-256 do dataset, digest do harness e
+   confiabilidade de alarme vs. F1.
+5. ``C5_STATISTICAL_POWER_MULTISEED``: exige múltiplas sementes pareadas, tamanho amostral
+   mínimo e intervalo de confiança consistente com a estimativa pontual.
+6. ``C6_DEMOGRAPHIC_MINORITY_STRATIFICATION`` (``s25123762``): exige estratificação
+   demográfica/classes minoritárias com suporte mínimo, matriz de confusão auditável, bloqueia
+   regressão em minorias, piso de pior estrato e disparidade excessiva entre subgrupos.
 """
 
 from __future__ import annotations

@@ -33,7 +33,7 @@ pub const SOLANA_MMR_PROFILE_DIGEST_HEX: &str =
 pub const MAX_READ_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Profundidade máxima de aninhamento JSON aceita por [`read_json`] sob AACA-F0.1 (`32`).
-pub const MAX_READ_JSON_DEPTH: usize = 32;
+pub const MAX_READ_JSON_DEPTH: usize = arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH;
 
 pub const GATE0_FLOW_SEED: [u8; 32] = [0x01; 32];
 pub const GATE0_STORAGE_SEED: [u8; 32] = [0x02; 32];
@@ -1083,158 +1083,11 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Faz parsing estrito (F0.1 / RFC 7515 §4) de bytes JSON em [`Value`], rejeitando
-/// chaves duplicadas (incluindo escapes Unicode e colisões de normalização NFC),
-/// profundidade de aninhamento acima de `max_depth`, números de ponto flutuante
-/// não-finitos e tokens remanescentes após o valor JSON raiz antes da desserialização final.
-fn parse_json_value_no_duplicate_keys(bytes: &[u8], max_depth: usize) -> anyhow::Result<Value> {
-    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::collections::HashSet;
-    use std::fmt;
-    use unicode_normalization::UnicodeNormalization;
-
-    enum StrictParseError {
-        DuplicateKey { key: String },
-        MaxDepthExceeded { max_depth: usize },
-    }
-
-    struct StrictValueSeed<'a> {
-        depth: usize,
-        max_depth: usize,
-        failure: &'a mut Option<StrictParseError>,
-    }
-
-    impl<'de> DeserializeSeed<'de> for StrictValueSeed<'_> {
-        type Value = Value;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for StrictValueSeed<'_> {
-        type Value = Value;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("um valor JSON válido sem chaves de objeto duplicadas (F0.1)")
-        }
-
-        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-            Ok(Value::Bool(v))
-        }
-
-        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(Value::Number(v.into()))
-        }
-
-        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Value::Number(v.into()))
-        }
-
-        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-            serde_json::Number::from_f64(v)
-                .map(Value::Number)
-                .ok_or_else(|| E::custom("número de ponto flutuante não-finito"))
-        }
-
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Value::String(v.to_owned()))
-        }
-
-        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Value::String(v))
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(Value::Null)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(Value::Null)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let next_depth = self.depth.saturating_add(1);
-            if next_depth > self.max_depth {
-                *self.failure = Some(StrictParseError::MaxDepthExceeded {
-                    max_depth: self.max_depth,
-                });
-                return Err(de::Error::custom("profundidade máxima JSON excedida"));
-            }
-
-            let mut items = Vec::new();
-            while let Some(item) = seq.next_element_seed(StrictValueSeed {
-                depth: next_depth,
-                max_depth: self.max_depth,
-                failure: self.failure,
-            })? {
-                items.push(item);
-            }
-            Ok(Value::Array(items))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let next_depth = self.depth.saturating_add(1);
-            if next_depth > self.max_depth {
-                *self.failure = Some(StrictParseError::MaxDepthExceeded {
-                    max_depth: self.max_depth,
-                });
-                return Err(de::Error::custom("profundidade máxima JSON excedida"));
-            }
-
-            let mut seen = HashSet::new();
-            let mut out = Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                let norm_key: String = key.nfc().collect();
-                if !seen.insert(norm_key.clone()) {
-                    *self.failure = Some(StrictParseError::DuplicateKey { key: norm_key });
-                    return Err(de::Error::custom("chave JSON duplicada ou colisão NFC"));
-                }
-                let value = map.next_value_seed(StrictValueSeed {
-                    depth: next_depth,
-                    max_depth: self.max_depth,
-                    failure: self.failure,
-                })?;
-                out.insert(key, value);
-            }
-            Ok(Value::Object(out))
-        }
-    }
-
-    let mut failure: Option<StrictParseError> = None;
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let parsed = StrictValueSeed {
-        depth: 0,
-        max_depth,
-        failure: &mut failure,
-    }
-    .deserialize(&mut deserializer);
-
-    if let Some(err) = failure {
-        return match err {
-            StrictParseError::DuplicateKey { key } => Err(anyhow::anyhow!(
-                "FAIL_CLOSED: chave JSON duplicada ou colisão NFC (F0.1): {key:?}"
-            )),
-            StrictParseError::MaxDepthExceeded { max_depth } => Err(anyhow::anyhow!(
-                "FAIL_CLOSED: profundidade de aninhamento JSON excede o limite de {max_depth} (F0.1)"
-            )),
-        };
-    }
-
-    let value = parsed.map_err(|err| anyhow::anyhow!("FAIL_CLOSED: JSON inválido (F0.1): {err}"))?;
-    deserializer.end().map_err(|err| {
-        anyhow::anyhow!(
-            "FAIL_CLOSED: tokens remanescentes proibidos após valor JSON (F0.1): {err}"
-        )
-    })?;
-
-    Ok(value)
-}
-
+/// Lê e desserializa um artefato JSON sob o perfil estrito AACA-F0.1 (*fail-closed*).
+///
+/// Impõe limite de leitura de [`MAX_READ_JSON_BYTES`] bytes e delega a análise
+/// JSON ao perfil F0.1 (`max_depth = 32`, rejeição de chaves duplicadas incluindo
+/// colisões Unicode NFC e rejeição de tokens remanescentes `TrailingData`).
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T> {
     use std::io::Read;
 
@@ -1249,7 +1102,8 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T>
             MAX_READ_JSON_BYTES
         );
     }
-    let value = parse_json_value_no_duplicate_keys(&bytes, MAX_READ_JSON_DEPTH)?;
+    let value = arkhe_strict_json::parse_json_value_no_duplicate_keys(&bytes, MAX_READ_JSON_DEPTH)
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: {err}"))?;
     Ok(serde_json::from_value(value)?)
 }
 
@@ -3184,6 +3038,75 @@ mod tests {
     }
 
     #[test]
+    fn read_json_rejects_unicode_nfc_key_collision() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-nfc-collision-{}-{stamp}.json",
+            std::process::id()
+        ));
+        fs::write(&path, br#"{"caf\u00e9": 1, "cafe\u0301": 2}"#)
+            .expect("gravar JSON com colisão Unicode NFC");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar colisão de chaves Unicode NFC sob F0.1");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("colisão NFC"),
+            "erro deve indicar rejeição fail-closed por colisão NFC, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_depth_exceeding_default_max() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-depth-33-{}-{stamp}.json",
+            std::process::id()
+        ));
+        // Profundidade 33 (> DEFAULT_MAX_JSON_DEPTH = 32).
+        let payload = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+        fs::write(&path, payload.as_bytes()).expect("gravar JSON com profundidade 33");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar profundidade 33 acima do limite F0.1 (32)");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("profundidade") && msg.contains("32"),
+            "erro deve indicar rejeição fail-closed por profundidade > 32, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_trailing_tokens() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-trailing-{}-{stamp}.json",
+            std::process::id()
+        ));
+        fs::write(&path, br#"{"a": 1}{"b": 2}"#).expect("gravar JSON com tokens remanescentes");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar tokens remanescentes (TrailingData) sob F0.1");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("tokens remanescentes"),
+            "erro deve indicar rejeição fail-closed por tokens remanescentes, obteve: {msg}"
+        );
+    }
+
+    #[test]
     fn read_json_rejects_oversized_file() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3253,7 +3176,7 @@ mod tests {
         let pid = std::process::id();
 
         // Escalar na raiz com max_depth = 0 é aceito.
-        let scalar = parse_json_value_no_duplicate_keys(br#""arkhe""#, 0)
+        let scalar = arkhe_strict_json::parse_json_value_no_duplicate_keys(br#""arkhe""#, 0)
             .expect("escalar na raiz deve ser aceito com max_depth=0");
         assert_eq!(scalar, Value::String("arkhe".to_string()));
 
@@ -3298,7 +3221,11 @@ mod tests {
             "]".repeat(MAX_READ_JSON_DEPTH)
         );
         assert!(
-            parse_json_value_no_duplicate_keys(ok_arr.as_bytes(), MAX_READ_JSON_DEPTH).is_ok(),
+            arkhe_strict_json::parse_json_value_no_duplicate_keys(
+                ok_arr.as_bytes(),
+                MAX_READ_JSON_DEPTH,
+            )
+            .is_ok(),
             "array com profundidade {MAX_READ_JSON_DEPTH} deve ser aceito"
         );
 

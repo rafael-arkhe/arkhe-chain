@@ -11,11 +11,10 @@ use arkhe_pix_bcb_native::x509::{
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
 };
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
-#[cfg(unix)]
-use arkhe_pix_gateway::bind_hardened_unix_listener;
 use arkhe_pix_gateway::{
-    PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_MAX_SEEN_NONCES, DEFAULT_SERVER_IO_TIMEOUT,
+    HardenedUnixListener, HardenedUnixListenerConfig, PixGatewayConfig, PixGatewayServer,
+    DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_SEEN_NONCES,
+    DEFAULT_SERVER_IO_TIMEOUT,
 };
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -218,7 +217,7 @@ struct Args {
     #[arg(long)]
     listen_unix: Option<PathBuf>,
 
-    /// UIDs de peers autorizados via SO_PEERCRED para `--listen-unix` (repetível; padrão = UID/GID efetivo).
+    /// UIDs de peers autorizados via SO_PEERCRED para `--listen-unix` (repetível; padrão = UID efetivo).
     #[cfg(unix)]
     #[arg(long)]
     allowed_peer_uid: Vec<u32>,
@@ -763,19 +762,36 @@ fn main() -> Result<()> {
 
     #[cfg(unix)]
     if let Some(path) = args.listen_unix {
-        let listener = bind_hardened_unix_listener(&path)
-            .with_context(|| format!("bind hardened Unix socket {}", path.display()))?;
-        eprintln!(
-            "arkhe-pix-gateway listening on unix://{} (certpic={}, certpia={})",
-            path.display(),
-            hex::encode(certpic_fp),
-            certpia_fp_opt
-                .map(hex::encode)
-                .unwrap_or_else(|| "disabled".to_owned()),
-        );
-        let allowed_peer_uids =
-            (!args.allowed_peer_uid.is_empty()).then_some(args.allowed_peer_uid.as_slice());
-        server.serve_unix(listener, None, allowed_peer_uids)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("initialize Tokio runtime for hardened Unix listener")?;
+        let mut listener_config = HardenedUnixListenerConfig {
+            read_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            write_timeout: DEFAULT_SERVER_IO_TIMEOUT,
+            ..HardenedUnixListenerConfig::default()
+        };
+        if !args.allowed_peer_uid.is_empty() {
+            listener_config.allowed_peer_uids = args.allowed_peer_uid;
+        }
+        let server = Arc::new(server);
+        rt.block_on(async move {
+            let listener = HardenedUnixListener::bind(&path, listener_config)
+                .with_context(|| format!("bind hardened Unix socket {}", path.display()))?;
+            eprintln!(
+                "arkhe-pix-gateway listening on unix://{} (certpic={}, certpia={})",
+                path.display(),
+                hex::encode(certpic_fp),
+                certpia_fp_opt
+                    .map(hex::encode)
+                    .unwrap_or_else(|| "disabled".to_owned()),
+            );
+            server
+                .serve_unix(listener, None)
+                .await
+                .context("serve hardened Unix socket")?;
+            Ok::<(), anyhow::Error>(())
+        })?;
         return Ok(());
     }
 
