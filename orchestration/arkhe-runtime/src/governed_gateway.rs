@@ -3580,6 +3580,9 @@ mod tests {
     use crate::governed_executor::{
         AllowlistedCapabilitiesConfig, AllowlistedCapabilityEntry, CapabilityTarget,
     };
+    use arkhe_governance::activation::{candidate_digest, Proposal, TargetKind, PROPOSAL_SCHEMA};
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload};
+    use arkhe_kernel::governed_execution::{ActivePolicyDocument, ACTIVE_POLICY_SCHEMA};
     use arkhe_runtime_client::agi_protocol::{
         build_scoped_dispatch_envelope, AgiProtocolRejectionCode,
     };
@@ -3855,6 +3858,235 @@ mod tests {
         assert_eq!(
             state.agi_protocol_verifier.last_causal_hlc("tenant-prod"),
             Some((now_ms, 2))
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn production_router_enforces_agi_protocol_verifier_and_actor_binding() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let now_ms = u64::try_from(now).unwrap() * 1_000;
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-gov-agi-verifier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy_signer = SigningKey::from_bytes(&[0x31; 32]);
+        let operator_signer = SigningKey::from_bytes(&[0x32; 32]);
+        let receipt_signer = SigningKey::from_bytes(&[0x33; 32]);
+        let checkpoint_signer = SigningKey::from_bytes(&[0x34; 32]);
+
+        let trust_cfg = GovernedTrustStoreConfig {
+            policy_trust: vec![TrustAnchorEntry {
+                key_id: "policy-k1".into(),
+                public_key_hex: hex::encode(policy_signer.verifying_key().to_bytes()),
+            }],
+            reviewer_trust: vec![],
+            contester_trust: vec![],
+            corrector_trust: vec![],
+            resolver_trust: vec![],
+            operator_trust: vec![TrustAnchorEntry {
+                key_id: "op-k1".into(),
+                public_key_hex: hex::encode(operator_signer.verifying_key().to_bytes()),
+            }],
+            revocation_epoch: Some(1),
+            min_revocation_epoch: Some(1),
+            snapshot_ttl_seconds: Some(300),
+            snapshot_fetched_at: Some(now - 5),
+        };
+        let keys_cfg = GovernedSigningKeysConfig {
+            receipt_key_id: "receipt-k1".into(),
+            receipt_signing_key_hex: hex::encode(receipt_signer.to_bytes()),
+            checkpoint_key_id: "checkpoint-k1".into(),
+            checkpoint_signing_key_hex: hex::encode(checkpoint_signer.to_bytes()),
+        };
+
+        let trust_path = dir.join("trust.json");
+        let keys_path = dir.join("keys.json");
+        std::fs::write(&trust_path, serde_json::to_vec(&trust_cfg).unwrap()).unwrap();
+        std::fs::write(&keys_path, serde_json::to_vec(&keys_cfg).unwrap()).unwrap();
+
+        let token = "tok-prod-agi-verifier-0123456789";
+        let actor = "agent-governed-prod";
+        let mount_cfg = GovernedMountConfig {
+            activation_db_path: dir.join("activation.sqlite"),
+            dispatch_db_path: dir.join("dispatch.sqlite"),
+            trust_store_path: trust_path,
+            signing_keys_path: keys_path,
+            capabilities_path: None,
+            token: token.into(),
+            actor: actor.into(),
+            operator_token: token.into(),
+            operator_id: "operator:prod-agi-test".into(),
+        };
+
+        let worm = Arc::new(WormGraph::new());
+        let (state, app) = build_mounted_router_with_options(
+            &mount_cfg,
+            Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
+            crate::policy::TrustStoreLoadOptions::production(now),
+        )
+        .expect("router de produção deve montar com agi_protocol_verifier");
+
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (status, json)
+            }
+        };
+
+        // Ativa política permitindo Publish para garantir que qualquer 403 venha do verificador AGI.
+        let doc = ActivePolicyDocument {
+            schema: ACTIVE_POLICY_SCHEMA.into(),
+            allowed_intents: vec![WorkIntentType::Publish],
+            review_required_intents: vec![],
+        };
+        let cand = doc.to_bytes().unwrap();
+        let proposal = Proposal {
+            schema: PROPOSAL_SCHEMA.into(),
+            proposal_id: "11".repeat(16),
+            agent_id: actor.into(),
+            previous_candidate_digest: None,
+            target_kind: TargetKind::Policy,
+            candidate_digest: candidate_digest(&cand),
+            context_digest: format!("blake3:{}", "ab".repeat(32)),
+            scope: "prod".into(),
+        };
+        let bundle = sign_policy_bundle(
+            PolicyPayload {
+                policy_id: "policy-prod-agi".into(),
+                statements: serde_json::to_value(&proposal).unwrap(),
+            },
+            1,
+            1,
+            "arkhe-founder",
+            "policy-k1",
+            now - 60,
+            now + 3_600,
+            &policy_signer,
+        );
+        let (act_status, act_body) = post(
+            "/v1/policies/activate",
+            serde_json::to_value(ActivatePolicyRequest {
+                bundle,
+                candidate_bytes_hex: hex::encode(&cand),
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(act_status, StatusCode::OK, "ativação falhou: {act_body}");
+
+        // 1. Efeito protegido (Publish) SEM agi_protocol_envelope deve ser rejeitado fail-closed.
+        let (missing_status, missing_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-no-env"),
+                "request_key": "req-prod-no-env",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::FORBIDDEN);
+        assert_eq!(missing_body["code"], "UNVERIFIED_IDENTITY_SCOPE");
+
+        // 2. Envelope válido mas com canonical_agent_id divergente do ator autenticado -> 403 ACTOR_IDENTITY_MISMATCH.
+        let wrong_actor_env = build_scoped_dispatch_envelope(
+            "impostor-agent",
+            "auth-dec-mismatch",
+            "prod-api",
+            "publish",
+            "domain.prod",
+            now_ms,
+            1,
+            2,
+        );
+        let (mismatch_status, mismatch_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-wrong-actor"),
+                "request_key": "req-prod-wrong-actor",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null,
+                "agi_protocol_envelope": wrong_actor_env
+            }),
+        )
+        .await;
+        assert_eq!(mismatch_status, StatusCode::FORBIDDEN);
+        assert_eq!(mismatch_body["code"], "ACTOR_IDENTITY_MISMATCH");
+        assert!(
+            mismatch_body["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("impostor-agent"),
+            "motivo deve citar o agente divergente: {mismatch_body}"
+        );
+
+        // 3. Envelope válido com canonical_agent_id == ator autenticado deve atravessar o portão AGI
+        //    (alcançando etapas posteriores como kill-switch, sem erro de identidade AGI).
+        let valid_env = build_scoped_dispatch_envelope(
+            actor,
+            "auth-dec-ok",
+            "prod-api",
+            "publish",
+            "domain.prod",
+            now_ms,
+            2,
+            2,
+        );
+        let (_ok_status, ok_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-valid-actor"),
+                "request_key": "req-prod-valid-actor",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null,
+                "agi_protocol_envelope": valid_env
+            }),
+        )
+        .await;
+        assert_ne!(
+            ok_body["code"].as_str(),
+            Some("UNVERIFIED_IDENTITY_SCOPE"),
+            "envelope válido com ator correspondente não pode ser rejeitado por UNVERIFIED_IDENTITY_SCOPE: {ok_body}"
+        );
+        assert_ne!(
+            ok_body["code"].as_str(),
+            Some("ACTOR_IDENTITY_MISMATCH"),
+            "envelope válido com ator correspondente não pode ser rejeitado por ACTOR_IDENTITY_MISMATCH: {ok_body}"
         );
 
         state.shutdown().await;

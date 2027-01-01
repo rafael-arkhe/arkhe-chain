@@ -85,6 +85,11 @@ from arkhe_runtime.presto_leakage_gate import (  # noqa: E402
     PrestoLeakageGateError,
     audit_presto_sdlc_payload,
 )
+from reality_compiler.metric_comparability_contract import (  # noqa: E402
+    MetricComparabilityError,
+    MetricComparabilityReceipt,
+    audit_metric_comparability_payload,
+)
 from reality_compiler.presto_stat_validation import (  # noqa: E402
     PrestoValidationError,
     compare_nested_cv_vs_fixed,
@@ -119,6 +124,7 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "required_circular_ablation_features",
         "presto_dataset_kind",
         "presto_claimed_scope",
+        "comparability_audit_receipt_digest",
         "schema_version",
     }
 )
@@ -381,6 +387,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Caminho opcional de JSON de recibo/entrada estatística PRESTO "
             "(nested-CV + moving-block/paired-difference bootstrap)."
+        ),
+    )
+    parser.add_argument(
+        "--comparability-audit-json",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho opcional de JSON de auditoria de comparabilidade de métricas "
+            "(6 controles do Eixo 4: wall-clock vs FLOPs, sync-drop, hardware/precisão, "
+            "protocolo, multi-seed e estratificação demográfica/minoritária)."
         ),
     )
     parser.add_argument(
@@ -1171,6 +1187,15 @@ def _load_and_audit_presto_stat_receipt(
     return computed_digest, raw_passed, failure_reasons_tuple
 
 
+def _load_and_audit_comparability_payload(
+    comparability_audit_path: Path,
+) -> tuple[str, MetricComparabilityReceipt]:
+    """Carrega e audita payload de comparabilidade de métricas (6 controles Eixo 4) em modo fail-closed."""
+    raw = _read_json_object(comparability_audit_path, label="comparability_audit")
+    receipt = audit_metric_comparability_payload(raw)
+    return receipt.receipt_digest, receipt
+
+
 def load_drift_envelope(envelope_path: Path) -> DriftEnvelope:
     """Carrega e valida um `DriftEnvelope` JSON em modo fail-closed."""
     raw = _read_json_object(envelope_path, label="envelope")
@@ -1206,6 +1231,7 @@ def build_eval_run_record_from_receipt(
     presto_dataset_kind: str | None = None,
     presto_claimed_scope: str | None = None,
     presto_stat_validation_receipt_digest: str | None = None,
+    comparability_audit_receipt_digest: str | None = None,
     extra_artifact_digests: Mapping[str, str] | None = None,
 ) -> EvalRunRecord:
     """Converte `EvaluationReceipt` verificado em `EvalRunRecord` canônico."""
@@ -1289,6 +1315,7 @@ def build_eval_run_record_from_receipt(
         presto_dataset_kind=presto_dataset_kind,
         presto_claimed_scope=presto_claimed_scope,
         presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
+        comparability_audit_receipt_digest=comparability_audit_receipt_digest,
         artifact_digests=artifact_digests,
         tags=tags,
     )
@@ -1317,6 +1344,7 @@ def ingest_eval_receipt(
     presto_dataset_kind: str | None = None,
     presto_claimed_scope: str | None = None,
     presto_stat_receipt_json_path: Path | None = None,
+    comparability_audit_json_path: Path | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
     checked_at: int | None = None,
@@ -1399,6 +1427,20 @@ def ingest_eval_receipt(
             presto_stat_validation_receipt_digest
         )
 
+    comparability_audit_receipt_digest: str | None = None
+    comparability_verdict: MetricComparabilityReceipt | None = None
+    if comparability_audit_json_path is not None:
+        (
+            comparability_audit_receipt_digest,
+            comparability_verdict,
+        ) = _load_and_audit_comparability_payload(comparability_audit_json_path)
+        extra_metrics["comparability_audit_passed"] = 1.0 if comparability_verdict.passed else 0.0
+        extra_artifact_digests["comparability_audit_receipt_sha256"] = (
+            comparability_audit_receipt_digest
+        )
+    elif isinstance(wrapper_meta.get("comparability_audit_receipt_digest"), str):
+        comparability_audit_receipt_digest = wrapper_meta["comparability_audit_receipt_digest"]
+
     resolved_presto_dataset_kind = (
         presto_dataset_kind
         if presto_dataset_kind is not None
@@ -1457,6 +1499,7 @@ def ingest_eval_receipt(
         presto_dataset_kind=resolved_presto_dataset_kind,
         presto_claimed_scope=resolved_presto_claimed_scope,
         presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
+        comparability_audit_receipt_digest=comparability_audit_receipt_digest,
         extra_artifact_digests=extra_artifact_digests,
     )
 
@@ -1474,6 +1517,7 @@ def ingest_eval_receipt(
         checked_at=effective_checked_at,
         presto_verdict=presto_verdict,
         presto_claim_verdict=presto_claim_verdict,
+        comparability_verdict=comparability_verdict,
     )
     persisted_verdict = tracker.evaluate_drift(
         record,
@@ -1481,6 +1525,7 @@ def ingest_eval_receipt(
         checked_at=effective_checked_at,
         presto_verdict=presto_verdict,
         presto_claim_verdict=presto_claim_verdict,
+        comparability_verdict=comparability_verdict,
     )
     if persisted_verdict.compute_verdict_digest() != direct_verdict.compute_verdict_digest():
         raise MlopsTrackingError(
@@ -1522,6 +1567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             presto_claim_scope=args.presto_claim_scope,
             presto_dataset_kind=args.presto_dataset_kind,
             presto_stat_receipt_json_path=args.presto_stat_receipt_json,
+            comparability_audit_json_path=args.comparability_audit_json,
             tracking_uri=args.tracking_uri,
             require_mlflow=args.require_mlflow,
         )
@@ -1530,6 +1576,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         CalibrationConformalError,
         EvaluationReceiptError,
         ExperimentContractError,
+        MetricComparabilityError,
         MlopsConfigError,
         MlopsTrackingError,
         PrestoLeakageGateError,

@@ -20,8 +20,10 @@ Definido em `p2p/crates/common/arkhe-tee/src/model_attestation.rs` (habilitado p
 pub struct SignedModelAdapter {
     pub adapter_id: String,
     pub adapter_sha256: Digest32,
-    pub signer_pubkey_hex: String,
-    pub signature_hex: String,
+    #[serde(rename = "signer_pubkey_hex")]
+    pub signer_pubkey: Ed25519PublicKey32,
+    #[serde(rename = "signature_hex")]
+    pub signature: Ed25519Signature64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +87,7 @@ No serviço `IsolatedAttestationService::attest`:
 
 Para ambientes com enclave Intel TDX:
 
-- `ModelAttestation::digest()` produz o resumo `SHA-256` canônico prefixado por comprimento sob o domínio `MODEL_ATTESTATION_DOMAIN = b"ARKHE-MODEL-ATTESTATION-V1"`.
+- `ModelAttestation::digest()` produz o resumo `SHA-256` canônico prefixado por comprimento sob o domínio `MODEL_ATTESTATION_DOMAIN = MODEL_ATTESTATION_DOMAIN_V2 = b"ARKHE-MODEL-ATTESTATION-V2"`, hasheando diretamente os bytes brutos de `signer_pubkey` (32 bytes) e `signature` (64 bytes).
 - `derive_model_attestation_report_data(&ModelAttestation)` deriva o campo `report_data` de 64 bytes (`ReportData64`) via `derive_report_data_with_domain(MODEL_ATTESTATION_DOMAIN, digest)`.
 - `verify_model_attestation_quote(&TdxQuoteMetadata, &ModelAttestation, &ModelAttestationPolicy)` valida a política fail-closed do modelo e comprova igualdade exata com `meta.report_data`, retornando `TeeError::VerificationFailed` ou `TeeError::ReportDataMismatch` em caso de divergência.
 
@@ -99,7 +101,7 @@ Para ambientes com enclave Intel TDX:
 | `base_model_sha256` nulo | `ZeroBaseModelDigest` | `model_attestation_rejected` | Não |
 | `base_model_sha256 != expected_model_digest` | `BaseModelDigestMismatch` | `model_attestation_rejected` | Não |
 | `memory_patch_guard_enabled == false` | `MemoryPatchGuardDisabled` | `model_attestation_rejected` | Não |
-| `active_adapters` sem assinatura (`signature_hex` vazio) | `MissingAdapterSignature` | `model_attestation_rejected` | Não |
+| `active_adapters` sem assinatura (`signature == Ed25519Signature64::ZERO` ou `signature_hex` não canônico no JSON) | `MissingAdapterSignature` / erro de desserialização | `model_attestation_rejected` / `invalid_command` | Não |
 | Assinatura Ed25519 forjada ou replay cross-model | `InvalidAdapterSignature` | `model_attestation_rejected` | Não |
 | Chave pública Ed25519 inválida ou de ordem fraca | `InvalidAdapterSignerKey` | `model_attestation_rejected` | Não |
 | Signatário fora de `trusted_adapter_signers` | `UntrustedAdapterSigner` | `model_attestation_rejected` | Não |

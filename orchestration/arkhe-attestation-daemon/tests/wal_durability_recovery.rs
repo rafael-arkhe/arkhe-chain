@@ -944,3 +944,142 @@ fn file_anchor_store_reconcile_rejects_unknown_json_fields_fail_closed() {
         "esperado erro fail-closed mencionando campo desconhecido F0.1, obtido: {err}"
     );
 }
+
+#[test]
+fn ledger_read_only_snapshot_rejects_all_mutations_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário");
+    let db_path = tmp.path().join("readonly_snapshot.sqlite");
+
+    let writer = AttestationLedger::open(&db_path).expect("abrir razão em modo leitura-escrita");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(writer
+        .seed_genesis_if_empty("default", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"RO:OP", b"op-1");
+    let req_1 = make_digest(b"RO:REQ", b"req-1");
+    let intent_1 = make_digest(b"RO:INTENT", b"intent-1");
+    let model_1 = make_digest(b"RO:MODEL", b"model-1");
+    let committed = make_state(960_000, 910_000, 825_000, 0, 1_770_000_100);
+    writer
+        .commit_attestation_with_model_digest_atomically(
+            "default",
+            op_1,
+            req_1,
+            intent_1,
+            1_770_000_100,
+            1_770_000_400,
+            committed,
+            Some(model_1),
+        )
+        .expect("persistir atestação inicial");
+    writer
+        .wal_checkpoint_truncate()
+        .expect("consolidar WAL antes de abrir snapshot somente-leitura");
+    drop(writer);
+
+    let snapshot = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir AttestationLedger em modo snapshot somente-leitura");
+
+    // Leituras e sonda de saúde devem permanecer totalmente operacionais.
+    snapshot
+        .health_check()
+        .expect("health_check deve operar em snapshot somente-leitura");
+    assert_eq!(
+        snapshot
+            .latest_formal_state("default")
+            .expect("latest_formal_state deve operar em snapshot somente-leitura"),
+        Some(committed)
+    );
+    assert!(snapshot
+        .has_replayed(op_1)
+        .expect("has_replayed deve operar em snapshot somente-leitura"));
+    let unseen_op = make_digest(b"RO:OP", b"op-unseen");
+    assert!(!snapshot
+        .has_replayed(unseen_op)
+        .expect("has_replayed para op inédito deve retornar false"));
+    let journal_entry = snapshot
+        .replay_journal_entry(op_1)
+        .expect("replay_journal_entry deve operar em snapshot somente-leitura")
+        .expect("entrada de op_1 deve existir no replay_journal");
+    assert_eq!(journal_entry.operation_id, op_1);
+    assert_eq!(journal_entry.request_identity, req_1);
+    assert_eq!(journal_entry.intent_digest, intent_1);
+    assert_eq!(journal_entry.model_attestation_digest, Some(model_1));
+
+    // Todas as operações de mutação devem falhar fechado com ReadOnlySnapshotViolation.
+    let seed_err = snapshot
+        .seed_genesis_if_empty("other_scope", genesis)
+        .expect_err("seed_genesis_if_empty deve falhar fechado em snapshot somente-leitura");
+    assert!(
+        matches!(seed_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && seed_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED em seed_genesis_if_empty, obtido: {seed_err:?}"
+    );
+
+    let next_state = make_state(970_000, 920_000, 840_000, 0, 1_770_000_200);
+    let commit_err = snapshot
+        .commit_attestation_atomically(
+            "default",
+            unseen_op,
+            make_digest(b"RO:REQ", b"req-2"),
+            make_digest(b"RO:INTENT", b"intent-2"),
+            1_770_000_200,
+            1_770_000_500,
+            next_state,
+        )
+        .expect_err(
+            "commit_attestation_atomically deve falhar fechado em snapshot somente-leitura",
+        );
+    assert!(
+        matches!(commit_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && commit_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED em commit_attestation_atomically, obtido: {commit_err:?}"
+    );
+
+    let commit_model_err = snapshot
+        .commit_attestation_with_model_digest_atomically(
+            "default",
+            unseen_op,
+            make_digest(b"RO:REQ", b"req-3"),
+            make_digest(b"RO:INTENT", b"intent-3"),
+            1_770_000_300,
+            1_770_000_600,
+            next_state,
+            Some(make_digest(b"RO:MODEL", b"model-3")),
+        )
+        .expect_err(
+            "commit_attestation_with_model_digest_atomically deve falhar fechado em snapshot somente-leitura",
+        );
+    assert!(
+        matches!(commit_model_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && commit_model_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED em commit_attestation_with_model_digest_atomically, obtido: {commit_model_err:?}"
+    );
+
+    let checkpoint_err = snapshot
+        .wal_checkpoint_truncate()
+        .expect_err("wal_checkpoint_truncate deve falhar fechado em snapshot somente-leitura");
+    assert!(
+        matches!(checkpoint_err, LedgerError::ReadOnlySnapshotViolation(_))
+            && checkpoint_err.to_string().contains("FAIL_CLOSED"),
+        "esperado ReadOnlySnapshotViolation com FAIL_CLOSED em wal_checkpoint_truncate, obtido: {checkpoint_err:?}"
+    );
+
+    // Confirma que estado formal e diário de replay permanecem intocados após todas as rejeições.
+    assert_eq!(
+        snapshot
+            .latest_formal_state("default")
+            .expect("reler estado formal após rejeições"),
+        Some(committed)
+    );
+    assert_eq!(
+        snapshot
+            .latest_formal_state("other_scope")
+            .expect("escopo bloqueado deve permanecer vazio"),
+        None
+    );
+    assert!(!snapshot
+        .has_replayed(unseen_op)
+        .expect("operation_id bloqueado não deve constar no replay_journal"));
+}

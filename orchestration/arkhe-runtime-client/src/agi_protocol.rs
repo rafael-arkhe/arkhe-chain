@@ -1455,6 +1455,43 @@ fn validate_p6_intent_and_outbox_pure(
     Ok(())
 }
 
+/// Valida *fail-closed* que `envelope.identity_binding.canonical_agent_id` coincide
+/// exatamente com o ator autenticado `expected_actor` (`P8` / `AOS-IDENTITY-BINDING-001`).
+///
+/// Rejeita com [`AgiProtocolRejectionCode::UnverifiedIdentityScope`] sempre que
+/// `expected_actor` estiver vazio, `canonical_agent_id` estiver vazio ou houver
+/// qualquer divergência entre o ator autenticado e o agente canônico do envelope.
+pub fn verify_actor_binding(
+    envelope: &AgiProtocolDispatchEnvelope,
+    expected_actor: &str,
+) -> Result<(), AgiProtocolError> {
+    const PLANE: &str = "P8/AOS-IDENTITY-BINDING-001";
+    const CODE: AgiProtocolRejectionCode = AgiProtocolRejectionCode::UnverifiedIdentityScope;
+
+    if expected_actor.trim().is_empty() {
+        return Err(AgiProtocolError::new(
+            CODE,
+            format!("{PLANE}: ator autenticado esperado não pode ser vazio"),
+        ));
+    }
+    let canonical_agent_id = &envelope.identity_binding.canonical_agent_id;
+    if canonical_agent_id.trim().is_empty() {
+        return Err(AgiProtocolError::new(
+            CODE,
+            format!("{PLANE}: canonical_agent_id do envelope não pode ser vazio"),
+        ));
+    }
+    if canonical_agent_id != expected_actor {
+        return Err(AgiProtocolError::new(
+            CODE,
+            format!(
+                "{PLANE}: divergência de vinculação de ator (canonical_agent_id='{canonical_agent_id}' != ator='{expected_actor}')"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Construtor determinístico de um `AgiProtocolDispatchEnvelope` canônico válido para testes
 /// e produtores da borda (`arkhe-ai-mcp` / `arkhe-runtime`).
 #[allow(clippy::too_many_arguments)]
@@ -1745,5 +1782,43 @@ mod tests {
             Some((now_ms, 10))
         );
         assert_eq!(verifier.current_fencing_generation("prod-api"), 7);
+    }
+
+    #[test]
+    fn verify_actor_binding_enforces_exact_non_empty_actor_match() {
+        let mut env = build_scoped_dispatch_envelope(
+            "agent-prod",
+            "dec-actor",
+            "prod-api",
+            "publish",
+            "domain.arkhe.prod",
+            1_798_500_000_000,
+            1,
+            1,
+        );
+
+        assert!(verify_actor_binding(&env, "agent-prod").is_ok());
+
+        let mismatch = verify_actor_binding(&env, "agent-other")
+            .expect_err("divergência de ator deve falhar fechado");
+        assert_eq!(
+            mismatch.code(),
+            AgiProtocolRejectionCode::UnverifiedIdentityScope
+        );
+
+        let empty_expected = verify_actor_binding(&env, "   ")
+            .expect_err("expected_actor vazio deve falhar fechado");
+        assert_eq!(
+            empty_expected.code(),
+            AgiProtocolRejectionCode::UnverifiedIdentityScope
+        );
+
+        env.identity_binding.canonical_agent_id = "   ".to_string();
+        let empty_agent = verify_actor_binding(&env, "agent-prod")
+            .expect_err("canonical_agent_id vazio deve falhar fechado");
+        assert_eq!(
+            empty_agent.code(),
+            AgiProtocolRejectionCode::UnverifiedIdentityScope
+        );
     }
 }

@@ -90,6 +90,7 @@ pub use model_attestation::{
     derive_model_attestation_report_data, parse_expected_model_digest, AacaEpistemicState,
     AacaFormalProofRef, AacaModelBinding, ModelAttestation, ModelAttestationError,
     ModelAttestationPolicy, SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+    MODEL_ATTESTATION_DOMAIN_V1, MODEL_ATTESTATION_DOMAIN_V2,
 };
 #[cfg(feature = "tdx")]
 pub use quote_meta::{parse_tdx_quote, TdReportKind, TdxQuoteMetadata, TEE_TYPE_SGX, TEE_TYPE_TDX};
@@ -101,7 +102,10 @@ pub use report_data::{
 pub use rtmr::{
     agent_artifact_digest, extend_digest, RtmrBackend, RtmrExtension, RTMR_COUNT, RTMR_DIGEST_LEN,
 };
-pub use types::{Digest32, Digest48, ReportData64};
+pub use types::{
+    Digest32, Digest48, Ed25519PublicKey32, Ed25519Signature64, ReportData64,
+    ED25519_PUBLIC_KEY32_LEN, ED25519_SIGNATURE64_LEN,
+};
 #[cfg(feature = "tdx")]
 pub use verifier::{
     enforce_strict_collateral, select_collateral, select_collateral_with_policy,

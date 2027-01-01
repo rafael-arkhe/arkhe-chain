@@ -1474,7 +1474,60 @@ jobs:
               )
               assert proc.returncode != 0, "FAIL_CLOSED: local_aer_noisy sem calibration_timestamp deveria falhar"
 
-          print(f"OK: {len(envelopes)} envelopes Python reais validados byte-a-byte pelo binário Rust arkhe-verify")
+              # Caso negativo v1.1.0: mutação de payload (fidelity + fake_claim) sem re-assinar
+              import copy
+              bad_payload = copy.deepcopy(envelopes["validator_v3"])
+              bad_payload["payload"]["fidelity"] = 0.999999
+              bad_payload["payload"]["fake_claim"] = "forged_claim"
+              bad_payload_path = tmp / "bad_tampered_payload.json"
+              bad_payload_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+              proc = subprocess.run(
+                  [str(cli_bin), "verify-quantum-envelope", str(bad_payload_path)],
+                  capture_output=True,
+                  text=True,
+              )
+              assert proc.returncode != 0, "FAIL_CLOSED: mutação de payload sem re-assinar deveria falhar"
+
+              # Caso negativo v1.1.0: plasma_noise=true / density_perturb=0.25 em local_aer_ideal
+              bad_plasma = copy.deepcopy(envelopes["quantum_envelope_ideal"])
+              bad_plasma["payload"]["plasma_noise"] = True
+              bad_plasma["payload"]["density_perturb"] = 0.25
+              bad_plasma_path = tmp / "bad_plasma_ideal.json"
+              bad_plasma_path.write_text(json.dumps(bad_plasma), encoding="utf-8")
+              proc = subprocess.run(
+                  [str(cli_bin), "verify-quantum-envelope", str(bad_plasma_path)],
+                  capture_output=True,
+                  text=True,
+              )
+              assert proc.returncode != 0, "FAIL_CLOSED: plasma_noise em local_aer_ideal deveria falhar"
+
+              # Envelopes históricos v1.1.0 íntegros + caso negativo de adulteração de circuit_source
+              historical_dir = Path("python/packages/arkhe-quantum-validator/historical")
+              for hist_file in sorted(historical_dir.glob("*.envelope.json")):
+                  proc = subprocess.run(
+                      [str(cli_bin), "verify-quantum-envelope", str(hist_file)],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  hist_verdict = json.loads(proc.stdout)
+                  assert hist_verdict["status"] == "verified"
+                  assert hist_verdict["schema_version"] == "1.1.0"
+
+              bad_hist = json.loads(
+                  (historical_dir / "circuit_513_encoding.envelope.json").read_text(encoding="utf-8")
+              )
+              bad_hist["payload"]["circuit_source"] = "OPENQASM 2.0;\nqreg q[1];\nx q[0];\n"
+              bad_hist_path = tmp / "bad_historical_circuit.json"
+              bad_hist_path.write_text(json.dumps(bad_hist), encoding="utf-8")
+              proc = subprocess.run(
+                  [str(cli_bin), "verify-quantum-envelope", str(bad_hist_path)],
+                  capture_output=True,
+                  text=True,
+              )
+              assert proc.returncode != 0, "FAIL_CLOSED: adulteração de circuit_source histórico deveria falhar"
+
+          print(f"OK: {len(envelopes)} envelopes Python reais + 3 históricos validados byte-a-byte pelo binário Rust arkhe-verify")
           PY
 
   openapi-contracts:

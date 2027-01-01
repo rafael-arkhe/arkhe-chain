@@ -4417,3 +4417,368 @@ def test_mlflow_or_local_tracker_log_to_mlflow_fails_closed_under_python_o(
         check=False,
     )
     assert proc.returncode == 0, f"python -O falhou: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório (Eixo 4): DriftEnvelope e record_mlops_eval.py bloqueiam FLOPs-only e sync-drop."""
+    python_root = str(REPO_ROOT / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+
+    from arkhe_runtime.eval_receipt import (
+        ConstitutionalEnvelopeSummary,
+        GuardrailPolicyDeltaSummary,
+        StepMetricsSummary,
+        generate_evaluator_keypair,
+        sign_evaluation_receipt,
+    )
+    from arkhe_runtime.mlops_tracking import (
+        MetricComparabilityVerdict,
+        evaluate_drift_envelope,
+    )
+    from reality_compiler.metric_comparability_contract import (
+        REASON_C1_FLOPS_ONLY,
+        REASON_C2_SYNC_DROP,
+        ComputeTelemetryProfile,
+        EvaluationProtocolProfile,
+        MetricAggregationMode,
+        RunComparabilityProfile,
+        SubgroupStratumMetric,
+        SyncRegime,
+        audit_metric_comparability,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "axis4_ledger.jsonl")
+
+    base_profile = RunComparabilityProfile(
+        run_id="baseline-sync-eixo4",
+        compute=ComputeTelemetryProfile(
+            theoretical_flops=1.0e15,
+            wall_clock_seconds=100.0,
+            hardware_profile="A100-80GB-SXM4",
+            precision_dtype="bf16",
+            batch_size=32,
+            sequence_length=2048,
+            sync_regime=SyncRegime.SYNCHRONOUS,
+            sync_barrier_dropped=False,
+            sync_interval_steps=1,
+            effective_batch_size=32,
+        ),
+        protocol=EvaluationProtocolProfile(
+            metric_name="macro_f1",
+            aggregation_mode=MetricAggregationMode.MACRO,
+            dataset_split="heldout_test",
+            dataset_digest_sha256=_hex64("a"),
+            harness_digest_sha256=_hex64("b"),
+            decision_threshold=0.5,
+            seeds=(1, 2, 3),
+            eval_sample_count=200,
+            point_estimate=0.88,
+            ci_lower=0.86,
+            ci_upper=0.90,
+        ),
+        subgroup_strata=(
+            SubgroupStratumMetric("majority", 0.90, 150, False),
+            SubgroupStratumMetric("minority", 0.84, 50, True),
+        ),
+    )
+
+    # 1. Comparação válida -> PASS com comparability_audit_receipt_digest acoplado ao DriftEnvelope
+    valid_cand = replace(
+        base_profile,
+        run_id="cand-valid-eixo4",
+        compute=replace(base_profile.compute, theoretical_flops=9.0e14, wall_clock_seconds=92.0),
+        protocol=replace(base_profile.protocol, point_estimate=0.90, ci_lower=0.88, ci_upper=0.92),
+    )
+    valid_receipt = audit_metric_comparability(base_profile, valid_cand)
+    assert valid_receipt.passed is True
+    assert isinstance(valid_receipt, MetricComparabilityVerdict)
+
+    envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=valid_receipt.receipt_digest,
+    )
+    valid_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-valid",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 1.0,
+        },
+        recorded_at=RECORDED_AT,
+        comparability_audit_receipt_digest=valid_receipt.receipt_digest,
+        artifact_digests={"comparability_audit_receipt_sha256": valid_receipt.receipt_digest},
+    )
+    tracker.log_run(valid_record)
+    verdict_ok = tracker.evaluate_drift(
+        valid_record,
+        envelope,
+        checked_at=RECORDED_AT + 10,
+        comparability_verdict=valid_receipt,
+    )
+    assert verdict_ok.passed is True
+    assert verdict_ok.status is DriftVerdictStatus.PASS
+    assert tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+
+    # 2. FLOPs-only (sem wall_clock_seconds) -> bloqueado fail-closed pelo DriftEnvelope
+    flops_only_cand = replace(
+        valid_cand,
+        run_id="cand-flops-only",
+        compute=replace(valid_cand.compute, wall_clock_seconds=None),
+    )
+    flops_only_receipt = audit_metric_comparability(base_profile, flops_only_cand)
+    assert flops_only_receipt.passed is False
+    assert REASON_C1_FLOPS_ONLY in flops_only_receipt.reasons
+
+    flops_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=flops_only_receipt.receipt_digest,
+    )
+    flops_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-flops-only",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 0.0,
+        },
+        recorded_at=RECORDED_AT + 20,
+        comparability_audit_receipt_digest=flops_only_receipt.receipt_digest,
+    )
+    verdict_flops = evaluate_drift_envelope(
+        flops_record,
+        flops_envelope,
+        checked_at=RECORDED_AT + 25,
+        comparability_verdict=flops_only_receipt,
+    )
+    assert verdict_flops.passed is False
+    assert verdict_flops.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert REASON_C1_FLOPS_ONLY in verdict_flops.reasons
+
+    # 3. Sync-drop (barreira de sincronização removida) -> bloqueado fail-closed pelo DriftEnvelope
+    sync_drop_cand = replace(
+        valid_cand,
+        run_id="cand-sync-drop",
+        compute=replace(
+            valid_cand.compute,
+            sync_regime=SyncRegime.SYNC_DROPPED,
+            sync_barrier_dropped=True,
+        ),
+    )
+    sync_drop_receipt = audit_metric_comparability(base_profile, sync_drop_cand)
+    assert sync_drop_receipt.passed is False
+    assert REASON_C2_SYNC_DROP in sync_drop_receipt.reasons
+
+    sync_drop_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=sync_drop_receipt.receipt_digest,
+    )
+    sync_drop_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-axis4-sync-drop",
+        experiment_name="axis4-comparability",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"suite": "axis4"},
+        metrics={
+            "latency_p99_ms": 50.0,
+            "embedding_drift_psi": 0.05,
+            "comparability_audit_passed": 0.0,
+        },
+        recorded_at=RECORDED_AT + 30,
+        comparability_audit_receipt_digest=sync_drop_receipt.receipt_digest,
+    )
+    verdict_sync_drop = evaluate_drift_envelope(
+        sync_drop_record,
+        sync_drop_envelope,
+        checked_at=RECORDED_AT + 35,
+        comparability_verdict=sync_drop_receipt,
+    )
+    assert verdict_sync_drop.passed is False
+    assert verdict_sync_drop.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert REASON_C2_SYNC_DROP in verdict_sync_drop.reasons
+
+    # 4. Divergência de comparability_audit_receipt_digest entre registro e envelope -> bloqueado
+    mismatched_record = replace(valid_record, comparability_audit_receipt_digest=_hex64("e"))
+    verdict_mismatch = evaluate_drift_envelope(
+        mismatched_record,
+        envelope,
+        checked_at=RECORDED_AT + 40,
+    )
+    assert verdict_mismatch.passed is False
+    assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
+
+    # 5. Acoplamento ponta a ponta no CLI `scripts/record_mlops_eval.py` (--comparability-audit-json)
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import record_mlops_eval
+
+    priv_hex, _ = generate_evaluator_keypair()
+    signed_receipt = sign_evaluation_receipt(
+        receipt_id="eval-axis4-cli-001",
+        checkpoint_digest=_hex64("7"),
+        parent_digest=_hex64("6"),
+        delta_norm_e6=20_000,
+        budget_ratio_e6=100_000,
+        forgetting_estimate_e6=10_000,
+        step_metrics=StepMetricsSummary(
+            loss_before_e6=500_000,
+            loss_after_e6=450_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=250_000,
+            weight_norm_e6=1_000_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"non_degradation": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("INV-ARKHE-MLOPS-01",),
+            proposed_required_invariants=("INV-ARKHE-MLOPS-01",),
+            previous_min_quorum=1,
+            proposed_min_quorum=1,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=50,
+            allowed_capability_scope=("eval",),
+            requested_capability_scope=("eval",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_hex64("9"),
+        evaluator_key_id="eval-kms-axis4-cli",
+        private_key_hex=priv_hex,
+        issued_at=RECORDED_AT,
+    )
+    receipt_file = tmp_path / "eval_receipt.json"
+    receipt_file.write_text(json.dumps(signed_receipt.to_dict()), encoding="utf-8")
+
+    def _run_dict(
+        run_id: str,
+        *,
+        wall_clock: float | None,
+        sync_regime: str = "synchronous",
+        sync_barrier_dropped: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "compute": {
+                "theoretical_flops": 9.0e14 if run_id != "cli-base" else 1.0e15,
+                "wall_clock_seconds": wall_clock,
+                "hardware_profile": "A100-80GB-SXM4",
+                "precision_dtype": "bf16",
+                "batch_size": 32,
+                "sequence_length": 2048,
+                "sync_regime": sync_regime,
+                "sync_barrier_dropped": sync_barrier_dropped,
+                "sync_interval_steps": 1,
+                "effective_batch_size": 32,
+            },
+            "protocol": {
+                "metric_name": "macro_f1",
+                "aggregation_mode": "macro",
+                "dataset_split": "heldout_test",
+                "dataset_digest_sha256": _hex64("a"),
+                "harness_digest_sha256": _hex64("b"),
+                "decision_threshold": 0.5,
+                "seeds": [1, 2, 3],
+                "eval_sample_count": 200,
+                "point_estimate": 0.89,
+                "ci_lower": 0.87,
+                "ci_upper": 0.91,
+            },
+            "subgroup_strata": [
+                {
+                    "stratum_id": "majority",
+                    "score": 0.90,
+                    "support": 150,
+                    "is_minority_or_protected": False,
+                },
+                {
+                    "stratum_id": "minority",
+                    "score": 0.85,
+                    "support": 50,
+                    "is_minority_or_protected": True,
+                },
+            ],
+        }
+
+    cli_sync_drop_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict(
+            "cli-sync-drop",
+            wall_clock=80.0,
+            sync_regime="sync_dropped",
+            sync_barrier_dropped=True,
+        ),
+    }
+    comp_drop_file = tmp_path / "comp_sync_drop.json"
+    comp_drop_file.write_text(json.dumps(cli_sync_drop_payload), encoding="utf-8")
+    env_cli_file = tmp_path / "env_cli.json"
+    env_cli_file.write_text(
+        json.dumps({"max_latency_p99_ms": 100.0, "max_embedding_drift_psi": 0.20}),
+        encoding="utf-8",
+    )
+    rc_drop = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_drop_file),
+        ]
+    )
+    assert rc_drop == record_mlops_eval.EXIT_DRIFT_REJECTED
+
+    cli_valid_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict("cli-valid", wall_clock=90.0),
+    }
+    comp_valid_file = tmp_path / "comp_valid.json"
+    comp_valid_file.write_text(json.dumps(cli_valid_payload), encoding="utf-8")
+    rc_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_valid_file),
+        ]
+    )
+    assert rc_ok == record_mlops_eval.EXIT_OK
