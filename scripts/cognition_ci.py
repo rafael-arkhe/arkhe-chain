@@ -476,8 +476,7 @@ def digest(path):
 
 def write_json(path, data):
     path.write_text(
-        json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
+        json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
 
 
@@ -577,8 +576,7 @@ def validate_gate(folder, gate, expected_context, expected_spec):
             raise ValueError("log hash mismatched")
         inputs_path = safe_file(folder, attempt["inputs"])
         inputs = loads_strict_json_object(
-            inputs_path.read_text(encoding="utf-8"),
-            context=attempt["inputs"],
+            inputs_path.read_text(encoding="utf-8"), context=attempt["inputs"]
         )
         encoded = json.dumps(
             inputs, sort_keys=True, separators=(",", ":"), allow_nan=False

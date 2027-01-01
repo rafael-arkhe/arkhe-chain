@@ -91,6 +91,13 @@ export function EpistemicTopBar({
         >
           {formatBitLlmStatusBadge(state.bitLlmStatus)}
         </span>
+        <span
+          className="epistemic-badge"
+          data-testid="epistemic-workspace-id"
+          data-workspace-id={state.workspaceId}
+        >
+          {`WS: ${state.workspaceId}`}
+        </span>
         <span className="epistemic-authority-chip" data-testid="epistemic-authority-notice">
           <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />
           <span>{state.authorityNotice}</span>
@@ -219,7 +226,7 @@ export function CommandPalette({
             <div className="command-palette-heading">
               <Dialog.Title className="command-palette-title">Paleta de comandos</Dialog.Title>
               <Dialog.Description className="command-palette-subtitle">
-                {`${epistemicState.activeSurface} · τ: ${epistemicState.tau} · ${formatFreezeGateBadge(epistemicState.freezeGate)} · ${formatBitLlmStatusBadge(epistemicState.bitLlmStatus)}`}
+                {`${epistemicState.activeSurface} · WS: ${epistemicState.workspaceId} · τ: ${epistemicState.tau} · ${formatFreezeGateBadge(epistemicState.freezeGate)} · ${formatBitLlmStatusBadge(epistemicState.bitLlmStatus)}`}
               </Dialog.Description>
             </div>
             <Dialog.Close asChild>
@@ -308,6 +315,11 @@ export function CommandPalette({
                       ) : null}
                     </span>
                     <span className="command-palette-option__meta">
+                      {action.layer ? (
+                        <span className="epistemic-badge" data-layer={action.layer}>
+                          {action.layer}
+                        </span>
+                      ) : null}
                       <span className="command-palette-category">
                         {categoryLabelPtBr(action.category)}
                       </span>
