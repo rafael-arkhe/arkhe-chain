@@ -344,3 +344,216 @@ test('HttpCustodyClient fails closed with 503 when tsa_sealed is false or servic
     (err) => err instanceof CustodyServiceError && err.status === 503,
   );
 });
+
+test('usf.telemetry.agi-studio.v1 unified contract rejects legacy drift and enforces O-06 (48/48) + hash diff', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+  const sha = (seed) => `sha256:${createHash('sha256').update(seed).digest('hex')}`;
+
+  const base = {
+    schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+    measured_at_utc: '2026-12-28T03:00:00Z',
+    max_age_seconds: 900,
+    status: 'VERIFIED',
+    normative_gates: agi.defaultUsfAgiNormativeGates(),
+    cognition: {
+      asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id) => ({
+        id,
+        name: `ASM ${id}`,
+        status: 'PASS',
+        tau: 'VERIFIED',
+        working_memory_slots: 7,
+        multi_seed_runs: 5,
+        ablation_delta: 0.14,
+        evidence_digest: sha(`asm:${id}`),
+        summary_pt_br: `Invariante ${id} verificado.`,
+      })),
+      dream_rsi_cycles: [
+        {
+          cycle_id: 'dream-rsi-042',
+          consolidated_episodes: 18,
+          forgetting_delta: 0.004,
+          rag_traceable: true,
+          causal_counterfactual_consistency: 0.94,
+          phi_claim_blocked: true,
+          self_report_blocked: true,
+          tau: 'VERIFIED',
+          receipt_digest: sha('dream:042'),
+          summary_pt_br: 'Consolidação Dream-RSI verificada.',
+        },
+      ],
+      causal_models: [
+        {
+          model_id: 'cwm-do-07',
+          counterfactual_query: 'do(veto=true)',
+          structural_consistency: 0.96,
+          ood_regime_shift: false,
+          tau: 'VERIFIED',
+        },
+      ],
+      acal_evidence: [
+        {
+          evidence_id: 'ACAL-MULTI-01',
+          ablation_contract: 'GWT+HOT multi-seed',
+          seeds_count: 10,
+          p_value: 0.0012,
+          effect_size: 1.42,
+          tau: 'VERIFIED',
+          jcs_receipt_digest: sha('acal:01'),
+        },
+      ],
+    },
+    execution: {
+      action_gates: ['G1', 'G2', 'G3', 'G4'].map((gate_id, idx) => ({
+        gate_id,
+        name: `ActionGate ${gate_id}`,
+        decision: 'ALLOW',
+        fail_closed: true,
+        latency_ms: 8 + idx,
+        policy_ref: `USF-FND-003/${gate_id}`,
+        evidence_digest: sha(`gate:${gate_id}`),
+        summary_pt_br: `Portão ${gate_id} fail-closed.`,
+      })),
+      safety_plane: {
+        safety_veto_active: false,
+        non_overridable: true,
+        lgpd_consent_scope: 'lgpd:operacional:auditado',
+        pii_guard_status: 'ENFORCED',
+        budget_used_cents: 250,
+        budget_limit_cents: 1000,
+        fallback_verdict: 'REJECTED_INDETERMINATE',
+        containment_gate_state: 'ENFORCED',
+        interrupt_authority_state: 'ARMED',
+        rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
+      },
+      containment_controls: [
+        {
+          control_id: 'CTL-INT-01',
+          target: 'InterruptAuthority',
+          state: 'ARMED',
+          epoch: 14,
+          kill_switch_ready: true,
+          evidence_digest: sha('ctl:int'),
+        },
+      ],
+    },
+    evaluation: {
+      dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((code) => ({
+        code,
+        title: `Dimensão ${code}`,
+        score_pct: 91.0,
+        human_baseline_pct: 88.0,
+        jagged_frontier_flag: false,
+        ece: 0.02,
+        brier: 0.06,
+        tau: 'VERIFIED',
+        evidence_digest: sha(`dim:${code}`),
+      })),
+      calibration: {
+        ece: 0.02,
+        brier_score: 0.06,
+        selective_risk: 0.015,
+        abstention_hold_rate_pct: 10.0,
+        tau: 'VERIFIED',
+      },
+      o06_checklist: {
+        passed_count: 48,
+        total_count: 48,
+        evidence_digest: sha('o06:48'),
+      },
+      formal_invariants: [
+        {
+          inv_id: 'INV-ARKHE-01',
+          lean_module: 'LeanLlmAgi.SafetyGate',
+          sorry_count: 0,
+          wasm_parity: 'VERIFIED',
+          tau: 'VERIFIED',
+          proof_digest: sha('inv:01'),
+        },
+      ],
+    },
+    governance: {
+      model_registry: [
+        {
+          model_id: 'arkhe-hybrid-v3',
+          operation: 'pin',
+          expressivity: 'Hybrid',
+          pinned_digest: sha('model:hybrid-v3'),
+          status: 'PINNED',
+          negative_benchmark_passed: true,
+          guardian_quorum: '3/3 Guardian AIs',
+          authority_token_seam: 'S7',
+          l10_quarantine: false,
+          agievm_replay_digest: sha('replay:hybrid-v3'),
+          juno_receipt_anchor: 'juno:anchor:0x1234abcd',
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+        },
+      ],
+      guardians: [
+        {
+          guardian_id: 'GUARD-L7-01',
+          tier: 'L7',
+          authority_token_id: 'AT-S7-001',
+          seam: 'S7',
+          quarantine_status: 'ACTIVE',
+        },
+      ],
+      agievm_replays: [
+        {
+          replay_id: 'RPL-ARB-01',
+          ichatmodel_ref: 'IChatModel::chat(bytes32,bytes)',
+          wormgraph_root: sha('worm:01'),
+          deterministic_match: true,
+          chain_id: 421614,
+          receipt_digest: sha('replay:01'),
+        },
+      ],
+      juno_anchors: [
+        {
+          anchor_id: 'JUNO-ANC-01',
+          receipt_anchor_tx: '0x1234abcd',
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+          ttl_remaining_seconds: 600,
+          tau: 'VERIFIED',
+        },
+      ],
+    },
+  };
+
+  const signed = { ...base, jcs_sha256: agi.computeUsfAgiJcsSha256(base) };
+  const evaluated = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(signed),
+    '2026-12-28T03:05:00Z',
+    'inline',
+  );
+  assert.equal(evaluated.status, 'VERIFIED');
+  assert.equal(evaluated.snapshot?.evaluation.o06_checklist.passed_count, 48);
+
+  // Reject legacy drifted root key 'containment'
+  const { execution: _exec, ...withoutExecution } = signed;
+  const legacyPayload = { ...withoutExecution, containment: signed.execution };
+  const legacyEval = agi.evaluateUsfAgiTelemetryJson(
+    JSON.stringify(legacyPayload),
+    '2026-12-28T03:05:00Z',
+    'inline',
+  );
+  assert.equal(legacyEval.status, 'INVALID');
+
+  // O-06 (48/48) gate + hash diff
+  const candidateDigest = sha('model:hybrid-v4');
+  const blockedByO06 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-hybrid-v3',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: candidateDigest,
+    currentPinnedDigest: signed.governance.model_registry[0].pinned_digest,
+    o06PassedCount: 47,
+  });
+  assert.equal(blockedByO06.allowed, false);
+  assert.equal(blockedByO06.blockedByO06Gate, true);
+  assert.equal(blockedByO06.hashDiff.status, 'CHANGED');
+});
+

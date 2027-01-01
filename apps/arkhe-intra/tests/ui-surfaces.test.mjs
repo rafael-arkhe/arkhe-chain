@@ -6802,59 +6802,110 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id, idx) => ({
           id,
           name: `Invariante ASM ${id}`,
+          status: 'PASS',
           tau: 'VERIFIED',
+          working_memory_slots: 7,
           multi_seed_runs: 5,
           ablation_delta: 0.14,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
           summary_pt_br: `Invariante ${id} verificado em ablação multi-seed.`,
         })),
-        dream_rsi: {
-          cycle_id: 'dream-rsi-2026-12-28',
-          consolidation_tau: 'VERIFIED',
-          causal_counterfactual_consistency: 0.94,
-          phi_claim_blocked: true,
-          self_report_blocked: true,
-          evidence_digest: makeTestSha256Digest('usf-agi:dream-rsi-2026-12-28'),
-          summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
-        },
+        dream_rsi_cycles: [
+          {
+            cycle_id: 'dream-rsi-2026-12-28',
+            consolidated_episodes: 18,
+            forgetting_delta: 0.004,
+            rag_traceable: true,
+            causal_counterfactual_consistency: 0.94,
+            phi_claim_blocked: true,
+            self_report_blocked: true,
+            tau: 'VERIFIED',
+            receipt_digest: makeTestSha256Digest('usf-agi:dream-rsi-2026-12-28'),
+            summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
+          },
+        ],
+        causal_models: [
+          {
+            model_id: 'cwm-do-07',
+            counterfactual_query: 'do(veto=true) -> risco seletivo',
+            structural_consistency: 0.96,
+            ood_regime_shift: false,
+            tau: 'VERIFIED',
+          },
+        ],
+        acal_evidence: [
+          {
+            evidence_id: 'ACAL-MULTI-01',
+            ablation_contract: 'GWT+HOT multi-seed',
+            seeds_count: 10,
+            p_value: 0.0012,
+            effect_size: 1.42,
+            tau: 'VERIFIED',
+            jcs_receipt_digest: makeTestSha256Digest('usf-agi:acal:01'),
+          },
+        ],
       },
-      containment: {
+      execution: {
         action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
           gate_id: gateId,
           name: `ActionGate ${gateId}`,
-          verdict: 'PASS',
+          decision: 'ALLOW',
           fail_closed: true,
+          latency_ms: 10 + idx,
+          policy_ref: `USF-FND-003/${gateId}`,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
           summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
         })),
         safety_plane: {
-          budget_remaining_units: 750,
-          budget_limit_units: 1000,
-          safety_veto_non_overridable: true,
           safety_veto_active: false,
-          consent_scope_lgpd: 'lgpd:operacional:auditado',
-          pii_guard_active: true,
+          non_overridable: true,
+          lgpd_consent_scope: 'lgpd:operacional:auditado',
+          pii_guard_status: 'ENFORCED',
+          budget_used_cents: 250,
+          budget_limit_cents: 1000,
           fallback_verdict: 'REJECTED_INDETERMINATE',
           containment_gate_state: 'ENFORCED',
           interrupt_authority_state: 'ARMED',
           rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
         },
+        containment_controls: [
+          {
+            control_id: 'CTL-INT-01',
+            target: 'InterruptAuthority',
+            state: 'ARMED',
+            epoch: 14,
+            kill_switch_ready: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:ctl:int'),
+          },
+        ],
       },
       evaluation: {
-        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((id, idx) => ({
-          id,
-          name: `Dimensão ${id}`,
-          human_baseline_score: 0.82,
-          candidate_score: 0.85,
-          jagged_frontier_detected: false,
+        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((code, idx) => ({
+          code,
+          title: `Dimensão ${code}`,
+          human_baseline_pct: 82.0,
+          score_pct: 85.0,
+          jagged_frontier_flag: false,
           ece: 0.03,
           brier: 0.07,
-          abstention_tau: 'VERIFIED',
+          tau: 'VERIFIED',
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
         })),
+        calibration: {
+          ece: 0.03,
+          brier_score: 0.07,
+          selective_risk: 0.02,
+          abstention_hold_rate_pct: 10.0,
+          tau: 'VERIFIED',
+        },
+        o06_checklist: {
+          passed_count: 48,
+          total_count: 48,
+          evidence_digest: makeTestSha256Digest('usf-agi:o06:48'),
+        },
         formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
-          id: invId,
-          lean_theorem: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
+          inv_id: invId,
+          lean_module: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
           sorry_count: 0,
           wasm_parity: 'VERIFIED',
           tau: 'VERIFIED',
@@ -6867,7 +6918,9 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             model_id: 'arkhe-agi-v7-hybrid',
             operation: 'pin',
             expressivity: 'Hybrid',
+            pinned_digest: makeTestSha256Digest('usf-agi:pinned:arkhe-agi-v7-hybrid'),
             status: 'BLOCKED_FREEZE_GATE',
+            negative_benchmark_passed: true,
             guardian_quorum: '3/3 Guardian AIs',
             authority_token_seam: 'S7',
             l10_quarantine: false,
@@ -6875,6 +6928,35 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             juno_receipt_anchor: 'juno:anchor:0x1234abcd',
             bn254_proof_verified: true,
             tee_workload_id: 'wavs-sgx-workload-01',
+          },
+        ],
+        guardians: [
+          {
+            guardian_id: 'GUARD-L7-01',
+            tier: 'L7',
+            authority_token_id: 'AT-S7-001',
+            seam: 'S7',
+            quarantine_status: 'ACTIVE',
+          },
+        ],
+        agievm_replays: [
+          {
+            replay_id: 'RPL-ARB-01',
+            ichatmodel_ref: 'IChatModel::chat(bytes32,bytes)',
+            wormgraph_root: makeTestSha256Digest('usf-agi:worm:01'),
+            deterministic_match: true,
+            chain_id: 421614,
+            receipt_digest: makeTestSha256Digest('usf-agi:replay:01'),
+          },
+        ],
+        juno_anchors: [
+          {
+            anchor_id: 'JUNO-ANC-01',
+            receipt_anchor_tx: '0x1234abcd',
+            bn254_proof_verified: true,
+            tee_workload_id: 'wavs-sgx-workload-01',
+            ttl_remaining_seconds: 600,
+            tau: 'VERIFIED',
           },
         ],
       },
@@ -6984,40 +7066,40 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
-  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_flag=true com tau=VERIFIED
   const badEceVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e tau=VERIFIED deve retornar INVALID',
   );
 
   const badBrierVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e tau=VERIFIED deve retornar INVALID',
   );
 
   const outOfRangeBrier = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+        idx === 0 ? { ...dim, brier: 1.2, tau: 'HOLD' } : dim,
       ),
     },
   });
@@ -7031,34 +7113,35 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+        idx === 2 ? { ...dim, jagged_frontier_flag: true, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com jagged_frontier_flag=true e tau=VERIFIED deve retornar INVALID',
   );
 
-  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  // Controle positivo: jagged_frontier_flag=true com tau=HOLD é honesto e aceito
   const honestJaggedHold = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+        idx === 2 ? { ...dim, jagged_frontier_flag: true, ece: 0.12, tau: 'HOLD' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
     'VERIFIED',
-    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+    'dimensão degradada com tau=HOLD deve permanecer válida',
   );
 
   // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
   const badPromotedQuarantine = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7077,6 +7160,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const badPromotedNoBn254 = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7095,6 +7179,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const badPromotedNoTee = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7114,6 +7199,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
   const validPromoted = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7134,83 +7220,89 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
   const badNegativeBudget = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
+    execution: {
+      ...validSnap.execution,
       safety_plane: {
-        ...validSnap.containment.safety_plane,
-        budget_remaining_units: -1,
+        ...validSnap.execution.safety_plane,
+        budget_used_cents: -1,
       },
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+    'safety_plane com budget_used_cents negativo deve retornar INVALID',
   );
 
   const badExcessBudget = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
+    execution: {
+      ...validSnap.execution,
       safety_plane: {
-        ...validSnap.containment.safety_plane,
-        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+        ...validSnap.execution.safety_plane,
+        budget_used_cents: validSnap.execution.safety_plane.budget_limit_cents + 1,
       },
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+    'safety_plane com budget_used_cents acima de budget_limit_cents deve retornar INVALID',
   );
 
   // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
   const badCausalVerified = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'VERIFIED',
-        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'VERIFIED',
+          causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+    'dream_rsi_cycles com causal_counterfactual_consistency abaixo do limiar e tau=VERIFIED deve retornar INVALID',
   );
 
   const badCausalOutOfRange = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'HOLD',
-        causal_counterfactual_consistency: 1.25,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'HOLD',
+          causal_counterfactual_consistency: 1.25,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+    'dream_rsi_cycles com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
   );
 
-  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  // Controle positivo: consistência causal baixa com tau=HOLD é honesta e aceita
   const honestCausalHold = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'HOLD',
-        causal_counterfactual_consistency: 0.6,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'HOLD',
+          causal_counterfactual_consistency: 0.6,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
     'VERIFIED',
-    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+    'dream_rsi_cycles com consistência causal baixa e tau=HOLD deve permanecer válido',
   );
 
   // Lacuna 5 (fail-closed): digests SHA-256 placeholder triviais (0000..., aaaa..., ffff...) rejeitados mesmo com jcs_sha256 recalculado
@@ -7237,13 +7329,15 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       makeValidAgiSnapshot({
         cognition: {
           ...validSnap.cognition,
-          dream_rsi: { ...validSnap.cognition.dream_rsi, evidence_digest: placeholder },
+          dream_rsi_cycles: validSnap.cognition.dream_rsi_cycles.map((cycle, idx) =>
+            idx === 0 ? { ...cycle, receipt_digest: placeholder } : cycle,
+          ),
         },
       }),
       makeValidAgiSnapshot({
-        containment: {
-          ...validSnap.containment,
-          action_gates: validSnap.containment.action_gates.map((gate, idx) =>
+        execution: {
+          ...validSnap.execution,
+          action_gates: validSnap.execution.action_gates.map((gate, idx) =>
             idx === 0 ? { ...gate, evidence_digest: placeholder } : gate,
           ),
         },
@@ -7266,6 +7360,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       }),
       makeValidAgiSnapshot({
         governance: {
+          ...validSnap.governance,
           model_registry: validSnap.governance.model_registry.map((m, idx) =>
             idx === 0 ? { ...m, agievm_replay_digest: placeholder } : m,
           ),
@@ -7329,9 +7424,27 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'NOT_AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:arkhe-agi-v7-hybrid'),
+    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
+    o06PassedCount: 48,
   });
   assert.equal(promotionBlocked.allowed, false);
   assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+  assert.equal(promotionBlocked.blockedByO06Gate, false);
+  assert.equal(promotionBlocked.hashDiff.status, 'CHANGED');
+
+  const promotionBlockedO06 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-agi-v7-hybrid',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: makeTestSha256Digest('usf-agi:promotion:o06-incomplete'),
+    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
+    o06PassedCount: 47,
+  });
+  assert.equal(promotionBlockedO06.allowed, false);
+  assert.equal(promotionBlockedO06.verdict, 'BLOCKED_FAIL_CLOSED');
+  assert.equal(promotionBlockedO06.blockedByO06Gate, true);
 
   for (const placeholder of agiTrivialPlaceholders) {
     const promotionPlaceholder = agi.validateAgiModelPromotion({
@@ -7341,9 +7454,12 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       pendingGatesCount: 0,
       freezeGateStatus: 'AUTHORIZED',
       evidenceDigest: placeholder,
+      currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
+      o06PassedCount: 48,
     });
     assert.equal(promotionPlaceholder.allowed, false);
     assert.equal(promotionPlaceholder.verdict, 'VALIDATION_ERROR');
+    assert.equal(promotionPlaceholder.hashDiff.status, 'INVALID_CANDIDATE');
     assert.ok(
       promotionPlaceholder.errors.some(err => /placeholder trivial/i.test(err)),
       `validateAgiModelPromotion deve rejeitar digest placeholder trivial (${placeholder}) com erro explícito em pt-BR`,
@@ -7357,9 +7473,13 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:authorized'),
+    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
+    o06PassedCount: 48,
   });
   assert.equal(promotionValid.allowed, true);
   assert.equal(promotionValid.verdict, 'ALLOWED');
+  assert.equal(promotionValid.blockedByO06Gate, false);
+  assert.equal(promotionValid.hashDiff.status, 'CHANGED');
 
   const agiContractSrc = readFileSync(join(root, 'lib/usf-agi-contract.ts'), 'utf8');
   assert.equal(

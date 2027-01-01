@@ -180,12 +180,13 @@ export function UsfAgiStudio({
     agiConnectivityTau.degradedToHold && tau === 'VERIFIED' ? 'HOLD' : tau;
 
   const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
-  const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi : null;
-  const actionGates = verified ? verified.snapshot.containment.action_gates : [];
-  const safetyPlane = verified ? verified.snapshot.containment.safety_plane : null;
+  const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi_cycles[0] ?? null : null;
+  const actionGates = verified ? verified.snapshot.execution.action_gates : [];
+  const safetyPlane = verified ? verified.snapshot.execution.safety_plane : null;
   const evalDimensions = verified ? verified.snapshot.evaluation.dimensions : [];
   const formalInvariants = verified ? verified.snapshot.evaluation.formal_invariants : [];
   const modelEntries = verified ? verified.snapshot.governance.model_registry : [];
+  const o06Checklist = verified ? verified.snapshot.evaluation.o06_checklist : null;
 
   const filteredAsm = useMemo(() => {
     const byTau =
@@ -203,7 +204,7 @@ export function UsfAgiStudio({
       filterAgiItems(
         actionGates,
         gateQuery,
-        gate => `${gate.gate_id} ${gate.name} ${gate.verdict} ${gate.summary_pt_br}`,
+        gate => `${gate.gate_id} ${gate.name} ${gate.decision} ${gate.summary_pt_br}`,
       ),
     [actionGates, gateQuery],
   );
@@ -214,7 +215,7 @@ export function UsfAgiStudio({
         evalDimensions,
         evalQuery,
         dim =>
-          `${dim.id} ${dim.name} ${dim.abstention_tau} ${mapUsfAgiTauToCanonical(dim.abstention_tau)}`,
+          `${dim.code} ${dim.title} ${dim.tau} ${mapUsfAgiTauToCanonical(dim.tau)}`,
       ),
     [evalDimensions, evalQuery],
   );
@@ -225,7 +226,7 @@ export function UsfAgiStudio({
         formalInvariants,
         invQuery,
         inv =>
-          `${inv.id} ${inv.lean_theorem} ${inv.wasm_parity} ${mapUsfAgiTauToCanonical(inv.wasm_parity)} ${inv.tau} ${mapUsfAgiTauToCanonical(inv.tau)}`,
+          `${inv.inv_id} ${inv.lean_module} ${inv.wasm_parity} ${mapUsfAgiTauToCanonical(inv.wasm_parity === 'DIVERGENT' ? 'INVALID' : inv.wasm_parity)} ${inv.tau} ${mapUsfAgiTauToCanonical(inv.tau)}`,
       ),
     [formalInvariants, invQuery],
   );
@@ -303,12 +304,15 @@ export function UsfAgiStudio({
     try {
       const parsedCost = Number(dispatchCost);
       const passedGates = actionGates
-        .filter(gate => gate.verdict === 'PASS')
+        .filter(gate => gate.decision === 'ALLOW')
         .map(gate => gate.gate_id);
+      const budgetRemainingUnits = safetyPlane
+        ? Math.max(0, safetyPlane.budget_limit_cents - safetyPlane.budget_used_cents)
+        : 0;
       const result = validateAgiDispatchAction({
         actionScope: dispatchScope,
         budgetCostUnits: Number.isFinite(parsedCost) ? parsedCost : 0,
-        budgetRemainingUnits: safetyPlane?.budget_remaining_units ?? 0,
+        budgetRemainingUnits,
         consentScopeLgpd: dispatchConsent,
         piiDetected: dispatchPii,
         gatesPassed: passedGates,
@@ -344,8 +348,9 @@ export function UsfAgiStudio({
     setBusyModal(true);
     try {
       const pendingGates = verified
-        ? verified.snapshot.containment.action_gates.filter(g => g.verdict !== 'PASS').length
+        ? verified.snapshot.execution.action_gates.filter(g => g.decision !== 'ALLOW').length
         : 4;
+      const matchedModel = modelEntries.find(m => m.model_id === promoModelId.trim());
       const result = validateAgiModelPromotion({
         modelId: promoModelId,
         operation: promoOp,
@@ -353,6 +358,9 @@ export function UsfAgiStudio({
         pendingGatesCount: pendingGates,
         freezeGateStatus: repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS,
         evidenceDigest: promoDigest,
+        currentPinnedDigest: matchedModel?.pinned_digest ?? null,
+        o06PassedCount: o06Checklist?.passed_count ?? 0,
+        o06TotalCount: o06Checklist?.total_count,
       });
       setPromoResult(result);
       setLiveMessage(result.summary_pt_br);
@@ -551,7 +559,7 @@ export function UsfAgiStudio({
                 <UsfAgiTauPill
                   code={
                     dreamRsi
-                      ? effectiveTau(dreamRsi.consolidation_tau)
+                      ? effectiveTau(dreamRsi.tau)
                       : effectiveTelemetryStatus
                   }
                 />
@@ -711,16 +719,16 @@ export function UsfAgiStudio({
               <small>Orçamento SafetyPlane</small>
               <strong>
                 {safetyPlane
-                  ? `${safetyPlane.budget_remaining_units} / ${safetyPlane.budget_limit_units}`
+                  ? `${safetyPlane.budget_limit_cents - safetyPlane.budget_used_cents} / ${safetyPlane.budget_limit_cents}`
                   : '0 / 0'}
               </strong>
               <span>SAFETY_VETO não-sobreponível</span>
             </div>
             <div className="usf-kpi">
               <small>LGPD / Guarda PII</small>
-              <strong>{safetyPlane ? safetyPlane.consent_scope_lgpd : 'SEM_CONSENTIMENTO'}</strong>
+              <strong>{safetyPlane ? safetyPlane.lgpd_consent_scope : 'SEM_CONSENTIMENTO'}</strong>
               <span>
-                {safetyPlane?.pii_guard_active ? 'Guarda PII ativo' : 'Bloqueio fail-closed'}
+                {safetyPlane?.pii_guard_status === 'ENFORCED' ? 'Guarda PII ativo' : 'Bloqueio fail-closed'}
               </span>
             </div>
             <div className="usf-kpi">
@@ -804,9 +812,9 @@ export function UsfAgiStudio({
                       <td>
                         <span
                           className="usf-pill"
-                          data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                          data-tone={gate.decision === 'ALLOW' ? 'success' : 'danger'}
                         >
-                          {gate.verdict}
+                          {gate.decision}
                         </span>
                       </td>
                       <td className="usf-mono">
@@ -920,24 +928,24 @@ export function UsfAgiStudio({
                 </thead>
                 <tbody>
                   {filteredDimensions.map(dim => (
-                    <tr key={dim.id}>
-                      <td className="usf-mono">{dim.id}</td>
-                      <td>{dim.name}</td>
-                      <td className="usf-mono">{(dim.human_baseline_score * 100).toFixed(1)}%</td>
-                      <td className="usf-mono">{(dim.candidate_score * 100).toFixed(1)}%</td>
+                    <tr key={dim.code}>
+                      <td className="usf-mono">{dim.code}</td>
+                      <td>{dim.title}</td>
+                      <td className="usf-mono">{dim.human_baseline_pct.toFixed(1)}%</td>
+                      <td className="usf-mono">{dim.score_pct.toFixed(1)}%</td>
                       <td>
                         <span
                           className="usf-pill"
-                          data-tone={dim.jagged_frontier_detected ? 'danger' : 'success'}
+                          data-tone={dim.jagged_frontier_flag ? 'danger' : 'success'}
                         >
-                          {dim.jagged_frontier_detected ? 'COLAPSO_DETECTADO' : 'ESTÁVEL'}
+                          {dim.jagged_frontier_flag ? 'COLAPSO_DETECTADO' : 'ESTÁVEL'}
                         </span>
                       </td>
                       <td className="usf-mono">
                         {dim.ece.toFixed(3)} / {dim.brier.toFixed(3)}
                       </td>
                       <td>
-                        <UsfAgiTauPill code={effectiveTau(dim.abstention_tau)} />
+                        <UsfAgiTauPill code={effectiveTau(dim.tau)} />
                       </td>
                     </tr>
                   ))}
@@ -1001,12 +1009,14 @@ export function UsfAgiStudio({
                 </thead>
                 <tbody>
                   {filteredInvariants.map(inv => (
-                    <tr key={inv.id}>
-                      <td className="usf-mono">{inv.id}</td>
-                      <td className="usf-mono">{inv.lean_theorem}</td>
+                    <tr key={inv.inv_id}>
+                      <td className="usf-mono">{inv.inv_id}</td>
+                      <td className="usf-mono">{inv.lean_module}</td>
                       <td className="usf-mono">{inv.sorry_count}</td>
                       <td>
-                        <UsfAgiTauPill code={effectiveTau(inv.wasm_parity)} />
+                        <UsfAgiTauPill
+                          code={effectiveTau(inv.wasm_parity === 'DIVERGENT' ? 'INVALID' : inv.wasm_parity)}
+                        />
                       </td>
                       <td>
                         <UsfAgiTauPill code={effectiveTau(inv.tau)} />
@@ -1017,7 +1027,7 @@ export function UsfAgiStudio({
                           className="button secondary"
                           onClick={() =>
                             openEvidenceInspector({
-                              id: inv.id,
+                              id: inv.inv_id,
                               kind: 'Prova Formal Lean 4 + Paridade WASM',
                               tau: effectiveTau(inv.tau),
                               digest: inv.proof_digest,
