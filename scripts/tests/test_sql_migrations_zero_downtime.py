@@ -1184,6 +1184,77 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
         )
 
+    def test_aaca_evidences_pqc_algorithms_migration_and_lock_contract(self) -> None:
+        mig_rel = "evidence/aaca-evidence-api/migrations/20270101000002_aaca_evidences_pqc_algorithms.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET LOCAL lock_timeout = '5s';", mig_sql)
+        self.assertIn("chk_aaca_evidences_signature_algorithm_pqc", mig_sql)
+        self.assertIn("('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65')", mig_sql)
+        self.assertIn("NOT VALID;", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_aaca_evidences_signature_algorithm_pqc;", mig_sql)
+        self.assertIn("DROP CONSTRAINT IF EXISTS aaca_evidences_signature_algorithm_check;", mig_sql)
+        self.assertIn("ALTER TABLE aaca_evidences ENABLE ROW LEVEL SECURITY;", mig_sql)
+        self.assertIn("ALTER TABLE aaca_evidences FORCE ROW LEVEL SECURITY;", mig_sql)
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        suite = lock_data["suites"]["aaca-evidence-api"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
+    def test_ritual_destination_keys_pqc_migration_and_lock_contract(self) -> None:
+        mig_rel = "integration/arkhe-ritual/migrations/20270101000005_ritual_destination_keys_pqc.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET LOCAL lock_timeout = '5s';", mig_sql)
+        self.assertIn("ADD COLUMN IF NOT EXISTS key_algorithm TEXT DEFAULT 'ED25519' NOT NULL;", mig_sql)
+        self.assertIn(
+            "('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65', 'ML_KEM_1024')",
+            mig_sql,
+        )
+        self.assertIn("octet_length(public_key) = 32", mig_sql)
+        self.assertIn("octet_length(public_key) = 1952", mig_sql)
+        self.assertIn("octet_length(public_key) = 1984", mig_sql)
+        self.assertIn("octet_length(public_key) = 1568", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_ritual_destination_keys_algorithm;", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_ritual_destination_keys_public_key_len;", mig_sql)
+        self.assertIn("DROP CONSTRAINT IF EXISTS ritual_destination_keys_public_key_check;", mig_sql)
+        self.assertIn("ALTER TABLE ritual_destination_keys ENABLE ROW LEVEL SECURITY;", mig_sql)
+        self.assertIn("ALTER TABLE ritual_destination_keys FORCE ROW LEVEL SECURITY;", mig_sql)
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        suite = lock_data["suites"]["arkhe-ritual"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
 
 class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
     """Testes de contrato para a regra fail-closed UNSAFE_DROP_COLUMN (expand-and-contract)."""
