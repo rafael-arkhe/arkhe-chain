@@ -273,6 +273,46 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
+
+    // Primitivas AGI Custom Elements (@arkhe/ui/elements): verifica seletores e axe-core = 0
+    await page.evaluate(() => {
+      const host = document.createElement('section');
+      host.id = 'usf-agi-elements-a11y-probe';
+      host.setAttribute('aria-label', 'Sonda WCAG das primitivas AGI');
+
+      const topBar = document.createElement('arkhe-agi-top-bar');
+      topBar.setAttribute('tau', 'HOLD');
+      topBar.setAttribute('freeze-gate', 'NOT_AUTHORIZED');
+      topBar.setAttribute('bitllm-health', 'ONLINE');
+
+      const inspector = document.createElement('arkhe-agi-evidence-inspector');
+      inspector.setAttribute('payload-json', '{"schema":"usf.v1","status":"HOLD"}');
+      inspector.setAttribute(
+        'jcs-sha256',
+        'sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+      );
+      inspector.setAttribute('pqc-status', 'VERIFIED');
+
+      const modal = document.createElement('arkhe-agi-fail-closed-modal');
+      modal.setAttribute('modal-kind', 'agi-dispatch-action');
+      modal.setAttribute('open', 'true');
+      modal.setAttribute('tau', 'HOLD');
+      modal.setAttribute('freeze-gate', 'NOT_AUTHORIZED');
+
+      host.append(topBar, inspector, modal);
+      document.body.appendChild(host);
+    });
+    await expect(page.locator('#usf-agi-elements-a11y-probe arkhe-agi-top-bar')).toHaveCount(1);
+    await expect(
+      page.locator('#usf-agi-elements-a11y-probe arkhe-agi-evidence-inspector'),
+    ).toHaveCount(1);
+    await expect(
+      page.locator('#usf-agi-elements-a11y-probe arkhe-agi-fail-closed-modal'),
+    ).toHaveCount(1);
+    await assertNoWcag22AaViolations(page, '/usf Custom Elements AGI (@arkhe/ui/elements)');
+    await page.evaluate(() => {
+      document.getElementById('usf-agi-elements-a11y-probe')?.remove();
+    });
   });
 
   test('painel P2P (P0-P8) e DePIN cumpre WCAG 2.2 AA, oculta Tor/WireGuard em Browser Node, exibe 0 peers mockados e integra agi-containment-control', async ({ page }) => {
