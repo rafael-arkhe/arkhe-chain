@@ -55,6 +55,7 @@ from reality_compiler.service_cli import (  # noqa: E402
     Wave1DynamicBackend,
     _load_cli_payload,
     _load_evidence_file,
+    _validate_http_framing_headers,
     build_arg_parser,
     build_fastapi_app,
     evaluate_readiness,
@@ -883,9 +884,13 @@ def _raw_http_request(
     host: str,
     port: int,
     raw_request: bytes,
+    *,
+    shutdown_write: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     with socket.create_connection((host, port), timeout=5.0) as sock:
         sock.sendall(raw_request)
+        if shutdown_write:
+            sock.shutdown(socket.SHUT_WR)
         chunks: list[bytes] = []
         while True:
             data = sock.recv(4096)
@@ -1871,6 +1876,193 @@ def test_http_rejects_negative_content_length_and_oversized_payload() -> None:
         assert body_ok["lab_id"] == "RC-LAB-001"
 
 
+def test_http_chunked_streaming_enforces_limit_and_rejects_smuggling() -> None:
+    """Valida decodificação chunked RFC 9112, teto 413 e bloqueio fail-closed de smuggling/truncamento."""
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    # 1. CLI serve --max-body-bytes: padrão, valor customizado e rejeição fail-closed de <= 0
+    parser = build_arg_parser()
+    assert parser.parse_args(["serve"]).max_body_bytes == DEFAULT_MAX_BODY_BYTES
+    assert parser.parse_args(["serve", "--max-body-bytes", "512"]).max_body_bytes == 512
+
+    err_cli = io.StringIO()
+    exit_bad_limit = main(
+        ["serve", "--max-body-bytes", "0"],
+        service=service,
+        stdout=io.StringIO(),
+        stderr=err_cli,
+    )
+    assert exit_bad_limit == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    assert json.loads(err_cli.getvalue())["error"]["code"] == "INVALID_PAYLOAD"
+
+    # 2. Validação direta de dígitos Unicode (١١) em Content-Length -> 400 INVALID_PAYLOAD
+    _, _, unicode_err = _validate_http_framing_headers(
+        {"Content-Length": "\u0661\u0661"},
+        max_body_bytes=64,
+    )
+    assert unicode_err is not None
+    assert unicode_err.status_code == 400
+    assert unicode_err.body["error"]["code"] == "INVALID_PAYLOAD"
+
+    with _running_http_server(service, max_body_bytes=64) as server:
+        host, port = server.server_address[:2]
+
+        # 3. Controle positivo: POST /lab/rc-lab-001 com Transfer-Encoding: chunked em múltiplos chunks
+        chunked_valid = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            '5\r\n{"see\r\n'
+            '7\r\nd": 99}\r\n'
+            "0\r\n"
+            "\r\n"
+        ).encode("ascii")
+        st_chunked, body_chunked = _raw_http_request(host, port, chunked_valid)
+        assert st_chunked == 200
+        assert body_chunked["lab_id"] == "RC-LAB-001"
+        assert body_chunked["seed"] == 99
+
+        # 4. Chunked com extensão e trailer válido -> 200
+        chunked_trailer = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: CHUNKED\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            'c;ext=1\r\n{"seed": 17}\r\n'
+            "0\r\n"
+            "X-Checksum: ok\r\n"
+            "\r\n"
+        ).encode("ascii")
+        st_trailer, body_trailer = _raw_http_request(host, port, chunked_trailer)
+        assert st_trailer == 200
+        assert body_trailer["seed"] == 17
+
+        # 5. Soma dos chunks acima de max_body_bytes (40 + 40 = 80 > 64) -> 413 PAYLOAD_TOO_LARGE
+        chunked_oversized = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            f"28\r\n{'a' * 40}\r\n"
+            f"28\r\n{'b' * 40}\r\n"
+            "0\r\n"
+            "\r\n"
+        ).encode("ascii")
+        st_413, body_413 = _raw_http_request(host, port, chunked_oversized)
+        assert st_413 == 413
+        assert body_413["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert body_413["error"]["details"] == {
+            "content_length": 80,
+            "max_body_bytes": 64,
+        }
+
+        # 6. CL+TE (HTTP Request Smuggling) -> 400 INVALID_PAYLOAD
+        cl_te_req = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Length: 12\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "0\r\n\r\n"
+        ).encode("ascii")
+        st_cl_te, body_cl_te = _raw_http_request(host, port, cl_te_req)
+        assert st_cl_te == 400
+        assert body_cl_te["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 7. Múltiplos Content-Length (idênticos e divergentes) -> 400 INVALID_PAYLOAD
+        for second_cl in ("12", "13"):
+            dup_cl_req = (
+                f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Length: 12\r\n"
+                f"Content-Length: {second_cl}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                '{"seed": 99}'
+            ).encode("ascii")
+            st_dup, body_dup = _raw_http_request(host, port, dup_cl_req)
+            assert st_dup == 400
+            assert body_dup["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 8. Content-Length não estrito (+11, 1_1, ١١) -> 400 INVALID_PAYLOAD
+        for bad_cl in ("+11", "1_1", "\u0661\u0661"):
+            bad_cl_req = (
+                f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Length: {bad_cl}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                '{"seed":99}'
+            ).encode()
+            st_bad_cl, body_bad_cl = _raw_http_request(host, port, bad_cl_req)
+            assert st_bad_cl == 400
+            assert body_bad_cl["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 9. Corpo truncado em relação ao Content-Length -> 400 INVALID_PAYLOAD
+        truncated_cl_req = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Content-Length: 20\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            '{"seed": 99}'
+        ).encode("ascii")
+        st_trunc, body_trunc = _raw_http_request(
+            host,
+            port,
+            truncated_cl_req,
+            shutdown_write=True,
+        )
+        assert st_trunc == 400
+        assert body_trunc["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 10. Enquadramento chunked malformado ou truncado -> 400 INVALID_PAYLOAD
+        malformed_chunked_cases = (
+            (b"ZZ\r\nhello\r\n0\r\n\r\n", False),
+            (b"+5\r\nhello\r\n0\r\n\r\n", False),
+            (b"5\r\nhelloXX0\r\n\r\n", False),
+            (b'5\r\n{"see\r\n', True),
+        )
+        for bad_chunk_body, close_wr in malformed_chunked_cases:
+            bad_chunk_req = (
+                f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii") + bad_chunk_body
+            st_bad_chunk, body_bad_chunk = _raw_http_request(
+                host,
+                port,
+                bad_chunk_req,
+                shutdown_write=close_wr,
+            )
+            assert st_bad_chunk == 400
+            assert body_bad_chunk["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 11. Transfer-Encoding duplicado ou não suportado -> 400 INVALID_PAYLOAD
+        for bad_te in ("chunked, chunked", "gzip, chunked", "gzip"):
+            bad_te_req = (
+                f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Transfer-Encoding: {bad_te}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                "0\r\n\r\n"
+            ).encode("ascii")
+            st_bad_te, body_bad_te = _raw_http_request(host, port, bad_te_req)
+            assert st_bad_te == 400
+            assert body_bad_te["error"]["code"] == "INVALID_PAYLOAD"
+
+
 def _extract_service_handle_routes() -> set[tuple[str, str]]:
     """Extrai o conjunto canônico de (method, path) declarado em RealityCompilerService.handle()."""
     service_cli_path = Path(__file__).resolve().parents[1] / "service_cli.py"
@@ -2076,7 +2268,7 @@ def test_http_rejects_smuggling_non_rfc_content_length_and_truncated_body(
             assert st_dup == 400, f"Dup CL 11+{second_cl} deve retornar 400"
             assert body_dup["error"]["code"] == "INVALID_PAYLOAD"
 
-        # 3a. Transfer-Encoding: chunked isolado no servidor stdlib -> 501 NOT_IMPLEMENTED
+        # 3a. Transfer-Encoding: chunked isolado no servidor stdlib -> decodificado via RFC 9112 (200 OK)
         chunked_only_req = (
             f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
@@ -2090,8 +2282,9 @@ def test_http_rejects_smuggling_non_rfc_content_length_and_truncated_body(
             "\r\n"
         ).encode("ascii")
         st_te, body_te = _raw_http_request(host, port, chunked_only_req)
-        assert st_te == 501
-        assert body_te["error"]["code"] == "NOT_IMPLEMENTED"
+        assert st_te == 200
+        assert body_te["lab_id"] == "RC-LAB-001"
+        assert body_te["seed"] == 42
 
         # 3b. CL+TE (Transfer-Encoding: chunked + Content-Length) no servidor stdlib -> 400 INVALID_PAYLOAD
         cl_te_req = (
@@ -2264,15 +2457,25 @@ def test_http_rejects_smuggling_non_rfc_content_length_and_truncated_body(
     assert resp_ok.status_code == 200
     assert resp_ok.content["lab_id"] == "RC-LAB-001"
 
-    # 7. CLI serve --max-body-bytes: aceita inteiro positivo e rejeita 0 / negativo com exit code 2
+    # 7. CLI serve --max-body-bytes: aceita inteiro positivo e rejeita 0 / negativo / não inteiro com exit code 2
     parsed_args = build_arg_parser().parse_args(["serve", "--max-body-bytes", "1024"])
     assert parsed_args.command == "serve"
     assert parsed_args.max_body_bytes == 1024
 
+    with pytest.raises(SystemExit) as exc_non_int:
+        build_arg_parser().parse_args(["serve", "--max-body-bytes", "abc"])
+    assert exc_non_int.value.code == 2
+
     for invalid_flag_val in ("0", "-1"):
-        with pytest.raises(SystemExit) as exc_exit:
-            build_arg_parser().parse_args(["serve", "--max-body-bytes", invalid_flag_val])
-        assert exc_exit.value.code == 2
+        err_stream = io.StringIO()
+        exit_code = main(
+            ["serve", "--max-body-bytes", invalid_flag_val],
+            service=service,
+            stdout=io.StringIO(),
+            stderr=err_stream,
+        )
+        assert exit_code == EXIT_EPISTEMIC_OR_GATE_REJECTED
+        assert json.loads(err_stream.getvalue())["error"]["code"] == "INVALID_PAYLOAD"
 
     env = dict(os.environ)
     env["PYTHONPATH"] = _PYTHON_ROOT + (

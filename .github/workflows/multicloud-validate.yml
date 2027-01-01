@@ -42,6 +42,7 @@ on:
       - 'packaging/core/deploy/cloud/**'
       - 'packaging/core/deploy/cloud/migrations/**'
       - 'storage/sql/crates/arkhe-sql/**'
+      - 'storage/sql/crates/arkhe-sql-pool/**'
       - 'storage/sql/migrations/**'
       - 'verification/crates/arkhe-spdx-eval/**'
       - 'verification/crates/arkhe-verify-core/**'
@@ -50,6 +51,7 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/dependabot.yml'
       - '.github/workflows/multicloud-validate.yml'
+      - 'storage/sql/crates/arkhe-sql-pool/**'
   workflow_dispatch:
     inputs:
       # BEGIN GENERATED:release-policy-inputs
