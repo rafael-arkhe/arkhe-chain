@@ -5,7 +5,16 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { verifyRekorAnchor } from './rekor.mjs';
+import {
+  verifyRekorAnchor,
+  ANCHOR_HYBRID_PROFILE,
+  PQC_ATTESTATION_SCHEMA,
+  PQC_ATTESTATION_CONTEXT,
+  ML_DSA_65_PK_BYTES,
+  ML_DSA_65_SIG_BYTES,
+  pqcCommitmentBytes,
+} from './rekor.mjs';
+import { sha256 } from './witness.mjs';
 import { verifyWitnessQuorum } from './witness.mjs';
 import { verifyAnchoredPassport } from './verify.mjs';
 import { fixture } from './fixture.mjs';
@@ -85,3 +94,71 @@ test('offline CLI reproduces the composed outcome from bounded input files', () 
     assert.equal(JSON.parse(result.stdout).anchor_authenticity, 'LOG_INCLUSION_AND_WITNESS_QUORUM_VERIFIED');
   } finally { rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('KYA Rekor PQC strict and post-cutoff reject isolated P-256 and approve ML-DSA-65 hybrid sidecar', () => {
+  const f = fresh();
+  const baseReport = verifyRekorAnchor(f.anchor, f.rootBytes, f.policy);
+  assert.equal(baseReport.pqc_hybrid_verified, false);
+
+  // 1. pqc_strict rejeita P-256 isolado fail-closed.
+  assert.throws(
+    () => verifyRekorAnchor(f.anchor, f.rootBytes, { ...f.policy, pqcMode: 'pqc_strict' }),
+    /PQC_HYBRID_ATTESTATION_REQUIRED/,
+  );
+
+  // 2. Pós-corte temporal rejeita P-256 isolado fail-closed.
+  assert.throws(
+    () => verifyRekorAnchor(f.anchor, f.rootBytes, { ...f.policy, pqcCutoffUnix: baseReport.integrated_time }),
+    /PQC_HYBRID_ATTESTATION_REQUIRED/,
+  );
+
+  // 3. Envelope híbrido ML-DSA-65 vinculado ao commitment KYA + entrada Rekor aprova.
+  const pkBytes = Buffer.alloc(ML_DSA_65_PK_BYTES, 0x51);
+  const sigBytes = Buffer.alloc(ML_DSA_65_SIG_BYTES, 0x77);
+  const logIndex = entry(f).logIndex;
+  const expectedPayload = pqcCommitmentBytes(baseReport.commitment_sha256, baseReport.log_id, logIndex);
+  const hybridAnchor = {
+    ...f.anchor,
+    profile: ANCHOR_HYBRID_PROFILE,
+    pqc_attestation: {
+      schema: PQC_ATTESTATION_SCHEMA,
+      algorithm: 'ML-DSA-65',
+      context: PQC_ATTESTATION_CONTEXT,
+      commitment_sha256: baseReport.commitment_sha256,
+      rekor_log_id: baseReport.log_id,
+      rekor_log_index: logIndex,
+      public_key_b64: pkBytes.toString('base64'),
+      signature_b64: sigBytes.toString('base64'),
+    },
+  };
+  const hybridPolicy = {
+    ...f.policy,
+    pqcMode: 'pqc_strict',
+    pqcCutoffUnix: baseReport.integrated_time,
+    pqcSignerPubKeySha256: sha256(pkBytes),
+  };
+
+  assert.throws(
+    () => verifyRekorAnchor(hybridAnchor, f.rootBytes, hybridPolicy),
+    /PQC_VERIFIER_UNAVAILABLE/,
+  );
+
+  const verifyMlDsa65 = (pk, msg, sig, ctx) =>
+    pk.equals(pkBytes)
+    && msg.equals(expectedPayload)
+    && sig.equals(sigBytes)
+    && ctx.toString('utf8') === PQC_ATTESTATION_CONTEXT;
+
+  const hybridReport = verifyRekorAnchor(hybridAnchor, f.rootBytes, hybridPolicy, { verifyMlDsa65 });
+  assert.equal(hybridReport.pqc_hybrid_verified, true);
+  assert.equal(hybridReport.profile, ANCHOR_HYBRID_PROFILE);
+
+  // 4. Sidecar com assinatura ML-DSA-65 adulterada falha fechado.
+  const tamperedAnchor = structuredClone(hybridAnchor);
+  tamperedAnchor.pqc_attestation.signature_b64 = Buffer.alloc(ML_DSA_65_SIG_BYTES, 0x02).toString('base64');
+  assert.throws(
+    () => verifyRekorAnchor(tamperedAnchor, f.rootBytes, hybridPolicy, { verifyMlDsa65 }),
+    /PQC_SIGNATURE_INVALID/,
+  );
+});
+

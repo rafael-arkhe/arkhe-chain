@@ -46,12 +46,55 @@ export function checkpointBytes(graph) {
     graph.stream_id, Buffer.from(graph.root).toString('hex'), graph.leaf_count, graph.profile_digest]));
 }
 
+function fieldsAllowOptional(value, required, optional = []) {
+  check(value && typeof value === 'object' && !Array.isArray(value), 'unsupported or missing fields');
+  const allowed = new Set([...required, ...optional]);
+  const keys = Object.keys(value);
+  check(required.every(k => Object.hasOwn(value, k)) && keys.every(k => allowed.has(k)), 'unsupported or missing fields');
+}
+
+function verifyPqcSidecar(attestation, commitmentSha256, logIdHex, logIndex, policy, options) {
+  fields(attestation, [
+    'schema', 'algorithm', 'context', 'commitment_sha256',
+    'rekor_log_id', 'rekor_log_index', 'public_key_b64', 'signature_b64',
+  ]);
+  check(attestation.schema === PQC_ATTESTATION_SCHEMA, 'unsupported PQC attestation schema');
+  check(attestation.algorithm === 'ML-DSA-65', 'only ML-DSA-65 PQC attestation supported');
+  check(attestation.context === PQC_ATTESTATION_CONTEXT, 'invalid PQC attestation context');
+  check(attestation.commitment_sha256 === commitmentSha256, 'PQC attestation commitment mismatch');
+  check(attestation.rekor_log_id === logIdHex, 'PQC attestation Rekor log ID mismatch');
+  check(String(attestation.rekor_log_index) === String(logIndex), 'PQC attestation Rekor log index mismatch');
+  check(typeof policy.pqcSignerPubKeySha256 === 'string' && /^[0-9a-f]{64}$/.test(policy.pqcSignerPubKeySha256),
+    'invalid external PQC signer pin');
+  const pkBytes = Buffer.from(attestation.public_key_b64, 'base64');
+  const sigBytes = Buffer.from(attestation.signature_b64, 'base64');
+  check(pkBytes.length === ML_DSA_65_PK_BYTES, 'invalid ML-DSA-65 public key length');
+  check(sigBytes.length === ML_DSA_65_SIG_BYTES, 'invalid ML-DSA-65 signature length');
+  check(sha256(pkBytes) === policy.pqcSignerPubKeySha256, 'PQC signer public key differs from external policy');
+  const verifier = options?.verifyMlDsa65;
+  check(typeof verifier === 'function', 'ML-DSA-65 verifier required for hybrid PQC attestation');
+  const payload = pqcCommitmentBytes(commitmentSha256, logIdHex, logIndex);
+  check(verifier(pkBytes, payload, sigBytes, Buffer.from(PQC_ATTESTATION_CONTEXT)) === true,
+    'ML-DSA-65 hybrid signature invalid');
+}
+
 /** Pure Sigstore check; root and policy arrive separately from the untrusted bundle. */
-export function verifyMemoAnchor(anchor, rootBytes, policy) {
-  fields(anchor, ['profile', 'durable_export', 'signer_public_key', 'sigstore_bundle']);
-  check(anchor.profile === PROFILE, 'unsupported memo anchor profile');
-  fields(policy, ['profile', 'trustedRootSha256', 'checkpointSha256', 'signerSpkiSha256', 'earliestSigningTime', 'latestSigningTime']);
-  check(policy.profile === PROFILE, 'unsupported policy profile');
+export function verifyMemoAnchor(anchor, rootBytes, policy, options = {}) {
+  fieldsAllowOptional(anchor, ['profile', 'durable_export', 'signer_public_key', 'sigstore_bundle'], ['pqc_attestation']);
+  check(anchor.profile === PROFILE || anchor.profile === HYBRID_PROFILE, 'unsupported memo anchor profile');
+  fieldsAllowOptional(
+    policy,
+    ['profile', 'trustedRootSha256', 'checkpointSha256', 'signerSpkiSha256', 'earliestSigningTime', 'latestSigningTime'],
+    ['pqcMode', 'pqcCutoffUnix', 'pqcSignerPubKeySha256'],
+  );
+  check(policy.profile === PROFILE || policy.profile === HYBRID_PROFILE, 'unsupported policy profile');
+  if (policy.pqcMode !== undefined) {
+    check(['legacy_allowed', 'hybrid_required', 'pqc_strict'].includes(policy.pqcMode), 'unsupported pqcMode');
+  }
+  if (policy.pqcCutoffUnix !== undefined) {
+    check(Number.isSafeInteger(policy.pqcCutoffUnix) && policy.pqcCutoffUnix >= 0 && policy.pqcCutoffUnix <= 8640000000000,
+      'invalid pqcCutoffUnix');
+  }
   for (const k of ['trustedRootSha256', 'checkpointSha256', 'signerSpkiSha256']) check(/^[0-9a-f]{64}$/.test(policy[k]), 'invalid external pin');
   check(Number.isSafeInteger(policy.earliestSigningTime) && Number.isSafeInteger(policy.latestSigningTime)
     && policy.earliestSigningTime >= 0 && policy.latestSigningTime >= policy.earliestSigningTime
@@ -61,7 +104,9 @@ export function verifyMemoAnchor(anchor, rootBytes, policy) {
   check(sha256(artifact) === policy.checkpointSha256, 'checkpoint commitment differs from external policy');
   check(typeof anchor.signer_public_key === 'string' && anchor.signer_public_key.length <= 4096, 'invalid signer public key');
   const key = createPublicKey(anchor.signer_public_key);
-  check(key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails.namedCurve === 'prime256v1', 'only P-256 signer supported');
+  const classicalSupported = (key.asymmetricKeyType === 'ec' && SUPPORTED_CLASSICAL_CURVES.has(key.asymmetricKeyDetails.namedCurve))
+    || key.asymmetricKeyType === 'ed25519';
+  check(classicalSupported, 'unsupported classical signer algorithm');
   const der = key.export({ type: 'spki', format: 'der' });
   check(sha256(der) === policy.signerSpkiSha256, 'signer public key differs from external policy');
   const json = anchor.sigstore_bundle;
@@ -95,8 +140,22 @@ export function verifyMemoAnchor(anchor, rootBytes, policy) {
   new Verifier(toTrustMaterial({ ...root, tlogs: authorities }, {
     [policy.signerSpkiSha256]: { rawBytes: der },
   }), { tlogThreshold: 1, timestampThreshold: 1 }).verify(toSignedEntity(bundle, artifact));
-  return { valid: true, profile: PROFILE, checkpoint_sha256: sha256(artifact),
-    log_id: entry.logId.keyId.toString('hex'), log_index: entry.logIndex,
+
+  const logIdHex = entry.logId.keyId.toString('hex');
+  const pqcRequired = policy.pqcMode === 'pqc_strict'
+    || policy.pqcMode === 'hybrid_required'
+    || anchor.profile === HYBRID_PROFILE
+    || policy.profile === HYBRID_PROFILE
+    || (policy.pqcCutoffUnix !== undefined && time >= policy.pqcCutoffUnix);
+  const hasPqc = anchor.pqc_attestation !== undefined;
+  if (hasPqc) {
+    verifyPqcSidecar(anchor.pqc_attestation, sha256(artifact), logIdHex, entry.logIndex, policy, options);
+  } else if (pqcRequired) {
+    throw new Error('PQC hybrid ML-DSA-65 attestation required; isolated classical P-256 is disallowed');
+  }
+
+  return { valid: true, profile: anchor.profile, pqc_hybrid_verified: hasPqc, checkpoint_sha256: sha256(artifact),
+    log_id: logIdHex, log_index: entry.logIndex,
     proof_log_index: p.logIndex, tree_size: p.treeSize, integrated_time: time };
 }
 

@@ -129,6 +129,67 @@ fn parse_x5chain_value(val: &CborValue) -> Result<Vec<Vec<u8>>, VerifyError> {
     Ok(certs)
 }
 
+fn parse_pqc_cosignature_value(val: &CborValue) -> Result<PqcCoSignature, VerifyError> {
+    let arr = match val {
+        CborValue::Array(arr) if arr.len() == 4 => arr,
+        _ => {
+            return Err(VerifyError::InvalidInput(
+                "COSE PQC co-signature (-65537) must be a 4-element CBOR array [alg, pk, sig, context]"
+                    .into(),
+            ));
+        }
+    };
+    let alg = arr[0].as_i64().ok_or_else(|| {
+        VerifyError::InvalidInput("COSE PQC co-signature alg must be an integer".into())
+    })?;
+    if alg != COSE_ALG_ML_DSA_65 {
+        return Err(VerifyError::InvalidInput(format!(
+            "unsupported COSE PQC co-signature algorithm {alg} (expected ML-DSA-65 / -49)"
+        )));
+    }
+    let public_key = arr[1]
+        .as_bytes()
+        .ok_or_else(|| {
+            VerifyError::InvalidInput("COSE PQC co-signature public_key must be bytes".into())
+        })?
+        .to_vec();
+    if public_key.len() != arkhe_pqc_core::ML_DSA_65_PK_LEN {
+        return Err(VerifyError::InvalidInput(format!(
+            "COSE PQC co-signature ML-DSA-65 public key must be {} bytes",
+            arkhe_pqc_core::ML_DSA_65_PK_LEN
+        )));
+    }
+    let signature = arr[2]
+        .as_bytes()
+        .ok_or_else(|| {
+            VerifyError::InvalidInput("COSE PQC co-signature signature must be bytes".into())
+        })?
+        .to_vec();
+    if signature.len() != arkhe_pqc_core::ML_DSA_65_SIG_LEN {
+        return Err(VerifyError::InvalidInput(format!(
+            "COSE PQC co-signature ML-DSA-65 signature must be {} bytes",
+            arkhe_pqc_core::ML_DSA_65_SIG_LEN
+        )));
+    }
+    let context = arr[3]
+        .as_bytes()
+        .ok_or_else(|| {
+            VerifyError::InvalidInput("COSE PQC co-signature context must be bytes".into())
+        })?
+        .to_vec();
+    if context.is_empty() || context.len() > 255 {
+        return Err(VerifyError::InvalidInput(
+            "COSE PQC co-signature FIPS 204 context must be 1..=255 bytes".into(),
+        ));
+    }
+    Ok(PqcCoSignature {
+        alg,
+        public_key,
+        signature,
+        context,
+    })
+}
+
 pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, VerifyError> {
     parse_cose_sign1_inner(cose_bytes, false)
 }
@@ -261,13 +322,24 @@ fn parse_cose_sign1_inner(
     };
     let x5chain_der = parse_x5chain_value(x5chain_val)?;
 
+    // Parse optional hybrid PQC ML-DSA-65 co-signature envelope from unprotected header.
+    if find_header(protected_map, COSE_HEADER_PQC_COSIG).is_some() {
+        return Err(VerifyError::InvalidInput(
+            "COSE_Sign1 PQC co-signature header (-65537) must reside in unprotected header".into(),
+        ));
+    }
+    let pqc_cosignature = match find_header(unprotected, COSE_HEADER_PQC_COSIG) {
+        Some(val) => Some(parse_pqc_cosignature_value(val)?),
+        None => None,
+    };
+
     Ok(ParsedCoseSign1 {
         protected_raw,
         alg,
         x5chain_der,
         payload,
         signature,
-        pqc_cosignature: None,
+        pqc_cosignature,
     })
 }
 
@@ -406,6 +478,28 @@ pub fn verify_cose_and_x509(
     canonical_claim: &[u8],
     anchors: &[AnchorCert],
     evaluation_time_unix: u64,
+) -> Result<CoseX509Outcome, VerifyError> {
+    verify_cose_and_x509_with_policy(
+        cose,
+        canonical_claim,
+        anchors,
+        evaluation_time_unix,
+        CosePqcPolicy::LegacyAllowed,
+    )
+}
+
+/// Verifica `COSE_Sign1` + cadeia X.509 com política explícita de transição PQC (`CosePqcPolicy`).
+///
+/// Sob `CosePqcPolicy::PqcStrict` (ou pós-corte `2028-01-01` em `HybridPreferred`), assinaturas
+/// clássicas isoladas são rejeitadas em modo fail-closed (`SIGNATURE_PQC_REQUIRED`). Quando uma
+/// co-assinatura híbrida `ML-DSA-65` está presente, ela é verificada via `arkhe_pqc_core` sobre
+/// a mesma `Sig_structure` RFC 9052 com contexto FIPS 204 canônico.
+pub fn verify_cose_and_x509_with_policy(
+    cose: &ParsedCoseSign1,
+    canonical_claim: &[u8],
+    anchors: &[AnchorCert],
+    evaluation_time_unix: u64,
+    policy: CosePqcPolicy,
 ) -> Result<CoseX509Outcome, VerifyError> {
     let Some(alg_label) = alg_name(cose.alg) else {
         return Ok(CoseX509Outcome {
@@ -713,6 +807,101 @@ pub fn verify_cose_and_x509(
         });
     }
 
+    // 5. Enforce PQC transition policy and verify ML-DSA-65 hybrid co-signature via arkhe-pqc-core
+    let pqc_required = match policy {
+        CosePqcPolicy::PqcStrict => true,
+        CosePqcPolicy::HybridPreferred => evaluation_time_unix >= DEFAULT_C2PA_PQC_CUTOFF_UNIX,
+        CosePqcPolicy::LegacyAllowed => false,
+    };
+
+    if let Some(pqc) = &cose.pqc_cosignature {
+        if pqc.alg != COSE_ALG_ML_DSA_65 {
+            return Ok(CoseX509Outcome {
+                status: "SIGNATURE_UNSUPPORTED".into(),
+                signature_verified: false,
+                trust_root_status: "ACTIVE".into(),
+                c2pa_standard_validation: "UNSUPPORTED".into(),
+                provenance_verification: "FAILED".into(),
+                signer_subject: Some(leaf_subject),
+                signer_issuer: Some(leaf_issuer),
+                findings: vec![format!(
+                    "unsupported PQC co-signature algorithm {} (expected ML-DSA-65 / -49)",
+                    pqc.alg
+                )],
+            });
+        }
+        if pqc.context.as_slice() != C2PA_PQC_FIPS204_CONTEXT {
+            return Ok(CoseX509Outcome {
+                status: "SIGNATURE_INVALID".into(),
+                signature_verified: false,
+                trust_root_status: "ACTIVE".into(),
+                c2pa_standard_validation: "FAILED".into(),
+                provenance_verification: "FAILED".into(),
+                signer_subject: Some(leaf_subject),
+                signer_issuer: Some(leaf_issuer),
+                findings: vec!["COSE_Sign1 hybrid ML-DSA-65 co-signature context mismatch".into()],
+            });
+        }
+        if arkhe_pqc_core::verify_ml_dsa_65(
+            &pqc.public_key,
+            &sig_structure,
+            &pqc.signature,
+            &pqc.context,
+        )
+        .is_err()
+        {
+            return Ok(CoseX509Outcome {
+                status: "SIGNATURE_INVALID".into(),
+                signature_verified: false,
+                trust_root_status: "ACTIVE".into(),
+                c2pa_standard_validation: "FAILED".into(),
+                provenance_verification: "FAILED".into(),
+                signer_subject: Some(leaf_subject),
+                signer_issuer: Some(leaf_issuer),
+                findings: vec![
+                    "COSE_Sign1 hybrid ML-DSA-65 co-signature verification failed".into(),
+                ],
+            });
+        }
+
+        return Ok(CoseX509Outcome {
+            status: "SIGNATURE_VALID".into(),
+            signature_verified: true,
+            trust_root_status: "ACTIVE".into(),
+            c2pa_standard_validation: "COSE_SIGN1_X509_PQC_HYBRID_VERIFIED".into(),
+            provenance_verification: "OFFLINE_X509_PQC_HYBRID_VERIFIED".into(),
+            signer_subject: Some(leaf_subject),
+            signer_issuer: Some(leaf_issuer),
+            findings: vec![
+                format!(
+                    "COSE_Sign1 ({alg_label} + ML-DSA-65 hybrid) verified over RFC 9052 Sig_structure"
+                ),
+                format!(
+                    "X.509 certificate chain ({} cert(s)) verified offline against active trust anchor {} ({})",
+                    chain.len(),
+                    anchor.anchor_id,
+                    anchor.issuer_label
+                ),
+                "offline verification grants no execution authority; revocation freshness remains a host obligation".into(),
+            ],
+        });
+    }
+
+    if pqc_required {
+        return Ok(CoseX509Outcome {
+            status: "SIGNATURE_PQC_REQUIRED".into(),
+            signature_verified: false,
+            trust_root_status: "ACTIVE".into(),
+            c2pa_standard_validation: "FAILED".into(),
+            provenance_verification: "FAILED".into(),
+            signer_subject: Some(leaf_subject),
+            signer_issuer: Some(leaf_issuer),
+            findings: vec![format!(
+                "isolated classical COSE_Sign1 ({alg_label}) is disallowed under PQC policy; ML-DSA-65 hybrid co-signature is required"
+            )],
+        });
+    }
+
     Ok(CoseX509Outcome {
         status: "SIGNATURE_VALID".into(),
         signature_verified: true,
@@ -734,6 +923,35 @@ pub fn verify_cose_and_x509(
             "offline verification grants no execution authority; revocation freshness remains a host obligation".into(),
         ],
     })
+}
+
+/// Constrói um envelope híbrido `COSE_Sign1` com assinatura clássica e co-assinatura `ML-DSA-65`
+/// no cabeçalho não protegido (`COSE_HEADER_PQC_COSIG = -65537`).
+pub fn encode_cose_sign1_hybrid(
+    alg: i64,
+    x5chain_der: &[Vec<u8>],
+    signature: &[u8],
+    pqc_cosig: &PqcCoSignature,
+) -> Vec<u8> {
+    let protected_raw = encode_cose_protected_header(alg, x5chain_der);
+    let unprotected = CborValue::Map(vec![(
+        CborValue::Negative(COSE_HEADER_PQC_COSIG),
+        CborValue::Array(vec![
+            CborValue::Negative(pqc_cosig.alg),
+            CborValue::Bytes(pqc_cosig.public_key.clone()),
+            CborValue::Bytes(pqc_cosig.signature.clone()),
+            CborValue::Bytes(pqc_cosig.context.clone()),
+        ]),
+    )]);
+    encode_cbor(&CborValue::Tag(
+        COSE_TAG_SIGN1,
+        Box::new(CborValue::Array(vec![
+            CborValue::Bytes(protected_raw),
+            unprotected,
+            CborValue::Null,
+            CborValue::Bytes(signature.to_vec()),
+        ])),
+    ))
 }
 
 /// Deterministic helper to build a tagged RFC 9052 COSE_Sign1 structure with detached payload

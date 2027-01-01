@@ -100,6 +100,43 @@ pub const fn supported_scheme_core() -> B256 {
     SCHEME_ED25519
 }
 
+/// Classifica explicitamente este verificador Ed25519 como legado clássico sujeito ao corte PQC.
+pub const fn is_classical_legacy_verifier_core() -> bool {
+    true
+}
+
+/// Retorna o timestamp Unix de corte PQC padrão (`2028-01-01T00:00:00Z`).
+pub const fn pqc_cutoff_timestamp_core() -> u64 {
+    DEFAULT_PQC_CUTOFF_TIMESTAMP
+}
+
+/// Classifica o estado de transição PQC do verificador Ed25519 no timestamp informado.
+pub const fn pqc_transition_status_core(evaluation_timestamp: u64) -> PqcTransitionStatus {
+    if evaluation_timestamp >= DEFAULT_PQC_CUTOFF_TIMESTAMP {
+        PqcTransitionStatus::DisallowedPostCutoff
+    } else {
+        PqcTransitionStatus::LegacyDeprecated
+    }
+}
+
+/// Verificação Ed25519 com política de corte PQC fail-closed (rejeita clássico isolado pós-corte ou sob `pqc_strict`).
+pub fn verify_ed25519_with_policy_core(
+    message_hash: B256,
+    signature: &[u8],
+    pubkey: &[u8],
+    signature_scheme: B256,
+    evaluation_timestamp: u64,
+    pqc_strict: bool,
+) -> (bool, B256) {
+    if signature_scheme != SCHEME_ED25519 {
+        return (false, REASON_UNSUPPORTED_SIGNATURE_SCHEME);
+    }
+    if pqc_strict || evaluation_timestamp >= DEFAULT_PQC_CUTOFF_TIMESTAMP {
+        return (false, REASON_CLASSICAL_ALGORITHM_DISALLOWED);
+    }
+    verify_ed25519_core(message_hash, signature, pubkey, signature_scheme)
+}
+
 /// Contrato Arbitrum Stylus que implementa `IEd25519Verifier` (`ISignatureVerifier`) para Ed25519.
 #[storage]
 #[entrypoint]
@@ -149,6 +186,41 @@ impl Ed25519Verifier {
     /// Retorna a tag de esquema suportada (`keccak256("ED25519")`), idêntica a `ReasonCodes.SCHEME_ED25519`.
     pub fn supported_scheme(&self) -> B256 {
         supported_scheme_core()
+    }
+
+    /// Indica explicitamente que Ed25519 é um verificador clássico legado sujeito ao corte PQC.
+    pub fn is_classical_legacy_verifier(&self) -> bool {
+        is_classical_legacy_verifier_core()
+    }
+
+    /// Retorna o timestamp Unix de corte PQC (`2028-01-01T00:00:00Z`).
+    pub fn pqc_cutoff_timestamp(&self) -> u64 {
+        pqc_cutoff_timestamp_core()
+    }
+
+    /// Retorna o estado de transição PQC (`1` = legado/depreciado, `2` = proibido pós-corte).
+    pub fn pqc_transition_status(&self, evaluation_timestamp: u64) -> u8 {
+        pqc_transition_status_core(evaluation_timestamp) as u8
+    }
+
+    /// Verifica Ed25519 aplicando corte temporal PQC e modo estrito em modo fail-closed.
+    pub fn verify_with_pqc_policy(
+        &self,
+        message_hash: B256,
+        signature: Bytes,
+        pubkey: Bytes,
+        signature_scheme: B256,
+        evaluation_timestamp: u64,
+        pqc_strict: bool,
+    ) -> (bool, B256) {
+        verify_ed25519_with_policy_core(
+            message_hash,
+            signature.as_ref(),
+            pubkey.as_ref(),
+            signature_scheme,
+            evaluation_timestamp,
+            pqc_strict,
+        )
     }
 }
 
@@ -258,5 +330,64 @@ mod tests {
     fn supported_scheme_matches_reason_codes_scheme_ed25519() {
         assert_eq!(supported_scheme_core(), SCHEME_ED25519);
         assert_eq!(supported_scheme_core(), keccak256(b"ED25519"));
+    }
+
+    #[test]
+    fn pqc_transition_classifies_ed25519_as_legacy_and_blocks_post_cutoff_fail_closed() {
+        assert!(is_classical_legacy_verifier_core());
+        assert_eq!(pqc_cutoff_timestamp_core(), DEFAULT_PQC_CUTOFF_TIMESTAMP);
+        assert_eq!(
+            REASON_CLASSICAL_ALGORITHM_DISALLOWED,
+            keccak256(b"REJECTED_CLASSICAL_ALGORITHM_DISALLOWED")
+        );
+        assert_eq!(
+            pqc_transition_status_core(DEFAULT_PQC_CUTOFF_TIMESTAMP - 1),
+            PqcTransitionStatus::LegacyDeprecated
+        );
+        assert_eq!(
+            pqc_transition_status_core(DEFAULT_PQC_CUTOFF_TIMESTAMP),
+            PqcTransitionStatus::DisallowedPostCutoff
+        );
+
+        let sk = test_signing_key(0x88);
+        let pk = sk.verifying_key().to_bytes();
+        let digest = B256::from([0xCD; 32]);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        // Pré-corte em modo legado: aprova assinatura Ed25519 válida.
+        let (ok_pre, reason_pre) = verify_ed25519_with_policy_core(
+            digest,
+            &sig,
+            &pk,
+            SCHEME_ED25519,
+            DEFAULT_PQC_CUTOFF_TIMESTAMP - 1,
+            false,
+        );
+        assert!(ok_pre);
+        assert_eq!(reason_pre, REASON_APPROVED);
+
+        // Pós-corte (2028-01-01): rejeita fail-closed mesmo com assinatura Ed25519 criptograficamente válida.
+        let (ok_post, reason_post) = verify_ed25519_with_policy_core(
+            digest,
+            &sig,
+            &pk,
+            SCHEME_ED25519,
+            DEFAULT_PQC_CUTOFF_TIMESTAMP,
+            false,
+        );
+        assert!(!ok_post);
+        assert_eq!(reason_post, REASON_CLASSICAL_ALGORITHM_DISALLOWED);
+
+        // Modo pqc_strict: rejeita fail-closed mesmo antes do corte.
+        let (ok_strict, reason_strict) = verify_ed25519_with_policy_core(
+            digest,
+            &sig,
+            &pk,
+            SCHEME_ED25519,
+            DEFAULT_PQC_CUTOFF_TIMESTAMP - 100,
+            true,
+        );
+        assert!(!ok_strict);
+        assert_eq!(reason_strict, REASON_CLASSICAL_ALGORITHM_DISALLOWED);
     }
 }
