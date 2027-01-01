@@ -1,6 +1,6 @@
 """Contratos de domínio `emw_kaband_correlated_phases` para o Reality Compiler (Frentes 5–7).
 
-Espelha o SSOT modular consolidado em ``rafael-arkhe/arkhe-os``
+Espelha o par modular SSOT consolidado em ``rafael-arkhe/arkhe-os``
 (``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5 e
 ``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7) no perfil executável
 ``RealityIR.Physical``,
@@ -180,13 +180,16 @@ FRONT_TO_CANONICAL_CONTRACT_ID: Mapping[KaBandCorrelatedFront, str] = MappingPro
 )
 
 
-def resolve_canonical_contract_id(front: KaBandCorrelatedFront) -> str:
-    """Resolve o ``contract_id`` modular canônico (SSOT em ``arkhe-os``) para a frente."""
-    if not isinstance(front, KaBandCorrelatedFront):
+def canonical_contract_id_for_front(front: KaBandCorrelatedFront) -> str:
+    """Retorna o ``contract_id`` canônico do par modular SSOT em ``arkhe-os`` para a frente."""
+    if not isinstance(front, KaBandCorrelatedFront) or front not in FRONT_TO_CANONICAL_CONTRACT_ID:
         raise OntologyValidationError(
-            f"Frente inválida para resolução de contract_id canônico: {front!r}."
+            f"Frente sem contract_id canônico registrado no SSOT modular: {front!r}."
         )
     return FRONT_TO_CANONICAL_CONTRACT_ID[front]
+
+
+resolve_canonical_contract_id = canonical_contract_id_for_front
 
 
 class KaBandCorrelatedBackend(str, Enum):
@@ -1370,7 +1373,7 @@ class KaBandCorrelatedValidator:
         node_metadata.update(
             {
                 "profile_id": artifact.profile_id,
-                "contract_id": resolve_canonical_contract_id(artifact.front),
+                "contract_id": canonical_contract_id_for_front(artifact.front),
                 "schema_version": EMW_KABAND_CORRELATED_SCHEMA_VERSION,
                 "artifact_id": artifact.artifact_id,
                 "front": artifact.front.value,
@@ -1548,7 +1551,7 @@ class KaBandCorrelatedValidator:
 
         digest_payload = {
             "profile_id": EMW_KABAND_CORRELATED_PROFILE_ID,
-            "contract_id": resolve_canonical_contract_id(numerical_artifact.front),
+            "contract_id": canonical_contract_id_for_front(numerical_artifact.front),
             "numerical_artifact_id": numerical_artifact.artifact_id,
             "experimental_artifact_id": experimental_artifact.artifact_id,
             "front": numerical_artifact.front.value,
@@ -1647,6 +1650,7 @@ __all__ = [
     "KaBandCorrelatedVvuqVerdict",
     "KaBandMtmAntennaEnvelope",
     "RhombohedralHexalayerCdwEnvelope",
+    "canonical_contract_id_for_front",
     "resolve_canonical_contract_id",
     "sha256_jcs_digest",
 ]
@@ -1657,9 +1661,8 @@ def __getattr__(name: str) -> Any:
     if name == "EMW_KABAND_CORRELATED_CONTRACT_ID":
         warnings.warn(
             "EMW_KABAND_CORRELATED_CONTRACT_ID está depreciado (o contrato monolítico "
-            "'ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1' foi removido do SSOT em arkhe-os); "
-            "utilize FRONT_TO_CANONICAL_CONTRACT_ID[front] ou "
-            "EMW_KABAND_CORRELATED_CONTRACT_IDS.",
+            "foi removido do SSOT em arkhe-os); utilize FRONT_TO_CANONICAL_CONTRACT_ID[front], "
+            "canonical_contract_id_for_front(front) ou EMW_KABAND_CORRELATED_CONTRACT_IDS.",
             DeprecationWarning,
             stacklevel=2,
         )

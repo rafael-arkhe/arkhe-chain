@@ -2113,6 +2113,7 @@ mod tests {
                 allowed_peer_uids: vec![unauthorized_uid],
                 max_concurrent_connections: 4,
                 read_timeout: Duration::from_millis(150),
+                ..HardenedUnixListenerConfig::default()
             },
         )
         .expect("vincular SidecarServer endurecido para teste de UID");
@@ -2163,6 +2164,7 @@ mod tests {
                 allowed_peer_uids: vec![my_uid],
                 max_concurrent_connections: 1,
                 read_timeout: Duration::from_millis(120),
+                ..HardenedUnixListenerConfig::default()
             },
         )
         .expect("vincular SidecarServer endurecido para teste de cliente lento");

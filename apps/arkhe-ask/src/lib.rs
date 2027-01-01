@@ -364,6 +364,16 @@ where
                 "duplicate_json_key",
                 "Payload JSON rejeitado em modo fail-closed por chave duplicada.",
             ),
+            arkhe_verify_core::StrictJsonParseError::MaxDepthExceeded { .. } => ask_problem(
+                StatusCode::BAD_REQUEST,
+                "json_max_depth_exceeded",
+                "Payload JSON rejeitado em modo fail-closed por exceder a profundidade máxima.",
+            ),
+            arkhe_verify_core::StrictJsonParseError::TrailingData(_) => ask_problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "Payload JSON rejeitado em modo fail-closed por conter tokens remanescentes.",
+            ),
             arkhe_verify_core::StrictJsonParseError::Syntax(_) => ask_problem(
                 StatusCode::BAD_REQUEST,
                 "invalid_json",

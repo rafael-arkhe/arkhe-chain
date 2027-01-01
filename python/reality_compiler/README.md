@@ -14,7 +14,7 @@ Os perfis executáveis e validadores fail-closed das Frentes 1–7 estão implem
 | --- | --- | --- | --- |
 | Frentes 1–2 | Auditor multiescala EMW (`.s2p` / CST/FEM, passividade, RL, RAB, Rozanov) e metamateriais THz PCM AIST (`emw_thz_pcm_aist`) | `emw_multiscale_auditor.py`, `emw_thz_contracts.py` | `tests/test_emw_multiscale_auditor.py`, `tests/test_emw_thz_pcm_aist_vvuq.py` |
 | Frentes 3–4 | Spintrônica e magnônica (`emw_spintronics_magnonics` — MSP/EOSP, SAF/SFM, FMR/VVUQ) | `emw_spintronics_contracts.py` | `tests/test_emw_spintronics_vvuq.py` |
-| Frentes 5–7 | Antena MTM Banda Ka (`ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`), altermagnetos C4 sem espelhos e CDW histerética criogênica (`ARKHE-EMW-CORRELATED-PHASES-v0.1`) — perfil `emw_kaband_correlated_phases` | `emw_kaband_correlated_contracts.py` | `tests/test_emw_kaband_correlated_vvuq.py` |
+| Frentes 5–7 | Antena MTM banda Ka (`ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`, Frente 5), altermagnetos C4 sem planos de espelho e CDW histerética em grafeno romboédrico hexacamada (`ARKHE-EMW-CORRELATED-PHASES-v0.1`, Frentes 6–7) — perfil `emw_kaband_correlated_phases` | `emw_kaband_correlated_contracts.py` | `tests/test_emw_kaband_correlated_vvuq.py` |
 
 Comando canônico de verificação local e em CI (fail-closed com `assert` desativado):
 
@@ -22,8 +22,9 @@ Comando canônico de verificação local e em CI (fail-closed com `assert` desat
 PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
 ```
 
-#### Mapeamento Modular de `contract_id` nas Frentes 5–7 (SSOT em `arkhe-os`)
+### Alinhamento ao Par Modular SSOT em `arkhe-os` (Frentes 5–7)
 
-- **Frente 5 (`FRONT_5_KA_BAND_MTM_ANTENNA`):** emite `ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1` via `FRONT_TO_CANONICAL_CONTRACT_ID`.
-- **Frentes 6–7 (`FRONT_6_C4_MIRRORLESS_ALTERMAGNET`, `FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW`):** emitem `ARKHE-EMW-CORRELATED-PHASES-v0.1` via `FRONT_TO_CANONICAL_CONTRACT_ID`.
-- **Período de depreciação:** o símbolo legado `EMW_KABAND_CORRELATED_CONTRACT_ID` (do contrato monolítico removido do SSOT em `arkhe-os`) emite `DeprecationWarning` ao ser importado/acessado externamente e retorna a tupla imutável `EMW_KABAND_CORRELATED_CONTRACT_IDS = ("ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1", "ARKHE-EMW-CORRELATED-PHASES-v0.1")`.
+- **Frente 5 (`FRONT_5_KA_BAND_MTM_ANTENNA`):** emite `contract_id = "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"` (`EMW_KABAND_MTM_ANTENNA_CONTRACT_ID`).
+- **Frentes 6–7 (`FRONT_6_C4_MIRRORLESS_ALTERMAGNET`, `FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW`):** emitem `contract_id = "ARKHE-EMW-CORRELATED-PHASES-v0.1"` (`EMW_CORRELATED_PHASES_CONTRACT_ID`).
+- O mapeamento explícito por frente é mantido em `FRONT_TO_CANONICAL_CONTRACT_ID` e resolvido de forma fail-closed por `canonical_contract_id_for_front(front)` (alias `resolve_canonical_contract_id(front)`) em `emw_kaband_correlated_contracts.py`.
+- **Período de depreciação:** o símbolo legado `EMW_KABAND_CORRELATED_CONTRACT_ID` (do contrato monolítico removido do SSOT em `arkhe-os`) não consta em `__all__`, emite `DeprecationWarning` ao ser importado/acessado externamente via `__getattr__` (PEP 562) e retorna a tupla imutável `EMW_KABAND_CORRELATED_CONTRACT_IDS = ("ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1", "ARKHE-EMW-CORRELATED-PHASES-v0.1")`.
