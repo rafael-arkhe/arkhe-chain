@@ -24,6 +24,7 @@ fn make_job(
         payload: json!({ "op": op_byte }),
         closed_mandate,
         authenticated_nonce,
+        agi_protocol_envelope: None,
     }
 }
 
@@ -520,6 +521,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     });
     let app = build_router(state.clone());
     let telem_attestation = SignedHostTelemetryBundle::sign(
@@ -693,4 +695,272 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         json!(hex::encode(raw_receipt))
     );
     assert_eq!(status_json["reconciliation_escalated"], json!(false));
+}
+
+#[tokio::test]
+async fn work_route_propagates_and_verifies_agi_protocol_dispatch_envelope_e2e() {
+    use arkhe_core::work::{WorkIntent, WorkIntentType};
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::{active_policy::ACTIVE_POLICY_SCHEMA, ContainmentGate};
+    use arkhe_runtime::{
+        policy::RuntimePolicyResolver,
+        server::{build_router, LiveDispatchPipeline, LiveState},
+        Runtime,
+    };
+    use arkhe_runtime_client::agi_protocol::{
+        build_scoped_dispatch_envelope, IdentityLifecycleState, StatefulAgiProtocolVerifier,
+    };
+    use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use ed25519_dalek::SigningKey;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let now_ms = (now as u64) * 1_000;
+
+    let signing_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let mut trust = TrustStore::new();
+    trust
+        .insert_signing("root-agi-env", &signing_key)
+        .expect("inserir chave de confiança");
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "pol-agi-env-e2e".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["Publish"],
+                "review_required_intents": ["Publish"],
+                "allowed_worker_modules": ["analyzer-v1"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": ["human-review-v1"],
+                "automatic_review_approved": false
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "root-agi-env",
+        now - 60,
+        now + 3600,
+        &signing_key,
+    );
+    let (resolver, policy) =
+        RuntimePolicyResolver::from_signed_bundle(bundle, trust, 1, None, now).unwrap();
+
+    let queue = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+    let store = Arc::new(
+        PgWormGraph::connect_lazy_unverified(
+            "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe_offline_agi_env",
+            "tenant-prod",
+        )
+        .expect("lazy PgWormGraph deve inicializar offline"),
+    );
+
+    let state = Arc::new(LiveState {
+        runtime: Runtime {
+            gate: ContainmentGate::new(resolver),
+        },
+        store,
+        policy,
+        token: "0123456789abcdef0123456789abcdef".into(),
+        actor: "agent-prod".into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
+        retention: RetentionPolicy::default(),
+        dispatch: Some(Arc::new(LiveDispatchPipeline::async_daemon(
+            "tenant-prod",
+            queue.clone(),
+        ))),
+        cognition_bridge: None,
+        formal_verifier: None,
+        telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
+        #[cfg(feature = "cognition-full")]
+        cognitive_surface: None,
+        #[cfg(feature = "cognition-full")]
+        calibration: None,
+        #[cfg(feature = "cognition-full")]
+        cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: Some(Arc::new(StatefulAgiProtocolVerifier::new())),
+    });
+    let app = build_router(state);
+
+    let protected_intent = WorkIntent {
+        requested_by: "agent-prod".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32([0x77; 32]),
+        parameters_digest: Digest32([0x78; 32]),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: arkhe_core::work::RequestIdentity::new(uuid::Uuid::new_v4().as_bytes()),
+        claimed_created_at: now,
+    };
+
+    let post_work = |body: Value| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/work")
+                        .header("authorization", "Bearer 0123456789abcdef0123456789abcdef")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+            (status, json)
+        }
+    };
+
+    // 1. Efeito protegido SEM agi_protocol_envelope -> 403 UNVERIFIED_IDENTITY_SCOPE.
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
+    assert!(queue.list_jobs().is_empty());
+
+    // 2. Envelope com P8 fora de VERIFIED_IN_SCOPE -> 403 UNVERIFIED_IDENTITY_SCOPE.
+    let mut bad_p8 = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-rt-001",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        5,
+    );
+    bad_p8.identity_binding.binding_lifecycle_state = IdentityLifecycleState::Authenticated;
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": bad_p8,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
+    assert!(queue.list_jobs().is_empty());
+
+    // 2b. Envelope válido mas com canonical_agent_id != ator autenticado -> 403 UNVERIFIED_IDENTITY_SCOPE.
+    let wrong_actor = build_scoped_dispatch_envelope(
+        "impostor-agent",
+        "auth-dec-rt-wrong-actor",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        5,
+    );
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": wrong_actor,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
+    assert!(queue.list_jobs().is_empty());
+
+    // 3. Envelope válido (P8 VERIFIED_IN_SCOPE + P7 HLC(now_ms, 2) + P6 generation_epoch=5):
+    //    deve passar pela fronteira de verificação AGI em POST /v1/work (sem 403)
+    //    e registrar a fronteira causal + geração no verificador com estado.
+    let valid_env = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-rt-002",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        2,
+        5,
+    );
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": valid_env,
+    }))
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "envelope P8->P7-HLC->P6 válido não deve ser bloqueado com 403: {resp}"
+    );
+
+    // 4. HLC regressivo após envelope válido -> 403 CAUSAL_FRONTIER_BROKEN.
+    let regressive_hlc = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-rt-003",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        5,
+    );
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": regressive_hlc,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("CAUSAL_FRONTIER_BROKEN"));
+
+    // 5. generation_epoch obsoleto (4 < 5) -> 403 INTENT_FENCE_STALE.
+    let stale_gen = build_scoped_dispatch_envelope(
+        "agent-prod",
+        "auth-dec-rt-004",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        3,
+        4,
+    );
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": stale_gen,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("INTENT_FENCE_STALE"));
+
+    // 6. Propagação do AgiProtocolDispatchEnvelope no FencedDispatchJob enfileirado para o broker.
+    let mut fenced_job = make_job("tenant-prod", 0x55, None, None);
+    fenced_job.agi_protocol_envelope = Some(valid_env.clone());
+    let admitted = queue
+        .enqueue(&fenced_job)
+        .await
+        .expect("enqueue de FencedDispatchJob com envelope deve suceder");
+    assert_eq!(admitted.state, "READY");
+    let queued_jobs = queue.list_jobs();
+    assert_eq!(queued_jobs.len(), 1);
+    assert_eq!(
+        queued_jobs[0].agi_protocol_envelope.as_ref(),
+        Some(&valid_env)
+    );
 }

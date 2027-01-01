@@ -7,11 +7,13 @@ Never calls Rust/FFI to compute lexical outcomes. Not semantic verification.
 import argparse
 import hashlib
 import json
+import math
 import re
 from fractions import Fraction
 from pathlib import Path
 
 from blake3_reference import b3
+from tool_broker import parse_strict_json
 
 CAPITAL_STOPS = set(
     "The This That These Those However Therefore In On At For But And Or A An It We They He She I You If When While Although Because Since After Before During As By Of To With From Yes".split()
@@ -150,10 +152,17 @@ def matches_native(expected, observed, claim):
         match = re.fullmatch(
             r'InsufficientSupport \{ claim: ("(?:[^"\\]|\\.)*"), score: ([0-9.eE+-]+) \}', reason
         )
-        return bool(
-            match
-            and json.loads(match[1]) == claim["text"]
-            and float(match[2]) == expected["jaccard_score"]
+        if not match:
+            return False
+        try:
+            parsed_claim = strict_json(match[1])
+            score = float(match[2])
+        except ValueError:
+            return False
+        return (
+            math.isfinite(score)
+            and parsed_claim == claim["text"]
+            and score == expected["jaccard_score"]
         )
     return False
 
@@ -196,19 +205,7 @@ def cbor(value):
 
 
 def strict_json(text):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    return json.loads(
-        text,
-        object_pairs_hook=unique,
-        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
-    )
+    return parse_strict_json(text)
 
 
 def load(path):
@@ -220,7 +217,10 @@ def load(path):
 
 def _is_sha256_hex(value):
     return (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        isinstance(value, str)
+        and len(value) == 64
+        and value != "0" * 64
+        and all(c in "0123456789abcdef" for c in value)
     )
 
 
@@ -294,10 +294,13 @@ def check_export(directory):
         manifest_path = directory / "manifest.json"
         if manifest_path.is_file():
             manifest = load(manifest_path)
+            if not isinstance(manifest, dict):
+                raise ValueError("frozen manifest must be a JSON object")
             if manifest.get("nli_model_digest") != nli_digest:
                 raise ValueError("citation report nli_model_digest differs from frozen manifest")
-            if manifest.get("sampling", {}).get("raw_prompt") is True:
-                raise ValueError("frozen manifest must not enable raw_prompt")
+            sampling = manifest.get("sampling")
+            if not isinstance(sampling, dict) or sampling.get("raw_prompt") is not False:
+                raise ValueError("frozen manifest must explicitly set sampling.raw_prompt to False")
         _validate_nli_v2_claims(predictions, observed, answer["claims"])
         expected_status = (
             "PASS_ENTAILMENT"

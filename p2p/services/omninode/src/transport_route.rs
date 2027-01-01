@@ -29,9 +29,15 @@ use libp2p_core::Multiaddr;
 use libp2p_identity::PeerId;
 use libp2p_relay as relay;
 use opentelemetry::KeyValue;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::pqc_transport::{
+    build_tls13_server_config, HybridIdentityKeyPair, HybridIdentityProof, PqcTransportPolicy,
+    HYBRID_IDENTITY_ML_DSA_CONTEXT, TLS_HYBRID_KEM_GROUP_LABEL,
+};
 
 /// Duração máxima de cada circuito `Circuit Relay v2` servido pelo `omninode` (em segundos).
 pub const DEFAULT_RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 120;
@@ -269,6 +275,9 @@ pub enum TransportSecurityError {
 
     #[error("recurso '{feature}' programado para a Onda 2 de P2 (WebRTC + STUN/TURN + DCUtR)")]
     Wave2NotEnabled { feature: &'static str },
+
+    #[error("transporte híbrido PQC obrigatório rejeitou conexão (fail-closed): {reason}")]
+    PqcHybridRequired { reason: String },
 }
 
 /// Trait canônico único de política de transporte e anti-downgrade P2 (`I-05`, `P2P-AC09..AC12`).
@@ -333,6 +342,9 @@ pub struct TransportAntiDowngradePolicy {
     pub require_authenticated_relay: bool,
     /// Janela máxima de validade do certificado Ed25519 WebTransport (limitada a 14 dias).
     pub max_cert_validity_secs: u64,
+    /// Política PQC híbrida (`X25519MLKEM768` no TLS 1.3 + prova `Ed25519 + ML-DSA-65`).
+    #[serde(default)]
+    pub pqc_policy: PqcTransportPolicy,
 }
 
 impl Default for TransportAntiDowngradePolicy {
@@ -359,6 +371,7 @@ impl TransportAntiDowngradePolicy {
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
     }
 
@@ -377,6 +390,7 @@ impl TransportAntiDowngradePolicy {
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
     }
 
@@ -394,7 +408,22 @@ impl TransportAntiDowngradePolicy {
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
+    }
+
+    /// Política estrita com exigência PQC híbrida (`pqc_strict`: `X25519MLKEM768` exclusivo no
+    /// TLS 1.3 e prova de identidade híbrida `Ed25519 + ML-DSA-65` obrigatória).
+    #[must_use]
+    pub fn pqc_strict() -> Self {
+        Self::strict().with_pqc_policy(PqcTransportPolicy::pqc_strict())
+    }
+
+    /// Configura a política PQC híbrida associada a esta política anti-downgrade.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, pqc_policy: PqcTransportPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
     }
 
     /// Cria uma política com ordem declarada customizada (validada em modo fail-closed).
@@ -409,6 +438,7 @@ impl TransportAntiDowngradePolicy {
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         };
         policy.validate_policy()?;
         Ok(policy)
@@ -559,6 +589,82 @@ impl TransportAntiDowngradePolicy {
         }
         Ok(())
     }
+
+    /// Valida o [`WebTransportPqcEnvelope`] associando o `certhash`, o grupo KEM híbrido TLS 1.3
+    /// e a prova de identidade híbrida `Ed25519 + ML-DSA-65` sob a política PQC ativa.
+    pub fn validate_webtransport_pqc_envelope(
+        &self,
+        expected_certhash: &CerthashDigest,
+        envelope: Option<&WebTransportPqcEnvelope>,
+        expected_ed25519_pubkey: Option<&[u8; 32]>,
+    ) -> Result<(), TransportSecurityError> {
+        let Some(env) = envelope else {
+            if self.pqc_policy.is_pqc_strict() || self.pqc_policy.require_hybrid_identity_proof {
+                return Err(TransportSecurityError::PqcHybridRequired {
+                    reason: "envelope híbrido PQC ausente na rota WebTransport sob pqc_strict"
+                        .to_string(),
+                });
+            }
+            return Ok(());
+        };
+
+        let expected_hex = expected_certhash.to_hex();
+        if !env.certhash_hex.eq_ignore_ascii_case(&expected_hex) {
+            return Err(TransportSecurityError::StaleOrMismatchedCerthash {
+                expected: expected_hex,
+                actual: env.certhash_hex.clone(),
+            });
+        }
+
+        if (self.pqc_policy.is_pqc_strict() || self.pqc_policy.require_tls_hybrid_kem)
+            && env.tls_kem_group != TLS_HYBRID_KEM_GROUP_LABEL
+        {
+            return Err(TransportSecurityError::PqcHybridRequired {
+                reason: format!(
+                    "grupo TLS KEM '{}' rejeitado sob pqc_strict (exigido {TLS_HYBRID_KEM_GROUP_LABEL})",
+                    env.tls_kem_group
+                ),
+            });
+        }
+
+        let transcript = webtransport_pqc_envelope_transcript(
+            &env.certhash_hex,
+            env.generation,
+            &env.tls_kem_group,
+        );
+        env.hybrid_identity_proof
+            .verify(
+                &transcript,
+                HYBRID_IDENTITY_ML_DSA_CONTEXT,
+                expected_ed25519_pubkey,
+            )
+            .map_err(|err| TransportSecurityError::PqcHybridRequired {
+                reason: format!("prova híbrida WebTransport inválida (fail-closed): {err}"),
+            })
+    }
+}
+
+/// Envelope de vínculo criptográfico PQC para sessões `WebTransport` (TLS 1.3 + `X25519MLKEM768`
+/// + prova de identidade híbrida `Ed25519 + ML-DSA-65`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebTransportPqcEnvelope {
+    pub certhash_hex: String,
+    pub generation: u64,
+    pub tls_kem_group: String,
+    pub hybrid_identity_proof: HybridIdentityProof,
+}
+
+/// Constrói o transcript canônico assinado pela prova híbrida em [`WebTransportPqcEnvelope`].
+#[must_use]
+pub fn webtransport_pqc_envelope_transcript(
+    certhash_hex: &str,
+    generation: u64,
+    tls_kem_group: &str,
+) -> Vec<u8> {
+    format!(
+        "arkhe-omninode-webtransport-pqc-v1\ncerthash={certhash_hex}\ngeneration={generation}\ntls_kem_group={tls_kem_group}"
+    )
+    .into_bytes()
 }
 
 impl P2TransportPolicy for TransportAntiDowngradePolicy {
@@ -937,6 +1043,46 @@ impl Ed25519WebTransportCert {
         let chain = wtransport::tls::CertificateChain::single(cert);
         let key = wtransport::tls::PrivateKey::from_der_pkcs8(self.key_der.to_vec());
         Ok(wtransport::Identity::new(chain, key))
+    }
+
+    /// Constrói o [`rustls::ServerConfig`] TLS 1.3 com KEM híbrido (`X25519MLKEM768` via
+    /// `aws_lc_rs`) e ALPN `h3` para o listener `WebTransport`.
+    pub fn build_rustls_server_config(
+        &self,
+        pqc_policy: &PqcTransportPolicy,
+    ) -> io::Result<rustls::ServerConfig> {
+        let cert_chain = vec![CertificateDer::from(self.cert_der.clone())];
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.to_vec()));
+        build_tls13_server_config(
+            cert_chain,
+            private_key,
+            vec![wtransport::tls::WEBTRANSPORT_ALPN.to_vec()],
+            pqc_policy,
+        )
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
+    }
+
+    /// Emite um [`WebTransportPqcEnvelope`] vinculando o `certhash`, geração e grupo TLS 1.3
+    /// `X25519MLKEM768` à prova de identidade híbrida `Ed25519 + ML-DSA-65`.
+    pub fn issue_pqc_envelope(
+        &self,
+        hybrid_identity: &HybridIdentityKeyPair,
+    ) -> Result<WebTransportPqcEnvelope, TransportSecurityError> {
+        let certhash_hex = self.certhash.to_hex();
+        let tls_kem_group = TLS_HYBRID_KEM_GROUP_LABEL.to_string();
+        let transcript =
+            webtransport_pqc_envelope_transcript(&certhash_hex, self.generation, &tls_kem_group);
+        let hybrid_identity_proof = hybrid_identity
+            .sign_proof(&transcript, HYBRID_IDENTITY_ML_DSA_CONTEXT)
+            .map_err(|err| TransportSecurityError::PqcHybridRequired {
+                reason: format!("falha ao assinar envelope híbrido WebTransport: {err}"),
+            })?;
+        Ok(WebTransportPqcEnvelope {
+            certhash_hex,
+            generation: self.generation,
+            tls_kem_group,
+            hybrid_identity_proof,
+        })
     }
 
     /// Constrói o [`Multiaddr`] canônico `libp2p` WebTransport contendo `/quic-v1/webtransport/certhash/.../p2p/<peer_id>`.

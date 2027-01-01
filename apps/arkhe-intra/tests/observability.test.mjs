@@ -471,6 +471,9 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
   const budgets = JSON.parse(readFileSync(new URL('../../../scripts/load/slo-budgets.json', import.meta.url), 'utf8'));
   const specs = {
     'arkhe-ask': JSON.parse(readFileSync(new URL('../../../apps/arkhe-ask/openapi.json', import.meta.url), 'utf8')),
+    'arkhe-runtime': JSON.parse(
+      readFileSync(new URL('../../../orchestration/arkhe-runtime/openapi.json', import.meta.url), 'utf8'),
+    ),
     'arkhe-custody': JSON.parse(readFileSync(new URL('../../../apps/arkhe-custody/openapi.json', import.meta.url), 'utf8')),
     arkhe_serving_gateway: JSON.parse(
       readFileSync(new URL('../../../integrations/arkhe-python-runtime/openapi.json', import.meta.url), 'utf8'),
@@ -675,11 +678,11 @@ test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e
     );
   }
 
-  // arkhe-runtime também exige AUTH_TOKEN em load por conter rota funcional work_simple (requires_auth: true).
+  // arkhe-runtime também exige AUTH_TOKEN em load por conter rota funcional work (requires_auth: true).
   assert.throws(
     () => loadK6SloScript({ TARGET_SERVICE: 'arkhe-runtime', PROFILE: 'load' }),
     /AUTH_TOKEN|fail_on_missing_auth/i,
-    'perfil load deve falhar fechado quando arkhe-runtime possui rota work_simple sem AUTH_TOKEN',
+    'perfil load deve falhar fechado quando arkhe-runtime possui rota work sem AUTH_TOKEN',
   );
 
   // REQUIRE_AUTH_ROUTES=1 exige AUTH_TOKEN mesmo no perfil smoke.

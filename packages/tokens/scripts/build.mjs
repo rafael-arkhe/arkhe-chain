@@ -141,19 +141,30 @@ function buildTokensCss() {
     `  --craft-radius-panel: ${dashboardCraft.layout.radius.lg.$value};`,
   ];
 
+  const craftPrimitiveVar = (primitiveKey, expectedHex) => {
+    const ref = `{palette.craft.${primitiveKey}}`;
+    const resolved = resolveDtcgPrimitive(ref);
+    if (resolved.toLowerCase() !== expectedHex.toLowerCase()) {
+      throw new Error(
+        `Drift entre primitives.tokens.json (${ref} = ${resolved}) e dashboard-craft.tokens.json (${expectedHex})`,
+      );
+    }
+    return dtcgRefToCssVar(ref);
+  };
+
   const buildCraftThemeLines = (mode) => [
-    `  --craft-chart-surface: ${dashboardCraft.chart[mode].surface.$value};`,
-    `  --craft-chart-border: ${dashboardCraft.chart[mode].border.$value};`,
-    `  --craft-chart-gridline: ${dashboardCraft.chart[mode].gridline.$value};`,
-    `  --craft-chart-axis: ${dashboardCraft.chart[mode].axis.$value};`,
-    `  --craft-chart-primary: ${dashboardCraft.chart[mode].seriesPrimary.$value};`,
-    `  --craft-chart-secondary: ${dashboardCraft.chart[mode].seriesSecondary.$value};`,
-    `  --craft-chart-success: ${dashboardCraft.chart[mode].seriesSuccess.$value};`,
-    `  --craft-chart-warning: ${dashboardCraft.chart[mode].seriesWarning.$value};`,
-    `  --craft-chart-danger: ${dashboardCraft.chart[mode].seriesDanger.$value};`,
-    `  --craft-skeleton-base: ${dashboardCraft.loading[mode].skeletonBase.$value};`,
-    `  --craft-skeleton-highlight: ${dashboardCraft.loading[mode].skeletonHighlight.$value};`,
-    `  --craft-skeleton-border: ${dashboardCraft.loading[mode].skeletonBorder.$value};`,
+    `  --craft-chart-surface: ${craftPrimitiveVar(`chart-${mode}-surface`, dashboardCraft.chart[mode].surface.$value)};`,
+    `  --craft-chart-border: ${craftPrimitiveVar(`chart-${mode}-border`, dashboardCraft.chart[mode].border.$value)};`,
+    `  --craft-chart-gridline: ${craftPrimitiveVar(`chart-${mode}-gridline`, dashboardCraft.chart[mode].gridline.$value)};`,
+    `  --craft-chart-axis: ${craftPrimitiveVar(`chart-${mode}-axis`, dashboardCraft.chart[mode].axis.$value)};`,
+    `  --craft-chart-primary: ${craftPrimitiveVar(`chart-${mode}-primary`, dashboardCraft.chart[mode].seriesPrimary.$value)};`,
+    `  --craft-chart-secondary: ${craftPrimitiveVar(`chart-${mode}-secondary`, dashboardCraft.chart[mode].seriesSecondary.$value)};`,
+    `  --craft-chart-success: ${craftPrimitiveVar(`chart-${mode}-success`, dashboardCraft.chart[mode].seriesSuccess.$value)};`,
+    `  --craft-chart-warning: ${craftPrimitiveVar(`chart-${mode}-warning`, dashboardCraft.chart[mode].seriesWarning.$value)};`,
+    `  --craft-chart-danger: ${craftPrimitiveVar(`chart-${mode}-danger`, dashboardCraft.chart[mode].seriesDanger.$value)};`,
+    `  --craft-skeleton-base: ${craftPrimitiveVar(`skeleton-${mode}-base`, dashboardCraft.loading[mode].skeletonBase.$value)};`,
+    `  --craft-skeleton-highlight: ${craftPrimitiveVar(`skeleton-${mode}-highlight`, dashboardCraft.loading[mode].skeletonHighlight.$value)};`,
+    `  --craft-skeleton-border: ${craftPrimitiveVar(`skeleton-${mode}-border`, dashboardCraft.loading[mode].skeletonBorder.$value)};`,
   ];
 
   const darkCraftLines = buildCraftThemeLines('dark');

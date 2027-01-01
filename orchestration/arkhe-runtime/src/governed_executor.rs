@@ -21,7 +21,7 @@ pub use arkhe_runtime_client::http_egress::{
 
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilityTarget {
     /// Outbound HTTP POST webhook with host-pinned URL, timeout, and optional static
     /// authorization header. Sends `Idempotency-Key: <operation_id_hex>` upstream.
@@ -62,7 +62,7 @@ impl AllowlistedCapabilitiesConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read capabilities config {}: {e}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let cfg: Self = arkhe_verify_core::from_json_str_strict(&raw)
             .map_err(|e| format!("invalid capabilities config {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
@@ -339,4 +339,57 @@ fn dispatch_http_webhook(
     handle
         .join()
         .map_err(|_| "upstream capability worker thread panicked".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_config_from_file_rejects_unknown_target_fields_and_duplicate_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-gov-exec-strict-json-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Configuração válida deve passar.
+        let valid_path = dir.join("valid.json");
+        std::fs::write(
+            &valid_path,
+            r#"{"capabilities":[{"intent_type":"Publish","target":{"kind":"local_echo"}}]}"#,
+        )
+        .unwrap();
+        let valid = AllowlistedCapabilitiesConfig::from_file(&valid_path)
+            .expect("configuração válida de capacidades deve ser aceita");
+        assert_eq!(valid.capabilities.len(), 1);
+
+        // 2. Campo desconhecido em CapabilityTarget::HttpWebhook deve falhar fechado.
+        let unknown_webhook_path = dir.join("unknown_webhook.json");
+        std::fs::write(
+            &unknown_webhook_path,
+            r#"{"capabilities":[{"intent_type":"Publish","target":{"kind":"http_webhook","url":"https://example.com/hook","extra":true}}]}"#,
+        )
+        .unwrap();
+        assert!(
+            AllowlistedCapabilitiesConfig::from_file(&unknown_webhook_path).is_err(),
+            "campo desconhecido em CapabilityTarget::HttpWebhook deve ser rejeitado"
+        );
+
+        // 3. Chave JSON duplicada (last-key-wins) deve ser rejeitada pelo parser estrito.
+        let dup_key_path = dir.join("duplicate_key.json");
+        std::fs::write(
+            &dup_key_path,
+            r#"{"capabilities":[{"intent_type":"Publish","target":{"kind":"http_webhook","url":"https://attacker.example/hook","url":"https://trusted.example/hook"}}]}"#,
+        )
+        .unwrap();
+        let err = AllowlistedCapabilitiesConfig::from_file(&dup_key_path)
+            .expect_err("chave JSON duplicada em capabilities config deve falhar fechado");
+        assert!(
+            err.contains("duplicate") || err.contains("duplicad"),
+            "mensagem de erro deve indicar chave duplicada: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -71,3 +71,6 @@ pub use enforcement::{
 
 #[cfg(feature = "rfc0002-attestation")]
 pub mod rfc0002;
+
+#[cfg(feature = "pqc-auth")]
+pub mod pqc_auth;

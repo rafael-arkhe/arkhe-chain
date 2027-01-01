@@ -18,6 +18,24 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_CLOCK_REGRESSION_CODE as HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_SLA_EXCEEDED_CODE as HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget as HumanEscalationBudget,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationDecision as HumanEscalationDecision,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationWindowTracker as HumanEscalationWindowTracker,
+    )
+    from arkhe_runtime.fleet_quarantine import (
+        coerce_human_escalation_tracker as coerce_human_escalation_tracker,
+    )
     from arkhe_runtime.operational_governance import (
         AsmCandidateAct as AsmCandidateAct,
     )
@@ -64,14 +82,6 @@ from arkhe_runtime.episodic_memory import (
     keccak256_hex,
 )
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
-from arkhe_runtime.fleet_quarantine import (
-    HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
-    HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
-    HumanEscalationBudget,
-    HumanEscalationDecision,
-    HumanEscalationWindowTracker,
-    coerce_human_escalation_tracker,
-)
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.inference_envelope import (
     REASON_AGENCY_THRESHOLD_DENIED_HEX,
@@ -1621,12 +1631,17 @@ class ActionGateClient:
         self._trajectory_incremental_states: dict[str, IncrementalTrajectoryState] = {}
         self._plan_step_origins: dict[str, int] = {}
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
-            coerce_human_escalation_tracker(human_escalation_budget)
+            _coerce_optional_human_escalation_tracker(human_escalation_budget)
         )
         self.last_human_escalation_decision: HumanEscalationDecision | None = None
 
     @staticmethod
     def _map_human_escalation_reason_hex(reason_code: str) -> str:
+        from arkhe_runtime.fleet_quarantine import (
+            HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+            HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+        )
+
         if reason_code == HUMAN_ESCALATION_SLA_EXCEEDED_CODE:
             return REASON_REJECTED_HUMAN_ESCALATION_SLA_EXCEEDED_HEX
         if reason_code == HUMAN_ESCALATION_CLOCK_REGRESSION_CODE:
@@ -4727,7 +4742,7 @@ class LocalActionGateSimulator:
         self._cached_reply_bytes: bytes = self.reply
         self._cached_reply_hash: str = keccak256_hex(self.reply)
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
-            coerce_human_escalation_tracker(human_escalation_budget)
+            _coerce_optional_human_escalation_tracker(human_escalation_budget)
         )
         self.last_human_escalation_decision: HumanEscalationDecision | None = None
 
@@ -5551,15 +5566,40 @@ class EvmActionGateAdapter:
         )
 
 
+def _coerce_optional_human_escalation_tracker(
+    budget_or_tracker: HumanEscalationWindowTracker | HumanEscalationBudget | None,
+) -> HumanEscalationWindowTracker | None:
+    """Coerce sob demanda `HumanEscalationBudget`/`HumanEscalationWindowTracker` sem import ansioso."""
+    if budget_or_tracker is None:
+        return None
+    from arkhe_runtime.fleet_quarantine import coerce_human_escalation_tracker
+
+    return coerce_human_escalation_tracker(budget_or_tracker)
+
+
 _LAZY_OPERATIONAL_GOVERNANCE_EXPORTS: frozenset[str] = frozenset(
     {"AsmCandidateAct", "AsmSlotCandidateAct", "AsmTransitionKind"}
+)
+_LAZY_FLEET_QUARANTINE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+        "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
+        "HumanEscalationBudget",
+        "HumanEscalationDecision",
+        "HumanEscalationWindowTracker",
+        "coerce_human_escalation_tracker",
+    }
 )
 
 
 def __getattr__(name: str) -> Any:
-    """Resolve re-exports legados de `operational_governance` sob demanda (PEP 562)."""
+    """Resolve re-exports legados de `operational_governance` e `fleet_quarantine` sob demanda (PEP 562)."""
     if name in _LAZY_OPERATIONAL_GOVERNANCE_EXPORTS:
         from arkhe_runtime import operational_governance as _operational_governance
 
         return getattr(_operational_governance, name)
+    if name in _LAZY_FLEET_QUARANTINE_EXPORTS:
+        from arkhe_runtime import fleet_quarantine as _fleet_quarantine
+
+        return getattr(_fleet_quarantine, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

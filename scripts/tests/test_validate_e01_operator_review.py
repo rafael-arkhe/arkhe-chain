@@ -346,6 +346,185 @@ def test_rejects_non_bool_flags_informal_decisions_and_status_mismatch() -> None
         assert set(res.reason_codes).issubset(validator.REJECTION_CODES)
 
 
+def test_rejects_placeholder_kit_sha256_digests() -> None:
+    """Rejeita digests SHA-256 triviais ou periódicos em decisões finais e --allow-pending."""
+    placeholder_digests = (
+        "0" * 64,
+        "a" * 64,
+        "f" * 64,
+        "F" * 64,
+        "ab" * 32,
+        "deadbeef" * 8,
+        "DEADBEEF" * 8,
+    )
+    template = _load_template()
+    assert validator.is_placeholder_sha256_hex(template["kit_sha256"]) is False
+
+    for digest in placeholder_digests:
+        assert validator.is_placeholder_sha256_hex(digest) is True
+
+        approved = _make_valid_approved_record()
+        approved["kit_sha256"] = digest
+        res_approved = validator.validate_operator_review(approved)
+        assert res_approved.valid is False
+        assert validator.E01_INVALID_KIT_SHA256 in res_approved.reason_codes
+
+        pending = _load_template()
+        pending["kit_sha256"] = digest
+        res_pending = validator.validate_operator_review(pending, allow_pending=True)
+        assert res_pending.valid is False
+        assert validator.E01_INVALID_KIT_SHA256 in res_pending.reason_codes
+
+
+def test_rejects_placeholder_identities_and_spoofed_independence() -> None:
+    """Rejeita placeholders em identidades/cohort/kit_version e falsa independência."""
+    placeholder_fields = (
+        ("operator", "TODO"),
+        ("observer", "N/A"),
+        ("reviewer", "TBD"),
+        ("cohort", "TBD"),
+        ("kit_version", "placeholder"),
+    )
+    for field, bad_value in placeholder_fields:
+        rec = _make_valid_approved_record()
+        rec[field] = bad_value
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_INVALID_SCHEMA in res.reason_codes
+
+        pending = _load_template()
+        pending[field] = bad_value
+        res_pending = validator.validate_operator_review(pending, allow_pending=True)
+        assert res_pending.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_pending.reason_codes
+
+    # Combinação com independent_review=True e identidades placeholder deve falhar com
+    # E01_INVALID_SCHEMA e E01_SPOOFED_INDEPENDENT_REVIEW.
+    spoofed_combined = _make_valid_approved_record()
+    spoofed_combined["operator"] = "TODO"
+    spoofed_combined["observer"] = "N/A"
+    spoofed_combined["reviewer"] = "TBD"
+    spoofed_combined["independent_review"] = True
+    spoofed_combined["kit_sha256"] = "0" * 64
+    res_combined = validator.validate_operator_review(spoofed_combined)
+    assert res_combined.valid is False
+    assert validator.E01_INVALID_SCHEMA in res_combined.reason_codes
+    assert validator.E01_INVALID_KIT_SHA256 in res_combined.reason_codes
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_combined.reason_codes
+
+    # Mesmo quando apenas um dos três papéis é placeholder com independent_review=True.
+    for role_field, bad_value in (("operator", "TODO"), ("observer", "N/A"), ("reviewer", "TBD")):
+        rec_ind = _make_valid_approved_record()
+        rec_ind["operator"] = "operador-alpha"
+        rec_ind["observer"] = "observador-beta"
+        rec_ind["reviewer"] = "revisor-gamma"
+        rec_ind["independent_review"] = True
+        rec_ind[role_field] = bad_value
+        res_ind = validator.validate_operator_review(rec_ind)
+        assert res_ind.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_ind.reason_codes
+        assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_ind.reason_codes
+
+
+def test_is_placeholder_sha256_hex_contract_and_validator_rejection() -> None:
+    """Rejeita digests SHA-256 placeholder ou degenerados em modo fail-closed."""
+    sig = inspect.signature(validator.is_placeholder_sha256_hex)
+    assert list(sig.parameters.keys()) == ["value"]
+
+    placeholder_hashes = (
+        "0" * 64,
+        "a" * 64,
+        "f" * 64,
+        "F" * 64,
+        "ab" * 32,
+        "AB" * 32,
+        "deadbeef" * 8,
+        "DEADBEEF" * 8,
+        "cafebabe" * 8,
+        "0123456789abcdef" * 4,
+        "0" * 63 + "1",
+        "deadbeef" + "0" * 56,
+    )
+    for digest in placeholder_hashes:
+        assert validator.is_placeholder_sha256_hex(digest) is True, digest
+
+        approved_rec = _make_valid_approved_record()
+        approved_rec["kit_sha256"] = digest
+        res_approved = validator.validate_operator_review(approved_rec)
+        assert res_approved.valid is False, digest
+        assert validator.E01_INVALID_KIT_SHA256 in res_approved.reason_codes, digest
+
+        pending_rec = _load_template()
+        pending_rec["kit_sha256"] = digest
+        res_pending = validator.validate_operator_review(pending_rec, allow_pending=True)
+        assert res_pending.valid is False, digest
+        assert validator.E01_INVALID_KIT_SHA256 in res_pending.reason_codes, digest
+
+    template_digest = _load_template()["kit_sha256"]
+    assert validator.is_placeholder_sha256_hex(template_digest) is False
+    assert (
+        validator.is_placeholder_sha256_hex(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+        is False
+    )
+    assert validator.is_placeholder_sha256_hex("not-a-sha256") is False
+    assert validator.is_placeholder_sha256_hex(None) is False
+
+    # Quebra de linha final em kit_sha256 não deve passar por regex permissiva.
+    newline_hash = _make_valid_approved_record()
+    newline_hash["kit_sha256"] = f"{template_digest}\n"
+    res_newline = validator.validate_operator_review(newline_hash)
+    assert res_newline.valid is False
+    assert validator.E01_INVALID_KIT_SHA256 in res_newline.reason_codes
+
+
+def test_rejects_placeholder_roles_metadata_and_combined_bypass_payload() -> None:
+    """Rejeita placeholders em papéis/metadados e bloqueia o payload combinado fail-open."""
+    # Cenário combinado reproduzido: operator='TODO', observer='N/A', reviewer='TBD',
+    # independent_review=True e kit_sha256='0'*64.
+    combined = _make_valid_approved_record()
+    combined["operator"] = "TODO"
+    combined["observer"] = "N/A"
+    combined["reviewer"] = "TBD"
+    combined["independent_review"] = True
+    combined["kit_sha256"] = "0" * 64
+    res_combined = validator.validate_operator_review(combined)
+    assert res_combined.valid is False
+    assert validator.E01_INVALID_KIT_SHA256 in res_combined.reason_codes
+    assert validator.E01_INVALID_SCHEMA in res_combined.reason_codes
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_combined.reason_codes
+
+    for field in ("cohort", "operator", "observer", "reviewer", "kit_version"):
+        for placeholder in ("TODO", "N/A", "TBD", "placeholder", "WIP: preencher", "---", "???"):
+            rec = _make_valid_approved_record()
+            rec[field] = placeholder
+            res = validator.validate_operator_review(rec)
+            assert res.valid is False, (field, placeholder)
+            assert validator.E01_INVALID_SCHEMA in res.reason_codes, (field, placeholder)
+
+    # Identificadores curtos e versões semânticas legítimas devem continuar válidos.
+    short_valid = _make_valid_approved_record()
+    short_valid["operator"] = "ana"
+    short_valid["observer"] = "bob"
+    short_valid["reviewer"] = "bia"
+    short_valid["kit_version"] = "0.1.0"
+    short_valid["independent_review"] = True
+    res_short = validator.validate_operator_review(short_valid)
+    assert res_short.valid is True, res_short.errors
+
+
+def test_ci_workflow_enforces_e01_validator_suite_and_template_cli() -> None:
+    """Garante que o workflow Python de CI executa a suíte E01 e a CLI --allow-pending."""
+    workflow_path = ROOT / ".github" / "workflows" / "python-monorepo-ci.yml"
+    content = workflow_path.read_text(encoding="utf-8")
+    assert "pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py" in content
+    assert (
+        "scripts/validate_e01_operator_review.py config/e01-operator-review-template.json "
+        "--allow-pending"
+    ) in content
+
+
 def load_tests(
     loader: unittest.TestLoader,
     tests: unittest.TestSuite,

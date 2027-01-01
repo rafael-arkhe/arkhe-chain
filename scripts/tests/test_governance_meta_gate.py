@@ -310,6 +310,51 @@ class ReleasePolicyGeneratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grp.load_release_policy_metadata(p4)
 
+    def test_fails_closed_on_strict_json_f01_violations(self) -> None:
+        """Falha fechado para violações JSON estritas AACA/F0.1 em load_release_policy_metadata."""
+        base = json.loads((ROOT / grp.METADATA_REL).read_text(encoding="utf-8"))
+        base_body = json.dumps(base)[1:-1]
+        invalid_payloads = {
+            "duplicate_key": f'{{{base_body}, "image_digest": "{base["image_digest"]}"}}',
+            "nfc_collision": f'{{{base_body}, "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+            "nan_constant": f'{{{base_body}, "score": NaN}}',
+            "infinity_constant": f'{{{base_body}, "score": Infinity}}',
+            "neg_infinity_constant": f'{{{base_body}, "score": -Infinity}}',
+            "isolated_surrogate": f'{{{base_body}, "note": "\\ud800"}}',
+            "non_object_root": "[]",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for label, raw_json in invalid_payloads.items():
+                with self.subTest(case=label):
+                    meta_path = td_path / f"{label}.json"
+                    meta_path.write_text(raw_json, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        grp.load_release_policy_metadata(meta_path)
+
+    def test_fails_closed_on_single_repeated_hex_char_digest(self) -> None:
+        """Falha fechado quando image_digest é composto por caractere hexadecimal único repetido."""
+        base = json.loads((ROOT / grp.METADATA_REL).read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for hex_char in ("0", "a", "f"):
+                with self.subTest(hex_char=hex_char):
+                    bad = dict(base)
+                    bad["image_digest"] = f"sha256:{hex_char * 64}"
+                    meta_path = td_path / f"repeated_{hex_char}.json"
+                    meta_path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        grp.load_release_policy_metadata(meta_path)
+                    self.assertIn("repeated hexadecimal character", str(ctx.exception))
+
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        exit_code = grp.main(
+                            ["--check", "--root", str(ROOT), "--metadata", str(meta_path)]
+                        )
+                    self.assertEqual(exit_code, 1)
+                    self.assertIn("repeated hexadecimal character", stderr.getvalue())
+
     def test_detects_drift_and_repairs_with_write(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_root = Path(td)
@@ -1511,6 +1556,69 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
             adr_path.write_text("# ADR-033\n", encoding="utf-8")
             self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
 
+    def test_rejects_all_nine_excluded_languages_without_formal_adr(self) -> None:
+        expected_adr033_kt_paths = frozenset(
+            {
+                "mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainActivity.kt",
+                "mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainApplication.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/attestation/StrongBoxAttestation.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/mmr/LocalMmr.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt",
+            }
+        )
+        self.assertEqual(len(cfl.ALLOWED_KOTLIN_MOBILE_PATHS), 5)
+        self.assertEqual(cfl.ALLOWED_KOTLIN_MOBILE_PATHS, expected_adr033_kt_paths)
+        self.assertTrue(all(p.endswith(".kt") for p in cfl.ALLOWED_KOTLIN_MOBILE_PATHS))
+
+        samples = (
+            ("pkg/model.jl", "Julia"),
+            ("pkg/stats.R", "R"),
+            ("pkg/report.rmd", "R"),
+            ("pkg/Service.java", "Java"),
+            ("pkg/Extra.kt", "Kotlin"),
+            ("pkg/script.kts", "Kotlin"),
+            ("services/build.gradle.kts", "Kotlin"),
+            ("pkg/Proof.hs", "Haskell"),
+            ("pkg/Lit.lhs", "Haskell"),
+            ("pkg/worker.erl", "Erlang"),
+            ("pkg/header.hrl", "Erlang"),
+            ("pkg/app.ex", "Elixir"),
+            ("pkg/mix.exs", "Elixir"),
+            ("pkg/core.ml", "OCaml"),
+            ("pkg/core.mli", "OCaml"),
+            ("pkg/Job.scala", "Scala"),
+            ("pkg/build.sc", "Scala"),
+        )
+        for rel_path, expected_lang in samples:
+            with self.subTest(rel_path=rel_path, language=expected_lang):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    target = root / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("// excluded language probe\n", encoding="utf-8")
+                    errors = cfl.validate_lang_inventory_and_lockfiles(root)
+                    self.assertTrue(
+                        any(expected_lang in e and rel_path in e for e in errors),
+                        msg=f"Esperada rejeição fail-closed para {expected_lang} ({rel_path}): {errors}",
+                    )
+
+        # Pre-existing p2p/mobile/app/build.gradle.kts (ADR-033 / LANG-015) requires ADR-033
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gradle_kts = root / "p2p" / "mobile" / "app" / "build.gradle.kts"
+            gradle_kts.parent.mkdir(parents=True, exist_ok=True)
+            gradle_kts.write_text("plugins {}\n", encoding="utf-8")
+            errors_no_adr = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(
+                any(cfl.ADR_KOTLIN_EXCEPTION_REL in e for e in errors_no_adr),
+                msg=f"Esperada exigência de ADR-033 para p2p/mobile/app/build.gradle.kts: {errors_no_adr}",
+            )
+
+            adr_path = root / cfl.ADR_KOTLIN_EXCEPTION_REL
+            adr_path.parent.mkdir(parents=True, exist_ok=True)
+            adr_path.write_text("# ADR-033\n", encoding="utf-8")
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
     def test_rejects_missing_go_sum_and_unhashed_python_requirements(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1544,6 +1652,193 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
             self.assertTrue(any("uv.lock" in e for e in errors_uv), errors_uv)
             (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
             self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
+    def test_validate_polyglot_cbor_corpus_reconciled_and_fail_closed_on_drift(self) -> None:
+        self.assertEqual(cfl.validate_polyglot_cbor_corpus(ROOT), [])
+
+        def _mut_ssot_ref(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["ssot_reference"] = (
+                "rafael-arkhe/arkhe-os#538@5f8dad4d8909d1e56a25f77ad8cd1ee557ba2539"
+            )
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_drop_n002(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["normative_amendments"].pop("CBOR-N002")
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_n018_syntax(corpus_dir: Path) -> None:
+            path = corpus_dir / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for fx in data["fixtures"]:
+                if fx["id"] == "CBOR-N018":
+                    fx["error_layer"] = "cbor_parser_syntax"
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        def _mut_corrupt_cbor(corpus_dir: Path) -> None:
+            target = corpus_dir / "fixtures" / "negative" / "CBOR-N002.cbor"
+            target.write_bytes(b"\xa1\x61\x61\x02")
+
+        def _mut_missing_cbor(corpus_dir: Path) -> None:
+            (corpus_dir / "fixtures" / "positive" / "CBOR-V001.cbor").unlink()
+
+        def _mut_dup_json_key(corpus_dir: Path) -> None:
+            path = corpus_dir / "generation-report.json"
+            raw = path.read_text(encoding="utf-8").rstrip()
+            path.write_text(raw[:-1] + ', "status": "FIXTURE_PACKAGE_DRAFT"}\n', encoding="utf-8")
+
+        for label, mutator in (
+            ("ssot_reference_drift", _mut_ssot_ref),
+            ("missing_cbor_n002_amendment", _mut_drop_n002),
+            ("cbor_n018_syntax_layer", _mut_n018_syntax),
+            ("corrupted_cbor_sha256", _mut_corrupt_cbor),
+            ("missing_cbor_fixture", _mut_missing_cbor),
+            ("duplicate_json_key", _mut_dup_json_key),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    tmp_root = Path(td)
+                    dst = tmp_root / cfl.CBOR_CORPUS_REL
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(ROOT / cfl.CBOR_CORPUS_REL, dst)
+                    mutator(dst)
+                    errors = cfl.validate_polyglot_cbor_corpus(tmp_root)
+                    self.assertTrue(errors, msg=f"Esperava erro fail-closed para caso {label}")
+
+
+def _find_non_test_serde_json_from_str_calls(source: str) -> list[tuple[int, str]]:
+    """Retorna `(linha, trecho)` de chamadas `serde_json::from_str` fora de blocos `#[cfg(test)]`."""
+    findings: list[tuple[int, str]] = []
+    brace_depth = 0
+    in_cfg_test_block = False
+    cfg_test_exit_depth = 0
+    pending_cfg_test = False
+    in_block_comment = False
+
+    for lineno, raw_line in enumerate(source.splitlines(), start=1):
+        # Remove comentários de linha/bloco e literais de string simples para rastrear `{`/`}` e código real.
+        cleaned_chars: list[str] = []
+        i = 0
+        n = len(raw_line)
+        in_string = False
+        while i < n:
+            ch = raw_line[i]
+            nxt = raw_line[i + 1] if i + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_string:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch == '"':
+                in_string = True
+                cleaned_chars.append('""')
+                i += 1
+                continue
+            cleaned_chars.append(ch)
+            i += 1
+
+        code_line = "".join(cleaned_chars)
+        stripped = code_line.strip()
+
+        if not in_cfg_test_block and "#[cfg(test)]" in stripped:
+            pending_cfg_test = True
+
+        line_is_test = in_cfg_test_block or pending_cfg_test
+        if not line_is_test and "serde_json::from_str" in code_line:
+            findings.append((lineno, raw_line.strip()))
+
+        for ch in code_line:
+            if ch == "{":
+                if pending_cfg_test and not in_cfg_test_block:
+                    in_cfg_test_block = True
+                    cfg_test_exit_depth = brace_depth
+                    pending_cfg_test = False
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if in_cfg_test_block and brace_depth == cfg_test_exit_depth:
+                    in_cfg_test_block = False
+            elif ch == ";" and pending_cfg_test and not in_cfg_test_block:
+                pending_cfg_test = False
+
+    return findings
+
+
+class StrictJsonGovernanceGuardTests(unittest.TestCase):
+    """Guarda estática: proíbe `serde_json::from_str` fora de `#[cfg(test)]` nas fronteiras de governança e WAL."""
+
+    GUARDED_RUNTIME_FILES = (
+        "orchestration/arkhe-runtime/src/governed_gateway.rs",
+        "orchestration/arkhe-runtime/src/governed_executor.rs",
+        "orchestration/arkhe-runtime/src/federation_config.rs",
+        "orchestration/arkhe-runtime/src/federation_wal.rs",
+        "orchestration/arkhe-runtime/src/cognition_orchestrator.rs",
+    )
+
+    def test_guarded_runtime_files_forbid_direct_serde_json_from_str_outside_cfg_test(self) -> None:
+        violations: list[str] = []
+        for rel in self.GUARDED_RUNTIME_FILES:
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), msg=f"Arquivo monitorado ausente: {rel}")
+            source = path.read_text(encoding="utf-8")
+            for lineno, snippet in _find_non_test_serde_json_from_str_calls(source):
+                violations.append(f"{rel}:{lineno}: {snippet}")
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                "Fronteiras de governança e replay WAL em arkhe-runtime devem usar "
+                "`arkhe_verify_core::from_json_str_strict` em vez de `serde_json::from_str`:\n"
+                + "\n".join(violations)
+            ),
+        )
+
+    def test_static_guard_detects_call_after_inline_cfg_test_helper_and_allows_test_mod(
+        self,
+    ) -> None:
+        synthetic_rs = (
+            "impl Store {\n"
+            "    #[cfg(test)]\n"
+            "    pub fn test_only() {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "\n"
+            "    pub fn replay_wal(raw: &str) {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn ok_in_test() {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "}\n"
+        )
+        findings = _find_non_test_serde_json_from_str_calls(synthetic_rs)
+        self.assertEqual(
+            findings,
+            [(8, "let _ = serde_json::from_str::<()>(raw);")],
+            msg=f"Guarda estática deve detectar chamada de produção após método #[cfg(test)]: {findings}",
+        )
 
 
 if __name__ == "__main__":

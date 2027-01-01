@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_boundaries
+import cognition_ci
 from cognition_dependencies import audit_cognition_graph, parse_cargo_tree_packages
 
 
@@ -259,7 +261,12 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors_wrong_source)
 
     def test_repository_cognition_boundaries_pass(self):
-        self.assertEqual(check_boundaries.check_boundaries(self.root), [])
+        self.assertEqual(
+            check_boundaries.check_boundaries(self.root),
+            [],
+            "nenhuma dependência resolvida no Cargo.lock para o fechamento de cognition/ "
+            "pode ficar fora da allowlist config/cognition-dependencies.json",
+        )
 
     def test_forbidden_barrier_and_crypto_crates_never_enter_cognition(self):
         forbidden = {"arkhe-barrier", "arkhe-safety-mcu", "x25519-dalek"}
@@ -302,4 +309,144 @@ class CognitionDependenciesTests(unittest.TestCase):
             forbidden & closure_names,
             set(),
             "forbidden barrier/crypto crates must never appear in the cognition/ transitive closure",
+        )
+
+    @staticmethod
+    def _extract_top_level_block(workflow_text: str, key: str) -> str:
+        match = re.search(
+            rf"^{re.escape(key)}:\n(.*?)(?=^[A-Za-z0-9_-]+:|\Z)",
+            workflow_text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _extract_indented_block(block_text: str, key: str, indent: int = 2) -> str:
+        prefix = " " * indent
+        match = re.search(
+            rf"^{prefix}{re.escape(key)}:[^\n]*\n(.*?)(?=^{prefix}[A-Za-z0-9_-]+:|\Z)",
+            block_text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        return match.group(1) if match else ""
+
+    def _assert_pull_request_triggers_on_cargo_lock(self, workflow_name: str, workflow_text: str):
+        on_block = self._extract_top_level_block(workflow_text, "on")
+        self.assertTrue(on_block, f"{workflow_name} must define an `on:` trigger block")
+        self.assertRegex(
+            on_block,
+            r"(?m)^  pull_request:",
+            f"{workflow_name} must trigger on pull_request events",
+        )
+        pr_block = self._extract_indented_block(on_block, "pull_request", indent=2)
+        paths_block = self._extract_indented_block(pr_block, "paths", indent=4)
+        if paths_block:
+            self.assertRegex(
+                paths_block,
+                r"""(?m)^\s*-\s*['"]?Cargo\.lock['"]?\s*$""",
+                f"{workflow_name} pull_request paths filter must include Cargo.lock",
+            )
+        paths_ignore_block = self._extract_indented_block(pr_block, "paths-ignore", indent=4)
+        if paths_ignore_block:
+            self.assertNotRegex(
+                paths_ignore_block,
+                r"""(?m)^\s*-\s*['"]?Cargo\.lock['"]?\s*$""",
+                f"{workflow_name} pull_request paths-ignore must not exclude Cargo.lock",
+            )
+
+    def test_ci_workflows_trigger_cognition_boundaries_on_cargo_lock_changes(self):
+        # 1. Unified CI workflow (.github/workflows/ci.yml) runs cognition-gates (dependencies)
+        #    on every pull_request (including Dependabot Cargo.lock updates).
+        ci_workflow = (self.root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self._assert_pull_request_triggers_on_cargo_lock(".github/workflows/ci.yml", ci_workflow)
+
+        ci_jobs = self._extract_top_level_block(ci_workflow, "jobs")
+        cognition_gates = self._extract_indented_block(ci_jobs, "cognition-gates", indent=2)
+        self.assertIn("dependencies", cognition_gates)
+        self.assertIn("scripts/cognition_ci.py gate", cognition_gates)
+
+        dep_commands = [" ".join(cmd) for _name, cmd in cognition_ci.GATES["dependencies"]]
+        self.assertTrue(
+            any("scripts/check_boundaries.py" in cmd for cmd in dep_commands),
+            "cognition_ci.GATES['dependencies'] must invoke scripts/check_boundaries.py",
+        )
+        self.assertTrue(
+            any("test_cognition_dependencies.py" in cmd for cmd in dep_commands),
+            "cognition_ci.GATES['dependencies'] must invoke test_cognition_dependencies.py",
+        )
+
+        # 2. Fast Cargo lockfile gate in .github/workflows/monorepo-ci.yml must also execute
+        #    scripts/check_boundaries.py and scripts/tests/test_cognition_dependencies.py on
+        #    any pull_request that touches Cargo.lock.
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self._assert_pull_request_triggers_on_cargo_lock(
+            ".github/workflows/monorepo-ci.yml", monorepo_workflow
+        )
+
+        monorepo_jobs = self._extract_top_level_block(monorepo_workflow, "jobs")
+        metadata_gate = self._extract_indented_block(
+            monorepo_jobs, "workspace-metadata-gate", indent=2
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/check_boundaries.py",
+        )
+        self.assertIn(
+            "scripts/tests/test_cognition_dependencies.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/tests/test_cognition_dependencies.py",
+        )
+
+        detect_changes = self._extract_indented_block(monorepo_jobs, "detect-changes", indent=2)
+        self.assertIn(
+            r"Cargo\.lock",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track Cargo.lock",
+        )
+        self.assertIn(
+            r"config/cognition-dependencies\.json",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track config/cognition-dependencies.json",
+        )
+
+    def test_check_boundaries_ci_parity_with_precommit_and_agents(self):
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            monorepo_workflow,
+            "monorepo-ci.yml must invoke scripts/check_boundaries.py",
+        )
+
+        precommit_text = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hook_match = re.search(
+            r"(?ms)^(?P<indent>\s*)-\s+id:\s*check-boundaries\s*\n"
+            r"(?P<body>.*?)(?=^(?P=indent)-\s+id:|^\s*-\s+repo:|\Z)",
+            precommit_text,
+        )
+        self.assertIsNotNone(
+            hook_match,
+            ".pre-commit-config.yaml must register a check-boundaries hook for scripts/check_boundaries.py",
+        )
+        hook_body = hook_match.group("body")
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+entry:\s*python3 scripts/check_boundaries\.py\s*$",
+            "check-boundaries pre-commit hook must invoke python3 scripts/check_boundaries.py",
+        )
+        self.assertRegex(
+            hook_body,
+            r"(?m)^\s+pass_filenames:\s*false\s*$",
+            "check-boundaries pre-commit hook must set pass_filenames: false",
+        )
+
+        agents_text = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 scripts/check_boundaries.py",
+            agents_text,
+            "AGENTS.md must document python3 scripts/check_boundaries.py",
         )

@@ -12,13 +12,13 @@ epistêmica entre pesquisa computacional (``H0–H3``) e ensaio físico/qualific
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from reality_compiler.canonical_ids import loads_strict_json_object
 from reality_compiler.ir_contracts import (
     FORBIDDEN_PROMOTION_SOURCES,
     PROTECTED_EMPIRICAL_CATEGORIES,
@@ -479,22 +479,17 @@ class HardwareRdEvidenceArtifact:
                 "FAIL_CLOSED: metadata_jcs deve ser uma string JSON."
             )
         try:
-            parsed_meta = json.loads(self.metadata_jcs)
-        except json.JSONDecodeError as exc:
+            parsed_meta = loads_strict_json_object(self.metadata_jcs, context="metadata_jcs")
+        except ValueError as exc:
             raise HardwareRdSchemaValidationError(
                 f"FAIL_CLOSED: metadata_jcs inválido: {exc}"
             ) from exc
-        if not isinstance(parsed_meta, dict):
-            raise HardwareRdSchemaValidationError(
-                "FAIL_CLOSED: metadata_jcs deve serializar um objeto JSON."
-            )
         canonical_meta = canonicalize_jcs(parsed_meta)
         object.__setattr__(self, "metadata_jcs", canonical_meta)
 
     def parsed_metadata(self) -> dict[str, Any]:
         """Retorna cópia deserializada do objeto JSON canônico em ``metadata_jcs``."""
-        loaded = json.loads(self.metadata_jcs)
-        return dict(loaded)
+        return loads_strict_json_object(self.metadata_jcs, context="metadata_jcs")
 
 
 @dataclass(frozen=True)

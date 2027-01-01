@@ -10,9 +10,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arkhe_core::pqc_auth::{
+    sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65, verify_hybrid_ed25519_ml_dsa_65,
+    verify_ml_dsa_65, PqcAuthProfile, TokenAlg, FIPS204_CTX_AUTH_RFC9421_V1,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Chave pública confiável para verificação RFC 9421 cripto-ágil (`Ed25519`, `ML-DSA-65` ou híbrida).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rfc9421VerifyingKey {
+    Ed25519([u8; 32]),
+    MlDsa65(Vec<u8>),
+    HybridEd25519MlDsa65 {
+        ed25519: [u8; 32],
+        ml_dsa_65: Vec<u8>,
+    },
+}
 
 pub const DEFAULT_MAX_AGE_SECONDS: i64 = 60;
 pub const DEFAULT_MAX_FUTURE_SKEW_SECONDS: i64 = 5;
@@ -292,7 +307,7 @@ pub fn parse_signature_input(header_value: &str) -> Option<ParsedSignatureInput>
     })
 }
 
-pub fn parse_signature_header(header_value: &str, expected_label: &str) -> Option<[u8; 64]> {
+pub fn parse_signature_header_bytes(header_value: &str, expected_label: &str) -> Option<Vec<u8>> {
     let trimmed = header_value.trim();
     let eq = trimmed.find('=')?;
     let label = &trimmed[..eq];
@@ -300,8 +315,13 @@ pub fn parse_signature_header(header_value: &str, expected_label: &str) -> Optio
         return None;
     }
     let inner = trimmed[eq + 1..].strip_prefix(':')?.strip_suffix(':')?;
-    let bytes = base64_decode_strict(inner).ok()?;
-    bytes.try_into().ok()
+    base64_decode_strict(inner).ok()
+}
+
+pub fn parse_signature_header(header_value: &str, expected_label: &str) -> Option<[u8; 64]> {
+    parse_signature_header_bytes(header_value, expected_label)?
+        .try_into()
+        .ok()
 }
 
 fn resolve_component_value(
@@ -440,13 +460,168 @@ pub fn sign_0x_http_response(
     Ok((request, response))
 }
 
-/// Verify an HTTP response signed by 0x (or a pinned test key) under RFC 9421 Ed25519.
+/// Assina uma troca HTTP RFC 9421 no perfil híbrido `ed25519+ml-dsa-65` sob [`FIPS204_CTX_AUTH_RFC9421_V1`].
+pub fn sign_http_response_hybrid(
+    mut request: HttpRequestEvidence,
+    mut response: HttpResponseEvidence,
+    ed25519_key: &SigningKey,
+    mldsa65_sk: &[u8],
+    key_id: &str,
+    created: i64,
+    tag: &str,
+) -> Result<(HttpRequestEvidence, HttpResponseEvidence), String> {
+    let req_bytes = base64_decode_strict(&request.body_base64)?;
+    let res_bytes = base64_decode_strict(&response.body_base64)?;
+    request
+        .headers
+        .insert("accept-signature".to_string(), "sig=()".to_string());
+    request
+        .headers
+        .entry("content-type".to_string())
+        .or_insert_with(|| "application/json".to_string());
+    request.headers.insert(
+        "content-digest".to_string(),
+        format_content_digest(&req_bytes),
+    );
+    response
+        .headers
+        .entry("content-type".to_string())
+        .or_insert_with(|| "application/json".to_string());
+    response.headers.insert(
+        "content-digest".to_string(),
+        format_content_digest(&res_bytes),
+    );
+    let components: Vec<String> = vec![
+        "\"@status\"".to_string(),
+        "\"content-type\"".to_string(),
+        "\"content-digest\"".to_string(),
+        "\"@method\";req".to_string(),
+        "\"@authority\";req".to_string(),
+        "\"@path\";req".to_string(),
+        "\"@query\";req".to_string(),
+        "\"content-digest\";req".to_string(),
+    ];
+    let params_value = format!(
+        "({});created={};keyid=\"{}\";alg=\"ed25519+ml-dsa-65\";tag=\"{}\"",
+        components.join(" "),
+        created,
+        key_id,
+        tag
+    );
+    let sig_base = build_signature_base(&components, &params_value, &request, &response)?;
+    let sig = sign_hybrid_ed25519_ml_dsa_65(
+        &ed25519_key.to_bytes(),
+        mldsa65_sk,
+        &sig_base,
+        FIPS204_CTX_AUTH_RFC9421_V1,
+    )
+    .map_err(|e| format!("falha ao assinar RFC 9421 híbrido: {e}"))?;
+    response
+        .headers
+        .insert("signature-input".to_string(), format!("sig={params_value}"));
+    response.headers.insert(
+        "signature".to_string(),
+        format!("sig=:{}:", base64_encode(&sig)),
+    );
+    Ok((request, response))
+}
+
+/// Assina uma troca HTTP RFC 9421 em `ml-dsa-65` puro sob [`FIPS204_CTX_AUTH_RFC9421_V1`].
+pub fn sign_http_response_ml_dsa_65(
+    mut request: HttpRequestEvidence,
+    mut response: HttpResponseEvidence,
+    mldsa65_sk: &[u8],
+    key_id: &str,
+    created: i64,
+    tag: &str,
+) -> Result<(HttpRequestEvidence, HttpResponseEvidence), String> {
+    let req_bytes = base64_decode_strict(&request.body_base64)?;
+    let res_bytes = base64_decode_strict(&response.body_base64)?;
+    request
+        .headers
+        .insert("accept-signature".to_string(), "sig=()".to_string());
+    request
+        .headers
+        .entry("content-type".to_string())
+        .or_insert_with(|| "application/json".to_string());
+    request.headers.insert(
+        "content-digest".to_string(),
+        format_content_digest(&req_bytes),
+    );
+    response
+        .headers
+        .entry("content-type".to_string())
+        .or_insert_with(|| "application/json".to_string());
+    response.headers.insert(
+        "content-digest".to_string(),
+        format_content_digest(&res_bytes),
+    );
+    let components: Vec<String> = vec![
+        "\"@status\"".to_string(),
+        "\"content-type\"".to_string(),
+        "\"content-digest\"".to_string(),
+        "\"@method\";req".to_string(),
+        "\"@authority\";req".to_string(),
+        "\"@path\";req".to_string(),
+        "\"@query\";req".to_string(),
+        "\"content-digest\";req".to_string(),
+    ];
+    let params_value = format!(
+        "({});created={};keyid=\"{}\";alg=\"ml-dsa-65\";tag=\"{}\"",
+        components.join(" "),
+        created,
+        key_id,
+        tag
+    );
+    let sig_base = build_signature_base(&components, &params_value, &request, &response)?;
+    let sig = sign_ml_dsa_65(mldsa65_sk, &sig_base, FIPS204_CTX_AUTH_RFC9421_V1)
+        .map_err(|e| format!("falha ao assinar RFC 9421 ML-DSA-65: {e}"))?;
+    response
+        .headers
+        .insert("signature-input".to_string(), format!("sig={params_value}"));
+    response.headers.insert(
+        "signature".to_string(),
+        format!("sig=:{}:", base64_encode(&sig)),
+    );
+    Ok((request, response))
+}
+
+/// Verify an HTTP response signed by 0x (or a pinned test key) under RFC 9421 Ed25519 (transicional pré-2028).
 /// Does NOT perform replay storage I/O itself; returns `response_signature_digest` so the
 /// caller's durable store (e.g. SQLite WAL) records single-use ONLY when `result.ok == true`.
 pub fn verify_0x_http_response(
     request: &HttpRequestEvidence,
     response: &HttpResponseEvidence,
     trusted_keys: &BTreeMap<String, [u8; 32]>,
+    now_unix_seconds: i64,
+    max_age_seconds: i64,
+    max_future_skew_seconds: i64,
+    expected_tag: &str,
+) -> Rfc9421VerificationResult {
+    let converted: BTreeMap<String, Rfc9421VerifyingKey> = trusted_keys
+        .iter()
+        .map(|(k, v)| (k.clone(), Rfc9421VerifyingKey::Ed25519(*v)))
+        .collect();
+    verify_http_response_with_profile(
+        request,
+        response,
+        &converted,
+        &PqcAuthProfile::transitional(),
+        now_unix_seconds,
+        max_age_seconds,
+        max_future_skew_seconds,
+        expected_tag,
+    )
+}
+
+/// Verifica uma resposta HTTP RFC 9421 cripto-ágil (`ed25519+ml-dsa-65`, `ml-dsa-65` ou
+/// `ed25519` legado pré-2028) aplicando [`PqcAuthProfile`] em modo fail-closed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_http_response_with_profile(
+    request: &HttpRequestEvidence,
+    response: &HttpResponseEvidence,
+    trusted_keys: &BTreeMap<String, Rfc9421VerifyingKey>,
+    profile: &PqcAuthProfile,
     now_unix_seconds: i64,
     max_age_seconds: i64,
     max_future_skew_seconds: i64,
@@ -598,7 +773,7 @@ pub fn verify_0x_http_response(
             None,
         );
     };
-    let Some(sig_bytes) = parse_signature_header(sig_hdr, &parsed_input.label) else {
+    let Some(sig_bytes) = parse_signature_header_bytes(sig_hdr, &parsed_input.label) else {
         return fail(
             "INVALID_SIGNATURE_HEADER",
             "Malformed RFC 9421 Signature header.".to_string(),
@@ -633,11 +808,29 @@ pub fn verify_0x_http_response(
         }
     }
 
-    // 5. Verify algorithm, tag, freshness window, and pinned keyid
-    if parsed_input.alg.as_deref() != Some("ed25519") {
+    // 5. Verify algorithm, PQC transition policy, tag, freshness window, and pinned keyid
+    let Some(alg_str) = parsed_input.alg.as_deref() else {
         return fail(
             "UNSUPPORTED_SIGNATURE_ALG",
-            format!("Expected alg=\"ed25519\", received {:?}.", parsed_input.alg),
+            "Missing alg parameter in Signature-Input.".to_string(),
+            parsed_input.key_id.clone(),
+            parsed_input.created,
+            None,
+        );
+    };
+    let Ok(alg) = TokenAlg::from_rfc9421_alg(alg_str) else {
+        return fail(
+            "UNSUPPORTED_SIGNATURE_ALG",
+            format!("Unsupported RFC 9421 alg {:?}.", parsed_input.alg),
+            parsed_input.key_id.clone(),
+            parsed_input.created,
+            None,
+        );
+    };
+    if let Err(err) = profile.enforce_algorithm(alg, None, now_unix_seconds) {
+        return fail(
+            "LEGACY_ALG_REJECTED_PQC_STRICT",
+            format!("Algoritmo RFC 9421 rejeitado pela política PQC: {err}"),
             parsed_input.key_id.clone(),
             parsed_input.created,
             None,
@@ -693,7 +886,7 @@ pub fn verify_0x_http_response(
             Some(age_seconds),
         );
     };
-    let Some(pub_bytes) = trusted_keys.get(key_id) else {
+    let Some(pinned_key) = trusted_keys.get(key_id) else {
         return fail(
             "UNTRUSTED_0X_KEY_ID",
             format!("Key id '{key_id}' is not in the pinned external trust store."),
@@ -702,17 +895,8 @@ pub fn verify_0x_http_response(
             Some(age_seconds),
         );
     };
-    let Ok(vk) = VerifyingKey::from_bytes(pub_bytes) else {
-        return fail(
-            "INVALID_PINNED_PUBLIC_KEY",
-            format!("Pinned public key for '{key_id}' is not a valid Ed25519 point."),
-            Some(key_id.to_string()),
-            Some(created),
-            Some(age_seconds),
-        );
-    };
 
-    // 6. Reconstruct canonical RFC 9421 signature base and verify strict Ed25519 signature
+    // 6. Reconstruct canonical RFC 9421 signature base and verify signature according to alg
     let sig_base = match build_signature_base(
         &parsed_input.components,
         &parsed_input.params_value,
@@ -730,15 +914,93 @@ pub fn verify_0x_http_response(
             )
         }
     };
-    let sig = Signature::from_bytes(&sig_bytes);
-    if vk.verify_strict(&sig_base, &sig).is_err() {
-        return fail(
-            "INVALID_0X_ED25519_SIGNATURE",
-            "Ed25519 signature verification failed against canonical RFC 9421 base.".to_string(),
-            Some(key_id.to_string()),
-            Some(created),
-            Some(age_seconds),
-        );
+    match (alg, pinned_key) {
+        (
+            TokenAlg::ED25519_LEGACY_PRE_2028,
+            Rfc9421VerifyingKey::Ed25519(pub_bytes)
+            | Rfc9421VerifyingKey::HybridEd25519MlDsa65 {
+                ed25519: pub_bytes, ..
+            },
+        ) => {
+            let Ok(vk) = VerifyingKey::from_bytes(pub_bytes) else {
+                return fail(
+                    "INVALID_PINNED_PUBLIC_KEY",
+                    format!("Pinned public key for '{key_id}' is not a valid Ed25519 point."),
+                    Some(key_id.to_string()),
+                    Some(created),
+                    Some(age_seconds),
+                );
+            };
+            let Ok(sig) = Signature::from_slice(&sig_bytes) else {
+                return fail(
+                    "INVALID_SIGNATURE_HEADER",
+                    "Invalid Ed25519 signature length in RFC 9421 Signature header.".to_string(),
+                    Some(key_id.to_string()),
+                    Some(created),
+                    Some(age_seconds),
+                );
+            };
+            if vk.verify_strict(&sig_base, &sig).is_err() {
+                return fail(
+                    "INVALID_0X_ED25519_SIGNATURE",
+                    "Ed25519 signature verification failed against canonical RFC 9421 base."
+                        .to_string(),
+                    Some(key_id.to_string()),
+                    Some(created),
+                    Some(age_seconds),
+                );
+            }
+        }
+        (
+            TokenAlg::HYBRID_ED25519_ML_DSA_65,
+            Rfc9421VerifyingKey::HybridEd25519MlDsa65 { ed25519, ml_dsa_65 },
+        ) => {
+            if verify_hybrid_ed25519_ml_dsa_65(
+                ed25519,
+                ml_dsa_65,
+                &sig_base,
+                &sig_bytes,
+                FIPS204_CTX_AUTH_RFC9421_V1,
+            )
+            .is_err()
+            {
+                return fail(
+                    "INVALID_RFC9421_PQC_SIGNATURE",
+                    "Hybrid Ed25519+ML-DSA-65 signature verification failed against canonical RFC 9421 base.".to_string(),
+                    Some(key_id.to_string()),
+                    Some(created),
+                    Some(age_seconds),
+                );
+            }
+        }
+        (TokenAlg::ML_DSA_65, Rfc9421VerifyingKey::MlDsa65(ml_dsa_65)) => {
+            if verify_ml_dsa_65(
+                ml_dsa_65,
+                &sig_base,
+                &sig_bytes,
+                FIPS204_CTX_AUTH_RFC9421_V1,
+            )
+            .is_err()
+            {
+                return fail(
+                    "INVALID_RFC9421_PQC_SIGNATURE",
+                    "ML-DSA-65 signature verification failed against canonical RFC 9421 base."
+                        .to_string(),
+                    Some(key_id.to_string()),
+                    Some(created),
+                    Some(age_seconds),
+                );
+            }
+        }
+        _ => {
+            return fail(
+                "INVALID_PINNED_PUBLIC_KEY",
+                format!("Pinned key type for '{key_id}' does not match alg {alg:?}."),
+                Some(key_id.to_string()),
+                Some(created),
+                Some(age_seconds),
+            );
+        }
     }
 
     // 7. Compute deterministic BLAKE3 single-use consumption digest
@@ -877,5 +1139,108 @@ mod tests {
             err_res.to_string().contains("unknown field"),
             "esperado erro de campo desconhecido em HttpResponseEvidence, obtido: {err_res}"
         );
+    }
+
+    #[test]
+    fn rfc9421_accepts_hybrid_and_mldsa65_and_rejects_ed25519_under_pqc_strict() {
+        let ed_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+        let ed_pk = ed_sk.verifying_key().to_bytes();
+        let (pqc_pk, pqc_sk) = arkhe_core::pqc_auth::keygen_ml_dsa_65_from_seed(&[0x62u8; 32]);
+        let created = 1_830_297_700;
+        let now = created + 5;
+
+        let req = HttpRequestEvidence {
+            method: "POST".to_string(),
+            authority: "api.arkhe.cloud".to_string(),
+            path: "/v1/verify".to_string(),
+            query: Some("?strict=1".to_string()),
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(br#"{"digest":"abc"}"#),
+        };
+        let res = HttpResponseEvidence {
+            status: 200,
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(br#"{"ok":true}"#),
+        };
+
+        let mut trusted = BTreeMap::new();
+        trusted.insert(
+            "kid-hybrid".to_string(),
+            Rfc9421VerifyingKey::HybridEd25519MlDsa65 {
+                ed25519: ed_pk,
+                ml_dsa_65: pqc_pk.clone(),
+            },
+        );
+        trusted.insert(
+            "kid-mldsa".to_string(),
+            Rfc9421VerifyingKey::MlDsa65(pqc_pk),
+        );
+        trusted.insert("kid-ed".to_string(), Rfc9421VerifyingKey::Ed25519(ed_pk));
+
+        let strict = PqcAuthProfile::pqc_strict();
+
+        let (req_h, res_h) = sign_http_response_hybrid(
+            req.clone(),
+            res.clone(),
+            &ed_sk,
+            &pqc_sk,
+            "kid-hybrid",
+            created,
+            DEFAULT_0X_TAG,
+        )
+        .unwrap();
+        let ok_h = verify_http_response_with_profile(
+            &req_h,
+            &res_h,
+            &trusted,
+            &strict,
+            now,
+            DEFAULT_MAX_AGE_SECONDS,
+            DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+            DEFAULT_0X_TAG,
+        );
+        assert!(
+            ok_h.ok,
+            "híbrido RFC 9421 deve passar sob pqc_strict: {ok_h:?}"
+        );
+
+        let (req_p, res_p) = sign_http_response_ml_dsa_65(
+            req.clone(),
+            res.clone(),
+            &pqc_sk,
+            "kid-mldsa",
+            created,
+            DEFAULT_0X_TAG,
+        )
+        .unwrap();
+        let ok_p = verify_http_response_with_profile(
+            &req_p,
+            &res_p,
+            &trusted,
+            &strict,
+            now,
+            DEFAULT_MAX_AGE_SECONDS,
+            DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+            DEFAULT_0X_TAG,
+        );
+        assert!(
+            ok_p.ok,
+            "ML-DSA-65 RFC 9421 deve passar sob pqc_strict: {ok_p:?}"
+        );
+
+        // Ed25519 isolado deve falhar fechado sob pqc_strict.
+        let (req_e, res_e) = sign_0x_http_response(req, res, &ed_sk, "kid-ed", created).unwrap();
+        let rej = verify_http_response_with_profile(
+            &req_e,
+            &res_e,
+            &trusted,
+            &strict,
+            now,
+            DEFAULT_MAX_AGE_SECONDS,
+            DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+            DEFAULT_0X_TAG,
+        );
+        assert!(!rej.ok);
+        assert_eq!(rej.code, "LEGACY_ALG_REJECTED_PQC_STRICT");
     }
 }

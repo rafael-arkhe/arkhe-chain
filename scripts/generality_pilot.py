@@ -5,8 +5,15 @@ import hashlib
 import json
 import math
 import random
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from tool_broker import parse_strict_json  # noqa: E402
 
 ARMS = ("A", "B", "C")
 
@@ -170,12 +177,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=20261026)
     args = parser.parse_args()
-    tasks = json.loads(args.tasks.read_text(encoding="utf-8"))
-    agenda = json.loads(args.schedule.read_text(encoding="utf-8")) if args.schedule else None
+    tasks = parse_strict_json(args.tasks.read_bytes())
+    agenda = parse_strict_json(args.schedule.read_bytes()) if args.schedule else None
     result = (
         summarize(
             tasks,
-            json.loads(args.records.read_text(encoding="utf-8")),
+            parse_strict_json(args.records.read_bytes()),
             agenda=agenda,
             phase=args.phase,
         )

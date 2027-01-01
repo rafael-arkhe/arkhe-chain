@@ -1,4 +1,10 @@
-//! Keycloak authentication. Never derive a JWT tenant from caller headers.
+//! Autenticação Keycloak OIDC e tokens internos cripto-ágeis PQC (`ML-DSA-65` /
+//! híbrido `Ed25519+ML-DSA-65`). Nunca derivar tenant JWT a partir de cabeçalhos do chamador.
+use arkhe_core::pqc_auth::{
+    sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65, verify_hybrid_ed25519_ml_dsa_65,
+    verify_ml_dsa_65, PqcAuthError, PqcAuthProfile, TokenAlg, FIPS204_CTX_AUTH_ASK_INTERNAL_V1,
+    MLDSA65_PK_LEN, PQC_STRICT_CUTOFF_UNIX,
+};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -9,7 +15,8 @@ use axum_keycloak_auth::{
     layer::KeycloakAuthLayer,
     PassthroughMode, Url,
 };
-use serde::Deserialize;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
+use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -43,10 +50,222 @@ struct TenantClaims {
     nbf: Option<u64>,
 }
 
+/// Entrada JWK interna cripto-ágil (`ML-DSA-65` ou híbrido `Ed25519+ML-DSA-65`) para tokens internos do `arkhe-ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalPqcJwk {
+    pub kid: String,
+    pub alg: TokenAlg,
+    #[serde(default)]
+    pub ed25519_public_key_hex: Option<String>,
+    pub ml_dsa_65_public_key_hex: String,
+}
+
+/// Configuração de verificação de tokens internos PQC/híbridos no `arkhe-ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalPqcAuthConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub jwks: Vec<InternalPqcJwk>,
+}
+
+/// Claims verificadas de um token JWT interno PQC/híbrido do `arkhe-ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalPqcClaims {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub tenant_id: String,
+    pub typ: String,
+    pub iat: i64,
+    #[serde(default)]
+    pub nbf: Option<i64>,
+    pub exp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJwtHeader {
+    alg: String,
+    #[serde(default)]
+    typ: Option<String>,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+/// Emite um JWT interno `arkhe-ask` assinado em `Ed25519+ML-DSA-65` sob [`FIPS204_CTX_AUTH_ASK_INTERNAL_V1`].
+pub fn sign_internal_pqc_jwt_hybrid(
+    kid: &str,
+    claims: &InternalPqcClaims,
+    ed25519_seed: [u8; 32],
+    mldsa65_sk: &[u8],
+) -> Result<String, String> {
+    let header = RawJwtHeader {
+        alg: TokenAlg::HYBRID_ED25519_ML_DSA_65.jws_alg().to_string(),
+        typ: Some("JWT".to_string()),
+        kid: Some(kid.to_string()),
+    };
+    let h = B64URL.encode(serde_json::to_vec(&header).map_err(|e| e.to_string())?);
+    let p = B64URL.encode(serde_json::to_vec(claims).map_err(|e| e.to_string())?);
+    let input = format!("{h}.{p}");
+    let sig = sign_hybrid_ed25519_ml_dsa_65(
+        &ed25519_seed,
+        mldsa65_sk,
+        input.as_bytes(),
+        FIPS204_CTX_AUTH_ASK_INTERNAL_V1,
+    )
+    .map_err(|e| format!("falha ao assinar JWT interno híbrido: {e}"))?;
+    Ok(format!("{input}.{}", B64URL.encode(sig)))
+}
+
+/// Emite um JWT interno `arkhe-ask` assinado em `ML-DSA-65` puro sob [`FIPS204_CTX_AUTH_ASK_INTERNAL_V1`].
+pub fn sign_internal_pqc_jwt_ml_dsa_65(
+    kid: &str,
+    claims: &InternalPqcClaims,
+    mldsa65_sk: &[u8],
+) -> Result<String, String> {
+    let header = RawJwtHeader {
+        alg: TokenAlg::ML_DSA_65.jws_alg().to_string(),
+        typ: Some("JWT".to_string()),
+        kid: Some(kid.to_string()),
+    };
+    let h = B64URL.encode(serde_json::to_vec(&header).map_err(|e| e.to_string())?);
+    let p = B64URL.encode(serde_json::to_vec(claims).map_err(|e| e.to_string())?);
+    let input = format!("{h}.{p}");
+    let sig = sign_ml_dsa_65(
+        mldsa65_sk,
+        input.as_bytes(),
+        FIPS204_CTX_AUTH_ASK_INTERNAL_V1,
+    )
+    .map_err(|e| format!("falha ao assinar JWT interno ML-DSA-65: {e}"))?;
+    Ok(format!("{input}.{}", B64URL.encode(sig)))
+}
+
+/// Verifica um JWT interno PQC/híbrido do `arkhe-ask` em modo fail-closed.
+pub fn verify_internal_pqc_jwt(
+    raw: &str,
+    cfg: &InternalPqcAuthConfig,
+    profile: &PqcAuthProfile,
+    now_unix: i64,
+) -> Result<InternalPqcClaims, String> {
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() != 3 {
+        return Err("JWT interno malformado".into());
+    }
+    let header_bytes = B64URL
+        .decode(parts[0])
+        .map_err(|_| "base64url de cabeçalho JWT interno inválido")?;
+    let header: RawJwtHeader = arkhe_core::canonical::from_strict_json_slice(&header_bytes)
+        .map_err(|_| "cabeçalho JWT interno inválido")?;
+    let alg = TokenAlg::from_jws_alg(&header.alg)
+        .map_err(|_| format!("algoritmo JWT interno não suportado: {}", header.alg))?;
+    if !alg.is_pqc_ready() {
+        return Err("token interno exige algoritmo PQC (ML-DSA-65 ou Ed25519+ML-DSA-65)".into());
+    }
+    profile
+        .enforce_algorithm(alg, Some(&cfg.issuer), now_unix)
+        .map_err(|e| format!("política PQC rejeitou token interno: {e}"))?;
+    let kid = header
+        .kid
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or("kid ausente no token interno PQC")?;
+    let jwk = cfg
+        .jwks
+        .iter()
+        .find(|j| j.kid == kid && j.alg == alg)
+        .ok_or_else(|| format!("kid interno PQC desconhecido: {kid}"))?;
+    let pqc_pk = hex::decode(&jwk.ml_dsa_65_public_key_hex)
+        .map_err(|_| "chave pública ML-DSA-65 interna em hex inválido")?;
+    if pqc_pk.len() != MLDSA65_PK_LEN {
+        return Err(format!(
+            "chave pública ML-DSA-65 interna deve ter {MLDSA65_PK_LEN} bytes"
+        ));
+    }
+    let sig_bytes = B64URL
+        .decode(parts[2])
+        .map_err(|_| "assinatura JWT interna em base64url inválido")?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    match alg {
+        TokenAlg::ML_DSA_65 => verify_ml_dsa_65(
+            &pqc_pk,
+            signing_input.as_bytes(),
+            &sig_bytes,
+            FIPS204_CTX_AUTH_ASK_INTERNAL_V1,
+        )
+        .map_err(|e| format!("falha na verificação ML-DSA-65 interna: {e}"))?,
+        TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+            let ed_hex = jwk
+                .ed25519_public_key_hex
+                .as_deref()
+                .ok_or("chave pública Ed25519 ausente no JWK híbrido interno")?;
+            let ed_bytes =
+                hex::decode(ed_hex).map_err(|_| "chave pública Ed25519 interna em hex inválido")?;
+            let ed_pk: [u8; 32] = ed_bytes
+                .try_into()
+                .map_err(|_| "chave pública Ed25519 interna deve ter 32 bytes")?;
+            verify_hybrid_ed25519_ml_dsa_65(
+                &ed_pk,
+                &pqc_pk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_ASK_INTERNAL_V1,
+            )
+            .map_err(|e| format!("falha na verificação híbrida interna: {e}"))?;
+        }
+        _ => return Err("algoritmo não PQC rejeitado no verificador interno".into()),
+    }
+    let payload_bytes = B64URL
+        .decode(parts[1])
+        .map_err(|_| "payload JWT interno em base64url inválido")?;
+    let claims: InternalPqcClaims = arkhe_core::canonical::from_strict_json_slice(&payload_bytes)
+        .map_err(|_| "claims JWT internas inválidas")?;
+    if claims.iss != cfg.issuer
+        || claims.aud != cfg.audience
+        || claims.sub.trim().is_empty()
+        || claims.tenant_id.trim().is_empty()
+        || claims.typ != "Bearer"
+    {
+        return Err("claims de emissor/audiência/tenant/typ do token interno inválidas".into());
+    }
+    if claims.exp <= now_unix || claims.iat > now_unix || claims.nbf.is_some_and(|n| n > now_unix) {
+        return Err("token interno PQC expirado ou ainda não válido".into());
+    }
+    Ok(claims)
+}
+
+/// Avalia a política PQC para o algoritmo declarado no cabeçalho de um token JWT bruto,
+/// impondo rejeição fail-closed para `RS256` fora da allowlist externa, após a janela de
+/// depreciação ou sob `pqc_strict`.
+pub fn evaluate_token_alg_policy(
+    raw_jwt: &str,
+    expected_external_issuer: &str,
+    profile: &PqcAuthProfile,
+    now_unix: i64,
+) -> Result<TokenAlg, PqcAuthError> {
+    let header_b64 = raw_jwt
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PqcAuthError::UnsupportedAlgorithm("malformed_jwt".into()))?;
+    let header_bytes = B64URL
+        .decode(header_b64)
+        .map_err(|_| PqcAuthError::UnsupportedAlgorithm("invalid_header_b64".into()))?;
+    let header: RawJwtHeader = arkhe_core::canonical::from_strict_json_slice(&header_bytes)
+        .map_err(|_| PqcAuthError::UnsupportedAlgorithm("invalid_header_json".into()))?;
+    let alg = TokenAlg::from_jws_alg(&header.alg)?;
+    profile.enforce_algorithm(alg, Some(expected_external_issuer), now_unix)?;
+    Ok(alg)
+}
+
 #[derive(Clone)]
 pub struct KeycloakAuth {
     validator: Arc<KeycloakAuthLayer<String, TenantClaims>>,
     issuer: String,
+    pqc_profile: PqcAuthProfile,
+    internal_pqc: Option<Arc<InternalPqcAuthConfig>>,
 }
 
 impl KeycloakAuth {
@@ -147,10 +366,26 @@ impl KeycloakAuth {
             .persist_raw_claims(true)
             .expected_audiences(vec![audience.to_string()])
             .build();
+        let pqc_profile =
+            PqcAuthProfile::with_external_rs256_idp(issuer.clone(), PQC_STRICT_CUTOFF_UNIX);
         Ok(Self {
             validator: Arc::new(validator),
             issuer,
+            pqc_profile,
+            internal_pqc: None,
         })
+    }
+
+    /// Sobrescreve o perfil de política PQC (por exemplo [`PqcAuthProfile::pqc_strict`] pós-2028).
+    pub fn with_pqc_profile(mut self, profile: PqcAuthProfile) -> Self {
+        self.pqc_profile = profile;
+        self
+    }
+
+    /// Habilita verificação de tokens internos `ML-DSA-65` e híbridos `Ed25519+ML-DSA-65`.
+    pub fn with_internal_pqc_auth(mut self, config: InternalPqcAuthConfig) -> Self {
+        self.internal_pqc = Some(Arc::new(config));
+        self
     }
 
     pub async fn from_env() -> Result<Self, String> {
@@ -198,6 +433,31 @@ pub async fn authenticate(
     else {
         return unauthorized();
     };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+
+    let Ok(alg) = evaluate_token_alg_policy(raw, &auth.issuer, &auth.pqc_profile, now_i64) else {
+        return unauthorized();
+    };
+
+    if alg.is_pqc_ready() {
+        let Some(internal_cfg) = auth.internal_pqc.as_deref() else {
+            return unauthorized();
+        };
+        let Ok(internal_claims) =
+            verify_internal_pqc_jwt(raw, internal_cfg, &auth.pqc_profile, now_i64)
+        else {
+            return unauthorized();
+        };
+        request
+            .extensions_mut()
+            .insert(Tenant(internal_claims.tenant_id));
+        return next.run(request).await;
+    }
+
     let Ok(Ok((claims, token))) = tokio::time::timeout(
         Duration::from_secs(10),
         auth.validator.validate_raw_token(raw),
@@ -207,10 +467,6 @@ pub async fn authenticate(
         return unauthorized();
     };
     // 0.8.1 verifies signature/audience/expiry, but does not enforce issuer or nbf.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     if token.issuer != auth.issuer
         || token.subject.trim().is_empty()
         || token.extra.nbf.is_some_and(|nbf| nbf > now)
@@ -899,5 +1155,98 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[test]
+    fn internal_pqc_tokens_and_rs256_external_idp_guard_enforce_fail_closed() {
+        let ed_seed = [0x81u8; 32];
+        let ed_pk_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&ed_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let (pqc_pk, pqc_sk) = arkhe_core::pqc_auth::keygen_ml_dsa_65_from_seed(&[0x82u8; 32]);
+        let pqc_pk_hex = hex::encode(&pqc_pk);
+
+        let cfg = InternalPqcAuthConfig {
+            issuer: "https://internal.arkhe.cloud".into(),
+            audience: "arkhe-ask".into(),
+            jwks: vec![
+                InternalPqcJwk {
+                    kid: "ask-hybrid-1".into(),
+                    alg: TokenAlg::HYBRID_ED25519_ML_DSA_65,
+                    ed25519_public_key_hex: Some(ed_pk_hex),
+                    ml_dsa_65_public_key_hex: pqc_pk_hex.clone(),
+                },
+                InternalPqcJwk {
+                    kid: "ask-mldsa-1".into(),
+                    alg: TokenAlg::ML_DSA_65,
+                    ed25519_public_key_hex: None,
+                    ml_dsa_65_public_key_hex: pqc_pk_hex,
+                },
+            ],
+        };
+        let now_post_2028 = PQC_STRICT_CUTOFF_UNIX + 60;
+        let claims = InternalPqcClaims {
+            iss: cfg.issuer.clone(),
+            aud: cfg.audience.clone(),
+            sub: "svc-worker-1".into(),
+            tenant_id: "tenant-acme".into(),
+            typ: "Bearer".into(),
+            iat: now_post_2028 - 10,
+            nbf: Some(now_post_2028 - 10),
+            exp: now_post_2028 + 300,
+        };
+        let strict = PqcAuthProfile::pqc_strict();
+
+        let hybrid_tok =
+            sign_internal_pqc_jwt_hybrid("ask-hybrid-1", &claims, ed_seed, &pqc_sk).unwrap();
+        assert_eq!(
+            verify_internal_pqc_jwt(&hybrid_tok, &cfg, &strict, now_post_2028).unwrap(),
+            claims
+        );
+        let mldsa_tok = sign_internal_pqc_jwt_ml_dsa_65("ask-mldsa-1", &claims, &pqc_sk).unwrap();
+        assert_eq!(
+            verify_internal_pqc_jwt(&mldsa_tok, &cfg, &strict, now_post_2028).unwrap(),
+            claims
+        );
+
+        // Construir cabeçalho RS256 legado para validar a guarda de allowlist/janela/pqc_strict.
+        let rs256_header = B64URL.encode(br#"{"alg":"RS256","typ":"JWT","kid":"kc-1"}"#);
+        let rs256_jwt = format!("{rs256_header}.e30.c2ln");
+        let kc_issuer = "https://keycloak.arkhe.internal/realms/prod";
+        let transitional =
+            PqcAuthProfile::with_external_rs256_idp(kc_issuer, PQC_STRICT_CUTOFF_UNIX);
+
+        // Pré-2028 + IdP na allowlist -> permitido em modo transicional.
+        assert_eq!(
+            evaluate_token_alg_policy(
+                &rs256_jwt,
+                kc_issuer,
+                &transitional,
+                PQC_STRICT_CUTOFF_UNIX - 60,
+            ),
+            Ok(TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL)
+        );
+        // Fora da allowlist -> rejeitado fail-closed.
+        assert!(matches!(
+            evaluate_token_alg_policy(
+                &rs256_jwt,
+                "https://rogue-idp.example/realms/prod",
+                &transitional,
+                PQC_STRICT_CUTOFF_UNIX - 60,
+            ),
+            Err(PqcAuthError::ExternalIdpNotAllowlisted { .. })
+        ));
+        // Pós-2028 (janela expirada) -> rejeitado fail-closed.
+        assert!(matches!(
+            evaluate_token_alg_policy(&rs256_jwt, kc_issuer, &transitional, now_post_2028),
+            Err(PqcAuthError::TransitionalWindowExpired { .. })
+        ));
+        // Sob pqc_strict -> rejeitado fail-closed mesmo pré-2028.
+        assert!(matches!(
+            evaluate_token_alg_policy(&rs256_jwt, kc_issuer, &strict, PQC_STRICT_CUTOFF_UNIX - 60,),
+            Err(PqcAuthError::LegacyAlgorithmRejected { .. })
+        ));
     }
 }

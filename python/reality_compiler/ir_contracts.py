@@ -23,6 +23,8 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any, Protocol, runtime_checkable
 
+from reality_compiler.canonical_ids import loads_strict_json_object
+
 # ---------------------------------------------------------------------------
 # Exceções tipadas (fail-closed)
 # ---------------------------------------------------------------------------
@@ -2309,8 +2311,10 @@ class ShaclShapeValidator:
                 )
 
         try:
-            payload = json.loads(node.payload_jcs)
-        except json.JSONDecodeError as exc:
+            payload = loads_strict_json_object(
+                node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+            )
+        except ValueError as exc:
             violations.append(f"payload_jcs inválido no nó {node.node_id!r}: {exc}")
             payload = None
 
@@ -2456,8 +2460,12 @@ class RealityIRGraph:
                 "is_synthetic": node.is_synthetic,
                 "source_id": node.source_id,
                 "observation_digest_sha256": node.observation_digest_sha256,
-                "payload": json.loads(node.payload_jcs),
-                "metadata": json.loads(node.metadata_jcs),
+                "payload": loads_strict_json_object(
+                    node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+                ),
+                "metadata": loads_strict_json_object(
+                    node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+                ),
             }
             for node in sorted(self.nodes, key=lambda n: n.node_id)
         ]
@@ -2466,7 +2474,10 @@ class RealityIRGraph:
                 "source_id": edge.source_id,
                 "target_id": edge.target_id,
                 "relation": edge.relation.value,
-                "metadata": json.loads(edge.metadata_jcs),
+                "metadata": loads_strict_json_object(
+                    edge.metadata_jcs,
+                    context=f"metadata_jcs da aresta ({edge.source_id!r} -> {edge.target_id!r})",
+                ),
             }
             for edge in sorted(
                 self.edges,
@@ -2501,7 +2512,9 @@ class RealityIRGraph:
             "edges": sorted_edges,
             "agents": sorted_agents,
             "activities": sorted_activities,
-            "metadata": json.loads(self.metadata_jcs),
+            "metadata": loads_strict_json_object(
+                self.metadata_jcs, context=f"metadata_jcs do grafo {self.graph_id!r}"
+            ),
         }
 
     def to_canonical_jcs(self) -> str:
@@ -2740,6 +2753,46 @@ EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS: frozenset[RealityExtension] = f
         RealityExtension.QUANTUM,
     }
 )
+EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID = "MT50apLf6HA"
+EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03 = "H03"
+EXPERIMENTAL_NANOPHOTONICS_EXCLUDED_QUALIFICATION_SCOPES: frozenset[str] = frozenset(
+    {
+        EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+        "3GLRNV1z9q4",
+    }
+)
+EXPERIMENTAL_NANOPHOTONICS_RAY_TRACING_TOKENS: frozenset[str] = frozenset(
+    {
+        "ray_tracing_ideal",
+        "ray-tracing ideal",
+        "ideal_ray_tracing",
+        "zemax_ideal",
+        "zemax",
+    }
+)
+EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS: frozenset[str] = frozenset(
+    {
+        "post_selected_regime_forbids_deterministic_scalable_generation",
+        "optical_bench_only_forbids_quantum_gate_fidelity_measured",
+        "ray_tracing_ideal_not_equal_bench_prism_dichroic",
+        "hardware_rd_h03_boundary_requires_mt50aplf6ha_without_pv_qualification",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ExperimentalRegimeLocks:
+    """Travas epistêmicas de regime e fronteira sincronizadas com ARKHE-EXP-NANOPHOTONICS-DEVICES-CONTRACT-v0.1."""
+
+    post_selected_regime: bool = False
+    deterministic_scalable_generation: bool = False
+    optical_bench_only: bool = False
+    quantum_gate_fidelity_measured: bool = False
+    ray_tracing_ideal: bool = False
+    bench_measurement_claimed: bool = False
+    hardware_rd_loop_id: str | None = None
+    hardware_rd_domain: str | None = None
+    h03_pv_module_qualified: bool = False
 
 
 class ExperimentalEvidenceTier(str, Enum):
@@ -2925,6 +2978,199 @@ def _coerce_experimental_tier(
             ) from exc
     raise EpistemicLaunderingError(
         f"Tipo inválido para ExperimentalEvidenceTier: {type(value).__name__}."
+    )
+
+
+def _coerce_optional_bool(value: Any, field_name: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise EpistemicLaunderingError(
+            f"Campo booleano {field_name!r} inválido: esperado bool ou None, recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _coerce_optional_str(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise EpistemicLaunderingError(
+            f"Campo textual {field_name!r} inválido: esperado str não vazia ou None, recebido {value!r}."
+        )
+    return value.strip()
+
+
+def _mapping_indicates_ray_tracing_ideal(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_norm = str(key).strip().lower()
+            if (
+                key_norm
+                in {
+                    "ray_tracing_ideal",
+                    "ideal_ray_tracing",
+                    "ray_tracing_ideal_promoted_as_bench",
+                    "promoted_as_bench_measurement",
+                }
+                and item is True
+            ):
+                return True
+            if _mapping_indicates_ray_tracing_ideal(item):
+                return True
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_mapping_indicates_ray_tracing_ideal(item) for item in value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        return any(token in lowered for token in EXPERIMENTAL_NANOPHOTONICS_RAY_TRACING_TOKENS)
+    return False
+
+
+def _merge_bool_lock(
+    explicit: bool | None,
+    metadata: Mapping[str, Any] | None,
+    *meta_keys: str,
+    field_name: str,
+) -> bool | None:
+    resolved_explicit = _coerce_optional_bool(explicit, field_name)
+    meta_val: bool | None = None
+    if metadata is not None:
+        for key in meta_keys:
+            if key in metadata:
+                candidate = _coerce_optional_bool(metadata[key], f"metadata[{key!r}]")
+                if meta_val is not None and candidate is not None and candidate is not meta_val:
+                    raise EpistemicLaunderingError(
+                        f"Conflito de metadados para trava {field_name!r} entre aliases {meta_keys}."
+                    )
+                if candidate is not None:
+                    meta_val = candidate
+    if resolved_explicit is not None and meta_val is not None and resolved_explicit is not meta_val:
+        raise EpistemicLaunderingError(
+            f"Conflito entre parâmetro {field_name}={resolved_explicit!r} e metadata={meta_val!r}."
+        )
+    return resolved_explicit if resolved_explicit is not None else meta_val
+
+
+def _merge_str_lock(
+    explicit: str | None,
+    metadata: Mapping[str, Any] | None,
+    meta_key: str,
+    field_name: str,
+) -> str | None:
+    resolved_explicit = _coerce_optional_str(explicit, field_name)
+    meta_val: str | None = None
+    if metadata is not None and meta_key in metadata:
+        meta_val = _coerce_optional_str(metadata[meta_key], f"metadata[{meta_key!r}]")
+    if resolved_explicit is not None and meta_val is not None and resolved_explicit != meta_val:
+        raise EpistemicLaunderingError(
+            f"Conflito entre parâmetro {field_name}={resolved_explicit!r} e metadata[{meta_key!r}]={meta_val!r}."
+        )
+    return resolved_explicit if resolved_explicit is not None else meta_val
+
+
+def _extract_regime_locks(
+    *,
+    payload: Mapping[str, Any] | None,
+    metadata: Mapping[str, Any] | None,
+    tier: ExperimentalEvidenceTier | None,
+    category: EpistemicCategory | None,
+    origin: DataOrigin | None,
+    post_selected_regime: bool | None = None,
+    deterministic_scalable_generation: bool | None = None,
+    optical_bench_only: bool | None = None,
+    quantum_gate_fidelity_measured: bool | None = None,
+    ray_tracing_ideal: bool | None = None,
+    hardware_rd_loop_id: str | None = None,
+    hardware_rd_domain: str | None = None,
+    h03_pv_module_qualified: bool | None = None,
+) -> ExperimentalRegimeLocks:
+    post_selected = _merge_bool_lock(
+        post_selected_regime,
+        metadata,
+        "post_selected_regime",
+        "postselected_state",
+        field_name="post_selected_regime",
+    )
+    deterministic = _merge_bool_lock(
+        deterministic_scalable_generation,
+        metadata,
+        "deterministic_scalable_generation",
+        field_name="deterministic_scalable_generation",
+    )
+    bench_only = _merge_bool_lock(
+        optical_bench_only,
+        metadata,
+        "optical_bench_only",
+        field_name="optical_bench_only",
+    )
+    q_gate_fidelity = _merge_bool_lock(
+        quantum_gate_fidelity_measured,
+        metadata,
+        "quantum_gate_fidelity_measured",
+        "ion_atom_gate_fidelity_measured",
+        field_name="quantum_gate_fidelity_measured",
+    )
+    ray_tracing_flag = _merge_bool_lock(
+        ray_tracing_ideal,
+        metadata,
+        "ray_tracing_ideal",
+        field_name="ray_tracing_ideal",
+    )
+    promoted_bench_flag = _merge_bool_lock(
+        None,
+        metadata,
+        "promoted_as_bench_measurement",
+        "ray_tracing_ideal_promoted_as_bench",
+        "bench_measurement_claimed",
+        field_name="bench_measurement_claimed",
+    )
+    loop_id = _merge_str_lock(
+        hardware_rd_loop_id,
+        metadata,
+        "hardware_rd_loop_id",
+        field_name="hardware_rd_loop_id",
+    )
+    domain = _merge_str_lock(
+        hardware_rd_domain,
+        metadata,
+        "hardware_rd_domain",
+        field_name="hardware_rd_domain",
+    )
+    h03_qualified = _merge_bool_lock(
+        h03_pv_module_qualified,
+        metadata,
+        "h03_pv_module_qualified",
+        field_name="h03_pv_module_qualified",
+    )
+
+    inferred_ray_tracing = _mapping_indicates_ray_tracing_ideal(
+        payload
+    ) or _mapping_indicates_ray_tracing_ideal(metadata)
+    effective_ray_tracing = bool(ray_tracing_flag) or inferred_ray_tracing
+
+    empirical_tiers = {
+        ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+        ExperimentalEvidenceTier.FABRICATED_DEVICE_CLASSICAL,
+        ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+    }
+    inferred_bench_claim = (
+        bool(promoted_bench_flag)
+        or (tier in empirical_tiers)
+        or (category in {EpistemicCategory.OBSERVATION, EpistemicCategory.EVIDENCE})
+        or (origin in {DataOrigin.EXPERIMENT, DataOrigin.SENSOR})
+    )
+
+    return ExperimentalRegimeLocks(
+        post_selected_regime=bool(post_selected),
+        deterministic_scalable_generation=bool(deterministic),
+        optical_bench_only=bool(bench_only),
+        quantum_gate_fidelity_measured=bool(q_gate_fidelity),
+        ray_tracing_ideal=effective_ray_tracing,
+        bench_measurement_claimed=inferred_bench_claim,
+        hardware_rd_loop_id=loop_id,
+        hardware_rd_domain=domain,
+        h03_pv_module_qualified=bool(h03_qualified),
     )
 
 
@@ -3138,11 +3384,23 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
     @property
     def supported_extensions(self) -> frozenset[RealityExtension]: ...
 
+    @property
+    def regime_invariants(self) -> frozenset[str]: ...
+
     def get_tier_spec(
         self, tier: ExperimentalEvidenceTier | str
     ) -> ExperimentalTierMappingSpec: ...
 
     def register_ontology(self, registry: OntologyRegistry) -> None: ...
+
+    def validate_regime_locks(
+        self,
+        locks: ExperimentalRegimeLocks,
+        *,
+        tier: ExperimentalEvidenceTier | str | None = None,
+        category: EpistemicCategory | str | None = None,
+        origin: DataOrigin | str | None = None,
+    ) -> None: ...
 
     def parse_node(
         self,
@@ -3161,6 +3419,14 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
         source_id: str | None = None,
         observation_record: RawObservationRecord | None = None,
         metadata: Mapping[str, Any] | None = None,
+        post_selected_regime: bool | None = None,
+        deterministic_scalable_generation: bool | None = None,
+        optical_bench_only: bool | None = None,
+        quantum_gate_fidelity_measured: bool | None = None,
+        ray_tracing_ideal: bool | None = None,
+        hardware_rd_loop_id: str | None = None,
+        hardware_rd_domain: str | None = None,
+        h03_pv_module_qualified: bool | None = None,
     ) -> EpistemicNode: ...
 
     def promote_node(
@@ -3195,6 +3461,95 @@ class ExperimentalNanophotonicsProfile:
         """Extensões ontológicas permitidas pelo perfil (``RealityIR.Physical`` e ``RealityIR.Quantum``)."""
         return EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS
 
+    @property
+    def regime_invariants(self) -> frozenset[str]:
+        """Conjunto canônico de invariantes de regime/fronteira do contrato v0.1."""
+        return EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS
+
+    def validate_regime_locks(
+        self,
+        locks: ExperimentalRegimeLocks,
+        *,
+        tier: ExperimentalEvidenceTier | str | None = None,
+        category: EpistemicCategory | str | None = None,
+        origin: DataOrigin | str | None = None,
+    ) -> None:
+        """Valida travas fail-closed de regime e fronteira sincronizadas com o contrato v0.1."""
+        if not isinstance(locks, ExperimentalRegimeLocks):
+            raise EpistemicLaunderingError(
+                f"locks deve ser ExperimentalRegimeLocks; recebido {type(locks).__name__}."
+            )
+
+        resolved_tier = _coerce_experimental_tier(tier) if tier is not None else None
+        resolved_category = _coerce_category(category) if category is not None else None
+        resolved_origin = _coerce_origin(origin)[0] if origin is not None else None
+
+        for bool_field in (
+            "post_selected_regime",
+            "deterministic_scalable_generation",
+            "optical_bench_only",
+            "quantum_gate_fidelity_measured",
+            "ray_tracing_ideal",
+            "bench_measurement_claimed",
+            "h03_pv_module_qualified",
+        ):
+            _coerce_optional_bool(getattr(locks, bool_field), bool_field)
+
+        if locks.post_selected_regime and locks.deterministic_scalable_generation:
+            raise EpistemicLaunderingError(
+                "Bloqueio anti-laundering (Frente 7): post_selected_regime=True é incompatível "
+                "com deterministic_scalable_generation=True."
+            )
+
+        if locks.optical_bench_only and locks.quantum_gate_fidelity_measured:
+            raise EpistemicLaunderingError(
+                "Bloqueio anti-laundering (Frente 8): optical_bench_only=True é incompatível "
+                "com quantum_gate_fidelity_measured=True."
+            )
+
+        if locks.ray_tracing_ideal:
+            empirical_tiers = {
+                ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+                ExperimentalEvidenceTier.FABRICATED_DEVICE_CLASSICAL,
+                ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            }
+            if (
+                locks.bench_measurement_claimed
+                or resolved_tier in empirical_tiers
+                or resolved_category in {EpistemicCategory.OBSERVATION, EpistemicCategory.EVIDENCE}
+                or resolved_origin in {DataOrigin.EXPERIMENT, DataOrigin.SENSOR}
+            ):
+                raise EpistemicLaunderingError(
+                    "Bloqueio anti-laundering (Frente 28 — ray_tracing_ideal_not_equal_bench_prism_dichroic): "
+                    "ray-tracing ideal (ZEMAX) não pode ser promovido como medição de bancada ou camada empírica."
+                )
+
+        if locks.h03_pv_module_qualified:
+            raise EpistemicLaunderingError(
+                "Bloqueio de fronteira (MT50apLf6HA / H03): qualificação de módulo fotovoltaico H03 "
+                "não pode ser declarada sob o perfil experimental DSqVlhPf-uU."
+            )
+
+        if (
+            locks.hardware_rd_domain == EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03
+            and locks.hardware_rd_loop_id != EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID
+        ):
+            raise EpistemicLaunderingError(
+                "Bloqueio de fronteira (Frente 28 / H03): hardware_rd_domain='H03' exige referência "
+                f"explícita hardware_rd_loop_id={EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID!r}; "
+                f"recebido {locks.hardware_rd_loop_id!r}."
+            )
+
+        if (
+            locks.hardware_rd_loop_id == EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID
+            and resolved_category is EpistemicCategory.EVIDENCE
+            and (locks.ray_tracing_ideal or locks.optical_bench_only)
+        ):
+            raise EpistemicLaunderingError(
+                "Bloqueio de fronteira (MT50apLf6HA / H03): medição restrita a bancada óptica ou "
+                "ray-tracing ideal não pode ser promovida para EVIDENCE sob a fronteira MT50apLf6HA."
+            )
+
     def get_tier_spec(self, tier: ExperimentalEvidenceTier | str) -> ExperimentalTierMappingSpec:
         """Retorna a especificação normativa imutável de uma camada de ``ExperimentalEvidenceTier``."""
         resolved_tier = _coerce_experimental_tier(tier)
@@ -3217,12 +3572,14 @@ class ExperimentalNanophotonicsProfile:
                 f"Nó inválido fornecido ao perfil experimental: {type(node).__name__}."
             )
         try:
-            parsed_meta = json.loads(node.metadata_jcs)
-        except json.JSONDecodeError as exc:
+            parsed_meta = loads_strict_json_object(
+                node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+            )
+        except ValueError as exc:
             raise EpistemicLaunderingError(
                 f"metadata_jcs inválido no nó {node.node_id!r}: {exc}."
             ) from exc
-        if not isinstance(parsed_meta, dict) or "evidence_tier" not in parsed_meta:
+        if "evidence_tier" not in parsed_meta:
             raise EpistemicLaunderingError(
                 f"Nó {node.node_id!r} não possui 'evidence_tier' declarado em metadata_jcs."
             )
@@ -3245,6 +3602,14 @@ class ExperimentalNanophotonicsProfile:
         source_id: str | None = None,
         observation_record: RawObservationRecord | None = None,
         metadata: Mapping[str, Any] | None = None,
+        post_selected_regime: bool | None = None,
+        deterministic_scalable_generation: bool | None = None,
+        optical_bench_only: bool | None = None,
+        quantum_gate_fidelity_measured: bool | None = None,
+        ray_tracing_ideal: bool | None = None,
+        hardware_rd_loop_id: str | None = None,
+        hardware_rd_domain: str | None = None,
+        h03_pv_module_qualified: bool | None = None,
     ) -> EpistemicNode:
         """Valida o contrato fail-closed da camada experimental e delega a criação ao ``EpistemicParser``."""
         resolved_tier = _coerce_experimental_tier(tier)
@@ -3261,6 +3626,28 @@ class ExperimentalNanophotonicsProfile:
             raise EpistemicLaunderingError(
                 f"Metadados de nó experimental devem ser um mapeamento; recebido {type(metadata).__name__}."
             )
+
+        regime_locks = _extract_regime_locks(
+            payload=payload,
+            metadata=metadata,
+            tier=resolved_tier,
+            category=resolved_category,
+            origin=resolved_origin,
+            post_selected_regime=post_selected_regime,
+            deterministic_scalable_generation=deterministic_scalable_generation,
+            optical_bench_only=optical_bench_only,
+            quantum_gate_fidelity_measured=quantum_gate_fidelity_measured,
+            ray_tracing_ideal=ray_tracing_ideal,
+            hardware_rd_loop_id=hardware_rd_loop_id,
+            hardware_rd_domain=hardware_rd_domain,
+            h03_pv_module_qualified=h03_pv_module_qualified,
+        )
+        self.validate_regime_locks(
+            regime_locks,
+            tier=resolved_tier,
+            category=resolved_category,
+            origin=resolved_origin,
+        )
 
         if resolved_extension not in EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS:
             raise OntologyValidationError(
@@ -3345,6 +3732,27 @@ class ExperimentalNanophotonicsProfile:
         enriched_metadata["evidence_tier"] = resolved_tier.value
         enriched_metadata["evidence_tier_rank"] = spec.epistemic_rank
 
+        if post_selected_regime is not None:
+            enriched_metadata["post_selected_regime"] = regime_locks.post_selected_regime
+        if deterministic_scalable_generation is not None:
+            enriched_metadata["deterministic_scalable_generation"] = (
+                regime_locks.deterministic_scalable_generation
+            )
+        if optical_bench_only is not None:
+            enriched_metadata["optical_bench_only"] = regime_locks.optical_bench_only
+        if quantum_gate_fidelity_measured is not None:
+            enriched_metadata["quantum_gate_fidelity_measured"] = (
+                regime_locks.quantum_gate_fidelity_measured
+            )
+        if ray_tracing_ideal is not None or regime_locks.ray_tracing_ideal:
+            enriched_metadata["ray_tracing_ideal"] = regime_locks.ray_tracing_ideal
+        if regime_locks.hardware_rd_loop_id is not None:
+            enriched_metadata["hardware_rd_loop_id"] = regime_locks.hardware_rd_loop_id
+        if regime_locks.hardware_rd_domain is not None:
+            enriched_metadata["hardware_rd_domain"] = regime_locks.hardware_rd_domain
+        if h03_pv_module_qualified is not None:
+            enriched_metadata["h03_pv_module_qualified"] = regime_locks.h03_pv_module_qualified
+
         return self._parser.parse_node(
             node_id=node_id,
             category=resolved_category,
@@ -3389,6 +3797,26 @@ class ExperimentalNanophotonicsProfile:
                 f"não permite promoção para {resolved_target_category.value}; "
                 f"permitidas: [{allowed_cats}]."
             )
+
+        parsed_meta = loads_strict_json_object(
+            node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+        )
+        parsed_payload = loads_strict_json_object(
+            node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+        )
+        node_locks = _extract_regime_locks(
+            payload=parsed_payload,
+            metadata=parsed_meta,
+            tier=current_tier,
+            category=resolved_target_category,
+            origin=node.origin,
+        )
+        self.validate_regime_locks(
+            node_locks,
+            tier=current_tier,
+            category=resolved_target_category,
+            origin=node.origin,
+        )
 
         return self._parser.promote_node(
             node,
@@ -3439,6 +3867,26 @@ class ExperimentalNanophotonicsProfile:
             raise EpistemicLaunderingError(
                 f"Nó {node.node_id!r} da camada empírica {tier.value!r} sem observation_digest_sha256."
             )
+
+        parsed_meta = loads_strict_json_object(
+            node.metadata_jcs, context=f"metadata_jcs do nó {node.node_id!r}"
+        )
+        parsed_payload = loads_strict_json_object(
+            node.payload_jcs, context=f"payload_jcs do nó {node.node_id!r}"
+        )
+        node_locks = _extract_regime_locks(
+            payload=parsed_payload,
+            metadata=parsed_meta,
+            tier=tier,
+            category=node.category,
+            origin=node.origin,
+        )
+        self.validate_regime_locks(
+            node_locks,
+            tier=tier,
+            category=node.category,
+            origin=node.origin,
+        )
 
         effective_active = (
             active_extensions

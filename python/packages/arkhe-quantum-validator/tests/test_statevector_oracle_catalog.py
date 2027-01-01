@@ -3,8 +3,9 @@
 Valida:
 - Ausência absoluta de Qiskit no motor ``statevector_oracle.py`` (álgebra linear pura em NumPy).
 - Paridade numérica estrita (``atol=1e-12``) contra Qiskit ``Statevector`` e paridade
-  estatística contra ``AerSimulator`` nos 6 benchmarks do catálogo (Bloch sphere, QRNG,
-  Quantum Teleportation, QFT de 3 a 5 qubits, VQE e QAOA).
+  estatística contra ``AerSimulator`` nos 4 benchmarks do catálogo do oráculo (Bloch sphere,
+  QRNG, Quantum Teleportation e QFT de 3 a 5 qubits). VQE e QAOA são validados exclusivamente
+  em ``test_variational_benchmarks.py``.
 - Determinismo exato com a mesma ``seed`` e divergência controlada com seeds distintas.
 - Conformidade estrita dos envelopes emitidos contra ``schemas/quantum-execution-envelope.schema.json``
   via ``jsonschema`` e testes negativos fail-closed.
@@ -21,15 +22,16 @@ from pathlib import Path
 import jsonschema
 import numpy as np
 import pytest
-from arkhe_rf.quantum_envelope import validate_quantum_execution_envelope
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    validate_quantum_execution_envelope,
+)
 from qiskit import QuantumCircuit
 from qiskit.circuit.library import QFTGate
-from qiskit.quantum_info import SparsePauliOp, Statevector
+from qiskit.quantum_info import Statevector
 from qiskit_aer import AerSimulator
 
 from arkhe_quantum_validator import (
-    DEFAULT_QAOA_C4_EDGES,
-    DEFAULT_VQE_H2_HAMILTONIAN,
     ORACLE_BACKEND_NAME,
     ORACLE_EXECUTION_REGIME,
     ORACLE_PROVIDER,
@@ -42,12 +44,9 @@ from arkhe_quantum_validator import (
     StatevectorOracleProtocol,
     build_bloch_circuit,
     build_oracle_envelope,
-    build_qaoa_circuit,
     build_qft_circuit,
     build_qrng_circuit,
     build_teleportation_circuit,
-    build_vqe_ansatz_circuit,
-    validate_oracle_envelope,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -119,10 +118,9 @@ def _to_qiskit_circuit(spec: CircuitSpec, *, measure: bool = False) -> QuantumCi
 def _assert_valid_oracle_envelope(envelope: dict) -> None:
     schema_validator = _load_schema_validator()
     schema_validator.validate(envelope)
-    validate_oracle_envelope(envelope)
     validate_quantum_execution_envelope(envelope)
 
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["execution_regime"] == ORACLE_EXECUTION_REGIME
     assert envelope["provider"] == ORACLE_PROVIDER
     assert envelope["backend_name"] == ORACLE_BACKEND_NAME
@@ -368,109 +366,6 @@ def test_qft_benchmark_3_to_5_qubits_matches_qiskit_qftgate(
     _assert_valid_oracle_envelope(result.provenance.to_dict())
 
 
-def test_vqe_and_qaoa_catalog_parity_and_envelope() -> None:
-    """Catálogo 5 e 6 — VQE (H2) e QAOA (MaxCut C4): convergência, paridade Qiskit/Aer e envelope válido."""
-    oracle = NumpyStatevectorOracle()
-
-    # 1. Benchmark VQE no Hamiltoniano canônico H2 de 2 qubits
-    vqe_a = oracle.run_vqe_benchmark(
-        hamiltonian=DEFAULT_VQE_H2_HAMILTONIAN,
-        layers=1,
-        max_iterations=64,
-        shots=4096,
-        seed=42,
-        signed_at="2026-12-30T00:00:00Z",
-    )
-    vqe_b = oracle.run_vqe_benchmark(
-        hamiltonian=DEFAULT_VQE_H2_HAMILTONIAN,
-        layers=1,
-        max_iterations=64,
-        shots=4096,
-        seed=42,
-        signed_at="2026-12-30T00:00:00Z",
-    )
-
-    assert vqe_a.benchmark_name == "vqe"
-    assert vqe_a.metrics["variational_bound_satisfied"] is True
-    assert vqe_a.metrics["optimal_energy"] <= vqe_a.metrics["initial_energy"] + 1e-12
-    assert vqe_a.metrics["energy_error"] < 1e-4
-    assert vqe_a.outcome == vqe_b.outcome
-    assert vqe_a.provenance.payload_sha256 == vqe_b.provenance.payload_sha256
-
-    vqe_numpy_sv = np.asarray(vqe_a.outcome.statevector, dtype=np.complex128)
-    vqe_qiskit_sv = Statevector.from_instruction(_to_qiskit_circuit(vqe_a.circuit))
-    np.testing.assert_allclose(vqe_numpy_sv, np.asarray(vqe_qiskit_sv.data), atol=1e-12, rtol=0.0)
-
-    qiskit_op = SparsePauliOp.from_list(list(DEFAULT_VQE_H2_HAMILTONIAN))
-    qiskit_energy = float(np.real(vqe_qiskit_sv.expectation_value(qiskit_op)))
-    assert vqe_a.metrics["optimal_energy"] == pytest.approx(qiskit_energy, abs=1e-12)
-    _assert_valid_oracle_envelope(vqe_a.provenance.to_dict())
-
-    # 2. Benchmark QAOA MaxCut no grafo ciclo C4 (p=2 atinge razão de aproximação ~1.0; p=1 >= 0.74)
-    qaoa_a = oracle.run_qaoa_benchmark(
-        num_qubits=4,
-        edges=DEFAULT_QAOA_C4_EDGES,
-        p=2,
-        max_iterations=64,
-        shots=4096,
-        seed=42,
-        signed_at="2026-12-30T00:00:00Z",
-    )
-    qaoa_b = oracle.run_qaoa_benchmark(
-        num_qubits=4,
-        edges=DEFAULT_QAOA_C4_EDGES,
-        p=2,
-        max_iterations=64,
-        shots=4096,
-        seed=42,
-        signed_at="2026-12-30T00:00:00Z",
-    )
-
-    assert qaoa_a.benchmark_name == "qaoa_maxcut"
-    assert qaoa_a.metrics["optimal_cut"] == pytest.approx(4.0, abs=1e-12)
-    assert qaoa_a.metrics["approximation_ratio"] >= 0.95
-    assert qaoa_a.metrics["sampled_approximation_ratio"] >= 0.90
-    assert qaoa_a.metrics["best_bitstring"] in ("0101", "1010")
-    assert qaoa_a.metrics["best_bitstring_cut"] == pytest.approx(4.0, abs=1e-12)
-    assert qaoa_a.outcome == qaoa_b.outcome
-    assert qaoa_a.provenance.payload_sha256 == qaoa_b.provenance.payload_sha256
-
-    qaoa_numpy_sv = np.asarray(qaoa_a.outcome.statevector, dtype=np.complex128)
-    qaoa_qiskit_sv = np.asarray(
-        Statevector.from_instruction(_to_qiskit_circuit(qaoa_a.circuit)).data
-    )
-    np.testing.assert_allclose(qaoa_numpy_sv, qaoa_qiskit_sv, atol=1e-12, rtol=0.0)
-
-    aer_counts = (
-        AerSimulator(seed_simulator=42)
-        .run(_to_qiskit_circuit(qaoa_a.circuit, measure=True), shots=4096, seed_simulator=42)
-        .result()
-        .get_counts()
-    )
-    aer_expected_cut = 0.0
-    for bitstring, count in aer_counts.items():
-        idx = int(bitstring, 2)
-        cut_val = sum(
-            weight * (((idx >> u) & 1) ^ ((idx >> v) & 1)) for u, v, weight in DEFAULT_QAOA_C4_EDGES
-        )
-        aer_expected_cut += (count / 4096) * cut_val
-    assert abs(qaoa_a.metrics["sampled_expected_cut"] - aer_expected_cut) < 0.15
-    _assert_valid_oracle_envelope(qaoa_a.provenance.to_dict())
-
-    # Profundidade p=1 em C4 deve atingir pelo menos o limite teórico de 0.75 (tolerância numérica 0.74).
-    qaoa_p1 = oracle.run_qaoa_benchmark(
-        num_qubits=4,
-        edges=DEFAULT_QAOA_C4_EDGES,
-        p=1,
-        max_iterations=64,
-        shots=2048,
-        seed=42,
-        signed_at="2026-12-30T00:00:00Z",
-    )
-    assert qaoa_p1.metrics["approximation_ratio"] >= 0.74
-    _assert_valid_oracle_envelope(qaoa_p1.provenance.to_dict())
-
-
 def test_determinism_with_same_seed_and_divergence_with_distinct_seeds() -> None:
     """Mesma seed gera saída e digests idênticos; seeds distintas geram divergência controlada."""
     oracle = NumpyStatevectorOracle()
@@ -554,38 +449,6 @@ def test_fail_closed_rejections_for_authority_seed_regime_and_invalid_circuits()
     with pytest.raises(StatevectorOracleError):
         build_teleportation_circuit(theta=float("inf"), phi=0.0)
 
-    # 5b. Contratos fail-closed de VQE e QAOA (hamiltonianos, arestas, parâmetros e hiperparâmetros inválidos).
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(hamiltonian=[])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(hamiltonian=[("AZ", 1.0)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(hamiltonian=[("ZZ", 1.0), ("Z", 0.5)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(hamiltonian=[("ZZ", float("nan"))])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(layers=0)
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_vqe_benchmark(initial_params=[0.1, 0.2])
-    with pytest.raises(StatevectorOracleError):
-        build_vqe_ansatz_circuit(num_qubits=2, params=[0.1], layers=1)
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(num_qubits=1, edges=[(0, 0)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(num_qubits=4, edges=[])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(num_qubits=4, edges=[(0, 0)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(num_qubits=4, edges=[(0, 4)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(num_qubits=4, edges=[(0, 1, 0.0)])
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(p=0)
-    with pytest.raises(StatevectorOracleError):
-        oracle.run_qaoa_benchmark(p=1, initial_gammas=[0.5], initial_betas=None)
-    with pytest.raises(StatevectorOracleError):
-        build_qaoa_circuit(num_qubits=4, gammas=[0.5], betas=[float("nan")])
-
     # 6. Envelope adulterado (authority_eligible=True, payload_sha256 ou circuit_hash placeholder) falha fechado.
     valid_env = build_oracle_envelope(
         circuit=circuit,
@@ -596,15 +459,15 @@ def test_fail_closed_rejections_for_authority_seed_regime_and_invalid_circuits()
 
     tampered_authority = copy.deepcopy(valid_env)
     tampered_authority["authority_eligible"] = True
-    with pytest.raises(StatevectorOracleError, match="authority_eligible"):
-        validate_oracle_envelope(tampered_authority)
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
+        validate_quantum_execution_envelope(tampered_authority)
 
     tampered_hash = copy.deepcopy(valid_env)
     tampered_hash["circuit_hash"] = "0" * 64
-    with pytest.raises(StatevectorOracleError, match="circuit_hash"):
-        validate_oracle_envelope(tampered_hash)
+    with pytest.raises(QuantumEnvelopeError, match="circuit_hash"):
+        validate_quantum_execution_envelope(tampered_hash)
 
     tampered_sig = copy.deepcopy(valid_env)
     tampered_sig["shots"] = 512
-    with pytest.raises(StatevectorOracleError, match="payload_sha256"):
-        validate_oracle_envelope(tampered_sig)
+    with pytest.raises(QuantumEnvelopeError, match="payload_sha256"):
+        validate_quantum_execution_envelope(tampered_sig)

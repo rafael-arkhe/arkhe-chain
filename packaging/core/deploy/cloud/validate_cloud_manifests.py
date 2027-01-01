@@ -1431,6 +1431,87 @@ def check_ingress_probe_routes(ingress_path: Path) -> list[str]:
     return errors
 
 
+def _parse_cert_manager_hours(raw: str) -> int | None:
+    """Converte duração simples em horas do cert-manager (ex.: '168h') para inteiro."""
+    match = re.fullmatch(r"([1-9][0-9]*)h", raw.strip())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def check_ingress_pqc_tls_contract(ingress_path: Path) -> list[str]:
+    """Valida TLS 1.3 com grupo híbrido PQC (X25519MLKEM768) e rotação curta no cert-manager."""
+    errors: list[str] = []
+    if not ingress_path.is_file():
+        return [f"missing manifest: {ingress_path.name}"]
+
+    raw_text = ingress_path.read_text(encoding="utf-8")
+    annotations: dict[str, str] = {}
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if 'ssl-protocols: "TLSv1.3"' not in raw_text:
+            errors.append(f"{ingress_path.name} deve fixar ssl-protocols=TLSv1.3")
+        if "X25519MLKEM768" not in raw_text:
+            errors.append(
+                f"{ingress_path.name} deve habilitar grupo híbrido PQC X25519MLKEM768 no TLS 1.3"
+            )
+        if 'cert-manager.io/private-key-rotation-policy: "Always"' not in raw_text:
+            errors.append(
+                f"{ingress_path.name} deve exigir cert-manager.io/private-key-rotation-policy=Always"
+            )
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+    ingresses = [doc for doc in docs if doc.get("kind") == "Ingress"]
+    if not ingresses:
+        return [f"{ingress_path.name} missing Ingress document"]
+
+    for doc in ingresses:
+        raw_ann = doc.get("metadata", {}).get("annotations", {}) or {}
+        if isinstance(raw_ann, dict):
+            annotations = {str(k): str(v) for k, v in raw_ann.items()}
+
+    if annotations.get("nginx.ingress.kubernetes.io/ssl-protocols") != "TLSv1.3":
+        errors.append(
+            f"{ingress_path.name} deve fixar nginx.ingress.kubernetes.io/ssl-protocols='TLSv1.3'"
+        )
+
+    server_snippet = annotations.get("nginx.ingress.kubernetes.io/server-snippet", "")
+    curve_match = re.search(r"ssl_ecdh_curve\s+([^;\s]+)\s*;", server_snippet)
+    if not curve_match:
+        errors.append(
+            f"{ingress_path.name} deve declarar 'ssl_ecdh_curve X25519MLKEM768:...' em server-snippet"
+        )
+    else:
+        groups = [g.strip() for g in curve_match.group(1).split(":") if g.strip()]
+        if not groups or groups[0] != "X25519MLKEM768":
+            errors.append(
+                f"{ingress_path.name} deve priorizar o grupo híbrido PQC X25519MLKEM768 em ssl_ecdh_curve (obtido: {curve_match.group(1)})"
+            )
+
+    duration_raw = annotations.get("cert-manager.io/duration", "")
+    renew_raw = annotations.get("cert-manager.io/renew-before", "")
+    duration_h = _parse_cert_manager_hours(duration_raw)
+    renew_h = _parse_cert_manager_hours(renew_raw)
+    if duration_h is None or duration_h > 720:
+        errors.append(
+            f"{ingress_path.name} deve configurar cert-manager.io/duration curta (<= 720h, ex.: 168h; obtido: {duration_raw!r})"
+        )
+    if renew_h is None or (duration_h is not None and renew_h >= duration_h):
+        errors.append(
+            f"{ingress_path.name} deve configurar cert-manager.io/renew-before menor que duration (obtido: {renew_raw!r})"
+        )
+
+    if annotations.get("cert-manager.io/private-key-rotation-policy") != "Always":
+        errors.append(
+            f"{ingress_path.name} deve exigir cert-manager.io/private-key-rotation-policy='Always'"
+        )
+
+    return errors
+
+
 def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) -> list[str]:
     """Fail closed if a Deployment declares spec.replicas while an HPA targets the same Deployment."""
     errors: list[str] = []
@@ -1957,6 +2038,8 @@ def main() -> int:
     ingress = ingress_path.read_text(encoding="utf-8")
     for token in [
         "TLSv1.3",
+        "X25519MLKEM768",
+        'cert-manager.io/private-key-rotation-policy: "Always"',
         'enable-modsecurity: "true"',
         'enable-owasp-core-rules: "true"',
         'nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"',
@@ -1971,6 +2054,7 @@ def main() -> int:
             errors.append(f"ingress-tls-waf.yaml missing required setting: {token}")
 
     errors.extend(check_ingress_probe_routes(ingress_path))
+    errors.extend(check_ingress_pqc_tls_contract(ingress_path))
 
     pg_ha_path = CLOUD_DIR / "postgres-ha.yaml"
     pg_ha = pg_ha_path.read_text(encoding="utf-8")

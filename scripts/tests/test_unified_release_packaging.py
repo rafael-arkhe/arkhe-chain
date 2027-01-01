@@ -77,6 +77,11 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `unittest`, `sparse-checkout`),
   `test_fast_check_paths_job_has_dedicated_concurrency_and_no_heavy_dependencies` falha
   imediatamente.
+- Se `HEALTHCHECK` nativo for removido de `ops/runtime/Dockerfile` ou `ops/mcp/Dockerfile`, se
+  `USER` não-root for removido ou substituído por `USER root`/`USER 0`, ou se a guarda fail-closed
+  `_validate_dockerfile_prod_hardening` for removida de `_smoke_docker_compose`,
+  `test_smoke_docker_compose_enforces_nonroot_user_and_healthcheck_fail_closed` falha
+  imediatamente.
 """
 
 from __future__ import annotations
@@ -2205,6 +2210,202 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             any("etapas pesadas" in err for err in heavy_errors),
             msg=f"Esperava rejeição de etapa pesada no job rápido; obtido: {heavy_errors}",
         )
+
+    def test_smoke_docker_compose_enforces_nonroot_distroless_and_probe_readyz_healthcheck(
+        self,
+    ) -> None:
+        """Falha se _smoke_docker_compose deixar de impor USER não-root, distroless ou HEALTHCHECK --probe-readyz."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+
+        # 1. Repositório real deve passar integralmente.
+        status = unified._smoke_docker_compose(ROOT)
+        self.assertEqual(status.status, "PASS")
+        self.assertIn("ops/runtime/Dockerfile", status.checked_targets)
+        self.assertIn("ops/mcp/Dockerfile", status.checked_targets)
+        self.assertIn("deploy/federation/Dockerfile.arkhe-runtime", status.checked_targets)
+
+        # 2. Controles negativos fail-closed em `_validate_dockerfile_hardening`:
+        # 2a. Dockerfile sem USER ou com USER root/0 no estágio final deve falhar.
+        for bad_user in ("", "USER root", "USER 0", "USER 0:0"):
+            with self.subTest(bad_user=bad_user or "<missing>"):
+                df = (
+                    "FROM gcr.io/distroless/cc-debian12:nonroot\n"
+                    f"{bad_user}\n"
+                    'ENTRYPOINT ["/usr/local/bin/app"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening("ops/health-agent/Dockerfile", df)
+                self.assertTrue(
+                    any("USER não-root" in e for e in errs),
+                    msg=f"Esperava falha de USER não-root para {bad_user!r}, obtido: {errs}",
+                )
+
+        # 2b. Dockerfile não-distroless sem HEALTHCHECK, com HEALTHCHECK NONE ou em forma shell deve falhar.
+        for bad_hc in (
+            "",
+            "HEALTHCHECK NONE",
+            "HEALTHCHECK CMD node src/index.js --probe-readyz",
+        ):
+            with self.subTest(bad_hc=bad_hc or "<missing>"):
+                df = (
+                    "FROM docker.io/library/node:24-alpine\n"
+                    "USER node\n"
+                    f"{bad_hc}\n"
+                    'CMD ["node", "src/index.js"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening("ops/custom/Dockerfile", df)
+                self.assertTrue(
+                    any("HEALTHCHECK" in e for e in errs),
+                    msg=f"Esperava falha de HEALTHCHECK para {bad_hc!r}, obtido: {errs}",
+                )
+
+        # 2c. ops/runtime/Dockerfile e deploy/federation/Dockerfile.arkhe-runtime devem rejeitar
+        #     base não-distroless, uso de curl/apt-get/bash ou ausência de --probe-readyz.
+        for runtime_df_rel in (
+            "ops/runtime/Dockerfile",
+            "deploy/federation/Dockerfile.arkhe-runtime",
+        ):
+            with self.subTest(runtime_df=runtime_df_rel):
+                non_distroless = (
+                    "FROM docker.io/library/debian:bookworm-slim\n"
+                    "RUN apt-get update && apt-get install -y curl\n"
+                    "USER 65532:65532\n"
+                    'HEALTHCHECK CMD ["/usr/local/bin/arkhe-runtime", "--probe-readyz"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening(runtime_df_rel, non_distroless)
+                self.assertTrue(any("gcr.io/distroless/cc-debian12:nonroot" in e for e in errs))
+                self.assertTrue(any("apt-get/bash/curl" in e for e in errs))
+
+                missing_probe = (
+                    "FROM gcr.io/distroless/cc-debian12:nonroot\n"
+                    "USER 65532:65532\n"
+                    'ENTRYPOINT ["/usr/local/bin/arkhe-runtime"]\n'
+                )
+                errs_probe = unified._validate_dockerfile_hardening(runtime_df_rel, missing_probe)
+                self.assertTrue(any("--probe-readyz" in e for e in errs_probe))
+
+        # 2d. ops/mcp/Dockerfile sem HEALTHCHECK --probe-readyz deve falhar.
+        mcp_no_probe = (
+            "FROM docker.io/library/node:24-alpine\n"
+            "USER node\n"
+            'HEALTHCHECK CMD ["node", "-e", "process.exit(0)"]\n'
+            'CMD ["node", "src/index.js"]\n'
+        )
+        errs_mcp = unified._validate_dockerfile_hardening("ops/mcp/Dockerfile", mcp_no_probe)
+        self.assertTrue(any("--probe-readyz" in e for e in errs_mcp))
+
+    def test_smoke_docker_compose_enforces_nonroot_user_and_healthcheck_fail_closed(self) -> None:
+        """Falha se `_smoke_docker_compose` deixar de exigir USER não-root e HEALTHCHECK fail-closed."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+
+        # 1. Execução no repositório real deve passar com todos os Dockerfiles endurecidos.
+        smoke_status = unified._smoke_docker_compose(ROOT)
+        self.assertEqual(smoke_status.status, "PASS")
+        self.assertIn("ops/runtime/Dockerfile", smoke_status.checked_targets)
+        self.assertIn("ops/mcp/Dockerfile", smoke_status.checked_targets)
+
+        tracked_docker_compose_files = (
+            "docker-compose.yml",
+            "packaging/core/deploy/compose.yaml",
+            "deploy/federation/docker-compose.yml",
+            "ops/runtime/Dockerfile",
+            "ops/mcp/Dockerfile",
+            "ops/health-agent/Dockerfile",
+            "packaging/core/deploy/Dockerfile",
+            "deploy/federation/Dockerfile.arkhe-runtime",
+        )
+
+        def _stage_copy(tmp_root: Path) -> None:
+            for rel in tracked_docker_compose_files:
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+
+        # 2. Remover HEALTHCHECK ou trocar por HEALTHCHECK NONE em ops/runtime e ops/mcp deve falhar.
+        for dockerfile_rel in ("ops/runtime/Dockerfile", "ops/mcp/Dockerfile"):
+            with self.subTest(case="missing_healthcheck", dockerfile=dockerfile_rel):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    _stage_copy(tmp_root)
+                    target = tmp_root / dockerfile_rel
+                    without_hc = "\n".join(
+                        line
+                        for line in target.read_text(encoding="utf-8").splitlines()
+                        if not line.lstrip().upper().startswith("HEALTHCHECK ")
+                    )
+                    target.write_text(without_hc + "\n", encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        unified._smoke_docker_compose(tmp_root)
+                    self.assertIn("HEALTHCHECK", str(ctx.exception))
+
+            with self.subTest(case="healthcheck_none", dockerfile=dockerfile_rel):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    _stage_copy(tmp_root)
+                    target = tmp_root / dockerfile_rel
+                    with_none = "\n".join(
+                        "HEALTHCHECK NONE"
+                        if line.lstrip().upper().startswith("HEALTHCHECK ")
+                        else line
+                        for line in target.read_text(encoding="utf-8").splitlines()
+                    )
+                    target.write_text(with_none + "\n", encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        unified._smoke_docker_compose(tmp_root)
+                    self.assertIn("HEALTHCHECK NONE", str(ctx.exception))
+
+        # 3. Remover USER não-root ou definir USER root / USER 0 deve falhar fechado.
+        for dockerfile_rel in (
+            "ops/runtime/Dockerfile",
+            "ops/mcp/Dockerfile",
+            "ops/health-agent/Dockerfile",
+            "packaging/core/deploy/Dockerfile",
+            "deploy/federation/Dockerfile.arkhe-runtime",
+        ):
+            with self.subTest(case="missing_user", dockerfile=dockerfile_rel):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    _stage_copy(tmp_root)
+                    target = tmp_root / dockerfile_rel
+                    without_user = "\n".join(
+                        line
+                        for line in target.read_text(encoding="utf-8").splitlines()
+                        if not line.lstrip().upper().startswith("USER ")
+                    )
+                    target.write_text(without_user + "\n", encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        unified._smoke_docker_compose(tmp_root)
+                    self.assertIn("USER", str(ctx.exception))
+
+        for bad_user in ("USER root", "USER 0", "USER 0:0"):
+            with self.subTest(case="root_user", directive=bad_user):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    _stage_copy(tmp_root)
+                    target = tmp_root / "ops/runtime/Dockerfile"
+                    with_root = "\n".join(
+                        bad_user if line.lstrip().upper().startswith("USER ") else line
+                        for line in target.read_text(encoding="utf-8").splitlines()
+                    )
+                    target.write_text(with_root + "\n", encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        unified._smoke_docker_compose(tmp_root)
+                    self.assertIn("root/0", str(ctx.exception))
+
+        # 4. Estágio distroless com HEALTHCHECK baseado em CMD-SHELL deve falhar fechado.
+        for distroless_rel in ("packaging/core/deploy/Dockerfile", "ops/health-agent/Dockerfile"):
+            with self.subTest(case="distroless_cmd_shell", dockerfile=distroless_rel):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    _stage_copy(tmp_root)
+                    target = tmp_root / distroless_rel
+                    text = target.read_text(encoding="utf-8")
+                    target.write_text(
+                        text + "\nHEALTHCHECK CMD-SHELL curl -sf http://127.0.0.1:8080/health\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(RuntimeError) as ctx:
+                        unified._smoke_docker_compose(tmp_root)
+                    self.assertIn("CMD-SHELL", str(ctx.exception))
 
 
 if __name__ == "__main__":

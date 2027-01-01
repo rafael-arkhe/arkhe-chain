@@ -180,6 +180,147 @@ class CrosscheckTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.check_export(self.root)
 
+    def _write_v2_export(self, nli_digest, manifest_obj):
+        v2_report = {
+            "phase": "structured_citation_diagnostic",
+            "verifier": "arkhe_rag::citation::NliEntailmentVerifier",
+            "nli_model_digest": nli_digest,
+            "status": "FAIL_ENTAILMENT",
+            "scope": "EXPLICIT_CLAIMS_VS_AUTHORIZED_TEXT_CHUNKS",
+            "claims": [
+                {
+                    "status": "FAIL_ENTAILMENT",
+                    "evidence_id": "provider",
+                    "entailment_label": "contradiction",
+                    "entailment_bps": 100,
+                    "contradiction_bps": 9700,
+                    "neutral_bps": 200,
+                    "reason": 'SemanticContradiction { claim: "..." }',
+                }
+            ],
+            "authorized_chunks": ["provider"],
+            "authorized_content_digests": 2,
+            "semantic_entailment": "FAIL_ENTAILMENT",
+            "source_factual_validity": "NOT_VERIFIED",
+            "host_supplied_acl_and_digest_trust": True,
+            "capability_demonstrated": False,
+        }
+        report_digest = checker.b3(
+            b"AKG:PILOT:CITATION-REPORT:v1\0" + checker.cbor(v2_report)
+        ).hex()
+        (self.root / "citation-report.json").write_text(json.dumps(v2_report), encoding="utf-8")
+        (self.root / "manifest.json").write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+        def update_native(native):
+            native["citation_report"] = v2_report
+            native["citation_report_digest"] = report_digest
+            worker = native["worker_record"]
+            worker["uncertainty_note"] = (
+                f"unsigned host observation; lexical_citation_report={report_digest}"
+            )
+            projection = {
+                k: worker[k]
+                for k in (
+                    "module_id",
+                    "module_version",
+                    "input_digest",
+                    "output_digest",
+                    "evidence_refs",
+                    "confidence_bps",
+                    "uncertainty_note",
+                    "execution_id",
+                )
+            }
+            projection["input_digest"] = bytes(worker["input_digest"])
+            projection["output_digest"] = bytes(worker["output_digest"])
+            projection["evidence_refs"] = [bytes(v) for v in worker["evidence_refs"]]
+            if worker.get("operation") is not None:
+                projection["operation"] = worker["operation"]
+            encoded = checker.cbor(projection)
+            native["worker_cbor_hex"] = encoded.hex()
+            native["worker_digest"] = checker.b3(b"AKG:WER:v1\0" + encoded).hex()
+
+        self.edit("native-evidence.json", update_native)
+
+    def test_strict_json_enforces_f01_nonfinite_overflow_nfc_and_surrogates(self):
+        cases = [
+            ("positive_float_overflow", '{"score": 1e309}'),
+            ("negative_float_overflow", '{"score": -1e309}'),
+            ("nan_constant", '{"score": NaN}'),
+            ("infinity_constant", '{"score": Infinity}'),
+            ("nfc_nfd_key_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("escaped_high_surrogate_value", '{"bad": "\\ud800"}'),
+            ("escaped_low_surrogate_value", '{"bad": "\\udfff"}'),
+            ("escaped_surrogate_key", '{"\\ud800": 1}'),
+            ("raw_surrogate_str", '{"bad": "\ud800"}'),
+            ("invalid_utf8_bytes", b'{"bad": "\xff"}'),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    checker.strict_json(payload)
+
+        # Valid UTF-16 surrogate pair decodes to valid Unicode scalar value.
+        self.assertEqual(
+            checker.strict_json('{"emoji": "\\ud83d\\ude00"}'), {"emoji": "\U0001f600"}
+        )
+
+    def test_matches_native_rejects_nonfinite_score_and_surrogate_claim(self):
+        claim = {"text": "alpha", "evidence_id": "e1"}
+        expected = {
+            "status": "FAIL_LEXICAL",
+            "error_kind": "InsufficientSupport",
+            "evidence_id": "e1",
+            "jaccard_score": 0.25,
+        }
+        for label, reason in [
+            ("overflow_score", 'InsufficientSupport { claim: "alpha", score: 1e309 }'),
+            ("negative_overflow_score", 'InsufficientSupport { claim: "alpha", score: -1e309 }'),
+            ("surrogate_claim", 'InsufficientSupport { claim: "\\ud800", score: 0.25 }'),
+        ]:
+            with self.subTest(case=label):
+                observed = {
+                    "status": "FAIL_LEXICAL",
+                    "evidence_id": "e1",
+                    "reason": reason,
+                }
+                self.assertFalse(checker.matches_native(expected, observed, claim))
+
+    def test_nli_v2_rejects_all_zero_digest_and_non_false_raw_prompt(self):
+        zero_digest = "0" * 64
+        self.assertFalse(checker._is_sha256_hex(zero_digest))
+        self._write_v2_export(
+            zero_digest,
+            {"nli_model_digest": zero_digest, "sampling": {"raw_prompt": False}},
+        )
+        with self.assertRaises(ValueError):
+            checker.check_export(self.root)
+
+        valid_digest = "b" * 64
+        bad_manifests = [
+            (
+                "raw_prompt_true",
+                {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": True}},
+            ),
+            ("string_true", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": "true"}}),
+            (
+                "string_false",
+                {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": "false"}},
+            ),
+            ("int_one", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": 1}}),
+            ("int_zero", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": 0}}),
+            ("none_value", {"nli_model_digest": valid_digest, "sampling": {"raw_prompt": None}}),
+            ("missing_key", {"nli_model_digest": valid_digest, "sampling": {}}),
+            ("missing_sampling", {"nli_model_digest": valid_digest}),
+            ("non_dict_sampling", {"nli_model_digest": valid_digest, "sampling": "disabled"}),
+            ("none_sampling", {"nli_model_digest": valid_digest, "sampling": None}),
+        ]
+        for label, bad_manifest in bad_manifests:
+            with self.subTest(case=label):
+                self._write_v2_export(valid_digest, bad_manifest)
+                with self.assertRaises(ValueError):
+                    checker.check_export(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
