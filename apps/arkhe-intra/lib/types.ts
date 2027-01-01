@@ -673,6 +673,60 @@ export type ApiKeyRotationContract = {
   readonly secretSync?: ApiKeySecretSyncStatus;
 };
 
+export type AssistantRuntime = 'bitllm' | 'ollama';
+
+export type AssistantJcsCitation = {
+  readonly id: string;
+  readonly label?: string;
+  readonly jcsDigest?: string;
+  readonly source?: string;
+};
+
+export type AssistantDpgStatus = 'ACCEPTED' | 'REJECTED_UNGROUNDED';
+
+export type AssistantStructuredResponseV1 = {
+  readonly schemaVersion?: 'assistant.structured.v1';
+  readonly answer: string;
+  readonly runtime?: AssistantRuntime;
+  readonly endpoint?: string;
+  readonly reasoning?: string | null;
+  readonly citations?: readonly AssistantJcsCitation[];
+  readonly dpgStatus?: AssistantDpgStatus | string;
+  readonly dpgStage?: 'S1' | string;
+  readonly dpgReason?: string | null;
+  readonly status?: string;
+  readonly requestId?: string;
+  readonly tauStatus?: string;
+  readonly metacognitionStatus?: string;
+  readonly degraded?: boolean;
+};
+
+export const ASSISTANT_RUNTIMES = {
+  bitllm: {
+    id: 'bitllm',
+    label: 'BitLLM 127.0.0.1:7778',
+    endpoint: 'http://127.0.0.1:7778',
+    eyebrow: 'INTELIGÊNCIA / BITLLM 127.0.0.1:7778',
+    speakerLabel: 'BitLLM (127.0.0.1:7778) · proposta para revisão',
+  },
+  ollama: {
+    id: 'ollama',
+    label: 'Ollama',
+    endpoint: 'local',
+    eyebrow: 'INTELIGÊNCIA / OLLAMA LOCAL',
+    speakerLabel: 'Ollama · proposta para revisão',
+  },
+} as const satisfies Record<
+  AssistantRuntime,
+  {
+    readonly id: AssistantRuntime;
+    readonly label: string;
+    readonly endpoint: string;
+    readonly eyebrow: string;
+    readonly speakerLabel: string;
+  }
+>;
+
 export type {
   UsfAuditArtifactBundle,
   UsfP7RepositorySnapshot,

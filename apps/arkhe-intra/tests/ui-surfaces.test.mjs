@@ -3875,7 +3875,7 @@ test('test_assistant_supports_client_cancel_via_abort_controller', async () => {
   );
   assert.match(
     assistantPage,
-    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
+    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?api<AssistantStructuredResponseV1>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*,\s*runtime:\s*selectedRuntime\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
     'send() deve criar AbortController, armazenar em abortControllerRef e repassar { signal: controller.signal } para api()',
   );
   const catchMatch = assistantPage.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
@@ -3974,7 +3974,7 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   );
   assert.match(
     assistenteSrc,
-    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
+    /api<AssistantStructuredResponseV1>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*,\s*runtime:\s*selectedRuntime\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
     '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
   );
   assert.match(
@@ -8910,6 +8910,144 @@ test('offline verifier #download handler fails closed with pt-BR status feedback
     restoreGlobal('window', prevWindow);
     restoreGlobal('URL', prevURL);
     restoreGlobal('Blob', prevBlob);
+  }
+});
+
+test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
+  const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+
+  // 1. Contrato de interface AssistantStructuredResponseV1 e ASSISTANT_RUNTIMES em lib/types.ts
+  assert.match(
+    typesSrc,
+    /export\s+type\s+AssistantStructuredResponseV1\s*=\s*\{[\s\S]*?\breasoning\?:\s*string\s*\|\s*null;[\s\S]*?\bcitations\?:\s*readonly\s+AssistantJcsCitation\[\];[\s\S]*?\bdpgStatus\?:/,
+    'lib/types.ts deve exportar a interface AssistantStructuredResponseV1 com reasoning, citations e dpgStatus',
+  );
+  assert.ok(
+    typesSrc.includes('BitLLM 127.0.0.1:7778') && typesSrc.includes("endpoint: 'http://127.0.0.1:7778'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime BitLLM 127.0.0.1:7778',
+  );
+  assert.ok(
+    typesSrc.includes("label: 'Ollama'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime Ollama',
+  );
+
+  // 2. Contrato consumidor em app/assistente/page.tsx (sem SSE, editado in-place)
+  assert.ok(
+    /import\s*\{[\s\S]*?\bAssistantStructuredResponseV1\b[\s\S]*?\}\s*from\s*['"]@\/lib\/types['"]/.test(assistenteSrc) &&
+      /import\s*\{[\s\S]*?\bASSISTANT_RUNTIMES\b[\s\S]*?\}\s*from\s*['"]@\/lib\/types['"]/.test(assistenteSrc),
+    '/assistente deve importar AssistantStructuredResponseV1 e ASSISTANT_RUNTIMES de @/lib/types',
+  );
+  assert.equal(
+    /EventSource|text\/event-stream/.test(assistenteSrc),
+    false,
+    '/assistente deve manter requisição JSON estruturada sem SSE',
+  );
+  assert.ok(
+    assistenteSrc.includes('data-testid="assistant-runtime-selector"'),
+    '/assistente deve renderizar o seletor de runtime BitLLM 127.0.0.1:7778 | Ollama',
+  );
+  assert.ok(
+    assistenteSrc.includes('aria-pressed={isSelected}'),
+    'botões do seletor de runtime devem declarar aria-pressed (WCAG 2.2 SC 4.1.2)',
+  );
+  assert.ok(
+    assistenteSrc.includes('<details data-testid="assistant-reasoning"'),
+    '/assistente deve renderizar bloco <details> para reasoning',
+  );
+  assert.ok(
+    assistenteSrc.includes('data-testid="assistant-jcs-citations"') &&
+      assistenteSrc.includes('<Digest value={citation.jcsDigest} compact />'),
+    '/assistente deve renderizar badges de citações JCS com <Digest compact />',
+  );
+  assert.ok(
+    assistenteSrc.includes('data-testid="assistant-dpg-s1-banner"') &&
+      assistenteSrc.includes('DPG · S1 REJECTED_UNGROUNDED') &&
+      assistenteSrc.includes('role="alert"'),
+    '/assistente deve renderizar banner explícito DPG · S1 REJECTED_UNGROUNDED com role="alert"',
+  );
+
+  // 3. Comportamento executável de isDpgS1RejectedUngrounded() e fail-closed em resolveAssistantTau()
+  assert.match(
+    assistenteSrc,
+    /function\s+isDpgS1RejectedUngrounded\([\s\S]*?result\.dpgStatus\s*===\s*'REJECTED_UNGROUNDED'\s*\|\|\s*result\.status\s*===\s*'REJECTED_UNGROUNDED'/,
+    '/assistente deve detectar DPG S1 REJECTED_UNGROUNDED via isDpgS1RejectedUngrounded()',
+  );
+  assert.match(
+    assistenteSrc,
+    /function\s+resolveAssistantTau\s*\(\s*result:\s*AssistantStructuredResponseV1\s*\)\s*:\s*\{\s*tauStatus:\s*Tau;\s*degraded:\s*boolean\s*\}\s*\{\s*if\s*\(\s*isDpgS1RejectedUngrounded\(result\)\s*\)\s*\{\s*return\s*\{\s*tauStatus:\s*'NÃO ENCONTRADO',\s*degraded:\s*true\s*\};/,
+    'resolveAssistantTau() deve falhar fechado para NÃO ENCONTRADO + degraded: true em REJECTED_UNGROUNDED',
+  );
+
+  // 4. Roteamento de runtime em lib/http.mjs e comportamento executável de askBitLlm()
+  assert.ok(
+    httpSrc.includes("if (runtime === 'bitllm')") && httpSrc.includes('askBitLlm('),
+    'lib/http.mjs deve rotear runtime bitllm para askBitLlm() preservando validação fail-closed',
+  );
+
+  const { askBitLlm } = await import('../lib/ollama.mjs');
+  const originalFetch = globalThis.fetch;
+  const prevBitLlmUrl = process.env.ARKHE_BITLLM_URL;
+  try {
+    // 4a. Resposta estruturada BitLLM com reasoning + citações JCS
+    let capturedUrl = '';
+    let capturedBody = null;
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          answer: 'Resposta fundamentada via BitLLM.',
+          reasoning: 'Etapa 1: verificar evidências JCS.',
+          citations: [{ id: 'cit-1', label: 'Norma 01', jcsDigest: makeTestSha256Digest('cit-1') }],
+          dpgStatus: 'ACCEPTED',
+          dpgStage: 'S1',
+          status: 'UNTRUSTED_PROPOSAL',
+          tauStatus: 'HIPÓTESE',
+          requestId: 'req-bitllm-ok',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+    const okRes = await askBitLlm('Validar política');
+    assert.equal(capturedUrl, 'http://127.0.0.1:7778/v1/assistant');
+    assert.equal(capturedBody.schemaVersion, 'assistant.structured.v1');
+    assert.equal(okRes.runtime, 'bitllm');
+    assert.equal(okRes.reasoning, 'Etapa 1: verificar evidências JCS.');
+    assert.equal(okRes.citations.length, 1);
+    assert.equal(okRes.dpgStatus, 'ACCEPTED');
+
+    // 4b. Resposta BitLLM bloqueada por DPG · S1 REJECTED_UNGROUNDED -> fail-closed
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          answer: '',
+          dpgStatus: 'REJECTED_UNGROUNDED',
+          dpgStage: 'S1',
+          dpgReason: 'Nenhuma citação JCS verificável encontrada.',
+          tauStatus: 'VERIFICADO',
+          requestId: 'req-dpg-s1-reject',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    const rejectedRes = await askBitLlm('Pergunta sem lastro');
+    assert.equal(rejectedRes.dpgStatus, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.status, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.tauStatus, 'NÃO ENCONTRADO');
+    assert.equal(rejectedRes.degraded, true);
+    assert.equal(rejectedRes.dpgReason, 'Nenhuma citação JCS verificável encontrada.');
+
+    // 4c. Bloqueio SSRF fail-closed quando ARKHE_BITLLM_URL aponta fora de loopback
+    process.env.ARKHE_BITLLM_URL = 'https://evil.example.com:7778';
+    await assert.rejects(
+      () => askBitLlm('Teste loopback'),
+      (err) => err?.status === 500 && /loopback local/i.test(err?.message || ''),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevBitLlmUrl === undefined) delete process.env.ARKHE_BITLLM_URL;
+    else process.env.ARKHE_BITLLM_URL = prevBitLlmUrl;
   }
 });
 
