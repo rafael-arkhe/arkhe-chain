@@ -95,7 +95,7 @@ FINAL_STATE_FLAGS: dict[str, str] = {
     "TRUTH_VCF_SHA256": "NOT_COMPUTED",
     "TRUTH_TBI_SHA256": "NOT_COMPUTED",
     "TRUTH_BED_SHA256": "NOT_COMPUTED",
-    "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
+    "DEEPVARIANT_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "GATK_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "BWA_MEM2_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "SAMTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
@@ -159,7 +159,10 @@ MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "linux/amd64",
     f"OCI_MANIFEST_DIGEST=sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}",
     "REGISTRY_SOURCE=DOCKER_HUB",
-    "DOCUMENTARY_DIGEST=AVAILABLE",
+    "https://hub.docker.com/v2/repositories/google/deepvariant/tags/1.10.0",
+    "https://registry-1.docker.io/v2/google/deepvariant/manifests/1.10.0",
+    "full_size=2105718981",
+    "Content-Length: 3056",
     "LOCAL_PULL=NOT_PERFORMED",
     "LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED",
     "broadinstitute/gatk:4.7.0.0",
@@ -524,12 +527,30 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
     containers = manifest.get("containers")
     if not isinstance(containers, dict):
         raise ValueError("Seção containers ausente no manifesto JSON.")
+    deepvariant = containers.get("deepvariant", {})
+    if deepvariant.get("oci_manifest_digest") != f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}":
+        raise ValueError("Digest OCI de DeepVariant 1.10.0 divergente no manifesto JSON.")
     if (
-        containers.get("deepvariant", {}).get("oci_manifest_digest")
-        != f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}"
+        deepvariant.get("platform") != "linux/amd64"
+        or deepvariant.get("registry_source") != "DOCKER_HUB"
+        or deepvariant.get("digest_evidence") != "DOCKER_HUB_REGISTRY_API_DIRECT"
+        or deepvariant.get("direct_registry_verification") != "VERIFIED_VIA_DOCKER_HUB_API"
+        or deepvariant.get("docker_hub_api_full_size_bytes") != 2105718981
+        or deepvariant.get("oci_manifest_media_type")
+        != "application/vnd.docker.distribution.manifest.v2+json"
+        or deepvariant.get("oci_manifest_content_length") != 3056
     ):
-        raise ValueError("Digest documental de DeepVariant 1.10.0 divergente no manifesto JSON.")
-    if containers.get("deepvariant", {}).get("model_sha256") != "NOT_COMPUTED":
+        raise ValueError(
+            "Metadados de verificação via API direta do Docker Hub para DeepVariant 1.10.0 divergentes."
+        )
+    if (
+        deepvariant.get("local_pull") != "NOT_PERFORMED"
+        or deepvariant.get("local_digest_verification") != "NOT_PERFORMED"
+    ):
+        raise ValueError(
+            "DeepVariant 1.10.0 deve manter local_pull e local_digest_verification como NOT_PERFORMED."
+        )
+    if deepvariant.get("model_sha256") != "NOT_COMPUTED":
         raise ValueError("containers.deepvariant.model_sha256 deve permanecer NOT_COMPUTED.")
     gatk = containers.get("gatk", {})
     if gatk.get("oci_digest") != f"sha256:{GATK_REGISTRY_API_DIGEST_HEX}":

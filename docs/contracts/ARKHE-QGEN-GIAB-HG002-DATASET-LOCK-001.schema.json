@@ -162,7 +162,7 @@
           "const": "NOT_COMPUTED"
         },
         "DEEPVARIANT_OCI_DIGEST": {
-          "const": "DOCUMENTED"
+          "const": "REGISTRY_API_VERIFIED"
         },
         "GATK_OCI_DIGEST": {
           "const": "REGISTRY_API_VERIFIED"
@@ -660,7 +660,12 @@
             "platform",
             "oci_manifest_digest",
             "registry_source",
-            "documentary_digest",
+            "digest_evidence",
+            "direct_registry_verification",
+            "docker_hub_api_full_size_bytes",
+            "docker_hub_api_last_updated",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
             "local_pull",
             "local_digest_verification",
             "model_sha256"
@@ -676,13 +681,29 @@
               "const": "linux/amd64"
             },
             "oci_manifest_digest": {
-              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
+              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
+              "description": "Digest OCI verificado via API direta do Docker Hub na allowlist estrita (Nível 2; sem pull local)."
             },
             "registry_source": {
               "const": "DOCKER_HUB"
             },
-            "documentary_digest": {
-              "const": "AVAILABLE"
+            "digest_evidence": {
+              "const": "DOCKER_HUB_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_DOCKER_HUB_API"
+            },
+            "docker_hub_api_full_size_bytes": {
+              "const": 2105718981
+            },
+            "docker_hub_api_last_updated": {
+              "const": "2026-03-02T18:07:12.956633Z"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 3056
             },
             "local_pull": {
               "const": "NOT_PERFORMED"
