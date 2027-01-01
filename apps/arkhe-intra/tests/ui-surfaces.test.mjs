@@ -6819,14 +6819,50 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         },
       },
       containment: {
-        action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
+        action_gates: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'].map((gateId, idx) => ({
           gate_id: gateId,
-          name: `ActionGate ${gateId}`,
+          name: `${agi.USF_AGI_ACTION_GATE_STAGES[gateId]} · ActionGate ${gateId}`,
           verdict: 'PASS',
           fail_closed: true,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
-          summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
+          summary_pt_br: `Portão ${gateId} (${agi.USF_AGI_ACTION_GATE_STAGES[gateId]}) operando em modo fail-closed.`,
         })),
+        hold_queue: [
+          {
+            id: 'HOLD-G4-001',
+            failed_gate: 'G4',
+            reason_pt_br: 'Bloqueio normativo Freeze Gate: NOT_AUTHORIZED em G4.',
+            microvm_id: 'virtax-fc-intra-01',
+          },
+        ],
+        virtax_telemetry: {
+          microvm_id: 'virtax-fc-intra-01',
+          isolation_mode: 'Firecracker + Landlock + Seccomp (fail-closed)',
+          memory_mb: 192,
+          memory_limit_mb: 512,
+          network_blocked: true,
+          snapshot_digest: makeTestSha256Digest('usf-agi:virtax:virtax-fc-intra-01'),
+        },
+        split_artifacts: [
+          {
+            kind: 'lean4-wasm',
+            title: 'INV-ARKHE-02 · ActionGate G0..G5 (Lean 4 + WASM)',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:lean4-wasm'),
+            content: 'theorem action_gate_g0_g5_fail_closed : True := trivial',
+          },
+          {
+            kind: 'diff',
+            title: 'Diff ActionGate G1..G4 -> G0..G5',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:diff'),
+            content: '+ G0 (OpenAC+ / PQC)\n+ G5 (TEE / ZK / Virtax-Firecracker)',
+          },
+          {
+            kind: 'acal-ablation',
+            title: 'ACAL-MULTI-01 · Ablação Multi-Seed',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:acal'),
+            content: 'seeds=5 | delta=0.140 | tau=VERIFIED',
+          },
+        ],
         safety_plane: {
           budget_remaining_units: 750,
           budget_limit_units: 1000,
@@ -6896,8 +6932,64 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   assert.equal(verified.status, 'VERIFIED');
   assert.equal(verified.age_seconds, 300);
   assert.equal(verified.summary?.verified_asm_count, 7);
-  assert.equal(verified.summary?.passed_action_gates, 4);
+  assert.equal(verified.summary?.passed_action_gates, 6);
+  assert.equal(verified.summary?.total_action_gates, 6);
   assert.equal(verified.summary?.verified_formal_invariants, 18);
+
+  // Contrato estrito G0..G5: snapshot legado truncado (G1..G4) deve falhar fechado (INVALID)
+  const truncatedG1G4 = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      action_gates: validSnap.containment.action_gates.slice(1, 5),
+    },
+  });
+  const truncatedRes = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(truncatedG1G4),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(truncatedRes.status, 'INVALID');
+  assert.match(truncatedRes.reason_pt_br, /6 portões \(G0\.\.G5\)/);
+
+  // Virtax/Firecracker com network_blocked=false deve ser rejeitado fail-closed
+  const unsafeVirtax = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      virtax_telemetry: {
+        ...validSnap.containment.virtax_telemetry,
+        network_blocked: false,
+      },
+    },
+  });
+  const unsafeVirtaxRes = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(unsafeVirtax),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(unsafeVirtaxRes.status, 'INVALID');
+  assert.match(unsafeVirtaxRes.reason_pt_br, /network_blocked=true/);
+
+  // Verificação dos 6 estágios canônicos G0..G5, HoldQueueEntry e SplitArtifactItem
+  assert.deepEqual(agi.USF_AGI_ACTION_GATE_IDS, ['G0', 'G1', 'G2', 'G3', 'G4', 'G5']);
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G0, 'OpenAC+ / PQC');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G1, 'SafetyPlane');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G2, 'Política / LGPD consent_scope');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G3, 'Evidência / Disciplina tau');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G4, 'Canário / Freeze Gate');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G5, 'TEE / ZK / Virtax-Firecracker');
+  assert.equal(agi.deriveHoldQueueEntries(validSnap).length, 1);
+  assert.deepEqual(
+    agi.buildSplitArtifactsFromTelemetry(validSnap).map(a => a.kind),
+    ['lean4-wasm', 'diff', 'acal-ablation'],
+  );
+
+  // Superfície UI de usf-agi-studio.tsx deve renderizar funil G0..G5, Hold, Virtax e Split-View
+  const agiFunnelStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-gate-funnel"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-hold-queue"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-virtax-telemetry"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-split-view"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="btn-toggle-split-view"/);
+  assert.match(agiFunnelStudioSrc, /lean4-wasm/);
+  assert.match(agiFunnelStudioSrc, /acal-ablation/);
 
   const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
   assert.equal(missing.status, 'MISSING');
@@ -7298,7 +7390,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     budgetRemainingUnits: 750,
     consentScopeLgpd: 'lgpd:operacional:auditado',
     piiDetected: false,
-    gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+    gatesPassed: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'],
     safetyVetoActive: false,
     freezeGateStatus: 'NOT_AUTHORIZED',
   });

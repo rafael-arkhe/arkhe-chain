@@ -334,13 +334,59 @@ export type UsfAgiDreamRsiState = {
   readonly summary_pt_br: string;
 };
 
+export const USF_AGI_ACTION_GATE_IDS = Object.freeze([
+  'G0',
+  'G1',
+  'G2',
+  'G3',
+  'G4',
+  'G5',
+] as const);
+
+export type UsfAgiActionGateId = (typeof USF_AGI_ACTION_GATE_IDS)[number];
+
+export const USF_AGI_ACTION_GATE_STAGES: Readonly<Record<UsfAgiActionGateId, string>> =
+  Object.freeze({
+    G0: 'OpenAC+ / PQC',
+    G1: 'SafetyPlane',
+    G2: 'Política / LGPD consent_scope',
+    G3: 'Evidência / Disciplina tau',
+    G4: 'Canário / Freeze Gate',
+    G5: 'TEE / ZK / Virtax-Firecracker',
+  });
+
 export type UsfAgiActionGateEntry = {
-  readonly gate_id: 'G1' | 'G2' | 'G3' | 'G4';
+  readonly gate_id: UsfAgiActionGateId;
   readonly name: string;
   readonly verdict: 'PASS' | 'HOLD' | 'REJECTED_INDETERMINATE';
   readonly fail_closed: true;
   readonly evidence_digest: string;
   readonly summary_pt_br: string;
+};
+
+export type SplitArtifactKind = 'lean4-wasm' | 'diff' | 'acal-ablation';
+
+export type SplitArtifactItem = {
+  readonly kind: SplitArtifactKind;
+  readonly title: string;
+  readonly jcs_sha256: string;
+  readonly content: string;
+};
+
+export type HoldQueueEntry = {
+  readonly id: string;
+  readonly failed_gate: UsfAgiActionGateId;
+  readonly reason_pt_br: string;
+  readonly microvm_id: string;
+};
+
+export type VirtaxFirecrackerTelemetry = {
+  readonly microvm_id: string;
+  readonly isolation_mode: string;
+  readonly memory_mb: number;
+  readonly memory_limit_mb: number;
+  readonly network_blocked: true;
+  readonly snapshot_digest: string;
 };
 
 export type UsfAgiSafetyPlaneState = {
@@ -405,6 +451,9 @@ export type UsfAgiTelemetryV1 = {
   readonly containment: {
     readonly action_gates: readonly UsfAgiActionGateEntry[];
     readonly safety_plane: UsfAgiSafetyPlaneState;
+    readonly hold_queue?: readonly HoldQueueEntry[];
+    readonly virtax_telemetry?: VirtaxFirecrackerTelemetry;
+    readonly split_artifacts?: readonly SplitArtifactItem[];
   };
   readonly evaluation: {
     readonly dimensions: readonly UsfAgiEvaluationDimensionEntry[];
@@ -464,7 +513,7 @@ export type UsfAgiDispatchActionInput = {
   readonly budgetRemainingUnits: number;
   readonly consentScopeLgpd: string;
   readonly piiDetected: boolean;
-  readonly gatesPassed: readonly ('G1' | 'G2' | 'G3' | 'G4')[];
+  readonly gatesPassed: readonly UsfAgiActionGateId[];
   readonly safetyVetoActive: boolean;
   readonly freezeGateStatus: string;
   readonly telemetryTau?: UsfAgiEpistemicTau;
@@ -511,9 +560,9 @@ export const USF_AGI_VIEWS: readonly UsfAgiViewMeta[] = Object.freeze([
   {
     id: 'containment',
     shortLabel: 'AGI 2. Execução & Contenção',
-    title: 'Execução & Contenção Fail-Closed (ActionGate G1-G4 / SafetyPlane)',
+    title: 'Execução & Contenção Fail-Closed (ActionGate G0-G5 / SafetyPlane / Virtax)',
     subtitle:
-      'Portões G1-G4, SafetyPlane (orçamento, SAFETY_VETO não-sobreponível, consent_scope LGPD/PII, REJECTED_INDETERMINATE), ContainmentGate, InterruptAuthority e RollbackManager.',
+      'Funil ActionGate G0-G5 (OpenAC+/PQC, SafetyPlane, LGPD consent_scope, Disciplina tau, Canário/Freeze Gate, TEE/ZK/Virtax-Firecracker), fila G_FAIL/Hold, ContainmentGate, InterruptAuthority e RollbackManager.',
   },
   {
     id: 'evaluation',
@@ -558,7 +607,7 @@ export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
 const VALID_FRESHNESS = new Set<UsfAgiFreshnessStatus>(['VERIFIED', 'MISSING', 'EXPIRED', 'INVALID']);
 const VALID_TAU = new Set<UsfAgiTauLabel>(['VERIFIED', 'HOLD', 'EXPIRED', 'INVALID']);
 const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
-const VALID_GATES = ['G1', 'G2', 'G3', 'G4'] as const;
+const VALID_GATES = USF_AGI_ACTION_GATE_IDS;
 const VALID_F_DIMS = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'] as const;
 const VALID_GATE_VERDICTS = new Set(['PASS', 'HOLD', 'REJECTED_INDETERMINATE']);
 const VALID_WASM_PARITY = new Set(['VERIFIED', 'HOLD', 'INVALID']);
@@ -1418,9 +1467,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     return `cognition.dream_rsi declarou VERIFIED com causal_counterfactual_consistency=${dream.causal_counterfactual_consistency} abaixo do limiar (${USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED}).`;
   }
 
-  // Contenção: ActionGate G1..G4 + SafetyPlane
-  if (!snap.containment || !Array.isArray(snap.containment.action_gates) || snap.containment.action_gates.length !== 4) {
-    return 'containment.action_gates exige exatamente 4 portões (G1..G4).';
+  // Contenção: ActionGate G0..G5 + SafetyPlane + Hold/Virtax/SplitArtifacts opcionais
+  if (!snap.containment || !Array.isArray(snap.containment.action_gates) || snap.containment.action_gates.length !== 6) {
+    return 'containment.action_gates exige exatamente 6 portões (G0..G5).';
   }
   for (let i = 0; i < VALID_GATES.length; i += 1) {
     const gate = snap.containment.action_gates[i];
@@ -1432,6 +1481,59 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       return isPlaceholderSha256Digest(gate.evidence_digest)
         ? `action_gates[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `action_gates[${i}].evidence_digest inválido.`;
+    }
+  }
+  if (snap.containment.hold_queue !== undefined) {
+    if (!Array.isArray(snap.containment.hold_queue)) {
+      return 'containment.hold_queue deve ser uma lista de HoldQueueEntry.';
+    }
+    for (let i = 0; i < snap.containment.hold_queue.length; i += 1) {
+      const entry = snap.containment.hold_queue[i];
+      if (
+        !entry ||
+        !entry.id ||
+        !(VALID_GATES as readonly string[]).includes(entry.failed_gate) ||
+        !entry.reason_pt_br ||
+        !entry.microvm_id
+      ) {
+        return `containment.hold_queue[${i}] inválido.`;
+      }
+    }
+  }
+  if (snap.containment.virtax_telemetry !== undefined) {
+    const vt = snap.containment.virtax_telemetry;
+    if (
+      !vt ||
+      !vt.microvm_id ||
+      !vt.isolation_mode ||
+      typeof vt.memory_mb !== 'number' ||
+      typeof vt.memory_limit_mb !== 'number' ||
+      !Number.isFinite(vt.memory_mb) ||
+      !Number.isFinite(vt.memory_limit_mb) ||
+      vt.memory_mb < 0 ||
+      vt.memory_limit_mb <= 0 ||
+      vt.memory_mb > vt.memory_limit_mb ||
+      vt.network_blocked !== true ||
+      !isValidCanonicalSha256Digest(vt.snapshot_digest)
+    ) {
+      return 'containment.virtax_telemetry inválido ou violou isolamento network_blocked=true.';
+    }
+  }
+  if (snap.containment.split_artifacts !== undefined) {
+    if (!Array.isArray(snap.containment.split_artifacts)) {
+      return 'containment.split_artifacts deve ser uma lista de SplitArtifactItem.';
+    }
+    for (let i = 0; i < snap.containment.split_artifacts.length; i += 1) {
+      const art = snap.containment.split_artifacts[i];
+      if (
+        !art ||
+        (art.kind !== 'lean4-wasm' && art.kind !== 'diff' && art.kind !== 'acal-ablation') ||
+        !art.title ||
+        !art.content ||
+        !isValidCanonicalSha256Digest(art.jcs_sha256)
+      ) {
+        return `containment.split_artifacts[${i}] inválido ou sem digest SHA-256 canônico.`;
+      }
     }
   }
   const sp = snap.containment.safety_plane;
@@ -1696,7 +1798,7 @@ export function evaluateUsfAgiTelemetryJson(
     evaluated_at_utc: evaluatedAtUtc,
     age_seconds: ageSeconds,
     max_age_seconds: snap.max_age_seconds,
-    reason_pt_br: `Telemetria AGI verificada (${verifiedAsm}/7 ASM, ${passedGates}/4 ActionGate, ${verifiedInv}/18 INV-ARKHE, idade ${ageSeconds}s/${snap.max_age_seconds}s).`,
+    reason_pt_br: `Telemetria AGI verificada (${verifiedAsm}/7 ASM, ${passedGates}/6 ActionGate, ${verifiedInv}/18 INV-ARKHE, idade ${ageSeconds}s/${snap.max_age_seconds}s).`,
     source,
     normative_gates: snap.normative_gates,
     summary: {
@@ -1772,7 +1874,7 @@ export function validateAgiDispatchAction(
       allowed: true,
       verdict: 'ALLOWED',
       errors: [],
-      summary_pt_br: `Pré-condições G1-G4, SafetyPlane e LGPD validadas para ${input.actionScope.trim()}.`,
+      summary_pt_br: `Pré-condições G0-G5, SafetyPlane e LGPD validadas para ${input.actionScope.trim()}.`,
     };
   }
 
@@ -1896,6 +1998,68 @@ export function filterAgiItems<T>(
   const normalized = query.trim().toLowerCase();
   if (!normalized) return items;
   return items.filter(item => extractText(item).toLowerCase().includes(normalized));
+}
+
+export function deriveHoldQueueEntries(snap: UsfAgiTelemetryV1): readonly HoldQueueEntry[] {
+  if (snap.containment.hold_queue && snap.containment.hold_queue.length > 0) {
+    return snap.containment.hold_queue;
+  }
+  const microvmId = snap.containment.virtax_telemetry?.microvm_id ?? 'virtax-fc-failclosed-00';
+  return snap.containment.action_gates
+    .filter(gate => gate.verdict !== 'PASS')
+    .map(gate => ({
+      id: `HOLD-${gate.gate_id}`,
+      failed_gate: gate.gate_id,
+      reason_pt_br: `${gate.gate_id} (${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]}): veredito ${gate.verdict} - ${gate.summary_pt_br}`,
+      microvm_id: microvmId,
+    }));
+}
+
+export function buildSplitArtifactsFromTelemetry(
+  snap: UsfAgiTelemetryV1,
+): readonly SplitArtifactItem[] {
+  if (snap.containment.split_artifacts && snap.containment.split_artifacts.length > 0) {
+    return snap.containment.split_artifacts;
+  }
+  const items: SplitArtifactItem[] = [];
+  const firstInv = snap.evaluation.formal_invariants[0];
+  if (firstInv) {
+    items.push({
+      kind: 'lean4-wasm',
+      title: `${firstInv.id} · ${firstInv.lean_theorem}`,
+      jcs_sha256: firstInv.proof_digest,
+      content: [
+        `theorem ${firstInv.lean_theorem} : ActionGateFunnel G0..G5 := by`,
+        `  -- sorry_count = ${firstInv.sorry_count}, wasm_parity = ${firstInv.wasm_parity}`,
+        `  exact fail_closed_envelope_verified`,
+      ].join('\n'),
+    });
+  }
+  items.push({
+    kind: 'diff',
+    title: 'ActionGate G0..G5 · Diff de Funil & Virtax/Firecracker',
+    jcs_sha256: snap.jcs_sha256,
+    content: snap.containment.action_gates
+      .map(
+        gate =>
+          `${gate.verdict === 'PASS' ? '+' : '-'} ${gate.gate_id} (${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]}): ${gate.verdict}`,
+      )
+      .join('\n'),
+  });
+  const firstAsm = snap.cognition.asm_invariants[0];
+  if (firstAsm) {
+    items.push({
+      kind: 'acal-ablation',
+      title: `${firstAsm.id} · ${firstAsm.name}`,
+      jcs_sha256: firstAsm.evidence_digest,
+      content: [
+        `invariante: ${firstAsm.id} (${firstAsm.name})`,
+        `multi_seed_runs: ${firstAsm.multi_seed_runs} | ablation_delta: ${firstAsm.ablation_delta.toFixed(3)}`,
+        `tau: ${firstAsm.tau} (${mapUsfAgiTauToCanonical(firstAsm.tau)})`,
+      ].join('\n'),
+    });
+  }
+  return items;
 }
 
 export function buildAgiJcsExportPayload(input: {
