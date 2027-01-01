@@ -1557,12 +1557,27 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
             self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
 
     def test_rejects_all_nine_excluded_languages_without_formal_adr(self) -> None:
+        expected_adr033_kt_paths = frozenset(
+            {
+                "mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainActivity.kt",
+                "mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainApplication.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/attestation/StrongBoxAttestation.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/mmr/LocalMmr.kt",
+                "p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt",
+            }
+        )
+        self.assertEqual(len(cfl.ALLOWED_KOTLIN_MOBILE_PATHS), 5)
+        self.assertEqual(cfl.ALLOWED_KOTLIN_MOBILE_PATHS, expected_adr033_kt_paths)
+        self.assertTrue(all(p.endswith(".kt") for p in cfl.ALLOWED_KOTLIN_MOBILE_PATHS))
+
         samples = (
             ("pkg/model.jl", "Julia"),
             ("pkg/stats.R", "R"),
             ("pkg/report.rmd", "R"),
             ("pkg/Service.java", "Java"),
             ("pkg/Extra.kt", "Kotlin"),
+            ("pkg/script.kts", "Kotlin"),
+            ("services/build.gradle.kts", "Kotlin"),
             ("pkg/Proof.hs", "Haskell"),
             ("pkg/Lit.lhs", "Haskell"),
             ("pkg/worker.erl", "Erlang"),
@@ -1586,6 +1601,23 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
                         any(expected_lang in e and rel_path in e for e in errors),
                         msg=f"Esperada rejeição fail-closed para {expected_lang} ({rel_path}): {errors}",
                     )
+
+        # Pre-existing p2p/mobile/app/build.gradle.kts (ADR-033 / LANG-015) requires ADR-033
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gradle_kts = root / "p2p" / "mobile" / "app" / "build.gradle.kts"
+            gradle_kts.parent.mkdir(parents=True, exist_ok=True)
+            gradle_kts.write_text("plugins {}\n", encoding="utf-8")
+            errors_no_adr = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(
+                any(cfl.ADR_KOTLIN_EXCEPTION_REL in e for e in errors_no_adr),
+                msg=f"Esperada exigência de ADR-033 para p2p/mobile/app/build.gradle.kts: {errors_no_adr}",
+            )
+
+            adr_path = root / cfl.ADR_KOTLIN_EXCEPTION_REL
+            adr_path.parent.mkdir(parents=True, exist_ok=True)
+            adr_path.write_text("# ADR-033\n", encoding="utf-8")
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
 
     def test_rejects_missing_go_sum_and_unhashed_python_requirements(self) -> None:
         with tempfile.TemporaryDirectory() as td:
