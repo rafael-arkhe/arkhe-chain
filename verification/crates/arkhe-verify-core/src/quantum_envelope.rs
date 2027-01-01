@@ -173,6 +173,18 @@ pub enum QuantumEnvelopeError {
     #[error("FAIL_CLOSED: assinatura de proveniência inválida: {0}")]
     InvalidProvenanceSignature(String),
     #[error(
+        "FAIL_CLOSED: provenance_signature.observational_payload_sha256 ausente (obrigatório em modo estrito)"
+    )]
+    MissingObservationalPayloadSha256,
+    #[error(
+        "FAIL_CLOSED: observational_payload_sha256 divergente: esperado {expected}, obtido {actual}"
+    )]
+    ObservationalPayloadSha256Mismatch { expected: String, actual: String },
+    #[error("FAIL_CLOSED: metadados de perturbação de plasma inválidos: {0}")]
+    InvalidPlasmaNoiseMetadata(String),
+    #[error("FAIL_CLOSED: integridade de arquivo histórico violada: {0}")]
+    InvalidHistoricalArchive(String),
+    #[error(
         "FAIL_CLOSED: resultado quântico não pode ser aceito como prova de autoridade sem verificação independente"
     )]
     AuthorityProofDeniedWithoutIndependentVerification,
