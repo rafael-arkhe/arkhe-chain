@@ -1,22 +1,26 @@
 """Contrato executável fail-closed do Eixo 4 (Protocolo Anti-Inflação de Métrica & Comparabilidade Justa).
 
-Cobre os 6 controles obrigatórios em stdlib-only (Python 3.12+, zero ``assert`` em produção):
-1. Granularidade & holdout temporal (``7718``): bloqueia comparação/promoção entre ``tiles`` e
-   ``whole_frames`` sem paridade espacial e exige ``same_location_temporal_holdout=True``.
-2. Domínio composto vs. zero-shot & splits purgados (``7733``, ``7734``): bloqueia alegação
-   ``zero_shot`` sob barreiras compostas de domínio e exige ``purged_block_split=True`` e
-   ``identifier_leakage_checked=True``.
-3. Alarme por confiabilidade vs. F1 (``7729``): bloqueia promoção por F1 sem
-   ``false_alarms_per_hour`` e rejeita remoção de gating que infla falsos alarmes.
-4. Descarte de sincronização & verdade terrestre independente (``7444`` §5.3.1/§5.2): bloqueia
-   ranking direto quando ``evaluated_subset_hash`` ou ``sync_drop_rate`` diferem entre
-   configurações e distingue ``SHARED_MAP_ODOMETRY_AGREEMENT`` de ``INDEPENDENT_GROUND_TRUTH``.
-5. Comparabilidade de benchmarks & latência real (``app16042024``): bloqueia ranking entre
-   tabelas de artigos sem paridade de ``epochs``/``augmentations``/``distillation``/``hardware_profile``
-   e rejeita ``flops_only``, exigindo ``wall_clock_latency_ms``, ``throughput_items_per_sec``
-   e ``peak_memory_mb``.
-6. Estratificação demográfica & classes minoritárias (``s25123762``): exige ``subgroup_metrics``
-   não vazio e ``minority_class_confusion_matrix`` auditável.
+SSOT único em stdlib-only (Python 3.12+, zero ``assert`` em produção, seguro sob ``python -O``)
+para auditoria run-vs-run acoplada ao ``DriftEnvelope`` / MLOps (6 controles canônicos ``AXIS4_C1..C6``):
+1. ``C1_WALL_CLOCK_VS_FLOPS``: bloqueia comparações ``flops_only`` e regressão de wall-clock
+   mascarada por redução teórica de FLOPs.
+2. ``C2_SYNC_REGIME_PARITY``: bloqueia remoção de barreiras de sincronização (``sync_drop``),
+   divergência de regime/staleness e desalinhamento de ``effective_batch_size``.
+3. ``C3_HARDWARE_PRECISION_PARITY``: exige paridade de hardware, precisão numérica (salvo
+   mudança explicitamente autorizada e divulgada) e geometria de lote/sequência.
+4. ``C4_METRIC_PROTOCOL_PARITY``: exige paridade de definição/direção da métrica, agregação,
+   limiar operacional, split/digest SHA-256 do dataset e digest do harness.
+5. ``C5_STATISTICAL_POWER_MULTISEED``: exige múltiplas sementes pareadas, tamanho amostral
+   mínimo e intervalo de confiança consistente com a estimativa pontual.
+6. ``C6_DEMOGRAPHIC_MINORITY_STRATIFICATION``: exige estratificação demográfica/classes
+   minoritárias com suporte mínimo, bloqueia regressão em minorias, piso de pior estrato e
+   disparidade excessiva entre subgrupos.
+
+API pública SSOT: ``RUN_COMPARABILITY_CONTRACT_VERSION``, ``RunComparabilityControlId``,
+``RunComparabilityProfile``, ``MetricComparabilityReceipt``, ``MetricComparabilityReceiptProtocol``,
+``RunComparabilityAuditorProtocol``, ``DefaultMetricComparabilityAuditor``,
+``audit_metric_comparability``, ``enforce_metric_comparability`` e
+``audit_metric_comparability_payload``.
 """
 
 from __future__ import annotations
@@ -2737,38 +2741,6 @@ def audit_metric_comparability_payload(payload: Mapping[str, Any]) -> MetricComp
     return _DEFAULT_AUDITOR.audit_payload(payload)
 
 __all__ = [
-    "AXIS_4_REFERENCE",
-    "METRIC_COMPARABILITY_CONTRACT_VERSION",
-    "REQUIRED_CONFUSION_MATRIX_KEYS",
-    "AlarmReliabilitySpec",
-    "BenchmarkComparabilityError",
-    "BenchmarkRuntimeSpec",
-    "ComparabilityAuditReceipt",
-    "ComparabilityControlId",
-    "ComputeReportingMode",
-    "DomainBarrierSplitSpec",
-    "DomainGeneralizationClaim",
-    "EvaluationGranularity",
-    "GranularityHoldoutSpec",
-    "GroundTruthReferenceType",
-    "MetricComparabilityAuditor",
-    "MetricComparabilityAuditorProtocol",
-    "MetricInflationError",
-    "SubgroupConfusionSpec",
-    "SyncSubsetGroundTruthSpec",
-    "audit_alarm_reliability",
-    "audit_benchmark_runtime",
-    "audit_domain_barrier_split",
-    "audit_granularity_holdout",
-    "audit_metric_comparability_suite",
-    "audit_subgroup_confusion",
-    "audit_sync_subset_ground_truth",
-    "parse_alarm_reliability_spec",
-    "parse_benchmark_runtime_spec",
-    "parse_domain_barrier_split_spec",
-    "parse_granularity_holdout_spec",
-    "parse_subgroup_confusion_spec",
-    "parse_sync_subset_ground_truth_spec",
     "AXIS4_CONTROL_COUNT",
     "CANONICAL_AXIS4_CONTROLS",
     "METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION",
