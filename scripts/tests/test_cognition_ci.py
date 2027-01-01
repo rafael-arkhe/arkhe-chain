@@ -184,6 +184,63 @@ class CognitionEvidenceTests(unittest.TestCase):
         (self.inputs / "conformance/COGNITION-SDK.md").write_text("changed")
         self.assertEqual(self.collect()[0], 1)
 
+    def test_validate_gate_rejects_duplicate_input_key(self):
+        folder = self.inputs / "conformance"
+        spec_hash = ci.digest(ci.ROOT / ci.SPEC)
+        forged_inputs = f'{{"test.rs": "{"b" * 64}", "test.rs": "{"a" * 64}"}}\n'
+        (folder / "0-cognition.inputs.json").write_text(forged_inputs, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ci.validate_gate(folder, "conformance", self.context, spec_hash)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_validate_gate_rejects_nan_in_results(self):
+        folder = self.inputs / "conformance"
+        spec_hash = ci.digest(ci.ROOT / ci.SPEC)
+        results_path = folder / "results.json"
+        original_text = results_path.read_text(encoding="utf-8")
+        for token in ("NaN", "Infinity"):
+            forged_results = original_text.replace(
+                '"exit_code": 0,',
+                f'"exit_code": 0,\n      "score": {token},',
+                1,
+            )
+            results_path.write_text(forged_results, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ci.validate_gate(folder, "conformance", self.context, spec_hash)
+        self.assertEqual(self.collect()[0], 1)
+
+    def test_dump_json_rejects_nan(self):
+        target = self.base / "non_finite.json"
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                ci.write_json(target, {"score": bad_value})
+
+    def test_main_bundle_rejects_duplicate_or_nan_job_results(self):
+        payloads = (
+            '{"gates": {"result": "failure"}, "gates": {"result": "success"}}',
+            '{"gates": {"result": "success", "score": NaN}}',
+        )
+        for idx, raw_jobs in enumerate(payloads):
+            output = self.base / f"bundle-cli-{idx}"
+            env = {**self.context, "ARKHE_JOB_RESULTS": raw_jobs}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "cognition_ci.py",
+                        "bundle",
+                        "--inputs",
+                        str(self.inputs),
+                        "--output",
+                        str(output),
+                    ],
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    ci.main()
+
     def test_ci_workflow_cognition_gates_uses_uv_sync_and_venv_for_conformance(self):
         workflow_text = (ci.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         marker = "\n  cognition-gates:\n"
