@@ -217,6 +217,11 @@ struct Args {
     #[arg(long)]
     listen_unix: Option<PathBuf>,
 
+    /// UIDs de peers autorizados via SO_PEERCRED para `--listen-unix` (repetível; padrão = UID efetivo).
+    #[cfg(unix)]
+    #[arg(long)]
+    allowed_peer_uid: Vec<u32>,
+
     /// HTTP timeout in seconds for PSP and revocation calls.
     #[arg(long, default_value_t = 10)]
     timeout_secs: u64,
@@ -761,11 +766,14 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
             .context("initialize Tokio runtime for hardened Unix listener")?;
-        let listener_config = HardenedUnixListenerConfig {
+        let mut listener_config = HardenedUnixListenerConfig {
             read_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             write_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             ..HardenedUnixListenerConfig::default()
         };
+        if !args.allowed_peer_uid.is_empty() {
+            listener_config.allowed_peer_uids = args.allowed_peer_uid;
+        }
         let server = Arc::new(server);
         rt.block_on(async move {
             let listener = HardenedUnixListener::bind(&path, listener_config)

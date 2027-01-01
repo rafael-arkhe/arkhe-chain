@@ -1916,10 +1916,11 @@ async fn unix_listener_enforces_0600_rejects_symlink_and_checks_peercred() {
         "socket Unix do gateway deve impor permissão estrita 0o600"
     );
 
-    // 2. Cliente autorizado via SO_PEERCRED é atendido normalmente por serve_unix.
+    // 2. Cliente autorizado via SO_PEERCRED é atendido normalmente por serve_unix e
+    //    cabeçalho duplicado continua rejeitado com HTTP 400 via HttparseStrictCodec.
     let (server, node_sk, gateway_keys) =
         build_minimal_uds_gateway_and_keys(Duration::from_secs(2));
-    let server_task = tokio::spawn(async move { server.serve_unix(listener, Some(1)).await });
+    let server_task = tokio::spawn(async move { server.serve_unix(listener, Some(2)).await });
 
     let sock_for_client = sock_path.clone();
     let node_sk_clone = node_sk.clone();
@@ -1944,12 +1945,68 @@ async fn unix_listener_enforces_0600_rejects_symlink_and_checks_peercred() {
     .unwrap()
     .expect("peer com UID autorizado deve receber resposta assinada");
     assert!(auth_resp.attestations.is_empty());
+
+    let sock_for_bad_req = sock_path.clone();
+    let bad_resp = tokio::task::spawn_blocking(move || {
+        let mut raw_client = std::os::unix::net::UnixStream::connect(&sock_for_bad_req).unwrap();
+        raw_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .write_all(
+                b"POST /v1/attestations HTTP/1.1\r\n\
+                  Host: pix-gateway.internal\r\n\
+                  Content-Length: 21\r\n\
+                  Content-Length: 21\r\n\
+                  \r\n\
+                  {\"environment\":\"Pix\"}",
+            )
+            .unwrap();
+        raw_client.flush().unwrap();
+        let mut resp = Vec::new();
+        raw_client.read_to_end(&mut resp).unwrap();
+        String::from_utf8(resp).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "HttparseStrictCodec deve rejeitar cabeçalho duplicado em UDS, obtido: {bad_resp}"
+    );
+
     server_task
         .await
         .unwrap()
-        .expect("serve_unix deve encerrar limpo após max_requests=1");
+        .expect("serve_unix deve encerrar limpo após max_requests=2");
 
-    // 3. Rejeição anti-symlink (symlink pendente, symlink para arquivo existente e pai symlink).
+    // 3. Rejeição anti-symlink, arquivo regular não-socket e lista vazia de UIDs.
+    assert!(
+        HardenedUnixListener::bind(
+            sock_dir.join("empty-uids.sock"),
+            HardenedUnixListenerConfig {
+                allowed_peer_uids: vec![],
+                ..HardenedUnixListenerConfig::default()
+            }
+        )
+        .is_err(),
+        "allowed_peer_uids vazio deve falhar fechado"
+    );
+
+    let regular_file = sock_dir.join("regular-file.sock");
+    std::fs::write(&regular_file, b"regular-file").unwrap();
+    assert!(
+        HardenedUnixListener::bind(&regular_file, HardenedUnixListenerConfig::default()).is_err(),
+        "arquivo regular no caminho do socket deve ser rejeitado fail-closed"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"regular-file",
+        "arquivo regular existente não pode ser removido"
+    );
+
     let target_file = base.join("target-victim.txt");
     std::fs::write(&target_file, b"untouched").unwrap();
     let symlink_to_file = sock_dir.join("symlink-file.sock");

@@ -404,9 +404,17 @@ pub fn bind_restricted_unix_listener(
 
     match std::fs::symlink_metadata(socket_path) {
         Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+
             if meta.file_type().is_symlink() {
                 return Err(TransportError::Io(format!(
                     "caminho do socket Unix {} é um symlink (rejeitado fail-closed)",
+                    socket_path.display()
+                )));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(TransportError::Io(format!(
+                    "caminho {} já existe e não é um socket Unix (recusado remover fail-closed)",
                     socket_path.display()
                 )));
             }
