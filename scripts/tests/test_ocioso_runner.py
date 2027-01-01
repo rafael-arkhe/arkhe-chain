@@ -329,6 +329,11 @@ class TestOciosoRunner(unittest.TestCase):
             "http://user@127.0.0.1:8080",
             "http://127.0.0.1\r\n",
             "http://",
+            "https://api.ocioso.example:",
+            "https://api.ocioso.example:0",
+            "http://127.0.0.1:0",
+            "http://[::1]:",
+            "http://[::1]:0",
         )
         for bad_url in invalid_urls:
             with self.subTest(url=bad_url):

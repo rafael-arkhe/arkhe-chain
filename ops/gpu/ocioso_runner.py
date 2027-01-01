@@ -122,14 +122,32 @@ def validate_base_url(url: str) -> str:
         )
     if parsed.params or parsed.query or parsed.fragment:
         raise OciosoError(f"base URL nao pode conter query, params ou fragmento: {url!r}")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise OciosoError(f"base URL contem porta invalida: {url!r}") from exc
     if not parsed.netloc or not parsed.hostname:
         raise OciosoError(f"base URL deve informar hostname valido: {url!r}")
     if ";" in parsed.netloc or ";" in parsed.hostname:
         raise OciosoError(f"base URL contem caracteres invalidos no hostname: {url!r}")
+    host_port = parsed.netloc
+    if host_port.startswith("["):
+        _, sep, remainder = host_port.partition("]")
+        if not sep:
+            raise OciosoError(f"base URL contem host IPv6 malformado: {url!r}")
+        if remainder and not remainder.startswith(":"):
+            raise OciosoError(f"base URL contem autoridade malformada: {url!r}")
+        port_part: str | None = remainder[1:] if remainder.startswith(":") else None
+    elif ":" in host_port:
+        _, _, port_part = host_port.partition(":")
+    else:
+        port_part = None
+    if port_part is not None and (
+        not port_part or not port_part.isascii() or not port_part.isdigit()
+    ):
+        raise OciosoError(f"base URL contem porta invalida: {url!r}")
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise OciosoError(f"base URL contem porta invalida: {url!r}") from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise OciosoError(f"base URL contem porta fora do intervalo permitido (1..65535): {url!r}")
     if parsed.scheme == "https":
         return url.rstrip("/")
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
