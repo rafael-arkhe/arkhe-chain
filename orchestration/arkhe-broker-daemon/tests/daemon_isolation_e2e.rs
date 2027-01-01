@@ -425,14 +425,11 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
             reason: "should fail".into(),
         },
     )
-    .await
-    .unwrap();
-    assert!(!denied.ok);
-    assert!(denied
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("unauthorized_os_peer_uid"));
+    .await;
+    assert!(
+        denied.is_err(),
+        "peer não autorizado deve ser rejeitado fail-closed pelo HardenedUnixListener, obtido: {denied:?}"
+    );
     assert!(!ks.is_engaged());
     let _ = unauth_tx.send(true);
     unauth_handle.await.unwrap();

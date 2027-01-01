@@ -31,9 +31,18 @@ DRAFT_2020_12_META_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
 DEEPVARIANT_DOCUMENTARY_DIGEST_HEX = (
     "962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
 )
+GATK_REGISTRY_API_DIGEST_HEX = "7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891"
+BWA_MEM2_REGISTRY_API_DIGEST_HEX = (
+    "374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f"
+)
 SAMTOOLS_REGISTRY_API_DIGEST_HEX = (
     "d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1"
 )
+BCFTOOLS_REGISTRY_API_DIGEST_HEX = (
+    "8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b"
+)
+HTSLIB_REGISTRY_API_DIGEST_HEX = "23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7"
+HAPPY_REGISTRY_API_DIGEST_HEX = "d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0"
 TRIO_SEQUENCE_INDEX_SHA256_HEX = "217cc110c3e1fe5170c8af4c69523fffc75c6745603a717776cba290fe71aee2"
 HG002_SEQUENCE_INDEX_SHA256_HEX = "347040966e16a6c29b07336a8caefd43584fe24c1cee39459bbc9302769d1585"
 TRUTH_VCF_SECONDARY_MD5_HEX = "dc750b3807d4af1f7ffec852e9c2f771"
@@ -41,7 +50,12 @@ TRUTH_VCF_SECONDARY_MD5_HEX = "dc750b3807d4af1f7ffec852e9c2f771"
 ALLOWED_SHA256_HEX: frozenset[str] = frozenset(
     {
         DEEPVARIANT_DOCUMENTARY_DIGEST_HEX,
+        GATK_REGISTRY_API_DIGEST_HEX,
+        BWA_MEM2_REGISTRY_API_DIGEST_HEX,
         SAMTOOLS_REGISTRY_API_DIGEST_HEX,
+        BCFTOOLS_REGISTRY_API_DIGEST_HEX,
+        HTSLIB_REGISTRY_API_DIGEST_HEX,
+        HAPPY_REGISTRY_API_DIGEST_HEX,
         TRIO_SEQUENCE_INDEX_SHA256_HEX,
         HG002_SEQUENCE_INDEX_SHA256_HEX,
     }
@@ -49,7 +63,12 @@ ALLOWED_SHA256_HEX: frozenset[str] = frozenset(
 ALLOWED_SHA256_PREFIXED: frozenset[str] = frozenset(
     {
         f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}",
+        f"sha256:{GATK_REGISTRY_API_DIGEST_HEX}",
+        f"sha256:{BWA_MEM2_REGISTRY_API_DIGEST_HEX}",
         f"sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}",
+        f"sha256:{BCFTOOLS_REGISTRY_API_DIGEST_HEX}",
+        f"sha256:{HTSLIB_REGISTRY_API_DIGEST_HEX}",
+        f"sha256:{HAPPY_REGISTRY_API_DIGEST_HEX}",
         f"sha256:{TRIO_SEQUENCE_INDEX_SHA256_HEX}",
         f"sha256:{HG002_SEQUENCE_INDEX_SHA256_HEX}",
     }
@@ -77,11 +96,11 @@ FINAL_STATE_FLAGS: dict[str, str] = {
     "TRUTH_TBI_SHA256": "NOT_COMPUTED",
     "TRUTH_BED_SHA256": "NOT_COMPUTED",
     "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
-    "GATK_OCI_DIGEST": "INCOMPLETE",
-    "BWA_MEM2_OCI_DIGEST": "NOT_PINNED",
+    "GATK_OCI_DIGEST": "REGISTRY_API_VERIFIED",
+    "BWA_MEM2_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "SAMTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
-    "BCFTOOLS_OCI_DIGEST": "NOT_PINNED",
-    "HTSLIB_OCI_DIGEST": "NOT_PINNED",
+    "BCFTOOLS_OCI_DIGEST": "REGISTRY_API_VERIFIED",
+    "HTSLIB_OCI_DIGEST": "REGISTRY_API_VERIFIED",
     "MODEL_SHA256": "NOT_COMPUTED",
     "DATASET_ACQUISITION": "NOT_AUTHORIZED",
     "DATASET_INTEGRITY": "NOT_VERIFIED",
@@ -144,7 +163,13 @@ MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "LOCAL_PULL=NOT_PERFORMED",
     "LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED",
     "broadinstitute/gatk:4.7.0.0",
-    "OCI_DIGEST=INCOMPLETE_IN_AVAILABLE_DOCUMENTATION",
+    f"OCI_DIGEST=sha256:{GATK_REGISTRY_API_DIGEST_HEX}",
+    "DIGEST_EVIDENCE=DOCKER_HUB_REGISTRY_API_DIRECT",
+    "DIRECT_REGISTRY_VERIFICATION=VERIFIED_VIA_DOCKER_HUB_API",
+    "https://hub.docker.com/v2/repositories/broadinstitute/gatk/tags/4.7.0.0",
+    "https://registry-1.docker.io/v2/broadinstitute/gatk/manifests/4.7.0.0",
+    "full_size=2490266320",
+    "Content-Length: 2618",
     "HTSJDK 5.0.0",
     "Picard 3.5.0",
     "BWA-MEM2 2.3",
@@ -154,8 +179,11 @@ MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3",
     "bwa-mem2-2.3_x64-linux.tar.bz2",
     "3707862",
-    "OCI_IMAGE=NOT_SELECTED",
-    "OCI_DIGEST=NOT_PINNED",
+    "quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0",
+    f"OCI_DIGEST=sha256:{BWA_MEM2_REGISTRY_API_DIGEST_HEX}",
+    "https://quay.io/api/v1/repository/biocontainers/bwa-mem2/tag/?specificTag=2.3--he70b90d_0",
+    "https://quay.io/v2/biocontainers/bwa-mem2/manifests/2.3--he70b90d_0",
+    "size=14778650",
     "EXECUTABLE_SHA256=NOT_COMPUTED",
     "CANDIDATE_IMAGE=quay.io/biocontainers/samtools:1.25--h9dcdb79_0",
     f"CANDIDATE_DIGEST=sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}",
@@ -167,8 +195,24 @@ MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "size=50790766",
     "Content-Length: 752",
     "BCFtools 1.25",
+    "quay.io/biocontainers/bcftools:1.25--h118bc1c_1",
+    f"OCI_DIGEST=sha256:{BCFTOOLS_REGISTRY_API_DIGEST_HEX}",
+    "https://quay.io/api/v1/repository/biocontainers/bcftools/tag/?specificTag=1.25--h118bc1c_1",
+    "https://quay.io/v2/biocontainers/bcftools/manifests/1.25--h118bc1c_1",
+    "size=89101012",
     "HTSlib 1.25",
+    "quay.io/biocontainers/htslib:1.25--ha79157c_0",
+    f"OCI_DIGEST=sha256:{HTSLIB_REGISTRY_API_DIGEST_HEX}",
+    "https://quay.io/api/v1/repository/biocontainers/htslib/tag/?specificTag=1.25--ha79157c_0",
+    "https://quay.io/v2/biocontainers/htslib/manifests/1.25--ha79157c_0",
+    "size=50109908",
     "hap.py 0.3.15",
+    "quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0",
+    f"OCI_DIGEST=sha256:{HAPPY_REGISTRY_API_DIGEST_HEX}",
+    "https://quay.io/api/v1/repository/biocontainers/hap.py/tag/?specificTag=0.3.15--py27hcb73b3d_0",
+    "https://quay.io/v2/biocontainers/hap.py/manifests/0.3.15--py27hcb73b3d_0",
+    "size=233568516",
+    "Content-Length: 947",
     "SOM_PY=OUT_OF_SCOPE",
     "DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED",
     "PIPELINE_A",
@@ -224,7 +268,8 @@ JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 
 
 def _load_contract_text(path: Path = CONTRACT_DOC_PATH) -> str:
-    assert path.is_file(), f"Contrato normativo obrigatório ausente: {path}"
+    if not path.is_file():
+        raise FileNotFoundError(f"Contrato normativo obrigatório ausente: {path}")
     return path.read_text(encoding="utf-8")
 
 
@@ -486,13 +531,35 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
         raise ValueError("Digest documental de DeepVariant 1.10.0 divergente no manifesto JSON.")
     if containers.get("deepvariant", {}).get("model_sha256") != "NOT_COMPUTED":
         raise ValueError("containers.deepvariant.model_sha256 deve permanecer NOT_COMPUTED.")
-    if containers.get("gatk", {}).get("oci_digest") != "INCOMPLETE_IN_AVAILABLE_DOCUMENTATION":
+    gatk = containers.get("gatk", {})
+    if gatk.get("oci_digest") != f"sha256:{GATK_REGISTRY_API_DIGEST_HEX}":
+        raise ValueError("Digest OCI de GATK 4.7.0.0 divergente no manifesto.")
+    if (
+        gatk.get("platform") != "linux/amd64"
+        or gatk.get("registry_source") != "DOCKER_HUB"
+        or gatk.get("digest_evidence") != "DOCKER_HUB_REGISTRY_API_DIRECT"
+        or gatk.get("direct_registry_verification") != "VERIFIED_VIA_DOCKER_HUB_API"
+        or gatk.get("docker_hub_api_full_size_bytes") != 2490266320
+        or gatk.get("oci_manifest_media_type")
+        != "application/vnd.docker.distribution.manifest.v2+json"
+        or gatk.get("oci_manifest_content_length") != 2618
+    ):
         raise ValueError(
-            "containers.gatk.oci_digest deve permanecer INCOMPLETE_IN_AVAILABLE_DOCUMENTATION."
+            "Metadados de verificação via API direta do Docker Hub para GATK 4.7.0.0 divergentes."
         )
+    if (
+        gatk.get("local_pull") != "NOT_PERFORMED"
+        or gatk.get("local_digest_verification") != "NOT_PERFORMED"
+    ):
+        raise ValueError(
+            "GATK 4.7.0.0 deve manter local_pull e local_digest_verification como NOT_PERFORMED."
+        )
+
     bwa_mem2 = containers.get("bwa_mem2", {})
-    if bwa_mem2.get("oci_digest") != "NOT_PINNED":
-        raise ValueError("containers.bwa_mem2.oci_digest deve permanecer NOT_PINNED.")
+    if bwa_mem2.get("oci_image") != "quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0":
+        raise ValueError("Imagem OCI de BWA-MEM2 2.3 divergente no manifesto.")
+    if bwa_mem2.get("oci_digest") != f"sha256:{BWA_MEM2_REGISTRY_API_DIGEST_HEX}":
+        raise ValueError("Digest OCI de BWA-MEM2 2.3 divergente no manifesto.")
     if bwa_mem2.get("executable_sha256") != "NOT_COMPUTED":
         raise ValueError("containers.bwa_mem2.executable_sha256 deve permanecer NOT_COMPUTED.")
     if (
@@ -503,6 +570,22 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
         or bwa_mem2.get("release_asset_size_bytes") != 3707862
     ):
         raise ValueError("Metadados documentais de release bwa-mem2/bwa-mem2 v2.3 divergentes.")
+    if (
+        bwa_mem2.get("registry_source") != "QUAY_IO"
+        or bwa_mem2.get("digest_evidence") != "QUAY_REGISTRY_API_DIRECT"
+        or bwa_mem2.get("direct_registry_verification") != "VERIFIED_VIA_QUAY_API"
+        or bwa_mem2.get("quay_api_v1_size_bytes") != 14778650
+        or bwa_mem2.get("quay_api_v1_is_manifest_list") is not False
+        or bwa_mem2.get("oci_manifest_media_type")
+        != "application/vnd.docker.distribution.manifest.v2+json"
+        or bwa_mem2.get("oci_manifest_content_length") != 752
+        or bwa_mem2.get("local_pull") != "NOT_PERFORMED"
+        or bwa_mem2.get("local_digest_verification") != "NOT_PERFORMED"
+    ):
+        raise ValueError(
+            "Metadados de verificação via API direta do Quay para BWA-MEM2 2.3 divergentes."
+        )
+
     samtools = containers.get("samtools", {})
     if samtools.get("candidate_digest") != f"sha256:{SAMTOOLS_REGISTRY_API_DIGEST_HEX}":
         raise ValueError("Digest OCI de SAMtools 1.25 divergente no manifesto.")
@@ -526,9 +609,48 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
         raise ValueError(
             "SAMtools 1.25 deve manter local_pull e local_digest_verification como NOT_PERFORMED."
         )
-    for unpinned_tool in ("bcftools", "htslib", "happy"):
-        if containers.get(unpinned_tool, {}).get("oci_digest") != "NOT_PINNED":
-            raise ValueError(f"containers.{unpinned_tool}.oci_digest deve permanecer NOT_PINNED.")
+
+    expected_quay_tools: dict[str, tuple[str, str, int, int]] = {
+        "bcftools": (
+            "quay.io/biocontainers/bcftools:1.25--h118bc1c_1",
+            BCFTOOLS_REGISTRY_API_DIGEST_HEX,
+            89101012,
+            752,
+        ),
+        "htslib": (
+            "quay.io/biocontainers/htslib:1.25--ha79157c_0",
+            HTSLIB_REGISTRY_API_DIGEST_HEX,
+            50109908,
+            752,
+        ),
+        "happy": (
+            "quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0",
+            HAPPY_REGISTRY_API_DIGEST_HEX,
+            233568516,
+            947,
+        ),
+    }
+    for tool_name, (exp_img, exp_hex, exp_size, exp_len) in expected_quay_tools.items():
+        tool_obj = containers.get(tool_name, {})
+        if tool_obj.get("oci_image") != exp_img:
+            raise ValueError(f"containers.{tool_name}.oci_image divergente no manifesto.")
+        if tool_obj.get("oci_digest") != f"sha256:{exp_hex}":
+            raise ValueError(f"containers.{tool_name}.oci_digest divergente no manifesto.")
+        if (
+            tool_obj.get("registry_source") != "QUAY_IO"
+            or tool_obj.get("digest_evidence") != "QUAY_REGISTRY_API_DIRECT"
+            or tool_obj.get("direct_registry_verification") != "VERIFIED_VIA_QUAY_API"
+            or tool_obj.get("quay_api_v1_size_bytes") != exp_size
+            or tool_obj.get("quay_api_v1_is_manifest_list") is not False
+            or tool_obj.get("oci_manifest_media_type")
+            != "application/vnd.docker.distribution.manifest.v2+json"
+            or tool_obj.get("oci_manifest_content_length") != exp_len
+            or tool_obj.get("local_pull") != "NOT_PERFORMED"
+            or tool_obj.get("local_digest_verification") != "NOT_PERFORMED"
+        ):
+            raise ValueError(
+                f"Metadados de verificação via API direta do Quay para {tool_name} divergentes."
+            )
 
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict):
@@ -680,7 +802,7 @@ def test_contract_document_exists_and_passes_full_fail_closed_validation() -> No
         )
     _validate_manifest_against_schema(manifest, schema)
     assert manifest["manifest_name"] == "qgen_hg002_dataset_lock.json"
-    assert len(ALLOWED_SHA256_HEX) == 4
+    assert len(ALLOWED_SHA256_HEX) == 9
     assert len(ALLOWED_MD5_HEX) == 1
     assert len(FINAL_STATE_FLAGS) == 38
     assert len(EPISTEMIC_LEVEL_TOKENS) == 4
@@ -696,7 +818,7 @@ def test_contract_document_exists_and_passes_full_fail_closed_validation() -> No
 
 def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
     missing_path = tmp_path / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md"
-    with pytest.raises(AssertionError, match="Contrato normativo obrigatório ausente"):
+    with pytest.raises(FileNotFoundError, match="Contrato normativo obrigatório ausente"):
         _load_contract_text(missing_path)
 
 
@@ -710,8 +832,10 @@ def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
         ("HOMOLOGATION", "ESTABLISHED"),
         ("FASTQ_INVENTORY", "COMPLETE_LOCAL"),
         ("SAMTOOLS_OCI_DIGEST", "LOCAL_VERIFIED"),
-        ("BWA_MEM2_OCI_DIGEST", "PINNED"),
-        ("GATK_OCI_DIGEST", "PINNED"),
+        ("BWA_MEM2_OCI_DIGEST", "LOCAL_VERIFIED"),
+        ("GATK_OCI_DIGEST", "LOCAL_VERIFIED"),
+        ("BCFTOOLS_OCI_DIGEST", "LOCAL_VERIFIED"),
+        ("HTSLIB_OCI_DIGEST", "LOCAL_VERIFIED"),
         ("CPU_GPU_ALLOCATION", "ALLOCATED"),
         ("TESTS", "PASSED"),
     ],
@@ -897,8 +1021,12 @@ def test_embedded_dataset_lock_manifest_passes_draft_2020_12_schema() -> None:
         ("compatibility", "pipelines", "PIPELINE_B"),
         ("containers",),
         ("containers", "deepvariant"),
+        ("containers", "gatk"),
         ("containers", "bwa_mem2"),
         ("containers", "samtools"),
+        ("containers", "bcftools"),
+        ("containers", "htslib"),
+        ("containers", "happy"),
         ("artifacts",),
         ("artifacts", "DL-001"),
         ("artifacts", "DL-011"),

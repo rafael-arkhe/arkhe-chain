@@ -66,15 +66,18 @@ struct Cli {
     /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
     #[arg(long)]
     submit_protected_action: Option<String>,
-    /// Rótulo epistêmico `τ` não auto-autorizante obrigatório para `--submit-protected-action` (ou ARKHE_TAU_LABEL).
-    #[arg(long)]
+    /// Rótulo epistêmico `τ` não auto-autorizante obrigatório para `--submit-protected-action` (ou ARKHE_TAU_LABEL / ARKHE_TAU_EPISTEMIC_LABEL).
+    #[arg(long, alias = "tau-epistemic-label")]
     tau_label: Option<String>,
     /// Identificador lexical P9 (`adapter_manifest_id`) obrigatório para `--submit-protected-action` (ou ARKHE_ADAPTER_MANIFEST_ID).
     #[arg(long)]
     adapter_manifest_id: Option<String>,
-    /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório para `--submit-protected-action` (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE).
-    #[arg(long)]
+    /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório para `--submit-protected-action` (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE / ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+    #[arg(long, alias = "agi-protocol-envelope")]
     agi_protocol_envelope_file: Option<PathBuf>,
+    /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
+    #[arg(long)]
+    telemetry_json: Option<PathBuf>,
     /// Chave secreta HMAC-SHA256 para autenticação delegada na borda HTTP (ou ARKHE_AP2_ROLE_DELEGATION_KEY / ARKHE_RUNTIME_DELEGATION_KEY).
     #[arg(long)]
     delegation_key: Option<String>,
@@ -190,7 +193,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             cli.tau_label.clone(),
             cli.adapter_manifest_id.clone(),
             cli.agi_protocol_envelope_file.clone(),
-            None,
+            cli.telemetry_json.clone(),
         )?;
         let client = cfg
             .build_client()

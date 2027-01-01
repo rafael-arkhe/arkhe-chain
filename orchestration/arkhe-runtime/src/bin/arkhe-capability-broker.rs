@@ -134,15 +134,18 @@ enum Commands {
         /// Identificador do ator solicitante.
         #[arg(long, default_value = "arkhe-capability-broker")]
         actor: String,
-        /// Rótulo epistêmico `τ` não auto-autorizante obrigatório (ou ARKHE_TAU_LABEL).
-        #[arg(long)]
+        /// Rótulo epistêmico `τ` não auto-autorizante obrigatório (ou ARKHE_TAU_LABEL / ARKHE_TAU_EPISTEMIC_LABEL).
+        #[arg(long, alias = "tau-epistemic-label")]
         tau_label: Option<String>,
         /// Identificador lexical P9 (`adapter_manifest_id`) obrigatório (ou ARKHE_ADAPTER_MANIFEST_ID).
         #[arg(long)]
         adapter_manifest_id: Option<String>,
-        /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE).
-        #[arg(long)]
+        /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE / ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+        #[arg(long, alias = "agi-protocol-envelope")]
         agi_protocol_envelope_file: Option<PathBuf>,
+        /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
+        #[arg(long)]
+        telemetry_json: Option<PathBuf>,
     },
 }
 
@@ -465,6 +468,7 @@ async fn run_submit_action(
     tau_label: Option<String>,
     adapter_manifest_id: Option<String>,
     agi_protocol_envelope_file: Option<PathBuf>,
+    telemetry_json: Option<PathBuf>,
 ) -> Result<(), String> {
     let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
         .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
@@ -475,7 +479,7 @@ async fn run_submit_action(
         tau_label,
         adapter_manifest_id,
         agi_protocol_envelope_file,
-        None,
+        telemetry_json,
     )?;
     let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
         .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
@@ -544,6 +548,7 @@ async fn main() {
             tau_label,
             adapter_manifest_id,
             agi_protocol_envelope_file,
+            telemetry_json,
         } => {
             run_submit_action(
                 runtime_url,
@@ -555,6 +560,7 @@ async fn main() {
                 tau_label,
                 adapter_manifest_id,
                 agi_protocol_envelope_file,
+                telemetry_json,
             )
             .await
         }

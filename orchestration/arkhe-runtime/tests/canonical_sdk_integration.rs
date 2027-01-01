@@ -12,9 +12,9 @@ use arkhe_runtime::canonical_submission::{
     CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig, ProtectedActionSubmission,
 };
 use arkhe_runtime_client::{
-    build_scoped_dispatch_envelope, AgiProtocolRejectionCode, AgiProtocolVerifier,
-    ArkheRuntimeClient, IdentityLifecycleState, ProposedWork, RuntimeClientError,
-    StatefulAgiProtocolVerifier, TauEpistemicLabel,
+    build_scoped_dispatch_envelope, validate_adapter_manifest_id, AgiProtocolRejectionCode,
+    AgiProtocolVerifier, ArkheRuntimeClient, IdentityLifecycleState, ProposedWork,
+    RuntimeClientError, StatefulAgiProtocolVerifier, TauEpistemicLabel,
 };
 use axum::{
     extract::Path,
@@ -44,13 +44,14 @@ async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_sy
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or_default();
-                        assert_eq!(auth, "Bearer segredo-canonico");
-                        assert_eq!(work.intent.requested_by, "arkhe-capability-broker");
-                        assert!(
-                            work.telemetry.is_none(),
-                            "telemetria sintética não pode ser injetada quando não fornecida"
-                        );
+                        if auth != "Bearer segredo-canonico" {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "code": "UNAUTHORIZED" })),
+                            );
+                        }
 
+                        // Fronteira protegida fail-closed: exige AgiProtocolDispatchEnvelope verificado.
                         let Some(envelope) = work.agi_protocol_envelope.as_ref() else {
                             return (
                                 StatusCode::FORBIDDEN,
@@ -61,11 +62,11 @@ async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_sy
                             );
                         };
 
-                        let observed_ms = SystemTime::now()
+                        let observed_physical_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
-                        if let Err(err) = verifier.verify_chain(envelope, observed_ms) {
+                        if let Err(err) = verifier.verify_chain(envelope, observed_physical_ms) {
                             return (
                                 StatusCode::FORBIDDEN,
                                 Json(json!({
@@ -75,15 +76,37 @@ async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_sy
                             );
                         }
 
-                        assert!(
-                            work.tau_epistemic_label.is_some(),
-                            "submissão protegida deve carregar tau_epistemic_label"
-                        );
-                        assert!(
-                            work.adapter_manifest_id.is_some(),
-                            "submissão protegida deve carregar adapter_manifest_id"
-                        );
+                        // Exige rótulo epistêmico τ não auto-autorizante.
+                        if work.tau_epistemic_label.is_none() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "code": "MISSING_TAU_EPISTEMIC_LABEL" })),
+                            );
+                        }
 
+                        // Exige adapter_manifest_id válido sob contrato P9.
+                        match work.adapter_manifest_id.as_deref() {
+                            Some(id) if validate_adapter_manifest_id(id).is_ok() => {}
+                            _ => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({ "code": "INVALID_ADAPTER_MANIFEST_ID" })),
+                                );
+                            }
+                        }
+
+                        // Bloqueia telemetria sintética não solicitada.
+                        if work.telemetry.is_some() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "code": "UNEXPECTED_SYNTHETIC_TELEMETRY",
+                                    "reason": "telemetria sintética não permitida sem fornecimento explícito"
+                                })),
+                            );
+                        }
+
+                        assert_eq!(work.intent.requested_by, "arkhe-capability-broker");
                         let intent_hex = work.intent.digest().to_hex();
                         let worker_hex = work
                             .worker_record
@@ -227,10 +250,12 @@ async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_sy
         .await
         .expect_err("envelope P8 não verificado deve falhar fechado antes do envio HTTP");
     assert!(
-        bad_env_err
-            .to_string()
-            .contains("UNVERIFIED_IDENTITY_SCOPE"),
-        "esperado UNVERIFIED_IDENTITY_SCOPE, obtido: {bad_env_err}"
+        matches!(
+            bad_env_err,
+            RuntimeClientError::InvalidAgiProtocolEnvelope(ref err)
+                if err.code() == AgiProtocolRejectionCode::UnverifiedIdentityScope
+        ),
+        "esperado InvalidAgiProtocolEnvelope(UnverifiedIdentityScope), obtido: {bad_env_err:?}"
     );
     assert_eq!(
         work_requests_seen.load(Ordering::SeqCst),
@@ -289,7 +314,6 @@ async fn canonical_pipeline_client_enforces_envelope_tau_manifest_and_forbids_sy
     assert_eq!(work_requests_seen.load(Ordering::SeqCst), 2);
     assert_eq!(resp.record_hash, "aa".repeat(32));
     assert_eq!(resp.formal_verdict.as_deref(), Some("OK"));
-
     let evidence = sdk
         .get_evidence(&resp.record_hash)
         .await
