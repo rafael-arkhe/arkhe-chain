@@ -1415,3 +1415,123 @@ def test_payload_literature_controls_closed_schema_and_enforce_fail_closed() -> 
             literature_controls=bad_bundle,
         )
     assert REASON_LIT_GRANULARITY_HOLDOUT_7718 in exc_enforce.value.reasons
+
+
+def test_require_literature_controls_accepts_bundle_and_rejects_dual_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSOT: require_literature_controls=True aceita LiteratureControlsBundle (6/6), bloqueia faltantes e rejeita chaves duplas."""
+    from reality_compiler.metric_comparability_contract import (
+        REASON_APP16042024_RUNTIME_INCOMPLETE,
+        REASON_CONFLICTING_LITERATURE_SPEC,
+        REASON_S25123762_SUBGROUP_METRICS_MISSING,
+        EvaluationInflationSpec,
+    )
+
+    assert not hasattr(mcc_module, "_evaluate_literature_controls")
+    assert (
+        REASON_CONFLICTING_LITERATURE_SPEC
+        == "conflicting_literature_controls_and_evaluation_inflation"
+    )
+
+    base = _baseline_profile()
+    cand = _valid_candidate_profile()
+    full_bundle = LiteratureControlsBundle(
+        granularity=_valid_granularity_spec(),
+        domain_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_ground_truth=_valid_sync_gt_spec(),
+        benchmark_runtime=_valid_benchmark_runtime_spec(),
+        subgroup_confusion=_valid_subgroup_confusion_spec(),
+    )
+    strict_policy = ComparabilityPolicy(require_literature_controls=True)
+
+    # 1. Caminho positivo via LiteratureControlsBundle + contagem de execução única (sem duplicação)
+    call_counts = {"granularity": 0, "runtime": 0}
+    orig_gran = mcc_module._evaluate_granularity_holdout
+    orig_rt = mcc_module._evaluate_benchmark_runtime
+
+    def _counted_gran(spec: GranularityHoldoutSpec):  # type: ignore[no-untyped-def]
+        call_counts["granularity"] += 1
+        return orig_gran(spec)
+
+    def _counted_rt(spec):  # type: ignore[no-untyped-def]
+        call_counts["runtime"] += 1
+        return orig_rt(spec)
+
+    monkeypatch.setattr(mcc_module, "_evaluate_granularity_holdout", _counted_gran)
+    monkeypatch.setattr(mcc_module, "_evaluate_benchmark_runtime", _counted_rt)
+
+    receipt = audit_metric_comparability(
+        base,
+        cand,
+        policy=strict_policy,
+        literature_controls=full_bundle,
+    )
+    assert receipt.passed is True
+    assert receipt.reasons == ()
+    assert receipt.literature_rejection_reasons == ()
+    assert len(receipt.literature_controls_evaluated) == 6
+    assert len(receipt.literature_receipts) == 6
+    assert receipt.verify_fail_closed().receipt_digest == receipt.compute_receipt_digest()
+    assert call_counts == {"granularity": 1, "runtime": 1}
+
+    # 2. Caminho positivo via payload JSON com policy.require_literature_controls=True
+    strict_payload = _valid_run_payload_dict()
+    strict_payload["policy"] = {"require_literature_controls": True}
+    strict_payload["literature_controls"] = _valid_literature_controls_dict()
+    payload_receipt = audit_metric_comparability_payload(strict_payload)
+    assert payload_receipt.passed is True
+    assert payload_receipt.reasons == ()
+    assert len(payload_receipt.literature_receipts) == 6
+
+    # 3. Negativo: require_literature_controls=True exige também app16042024 e s25123762
+    partial_bundle = LiteratureControlsBundle(
+        granularity=_valid_granularity_spec(),
+        domain_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_ground_truth=_valid_sync_gt_spec(),
+    )
+    partial_receipt = audit_metric_comparability(
+        base,
+        cand,
+        policy=strict_policy,
+        literature_controls=partial_bundle,
+    )
+    assert partial_receipt.passed is False
+    assert REASON_APP16042024_RUNTIME_INCOMPLETE in partial_receipt.reasons
+    assert REASON_S25123762_SUBGROUP_METRICS_MISSING in partial_receipt.reasons
+
+    # 4. Negativo: exclusividade mútua fail-closed entre evaluation_inflation e literature_controls
+    full_inflation = EvaluationInflationSpec(
+        granularity_holdout=_valid_granularity_spec(),
+        domain_barrier_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_subset_ground_truth=_valid_sync_gt_spec(),
+        benchmark_runtime=_valid_benchmark_runtime_spec(),
+        subgroup_confusion=_valid_subgroup_confusion_spec(),
+    )
+    for call_kwargs in (
+        {"baseline": base, "candidate": cand, "evaluation_inflation": full_inflation},
+        {"baseline": replace(base, evaluation_inflation=full_inflation), "candidate": cand},
+        {"baseline": base, "candidate": replace(cand, evaluation_inflation=full_inflation)},
+    ):
+        with pytest.raises(MetricComparabilityError) as exc_conflict:
+            audit_metric_comparability(
+                call_kwargs["baseline"],
+                call_kwargs["candidate"],
+                policy=strict_policy,
+                evaluation_inflation=call_kwargs.get("evaluation_inflation"),
+                literature_controls=full_bundle,
+            )
+        assert exc_conflict.value.reason == REASON_CONFLICTING_LITERATURE_SPEC
+
+    dual_payload = _valid_run_payload_dict()
+    dual_payload["policy"] = {"require_literature_controls": True}
+    dual_payload["literature_controls"] = _valid_literature_controls_dict()
+    dual_payload["evaluation_inflation"] = {
+        "granularity_holdout": _valid_literature_controls_dict()["granularity"]
+    }
+    with pytest.raises(MetricComparabilityError) as exc_payload_conflict:
+        audit_metric_comparability_payload(dual_payload)
+    assert exc_payload_conflict.value.reason == REASON_CONFLICTING_LITERATURE_SPEC
