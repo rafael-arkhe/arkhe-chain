@@ -15,8 +15,8 @@ pub use job_protocol::{
     AddressCheckEvidence, AddressChecker, CallToken, CallTokenSigner, HaltState, JobDescriptor,
     JobProtocolEngine, JobProtocolError, JobReceipt, JobReceiptVerifier, JobRecord, JobState,
     RevokedTokenRecord, StopConfirmation, WardenGate, WorkerTerminationProof,
-    ARKHE_JOB_PROTOCOL_VERSION, CALL_TOKEN_SIGNING_DOMAIN, JOB_RECEIPT_SIGNING_DOMAIN,
-    WORKER_TERMINATION_SIGNING_DOMAIN,
+    ARKHE_JOB_PROTOCOL_VERSION, CALL_TOKEN_SIGNING_DOMAIN, ERR_REVOKED_AT_USE,
+    JOB_RECEIPT_SIGNING_DOMAIN, WORKER_TERMINATION_SIGNING_DOMAIN,
 };
 pub use privacy_overlay::{
     validate_daemon_hosting, FallbackPolicy, GatewayHealthStatus, GatewaySessionBinding,

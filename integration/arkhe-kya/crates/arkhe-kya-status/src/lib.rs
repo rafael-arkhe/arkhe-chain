@@ -6,8 +6,91 @@ use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read};
 
 pub const STATUS_PROFILE: &str = "arkhe-kya-status-local@1";
+/// Código de erro fail-closed obrigatório quando uma credencial é revogada/suspensa
+/// na W3C Bitstring Status List no momento exato do aceite (`ADV-SA-04` / `P4-R2`).
+pub const ERR_REVOKED_AT_USE: &str = "REVOKED_AT_USE";
 const MAX_RAW: usize = 1024 * 1024;
 const MAX_COMPRESSED: usize = 64 * 1024;
+
+/// Política externa de confiança para revalidação atômica da W3C Bitstring Status List
+/// no momento do aceite (*Time-of-Use*), desacoplada da evidência apresentada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicStatusPolicy {
+    pub trusted_issuer: String,
+    pub expected_passport_digest: String,
+    pub required_purpose: StatusPurpose,
+    pub max_snapshot_age_seconds: u32,
+}
+
+/// Erro fail-closed da revalidação atômica de W3C Bitstring Status List no aceite (`ADV-SA-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AtomicStatusRevalidationError {
+    /// Credencial revogada ou suspensa na Bitstring Status List no momento do aceite.
+    RevokedAtUse {
+        subject: String,
+        reason: String,
+        sequence: u32,
+    },
+    /// Status ausente, expirado, desatualizado, com rollback de sequência ou inválido (fail-closed).
+    UnavailableOrInvalid { subject: String, reason: String },
+}
+
+impl AtomicStatusRevalidationError {
+    /// Retorna o código canônico fail-closed associado ao erro.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RevokedAtUse { .. } => ERR_REVOKED_AT_USE,
+            Self::UnavailableOrInvalid { .. } => "STATUS_UNAVAILABLE",
+        }
+    }
+}
+
+impl std::fmt::Display for AtomicStatusRevalidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RevokedAtUse {
+                subject,
+                reason,
+                sequence,
+            } => write!(
+                f,
+                "{ERR_REVOKED_AT_USE}: credencial '{subject}' revogada no aceite ({reason}, sequence={sequence})"
+            ),
+            Self::UnavailableOrInvalid { subject, reason } => write!(
+                f,
+                "STATUS_UNAVAILABLE: falha fail-closed na revalidação de '{subject}' ({reason})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AtomicStatusRevalidationError {}
+
+/// Contrato de revalidação atômica da W3C Bitstring Status List no momento exato do aceite
+/// do receptor-alvo (`ADV-SA-04` / `P4-R2`), eliminando janelas TOCTOU entre checagem prévia e uso.
+pub trait AtomicStatusListRevalidator: Send + Sync {
+    /// Revalida atomicamente a W3C Bitstring Status List mais recente para `subject` em `now_unix`.
+    ///
+    /// Deve falhar fechado com [`AtomicStatusRevalidationError::RevokedAtUse`] (`REVOKED_AT_USE`)
+    /// sempre que o bit correspondente estiver ativo (`1`), e com
+    /// [`AtomicStatusRevalidationError::UnavailableOrInvalid`] se o snapshot estiver ausente,
+    /// vencido, corrompido ou com rollback de `sequence`.
+    fn revalidate_at_use(
+        &self,
+        subject: &str,
+        now_unix: u64,
+    ) -> Result<StatusObservation, AtomicStatusRevalidationError>;
+}
+
+impl<T: AtomicStatusListRevalidator + ?Sized> AtomicStatusListRevalidator for std::sync::Arc<T> {
+    fn revalidate_at_use(
+        &self,
+        subject: &str,
+        now_unix: u64,
+    ) -> Result<StatusObservation, AtomicStatusRevalidationError> {
+        (**self).revalidate_at_use(subject, now_unix)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
