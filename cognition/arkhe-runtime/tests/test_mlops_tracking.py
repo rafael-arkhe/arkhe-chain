@@ -5003,19 +5003,15 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert rc_unified_ok == record_mlops_eval.EXIT_OK
 
-    # 7. SSOT unificado: require_literature_controls=True com literature_controls (6/6) e rejeição fail-closed de chaves duplas
+    # 7. SSOT unificado: require_literature_controls=True com evaluation_inflation (6/6) e rejeição fail-closed da chave removida literature_controls
     from reality_compiler.metric_comparability_contract import (
-        REASON_CONFLICTING_LITERATURE_SPEC,
         ComparabilityPolicy,
         MetricComparabilityError,
         audit_metric_comparability_payload,
     )
 
-    valid_lit_controls = {
-        "granularity": _base_inflation_dict()["granularity_holdout"],
-        "domain_split": _base_inflation_dict()["domain_barrier_split"],
-        "alarm_reliability": _base_inflation_dict()["alarm_reliability"],
-        "sync_ground_truth": _base_inflation_dict()["sync_subset_ground_truth"],
+    valid_eval_inflation = {
+        **_base_inflation_dict(),
         "benchmark_runtime": {
             "evaluation_id": "cli-app16042024",
             "baseline_epochs": 100,
@@ -5043,11 +5039,11 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
         "baseline": _run_dict("cli-base", wall_clock=100.0),
         "candidate": _run_dict("cli-lit-strict-ok", wall_clock=90.0),
         "policy": {"require_literature_controls": True},
-        "literature_controls": valid_lit_controls,
+        "evaluation_inflation": valid_eval_inflation,
     }
     lit_strict_receipt = audit_metric_comparability_payload(lit_strict_payload)
     assert lit_strict_receipt.passed is True
-    assert len(lit_strict_receipt.literature_receipts) == 6
+    assert lit_strict_receipt.reasons == ()
     assert ComparabilityPolicy(require_literature_controls=True).require_literature_controls is True
 
     comp_lit_strict_file = tmp_path / "comp_lit_strict_ok.json"
@@ -5072,25 +5068,25 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert rc_lit_strict_ok == record_mlops_eval.EXIT_OK
 
-    # Payload ambíguo fornecendo evaluation_inflation e literature_controls simultaneamente -> rejeitado fail-closed
-    ambiguous_payload = {
+    # Payload legado contendo a chave removida literature_controls -> rejeitado fail-closed
+    legacy_payload = {
         **lit_strict_payload,
-        "evaluation_inflation": _base_inflation_dict(),
+        "literature_controls": {},
     }
-    with pytest.raises(MetricComparabilityError) as exc_ambiguous:
-        audit_metric_comparability_payload(ambiguous_payload)
-    assert exc_ambiguous.value.reason == REASON_CONFLICTING_LITERATURE_SPEC
+    with pytest.raises(MetricComparabilityError) as exc_legacy:
+        audit_metric_comparability_payload(legacy_payload)
+    assert exc_legacy.value.reason == "unknown_comparability_payload_fields"
 
-    comp_ambiguous_file = tmp_path / "comp_ambiguous.json"
-    comp_ambiguous_file.write_text(json.dumps(ambiguous_payload), encoding="utf-8")
-    rc_ambiguous = record_mlops_eval.main(
+    comp_legacy_file = tmp_path / "comp_legacy_lit_controls.json"
+    comp_legacy_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    rc_legacy = record_mlops_eval.main(
         [
             "--receipt",
             str(receipt_file),
             "--envelope",
             str(env_cli_file),
             "--ledger",
-            str(tmp_path / "cli_ledger_ambiguous.jsonl"),
+            str(tmp_path / "cli_ledger_legacy.jsonl"),
             "--commit-sha",
             COMMIT_SHA,
             "--metric",
@@ -5098,10 +5094,10 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
             "--metric",
             "embedding_drift_psi=0.04",
             "--comparability-audit-json",
-            str(comp_ambiguous_file),
+            str(comp_legacy_file),
         ]
     )
-    assert rc_ambiguous == record_mlops_eval.EXIT_CONTRACT_ERROR
+    assert rc_legacy == record_mlops_eval.EXIT_CONTRACT_ERROR
 
 
 def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
