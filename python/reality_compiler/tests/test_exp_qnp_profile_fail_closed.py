@@ -1125,3 +1125,199 @@ def test_exp_qnp_rejects_ideal_ray_tracing_promoted_as_bench_and_enforces_mt50ap
     assert meta["hardware_rd_loop_id"] == "MT50apLf6HA"
     assert meta["hardware_rd_domain"] == "H03"
     assert meta["h03_pv_module_qualified"] is False
+
+
+def test_exp_qnp_rejects_single_axis_qubit_source_without_joint_product() -> None:
+    """Falha fechado se fonte de qubit físico/fotônico omitir taxa, fidelidade ou acoplamento, ou declarar otimização unidimensional."""
+    gateway = ObservationGateway()
+    profile = ExperimentalNanophotonicsProfile()
+    registry = OntologyRegistry(load_defaults=True)
+    profile.register_ontology(registry)
+
+    assert (
+        "qubit_source_requires_simultaneous_rate_fidelity_coupling_joint_product"
+        in profile.regime_invariants
+    )
+
+    base_payload = {
+        "device_id": "qd-photonic-qubit-source-01",
+        "wafer_run_id": "FAB-QNP-R6-2026",
+        "observable": "hom_visibility",
+        "value": 0.94,
+        "uncertainty": 0.01,
+        "unit": "1",
+    }
+    base_obs = gateway.ingest(
+        source_id="snspd-qubit-source-bench-01",
+        payload=base_payload,
+        observed_at_utc="2027-01-01T12:00:00Z",
+    )
+
+    # 1. Otimização unidimensional (apenas 1 eixo informado) via kwargs falha fechado
+    for axis_kwargs in (
+        {"joint_product_rate": 1.2e6},
+        {"joint_product_fidelity": 0.94},
+        {"joint_product_coupling": 0.72},
+    ):
+        with pytest.raises(EpistemicLaunderingError, match="produto conjunto"):
+            profile.parse_node(
+                node_id="qnp-r6-single-axis-kwargs",
+                tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+                category=EpistemicCategory.OBSERVATION,
+                maturity=EpistemicMaturity.TESTED,
+                extension=RealityExtension.QUANTUM,
+                symbol_type="NanophotonicQuantumDeviceMeasurement",
+                payload=base_payload,
+                origin=DataOrigin.EXPERIMENT,
+                observation_record=base_obs,
+                physical_photonic_qubit_source=True,
+                **axis_kwargs,
+            )
+
+    # 2. Ausência de qualquer um dos 3 eixos (2 de 3 informados) falha fechado
+    for partial_kwargs in (
+        {"joint_product_rate": 1.2e6, "joint_product_fidelity": 0.94},
+        {"joint_product_rate": 1.2e6, "joint_product_coupling": 0.72},
+        {"joint_product_fidelity": 0.94, "joint_product_coupling": 0.72},
+    ):
+        with pytest.raises(EpistemicLaunderingError, match="produto conjunto"):
+            profile.parse_node(
+                node_id="qnp-r6-missing-axis",
+                tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+                category=EpistemicCategory.OBSERVATION,
+                maturity=EpistemicMaturity.TESTED,
+                extension=RealityExtension.QUANTUM,
+                symbol_type="NanophotonicQuantumDeviceMeasurement",
+                payload=base_payload,
+                origin=DataOrigin.EXPERIMENT,
+                observation_record=base_obs,
+                physical_photonic_qubit_source=True,
+                **partial_kwargs,
+            )
+
+    # 3. Classificação via payload com otimização unidimensional / eixo ausente falha fechado
+    single_axis_payload = {
+        **base_payload,
+        "qubit_source_classification": "physical_photonic_qubit_source",
+        "fidelity": 0.94,
+    }
+    single_axis_obs = gateway.ingest(
+        source_id="snspd-qubit-source-bench-02",
+        payload=single_axis_payload,
+        observed_at_utc="2027-01-01T12:05:00Z",
+    )
+    with pytest.raises(EpistemicLaunderingError, match="produto conjunto"):
+        profile.parse_node(
+            node_id="qnp-r6-payload-single-axis",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=single_axis_payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=single_axis_obs,
+        )
+
+    # 4. Flag explícita single_axis_optimization_claimed=True falha fechado mesmo com 3 eixos
+    with pytest.raises(EpistemicLaunderingError, match="otimização unidimensional"):
+        profile.parse_node(
+            node_id="qnp-r6-single-axis-flag",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=base_payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=base_obs,
+            physical_photonic_qubit_source=True,
+            joint_product_rate=1.2e6,
+            joint_product_fidelity=0.94,
+            joint_product_coupling=0.72,
+            single_axis_optimization_claimed=True,
+        )
+
+    # 5. Valores inválidos / fora de domínio nos eixos falham fechado
+    for bad_kwargs in (
+        {"joint_product_rate": 0.0, "joint_product_fidelity": 0.94, "joint_product_coupling": 0.72},
+        {
+            "joint_product_rate": 1.2e6,
+            "joint_product_fidelity": 1.05,
+            "joint_product_coupling": 0.72,
+        },
+        {
+            "joint_product_rate": 1.2e6,
+            "joint_product_fidelity": 0.94,
+            "joint_product_coupling": 0.0,
+        },
+        {
+            "joint_product_rate": float("nan"),
+            "joint_product_fidelity": 0.94,
+            "joint_product_coupling": 0.72,
+        },
+    ):
+        with pytest.raises(EpistemicLaunderingError):
+            profile.validate_regime_locks(
+                ExperimentalRegimeLocks(
+                    physical_photonic_qubit_source=True,
+                    **bad_kwargs,
+                ),
+                tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+                category=EpistemicCategory.OBSERVATION,
+                origin=DataOrigin.EXPERIMENT,
+            )
+
+    # 6. Nó forjado sem eixos completos de produto conjunto falha fechado em validate_node
+    forged_node = EpistemicNode(
+        node_id="qnp-r6-forged-single-axis",
+        category=EpistemicCategory.OBSERVATION,
+        maturity=EpistemicMaturity.TESTED,
+        extension=RealityExtension.QUANTUM,
+        symbol_type="NanophotonicQuantumDeviceMeasurement",
+        payload_jcs=json.dumps(base_payload),
+        origin=DataOrigin.EXPERIMENT,
+        is_synthetic=False,
+        observation_digest_sha256=base_obs.raw_digest_sha256,
+        metadata_jcs=json.dumps(
+            {
+                "evidence_tier": "fabricated_device_quantum",
+                "physical_photonic_qubit_source": True,
+                "joint_product_fidelity": 0.94,
+            }
+        ),
+    )
+    with pytest.raises(EpistemicLaunderingError, match="produto conjunto"):
+        profile.validate_node(forged_node, registry)
+
+    # 7. Caminho positivo: fonte de qubit físico/fotônico com taxa, fidelidade e acoplamento simultâneos passa
+    full_payload = {
+        **base_payload,
+        "qubit_source_classification": "physical_photonic_qubit_source",
+        "rate": 1.2e6,
+        "fidelity": 0.94,
+        "coupling": 0.72,
+    }
+    full_obs = gateway.ingest(
+        source_id="snspd-qubit-source-bench-03",
+        payload=full_payload,
+        observed_at_utc="2027-01-01T12:10:00Z",
+    )
+    valid_node = profile.parse_node(
+        node_id="qnp-r6-joint-product-valid",
+        tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+        category=EpistemicCategory.OBSERVATION,
+        maturity=EpistemicMaturity.TESTED,
+        extension=RealityExtension.QUANTUM,
+        symbol_type="NanophotonicQuantumDeviceMeasurement",
+        payload=full_payload,
+        origin=DataOrigin.EXPERIMENT,
+        observation_record=full_obs,
+    )
+    assert profile.validate_node(valid_node, registry).conforms is True
+    meta = json.loads(valid_node.metadata_jcs)
+    assert meta["physical_photonic_qubit_source"] is True
+    assert meta["joint_product_rate"] == pytest.approx(1.2e6)
+    assert meta["joint_product_fidelity"] == pytest.approx(0.94)
+    assert meta["joint_product_coupling"] == pytest.approx(0.72)
+    assert meta["single_axis_optimization_claimed"] is False
