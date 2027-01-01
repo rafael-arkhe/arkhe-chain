@@ -55,12 +55,6 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
     }
 }
 
-fn random_p256_signing_key() -> SigningKey {
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_cert(
     serial: u64,
@@ -408,7 +402,46 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         }
     });
 
-    // 3. CLI verify-settlement with OAuth2 + mTLS.
+    // 3a. Without --allow-loopback, verify-settlement fails closed against loopback by anti-SSRF policy.
+    let settle_blocked = Command::new(cli_bin())
+        .args([
+            "verify-settlement",
+            "--e2eid",
+            e2eid,
+            "--base-url",
+            &format!("https://localhost:{port}/pix/v2"),
+            "--oauth-token-url",
+            &format!("https://localhost:{port}/oauth/token"),
+            "--oauth-client-id",
+            "cli-client",
+            "--oauth-client-secret",
+            "cli-secret",
+            "--now",
+            &now.to_string(),
+        ])
+        .arg("--client-cert")
+        .arg(&client_cert_path)
+        .arg("--client-key")
+        .arg(&client_key_path)
+        .arg("--server-ca")
+        .arg(&ca_path)
+        .arg("--ca-bundle")
+        .arg(&ca_path)
+        .arg("--crl")
+        .arg(&crl_path)
+        .output()
+        .unwrap();
+    assert!(
+        !settle_blocked.status.success(),
+        "verify-settlement without --allow-loopback must fail closed on localhost"
+    );
+    assert!(
+        String::from_utf8_lossy(&settle_blocked.stderr).contains("anti-SSRF"),
+        "expected anti-SSRF rejection, got: {}",
+        String::from_utf8_lossy(&settle_blocked.stderr)
+    );
+
+    // 3b. CLI verify-settlement with OAuth2 + mTLS (explicit --allow-loopback for local test).
     let settle_out = Command::new(cli_bin())
         .args([
             "verify-settlement",
@@ -424,6 +457,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
             "cli-secret",
             "--now",
             &now.to_string(),
+            "--allow-loopback",
         ])
         .arg("--client-cert")
         .arg(&client_cert_path)
@@ -464,6 +498,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
             "cli-oauth-token",
             "--now",
             &now.to_string(),
+            "--allow-loopback",
         ])
         .arg("--client-cert")
         .arg(&client_cert_path)
