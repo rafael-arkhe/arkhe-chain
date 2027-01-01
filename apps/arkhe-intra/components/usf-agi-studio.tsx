@@ -58,6 +58,10 @@ import {
   TauBadge,
 } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+import {
+  AgiP2pFabricPanel,
+  type AgiP2pContainmentRequest,
+} from '@/components/agi-p2p-fabric-panel';
 
 export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
@@ -348,6 +352,18 @@ export function UsfAgiStudio({
     } finally {
       setBusyModal(false);
     }
+  }
+
+  function handleP2pContainmentRequest(request: AgiP2pContainmentRequest) {
+    setContainmentAction(request.action);
+    setContainmentTarget(request.targetId);
+    setContainmentReason(request.reason);
+    setContainmentConfirm(false);
+    setContainmentResult(null);
+    setActiveModal('agi-containment-control');
+    setLiveMessage(
+      `Controle de contenção agi-containment-control aberto para ${request.targetId}.`,
+    );
   }
 
   function handleSubmitPromotion(event: React.FormEvent<HTMLFormElement>) {
@@ -1237,6 +1253,16 @@ export function UsfAgiStudio({
           )}
         </Tabs.Content>
       </Tabs.Root>
+
+      <AgiP2pFabricPanel
+        isOnline={isOnline}
+        freezeGateStatus={repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS}
+        passedActionGates={actionGates
+          .filter(gate => gate.verdict === 'PASS')
+          .map(gate => gate.gate_id)}
+        safetyVetoActive={safetyPlane ? safetyPlane.safety_veto_active : true}
+        onRequestContainment={handleP2pContainmentRequest}
+      />
 
       {/* MODAL 1: agi-dispatch-action */}
       <SlideOverDialog
