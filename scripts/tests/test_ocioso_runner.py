@@ -740,6 +740,99 @@ class TestOciosoRunner(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(proc.stdout.strip(), "OK")
 
+    def test_validate_base_url_rejects_empty_and_zero_ports_with_and_without_arkhe_runtime(
+        self,
+    ) -> None:
+        """Teste consumidor fail-first: rejeita portas vazias/zero em SSOT e fallback stdlib sob python3 -O."""
+        import subprocess
+
+        invalid_port_urls = (
+            "https://api.ocioso.example:",
+            "https://api.ocioso.example:0",
+            "http://127.0.0.1:0",
+            "http://[::1]:",
+            "http://[::1]:0",
+            "https://api.ocioso.example:65536",
+            "https://api.ocioso.example?",
+            "https://api.ocioso.example#",
+        )
+        for bad_url in invalid_port_urls:
+            with self.subTest(in_process_url=bad_url):
+                with self.assertRaises(ocioso.OciosoError):
+                    ocioso.validate_base_url(bad_url)
+
+        runtime_dir = str(REPO_ROOT / "cognition" / "arkhe-runtime")
+        probe_template = (
+            "import importlib.util, pathlib, sys\n"
+            "block_runtime = {block_runtime!r}\n"
+            "if block_runtime:\n"
+            "    class _BlockArkheRuntime:\n"
+            "        def find_spec(self, fullname, path=None, target=None):\n"
+            "            if fullname == 'arkhe_runtime' or fullname.startswith('arkhe_runtime.'):\n"
+            "                raise ImportError('arkhe_runtime bloqueado para teste de fallback')\n"
+            "            return None\n"
+            "    sys.meta_path.insert(0, _BlockArkheRuntime())\n"
+            "    sys.path = [p for p in sys.path if 'arkhe-runtime' not in p]\n"
+            "else:\n"
+            "    sys.path.insert(0, {runtime_dir!r})\n"
+            "spec = importlib.util.spec_from_file_location('ocioso_ssot_probe', pathlib.Path({runner_path!r}))\n"
+            "if spec is None or spec.loader is None:\n"
+            "    raise SystemExit('spec invalido')\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['ocioso_ssot_probe'] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "if block_runtime:\n"
+            "    if getattr(mod, '_ssot_validate_http_url_syntax', object()) is not None:\n"
+            "        raise SystemExit('fallback deveria ter _ssot_validate_http_url_syntax=None')\n"
+            "else:\n"
+            "    from arkhe_runtime.http_egress import validate_http_url_syntax as ssot_fn\n"
+            "    if getattr(mod, '_ssot_validate_http_url_syntax', None) is not ssot_fn:\n"
+            "        raise SystemExit('esperada delegacao direta a arkhe_runtime.http_egress.validate_http_url_syntax')\n"
+            "invalid = {invalid_urls!r}\n"
+            "for bad in invalid:\n"
+            "    try:\n"
+            "        mod.validate_base_url(bad)\n"
+            "    except mod.OciosoError:\n"
+            "        continue\n"
+            "    raise SystemExit(f'URL invalida aceita: {{bad!r}}')\n"
+            "valid_cases = (\n"
+            "    ('https://ocioso.genesisinnovation.io/', 'https://ocioso.genesisinnovation.io'),\n"
+            "    ('http://127.0.0.1:8080/', 'http://127.0.0.1:8080'),\n"
+            "    ('http://[::1]:8080/', 'http://[::1]:8080'),\n"
+            ")\n"
+            "for raw_ok, expected_ok in valid_cases:\n"
+            "    got = mod.validate_base_url(raw_ok)\n"
+            "    if got != expected_ok:\n"
+            "        raise SystemExit(f'URL valida divergente: {{got!r}} != {{expected_ok!r}}')\n"
+            "print('OK')\n"
+        )
+
+        for mode, block_runtime in (("with_arkhe_runtime", False), ("without_arkhe_runtime", True)):
+            with self.subTest(mode=mode):
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                if not block_runtime:
+                    env["PYTHONPATH"] = runtime_dir
+                probe = probe_template.format(
+                    block_runtime=block_runtime,
+                    runtime_dir=runtime_dir,
+                    runner_path=str(RUNNER_PATH),
+                    invalid_urls=invalid_port_urls,
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-O", "-c", probe],
+                    cwd="/tmp",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"modo={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+                self.assertEqual(proc.stdout.strip(), "OK")
+
 
 if __name__ == "__main__":
     unittest.main()

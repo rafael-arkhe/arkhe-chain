@@ -22,6 +22,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,18 @@ if _GPU_OPS_DIR not in sys.path:
     sys.path.insert(0, _GPU_OPS_DIR)
 
 from path_confinement import PathConfinementError, resolve_confined_path  # noqa: E402
+
+_ssot_validate_http_url_syntax: Callable[..., str] | None = None
+try:
+    from arkhe_runtime.http_egress import (
+        validate_http_url_syntax as _imported_validate_http_url_syntax,
+    )
+except (
+    ImportError
+):  # pragma: no cover - fallback stdlib para execucoes isoladas (ex.: Dockerfile.gpu)
+    pass
+else:
+    _ssot_validate_http_url_syntax = _imported_validate_http_url_syntax
 
 DEFAULT_BASE_URL = "https://ocioso.genesisinnovation.io"
 TOKEN_REDACT_RE = re.compile(r"\boc_[A-Za-z0-9_\-]{6,}\b")
@@ -103,56 +116,97 @@ def _require_non_empty_str(
     return value
 
 
-def validate_base_url(url: str) -> str:
-    if not isinstance(url, str) or not url.strip():
+def _validate_http_url_syntax_fallback(url: str) -> str:
+    """Fallback stdlib estrito equivalente a `arkhe_runtime.http_egress.validate_http_url_syntax`."""
+    if not isinstance(url, str) or not url:
         raise OciosoError(f"base URL invalida: {url!r}")
-    if (
-        url != url.strip()
-        or not url.isprintable()
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url)
+    if not url.isprintable() or any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url
     ):
         raise OciosoError(f"base URL contem espacos ou caracteres de controle invalidos: {url!r}")
     try:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlsplit(url)
     except ValueError as exc:
-        raise OciosoError(f"base URL malformada: {url!r}") from exc
-    if parsed.username is not None or parsed.password is not None:
+        raise OciosoError(f"base URL malformada: {redact_secrets(url)!r}") from exc
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise OciosoError(
+            f"base URL deve usar HTTPS (ou localhost para testes): {redact_secrets(url)!r}"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise OciosoError(
             f"base URL nao pode conter credenciais embutidas: {redact_secrets(url)!r}"
         )
-    if parsed.params or parsed.query or parsed.fragment:
-        raise OciosoError(f"base URL nao pode conter query, params ou fragmento: {url!r}")
     if not parsed.netloc or not parsed.hostname:
-        raise OciosoError(f"base URL deve informar hostname valido: {url!r}")
-    if ";" in parsed.netloc or ";" in parsed.hostname:
-        raise OciosoError(f"base URL contem caracteres invalidos no hostname: {url!r}")
+        raise OciosoError(f"base URL deve informar hostname valido: {redact_secrets(url)!r}")
+
     host_port = parsed.netloc
     if host_port.startswith("["):
         _, sep, remainder = host_port.partition("]")
         if not sep:
-            raise OciosoError(f"base URL contem host IPv6 malformado: {url!r}")
+            raise OciosoError(f"base URL com host IPv6 malformado: {redact_secrets(url)!r}")
         if remainder and not remainder.startswith(":"):
-            raise OciosoError(f"base URL contem autoridade malformada: {url!r}")
+            raise OciosoError(f"base URL com autoridade malformada: {redact_secrets(url)!r}")
         port_part: str | None = remainder[1:] if remainder.startswith(":") else None
     elif ":" in host_port:
         _, _, port_part = host_port.partition(":")
     else:
         port_part = None
+
     if port_part is not None and (
         not port_part or not port_part.isascii() or not port_part.isdigit()
     ):
-        raise OciosoError(f"base URL contem porta invalida: {url!r}")
+        raise OciosoError(f"base URL contem porta invalida: {redact_secrets(url)!r}")
+
     try:
         parsed_port = parsed.port
     except ValueError as exc:
-        raise OciosoError(f"base URL contem porta invalida: {url!r}") from exc
+        raise OciosoError(f"base URL contem porta invalida: {redact_secrets(url)!r}") from exc
     if parsed_port is not None and not (1 <= parsed_port <= 65535):
-        raise OciosoError(f"base URL contem porta fora do intervalo permitido (1..65535): {url!r}")
+        raise OciosoError(f"base URL contem porta fora de 1..65535: {redact_secrets(url)!r}")
+
+    before_frag, has_frag, _ = url.partition("#")
+    _, has_query, _ = before_frag.partition("?")
+    if parsed.query or has_query or parsed.fragment or has_frag:
+        raise OciosoError(f"base URL nao pode conter query ou fragmento: {redact_secrets(url)!r}")
+    return url
+
+
+def _validate_http_url_syntax(url: str) -> str:
+    if _ssot_validate_http_url_syntax is not None:
+        try:
+            return _ssot_validate_http_url_syntax(url, allow_query=False, allow_fragment=False)
+        except ValueError as exc:
+            raise OciosoError(redact_secrets(str(exc))) from exc
+    return _validate_http_url_syntax_fallback(url)
+
+
+def validate_base_url(url: str) -> str:
+    validated = _validate_http_url_syntax(url)
+    if not validated.isprintable():
+        raise OciosoError(
+            f"base URL contem espacos ou caracteres de controle invalidos: {redact_secrets(url)!r}"
+        )
+    try:
+        parsed = urllib.parse.urlparse(validated)
+    except ValueError as exc:
+        raise OciosoError(f"base URL malformada: {redact_secrets(url)!r}") from exc
+    if parsed.params:
+        raise OciosoError(
+            f"base URL nao pode conter query, params ou fragmento: {redact_secrets(url)!r}"
+        )
+    if not parsed.netloc or not parsed.hostname:
+        raise OciosoError(f"base URL deve informar hostname valido: {redact_secrets(url)!r}")
+    if ";" in parsed.netloc or ";" in parsed.hostname:
+        raise OciosoError(
+            f"base URL contem caracteres invalidos no hostname: {redact_secrets(url)!r}"
+        )
     if parsed.scheme == "https":
-        return url.rstrip("/")
+        return validated.rstrip("/")
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return url.rstrip("/")
-    raise OciosoError(f"base URL deve usar HTTPS (ou localhost para testes): {url!r}")
+        return validated.rstrip("/")
+    raise OciosoError(
+        f"base URL deve usar HTTPS (ou localhost para testes): {redact_secrets(url)!r}"
+    )
 
 
 def validate_task_id(task_id: Any) -> str:
