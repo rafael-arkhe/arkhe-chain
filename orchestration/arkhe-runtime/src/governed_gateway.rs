@@ -3703,7 +3703,7 @@ mod tests {
             .as_secs() as i64;
         let now_ms = u64::try_from(now).unwrap() * 1_000;
         let dir =
-            std::env::temp_dir().join(format!("arkhe-gov-agi-verifier-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("arkhe-gov-agi-verifier-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let policy_signer = SigningKey::from_bytes(&[0x31; 32]);

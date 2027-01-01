@@ -3275,17 +3275,94 @@ def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_abla
     assert "FAIL_CLOSED:" in proc_unknown.stderr
 
 
+def _load_record_mlops_eval_module() -> Any:
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    spec = importlib.util.spec_from_file_location("record_mlops_eval_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_record_mlops_eval_strict_json_loads_rejects_f01_violations(tmp_path: Path) -> None:
+    """`_read_json_object` usa `f01_jcs_core.strict_json_loads` e rejeita duplicatas, NFC, NaN/overflow e surrogates."""
+    mod = _load_record_mlops_eval_module()
+    bad_payloads = (
+        '{"max_latency_p99_ms": 95.0, "max_latency_p99_ms": 100.0}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"max_latency_p99_ms": NaN}',
+        '{"max_latency_p99_ms": Infinity}',
+        '{"max_latency_p99_ms": 1e309}',
+        '{"label": "\\ud800"}',
+    )
+    for idx, raw_payload in enumerate(bad_payloads):
+        bad_file = tmp_path / f"bad_envelope_{idx}.json"
+        bad_file.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            mod._read_json_object(bad_file, label="envelope")
+        assert exc_info.value.reason == "invalid_envelope_json"
+
+
+def test_record_mlops_eval_null_calibration_scores_raise_mlops_error_even_under_optimize(
+    tmp_path: Path,
+) -> None:
+    """Substitui `assert` por `MlopsTrackingError` para `calibration_nonconformity_scores`/`eval_nonconformity_scores` nulos."""
+    import subprocess
+
+    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == [], (
+        f"scripts/record_mlops_eval.py não pode conter assert (strippable com -O): "
+        f"linhas {[n.lineno for n in assert_nodes]}"
+    )
+
+    mod = _load_record_mlops_eval_module()
+    envelope = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)
+    for field in ("calibration_nonconformity_scores", "eval_nonconformity_scores"):
+        evidence_path = tmp_path / f"null_{field}.json"
+        payload = {
+            "confidences": [0.9, 0.8, 0.7, 0.6, 0.5],
+            "outcomes": [1, 1, 1, 0, 0],
+            "calibration_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+            "eval_nonconformity_scores": [0.1, 0.2, 0.3, 0.4, 0.5],
+        }
+        payload[field] = None
+        evidence_path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(MlopsTrackingError):
+            mod._load_and_audit_calibration_evidence(evidence_path, envelope=envelope)
+
+    # Verifica que sob `python -O` (PYTHONOPTIMIZE=1) o comportamento fail-closed é idêntico.
+    null_cal_path = tmp_path / "null_calibration_nonconformity_scores.json"
+    probe = (
+        "import importlib.util, pathlib, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'cognition' / 'arkhe-runtime')!r})\n"
+        "from arkhe_runtime.mlops_tracking import DriftEnvelope, MlopsTrackingError\n"
+        f"spec = importlib.util.spec_from_file_location('rme', {str(script_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "env = DriftEnvelope(max_latency_p99_ms=95.0, max_embedding_drift_psi=0.20)\n"
+        "try:\n"
+        f"    mod._load_and_audit_calibration_evidence(pathlib.Path({str(null_cal_path)!r}), envelope=env)\n"
+        "except MlopsTrackingError:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Falha sob -O: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
 def test_record_mlops_eval_read_json_object_and_conformal_scores_fail_closed(
     tmp_path: Path,
 ) -> None:
     """Rejeita JSON frouxo em `_read_json_object` e scores conformais nulos mesmo sob `python -O`."""
-    import importlib.util
-
-    script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
-    spec = importlib.util.spec_from_file_location("record_mlops_eval_under_test", script_path)
-    assert spec is not None and spec.loader is not None
-    record_mlops_eval = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(record_mlops_eval)
+    record_mlops_eval = _load_record_mlops_eval_module()
 
     # 1. `_read_json_object` deve rejeitar chaves duplicadas, colisão NFC, overflow 1e309 e lone surrogate.
     bad_json_cases = (
@@ -4925,3 +5002,134 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
         ]
     )
     assert rc_unified_ok == record_mlops_eval.EXIT_OK
+
+
+def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recibos JCS emitidos pelos adaptadores granulares do Eixo 4 são consumidos diretamente por DriftEnvelope."""
+    python_root = str(REPO_ROOT / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+
+    from arkhe_runtime.mlops_tracking import (
+        MetricComparabilityVerdict,
+        evaluate_drift_envelope,
+    )
+    from reality_compiler.metric_comparability_contract import (
+        METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
+        AlarmReliabilitySpec,
+        DomainBarrierSplitSpec,
+        DomainGeneralizationClaim,
+        EvaluationGranularity,
+        GranularityHoldoutSpec,
+        MetricComparabilityReceipt,
+        audit_alarm_reliability,
+        audit_domain_barrier_split,
+        audit_granularity_holdout,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+
+    granular_receipts = (
+        audit_granularity_holdout(
+            GranularityHoldoutSpec(
+                evaluation_id="drift-gran-7718",
+                baseline_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                candidate_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                spatial_parity_verified=True,
+                same_location_temporal_holdout=True,
+                baseline_score=0.82,
+                candidate_score=0.87,
+            )
+        ),
+        audit_domain_barrier_split(
+            DomainBarrierSplitSpec(
+                evaluation_id="drift-domain-7733",
+                generalization_claim=DomainGeneralizationClaim.COMPOSITE_DOMAIN_TRANSFER,
+                domain_barriers=("sensor_vendor_shift", "weather_shift"),
+                composite_domain_barrier=True,
+                purged_block_split=True,
+                identifier_leakage_checked=True,
+                purge_gap_samples=32,
+            )
+        ),
+        audit_alarm_reliability(
+            AlarmReliabilitySpec(
+                evaluation_id="drift-alarm-7729",
+                f1_score=0.92,
+                false_alarms_per_hour=0.20,
+                gating_enabled=True,
+                baseline_false_alarms_per_hour=0.35,
+                max_false_alarms_per_hour=0.50,
+            )
+        ),
+    )
+
+    for idx, receipt in enumerate(granular_receipts):
+        assert isinstance(receipt, MetricComparabilityReceipt)
+        assert isinstance(receipt, MetricComparabilityVerdict)
+        assert receipt.schema_version == METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+        assert receipt.passed is True
+
+        envelope = DriftEnvelope(
+            max_latency_p99_ms=100.0,
+            max_embedding_drift_psi=0.20,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+        )
+        record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-granular-adapter-{idx}",
+            experiment_name="axis4-granular-adapters",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"adapter_index": str(idx)},
+            metrics={
+                "latency_p99_ms": 42.0,
+                "embedding_drift_psi": 0.04,
+                "comparability_audit_passed": 1.0,
+            },
+            recorded_at=RECORDED_AT + idx,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+            artifact_digests={"comparability_audit_receipt_sha256": receipt.receipt_digest},
+        )
+        verdict = evaluate_drift_envelope(
+            record,
+            envelope,
+            checked_at=RECORDED_AT + 100 + idx,
+            comparability_verdict=receipt,
+        )
+        assert verdict.passed is True
+        assert verdict.status is DriftVerdictStatus.PASS
+
+    # Adulteração de digest no envelope contra recibo granular -> rejeição fail-closed
+    first_receipt = granular_receipts[0]
+    mismatched_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=_hex64("d"),
+    )
+    record_ok = EvalRunRecord.from_model_manifest(
+        run_id="eval-granular-adapter-mismatch",
+        experiment_name="axis4-granular-adapters",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"adapter_index": "mismatch"},
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.04,
+            "comparability_audit_passed": 1.0,
+        },
+        recorded_at=RECORDED_AT + 50,
+        comparability_audit_receipt_digest=first_receipt.receipt_digest,
+    )
+    verdict_mismatch = evaluate_drift_envelope(
+        record_ok,
+        mismatched_envelope,
+        checked_at=RECORDED_AT + 150,
+        comparability_verdict=first_receipt,
+    )
+    assert verdict_mismatch.passed is False
+    assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
