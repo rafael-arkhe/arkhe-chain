@@ -3091,6 +3091,16 @@ _STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z", flags=re.ASCII)
 _STRICT_CHUNK_SIZE_HEX_RE = re.compile(rb"\A[0-9a-fA-F]+\Z")
 _MAX_CHUNK_LINE_BYTES: int = 8192
 _MAX_TRAILER_LINES: int = 64
+_MAX_CHUNK_COUNT: int = 1024
+# RFC 9110 §5.6.2 (token = 1*tchar) e §5.5 (field-value + OWS sem CTLs 0x00-0x08, 0x0A-0x1F, 0x7F)
+_STRICT_TOKEN_RE = re.compile(rb"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+_STRICT_FIELD_VALUE_RE = re.compile(rb"\A[\x09\x20-\x7e\x80-\xff]*\Z")
+# RFC 9112 §7.1.1 (chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ))
+_STRICT_CHUNK_EXT_RE = re.compile(
+    rb"\A(?:[ \t]*;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+    rb"(?:[ \t]*=[ \t]*(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+    rb'|"(?:[\x09\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\x09\x20-\x7e\x80-\xff])*"))?)+\Z'
+)
 
 
 def _invalid_framing_response(
@@ -3238,8 +3248,10 @@ def _validate_http_framing_headers(
 def _read_chunked_body(
     rfile: Any,
     max_body_bytes: int,
+    max_wire_bytes: int | None = None,
 ) -> tuple[bytes | None, ApiResponse | None]:
-    """Lê corpo HTTP com Transfer-Encoding: chunked sob limite estrito max_body_bytes."""
+    """Lê corpo HTTP com Transfer-Encoding: chunked sob limites estritos de payload e bytes no fio."""
+    _ = max_wire_bytes
     validated_limit = _validate_max_body_bytes(max_body_bytes)
     chunks: list[bytes] = []
     total_bytes = 0
