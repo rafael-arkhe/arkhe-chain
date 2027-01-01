@@ -1080,105 +1080,6 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Faz parsing estrito (F0.1 / RFC 7515 §4) de bytes JSON em [`Value`], rejeitando
-/// chaves duplicadas em qualquer profundidade e números de ponto flutuante não-finitos
-/// antes da desserialização final.
-fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
-    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::fmt;
-
-    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
-
-    struct NoDuplicateKeysValue(Value);
-
-    impl<'de> Deserialize<'de> for NoDuplicateKeysValue {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct StrictValueVisitor;
-
-            impl<'de> Visitor<'de> for StrictValueVisitor {
-                type Value = NoDuplicateKeysValue;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("um valor JSON válido sem chaves de objeto duplicadas")
-                }
-
-                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Bool(v)))
-                }
-
-                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
-                }
-
-                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
-                }
-
-                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                    serde_json::Number::from_f64(v)
-                        .map(|n| NoDuplicateKeysValue(Value::Number(n)))
-                        .ok_or_else(|| E::custom("número de ponto flutuante não-finito"))
-                }
-
-                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::String(v.to_owned())))
-                }
-
-                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::String(v)))
-                }
-
-                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Null))
-                }
-
-                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Null))
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut items = Vec::new();
-                    while let Some(item) = seq.next_element::<NoDuplicateKeysValue>()? {
-                        items.push(item.0);
-                    }
-                    Ok(NoDuplicateKeysValue(Value::Array(items)))
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = Map::new();
-                    while let Some((key, value)) =
-                        map.next_entry::<String, NoDuplicateKeysValue>()?
-                    {
-                        if out.contains_key(&key) {
-                            return Err(de::Error::custom(format!(
-                                "{DUPLICATE_KEY_SENTINEL}chave JSON duplicada {key:?}"
-                            )));
-                        }
-                        out.insert(key, value.0);
-                    }
-                    Ok(NoDuplicateKeysValue(Value::Object(out)))
-                }
-            }
-
-            deserializer.deserialize_any(StrictValueVisitor)
-        }
-    }
-
-    serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
-        .map(|wrapped| wrapped.0)
-        .map_err(|err| {
-            let msg = err.to_string();
-            if err.is_data() {
-                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
-                    return anyhow::anyhow!(
-                        "FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {stripped}"
-                    );
-                }
-            }
-            anyhow::anyhow!("FAIL_CLOSED: JSON inválido (F0.1): {msg}")
-        })
-}
-
 /// Lê e desserializa um artefato JSON sob o perfil estrito AACA-F0.1 (*fail-closed*).
 ///
 /// Impõe limite de leitura de [`MAX_READ_JSON_BYTES`] bytes e delega a análise
@@ -1198,7 +1099,11 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T>
             MAX_READ_JSON_BYTES
         );
     }
-    let value = parse_json_value_no_duplicate_keys(&bytes)?;
+    let value = arkhe_strict_json::parse_json_value_no_duplicate_keys(
+        &bytes,
+        arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: {err}"))?;
     Ok(serde_json::from_value(value)?)
 }
 

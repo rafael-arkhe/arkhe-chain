@@ -1066,6 +1066,7 @@ name = "arkhe-flow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-strict-json",
  "clap",
  "ed25519-dalek",
  "hex",
