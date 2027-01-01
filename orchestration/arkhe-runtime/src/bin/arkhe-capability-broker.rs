@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
 use arkhe_runtime::{
-    canonical_submission::{CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig},
+    canonical_submission::{
+        CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig, ProtectedActionSubmission,
+    },
     capability_broker_daemon::{
         enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
         HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
@@ -132,6 +134,15 @@ enum Commands {
         /// Identificador do ator solicitante.
         #[arg(long, default_value = "arkhe-capability-broker")]
         actor: String,
+        /// Rótulo epistêmico `τ` não auto-autorizante obrigatório (ou ARKHE_TAU_LABEL).
+        #[arg(long)]
+        tau_label: Option<String>,
+        /// Identificador lexical P9 (`adapter_manifest_id`) obrigatório (ou ARKHE_ADAPTER_MANIFEST_ID).
+        #[arg(long)]
+        adapter_manifest_id: Option<String>,
+        /// Caminho do arquivo JSON contendo `AgiProtocolDispatchEnvelope` obrigatório (ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE).
+        #[arg(long)]
+        agi_protocol_envelope_file: Option<PathBuf>,
     },
 }
 
@@ -443,6 +454,7 @@ async fn run_admin(_socket: PathBuf, _action: AdminAction) -> Result<(), String>
     Err("arkhe-capability-broker admin Unix socket requires a Unix/Linux host".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_submit_action(
     runtime_url: Option<String>,
     runtime_token: Option<String>,
@@ -450,13 +462,25 @@ async fn run_submit_action(
     summary: String,
     trust_anchor: Option<String>,
     actor: String,
+    tau_label: Option<String>,
+    adapter_manifest_id: Option<String>,
+    agi_protocol_envelope_file: Option<PathBuf>,
 ) -> Result<(), String> {
     let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
         .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let submission = ProtectedActionSubmission::from_cli_or_env(
+        capability,
+        summary,
+        trust_anchor,
+        tau_label,
+        adapter_manifest_id,
+        agi_protocol_envelope_file,
+        None,
+    )?;
     let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
         .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
     let resp = client
-        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .submit_protected_action(&submission)
         .await
         .map_err(|e| format!("falha ao submeter ação ao pipeline canônico: {e}"))?;
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
@@ -517,6 +541,9 @@ async fn main() {
             summary,
             trust_anchor,
             actor,
+            tau_label,
+            adapter_manifest_id,
+            agi_protocol_envelope_file,
         } => {
             run_submit_action(
                 runtime_url,
@@ -525,6 +552,9 @@ async fn main() {
                 summary,
                 trust_anchor,
                 actor,
+                tau_label,
+                adapter_manifest_id,
+                agi_protocol_envelope_file,
             )
             .await
         }
