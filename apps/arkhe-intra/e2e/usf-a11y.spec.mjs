@@ -220,6 +220,12 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     for (const tab of agiTabs) {
       await agiSection.getByRole('tab', { name: tab.label }).click();
       await expect(agiSection.getByRole('heading', { name: tab.heading })).toBeVisible();
+      if (tab.slug === 'evaluation') {
+        const auditPanel = agiSection.getByTestId('usf-audit-o06-panel');
+        await expect(auditPanel).toBeVisible();
+        await expect(auditPanel).toContainText('O-06 (48/48) · 12 Sinais AGITB · Xu-TGR · O-05');
+        await expect(auditPanel).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
+      }
       await assertNoWcag22AaViolations(page, `/usf AGI tab ${tab.slug}`);
     }
 
@@ -253,11 +259,17 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(containmentDialog).toHaveCount(0);
 
-    // Modal 3: agi-evidence-inspector (CopyButton + aria-live="polite" + Escape)
+    // Modal 3: agi-evidence-inspector (CopyButton + PQC Ed25519/ML-DSA-65 + C2PA/Rekor + aria-live="polite" + Escape)
     const evidenceBtn = agiSection.getByRole('button', { name: /Inspetor de Evidência/i });
     await evidenceBtn.click();
     const evidenceDialog = page.locator('#agi-evidence-inspector');
     await expect(evidenceDialog).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-ed25519-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-mldsa65-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-c2pa-manifest')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-rekor-index')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-pqc-rejection')).toBeVisible();
+    await expect(evidenceDialog.locator('[aria-live="polite"]')).toBeVisible();
     await expect(evidenceDialog.getByRole('button', { name: /Copiar recibo JCS/i })).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-evidence-inspector');
     await page.keyboard.press('Escape');
