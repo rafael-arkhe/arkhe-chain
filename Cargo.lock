@@ -2111,6 +2111,7 @@ dependencies = [
  "arkhe-rag",
  "arkhe-runtime-client",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
  "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",

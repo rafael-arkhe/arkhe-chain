@@ -30,7 +30,39 @@ pub const fn default_evidential_ipc_server_limits() -> UdsServerLimits {
     }
 }
 
-/// Inicia o listener Unix domain socket evidencial dedicado (`0o600` + `SO_PEERCRED`).
+/// Inicia o listener Unix domain socket evidencial dedicado (`0o600` + `SO_PEERCRED`)
+/// sobre [`HardenedUnixListener`] com limite explícito de conexões simultâneas pré-spawn
+/// e timeout explícito de escrita.
+pub async fn serve_evidential_unix_socket_with_limits_and_shutdown<F>(
+    socket_path: &Path,
+    service: Arc<EvidentialService>,
+    peer_policy: PeerAuthPolicy,
+    max_concurrent_connections: usize,
+    write_timeout: Duration,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let limits = UdsServerLimits {
+        max_concurrent_clients: max_concurrent_connections,
+        ..default_evidential_ipc_server_limits()
+    };
+    serve_evidential_unix_socket_hardened_inner(
+        socket_path,
+        service,
+        peer_policy,
+        limits,
+        write_timeout,
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
+
+/// Inicia o listener Unix domain socket evidencial dedicado (`0o600` + `SO_PEERCRED`)
+/// sobre [`HardenedUnixListener`] com [`UdsServerLimits`] explícitos.
 pub async fn serve_evidential_unix_socket_with_shutdown<F>(
     socket_path: &Path,
     service: Arc<EvidentialService>,
@@ -42,6 +74,36 @@ pub async fn serve_evidential_unix_socket_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_evidential_unix_socket_hardened_inner(
+        socket_path,
+        service,
+        peer_policy,
+        limits,
+        DEFAULT_IPC_WRITE_TIMEOUT,
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
+
+async fn serve_evidential_unix_socket_hardened_inner<F>(
+    socket_path: &Path,
+    service: Arc<EvidentialService>,
+    peer_policy: PeerAuthPolicy,
+    limits: UdsServerLimits,
+    write_timeout: Duration,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    if write_timeout.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FAIL_CLOSED: write_timeout deve ser maior que zero",
+        ));
+    }
     limits.validate().map_err(transport_error_to_io)?;
     let listener_config = HardenedUnixListenerConfig {
         socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
@@ -70,7 +132,14 @@ where
                         let pol = Arc::clone(&policy);
                         let max_line_bytes = limits.max_line_bytes;
                         tasks.spawn(async move {
-                            let _ = handle_evidential_connection(conn, svc, pol, max_line_bytes).await;
+                            let _ = handle_evidential_connection(
+                                conn,
+                                svc,
+                                pol,
+                                max_line_bytes,
+                                write_timeout,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -109,12 +178,13 @@ where
 async fn write_evidential_response(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     response: &EvidentialIpcResponse,
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     let mut out = serde_json::to_vec(response).unwrap_or_else(|_| {
         b"{\"ok\":false,\"error\":\"FAIL_CLOSED: erro de serializacao evidencial\"}".to_vec()
     });
     out.push(b'\n');
-    write_bounded_ipc_line(write_half, &out, DEFAULT_IPC_WRITE_TIMEOUT).await
+    write_bounded_ipc_line(write_half, &out, write_timeout).await
 }
 
 async fn handle_evidential_connection(
@@ -122,6 +192,7 @@ async fn handle_evidential_connection(
     service: Arc<EvidentialService>,
     peer_policy: Arc<PeerAuthPolicy>,
     max_line_bytes: usize,
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half, conn_guard) = conn.into_split();
     let creds = conn_guard.peer_credentials();
@@ -136,7 +207,7 @@ async fn handle_evidential_connection(
             mmr_len: None,
             error: Some(auth_err.to_string()),
         };
-        return write_evidential_response(&mut write_half, &resp).await;
+        return write_evidential_response(&mut write_half, &resp, write_timeout).await;
     }
 
     let response = match read_bounded_ipc_line(read_half, max_line_bytes, conn_guard.read_timeout())
@@ -269,7 +340,7 @@ async fn handle_evidential_connection(
         }
     };
 
-    write_evidential_response(&mut write_half, &response).await
+    write_evidential_response(&mut write_half, &response, write_timeout).await
 }
 
 /// Envia comando IPC ao socket evidencial validando recibos contra chaves `ML-DSA-65` pinadas.
