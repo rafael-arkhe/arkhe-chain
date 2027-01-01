@@ -263,12 +263,15 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(evidenceDialog).toHaveCount(0);
 
-    // Modal 4: agi-model-promotion (bloqueio Freeze Gate + Escape)
+    // Modal 4: agi-model-promotion (O-06 48/48, diff de hashes, bloqueio Freeze Gate + Etapa 2 ConfirmDialog + Escape)
     const promotionBtn = agiSection.getByRole('button', { name: /Promoção no ModelRegistry/i });
     await promotionBtn.click();
     const promotionDialog = page.locator('#agi-model-promotion');
     await expect(promotionDialog).toBeVisible();
-    await promotionDialog.getByRole('button', { name: /Validar Proposta/i }).click();
+    await expect(promotionDialog.getByTestId('agi-promo-guard-summary')).toBeVisible();
+    await expect(promotionDialog.getByTestId('agi-promo-o06-status')).toBeVisible();
+    await expect(promotionDialog.getByTestId('agi-promo-hash-diff')).toBeVisible();
+    await promotionDialog.getByRole('button', { name: /Revisar Diff e Avançar para Etapa 2/i }).click();
     await expect(promotionDialog.getByRole('alert')).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
     await page.keyboard.press('Escape');
