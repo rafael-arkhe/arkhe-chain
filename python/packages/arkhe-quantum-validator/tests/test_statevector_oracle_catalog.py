@@ -120,7 +120,7 @@ def _assert_valid_oracle_envelope(envelope: dict) -> None:
     schema_validator.validate(envelope)
     validate_quantum_execution_envelope(envelope)
 
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["execution_regime"] == ORACLE_EXECUTION_REGIME
     assert envelope["provider"] == ORACLE_PROVIDER
     assert envelope["backend_name"] == ORACLE_BACKEND_NAME

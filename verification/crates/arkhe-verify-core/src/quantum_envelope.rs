@@ -940,7 +940,7 @@ mod tests {
         // `arkhe_rf.quantum_envelope.build_quantum_execution_envelope` e validados
         // contra `schemas/quantum-execution-envelope.schema.json` via `jsonschema`.
         const PYTHON_IDEAL_ENVELOPE_JSON: &str = r#"{
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "execution_regime": "local_aer_ideal",
   "provider": "qiskit_statevector_sampler",
   "backend_name": "statevector_sampler",
@@ -954,8 +954,8 @@ mod tests {
   "authority_eligible": false,
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "363d4ebc29359ccb81d36f9591e1ba0898853a4806b66b69e1f8dc4c3719f6e2",
-    "signature_hex": "363d4ebc29359ccb81d36f9591e1ba0898853a4806b66b69e1f8dc4c3719f6e2",
+    "payload_sha256": "d682910806c5df481cb3e870205dd007610354d1784a8a9cfac296098f4b5a59",
+    "signature_hex": "d682910806c5df481cb3e870205dd007610354d1784a8a9cfac296098f4b5a59",
     "signer_id": "arkhe-rf-statevector-sampler",
     "signed_at": "2026-12-29T00:00:00Z"
   },
@@ -965,10 +965,10 @@ mod tests {
   }
 }"#;
         const EXPECTED_IDEAL_SHA256: &str =
-            "363d4ebc29359ccb81d36f9591e1ba0898853a4806b66b69e1f8dc4c3719f6e2";
+            "d682910806c5df481cb3e870205dd007610354d1784a8a9cfac296098f4b5a59";
 
         const PYTHON_NOISY_ENVELOPE_JSON: &str = r#"{
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "execution_regime": "local_aer_noisy",
   "provider": "qiskit_aer_simulator",
   "backend_name": "aer_simulator",
@@ -982,8 +982,8 @@ mod tests {
   "authority_eligible": false,
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
-    "payload_sha256": "d3cad5dde94f30233fd32d83ae305ef6caf02b85a17225a761fa69578924d12d",
-    "signature_hex": "d3cad5dde94f30233fd32d83ae305ef6caf02b85a17225a761fa69578924d12d",
+    "payload_sha256": "61c6aaf4ade8d85a81ef3a7b7875652395c3f4a43e11bbe0550b982ff8fec91a",
+    "signature_hex": "61c6aaf4ade8d85a81ef3a7b7875652395c3f4a43e11bbe0550b982ff8fec91a",
     "signer_id": "arkhe-rf-aer-simulator",
     "signed_at": "2026-12-29T00:00:00Z"
   },
@@ -993,7 +993,7 @@ mod tests {
   }
 }"#;
         const EXPECTED_NOISY_SHA256: &str =
-            "d3cad5dde94f30233fd32d83ae305ef6caf02b85a17225a761fa69578924d12d";
+            "61c6aaf4ade8d85a81ef3a7b7875652395c3f4a43e11bbe0550b982ff8fec91a";
 
         let ideal = parse_and_validate_quantum_envelope(PYTHON_IDEAL_ENVELOPE_JSON.as_bytes())
             .expect("fixture ideal emitido pelo Python deve ser aceito em Rust");
@@ -1035,7 +1035,23 @@ mod tests {
             .expect_err("adulteração de shots no fixture Python deve invalidar payload_sha256");
         assert!(matches!(
             err,
-            QuantumEnvelopeError::InvalidProvenanceSignature(_)
+            QuantumEnvelopeError::PayloadIntegrityMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn canonical_jcs_float_formatting_matches_rfc8785() {
+        assert_eq!(format_jcs_float(0.0), "0");
+        assert_eq!(format_jcs_float(-0.0), "0");
+        assert_eq!(format_jcs_float(2.0), "2");
+        assert_eq!(format_jcs_float(-42.0), "-42");
+        assert_eq!(format_jcs_float(0.25), "0.25");
+        assert_eq!(format_jcs_float(1e-5), "0.00001");
+        assert_eq!(format_jcs_float(1e-6), "0.000001");
+        assert_eq!(format_jcs_float(1e-7), "1e-7");
+        assert_eq!(format_jcs_float(1.5e-7), "1.5e-7");
+        assert_eq!(format_jcs_float(1e20), "100000000000000000000");
+        assert_eq!(format_jcs_float(1e21), "1e+21");
+        assert_eq!(format_jcs_float(1.9840700575445462), "1.9840700575445462");
     }
 }
