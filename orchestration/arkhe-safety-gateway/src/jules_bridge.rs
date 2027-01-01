@@ -155,16 +155,20 @@ impl JulesBridge {
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Abre o socket Unix endurecido (`0o600`, `SO_PEERCRED`, semáforo de concorrência)
+/// Abre o socket Unix endurecido (`0o600`, `SO_PEERCRED` obrigatório e semáforo pré-spawn)
 /// do gateway federado para `arkhe-jules-daemon`.
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    allowed_peer_uids: Vec<u32>,
+    max_concurrent_connections: usize,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
     let config = HardenedUnixListenerConfig {
+        allowed_peer_uids,
+        max_concurrent_connections,
         read_timeout: io_timeout,
         ..HardenedUnixListenerConfig::default()
     };

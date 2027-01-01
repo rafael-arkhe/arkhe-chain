@@ -196,6 +196,8 @@ fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let signature_bytes = b64url_decode(parts[2])?;
     let header = match parse_json_value_no_duplicate_keys(&header_bytes).map_err(|e| match e {
         StrictJsonParseError::DuplicateKey(_) => "duplicate key in JWS header JSON",
+        StrictJsonParseError::MaxDepthExceeded { .. } => "JWS header JSON exceeds maximum depth",
+        StrictJsonParseError::TrailingData(_) => "trailing data in JWS header JSON",
         StrictJsonParseError::Syntax(_) => "invalid JWS header JSON",
     })? {
         Value::Object(map) => map,
@@ -203,6 +205,8 @@ fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     };
     let payload = match parse_json_value_no_duplicate_keys(&payload_bytes).map_err(|e| match e {
         StrictJsonParseError::DuplicateKey(_) => "duplicate key in JWS payload JSON",
+        StrictJsonParseError::MaxDepthExceeded { .. } => "JWS payload JSON exceeds maximum depth",
+        StrictJsonParseError::TrailingData(_) => "trailing data in JWS payload JSON",
         StrictJsonParseError::Syntax(_) => "invalid JWS payload JSON",
     })? {
         Value::Object(map) => map,
@@ -290,6 +294,10 @@ fn verify_sd_jwt(
         let decoded = b64url_decode(raw_disc)?;
         let arr = match parse_json_value_no_duplicate_keys(&decoded).map_err(|e| match e {
             StrictJsonParseError::DuplicateKey(_) => "duplicate key in SD-JWT disclosure JSON",
+            StrictJsonParseError::MaxDepthExceeded { .. } => {
+                "SD-JWT disclosure JSON exceeds maximum depth"
+            }
+            StrictJsonParseError::TrailingData(_) => "trailing data in SD-JWT disclosure JSON",
             StrictJsonParseError::Syntax(_) => "invalid SD-JWT disclosure JSON",
         })? {
             Value::Array(items) => items,

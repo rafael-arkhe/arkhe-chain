@@ -223,17 +223,20 @@ pub const DEFAULT_ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration:
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Abre o socket Unix autenticado e endurecido (`0o600` + `SO_PEERCRED` + semáforo)
+/// Abre o socket Unix autenticado e endurecido (`0o600` + `SO_PEERCRED` + semáforo pré-spawn)
 /// para clientes Python (`arkhe`).
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
+    allowed_peer_uids: Vec<u32>,
+    max_concurrent_connections: usize,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     read_timeout: std::time::Duration,
     drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let config = HardenedUnixListenerConfig {
-        allowed_peer_uids: endpoint.allowed_uids().to_vec(),
+        allowed_peer_uids,
+        max_concurrent_connections,
         read_timeout,
         ..HardenedUnixListenerConfig::default()
     };

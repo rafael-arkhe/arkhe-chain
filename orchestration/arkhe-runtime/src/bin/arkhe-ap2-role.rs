@@ -16,7 +16,7 @@ use arkhe_runtime::{
     ap2_role_connector::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
-    canonical_submission::CanonicalRuntimeSubmissionConfig,
+    canonical_submission::{CanonicalRuntimeSubmissionConfig, ProtectedActionEnvelopeInputs},
     http_auth::{FencingEpochGuard, HttpAuthConfig, JtiReplayCache},
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
@@ -66,6 +66,18 @@ struct Cli {
     /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
     #[arg(long)]
     submit_protected_action: Option<String>,
+    /// Rótulo epistêmico `τ` não auto-autorizante para `--submit-protected-action` (ou ARKHE_TAU_EPISTEMIC_LABEL).
+    #[arg(long)]
+    tau_epistemic_label: Option<String>,
+    /// Identificador lexical P9 do manifesto do adaptador para `--submit-protected-action` (ou ARKHE_ADAPTER_MANIFEST_ID).
+    #[arg(long)]
+    adapter_manifest_id: Option<String>,
+    /// Caminho para arquivo JSON com `AgiProtocolDispatchEnvelope` (`P9->P8->P7-HLC->P6`) (ou ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+    #[arg(long)]
+    agi_protocol_envelope: Option<PathBuf>,
+    /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
+    #[arg(long)]
+    telemetry_json: Option<PathBuf>,
     /// Chave secreta HMAC-SHA256 para autenticação delegada na borda HTTP (ou ARKHE_AP2_ROLE_DELEGATION_KEY / ARKHE_RUNTIME_DELEGATION_KEY).
     #[arg(long)]
     delegation_key: Option<String>,
@@ -174,11 +186,25 @@ async fn run(cli: Cli) -> Result<(), String> {
             "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório para --submit-protected-action"
                 .to_string()
         })?;
+        let protected_inputs = ProtectedActionEnvelopeInputs::from_cli_or_env(
+            cli.tau_epistemic_label,
+            cli.adapter_manifest_id,
+            cli.agi_protocol_envelope,
+            cli.telemetry_json,
+        )?;
         let client = cfg
             .build_client()
             .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
         let resp = client
-            .submit_protected_action("payment", action_summary, Some("ap2-role"))
+            .submit_protected_action(
+                "payment",
+                action_summary,
+                Some("ap2-role"),
+                protected_inputs.tau_epistemic_label,
+                &protected_inputs.adapter_manifest_id,
+                protected_inputs.agi_protocol_envelope,
+                protected_inputs.telemetry,
+            )
             .await
             .map_err(|e| format!("falha ao submeter ação AP2 ao pipeline canônico: {e}"))?;
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());

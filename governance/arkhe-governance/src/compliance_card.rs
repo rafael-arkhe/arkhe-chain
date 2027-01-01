@@ -49,6 +49,7 @@ impl std::error::Error for ComplianceCardError {}
 
 /// Detentor individual de direito residual sobre um ativo crítico (`model`, `compute` ou `data`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResidualClaimHolder {
     /// Identificador único do detentor de direito residual.
     pub holder_id: String,
@@ -62,6 +63,7 @@ pub struct ResidualClaimHolder {
 
 /// Registro verificável POL-G3 de detentores de direitos residuais sobre `model`, `compute` e `data`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResidualClaimsRegistry {
     /// Detentores de direitos residuais sobre o modelo (`model`), somando `10_000 bps`.
     pub model: Vec<ResidualClaimHolder>,
@@ -116,6 +118,7 @@ impl ResidualClaimsRegistry {
 
 /// Entrada estruturada para geração determinística de `ComplianceModelCard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplianceCardInput {
     /// Identificador atestado do workload (obrigatório).
     pub workload_id: Option<String>,
@@ -141,6 +144,7 @@ pub struct ComplianceCardInput {
 
 /// Estado individual de um controle regulatório vinculado a evidência verificável.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegulatoryControlStatus {
     /// Marco regulatório (ex.: `EU AI Act`, `NIST AI RMF`, `LGPD`, `Decreto 13.135/2026`).
     pub framework: String,
