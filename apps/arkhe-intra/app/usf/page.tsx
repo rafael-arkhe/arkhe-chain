@@ -3161,6 +3161,8 @@ function UsfUnifiedStudioContent() {
             agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
             repositorySnapshot={repoSnapshot.data ?? null}
             isOnline={isOnline}
+            activeFoundryView={activeView}
+            onSelectFoundryView={selectView}
           />
 
           {/* ================================================================
