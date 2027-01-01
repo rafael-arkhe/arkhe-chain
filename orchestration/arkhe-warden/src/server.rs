@@ -2,18 +2,18 @@
 
 use crate::protocol::{
     decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
-    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
-    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenCommand,
-    WardenError, WardenHaltState, WardenOrderKind, WardenOrderValidator, WardenPeerCredentials,
-    WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService, ZombieBoundConfig,
-    ZombieBoundMonitor, CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED,
-    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST,
-    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER,
-    CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED,
-    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, HybridWardenOrderValidator,
+    KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder,
+    TrustedWardenAuthorityKey, ValidatedWardenOrder, WardenCommand, WardenError, WardenHaltState,
+    WardenOrderKind, WardenOrderValidator, WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole,
+    WardenPqcPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
+    CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED, CODE_INVALID_ORDER_PAYLOAD,
+    CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
+    CODE_OK, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE,
+    CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS,
+    DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
@@ -108,13 +108,39 @@ pub fn validate_positive_zombie_bound_config(
     Ok(config)
 }
 
+enum ActiveWardenOrderValidator {
+    Ed25519(Ed25519WardenOrderValidator),
+    Hybrid(HybridWardenOrderValidator),
+}
+
+impl ActiveWardenOrderValidator {
+    fn validate_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+    ) -> Result<ValidatedWardenOrder, WardenError> {
+        match self {
+            Self::Ed25519(v) => v.validate_order(order, now_secs),
+            Self::Hybrid(v) => v.validate_order(order, now_secs),
+        }
+    }
+
+    fn issuer_role(&self, issuer: &str) -> Option<AuthorityRole> {
+        match self {
+            Self::Ed25519(v) => v.issuer_role(issuer),
+            Self::Hybrid(v) => v.issuer_role(issuer),
+        }
+    }
+}
+
 /// Motor isolado do `arkhe-warden` servindo `W1–W4` sobre SQLite WAL append-only,
-/// validação criptográfica Ed25519 (`SignedWardenOrder`), `ZombieBoundMonitor` (`R-I37`)
-/// e `SO_PEERCRED` (`Client` / `Operator` / `ResetAuthority`) como camada de defesa em profundidade.
+/// validação criptográfica Ed25519/ML-DSA-65/Híbrida (`SignedWardenOrder`),
+/// `ZombieBoundMonitor` (`R-I37`) e `SO_PEERCRED` (`Client` / `Operator` / `ResetAuthority`)
+/// como camada de defesa em profundidade.
 pub struct WardenEngine {
     store: Mutex<SqliteWardenStore>,
     peer_policy: WardenPeerPolicy,
-    order_validator: Ed25519WardenOrderValidator,
+    order_validator: ActiveWardenOrderValidator,
     zombie_bound_monitor: ZombieBoundMonitor,
 }
 
@@ -127,7 +153,8 @@ impl WardenEngine {
     /// Abre o motor com modo inicial explícito (`Halted` ou `Open`).
     ///
     /// Por padrão inicia fail-closed sem autoridades de reset confiáveis configuradas e com
-    /// `ZombieBoundConfig::default()`; configure ambos via [`Self::with_trusted_authorities`]
+    /// `ZombieBoundConfig::default()`; configure ambos via [`Self::with_trusted_hybrid_authorities`],
+    /// [`Self::with_hybrid_order_validator`], [`Self::with_trusted_authorities`]
     /// (ou [`Self::with_order_validator`]) e [`Self::with_zombie_bound_monitor`].
     pub fn open_with_mode(
         db_path: &Path,
@@ -138,18 +165,46 @@ impl WardenEngine {
         Ok(Self {
             store: Mutex::new(store),
             peer_policy,
-            order_validator: Ed25519WardenOrderValidator::with_trusted_authorities(
-                BTreeMap::new(),
-                DEFAULT_ORDER_MAX_AGE_SECS,
-                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            order_validator: ActiveWardenOrderValidator::Ed25519(
+                Ed25519WardenOrderValidator::with_trusted_authorities(
+                    BTreeMap::new(),
+                    DEFAULT_ORDER_MAX_AGE_SECS,
+                    DEFAULT_MAX_CLOCK_SKEW_SECS,
+                ),
             ),
             zombie_bound_monitor: ZombieBoundMonitor::new(ZombieBoundConfig::default()),
         })
     }
 
-    /// Configura um validador [`Ed25519WardenOrderValidator`] explícito para ordens assinadas (`R-I40`).
+    /// Configura um validador legado [`Ed25519WardenOrderValidator`] explícito para ordens assinadas (`R-I40`).
     pub fn with_order_validator(mut self, order_validator: Ed25519WardenOrderValidator) -> Self {
-        self.order_validator = order_validator;
+        self.order_validator = ActiveWardenOrderValidator::Ed25519(order_validator);
+        self
+    }
+
+    /// Configura um validador híbrido/PQC [`HybridWardenOrderValidator`] fail-closed para ordens assinadas.
+    pub fn with_hybrid_order_validator(
+        mut self,
+        order_validator: HybridWardenOrderValidator,
+    ) -> Self {
+        self.order_validator = ActiveWardenOrderValidator::Hybrid(order_validator);
+        self
+    }
+
+    /// Configura autoridades híbridas/PQC confiáveis sob a política [`WardenPqcPolicy`] informada.
+    pub fn with_trusted_hybrid_authorities(
+        mut self,
+        trusted_authorities: BTreeMap<String, TrustedWardenAuthorityKey>,
+        pqc_policy: WardenPqcPolicy,
+    ) -> Self {
+        self.order_validator = ActiveWardenOrderValidator::Hybrid(
+            HybridWardenOrderValidator::new(
+                trusted_authorities,
+                DEFAULT_ORDER_MAX_AGE_SECS,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            )
+            .with_pqc_policy(pqc_policy),
+        );
         self
     }
 
@@ -159,10 +214,12 @@ impl WardenEngine {
         mut self,
         trusted_authorities: BTreeMap<String, (VerifyingKey, AuthorityRole)>,
     ) -> Self {
-        self.order_validator = Ed25519WardenOrderValidator::with_trusted_authorities(
-            trusted_authorities,
-            DEFAULT_ORDER_MAX_AGE_SECS,
-            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        self.order_validator = ActiveWardenOrderValidator::Ed25519(
+            Ed25519WardenOrderValidator::with_trusted_authorities(
+                trusted_authorities,
+                DEFAULT_ORDER_MAX_AGE_SECS,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ),
         );
         self
     }

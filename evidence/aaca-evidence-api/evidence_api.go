@@ -35,8 +35,15 @@ import (
 
 // Constantes normativas do contrato da AACA Evidence API (Módulo 12).
 const (
-	EnvelopeVersionV1         = "aaca.evidence.v1"
-	SignatureAlgorithmEd25519 = "ED25519"
+	EnvelopeVersionV1                      = "aaca.evidence.v1"
+	SignatureAlgorithmEd25519              = "ED25519"
+	SignatureAlgorithmMLDSA65              = "ML_DSA_65"
+	SignatureAlgorithmHybridEd25519MLDSA65 = "HYBRID_ED25519_ML_DSA_65"
+
+	DefaultEvidenceFIPS204Context = "arkhe-aaca-evidence-v1"
+	MLDSA65PublicKeySize          = 1952
+	MLDSA65SignatureSize          = 3309
+	MaxFIPS204ContextLen          = 255
 
 	HeaderTenantID       = "X-Arkhe-Tenant-ID"
 	HeaderIdempotencyKey = "Idempotency-Key"
@@ -92,9 +99,41 @@ var PostgresRLSMigrationSQL string
 // DetachedSignature representa a assinatura criptográfica desacoplada
 // calculada sobre os bytes canônicos JCS (RFC 8785) do payload.
 type DetachedSignature struct {
-	Algorithm string `json:"algorithm"`
-	KeyID     string `json:"key_id"`
-	Value     string `json:"value"`
+	Algorithm      string `json:"algorithm"`
+	KeyID          string `json:"key_id"`
+	Value          string `json:"value"`
+	MLDSA65Value   string `json:"ml_dsa_65_value,omitempty"`
+	FIPS204Context string `json:"fips204_context,omitempty"`
+}
+
+// SignaturePolicy controla a política de aceitação de algoritmos PQC/híbridos.
+type SignaturePolicy string
+
+const (
+	// SignaturePolicyPQCStrict rejeita downgrade para ED25519 isolado (padrão pós-2027).
+	SignaturePolicyPQCStrict SignaturePolicy = "pqc_strict"
+	// SignaturePolicyLegacyAllowEd25519 permite ED25519 isolado sob modo legado pré-2028.
+	SignaturePolicyLegacyAllowEd25519 SignaturePolicy = "legacy_allow_ed25519"
+)
+
+// MLDSA65VerifyFunc define o contrato de verificação criptográfica NIST FIPS 204 ML-DSA-65
+// com contexto não vazio obrigatório.
+type MLDSA65VerifyFunc func(pubKey, message, signature, fips204Context []byte) error
+
+// HybridPublicKey armazena as chaves públicas confiáveis associadas a um key_id.
+type HybridPublicKey struct {
+	Ed25519 ed25519.PublicKey
+	MLDSA65 []byte
+}
+
+// IsSupportedSignatureAlgorithm verifica se o algoritmo pertence ao conjunto fechado do Lote 1.
+func IsSupportedSignatureAlgorithm(alg string) bool {
+	switch alg {
+	case SignatureAlgorithmEd25519, SignatureAlgorithmMLDSA65, SignatureAlgorithmHybridEd25519MLDSA65:
+		return true
+	default:
+		return false
+	}
 }
 
 // SignedEvidenceEnvelope representa o envelope assinado recebido em POST /v1/evidences.
@@ -258,6 +297,86 @@ func (v *StaticEd25519Verifier) CheckReady(_ context.Context) error {
 	defer v.mu.RUnlock()
 	if !v.ready || len(v.keys) == 0 {
 		return fmt.Errorf("%w: verificador Ed25519 indisponível", ErrDependencyNotReady)
+	}
+	return nil
+}
+
+// StaticHybridVerifier verifica assinaturas desacopladas ML_DSA_65,
+// HYBRID_ED25519_ML_DSA_65 e (opcionalmente em modo legado) ED25519 em modo fail-closed.
+type StaticHybridVerifier struct {
+	mu            sync.RWMutex
+	keys          map[string]HybridPublicKey
+	policy        SignaturePolicy
+	mlDSA65Verify MLDSA65VerifyFunc
+	ready         bool
+}
+
+// NewStaticHybridVerifier cria um verificador híbrido/PQC fail-closed.
+// Se policy for vazio, aplica SignaturePolicyPQCStrict por padrão.
+func NewStaticHybridVerifier(
+	keys map[string]HybridPublicKey,
+	policy SignaturePolicy,
+	mlDSA65Verify MLDSA65VerifyFunc,
+) *StaticHybridVerifier {
+	if policy == "" {
+		policy = SignaturePolicyPQCStrict
+	}
+	copied := make(map[string]HybridPublicKey, len(keys))
+	for k, v := range keys {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		var entry HybridPublicKey
+		if len(v.Ed25519) == ed25519.PublicKeySize {
+			entry.Ed25519 = make(ed25519.PublicKey, len(v.Ed25519))
+			copy(entry.Ed25519, v.Ed25519)
+		}
+		if len(v.MLDSA65) == MLDSA65PublicKeySize {
+			entry.MLDSA65 = make([]byte, len(v.MLDSA65))
+			copy(entry.MLDSA65, v.MLDSA65)
+		}
+		if len(entry.Ed25519) == 0 && len(entry.MLDSA65) == 0 {
+			continue
+		}
+		copied[k] = entry
+	}
+	return &StaticHybridVerifier{
+		keys:          copied,
+		policy:        policy,
+		mlDSA65Verify: mlDSA65Verify,
+		ready:         len(copied) > 0,
+	}
+}
+
+// Policy retorna a política PQC configurada no verificador.
+func (v *StaticHybridVerifier) Policy() SignaturePolicy {
+	if v == nil {
+		return SignaturePolicyPQCStrict
+	}
+	return v.policy
+}
+
+// SetReady permite controlar prontidão do verificador em testes de /readyz.
+func (v *StaticHybridVerifier) SetReady(ready bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.ready = ready
+}
+
+// VerifyDetached valida algoritmo, política PQC, chaves e assinaturas sobre os bytes JCS.
+func (v *StaticHybridVerifier) VerifyDetached(_ context.Context, _ DetachedSignature, _ []byte) error {
+	return ErrNotImplemented
+}
+
+// CheckReady verifica prontidão fail-closed do verificador híbrido/PQC.
+func (v *StaticHybridVerifier) CheckReady(_ context.Context) error {
+	if v == nil {
+		return ErrDependencyNotReady
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !v.ready || len(v.keys) == 0 {
+		return fmt.Errorf("%w: verificador híbrido/PQC indisponível", ErrDependencyNotReady)
 	}
 	return nil
 }

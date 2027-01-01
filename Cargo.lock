@@ -2706,6 +2706,7 @@ dependencies = [
 name = "arkhe-warden"
 version = "0.1.0"
 dependencies = [
+ "arkhe-pqc-core",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
  "arkhe-telemetry",
