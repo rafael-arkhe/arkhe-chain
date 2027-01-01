@@ -10,7 +10,13 @@ import pytest
 from reality_compiler.ir_contracts import DataOrigin, EpistemicLaunderingError
 from reality_compiler.pdm_epistemic_contract import (
     AREZ_2026_REFERENCE,
+    CRITICAL_MIN_ASSET_COHORT,
+    CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS,
+    CRITICAL_MIN_OBSERVED_FAILURE_CYCLES,
     MIN_LONGITUDINAL_FIELD_DAYS,
+    MIN_OBSERVED_FAILURE_CYCLES,
+    OPERATIONAL_KPI_NAMES,
+    PDM_CONTRACT_VERSION,
     PdmClaimScope,
     PdmDatasetContext,
     PdmEpistemicAssessment,
@@ -24,7 +30,7 @@ from reality_compiler.pdm_epistemic_contract import (
 )
 
 
-def _valid_xai_disclosure() -> PdmXaiDisclosure:
+def _valid_xai_disclosure(*, causal_field_verified: bool = False) -> PdmXaiDisclosure:
     return PdmXaiDisclosure(
         method="SHAP",
         auditable_artifact_uri="sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
@@ -34,6 +40,7 @@ def _valid_xai_disclosure() -> PdmXaiDisclosure:
             "shaft_bearing_temp_c",
             "lube_pressure_bar",
         ),
+        causal_field_verified=causal_field_verified,
     )
 
 
@@ -45,7 +52,10 @@ def _valid_operational_metrics() -> PdmMetricReport:
         f1=0.915,
         rmse=6.4,
         mttr_hours=2.5,
+        mtbf=480.0,
+        oee=0.88,
         operational_efficiency_delta=0.14,
+        false_alarm_rate=0.03,
     )
 
 
@@ -55,6 +65,14 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
     """Teste consumidor obrigatório: C-MAPSS/lab não pode reivindicar deploy marítimo crítico sem campo longitudinal, KPIs e XAI."""
     assert issubclass(PdmEpistemicOverclaimError, EpistemicLaunderingError)
     assert isinstance(enforce_pdm_epistemic_boundary, PdmEpistemicBoundaryProtocol)
+    assert MIN_LONGITUDINAL_FIELD_DAYS == 90
+    assert MIN_OBSERVED_FAILURE_CYCLES == 1
+    assert CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS == 180
+    assert CRITICAL_MIN_OBSERVED_FAILURE_CYCLES == 3
+    assert CRITICAL_MIN_ASSET_COHORT == 2
+    assert OPERATIONAL_KPI_NAMES == frozenset(
+        {"mttr_hours", "mtbf", "oee", "operational_efficiency_delta", "false_alarm_rate"}
+    )
 
     lab_only_metrics = PdmMetricReport(
         accuracy=0.97,
@@ -76,7 +94,7 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
             metrics=lab_only_metrics,
         )
 
-    # 2) Mesmo informando dias longitudinais, KPIs operacionais e XAI, C-MAPSS continua bloqueado para deploy crítico/operacional
+    # 2) Mesmo informando dias longitudinais, ciclos, coorte, KPIs operacionais e XAI, C-MAPSS continua bloqueado
     with pytest.raises(PdmEpistemicOverclaimError):
         enforce_pdm_epistemic_boundary(
             model_or_report_id="cmapss-lstm-rul-v2",
@@ -84,11 +102,13 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
             metrics=_valid_operational_metrics(),
-            longitudinal_field_days=180,
+            longitudinal_field_days=240,
+            observed_failure_cycles=5,
+            asset_cohort_size=4,
             xai_disclosure=_valid_xai_disclosure(),
         )
 
-    # 3) Domínio marítimo crítico sem validação longitudinal suficiente (< 30 dias) é bloqueado
+    # 3) Domínio marítimo crítico sem validação longitudinal suficiente (< 180 dias) é bloqueado
     with pytest.raises(PdmEpistemicOverclaimError, match="validação longitudinal"):
         enforce_pdm_epistemic_boundary(
             model_or_report_id="maritime-propulsion-rul-v1",
@@ -96,7 +116,37 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
             metrics=_valid_operational_metrics(),
-            longitudinal_field_days=MIN_LONGITUDINAL_FIELD_DAYS - 1,
+            longitudinal_field_days=CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS - 1,
+            observed_failure_cycles=CRITICAL_MIN_OBSERVED_FAILURE_CYCLES,
+            asset_cohort_size=CRITICAL_MIN_ASSET_COHORT,
+            xai_disclosure=_valid_xai_disclosure(),
+        )
+
+    # 3b) Domínio marítimo crítico com ciclos de falha < 3 é bloqueado
+    with pytest.raises(PdmEpistemicOverclaimError, match="ciclos de falha"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="maritime-propulsion-rul-low-cycles",
+            dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_MARITIME,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS,
+            observed_failure_cycles=CRITICAL_MIN_OBSERVED_FAILURE_CYCLES - 1,
+            asset_cohort_size=CRITICAL_MIN_ASSET_COHORT,
+            xai_disclosure=_valid_xai_disclosure(),
+        )
+
+    # 3c) Domínio marítimo crítico com coorte < 2 ativos é bloqueado
+    with pytest.raises(PdmEpistemicOverclaimError, match="coorte de ativos"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="maritime-propulsion-rul-low-cohort",
+            dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_MARITIME,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS,
+            observed_failure_cycles=CRITICAL_MIN_OBSERVED_FAILURE_CYCLES,
+            asset_cohort_size=CRITICAL_MIN_ASSET_COHORT - 1,
             xai_disclosure=_valid_xai_disclosure(),
         )
 
@@ -108,7 +158,9 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
             metrics=lab_only_metrics,
-            longitudinal_field_days=90,
+            longitudinal_field_days=180,
+            observed_failure_cycles=3,
+            asset_cohort_size=2,
             xai_disclosure=_valid_xai_disclosure(),
         )
 
@@ -120,24 +172,32 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
             metrics=_valid_operational_metrics(),
-            longitudinal_field_days=90,
+            longitudinal_field_days=180,
+            observed_failure_cycles=3,
+            asset_cohort_size=2,
             xai_disclosure=None,
         )
 
-    # 6) Somente com contexto marítimo longitudinal + KPIs operacionais + XAI auditável a promoção é permitida
+    # 6) Somente com contexto marítimo longitudinal (>=180d, >=3 ciclos, coorte>=2) + KPIs operacionais + XAI auditável a promoção é permitida
     assessment = enforce_pdm_epistemic_boundary(
         model_or_report_id="maritime-propulsion-rul-v4",
         dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_MARITIME,
         task_output=PdmTaskOutput.RUL_ESTIMATION,
         claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
         metrics=_valid_operational_metrics(),
-        longitudinal_field_days=90,
+        longitudinal_field_days=180,
+        observed_failure_cycles=3,
+        asset_cohort_size=2,
         xai_disclosure=_valid_xai_disclosure(),
     )
     assert isinstance(assessment, PdmEpistemicAssessment)
     assert assessment.allowed is True
     assert assessment.data_origin is DataOrigin.SENSOR
     assert assessment.claimed_scope is PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT
+    assert assessment.longitudinal_field_days == 180
+    assert assessment.observed_failure_cycles == 3
+    assert assessment.asset_cohort_size == 2
+    assert assessment.contract_version == PDM_CONTRACT_VERSION
     assert assessment.reference_standard == AREZ_2026_REFERENCE
 
 
@@ -146,6 +206,7 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
     [
         (PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS, DataOrigin.SIMULATION),
         (PdmDatasetContext.MANUFACTURING_LAB, DataOrigin.EXPERIMENT),
+        (PdmDatasetContext.SHORT_TERM_PILOT, DataOrigin.DERIVED),
     ],
 )
 @pytest.mark.parametrize(
@@ -153,6 +214,7 @@ def test_cmapss_lab_benchmark_cannot_claim_critical_maritime_deployment_without_
     [
         PdmClaimScope.OPERATIONAL_FIELD_READY,
         PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
+        PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
     ],
 )
 def test_lab_and_cmapss_allowed_only_in_lab_scope_and_blocked_from_operational_scopes(
@@ -160,7 +222,7 @@ def test_lab_and_cmapss_allowed_only_in_lab_scope_and_blocked_from_operational_s
     expected_origin: DataOrigin,
     blocked_scope: PdmClaimScope,
 ) -> None:
-    """Benchmarks C-MAPSS e bancos laboratoriais só podem reivindicar LAB_BENCHMARK_ONLY."""
+    """Benchmarks C-MAPSS, bancos laboratoriais e pilotos curtos não podem reivindicar escopos operacionais/críticos/causais."""
     lab_metrics = PdmMetricReport(accuracy=0.93, recall=0.90, precision=0.91, f1=0.905)
 
     allowed_result = enforce_pdm_epistemic_boundary(
@@ -181,13 +243,39 @@ def test_lab_and_cmapss_allowed_only_in_lab_scope_and_blocked_from_operational_s
             task_output=PdmTaskOutput.FAILURE_PREDICTION,
             claimed_scope=blocked_scope,
             metrics=_valid_operational_metrics(),
-            longitudinal_field_days=120,
+            longitudinal_field_days=200,
+            observed_failure_cycles=4,
+            asset_cohort_size=3,
             xai_disclosure=_valid_xai_disclosure(),
         )
 
 
-def test_operational_promotion_requires_both_mttr_hours_and_operational_efficiency_delta() -> None:
-    """Promoção operacional exige ambos os KPIs de negócio separados das métricas laboratoriais."""
+def test_operational_promotion_requires_90_days_1_cycle_and_operational_kpis() -> None:
+    """Promoção operacional padrão exige >= 90 dias, >= 1 ciclo de falha e KPIs de negócio separados das métricas laboratoriais."""
+    # < 90 dias -> bloqueado
+    with pytest.raises(PdmEpistemicOverclaimError, match="validação longitudinal"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-89-days",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.FAILURE_PREDICTION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=MIN_LONGITUDINAL_FIELD_DAYS - 1,
+            observed_failure_cycles=1,
+        )
+
+    # 0 ciclos de falha -> bloqueado
+    with pytest.raises(PdmEpistemicOverclaimError, match="ciclos de falha"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-0-cycles",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.FAILURE_PREDICTION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=MIN_LONGITUDINAL_FIELD_DAYS,
+            observed_failure_cycles=0,
+        )
+
     # Apenas mttr_hours sem operational_efficiency_delta -> bloqueado
     with pytest.raises(PdmEpistemicOverclaimError, match="operational_efficiency_delta"):
         enforce_pdm_epistemic_boundary(
@@ -196,7 +284,8 @@ def test_operational_promotion_requires_both_mttr_hours_and_operational_efficien
             task_output=PdmTaskOutput.FAILURE_PREDICTION,
             claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
             metrics=PdmMetricReport(accuracy=0.95, f1=0.94, mttr_hours=1.8),
-            longitudinal_field_days=60,
+            longitudinal_field_days=90,
+            observed_failure_cycles=1,
         )
 
     # Apenas operational_efficiency_delta sem mttr_hours -> bloqueado
@@ -207,10 +296,11 @@ def test_operational_promotion_requires_both_mttr_hours_and_operational_efficien
             task_output=PdmTaskOutput.FAILURE_PREDICTION,
             claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
             metrics=PdmMetricReport(accuracy=0.95, f1=0.94, operational_efficiency_delta=0.12),
-            longitudinal_field_days=60,
+            longitudinal_field_days=90,
+            observed_failure_cycles=1,
         )
 
-    # Ambos presentes em campo longitudinal >= 30 dias -> permitido
+    # Todos os KPIs presentes em campo longitudinal >= 90 dias e >= 1 ciclo -> permitido
     ok = enforce_pdm_epistemic_boundary(
         model_or_report_id="field-valid-op",
         dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
@@ -220,12 +310,66 @@ def test_operational_promotion_requires_both_mttr_hours_and_operational_efficien
             accuracy=0.95,
             f1=0.94,
             mttr_hours=1.8,
+            mtbf=620.0,
+            oee=0.91,
             operational_efficiency_delta=0.12,
+            false_alarm_rate=0.02,
         ),
-        longitudinal_field_days=60,
+        longitudinal_field_days=90,
+        observed_failure_cycles=1,
     )
     assert ok.allowed is True
-    assert ok.metrics.operational_kpis_present == ("mttr_hours", "operational_efficiency_delta")
+    assert ok.metrics.operational_kpis_present == (
+        "mttr_hours",
+        "mtbf",
+        "oee",
+        "operational_efficiency_delta",
+        "false_alarm_rate",
+    )
+
+
+def test_xai_correlational_vs_causal_root_cause_and_critical_infrastructure() -> None:
+    """Separa XAI correlacional post-hoc de causa raiz causal verificada em campo e valida domínio de infraestrutura crítica."""
+    lab_metrics = PdmMetricReport(accuracy=0.92, f1=0.90)
+
+    # XAI correlacional auditável em benchmark -> permitido
+    corr = enforce_pdm_epistemic_boundary(
+        model_or_report_id="xai-corr-lab-ok",
+        dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
+        task_output=PdmTaskOutput.FAULT_DETECTION,
+        claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
+        metrics=lab_metrics,
+        xai_disclosure=_valid_xai_disclosure(causal_field_verified=False),
+    )
+    assert corr.allowed is True
+
+    # XAI post-hoc (causal_field_verified=False) tentando reivindicar causa raiz causal -> bloqueado
+    with pytest.raises(PdmEpistemicOverclaimError, match="causal_field_verified=True"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="xai-posthoc-causal-overclaim",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.FAULT_DETECTION,
+            claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=120,
+            observed_failure_cycles=2,
+            xai_disclosure=_valid_xai_disclosure(causal_field_verified=False),
+        )
+
+    # Infraestrutura crítica com >= 180d, >= 3 ciclos, coorte >= 2 e XAI causal verificado em campo -> permitido
+    causal_ok = enforce_pdm_epistemic_boundary(
+        model_or_report_id="infra-causal-ok",
+        dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_INFRASTRUCTURE,
+        task_output=PdmTaskOutput.FAULT_DETECTION,
+        claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+        metrics=_valid_operational_metrics(),
+        longitudinal_field_days=180,
+        observed_failure_cycles=3,
+        asset_cohort_size=2,
+        xai_disclosure=_valid_xai_disclosure(causal_field_verified=True),
+    )
+    assert causal_ok.allowed is True
+    assert causal_ok.dataset_context is PdmDatasetContext.CRITICAL_DOMAIN_INFRASTRUCTURE
 
 
 @pytest.mark.parametrize(
@@ -272,13 +416,15 @@ def test_critical_domain_rejects_unauditable_xai_disclosure(bad_xai: PdmXaiDiscl
             task_output=PdmTaskOutput.FAULT_DETECTION,
             claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
             metrics=_valid_operational_metrics(),
-            longitudinal_field_days=45,
+            longitudinal_field_days=180,
+            observed_failure_cycles=3,
+            asset_cohort_size=2,
             xai_disclosure=bad_xai,
         )
 
 
 def test_data_origin_anti_laundering_blocks_synthetic_and_simulated_origins() -> None:
-    """Rejeita lavagem epistêmica de DataOrigin (C-MAPSS como SENSOR ou sintético em campo)."""
+    """Rejeita lavagem epistêmica de DataOrigin (C-MAPSS/piloto curto como SENSOR ou sintético em campo)."""
     with pytest.raises(PdmEpistemicOverclaimError):
         enforce_pdm_epistemic_boundary(
             model_or_report_id="cmapss-disguised-as-sensor",
@@ -286,6 +432,16 @@ def test_data_origin_anti_laundering_blocks_synthetic_and_simulated_origins() ->
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
             metrics=PdmMetricReport(rmse=10.5),
+            data_origin=DataOrigin.SENSOR,
+        )
+
+    with pytest.raises(PdmEpistemicOverclaimError):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pilot-disguised-as-sensor",
+            dataset_context=PdmDatasetContext.SHORT_TERM_PILOT,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(rmse=8.5),
             data_origin=DataOrigin.SENSOR,
         )
 
@@ -304,7 +460,8 @@ def test_data_origin_anti_laundering_blocks_synthetic_and_simulated_origins() ->
                 claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
                 metrics=_valid_operational_metrics(),
                 data_origin=forbidden_origin,
-                longitudinal_field_days=60,
+                longitudinal_field_days=120,
+                observed_failure_cycles=2,
             )
 
 
@@ -348,12 +505,49 @@ def test_fail_closed_schema_validation_immutability_and_zero_prod_asserts() -> N
 
     with pytest.raises(PdmSchemaValidationError):
         enforce_pdm_epistemic_boundary(
+            model_or_report_id="out-of-range-oee",
+            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
+            task_output=PdmTaskOutput.FAULT_DETECTION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(oee=1.2),
+        )
+
+    with pytest.raises(PdmSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="out-of-range-false-alarm",
+            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
+            task_output=PdmTaskOutput.FAULT_DETECTION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(false_alarm_rate=-0.01),
+        )
+
+    with pytest.raises(PdmSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="negative-mtbf",
+            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
+            task_output=PdmTaskOutput.FAULT_DETECTION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(mtbf=-10.0),
+        )
+
+    with pytest.raises(PdmSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
             model_or_report_id="negative-days",
             dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
             task_output=PdmTaskOutput.RUL_ESTIMATION,
             claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
             metrics=PdmMetricReport(rmse=3.1),
             longitudinal_field_days=-5,
+        )
+
+    with pytest.raises(PdmSchemaValidationError):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="zero-cohort",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(rmse=3.1),
+            asset_cohort_size=0,
         )
 
     # Imutabilidade (dataclass(frozen=True))

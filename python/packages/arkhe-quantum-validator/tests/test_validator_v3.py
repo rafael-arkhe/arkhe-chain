@@ -366,7 +366,7 @@ def test_validator_emits_schema_valid_ideal_envelope() -> None:
         schema_validator.validate(envelope)
         validate_quantum_execution_envelope(envelope)
 
-        assert envelope["schema_version"] == "1.0.0"
+        assert envelope["schema_version"] == "1.1.0"
         assert envelope["execution_regime"] == "local_aer_ideal"
         assert envelope["provider"] == "qiskit_aer_simulator"
         assert envelope["backend_name"] == "aer_simulator"

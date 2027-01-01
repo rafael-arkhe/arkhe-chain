@@ -9,6 +9,7 @@ arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"], optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
+arkhe-strict-json = { workspace = true, optional = true }
 arkhe-tee = { workspace = true, optional = true, features = ["tdx"] }
 arkhe-verify-primitives = { workspace = true, features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
@@ -24,7 +25,7 @@ p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha
 postcard = { workspace = true, optional = true }
 rsa = { version = "0.9.8", default-features = false, features = ["sha2"], optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 sha2 = { workspace = true, optional = true }
 sha3 = { version = "=0.10.8", optional = true }
 spki = { version = "0.7.3", optional = true }
@@ -53,6 +54,7 @@ default = ["full", "tee-tdx"]
 dev-simulated-zk = []
 belief-state = ["dep:arkhe-core"]
 f02-verifier = [
+    "dep:arkhe-strict-json",
     "dep:hex",
     "dep:serde",
     "dep:serde_json",
@@ -61,6 +63,7 @@ f02-verifier = [
 ]
 wasm-verifier = [
     "dep:arkhe-mmr",
+    "dep:arkhe-strict-json",
     "dep:blake3",
     "dep:ed25519-dalek",
     "dep:hex",
@@ -68,7 +71,6 @@ wasm-verifier = [
     "dep:serde_json",
     "dep:sha2",
     "dep:thiserror",
-    "dep:unicode-normalization",
 ]
 c2pa-standard = [
     "dep:const-oid",
@@ -83,6 +85,7 @@ kernel-verifier = [
     "dep:arkhe-core",
     "dep:arkhe-mmr",
     "dep:arkhe-spdx-eval",
+    "dep:arkhe-strict-json",
     "dep:blake3",
     "dep:ed25519-dalek",
     "dep:hex",
@@ -93,7 +96,6 @@ kernel-verifier = [
     "dep:sha2",
     "dep:subtle",
     "dep:thiserror",
-    "dep:unicode-normalization",
 ]
 full = [
     "f02-verifier",

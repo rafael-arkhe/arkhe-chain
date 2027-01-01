@@ -12,13 +12,14 @@ use crate::protocol::{
     CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID,
     CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED,
     CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
-    read_strict_json_line_with_timeout, HardenedConnectionGuard, HardenedUnixConnection,
-    HardenedUnixListener, HardenedUnixListenerConfig, TransportError, UdsServerLimits,
-    DEFAULT_HARDENED_SOCKET_MODE, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS, DEFAULT_UDS_WRITE_TIMEOUT,
+    read_strict_json_line_with_timeout, write_strict_line_with_timeout, HardenedConnectionGuard,
+    HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig, TransportError,
+    UdsServerLimits, DEFAULT_HARDENED_SOCKET_MODE, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -770,6 +771,18 @@ pub fn map_transport_error(err: TransportError) -> WardenError {
     }
 }
 
+/// Escreve uma [`WardenResponse`] serializada em NDJSON com timeout explícito fail-closed (`R-I25`, `R-I26`).
+pub async fn write_warden_response_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &WardenResponse,
+    timeout: Duration,
+) -> Result<(), WardenError> {
+    let encoded = encode_warden_line(response)?;
+    write_strict_line_with_timeout(writer, &encoded, timeout)
+        .await
+        .map_err(map_transport_error)
+}
+
 /// Processa uma única requisição/resposta IPC sobre pares `(reader, writer)` sob um
 /// [`HardenedConnectionGuard`] já autenticado pelo kernel (`SO_PEERCRED`) e vinculado ao semáforo.
 pub async fn handle_connection_io<R, W>(
@@ -850,7 +863,9 @@ pub async fn serve_unix_socket_with_limits(
         allowed_peer_uids: engine.peer_policy.all_allowed_uids(),
         max_concurrent_connections: limits.max_concurrent_clients,
         read_timeout: limits.idle_read_timeout,
-        write_timeout: limits.idle_read_timeout.min(DEFAULT_UDS_WRITE_TIMEOUT),
+        write_timeout: limits
+            .idle_read_timeout
+            .min(DEFAULT_WARDEN_IPC_WRITE_TIMEOUT),
     };
     let listener =
         HardenedUnixListener::bind(socket_path, listener_config).map_err(map_transport_error)?;

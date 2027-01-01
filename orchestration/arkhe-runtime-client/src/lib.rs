@@ -14,11 +14,11 @@ pub mod agi_protocol;
 pub mod http_egress;
 
 pub use agi_protocol::{
-    build_scoped_dispatch_envelope, compute_aos_intent_k_idem, AgiProtocolDispatchEnvelope,
-    AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier, AosCausalityRecord,
-    AosIdentityBindingRecord, AosIntentRecord, AosRiskTier, AuthTokenReference, CausalFrontierRef,
-    CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard, HybridLogicalClock,
-    IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
+    build_scoped_dispatch_envelope, compute_aos_intent_k_idem, verify_actor_binding,
+    AgiProtocolDispatchEnvelope, AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier,
+    AosCausalityRecord, AosIdentityBindingRecord, AosIntentRecord, AosRiskTier, AuthTokenReference,
+    CausalFrontierRef, CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard,
+    HybridLogicalClock, IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
     IdentityLifecycleState, ImmutableCoreContractRefs, OutboxStatus, ProtocolIdentityClaim,
     ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation, TransactionalOutboxRecord,
     VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID, AOS_CAUSALITY_SCHEMA_VERSION,

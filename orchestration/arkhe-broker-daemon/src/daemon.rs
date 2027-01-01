@@ -486,6 +486,24 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 });
             }
             Ok(Some(envelope)) => {
+                if let Err(err) =
+                    arkhe_runtime_client::verify_actor_binding(&envelope, &job.requested_by)
+                {
+                    let msg = err.to_string();
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "agi_protocol_actor_mismatch",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                        operation_id: op_hex,
+                        code: err.code(),
+                        reason: msg,
+                    });
+                }
                 let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
                 if let Err(err) = self
                     .agi_verifier

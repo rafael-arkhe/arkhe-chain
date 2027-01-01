@@ -33,6 +33,7 @@ jobs:
             packaging/core/crates/arkhe-provenance-mcp/Cargo.toml
             verification/crates/arkhe-verify-wasm/Cargo.toml
             kernel/arkhe-core/Cargo.toml
+            kernel/arkhe-strict-json/Cargo.toml
           extra-paths: |
             tests/vectors/akg_unified_v1.json
             tests/vectors/akg_federated_conformance_v1.json
@@ -59,6 +60,11 @@ jobs:
           toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify arkhe-strict-json F0.1 golden vectors
+        run: |
+          cargo test --locked -p arkhe-strict-json --test f01_golden_vectors
+          cargo test --locked -p arkhe-verify-core --lib strict_json_tests
 
       - name: Verify arkhe-verify-core (ML-DSA-65 default + legacy gating)
         run: |

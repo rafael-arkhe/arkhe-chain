@@ -8,6 +8,7 @@
 //!   enquanto preserva integralmente a tabela `revoked_grants`.
 
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+use arkhe_safety_transport::DEFAULT_UDS_WRITE_TIMEOUT;
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,13 @@ pub const MAX_WARDEN_IPC_LINE_BYTES: usize = 16_384;
 
 /// Timeout padrão para leitura e escrita IPC no socket Unix do Warden.
 pub const DEFAULT_WARDEN_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão fail-closed para escrita (incluindo `flush`) de respostas IPC no socket Unix do Warden.
+pub const DEFAULT_WARDEN_IPC_WRITE_TIMEOUT: Duration = DEFAULT_UDS_WRITE_TIMEOUT;
+
+/// Teto máximo padrão de entradas ativas em memória no cache anti-replay `seen_order_ids`
+/// de [`Ed25519WardenOrderValidator`] (`R-I25`, `R-I26`).
+pub const MAX_IN_MEMORY_SEEN_ORDER_IDS: usize = DEFAULT_MAX_SEEN_ORDER_IDS;
 
 pub const CODE_OK: &str = "OK";
 pub const CODE_GRANT_REVOKED: &str = "GRANT_REVOKED";
@@ -432,20 +440,24 @@ impl Ed25519WardenOrderValidator {
         )
     }
 
-    /// Configura explicitamente o teto máximo de entradas ativas no cache anti-replay `seen_order_ids`.
+    /// Configura explicitamente o teto máximo fail-closed de entradas ativas no cache anti-replay `seen_order_ids`.
     pub fn with_max_seen_order_ids(mut self, max_seen_order_ids: usize) -> Self {
         self.max_seen_order_ids = max_seen_order_ids;
         self
     }
 
-    /// Retorna o teto máximo configurado para `seen_order_ids`.
-    pub fn max_seen_order_ids(&self) -> usize {
+    /// Retorna o teto máximo configurado de entradas ativas em memória em `seen_order_ids`.
+    pub const fn max_seen_order_ids(&self) -> usize {
         self.max_seen_order_ids
     }
 
-    /// Retorna o número atual de entradas retidas em `seen_order_ids` (0 em caso de lock envenenado).
-    pub fn seen_order_ids_len(&self) -> usize {
-        self.seen_order_ids.lock().map(|g| g.len()).unwrap_or(0)
+    /// Retorna a quantidade atual de entradas mantidas em memória em `seen_order_ids`.
+    pub fn seen_order_ids_len(&self) -> Result<usize, WardenError> {
+        let seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        Ok(seen.len())
     }
 
     /// Retorna o papel de autoridade vinculado criptograficamente a `issuer`, se configurado.
@@ -503,7 +515,8 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
             });
         }
 
-        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto fail-closed em RAM.
+        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed em RAM
+        //    (fail-closed em envenenamento de lock).
         let expires_at = payload.issued_at.saturating_add(effective_max_age);
         let mut seen = self
             .seen_order_ids
@@ -516,10 +529,10 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
             });
         }
         if self.max_seen_order_ids == 0 || seen.len() >= self.max_seen_order_ids {
-            return Err(WardenError::Protocol(format!(
-                "FAIL_CLOSED: teto de anti-replay seen_order_ids ({}) atingido sem entradas expiradas para expurgo",
-                self.max_seen_order_ids
-            )));
+            return Err(WardenError::SeenOrderCapacityExceeded {
+                active_entries: seen.len(),
+                max_entries: self.max_seen_order_ids,
+            });
         }
         seen.insert(payload.order_id.clone(), expires_at);
 
@@ -588,6 +601,11 @@ pub enum WardenError {
     FutureOrderTimestamp { issued_at: u64, now: u64 },
     #[error("FAIL_CLOSED: replay de order_id detectado em W1 ('{order_id}')")]
     ReplayedOrder { order_id: String },
+    #[error("FAIL_CLOSED: capacidade máxima do cache anti-replay em memória atingida em W1 (active_entries={active_entries}, max_entries={max_entries})")]
+    SeenOrderCapacityExceeded {
+        active_entries: usize,
+        max_entries: usize,
+    },
     #[error("FAIL_CLOSED: emissor da ordem Warden não autorizado ('{issuer}')")]
     UnauthorizedIssuer { issuer: String },
     #[error("FAIL_CLOSED: payload da ordem Warden inválido ({reason})")]

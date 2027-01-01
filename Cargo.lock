@@ -2462,6 +2462,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-strict-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "arkhe-superapp-pilot"
 version = "0.1.0"
 dependencies = [
@@ -2629,6 +2639,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-pqc-core",
  "arkhe-spdx-eval",
+ "arkhe-strict-json",
  "arkhe-tee",
  "arkhe-verify-primitives",
  "blake3",

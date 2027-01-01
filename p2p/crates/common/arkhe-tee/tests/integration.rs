@@ -1521,15 +1521,40 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
     verify_model_attestation_quote(&aaca_meta, &aaca_valid, &policy)
         .expect("quote TDX com aaca_binding FORMALLY_VERIFIED válido deve passar");
 
-    let mut aaca_missing_proof = valid_att;
+    let mut aaca_missing_proof = valid_att.clone();
     aaca_missing_proof.aaca_binding = Some(AacaModelBinding {
         epistemic_state: AacaEpistemicState::FormallyVerified,
         formal_proof: None,
     });
-    let mut aaca_missing_meta = meta;
+    let mut aaca_missing_meta = meta.clone();
     aaca_missing_meta.report_data = derive_model_attestation_report_data(&aaca_missing_proof);
     assert!(matches!(
         verify_model_attestation_quote(&aaca_missing_meta, &aaca_missing_proof, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    // 5. Hexadecimal não canônico (maiúsculas ou espaços) em trusted_adapter_signers da política
+    //    deve falhar fechado mesmo com quote e ModelAttestation válidos.
+    let canonical_vk = valid_att.active_adapters[0].signer_pubkey.to_hex();
+    let canonical_policy = ModelAttestationPolicy::with_expected_model_digest(expected_digest)
+        .expect("política")
+        .with_trusted_adapter_signers(vec![canonical_vk.clone()]);
+    verify_model_attestation_quote(&meta, &valid_att, &canonical_policy)
+        .expect("política com trusted_adapter_signers em hex canônico minúsculo deve passar");
+
+    let upper_policy = ModelAttestationPolicy::with_expected_model_digest(expected_digest)
+        .expect("política")
+        .with_trusted_adapter_signers(vec![canonical_vk.to_ascii_uppercase()]);
+    assert!(matches!(
+        verify_model_attestation_quote(&meta, &valid_att, &upper_policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    let spaced_policy = ModelAttestationPolicy::with_expected_model_digest(expected_digest)
+        .expect("política")
+        .with_trusted_adapter_signers(vec![format!(" {canonical_vk} ")]);
+    assert!(matches!(
+        verify_model_attestation_quote(&meta, &valid_att, &spaced_policy),
         Err(TeeError::VerificationFailed { .. })
     ));
 }
