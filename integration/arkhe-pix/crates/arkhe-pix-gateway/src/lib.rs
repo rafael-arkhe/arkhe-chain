@@ -175,12 +175,22 @@ impl PixGatewayServer {
         Ok(())
     }
 
+    /// Aceita e processa conexões no socket Unix `listener`, restringindo peers via `SO_PEERCRED`
+    /// à lista `allowed_peer_uids` (quando `None`, restringe ao UID/GID efetivo do processo).
     #[cfg(unix)]
     pub fn serve_unix(
         &self,
         listener: UnixListener,
         max_requests: Option<usize>,
+        allowed_peer_uids: Option<&[u32]>,
     ) -> Result<(), GatewayServerError> {
+        if let Some(uids) = allowed_peer_uids {
+            if uids.is_empty() {
+                return Err(GatewayServerError::InvalidConfig(
+                    "allowed_peer_uids must not be empty",
+                ));
+            }
+        }
         let mut served = 0usize;
         for incoming in listener.incoming() {
             let mut stream = incoming?;

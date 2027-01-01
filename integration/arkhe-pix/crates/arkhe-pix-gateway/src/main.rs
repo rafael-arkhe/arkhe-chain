@@ -218,6 +218,11 @@ struct Args {
     #[arg(long)]
     listen_unix: Option<PathBuf>,
 
+    /// UIDs de peers autorizados via SO_PEERCRED para `--listen-unix` (repetível; padrão = UID/GID efetivo).
+    #[cfg(unix)]
+    #[arg(long)]
+    allowed_peer_uid: Vec<u32>,
+
     /// HTTP timeout in seconds for PSP and revocation calls.
     #[arg(long, default_value_t = 10)]
     timeout_secs: u64,
@@ -769,7 +774,9 @@ fn main() -> Result<()> {
                 .map(hex::encode)
                 .unwrap_or_else(|| "disabled".to_owned()),
         );
-        server.serve_unix(listener, None)?;
+        let allowed_peer_uids =
+            (!args.allowed_peer_uid.is_empty()).then_some(args.allowed_peer_uid.as_slice());
+        server.serve_unix(listener, None, allowed_peer_uids)?;
         return Ok(());
     }
 
