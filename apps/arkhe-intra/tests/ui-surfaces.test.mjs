@@ -7448,6 +7448,62 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     agiStudioSrc.includes('role="alert"'),
     'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
   );
+
+  // 8. AuditProofBundleV1: O-06 (48/48), 12 sinais AGITB, Xu-TGR, O-05 e PQC/C2PA/Rekor
+  for (const auditToken of [
+    'O-06 (48/48) · 12 Sinais AGITB · Xu-TGR · O-05',
+    'USF_AGI_AUDIT_EPISTEMIC_BANNER',
+    'tabular-nums',
+    'agi-evidence-ed25519-status',
+    'agi-evidence-mldsa65-status',
+    'agi-evidence-c2pa-manifest',
+    'agi-evidence-rekor-index',
+    'agi-evidence-pqc-rejection',
+    'evaluateEvidenceSignaturesFailClosed',
+  ]) {
+    assert.ok(
+      agiStudioSrc.includes(auditToken),
+      `components/usf-agi-studio.tsx deve conter "${auditToken}"`,
+    );
+  }
+
+  const validAuditBundle = {
+    o06_checklist: { passed: 48, total: 48, verdict: 'PASS', failing_ids: [] },
+    o05_reproduction: {
+      independent_runs: 2,
+      verified: true,
+      artifact_digest: makeTestSha256Digest('usf-agi:o05:artifact'),
+    },
+    agitb_signals: Array.from({ length: 12 }, (_, idx) => ({
+      signal_id: `S${String(idx + 1).padStart(2, '0')}`,
+      name: `Sinal AGITB ${idx + 1}`,
+      status: 'PASS',
+      score: 0.93,
+      tau: 'VERIFIED',
+    })),
+    xu_tgr: { normative_generality_score: 0.91, tau: 'VERIFIED' },
+    evidence_signatures: {
+      jcs_sha256: makeTestSha256Digest('usf-agi:audit-bundle:jcs'),
+      ed25519_status: 'VERIFIED',
+      ml_dsa_65_status: 'VERIFIED',
+      c2pa_manifest_id: 'urn:c2pa:arkhe:manifest-intra-001',
+      rekor_log_index: 1024,
+    },
+  };
+  assert.equal(agi.validateAuditProofBundleV1(validAuditBundle), null);
+  assert.match(
+    agi.validateAuditProofBundleV1({
+      ...validAuditBundle,
+      o06_checklist: { passed: 47, total: 48, verdict: 'PASS', failing_ids: ['O-05'] },
+    }) ?? '',
+    /trava O-06/,
+  );
+  const missingPqc = agi.evaluateEvidenceSignaturesFailClosed({
+    ...validAuditBundle.evidence_signatures,
+    ml_dsa_65_status: 'MISSING',
+  });
+  assert.equal(missingPqc.accepted, false);
+  assert.equal(missingPqc.status, 'REJECTED_MISSING_PQC');
   const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
   assert.ok(
     copyButtonBlocks.length >= 2,
