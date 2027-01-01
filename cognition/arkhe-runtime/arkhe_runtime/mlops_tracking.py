@@ -701,7 +701,12 @@ class PrestoClaimAndStatVerdict(Protocol):
 
 @runtime_checkable
 class MetricComparabilityVerdict(Protocol):
-    """Protocolo fino stdlib-only de veredito da auditoria de comparabilidade (Eixo 4)."""
+    """Protocolo fino stdlib-only de veredito da auditoria unificada de comparabilidade (Eixo 4).
+
+    Consome o ``MetricComparabilityReceipt`` emitido pelo contrato SSOT
+    ``reality_compiler.metric_comparability_contract`` cobrindo os 6 controles da literatura
+    (``7718``, ``7733/7734``, ``7729``, ``7444``, ``app16042024``, ``s25123762``).
+    """
 
     @property
     def passed(self) -> bool:
