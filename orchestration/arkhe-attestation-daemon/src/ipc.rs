@@ -5,7 +5,7 @@
 //! pacotes assinados [`SignedConstitutionalAttestation`] são retornados.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
@@ -15,18 +15,25 @@ use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_mmr::Mmr;
+pub use arkhe_safety_transport::UdsServerLimits;
+use arkhe_safety_transport::{
+    HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig, TransportError,
+    DEFAULT_HARDENED_SOCKET_MODE,
+};
 use arkhe_tee::WindowClosingAlert;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::UnixStream,
     sync::Semaphore,
     task::JoinSet,
 };
 
-use crate::evidential::{EvidentialIoEnvelope, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS};
+use crate::evidential::{
+    EvidentialIoEnvelope, PeerAuthPolicy, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS,
+};
 use crate::ledger::LedgerError;
 use crate::verifier::{AttestationRequest, IsolatedAttestationService, VerifierError};
 
@@ -35,6 +42,95 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 
 /// Timeout padrão de leitura de uma linha IPC antes de encerrar a conexão em modo fail-closed.
 pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão de escrita (incluindo `shutdown`) no transporte IPC Unix antes de falhar fechado.
+pub const DEFAULT_IPC_WRITE_TIMEOUT: Duration = arkhe_safety_transport::DEFAULT_UDS_WRITE_TIMEOUT;
+
+/// Limite padrão de conexões IPC simultâneas aceitas antes de rejeitar novas conexões
+/// em modo fail-closed (semáforo pré-spawn via [`HardenedUnixListener`]).
+pub const DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS: usize =
+    arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS;
+
+/// Política padrão fail-closed de `SO_PEERCRED` para o socket IPC constitucional:
+/// autoriza exclusivamente o UID efetivo do processo atual em plataformas Unix.
+#[must_use]
+pub fn default_ipc_peer_policy() -> PeerAuthPolicy {
+    #[cfg(unix)]
+    let allowed_uids = vec![arkhe_safety_transport::current_effective_uid()];
+    #[cfg(not(unix))]
+    let allowed_uids = Vec::new();
+    PeerAuthPolicy::new(allowed_uids, None)
+}
+
+/// Limites operacionais padrão fail-closed para o servidor IPC Unix constitucional.
+#[must_use]
+pub const fn default_ipc_server_limits() -> UdsServerLimits {
+    UdsServerLimits {
+        max_concurrent_clients: DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS,
+        idle_read_timeout: DEFAULT_IPC_READ_TIMEOUT,
+        max_line_bytes: MAX_IPC_LINE_BYTES,
+    }
+}
+
+/// Escreve integralmente `payload` e encerra a metade de escrita (`shutdown`) dentro de
+/// `write_timeout` em modo fail-closed.
+pub async fn write_bounded_ipc_line<W>(
+    writer: &mut W,
+    payload: &[u8],
+    write_timeout: Duration,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if write_timeout.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FAIL_CLOSED: timeout de escrita IPC deve ser maior que zero",
+        ));
+    }
+    match tokio::time::timeout(write_timeout, async {
+        writer.write_all(payload).await?;
+        writer.shutdown().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "FAIL_CLOSED: timeout de escrita IPC após {} ms",
+                write_timeout.as_millis()
+            ),
+        )),
+    }
+}
+
+/// Escreve `bytes` e executa `shutdown()` no stream IPC respeitando `write_timeout`
+/// em modo fail-closed contra peers slow-reader.
+pub async fn write_ipc_payload_with_timeout<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    write_timeout: Duration,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_bounded_ipc_line(writer, bytes, write_timeout).await
+}
+
+pub(crate) fn transport_error_to_io(err: TransportError) -> std::io::Error {
+    match err {
+        TransportError::InvalidLimits(_)
+        | TransportError::EmptyUidPolicy
+        | TransportError::SocketPermissions { .. } => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+        }
+        TransportError::ReadTimeout { .. } | TransportError::WriteTimeout { .. } => {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, err.to_string())
+        }
+        other => std::io::Error::other(other.to_string()),
+    }
+}
 
 /// Erro tipado para leitura limitada de linhas Unix IPC com timeout estrito.
 #[derive(Debug, Error)]
@@ -508,6 +604,7 @@ impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
 pub enum AttestationIpcErrorCode {
     PayloadTooLarge,
     ReadTimeout,
+    UnauthorizedPeer,
     InvalidCommand,
     PolicyVersionMismatch,
     ServiceUnavailable,
@@ -772,51 +869,6 @@ impl AttestationIpcResponse {
     }
 }
 
-/// Guarda RAII que remove o socket Unix do daemon ao sair apenas se o caminho ainda
-/// apontar para o mesmo inode criado por esta instância.
-struct SocketCleanupGuard {
-    path: PathBuf,
-    owned_inode: Option<(u64, u64)>,
-}
-
-impl SocketCleanupGuard {
-    fn capture(path: PathBuf) -> Self {
-        #[cfg(unix)]
-        let owned_inode = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&path)
-                .ok()
-                .map(|meta| (meta.dev(), meta.ino()))
-        };
-        #[cfg(not(unix))]
-        let owned_inode = None;
-        Self { path, owned_inode }
-    }
-}
-
-impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let Some((dev, ino)) = self.owned_inode else {
-                return;
-            };
-            if let Ok(meta) = std::fs::metadata(&self.path) {
-                if meta.dev() == dev && meta.ino() == ino {
-                    if let Err(err) = std::fs::remove_file(&self.path) {
-                        tracing::warn!(
-                            socket = %self.path.display(),
-                            error = %err,
-                            "falha ao remover socket Unix durante encerramento"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Constrói o registro `arkhe-health` avaliando o razão SQLite via `AsyncHealthCheck`
 /// isolado em `spawn_blocking` com `Semaphore` e timeout explícito, além do estado de drenagem.
 pub fn build_health_registry(
@@ -888,35 +940,107 @@ pub fn build_health_registry_with_envelope(
 }
 
 /// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com barreira de
-/// persistência durável [`AttestationPersistence`] e provedor de política vigente
-/// [`ActivePolicyVersionProvider`] injetáveis, encerramento gracioso controlado por
-/// `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL e remoção automática do
-/// socket ao sair.
-pub async fn serve_unix_socket_with_persistence_policy_and_shutdown<F>(
+/// persistência durável [`AttestationPersistence`], provedor de política vigente
+/// [`ActivePolicyVersionProvider`], política explícita [`PeerAuthPolicy`], limite de
+/// conexões simultâneas pré-spawn (`Arc<Semaphore>`) e timeout explícito de escrita.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_unix_socket_with_hardening_and_shutdown<F>(
     socket_path: &Path,
     service: Arc<IsolatedAttestationService>,
     persistence: Arc<dyn AttestationPersistence>,
     policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    peer_policy: PeerAuthPolicy,
+    max_concurrent_connections: usize,
+    write_timeout: Duration,
     shutdown: F,
     drain_timeout: Duration,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()>,
 {
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = UnixListener::bind(socket_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    let _socket_guard = SocketCleanupGuard::capture(socket_path.to_path_buf());
+    let limits = UdsServerLimits {
+        max_concurrent_clients: max_concurrent_connections,
+        ..default_ipc_server_limits()
+    };
+    serve_unix_socket_hardened_inner(
+        socket_path,
+        service,
+        persistence,
+        policy_provider,
+        peer_policy,
+        limits,
+        write_timeout,
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
 
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com barreira de
+/// persistência durável [`AttestationPersistence`] e provedor de política vigente
+/// [`ActivePolicyVersionProvider`] injetáveis, encerramento gracioso controlado por
+/// `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL e remoção automática do
+/// socket ao sair.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_unix_socket_with_persistence_policy_and_shutdown<F>(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+    persistence: Arc<dyn AttestationPersistence>,
+    policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    peer_policy: PeerAuthPolicy,
+    limits: UdsServerLimits,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    serve_unix_socket_hardened_inner(
+        socket_path,
+        service,
+        persistence,
+        policy_provider,
+        peer_policy,
+        limits,
+        DEFAULT_IPC_WRITE_TIMEOUT,
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_unix_socket_hardened_inner<F>(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+    persistence: Arc<dyn AttestationPersistence>,
+    policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    peer_policy: PeerAuthPolicy,
+    limits: UdsServerLimits,
+    write_timeout: Duration,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    if write_timeout.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FAIL_CLOSED: write_timeout deve ser maior que zero",
+        ));
+    }
+    limits.validate().map_err(transport_error_to_io)?;
+    let listener_config = HardenedUnixListenerConfig {
+        socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+        allowed_peer_uids: peer_policy.allowed_uids.clone(),
+        max_concurrent_connections: limits.max_concurrent_clients,
+        read_timeout: limits.idle_read_timeout,
+    };
+    let listener =
+        HardenedUnixListener::bind(socket_path, listener_config).map_err(transport_error_to_io)?;
+
+    let peer_policy = Arc::new(peer_policy);
     let draining = Arc::new(AtomicBool::new(false));
     let health_registry = build_health_registry(Arc::clone(&service), Arc::clone(&draining));
     let mut tasks = JoinSet::new();
@@ -932,18 +1056,30 @@ where
             }
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok(conn) => {
                         let svc = Arc::clone(&service);
                         let persist = Arc::clone(&persistence);
                         let policy = Arc::clone(&policy_provider);
+                        let peer_pol = Arc::clone(&peer_policy);
                         let registry = Arc::clone(&health_registry);
+                        let max_line_bytes = limits.max_line_bytes;
                         tasks.spawn(async move {
-                            let _ = handle_connection(stream, svc, persist, policy, registry).await;
+                            let _ = handle_connection(
+                                conn,
+                                svc,
+                                persist,
+                                policy,
+                                peer_pol,
+                                max_line_bytes,
+                                registry,
+                                write_timeout,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
                         draining.store(true, Ordering::SeqCst);
-                        accept_err = Some(err);
+                        accept_err = Some(transport_error_to_io(err));
                         break;
                     }
                 }
@@ -1006,6 +1142,8 @@ where
         service,
         persistence,
         policy_provider,
+        default_ipc_peer_policy(),
+        default_ipc_server_limits(),
         shutdown,
         drain_timeout,
     )
@@ -1033,6 +1171,8 @@ where
         service,
         persistence,
         policy_provider,
+        default_ipc_peer_policy(),
+        default_ipc_server_limits(),
         shutdown,
         drain_timeout,
     )
@@ -1108,19 +1248,54 @@ fn validate_policy_version_digest(
     Ok(active_digest)
 }
 
+async fn write_attestation_response(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    response: &AttestationIpcResponse,
+    write_timeout: Duration,
+) -> std::io::Result<()> {
+    let mut out = serde_json::to_vec(response).unwrap_or_else(|_| {
+        b"{\"ok\":false,\"error_code\":\"serialization_error\",\"error\":\"FAIL_CLOSED: erro de serializacao\"}"
+            .to_vec()
+    });
+    out.push(b'\n');
+    write_ipc_payload_with_timeout(write_half, &out, write_timeout).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    stream: UnixStream,
+    conn: HardenedUnixConnection,
     service: Arc<IsolatedAttestationService>,
     persistence: Arc<dyn AttestationPersistence>,
     policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    peer_policy: Arc<PeerAuthPolicy>,
+    max_line_bytes: usize,
     health_registry: Arc<HealthRegistry>,
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half, conn_guard) = conn.into_split();
+    let creds = conn_guard.peer_credentials();
+    if let Err(auth_err) = peer_policy.authorize(creds.uid, creds.pid) {
+        let elapsed = start.elapsed();
+        let status = arkhe_telemetry::rpc_status(false);
+        arkhe_telemetry::record_rpc_duration("unauthorized_peer", status, elapsed);
+        arkhe_observability::record_rpc_request(
+            "arkhe-attestation-daemon",
+            "unauthorized_peer",
+            status,
+            elapsed,
+        );
+        let resp = AttestationIpcResponse::fail_closed(
+            AttestationIpcErrorCode::UnauthorizedPeer,
+            auth_err.to_string(),
+        );
+        return write_attestation_response(&mut write_half, &resp, write_timeout).await;
+    }
+
     let (rpc_method, response) = match read_bounded_ipc_line(
         read_half,
-        MAX_IPC_LINE_BYTES,
-        DEFAULT_IPC_READ_TIMEOUT,
+        max_line_bytes,
+        conn_guard.read_timeout(),
     )
     .await
     {
@@ -1149,81 +1324,84 @@ async fn handle_connection(
             )
         }
         Err(BoundedIpcReadError::Io(err)) => return Err(err),
-        Ok(Some(line)) => match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
-            Ok(AttestationIpcCommand::Health) => {
-                let report = health_registry.readiness().await;
-                let health = HealthIpcResponse::from_report(report);
-                let ok = health.ready;
-                (
-                    "health",
+        Ok(Some(line)) => {
+            match arkhe_verify_core::from_json_str_strict::<AttestationIpcCommand>(line.trim()) {
+                Ok(AttestationIpcCommand::Health) => {
+                    let report = health_registry.readiness().await;
+                    let health = HealthIpcResponse::from_report(report);
+                    let ok = health.ready;
+                    (
+                        "health",
+                        AttestationIpcResponse {
+                            ok,
+                            verifying_key_hex: Some(hex::encode(
+                                service.verifying_key().to_bytes(),
+                            )),
+                            policy_version_digest: None,
+                            model_attestation_digest: None,
+                            attestation: None,
+                            persistence_proof: None,
+                            window_closing_alert: None,
+                            health: Some(health),
+                            error_code: if ok {
+                                None
+                            } else {
+                                Some(AttestationIpcErrorCode::ServiceUnavailable)
+                            },
+                            error: if ok {
+                                None
+                            } else {
+                                Some("service_unavailable".into())
+                            },
+                        },
+                    )
+                }
+                Ok(AttestationIpcCommand::GetPublicKey) => (
+                    "get_public_key",
                     AttestationIpcResponse {
-                        ok,
+                        ok: true,
                         verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                         policy_version_digest: None,
                         model_attestation_digest: None,
                         attestation: None,
                         persistence_proof: None,
                         window_closing_alert: None,
-                        health: Some(health),
-                        error_code: if ok {
-                            None
-                        } else {
-                            Some(AttestationIpcErrorCode::ServiceUnavailable)
-                        },
-                        error: if ok {
-                            None
-                        } else {
-                            Some("service_unavailable".into())
-                        },
+                        health: None,
+                        error_code: None,
+                        error: None,
                     },
-                )
-            }
-            Ok(AttestationIpcCommand::GetPublicKey) => (
-                "get_public_key",
-                AttestationIpcResponse {
-                    ok: true,
-                    verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                    policy_version_digest: None,
-                    model_attestation_digest: None,
-                    attestation: None,
-                    persistence_proof: None,
-                    window_closing_alert: None,
-                    health: None,
-                    error_code: None,
-                    error: None,
-                },
-            ),
-            Ok(AttestationIpcCommand::Attest {
-                request,
-                third_party_header,
-                policy_version_digest,
-            }) => (
-                "attest",
-                match validate_policy_version_digest(
-                    policy_provider.as_ref(),
-                    &request,
+                ),
+                Ok(AttestationIpcCommand::Attest {
+                    request,
+                    third_party_header,
                     policy_version_digest,
-                ) {
-                    Err(reason) => AttestationIpcResponse::fail_closed(
-                        AttestationIpcErrorCode::PolicyVersionMismatch,
-                        reason,
-                    ),
-                    Ok(active_digest) => {
-                        let operation_id = request.intent.operation_id();
-                        let header_validation = match third_party_header.as_ref() {
+                }) => (
+                    "attest",
+                    match validate_policy_version_digest(
+                        policy_provider.as_ref(),
+                        &request,
+                        policy_version_digest,
+                    ) {
+                        Err(reason) => AttestationIpcResponse::fail_closed(
+                            AttestationIpcErrorCode::PolicyVersionMismatch,
+                            reason,
+                        ),
+                        Ok(active_digest) => {
+                            let operation_id = request.intent.operation_id();
+                            let header_validation = match third_party_header.as_ref() {
                             Some(header) => header.validate_for_operation(operation_id),
                             None => Err(
                                 "FAIL_CLOSED: cabeçalho ThirdPartyAttestationHeader obrigatório ausente na fronteira IPC"
                                     .into(),
                             ),
                         };
-                        if let Err(err) = header_validation {
-                            AttestationIpcResponse::fail_closed(
-                                AttestationIpcErrorCode::ConflictOfInterestRejected,
-                                err,
-                            )
-                        } else {
-                            match service.attest_with_metadata(&request) {
+                            if let Err(err) = header_validation {
+                                AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::ConflictOfInterestRejected,
+                                    err,
+                                )
+                            } else {
+                                match service.attest_with_metadata(&request) {
                                 Ok(emission)
                                     if emission.attestation.payload.policy_digest
                                         != active_digest =>
@@ -1298,18 +1476,19 @@ async fn handle_connection(
                                     err.to_string(),
                                 ),
                             }
+                            }
                         }
-                    }
-                },
-            ),
-            Err(err) => (
-                "invalid_command",
-                AttestationIpcResponse::fail_closed(
-                    AttestationIpcErrorCode::InvalidCommand,
-                    format!("FAIL_CLOSED: comando IPC inválido: {err}"),
+                    },
                 ),
-            ),
-        },
+                Err(err) => (
+                    "invalid_command",
+                    AttestationIpcResponse::fail_closed(
+                        AttestationIpcErrorCode::InvalidCommand,
+                        format!("FAIL_CLOSED: comando IPC inválido: {err}"),
+                    ),
+                ),
+            }
+        }
     };
 
     let elapsed = start.elapsed();
@@ -1322,14 +1501,7 @@ async fn handle_connection(
         elapsed,
     );
 
-    let mut out = serde_json::to_vec(&response).unwrap_or_else(|_| {
-        b"{\"ok\":false,\"error_code\":\"serialization_error\",\"error\":\"FAIL_CLOSED: erro de serializacao\"}"
-            .to_vec()
-    });
-    out.push(b'\n');
-    write_half.write_all(&out).await?;
-    write_half.shutdown().await?;
-    Ok(())
+    write_attestation_response(&mut write_half, &response, write_timeout).await
 }
 
 /// Envia um comando IPC ao `arkhe-attestation-daemon` via Unix domain socket.
@@ -1343,14 +1515,9 @@ pub async fn send_ipc_command(
     let mut encoded = serde_json::to_vec(cmd)
         .map_err(|err| format!("FAIL_CLOSED: falha ao serializar comando IPC: {err}"))?;
     encoded.push(b'\n');
-    stream
-        .write_all(&encoded)
+    write_bounded_ipc_line(&mut stream, &encoded, DEFAULT_IPC_WRITE_TIMEOUT)
         .await
         .map_err(|err| format!("FAIL_CLOSED: falha ao enviar comando IPC: {err}"))?;
-    stream
-        .shutdown()
-        .await
-        .map_err(|err| format!("FAIL_CLOSED: falha ao encerrar escrita IPC: {err}"))?;
 
     let response_line =
         match read_bounded_ipc_line(stream, MAX_IPC_LINE_BYTES, DEFAULT_IPC_READ_TIMEOUT).await {
@@ -1375,7 +1542,7 @@ pub async fn send_ipc_command(
                 return Err(format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"));
             }
         };
-    serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
+    arkhe_verify_core::from_json_str_strict::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
 }
 

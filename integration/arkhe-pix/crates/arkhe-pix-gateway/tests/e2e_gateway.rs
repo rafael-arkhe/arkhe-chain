@@ -931,12 +931,22 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     let app_client = BcbClient::new("gateway://pix", gw_client);
     let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
     assert_eq!(attestations.len(), 1);
-    let app_registry = CertificateRegistry::new(attestations, &broker_keys, now).unwrap();
+    let verify_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let app_registry = CertificateRegistry::new(attestations, &broker_keys, verify_now).unwrap();
 
     // 1. POST /v1/sign returns HTTP 200 with a cryptographically valid ECDSA P-256 signature.
     let payload = b"spi-message-to-sign-via-remote-sidecar";
     let signed = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap();
     assert_eq!(signed.certificate_sha256, hex::encode(certpia_fp));
     assert_eq!(signed.algorithm, "ES256");
@@ -951,7 +961,13 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
 
     // 2. Sidecar HTTP 503 fails closed and maps to HTTP 502 from gateway.
     let err_503 = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap_err();
     assert!(
         matches!(err_503, BcbError::GatewayHttpStatus { status: 502, .. }),
@@ -960,7 +976,13 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
 
     // 3. Sidecar timeout fails closed and maps to HTTP 502 from gateway.
     let err_timeout = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap_err();
     assert!(
         matches!(err_timeout, BcbError::GatewayHttpStatus { status: 502, .. }),

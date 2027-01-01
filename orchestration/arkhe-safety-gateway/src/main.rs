@@ -18,7 +18,7 @@ use arkhe_safety_gateway::{
         XClockObserver, DEFAULT_MAX_CONCURRENT_PEERS,
     },
 };
-use arkhe_safety_transport::load_required_signing_key;
+use arkhe_safety_transport::{load_required_signing_key, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -364,7 +364,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         cli.allowed_admin_uids
     };
     let daemon_probe = daemon.clone();
-    let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
+    let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids.clone()));
 
     let read_timeout = Duration::from_millis(cli.admin_read_timeout_ms.max(50));
     let drain_timeout = Duration::from_millis(
@@ -392,6 +392,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     let jules_handle = serve_jules_bridge(
         &cli.gateway_socket,
         bridge,
+        allowed_uids.clone(),
+        DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         drain_timeout,
     )
@@ -399,6 +401,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     let admin_handle = serve_admin_socket(
         &cli.admin_socket,
         admin,
+        allowed_uids,
+        DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         read_timeout,
         drain_timeout,
@@ -661,10 +665,8 @@ mod tests {
             "gateway-readyz-test".to_string(),
             ContentHash::ZERO,
         ));
-        let admin = Arc::new(AdminEndpoint::new(
-            daemon.clone(),
-            vec![unsafe { libc::geteuid() }],
-        ));
+        let uid = unsafe { libc::geteuid() };
+        let admin = Arc::new(AdminEndpoint::new(daemon.clone(), vec![uid]));
 
         let ready = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -694,6 +696,8 @@ mod tests {
         let jules_handle = serve_jules_bridge(
             &gateway_sock,
             bridge,
+            vec![uid],
+            DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
             shutdown_rx.clone(),
             Duration::from_millis(200),
         )
@@ -702,6 +706,8 @@ mod tests {
         let admin_handle = serve_admin_socket(
             &admin_sock,
             admin,
+            vec![uid],
+            DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
             shutdown_rx.clone(),
             Duration::from_millis(200),
             Duration::from_millis(200),

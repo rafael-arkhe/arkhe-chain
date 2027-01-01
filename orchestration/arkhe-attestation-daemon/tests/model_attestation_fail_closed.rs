@@ -5,8 +5,8 @@
 
 use arkhe_attestation_daemon::{
     parse_expected_model_digest, AacaEpistemicState, AacaFormalProofRef, AacaModelBinding,
-    ModelAttestation, ModelAttestationError, ModelAttestationPolicy, SignedModelAdapter,
-    TeeDigest32,
+    Ed25519Signature64, ModelAttestation, ModelAttestationError, ModelAttestationPolicy,
+    SignedModelAdapter, TeeDigest32,
 };
 use ed25519_dalek::SigningKey;
 
@@ -66,9 +66,9 @@ fn contract_rejects_unsigned_and_forged_active_adapters_fail_closed() {
         .expect("política válida")
         .with_trusted_adapter_signers(vec![hex::encode(signer.verifying_key().to_bytes())]);
 
-    // 1. Adaptador não assinado (signature_hex vazio) -> fail-closed.
+    // 1. Adaptador não assinado (assinatura zerada) -> fail-closed.
     let mut unsigned_att = valid_model_attestation(expected, &signer);
-    unsigned_att.active_adapters[0].signature_hex = String::new();
+    unsigned_att.active_adapters[0].signature = Ed25519Signature64::ZERO;
     let err = unsigned_att
         .verify(&policy)
         .expect_err("adaptador não assinado deve falhar fechado");
@@ -79,9 +79,9 @@ fn contract_rejects_unsigned_and_forged_active_adapters_fail_closed() {
 
     // 2. Assinatura Ed25519 corrompida/forjada -> fail-closed.
     let mut forged_att = valid_model_attestation(expected, &signer);
-    let mut sig_bytes = hex::decode(&forged_att.active_adapters[0].signature_hex).expect("hex");
+    let mut sig_bytes = forged_att.active_adapters[0].signature.to_array();
     sig_bytes[0] ^= 0xff;
-    forged_att.active_adapters[0].signature_hex = hex::encode(sig_bytes);
+    forged_att.active_adapters[0].signature = Ed25519Signature64::from(sig_bytes);
     let err = forged_att
         .verify(&policy)
         .expect_err("assinatura Ed25519 forjada deve falhar fechado");
@@ -375,7 +375,7 @@ fn attest_rejects_invalid_model_attestation_fail_closed_without_consuming_replay
 
     // 3. Adaptador não assinado -> fail-closed.
     let mut unsigned_att = valid_model_attestation(expected, &signer);
-    unsigned_att.active_adapters[0].signature_hex.clear();
+    unsigned_att.active_adapters[0].signature = Ed25519Signature64::ZERO;
     let unsigned_req =
         build_request_with_model(b"model-unsigned-1", 1_000, 1_010, Some(unsigned_att));
     let err = service
@@ -2246,5 +2246,65 @@ async fn ipc_and_ledger_expose_and_persist_model_attestation_digest_atomically()
     assert_eq!(
         post_entry.model_attestation_digest,
         Some(expected_att_digest)
+    );
+}
+
+#[test]
+fn ipc_json_boundary_rejects_non_canonical_hex_in_signed_model_adapter_and_binds_v2_digest() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let expected = digest_byte(0x7d);
+    let signer = SigningKey::from_bytes(&[0x64u8; 32]);
+    let att = valid_model_attestation(expected, &signer);
+    let req = build_request_with_model(b"ipc-strict-hex-v2", 1_000, 1_010, Some(att.clone()));
+    let header = build_valid_third_party_header(&req);
+    let policy_digest = req.policy.policy_digest;
+    let cmd = AttestationIpcCommand::Attest {
+        request: Box::new(req),
+        third_party_header: Some(header),
+        policy_version_digest: policy_digest,
+    };
+
+    let canonical_json = serde_json::to_value(&cmd).expect("serializar comando IPC");
+    let pk_lower = att.active_adapters[0].signer_pubkey.to_hex();
+    let sig_lower = att.active_adapters[0].signature.to_hex();
+
+    // Hex maiúsculo, espaços, prefixo 0x e vazio devem ser rejeitados na fronteira JSON/IPC.
+    for (field, bad_value) in [
+        ("signer_pubkey_hex", pk_lower.to_ascii_uppercase()),
+        ("signer_pubkey_hex", format!(" {pk_lower}")),
+        ("signer_pubkey_hex", format!("0x{pk_lower}")),
+        ("signer_pubkey_hex", String::new()),
+        ("signature_hex", sig_lower.to_ascii_uppercase()),
+        ("signature_hex", format!("{sig_lower} ")),
+        ("signature_hex", format!("0x{sig_lower}")),
+        ("signature_hex", String::new()),
+    ] {
+        let mut bad_json = canonical_json.clone();
+        bad_json["request"]["model_attestation"]["active_adapters"][0][field] =
+            serde_json::Value::String(bad_value.clone());
+        assert!(
+            serde_json::from_value::<AttestationIpcCommand>(bad_json).is_err(),
+            "fronteira JSON IPC deve rejeitar {field}={bad_value:?}"
+        );
+    }
+
+    // Controle positivo: desserialização canônica passa e o daemon emite o digest V2 de bytes brutos.
+    let decoded: AttestationIpcCommand =
+        serde_json::from_value(canonical_json).expect("desserializar comando IPC canônico");
+    let AttestationIpcCommand::Attest {
+        request: decoded_req,
+        ..
+    } = decoded
+    else {
+        panic!("esperado AttestationIpcCommand::Attest");
+    };
+    let service =
+        build_service_with_expected_model(&tmp.path().join("model_v2_digest.sqlite"), expected);
+    let emission = service
+        .attest_with_metadata(&decoded_req)
+        .expect("requisição IPC canônica deve emitir atestação");
+    assert_eq!(
+        emission.model_attestation_digest,
+        Some(Digest32(att.digest().to_array()))
     );
 }

@@ -14,6 +14,7 @@
   "provenance_signature": {
     "algorithm": "sha256-envelope-digest-v1",
     "payload_sha256": "2a3fa4df63968682cbc44fb667531b3cabae0a3f92abe2a5da75e3928cf39a4f",
+    "observational_payload_sha256": "2237733fd03c2db2ff5e749deeccc579c5e2b528e588a03f67946458b1417703",
     "signature_hex": "2a3fa4df63968682cbc44fb667531b3cabae0a3f92abe2a5da75e3928cf39a4f",
     "signer_id": "arkhe-historical-quantum-archive",
     "signed_at": "2026-12-30T00:00:00Z"

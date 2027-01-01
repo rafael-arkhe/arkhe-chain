@@ -224,7 +224,8 @@ JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 
 
 def _load_contract_text(path: Path = CONTRACT_DOC_PATH) -> str:
-    assert path.is_file(), f"Contrato normativo obrigatório ausente: {path}"
+    if not path.is_file():
+        raise FileNotFoundError(f"Contrato normativo obrigatório ausente: {path}")
     return path.read_text(encoding="utf-8")
 
 
@@ -696,7 +697,7 @@ def test_contract_document_exists_and_passes_full_fail_closed_validation() -> No
 
 def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
     missing_path = tmp_path / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md"
-    with pytest.raises(AssertionError, match="Contrato normativo obrigatório ausente"):
+    with pytest.raises(FileNotFoundError, match="Contrato normativo obrigatório ausente"):
         _load_contract_text(missing_path)
 
 
