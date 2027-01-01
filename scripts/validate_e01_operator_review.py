@@ -189,6 +189,18 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_placeholder_sha256_hex(value: str) -> bool:
+    """Detecta digests SHA-256 hexadecimais triviais, repetitivos ou periódicos."""
+    if not isinstance(value, str):
+        return False
+    digest = value.strip().casefold()
+    if not _SHA256_RE.match(digest):
+        return False
+    if len(set(digest)) <= 2:
+        return True
+    return any(digest == (digest[:period] * ((64 // period) + 1))[:64] for period in range(1, 17))
+
+
 def _is_placeholder_text(value: str) -> bool:
     stripped = re.sub(r"\s+", " ", value.strip()).casefold()
     if not stripped:
@@ -198,7 +210,7 @@ def _is_placeholder_text(value: str) -> bool:
     if _PLACEHOLDER_PREFIX_RE.search(stripped):
         return True
     compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 3:
+    if len(set(compact)) == 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
     return False
 
@@ -294,12 +306,15 @@ def validate_operator_review(
         )
 
     for str_field in ("cohort", "operator", "observer", "reviewer", "kit_version"):
-        if str_field in record and not _is_non_empty_str(record.get(str_field)):
+        raw_val = record.get(str_field)
+        if str_field in record and (
+            not _is_non_empty_str(raw_val) or _is_placeholder_text(raw_val)
+        ):
             _record_issue(
                 codes,
                 errors,
                 E01_INVALID_SCHEMA,
-                f"O campo '{str_field}' deve ser uma string não vazia.",
+                f"O campo '{str_field}' deve ser uma string não vazia e sem placeholders.",
             )
 
     if "kit_revision" in record and (
@@ -313,12 +328,17 @@ def validate_operator_review(
         )
 
     kit_sha256 = record.get("kit_sha256")
-    if not isinstance(kit_sha256, str) or not _SHA256_RE.match(kit_sha256):
+    if (
+        not isinstance(kit_sha256, str)
+        or not _SHA256_RE.match(kit_sha256)
+        or is_placeholder_sha256_hex(kit_sha256)
+    ):
         _record_issue(
             codes,
             errors,
             E01_INVALID_KIT_SHA256,
-            "O campo 'kit_sha256' deve conter exatamente 64 caracteres hexadecimais.",
+            "O campo 'kit_sha256' deve conter um digest SHA-256 válido de 64 caracteres "
+            "hexadecimais (sem placeholders triviais ou padrões periódicos).",
         )
 
     independent_review = record.get("independent_review")
@@ -333,6 +353,23 @@ def validate_operator_review(
         operator = record.get("operator")
         observer = record.get("observer")
         reviewer = record.get("reviewer")
+        placeholder_roles = [
+            role_name
+            for role_name, role_val in (
+                ("operator", operator),
+                ("observer", observer),
+                ("reviewer", reviewer),
+            )
+            if not _is_non_empty_str(role_val) or _is_placeholder_text(role_val)
+        ]
+        if placeholder_roles:
+            _record_issue(
+                codes,
+                errors,
+                E01_SPOOFED_INDEPENDENT_REVIEW,
+                "Falsa declaração de independência ('independent_review=true') com "
+                f"identidade placeholder ou vazia em: {', '.join(placeholder_roles)}.",
+            )
         if _is_non_empty_str(reviewer):
             norm_reviewer = _normalize_role(reviewer)
             conflicts: list[str] = []

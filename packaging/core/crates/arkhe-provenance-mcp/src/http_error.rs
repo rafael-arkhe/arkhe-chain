@@ -151,6 +151,33 @@ fn strict_json_parse_error_to_rejection(
                 detail,
             )
         }
+        StrictJsonParseError::MaxDepthExceeded { max_depth } => {
+            let detail = match locale {
+                Locale::EnUs => {
+                    format!("FAIL_CLOSED: JSON nesting depth exceeds maximum of {max_depth}")
+                }
+                Locale::PtBr | Locale::PtPt => {
+                    format!(
+                        "FAIL_CLOSED: profundidade de aninhamento JSON excede o limite de {max_depth}"
+                    )
+                }
+            };
+            StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "JSON_MAX_DEPTH_EXCEEDED",
+                detail,
+            )
+        }
+        StrictJsonParseError::TrailingData(msg) => {
+            let detail = match locale {
+                Locale::EnUs => format!("FAIL_CLOSED: trailing data after JSON payload: {msg}"),
+                Locale::PtBr | Locale::PtPt => {
+                    format!("FAIL_CLOSED: tokens remanescentes após payload JSON: {msg}")
+                }
+            };
+            StrictJsonRejection::new(StatusCode::BAD_REQUEST, locale, "INVALID_JSON", detail)
+        }
         StrictJsonParseError::Syntax(msg) => {
             let detail = match locale {
                 Locale::EnUs => format!("FAIL_CLOSED: invalid JSON payload: {msg}"),

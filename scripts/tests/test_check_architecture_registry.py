@@ -1525,6 +1525,143 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("min_guard_workflow_rev", str(ctx.exception))
 
+    def test_satellite_guard_rejects_registry_ref_older_than_cargo_rev(self) -> None:
+        """Falha fechado quando registry_ref do satélite é anterior ao rev de arkhe-chain em Cargo.toml."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        older_ref = "ea71dafdfe6619832ef08b2a6137eb4678fdc79c"
+        newer_cargo_rev = "27872b0491b1ec4d16f470f6663cc3c4f7054042"
+        promoted_ref = "e25af7784dfcd2479c47d7306f4a9f99d8ae2c69"
+        expected_sync_cmd = (
+            f"sed -i 's/{older_ref}/{newer_cargo_rev}/g' "
+            ".github/workflows/architecture-registry-guard.yml"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sat_dir = Path(tmp) / "quadratic-agi"
+            wf_dir = sat_dir / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            wf_file = wf_dir / "architecture-registry-guard.yml"
+            cargo_file = sat_dir / "Cargo.toml"
+
+            def _write_workflow(sha: str) -> None:
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{sha}\n"
+                    "    with:\n"
+                    "      repo: rafael-arkhe/quadratic-agi\n"
+                    f"      registry_ref: {sha}\n",
+                    encoding="utf-8",
+                )
+
+            cargo_file.write_text(
+                "[workspace]\n"
+                "members = []\n"
+                "[workspace.dependencies]\n"
+                f'arkhe-core = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{newer_cargo_rev}" }}\n'
+                f'arkhe-kernel = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{newer_cargo_rev}" }}\n',
+                encoding="utf-8",
+            )
+
+            # 1. Histórico completo em ROOT: registry_ref (ea71dafd) < Cargo.toml rev (27872b04) falha fechado
+            #    com diagnóstico acionável e comando exato de sincronização.
+            _write_workflow(older_ref)
+            drift_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/quadratic-agi",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any(
+                    f"registry_ref={older_ref}" in err
+                    and f"anterior ao rev={newer_cargo_rev}" in err
+                    and "Cargo.toml" in err
+                    and "arkhe-core" in err
+                    and expected_sync_cmd in err
+                    for err in drift_errors
+                ),
+                msg=f"Esperado diagnóstico acionável de drift registry_ref < Cargo.toml rev; obtido: {drift_errors}",
+            )
+
+            # 2. Simulação de checkout CI em registry_ref (HEAD == registry_ref, rev mais novo ausente no clone).
+            ci_canonical_dir = Path(tmp) / "ci-arkhe-chain"
+            ci_canonical_dir.mkdir(parents=True)
+            git_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@arkhe.local",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@arkhe.local",
+            }
+            subprocess.run(
+                ["git", "-C", str(ci_canonical_dir), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            (ci_canonical_dir / "README.md").write_text("ci checkout\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(ci_canonical_dir), "add", "README.md"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ci_canonical_dir), "commit", "-m", "ci checkout base"],
+                env=git_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            ci_head_sha = subprocess.run(
+                ["git", "-C", str(ci_canonical_dir), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            ci_registry = {
+                "registry": {
+                    "canonical_source": "rafael-arkhe/arkhe-chain",
+                    "min_guard_workflow_rev": ci_head_sha,
+                }
+            }
+            _write_workflow(ci_head_sha)
+            expected_ci_sync_cmd = (
+                f"sed -i 's/{ci_head_sha}/{newer_cargo_rev}/g' "
+                ".github/workflows/architecture-registry-guard.yml"
+            )
+            ci_drift_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/quadratic-agi",
+                ci_registry,
+                canonical_repo_root=ci_canonical_dir,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any(
+                    f"registry_ref={ci_head_sha}" in err
+                    and f"anterior ao rev={newer_cargo_rev}" in err
+                    and expected_ci_sync_cmd in err
+                    for err in ci_drift_errors
+                ),
+                msg=f"Esperado diagnóstico acionável em checkout CI; obtido: {ci_drift_errors}",
+            )
+
+            # 3. Controle positivo: registry_ref == Cargo.toml rev e registry_ref > Cargo.toml rev passam.
+            for valid_ref in (newer_cargo_rev, promoted_ref):
+                _write_workflow(valid_ref)
+                ok_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                    sat_dir,
+                    "rafael-arkhe/quadratic-agi",
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertEqual(ok_errors, [], msg=(valid_ref, ok_errors))
+
     def test_consumer_git_pin_below_reserved_min_rev_fails_closed(self) -> None:
         """Garante falha fail-closed (EXIT=1) quando consumidor fixa crate reservado abaixo de min_rev."""
         git_env = {

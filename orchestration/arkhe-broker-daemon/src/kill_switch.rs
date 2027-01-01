@@ -32,16 +32,19 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
 };
 
 /// Teto máximo de bytes aceitos em uma única linha JSON do IPC Unix do kill switch (`INT-10`).
 pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 16_384;
 
-/// Timeout padrão para leitura de linhas IPC no socket Unix do kill switch.
+/// Timeout padrão para leitura/escrita de linhas IPC no socket Unix do kill switch.
 pub const DEFAULT_KILL_SWITCH_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Limite padrão de clientes simultâneos atendidos pelo loop UDS do kill switch.
+pub const DEFAULT_KILL_SWITCH_MAX_CONCURRENT_CLIENTS: usize = 64;
 
 /// Código de erro fail-closed retornado quando um `Mutex` interno do
 /// `KillSwitchController` está envenenado (`PoisonError`).
@@ -83,6 +86,23 @@ where
     let line = String::from_utf8(line_bytes.to_vec())
         .map_err(|e| format!("ipc_invalid_utf8: invalid UTF-8 in kill-switch IPC line: {e}"))?;
     Ok(Some(line))
+}
+
+async fn write_bounded_ipc_line<W>(
+    writer: &mut W,
+    out: &[u8],
+    timeout: Duration,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        writer.write_all(out).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| format!("ipc_write_timeout: exceeded {}ms", timeout.as_millis()))?
+    .map_err(|e| format!("ipc_write_error: failed to write kill-switch IPC line: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,6 +654,7 @@ pub async fn serve_unix_socket_with_health(
             driver,
             health_registry,
             rx,
+            DEFAULT_KILL_SWITCH_MAX_CONCURRENT_CLIENTS,
         )
         .await;
     });
@@ -659,6 +680,7 @@ pub async fn serve_unix_socket_with_health_and_watch(
             driver,
             health_registry,
             shutdown,
+            DEFAULT_KILL_SWITCH_MAX_CONCURRENT_CLIENTS,
         )
         .await;
     });
@@ -745,7 +767,9 @@ async fn run_unix_socket_loop(
     driver: Arc<dyn PreemptionDriver>,
     health_registry: Arc<arkhe_health::HealthRegistry>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    max_concurrent_clients: usize,
 ) {
+    let semaphore = Arc::new(Semaphore::new(max_concurrent_clients.max(1)));
     let mut peer_tasks = tokio::task::JoinSet::new();
     loop {
         if *shutdown.borrow() {
@@ -762,11 +786,16 @@ async fn run_unix_socket_loop(
                 let Ok((stream, _addr)) = accepted else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let allowed = allowed_operator_uids.clone();
                 let ctrl = controller.clone();
                 let drv = driver.clone();
                 let health = health_registry.clone();
                 peer_tasks.spawn(async move {
+                    let _permit = permit;
                     let _ = handle_peer(stream, &allowed, &ctrl, &*drv, &health).await;
                 });
             }
@@ -777,10 +806,8 @@ async fn run_unix_socket_loop(
 }
 
 fn parse_kill_switch_command(raw: &str) -> Result<KillSwitchCommand, String> {
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    let Some(map) = value.as_object() else {
-        return Err("expected JSON object for kill-switch command".to_owned());
-    };
+    let map: serde_json::Map<String, serde_json::Value> =
+        arkhe_core::canonical::from_strict_json_slice(raw.as_bytes()).map_err(|e| e.to_string())?;
     if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
         if matches!(cmd, "status" | "health") {
             if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
@@ -790,7 +817,8 @@ fn parse_kill_switch_command(raw: &str) -> Result<KillSwitchCommand, String> {
             }
         }
     }
-    serde_json::from_value::<KillSwitchCommand>(value).map_err(|e| e.to_string())
+    serde_json::from_value::<KillSwitchCommand>(serde_json::Value::Object(map))
+        .map_err(|e| e.to_string())
 }
 
 async fn handle_peer(
@@ -890,10 +918,7 @@ async fn handle_peer(
         );
         let mut out = serde_json::to_vec(&health_resp).map_err(|e| e.to_string())?;
         out.push(b'\n');
-        writer_half
-            .write_all(&out)
-            .await
-            .map_err(|e| e.to_string())?;
+        write_bounded_ipc_line(&mut writer_half, &out, DEFAULT_KILL_SWITCH_IPC_TIMEOUT).await?;
         return Ok(());
     }
     let rpc_method = match &parsed {
@@ -983,10 +1008,7 @@ async fn handle_peer(
 
     let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
     out.push(b'\n');
-    writer_half
-        .write_all(&out)
-        .await
-        .map_err(|e| e.to_string())?;
+    write_bounded_ipc_line(&mut writer_half, &out, DEFAULT_KILL_SWITCH_IPC_TIMEOUT).await?;
     Ok(())
 }
 
@@ -1966,6 +1988,143 @@ mod tests {
             Err(WardenError::GrantPermanentlyRevoked { .. })
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_kill_switch_command_rejects_duplicate_keys_and_unknown_fields_fail_closed() {
+        // Comandos válidos continuam aceitos.
+        assert!(matches!(
+            parse_kill_switch_command(r#"{"command":"status"}"#),
+            Ok(KillSwitchCommand::Status)
+        ));
+        assert!(matches!(
+            parse_kill_switch_command(r#"{"command":"health"}"#),
+            Ok(KillSwitchCommand::Health)
+        ));
+        assert!(matches!(
+            parse_kill_switch_command(r#"{"command":"engage","reason":"incident"}"#),
+            Ok(KillSwitchCommand::Engage { .. })
+        ));
+
+        // Chaves duplicadas (literais e via escape Unicode) devem ser rejeitadas.
+        assert!(
+            parse_kill_switch_command(
+                r#"{"command":"engage","reason":"safe","reason":"malicious"}"#
+            )
+            .is_err(),
+            "chave duplicada `reason` deve falhar fechado"
+        );
+        assert!(
+            parse_kill_switch_command(r#"{"command":"engage","reason":"x","command":"status"}"#)
+                .is_err(),
+            "chave duplicada `command` deve falhar fechado"
+        );
+        assert!(
+            parse_kill_switch_command(r#"{"command":"status","com\u006dand":"health"}"#).is_err(),
+            "chave duplicada via escape Unicode deve falhar fechado"
+        );
+
+        // Campos desconhecidos e bytes residuais devem ser rejeitados.
+        assert!(
+            parse_kill_switch_command(r#"{"command":"status","extra":1}"#).is_err(),
+            "campo desconhecido em status deve falhar fechado"
+        );
+        assert!(
+            parse_kill_switch_command(r#"{"command":"health","extra":1}"#).is_err(),
+            "campo desconhecido em health deve falhar fechado"
+        );
+        assert!(
+            parse_kill_switch_command(r#"{"command":"engage","reason":"x","extra":1}"#).is_err(),
+            "campo desconhecido em engage deve falhar fechado"
+        );
+        assert!(
+            parse_kill_switch_command(r#"{"command":"status"} trailing"#).is_err(),
+            "bytes residuais devem falhar fechado"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_bounded_ipc_line_times_out_fail_closed_on_stalled_peer() {
+        let (mut server_stream, _stalled_peer) =
+            UnixStream::pair().expect("criar par UnixStream para teste de write timeout");
+        let (_reader, mut writer_half) = server_stream.split();
+        let large_payload = vec![b'x'; 2 * 1024 * 1024];
+        let timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        let err = write_bounded_ipc_line(&mut writer_half, &large_payload, timeout)
+            .await
+            .expect_err("write_bounded_ipc_line deve expirar fail-closed em peer lento");
+        assert!(
+            err.contains("ipc_write_timeout"),
+            "erro esperado ipc_write_timeout, obtido: {err}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "timeout deve respeitar a janela configurada"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_unix_socket_loop_enforces_semaphore_concurrency_cap_fail_closed() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-semaphore-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("broker-sem.sock");
+        let db_path = dir.join("kill_switch_sem.db");
+
+        let controller =
+            Arc::new(KillSwitchController::open(&db_path, InitialKillSwitchMode::Open).unwrap());
+        let ctrl_check = Arc::clone(&controller);
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-broker-daemon").with_check(
+                arkhe_health::SyncHealthCheck::new("kill_switch", move || {
+                    ctrl_check.state().is_ok()
+                }),
+            ),
+        );
+        let uid = crate::config::current_effective_uid().unwrap();
+        let listener = bind_unix_socket(&socket_path).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let loop_handle = tokio::spawn(run_unix_socket_loop(
+            listener,
+            vec![uid],
+            Arc::clone(&controller),
+            Arc::new(DummyPreemptionDriver),
+            registry,
+            shutdown_rx,
+            1,
+        ));
+
+        // 1. Ocupa o único slot do semáforo com um peer ocioso.
+        let holder = UnixStream::connect(&socket_path).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. Segunda conexão simultânea deve receber EOF imediato (fail-closed).
+        let mut overflow = UnixStream::connect(&socket_path).await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(200), overflow.read(&mut buf))
+            .await
+            .expect("conexão excedente deve encerrar imediatamente")
+            .expect("leitura da conexão excedente");
+        assert_eq!(n, 0, "semáforo saturado deve fechar conexão excedente");
+
+        // 3. Ao desconectar o holder, o permit é liberado e novos comandos voltam a funcionar.
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let resp = send_unix_command(&socket_path, &KillSwitchCommand::Status)
+            .await
+            .expect("após liberação do permit, comando status deve ser atendido");
+        assert!(resp.ok);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
