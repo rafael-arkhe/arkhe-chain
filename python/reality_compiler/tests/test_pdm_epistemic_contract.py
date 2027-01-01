@@ -22,6 +22,7 @@ from reality_compiler.pdm_epistemic_contract import (
     PdmEpistemicAssessment,
     PdmEpistemicBoundaryProtocol,
     PdmEpistemicOverclaimError,
+    PdmFieldValidationEvidence,
     PdmMetricReport,
     PdmSchemaValidationError,
     PdmTaskOutput,
@@ -564,3 +565,123 @@ def test_fail_closed_schema_validation_immutability_and_zero_prod_asserts() -> N
     tree = ast.parse(module_path.read_text(encoding="utf-8"))
     assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     assert assert_nodes == []
+
+
+def test_unified_xai_causal_scope_and_structured_field_validation_digest() -> None:
+    """Valida PdmFieldValidationEvidence fail-closed (inconsistências, log, digest) e digest RFC 8785 JCS."""
+    digest_hex = "b" * 64
+    field_ev = PdmFieldValidationEvidence(
+        asset_cohort_size=3,
+        longitudinal_duration_days=90,
+        observed_failure_cycles=4,
+        field_evidence_digest_sha256=digest_hex,
+        independent_maintenance_log_verified=True,
+    )
+
+    # Inconsistência entre longitudinal_field_days explícito e field_validation.longitudinal_duration_days falha
+    with pytest.raises(PdmSchemaValidationError, match="Inconsistência"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-days-mismatch",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=45,
+            field_validation=field_ev,
+        )
+
+    # Inconsistência entre observed_failure_cycles explícito e field_validation falha
+    with pytest.raises(PdmSchemaValidationError, match="Inconsistência"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-cycles-mismatch",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            observed_failure_cycles=2,
+            field_validation=field_ev,
+        )
+
+    # Inconsistência entre asset_cohort_size explícito e field_validation falha
+    with pytest.raises(PdmSchemaValidationError, match="Inconsistência"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-cohort-mismatch",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            asset_cohort_size=5,
+            field_validation=field_ev,
+        )
+
+    # Anexar evidência de campo em contexto laboratorial falha fail-closed
+    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="lab-with-field-evidence",
+            dataset_context=PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
+            metrics=PdmMetricReport(rmse=8.2),
+            field_validation=field_ev,
+        )
+
+    # Registro independente de manutenção não verificado falha fail-closed
+    unverified_ev = PdmFieldValidationEvidence(
+        asset_cohort_size=3,
+        longitudinal_duration_days=90,
+        observed_failure_cycles=4,
+        field_evidence_digest_sha256=digest_hex,
+        independent_maintenance_log_verified=False,
+    )
+    with pytest.raises(PdmEpistemicOverclaimError, match="independent_maintenance_log_verified"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="unverified-log",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            field_validation=unverified_ev,
+        )
+
+    # Digest inválido (não SHA-256 hex minúsculo de 64 chars) falha com erro de schema
+    bad_digest_ev = PdmFieldValidationEvidence(
+        asset_cohort_size=3,
+        longitudinal_duration_days=90,
+        observed_failure_cycles=4,
+        field_evidence_digest_sha256="NOT-A-VALID-SHA256",
+        independent_maintenance_log_verified=True,
+    )
+    with pytest.raises(PdmSchemaValidationError, match="SHA-256"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="bad-digest",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            field_validation=bad_digest_ev,
+        )
+
+    # XAI causal verificado em campo longitudinal é aceito com digest determinístico de 64 hex chars
+    causal_xai = PdmXaiDisclosure(
+        method="CausalDAG-FieldVerified",
+        auditable_artifact_uri=f"sha256:{digest_hex}",
+        human_operator_reviewed=True,
+        feature_attribution_summary=("vibration_rms_hz", "lube_pressure_bar"),
+        causal_field_verified=True,
+    )
+    assessment = enforce_pdm_epistemic_boundary(
+        model_or_report_id="field-causal-xai-ok",
+        dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+        task_output=PdmTaskOutput.FAULT_DETECTION,
+        claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+        metrics=_valid_operational_metrics(),
+        xai_disclosure=causal_xai,
+        field_validation=field_ev,
+    )
+    assert assessment.allowed is True
+    assert assessment.contract_version == PDM_CONTRACT_VERSION
+    assert assessment.longitudinal_field_days == 90
+    assert assessment.observed_failure_cycles == 4
+    assert assessment.asset_cohort_size == 3
+    assert assessment.field_validation == field_ev
+    assert len(assessment.assessment_digest_sha256) == 64
