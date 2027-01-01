@@ -4,8 +4,46 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import unicodedata
 from pathlib import Path
+
+_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "tba",
+        "wip",
+        "n/a",
+        "na",
+        "ok",
+        "lgtm",
+        "none",
+        "null",
+        "nil",
+        "unknown",
+        "desconhecido",
+        "desconhecida",
+        "indefinido",
+        "indefinida",
+        "placeholder",
+        "sem observações",
+        "sem observacoes",
+        "nenhuma",
+        "nenhum",
+        "a definir",
+        "pendente",
+        "pending",
+        "teste",
+        "test",
+        "...",
+        "---",
+    }
+)
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
+    re.IGNORECASE,
+)
 
 
 def sha_file(path):
@@ -134,17 +172,46 @@ def result_rows(path):
 
 
 def _is_placeholder_identifier(value: str) -> bool:
+    if not isinstance(value, str):
+        return True
+    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
+    if not stripped:
+        return True
+    if stripped in _PLACEHOLDER_EXACT:
+        return True
+    if _PLACEHOLDER_PREFIX_RE.search(stripped):
+        return True
+    compact = re.sub(r"\s+", "", stripped)
+    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
+        return True
+    if re.fullmatch(r"[^0-9a-zA-Z]+", compact):
+        return True
     return False
 
 
 def validate_submission_metadata(claimed: object) -> None:
-    if claimed.get("submission_kind") not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
+    if not isinstance(claimed, dict):
+        raise ValueError("submission manifest must be a JSON object")
+    submission_kind = claimed.get("submission_kind")
+    if submission_kind not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
         raise ValueError("submission kind required")
     for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
         if type(claimed.get(key)) is not bool:
             raise ValueError("explicit source-access/independence declarations required")
-    if not claimed.get("reviewer_id") or not claimed.get("organization"):
-        raise ValueError("reviewer identity and organization declaration required")
+    if submission_kind == "ORGANIZER_SELF_TEST" and (
+        claimed["no_prior_implementation_access"] is True
+        or claimed["organization_independent_of_original_authors"] is True
+    ):
+        raise ValueError(
+            "organizer self-test cannot claim no prior implementation access or "
+            "organizational independence"
+        )
+    for field in ("reviewer_id", "organization"):
+        value = claimed.get(field)
+        if not isinstance(value, str) or not value.strip() or _is_placeholder_identifier(value):
+            raise ValueError(
+                f"reviewer identity and organization declaration required (invalid {field})"
+            )
 
 
 def grade(package, returned, submission, implementation):
@@ -161,6 +228,8 @@ def grade(package, returned, submission, implementation):
         if sha_file(public / name) != expected:
             raise ValueError("public package file changed")
     claimed = parse(read(submission))
+    if not isinstance(claimed, dict):
+        raise ValueError("submission manifest must be a JSON object")
     validate_submission_metadata(claimed)
     source_hash = sha_file(implementation)
     if claimed.get("implementation_sha256") != source_hash:
