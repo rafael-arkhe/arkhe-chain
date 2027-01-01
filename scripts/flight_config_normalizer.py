@@ -48,6 +48,8 @@ _AUX_MODE_NAMES: dict[int, str] = {
 }
 
 _SERIAL_RX_FUNCTION_MASK = 64
+_ARM_STANDARD_LOW_US = 1000
+_ARM_STANDARD_HIGH_US = 2000
 
 
 class FlightConfigNormalizationError(ValueError):
@@ -183,7 +185,7 @@ def _parse_map_directive(tokens: list[str], line_no: int) -> tuple[str, str]:
     return map_val[:4], map_val[4:]
 
 
-def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int]:
+def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int, int]:
     if len(tokens) not in (6, 8):
         raise FlightConfigNormalizationError(
             f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `aux` malformada "
@@ -194,10 +196,11 @@ def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int
     aux_index = _parse_non_negative_int(tokens[3], line_no, "aux", "aux_channel")
     range_start = _parse_non_negative_int(tokens[4], line_no, "aux", "range_start")
     range_end = _parse_non_negative_int(tokens[5], line_no, "aux", "range_end")
+    aux_dir = 0
     if len(tokens) == 8:
-        _parse_non_negative_int(tokens[6], line_no, "aux", "dir")
+        aux_dir = _parse_non_negative_int(tokens[6], line_no, "aux", "dir")
         _parse_non_negative_int(tokens[7], line_no, "aux", "logic")
-    return slot_index, mode_id, aux_index, range_start, range_end
+    return slot_index, mode_id, aux_index, range_start, range_end, aux_dir
 
 
 def _normalize_cell_voltage(raw: str, field_name: str) -> float:
@@ -239,7 +242,7 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     receiver: dict[str, Any] = {}
     failsafe: dict[str, Any] = {}
     modes: dict[str, Any] = {}
-    aux_slots: dict[int, tuple[int, int, int, int]] = {}
+    aux_slots: dict[int, tuple[int, int, int, int, int]] = {}
     serial_ports: dict[int, int] = {}
     features_enabled: set[str] = set()
     features_disabled: set[str] = set()
@@ -291,11 +294,11 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             elif key == "force_battery_cell_count":
                 battery["cell_count"] = _parse_int(value, key)
         elif directive == "aux":
-            slot_index, mode_id, aux_index, range_start, range_end = _parse_aux_directive(
+            slot_index, mode_id, aux_index, range_start, range_end, aux_dir = _parse_aux_directive(
                 tokens, line_no
             )
             # BF-BYPASS-02: last-write-wins por slot_index.
-            aux_slots[slot_index] = (mode_id, aux_index, range_start, range_end)
+            aux_slots[slot_index] = (mode_id, aux_index, range_start, range_end, aux_dir)
         elif directive == "feature":
             is_disabled, flag_name = _parse_feature_directive(tokens, line_no)
             if is_disabled:
@@ -327,11 +330,17 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         receiver["serial_rx_uarts"] = serial_rx_uarts
 
     additional_modes: list[dict[str, Any]] = []
-    for _slot_index, (mode_id, aux_index, range_start, range_end) in sorted(aux_slots.items()):
+    for _slot_index, (mode_id, aux_index, range_start, range_end, aux_dir) in sorted(
+        aux_slots.items()
+    ):
         if not (aux_min_us <= range_start < range_end <= aux_max_us):
             continue
         aux_channel = f"AUX{aux_index + 1}"
         if mode_id == 0:
+            if aux_dir != 0:
+                raise FlightConfigNormalizationError(
+                    f"FAIL_CLOSED: diretiva `aux` de ARM com inversão (`dir={aux_dir}`) é proibida."
+                )
             if "arm" in modes:
                 raise FlightConfigNormalizationError(
                     "FAIL_CLOSED: múltiplos slots ativos para o modo ARM não são permitidos."
@@ -492,11 +501,19 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
                     f"{prefix}modes.arm.range_end: "
                     f"range_end ({end}) deve ser inteiro estrito (float proibido)"
                 )
-            if _is_strict_int(start) and _is_strict_int(end) and start >= end:
-                violations.append(
-                    f"{prefix}modes.arm.range_start: "
-                    f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
-                )
+            if _is_strict_int(start) and _is_strict_int(end):
+                if start >= end:
+                    violations.append(
+                        f"{prefix}modes.arm.range_start: "
+                        f"range_start ({start}) deve ser estritamente menor que range_end ({end})"
+                    )
+                elif start <= _ARM_STANDARD_LOW_US and end >= _ARM_STANDARD_HIGH_US:
+                    violations.append(
+                        f"{prefix}modes.arm: "
+                        f"faixa ARM [{start}, {end}] cobre integralmente "
+                        f"[{_ARM_STANDARD_LOW_US}, {_ARM_STANDARD_HIGH_US}] "
+                        "(configuração always-armed proibida)"
+                    )
 
         additional = modes.get("additional_modes")
         if isinstance(additional, list):

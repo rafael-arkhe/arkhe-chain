@@ -124,6 +124,70 @@
       "append_lines": ["# perfil-e\u0301-nfd"],
       "expected": "parse_error",
       "arkhe_fpv_gate_error": "BF_PARSE_ERROR"
+    },
+    {
+      "id": "bf_bypass_aux_arm_inverted_dir1",
+      "description": "Inversão Betaflight (dir=1) na diretiva aux de ARM deve falhar fechado em ambos os repositórios.",
+      "append_lines": ["aux 0 0 0 1700 2100 1 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_aux_arm_always_armed_900_2100",
+      "description": "Faixa ARM always-armed 900..2100 cobrindo [1000, 2000] deve falhar fechado inclusive em perfil FC isolado.",
+      "append_lines": ["aux 0 0 0 900 2100 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_aux_arm_always_armed_1000_2000",
+      "description": "Faixa ARM always-armed exata 1000..2000 cobrindo [1000, 2000] deve falhar fechado inclusive em perfil FC isolado.",
+      "append_lines": ["aux 0 0 0 1000 2000 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_aux_arm_multiple_slots_same_aux1",
+      "description": "Múltiplos slots ativos de ARM (slot 0 e slot 3 em AUX1) devem falhar fechado.",
+      "append_lines": ["aux 3 0 0 1300 1600 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_aux_arm_secondary_channel_aux2",
+      "description": "Slot secundário de ARM em AUX2 coexistindo com AUX1 deve falhar fechado.",
+      "append_lines": ["aux 3 0 1 1700 2100 0 0"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_AUX1"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_too_low",
+      "description": "vbat_min_cell_voltage abaixo de 3.0 V/célula (280 -> 2.80 V) deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 280"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_MIN_CELL_VOLTAGE"
+    },
+    {
+      "id": "bf_bypass_vbat_warning_cell_voltage_too_low",
+      "description": "vbat_warning_cell_voltage abaixo de 3.3 V/célula (310 -> 3.10 V) deve falhar fechado.",
+      "append_lines": ["set vbat_warning_cell_voltage = 310"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.warning_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_WARNING_CELL_VOLTAGE"
+    },
+    {
+      "id": "bf_bypass_vbat_warning_below_min",
+      "description": "vbat_warning_cell_voltage menor que vbat_min_cell_voltage (330 < 370) deve falhar fechado.",
+      "append_lines": [
+        "set vbat_min_cell_voltage = 370",
+        "set vbat_warning_cell_voltage = 330"
+      ],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.warning_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_WARNING_CELL_VOLTAGE"
     }
   ],
   "radio_profile_vectors": [
