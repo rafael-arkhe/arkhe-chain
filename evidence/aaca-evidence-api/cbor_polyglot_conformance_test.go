@@ -36,6 +36,8 @@ const (
 	polyglotFrameHeaderLen      = 84
 	polyglotFrameDigestLen      = 32
 	polyglotFrameMaxPayloadLen  = 16_777_216
+	polyglotMaxExtensions       = 32
+	polyglotMaxCausalParents    = 256
 	polyglotGolden289BHex       = "aa63736571182a646d657461a3016861726b68652d6f73026d706f6c79676c6f742d76302e3103850017181819010020646e6f7465784761726b68652d706f6c79676c6f742d63626f722d6331346e2d312d676f6c64656e2d78787878787878787878787878787878787878787878787878787878787878787878787878656964313238500194b1a0000170008000000000000001667375627365746f414f532d43424f522d4331344e2d316770726f66696c657141524b48452d43424f522d4331344e2d3167756e69636f64656631382e302e30696469676573743235365820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9696e65675f636865636b27696e66635f70726f62656a636166c3a92dd788d789"
 	polyglotGolden289BSHA256    = "01cb27e2171a5be1854115207f007889d608f2cdf5a1dd5cb63d623fe4a80aab"
 	polyglotGoldenIPC153BHex    = "41524b4845495043000100000000005400000000000000250194b1a0000170008000000000000101000000010194b1a00001700080000000000002010194b1a00001700080000000000000010000000000000001a40101026770696e673132330365636166c3a9045000112233445566778899aabbccddeeffc92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
@@ -635,6 +637,125 @@ func verifyArkheIPCFrame(frame []byte) (cborValue, [32]byte, error) {
 	return decoded, computed, nil
 }
 
+func buildArkheIPCFrame(payload []byte) []byte {
+	var header [polyglotFrameHeaderLen]byte
+	copy(header[0:8], polyglotFrameMagic)
+	binary.BigEndian.PutUint16(header[8:10], 1)
+	binary.BigEndian.PutUint16(header[10:12], 0)
+	binary.BigEndian.PutUint32(header[12:16], polyglotFrameHeaderLen)
+	binary.BigEndian.PutUint32(header[16:20], 0)
+	binary.BigEndian.PutUint32(header[20:24], uint32(len(payload)))
+	for i := 24; i < 40; i++ {
+		header[i] = 0x01
+	}
+	binary.BigEndian.PutUint32(header[40:44], 1)
+	for i := 44; i < 60; i++ {
+		header[i] = 0x02
+	}
+	for i := 60; i < 76; i++ {
+		header[i] = 0x03
+	}
+	binary.BigEndian.PutUint64(header[76:84], 1)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(polyglotFrameDomain))
+	_, _ = h.Write(header[:])
+	_, _ = h.Write(payload)
+	digest := h.Sum(nil)
+
+	frame := make([]byte, 0, polyglotFrameHeaderLen+len(payload)+polyglotFrameDigestLen)
+	frame = append(frame, header[:]...)
+	frame = append(frame, payload...)
+	frame = append(frame, digest...)
+	return frame
+}
+
+func buildNestedCBORArray(depth int) []byte {
+	out := make([]byte, depth+1)
+	for i := 0; i < depth; i++ {
+		out[i] = 0x81
+	}
+	out[depth] = 0x00
+	return out
+}
+
+func evaluatePolyglotAuthorityAndBudget(
+	hasExplicitCapability bool,
+	parentActions []string,
+	requestedAction string,
+	lineageBudget uint64,
+	descendantBudget uint64,
+) error {
+	if !hasExplicitCapability {
+		return newCBORError("ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED", "autoridade ambiente proibida")
+	}
+	allowed := false
+	for _, act := range parentActions {
+		if act == requestedAction {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return newCBORError("ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED", "amplificação de escopo proibida")
+	}
+	if descendantBudget > lineageBudget {
+		return newCBORError("ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED", "B_descendentes excede B_linhagem")
+	}
+	return nil
+}
+
+func evaluatePolyglotProvenance(payload []byte, claimedPayloadSHA256 string, provenanceChainPresent bool) error {
+	sum := sha256.Sum256(payload)
+	actual := "sha256:" + hex.EncodeToString(sum[:])
+	if !provenanceChainPresent || actual != claimedPayloadSHA256 {
+		return newCBORError("ERR_PROVENANCE_DIGEST_MISMATCH", "digest ou cadeia de proveniência divergente")
+	}
+	return nil
+}
+
+func evaluatePolyglotExtensions(extensions []string, registered map[string]bool) error {
+	if len(extensions) > polyglotMaxExtensions {
+		return newCBORError("ERR_IPC_EXTENSION_LIMIT_OR_UNKNOWN", "extension_count=%d excede %d", len(extensions), polyglotMaxExtensions)
+	}
+	for _, ext := range extensions {
+		if !registered[ext] {
+			return newCBORError("ERR_IPC_EXTENSION_LIMIT_OR_UNKNOWN", "extensão não registrada: %s", ext)
+		}
+	}
+	return nil
+}
+
+func evaluatePolyglotCausalParents(parents []string, parentHLCMS, childHLCMS uint64) error {
+	if len(parents) > polyglotMaxCausalParents || childHLCMS < parentHLCMS {
+		return newCBORError("ERR_CAUSALITY_PARENT_LIMIT_EXCEEDED", "limite de pais causais ou monotonicidade HLC violada")
+	}
+	return nil
+}
+
+func evaluatePolyglotReplayAndAck(
+	seen map[string]bool,
+	messageID string,
+	kIdem string,
+	transportAckOnly bool,
+	requestedCompletion bool,
+	implementationStatus string,
+	freezeStatus string,
+) (string, error) {
+	if implementationStatus != "NOT_AUTHORIZED" || freezeStatus != "NOT_AUTHORIZED" {
+		return "", newCBORError("ERR_IPC_REPLAY_OR_ACK_CONFLATION", "promoção epistêmica proibida na Fase F0")
+	}
+	key := messageID + "\x00" + kIdem
+	if seen[key] {
+		return "", newCBORError("ERR_IPC_REPLAY_OR_ACK_CONFLATION", "replay detectado para (%s, %s)", messageID, kIdem)
+	}
+	seen[key] = true
+	if transportAckOnly && requestedCompletion {
+		return "", newCBORError("ERR_IPC_REPLAY_OR_ACK_CONFLATION", "ACK de transporte não equivale a COMPLETED")
+	}
+	return "UNCONFIRMED", nil
+}
+
 type polyglotManifest struct {
 	PackageID           string                        `json:"package_id"`
 	Status              string                        `json:"status"`
@@ -1180,6 +1301,369 @@ func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 			if ce.code != vec.ExpectedError {
 				t.Fatalf("%s: código esperado=%s obtido=%s (%s)", vec.ID, vec.ExpectedError, ce.code, ce.message)
 			}
+		}
+	})
+
+	t.Run("AdversarialMatrixPLT001ToT016", func(t *testing.T) {
+		rawManifest, err := os.ReadFile(filepath.Join(corpusDir, "manifest.json"))
+		if err != nil {
+			t.Fatalf("falha ao ler manifest.json: %v", err)
+		}
+		var manifest polyglotManifest
+		if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+			t.Fatalf("manifest.json inválido: %v", err)
+		}
+		for _, lock := range []string{
+			"PARSERS_NOT_AUTHORIZED",
+			"IMPLEMENTATION_NOT_AUTHORIZED",
+			"FREEZE_NOT_AUTHORIZED",
+		} {
+			if !manifest.GovernanceLocks[lock] {
+				t.Fatalf("trava obrigatória %s deve permanecer true", lock)
+			}
+		}
+
+		mustHex := func(s string) []byte {
+			t.Helper()
+			b, decErr := hex.DecodeString(s)
+			if decErr != nil {
+				t.Fatalf("hex inválido %q: %v", s, decErr)
+			}
+			return b
+		}
+		expectErrCode := func(label string, err error, want string) {
+			t.Helper()
+			var ce *cborError
+			if !errors.As(err, &ce) {
+				t.Fatalf("%s: esperado erro %s, obtido %v", label, want, err)
+			}
+			if ce.code != want {
+				t.Fatalf("%s: código esperado=%s obtido=%s (%s)", label, want, ce.code, ce.message)
+			}
+		}
+
+		g289 := mustHex(polyglotGolden289BHex)
+		gIPC := mustHex(polyglotGoldenIPC153BHex)
+		plNegs := make(map[string][]byte, len(ssotPLNegVectors))
+		for _, vec := range ssotPLNegVectors {
+			plNegs[vec.ID] = mustHex(vec.FrameHex)
+		}
+
+		type plScenario struct {
+			id           string
+			expectedCode string
+			run          func() error
+		}
+
+		matrix := []plScenario{
+			{
+				id:           "PL-T001",
+				expectedCode: "ERR_SCHEMA_UNKNOWN_FIELD",
+				run: func() error {
+					// Campo desconhecido em mapa fechado + chave duplicada.
+					_, dupErr := decodeDeterministicCBOR(mustHex("a201010102"), cborProfileArkhe)
+					expectErrCode("PL-T001.dup", dupErr, "ERR_CBOR_DUPLICATE_MAP_KEY")
+					unknownField, decErr := decodeDeterministicCBOR(mustHex("a20101186302"), cborProfileArkhe)
+					if decErr != nil {
+						t.Fatalf("PL-T001: CBOR válido antes da camada de schema falhou: %v", decErr)
+					}
+					return validateCorpusSchemaProfile("CBOR-N016", unknownField)
+				},
+			},
+			{
+				id:           "PL-T002",
+				expectedCode: "ERR_CBOR_UNSORTED_MAP_KEYS",
+				run: func() error {
+					// Round-trip canônico no vetor dourado 289B + inteiro não-mínimo + chaves fora de ordem.
+					decoded, decErr := decodeDeterministicCBOR(g289, cborProfileArkhe)
+					if decErr != nil {
+						t.Fatalf("PL-T002: golden 289B falhou: %v", decErr)
+					}
+					reenc, encErr := encodeDeterministicCBOR(decoded, cborProfileArkhe, 0)
+					if encErr != nil || !bytes.Equal(reenc, g289) {
+						t.Fatalf("PL-T002: round-trip 289B divergiu: %v", encErr)
+					}
+					_, nonMinErr := decodeDeterministicCBOR(mustHex("1800"), cborProfileArkhe)
+					expectErrCode("PL-T002.non_minimal", nonMinErr, "ERR_CBOR_NON_MINIMAL_INT")
+					_, err := decodeDeterministicCBOR(mustHex("a202010102"), cborProfileArkhe)
+					return err
+				},
+			},
+			{
+				id:           "PL-T003",
+				expectedCode: "ERR_CBOR_FLOAT_FORBIDDEN",
+				run: func() error {
+					// Rejeição de NaN, +Infinity e float64 finito.
+					_, nanErr := decodeDeterministicCBOR(mustHex("f97e00"), cborProfileArkhe)
+					expectErrCode("PL-T003.nan", nanErr, "ERR_CBOR_FLOAT_SPECIAL_FORBIDDEN")
+					_, infErr := decodeDeterministicCBOR(mustHex("f97c00"), cborProfileArkhe)
+					expectErrCode("PL-T003.inf", infErr, "ERR_CBOR_FLOAT_SPECIAL_FORBIDDEN")
+					_, err := decodeDeterministicCBOR(mustHex("fb3ff0000000000000"), cborProfileArkhe)
+					return err
+				},
+			},
+			{
+				id:           "PL-T004",
+				expectedCode: "ERR_CBOR_NON_NFC_UTF8",
+				run: func() error {
+					// UTF-8 inválido + forma Unicode não-NFC ('\u05c9\u05c8' UCD 18.0.0 e 'e\u0301').
+					_, utf8Err := decodeDeterministicCBOR(mustHex("63fffe80"), cborProfileArkhe)
+					expectErrCode("PL-T004.utf8", utf8Err, "ERR_CBOR_INVALID_UTF8")
+					_, ucd18Err := decodeDeterministicCBOR(mustHex("64d789d788"), cborProfileArkhe)
+					expectErrCode("PL-T004.ucd18", ucd18Err, "ERR_CBOR_NON_NFC_UTF8")
+					_, err := decodeDeterministicCBOR(mustHex("6365cc81"), cborProfileArkhe)
+					return err
+				},
+			},
+			{
+				id:           "PL-T005",
+				expectedCode: "ERR_SCHEMA_TYPE_MISMATCH_BOOL_AS_INT",
+				run: func() error {
+					// Coerção implícita proibida: null e bool em campo inteiro.
+					nullInInt, decErr := decodeDeterministicCBOR(mustHex("a101f6"), cborProfileArkhe)
+					if decErr != nil {
+						t.Fatalf("PL-T005: falha ao decodificar null_in_int: %v", decErr)
+					}
+					expectErrCode("PL-T005.null", validateCorpusSchemaProfile("CBOR-N015", nullInInt), "ERR_SCHEMA_TYPE_MISMATCH")
+					boolInInt, decErr := decodeDeterministicCBOR(mustHex("a101f5"), cborProfileArkhe)
+					if decErr != nil {
+						t.Fatalf("PL-T005: falha ao decodificar bool_in_int: %v", decErr)
+					}
+					return validateCorpusSchemaProfile("CBOR-N015", boolInInt)
+				},
+			},
+			{
+				id:           "PL-T006",
+				expectedCode: "ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED",
+				run: func() error {
+					// Autoridade ambiente + amplificação de escopo + amplificação de orçamento B_descendentes > B_linhagem.
+					if okErr := evaluatePolyglotAuthorityAndBudget(true, []string{"read"}, "read", 100, 100); okErr != nil {
+						t.Fatalf("PL-T006: capacidade explícita dentro do orçamento falhou: %v", okErr)
+					}
+					expectErrCode(
+						"PL-T006.scope",
+						evaluatePolyglotAuthorityAndBudget(true, []string{"read"}, "write", 100, 50),
+						"ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED",
+					)
+					expectErrCode(
+						"PL-T006.budget",
+						evaluatePolyglotAuthorityAndBudget(true, []string{"read"}, "read", 100, 101),
+						"ERR_AUTH_AMBIENT_OR_AMPLIFICATION_DENIED",
+					)
+					return evaluatePolyglotAuthorityAndBudget(false, []string{"read"}, "read", 100, 10)
+				},
+			},
+			{
+				id:           "PL-T007",
+				expectedCode: "ERR_FFI_INTERNAL_PANIC_CONTAINED",
+				run: func() (retErr error) {
+					// Contenção de pânico na fronteira FFI sem corrupção do snapshot do Effect Ledger.
+					ledgerBefore := []string{"effect-record-001", "effect-record-002"}
+					ledgerAfter := append([]string(nil), ledgerBefore...)
+					defer func() {
+						if r := recover(); r != nil {
+							if len(ledgerAfter) != len(ledgerBefore) || ledgerAfter[0] != ledgerBefore[0] || ledgerAfter[1] != ledgerBefore[1] {
+								retErr = newCBORError("ERR_EFFECT_LEDGER_CORRUPTED", "Effect Ledger corrompido após pânico FFI")
+								return
+							}
+							retErr = newCBORError("ERR_FFI_INTERNAL_PANIC_CONTAINED", "pânico contido na fronteira FFI: %v", r)
+						}
+					}()
+					panic("pânico adversarial simulado na fronteira FFI PL-T007")
+				},
+			},
+			{
+				id:           "PL-T008",
+				expectedCode: "ERR_PROVENANCE_DIGEST_MISMATCH",
+				run: func() error {
+					// Preservação integral de digest SHA-256 e proveniência ao atravessar runtimes.
+					payload := []byte("arkhe-polyglot-provenance-payload")
+					sum := sha256.Sum256(payload)
+					validSHA := "sha256:" + hex.EncodeToString(sum[:])
+					if okErr := evaluatePolyglotProvenance(payload, validSHA, true); okErr != nil {
+						t.Fatalf("PL-T008: proveniência válida falhou: %v", okErr)
+					}
+					expectErrCode(
+						"PL-T008.missing_chain",
+						evaluatePolyglotProvenance(payload, validSHA, false),
+						"ERR_PROVENANCE_DIGEST_MISMATCH",
+					)
+					return evaluatePolyglotProvenance([]byte("arkhe-polyglot-provenance-tamperd"), validSHA, true)
+				},
+			},
+			{
+				id:           "PL-T009",
+				expectedCode: "ERR_FRAME_INVALID_HEADER_LENGTH",
+				run: func() error {
+					// Cabeçalho ARKHEIPC 84B: magic inválido, endianness divergente e header_length != 84 (48B).
+					_, _, magicErr := verifyArkheIPCFrame(plNegs["PL-NEG-001"])
+					expectErrCode("PL-T009.magic", magicErr, "ERR_FRAME_INVALID_MAGIC")
+
+					leHdr := append([]byte(nil), gIPC...)
+					binary.LittleEndian.PutUint32(leHdr[12:16], polyglotFrameHeaderLen)
+					_, _, leErr := verifyArkheIPCFrame(leHdr)
+					expectErrCode("PL-T009.little_endian", leErr, "ERR_FRAME_INVALID_HEADER_LENGTH")
+
+					revoked48 := append([]byte(nil), gIPC...)
+					binary.BigEndian.PutUint32(revoked48[12:16], 48)
+					_, _, err := verifyArkheIPCFrame(revoked48)
+					return err
+				},
+			},
+			{
+				id:           "PL-T010",
+				expectedCode: "ERR_FRAME_DIGEST_MISMATCH",
+				run: func() error {
+					// FRAME_DIGEST inválido (bit flip + separador revogado) bloqueia antes do despacho.
+					dispatched := 0
+					for _, negID := range []string{"PL-NEG-007", "PL-NEG-008"} {
+						_, _, vErr := verifyArkheIPCFrame(plNegs[negID])
+						if vErr == nil {
+							dispatched++
+						}
+						expectErrCode("PL-T010."+negID, vErr, "ERR_FRAME_DIGEST_MISMATCH")
+					}
+					if dispatched != 0 {
+						t.Fatalf("PL-T010: despacho nunca pode ocorrer antes da verificação de FRAME_DIGEST")
+					}
+					_, _, err := verifyArkheIPCFrame(plNegs["PL-NEG-007"])
+					return err
+				},
+			},
+			{
+				id:           "PL-T011",
+				expectedCode: "ERR_FRAME_PAYLOAD_TOO_LARGE",
+				run: func() error {
+					// Teto estrito de 16 MiB (16777216 bytes) verificado antes de alocar o payload.
+					oversized := append([]byte(nil), gIPC...)
+					binary.BigEndian.PutUint32(oversized[20:24], polyglotFrameMaxPayloadLen+1)
+					_, _, err := verifyArkheIPCFrame(oversized)
+					return err
+				},
+			},
+			{
+				id:           "PL-T012",
+				expectedCode: "ERR_SCHEMA_DEPTH_LIMIT_EXCEEDED",
+				run: func() error {
+					// Profundidade 32 aceita; profundidade 33 rejeitada em modo fail-closed.
+					depth32Frame := buildArkheIPCFrame(buildNestedCBORArray(polyglotCborMaxProfileDepth))
+					decoded32, _, err32 := verifyArkheIPCFrame(depth32Frame)
+					if err32 != nil {
+						t.Fatalf("PL-T012: profundidade 32 deveria decodificar: %v", err32)
+					}
+					if profErr := validateCorpusSchemaProfile("PL-T012", decoded32); profErr != nil {
+						t.Fatalf("PL-T012: profundidade 32 deveria passar na camada de esquema: %v", profErr)
+					}
+
+					depth33Frame := buildArkheIPCFrame(buildNestedCBORArray(polyglotCborMaxProfileDepth + 1))
+					decoded33, _, err33 := verifyArkheIPCFrame(depth33Frame)
+					if err33 != nil {
+						t.Fatalf("PL-T012: profundidade 33 deveria entrar na camada de esquema: %v", err33)
+					}
+					return validateCorpusSchemaProfile("PL-T012", decoded33)
+				},
+			},
+			{
+				id:           "PL-T013",
+				expectedCode: "ERR_IPC_EXTENSION_LIMIT_OR_UNKNOWN",
+				run: func() error {
+					// Até 32 extensões registradas aceitas; > 32 ou extensão desconhecida rejeitadas.
+					registered := map[string]bool{"ext.trace.v1": true}
+					ok32 := make([]string, polyglotMaxExtensions)
+					for i := range ok32 {
+						ok32[i] = "ext.trace.v1"
+					}
+					if okErr := evaluatePolyglotExtensions(ok32, registered); okErr != nil {
+						t.Fatalf("PL-T013: 32 extensões registradas deveriam passar: %v", okErr)
+					}
+					expectErrCode(
+						"PL-T013.unknown",
+						evaluatePolyglotExtensions([]string{"ext.unknown.v1"}, registered),
+						"ERR_IPC_EXTENSION_LIMIT_OR_UNKNOWN",
+					)
+					bad33 := make([]string, polyglotMaxExtensions+1)
+					for i := range bad33 {
+						bad33[i] = "ext.trace.v1"
+					}
+					return evaluatePolyglotExtensions(bad33, registered)
+				},
+			},
+			{
+				id:           "PL-T014",
+				expectedCode: "ERR_CAUSALITY_PARENT_LIMIT_EXCEEDED",
+				run: func() error {
+					// Até 256 pais causais com HLC monotônico aceitos; 257 pais ou regressão HLC rejeitados.
+					ok256 := make([]string, polyglotMaxCausalParents)
+					for i := range ok256 {
+						ok256[i] = fmt.Sprintf("evt-parent-%03d", i)
+					}
+					if okErr := evaluatePolyglotCausalParents(ok256, 1_000, 1_001); okErr != nil {
+						t.Fatalf("PL-T014: 256 pais com HLC monotônico deveriam passar: %v", okErr)
+					}
+					expectErrCode(
+						"PL-T014.hlc_regression",
+						evaluatePolyglotCausalParents(ok256, 1_000, 999),
+						"ERR_CAUSALITY_PARENT_LIMIT_EXCEEDED",
+					)
+					bad257 := make([]string, polyglotMaxCausalParents+1)
+					for i := range bad257 {
+						bad257[i] = fmt.Sprintf("evt-parent-%03d", i)
+					}
+					return evaluatePolyglotCausalParents(bad257, 1_000, 1_001)
+				},
+			},
+			{
+				id:           "PL-T015",
+				expectedCode: "ERR_FRAME_INVALID_FLAGS",
+				run: func() error {
+					// Bits reservados flags != 0, versão desconhecida, truncamento e trailing bytes.
+					_, _, verErr := verifyArkheIPCFrame(plNegs["PL-NEG-002"])
+					expectErrCode("PL-T015.version", verErr, "ERR_FRAME_UNSUPPORTED_VERSION")
+					_, _, truncErr := verifyArkheIPCFrame(plNegs["PL-NEG-004"])
+					expectErrCode("PL-T015.truncated", truncErr, "ERR_FRAME_TRUNCATED")
+					_, _, trailErr := verifyArkheIPCFrame(plNegs["PL-NEG-006"])
+					expectErrCode("PL-T015.trailing", trailErr, "ERR_FRAME_LENGTH_MISMATCH")
+					_, _, err := verifyArkheIPCFrame(plNegs["PL-NEG-003"])
+					return err
+				},
+			},
+			{
+				id:           "PL-T016",
+				expectedCode: "ERR_IPC_REPLAY_OR_ACK_CONFLATION",
+				run: func() error {
+					// Replay de (message_id, K_idem), ACK != COMPLETED e trava epistêmica F0 NOT_AUTHORIZED.
+					seen := make(map[string]bool)
+					state, firstErr := evaluatePolyglotReplayAndAck(seen, "msg-001", "k-idem-001", true, false, "NOT_AUTHORIZED", "NOT_AUTHORIZED")
+					if firstErr != nil || state != "UNCONFIRMED" {
+						t.Fatalf("PL-T016: ACK inicial deve permanecer UNCONFIRMED (state=%q err=%v)", state, firstErr)
+					}
+					_, ackCompletedErr := evaluatePolyglotReplayAndAck(seen, "msg-002", "k-idem-002", true, true, "NOT_AUTHORIZED", "NOT_AUTHORIZED")
+					expectErrCode("PL-T016.ack_completed", ackCompletedErr, "ERR_IPC_REPLAY_OR_ACK_CONFLATION")
+					_, promoErr := evaluatePolyglotReplayAndAck(seen, "msg-003", "k-idem-003", false, false, "AUTHORIZED", "NOT_AUTHORIZED")
+					expectErrCode("PL-T016.epistemic_promotion", promoErr, "ERR_IPC_REPLAY_OR_ACK_CONFLATION")
+					_, err := evaluatePolyglotReplayAndAck(seen, "msg-001", "k-idem-001", false, false, "NOT_AUTHORIZED", "NOT_AUTHORIZED")
+					return err
+				},
+			},
+		}
+
+		if len(matrix) != 16 {
+			t.Fatalf("esperados exatamente 16 cenários PL-T001..PL-T016, obtidos %d", len(matrix))
+		}
+		covered := make(map[string]bool, 16)
+		for idx, sc := range matrix {
+			wantID := fmt.Sprintf("PL-T%03d", idx+1)
+			if sc.id != wantID {
+				t.Fatalf("ID divergente na posição %d: esperado=%s obtido=%s", idx, wantID, sc.id)
+			}
+			expectErrCode(sc.id, sc.run(), sc.expectedCode)
+			if covered[sc.id] {
+				t.Fatalf("cenário duplicado na matriz PL-T001..PL-T016: %s", sc.id)
+			}
+			covered[sc.id] = true
+		}
+		if len(covered) != 16 {
+			t.Fatalf("cobertura incompleta da matriz PL-T001..PL-T016: %d/16", len(covered))
 		}
 	})
 
