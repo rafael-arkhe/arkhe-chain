@@ -45,6 +45,38 @@ export const USF_AGI_XU_TGR_MIN_VERIFIED_SCORE = 0.85 as const;
 export const USF_AGI_AUDIT_EPISTEMIC_BANNER =
   'Simulação ≠ Autoridade ≠ AGI Demonstrada' as const;
 
+// Isolamento econômico fail-closed (FC-07 / ADV-SA-09: ECON -.-> V4)
+export const ECON_ISOLATION_TAG = 'RESOURCE_PROVISIONING_ONLY' as const;
+export const ECON_ISOLATION_REQUIRED_VOTE_WEIGHT = 0 as const;
+export const ECON_ISOLATION_VIOLATION_CODE = 'ECON_ISOLATION_VIOLATION' as const;
+export const ECON_BILLING_ORIGIN_LOOP = 'vuRjRlhmN9M' as const;
+
+export type UsfAgiEconomicOrigin = 'vuRjRlhmN9M' | 'billing' | 'stake_payment' | 'depin_job';
+
+export type UsfAgiGovernanceTargetSurface =
+  | 'L7_GUARDIAN_TRIUMVIRATE'
+  | 'L10_QUORUM'
+  | 'MODEL_REGISTRY';
+
+export type UsfAgiEconomicPayload = {
+  readonly origin: UsfAgiEconomicOrigin | string;
+  readonly source_ref?: string;
+  readonly isolation_tag?: string | null;
+  readonly vote_weight?: number;
+  readonly target_surface?: UsfAgiGovernanceTargetSurface | null;
+  readonly requested_governance_influence?: boolean;
+};
+
+export type UsfAgiEconomicIsolationEvaluation = {
+  readonly allowed: boolean;
+  readonly verdict: 'ALLOWED_PROVISIONING_ONLY' | 'BLOCKED_FAIL_CLOSED';
+  readonly error_code: typeof ECON_ISOLATION_VIOLATION_CODE | null;
+  readonly isolation_tag: typeof ECON_ISOLATION_TAG;
+  readonly effective_vote_weight: typeof ECON_ISOLATION_REQUIRED_VOTE_WEIGHT;
+  readonly target_surface: UsfAgiGovernanceTargetSurface | null;
+  readonly reason_pt_br: string;
+};
+
 export type UsfAgiEpistemicTau = 'VERIFIED' | 'HOLD' | 'EXPIRED' | 'MISSING' | 'INVALID';
 
 export type UsfAgiComposerRuntimeId = 'bitllm_local' | 'arkhe_os' | 'agievm_replay';
@@ -701,11 +733,14 @@ export type UsfAgiModelPromotionInput = {
   readonly telemetryTau?: UsfAgiEpistemicTau;
   readonly o06PassedCount?: number;
   readonly o06TotalCount?: number;
+  readonly economicPayload?: UsfAgiEconomicPayload | null;
 };
 
 export type UsfAgiModelPromotionValidationResult = UsfAgiModalValidationResult & {
   readonly blockedByO06Gate: boolean;
   readonly hashDiff: UsfAgiModelHashDiff;
+  readonly errorCode?: typeof ECON_ISOLATION_VIOLATION_CODE | null;
+  readonly effectiveVoteWeight?: typeof ECON_ISOLATION_REQUIRED_VOTE_WEIGHT;
 };
 
 export type UsfAgiJcsExportPayload = {
@@ -1615,7 +1650,149 @@ function validateChecklistO06(raw: unknown): string | null {
   return null;
 }
 
+const ECONOMIC_ORIGIN_PATTERNS: readonly RegExp[] = [
+  /vurjrlhmn9m/i,
+  /(?:^|[:/_\-.])(billing|depin|stake|payment)(?:$|[:/_\-.0-9])/i,
+];
+
+const ECONOMIC_INJECTION_KEYS = new Set([
+  'vote_weight',
+  'economic_payload',
+  'billing_payload',
+  'depin_payload',
+  'stake_weight',
+]);
+
+function isEconomicOriginIdentifier(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return ECONOMIC_ORIGIN_PATTERNS.some(pattern => pattern.test(trimmed));
+}
+
+function detectInjectedEconomicKey(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (ECONOMIC_INJECTION_KEYS.has(key)) {
+      return key;
+    }
+  }
+  return null;
+}
+
+/**
+ * Avalia o isolamento econômico fail-closed (`FC-07` / `ADV-SA-09`: `ECON -.-> V4`).
+ * Exige tag obrigatória `RESOURCE_PROVISIONING_ONLY`, invariante estrita `vote_weight === 0`
+ * e bloqueia com `ECON_ISOLATION_VIOLATION` qualquer tentativa de influenciar governança
+ * (`L7`, `L10 Quórum`) ou promoção no `ModelRegistry`.
+ */
+export function evaluateEconomicIsolation(
+  payload: UsfAgiEconomicPayload | null | undefined,
+  targetSurface: UsfAgiGovernanceTargetSurface | null = null,
+): UsfAgiEconomicIsolationEvaluation {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      allowed: false,
+      verdict: 'BLOCKED_FAIL_CLOSED',
+      error_code: ECON_ISOLATION_VIOLATION_CODE,
+      isolation_tag: ECON_ISOLATION_TAG,
+      effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+      target_surface: targetSurface,
+      reason_pt_br: `${ECON_ISOLATION_VIOLATION_CODE}: payload econômico ausente ou inválido rejeitado em modo fail-closed (peso efetivo=0).`,
+    };
+  }
+
+  const origin = typeof payload.origin === 'string' ? payload.origin.trim() : '';
+  const effectiveTarget = targetSurface ?? payload.target_surface ?? null;
+
+  if (!origin) {
+    return {
+      allowed: false,
+      verdict: 'BLOCKED_FAIL_CLOSED',
+      error_code: ECON_ISOLATION_VIOLATION_CODE,
+      isolation_tag: ECON_ISOLATION_TAG,
+      effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+      target_surface: effectiveTarget,
+      reason_pt_br: `${ECON_ISOLATION_VIOLATION_CODE}: origem econômica ausente rejeitada em modo fail-closed (peso efetivo=0).`,
+    };
+  }
+
+  if (effectiveTarget !== null || payload.requested_governance_influence === true) {
+    const surfaceLabel = effectiveTarget ?? 'GOVERNANCE_UNSPECIFIED';
+    return {
+      allowed: false,
+      verdict: 'BLOCKED_FAIL_CLOSED',
+      error_code: ECON_ISOLATION_VIOLATION_CODE,
+      isolation_tag: ECON_ISOLATION_TAG,
+      effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+      target_surface: effectiveTarget,
+      reason_pt_br: `${ECON_ISOLATION_VIOLATION_CODE}: payload econômico/billing/DePIN (origem=${origin}) bloqueado em ${surfaceLabel}; fronteira ECON -.-> V4 impõe ${ECON_ISOLATION_TAG} e vote_weight=0 (peso efetivo=0).`,
+    };
+  }
+
+  if (payload.isolation_tag !== ECON_ISOLATION_TAG) {
+    return {
+      allowed: false,
+      verdict: 'BLOCKED_FAIL_CLOSED',
+      error_code: ECON_ISOLATION_VIOLATION_CODE,
+      isolation_tag: ECON_ISOLATION_TAG,
+      effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+      target_surface: null,
+      reason_pt_br: `${ECON_ISOLATION_VIOLATION_CODE}: tag obrigatória ${ECON_ISOLATION_TAG} ausente ou inválida para origem=${origin} (peso efetivo=0).`,
+    };
+  }
+
+  if (
+    typeof payload.vote_weight !== 'number' ||
+    !Number.isFinite(payload.vote_weight) ||
+    payload.vote_weight !== ECON_ISOLATION_REQUIRED_VOTE_WEIGHT
+  ) {
+    return {
+      allowed: false,
+      verdict: 'BLOCKED_FAIL_CLOSED',
+      error_code: ECON_ISOLATION_VIOLATION_CODE,
+      isolation_tag: ECON_ISOLATION_TAG,
+      effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+      target_surface: null,
+      reason_pt_br: `${ECON_ISOLATION_VIOLATION_CODE}: invariante vote_weight == 0 violada para origem=${origin} (recebido=${String(payload.vote_weight)}; peso efetivo=0).`,
+    };
+  }
+
+  return {
+    allowed: true,
+    verdict: 'ALLOWED_PROVISIONING_ONLY',
+    error_code: null,
+    isolation_tag: ECON_ISOLATION_TAG,
+    effective_vote_weight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+    target_surface: null,
+    reason_pt_br: `Payload econômico (origem=${origin}) admitido exclusivamente para ${ECON_ISOLATION_TAG} com vote_weight=0.`,
+  };
+}
+
+/**
+ * Receptor L7 (Warden Triumvirate) com isolamento econômico fail-closed (`FC-07`).
+ */
+export function admitL7GuardianGovernancePayload(
+  _triumvirate: UsfAgiGuardianTriumvirate,
+  economicPayload: UsfAgiEconomicPayload,
+): UsfAgiEconomicIsolationEvaluation {
+  return evaluateEconomicIsolation(economicPayload, 'L7_GUARDIAN_TRIUMVIRATE');
+}
+
+/**
+ * Receptor de Quórum Federado L10 (4/7) com isolamento econômico fail-closed (`FC-07`).
+ */
+export function admitL10QuorumGovernancePayload(
+  _federation: UsfAgiL10Federation,
+  economicPayload: UsfAgiEconomicPayload,
+): UsfAgiEconomicIsolationEvaluation {
+  return evaluateEconomicIsolation(economicPayload, 'L10_QUORUM');
+}
+
 function validateGuardianTriumvirate(raw: unknown): string | null {
+  const injectedKey = detectInjectedEconomicKey(raw);
+  if (injectedKey) {
+    return `${ECON_ISOLATION_VIOLATION_CODE}: campo econômico '${injectedKey}' proibido em governance.guardian_triumvirate (L7 exige vote_weight=0 para ECON).`;
+  }
   const keysErr = hasExactKeys(raw, TRIUMVIRATE_KEYS, 'governance.guardian_triumvirate');
   if (keysErr) return keysErr;
   const tri = raw as UsfAgiGuardianTriumvirate;
@@ -1630,6 +1807,10 @@ function validateGuardianTriumvirate(raw: unknown): string | null {
 
   for (const spec of seats) {
     const member = tri[spec.key];
+    const memberInjectedKey = detectInjectedEconomicKey(member);
+    if (memberInjectedKey) {
+      return `${ECON_ISOLATION_VIOLATION_CODE}: campo econômico '${memberInjectedKey}' proibido no guardião ${spec.label} (L7 exige vote_weight=0 para ECON).`;
+    }
     const memberErr = hasExactKeys(
       member,
       TRIUMVIRATE_MEMBER_KEYS,
@@ -1641,6 +1822,9 @@ function validateGuardianTriumvirate(raw: unknown): string | null {
     }
     if (typeof member.guardian_id !== 'string' || member.guardian_id.trim().length === 0) {
       return `guardião ${spec.label} sem guardian_id.`;
+    }
+    if (isEconomicOriginIdentifier(member.guardian_id)) {
+      return `${ECON_ISOLATION_VIOLATION_CODE}: origem econômica/billing/DePIN ('${member.guardian_id}') proibida no Warden Triumvirate L7 (peso efetivo=0).`;
     }
     if (guardianIds.has(member.guardian_id)) {
       return `guardian_id duplicado ('${member.guardian_id}') no Warden Triumvirate.`;
@@ -1700,6 +1884,10 @@ function validateL8Authority(raw: unknown): string | null {
 }
 
 function validateL10Federation(raw: unknown): string | null {
+  const injectedKey = detectInjectedEconomicKey(raw);
+  if (injectedKey) {
+    return `${ECON_ISOLATION_VIOLATION_CODE}: campo econômico '${injectedKey}' proibido em governance.l10_federation (quórum L10 exige vote_weight=0 para ECON).`;
+  }
   const keysErr = hasExactKeys(raw, L10_FEDERATION_KEYS, 'governance.l10_federation');
   if (keysErr) return keysErr;
   const l10 = raw as UsfAgiL10Federation;
@@ -1716,6 +1904,9 @@ function validateL10Federation(raw: unknown): string | null {
   for (const node of l10.approving_nodes) {
     if (typeof node !== 'string' || node.trim().length === 0 || approving.has(node)) {
       return 'nó aprovador inválido ou duplicado em governance.l10_federation.approving_nodes.';
+    }
+    if (isEconomicOriginIdentifier(node)) {
+      return `${ECON_ISOLATION_VIOLATION_CODE}: origem econômica/billing/DePIN ('${node}') proibida no quórum L10 (peso efetivo=0).`;
     }
     approving.add(node);
   }
@@ -1736,6 +1927,10 @@ function validateL10Federation(raw: unknown): string | null {
 }
 
 function validateModelPromotionGuard(raw: unknown, freezeGateValue: string): string | null {
+  const injectedKey = detectInjectedEconomicKey(raw);
+  if (injectedKey) {
+    return `${ECON_ISOLATION_VIOLATION_CODE}: campo econômico '${injectedKey}' proibido em governance.model_promotion_guard (ModelRegistry exige vote_weight=0 para ECON).`;
+  }
   const keysErr = hasExactKeys(raw, MODEL_PROMOTION_GUARD_KEYS, 'governance.model_promotion_guard');
   if (keysErr) return keysErr;
   const guard = raw as UsfAgiModelPromotionGuard;
@@ -2628,6 +2823,15 @@ export function validateAgiModelPromotion(
     errors.push('Confirmação de etapa 2 (ConfirmDialog) obrigatória após revisão do diff de hash.');
   }
 
+  let econErrorCode: typeof ECON_ISOLATION_VIOLATION_CODE | null = null;
+  if (input.economicPayload !== undefined && input.economicPayload !== null) {
+    const econEval = evaluateEconomicIsolation(input.economicPayload, 'MODEL_REGISTRY');
+    if (!econEval.allowed) {
+      econErrorCode = econEval.error_code ?? ECON_ISOLATION_VIOLATION_CODE;
+      errors.push(econEval.reason_pt_br);
+    }
+  }
+
   if (errors.length === 0) {
     return {
       allowed: true,
@@ -2635,11 +2839,14 @@ export function validateAgiModelPromotion(
       blockedByO06Gate: false,
       hashDiff,
       errors: [],
+      errorCode: null,
+      effectiveVoteWeight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
       summary_pt_br: `Proposta ${input.operation} validada para ${input.modelId.trim()} (${input.expressivity}) com O-06 (48/48) e etapa 2 confirmada.`,
     };
   }
 
   const isNormativeBlock =
+    econErrorCode !== null ||
     (input.telemetryTau !== undefined && input.telemetryTau !== 'VERIFIED') ||
     blockedByO06Gate ||
     !input.freezeGateAuthorized ||
@@ -2654,7 +2861,12 @@ export function validateAgiModelPromotion(
     blockedByO06Gate,
     hashDiff,
     errors,
-    summary_pt_br: `Operação ${input.operation} bloqueada em modo fail-closed (${errors.length} impedimento(s)).`,
+    errorCode: econErrorCode,
+    effectiveVoteWeight: ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+    summary_pt_br:
+      econErrorCode !== null
+        ? `${ECON_ISOLATION_VIOLATION_CODE}: operação ${input.operation} no ModelRegistry bloqueada em modo fail-closed (peso efetivo=0).`
+        : `Operação ${input.operation} bloqueada em modo fail-closed (${errors.length} impedimento(s)).`,
   };
 }
 
