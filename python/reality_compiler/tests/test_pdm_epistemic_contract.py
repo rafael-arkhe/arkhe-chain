@@ -11,11 +11,13 @@ from reality_compiler.ir_contracts import DataOrigin, EpistemicLaunderingError
 from reality_compiler.pdm_epistemic_contract import (
     AREZ_2026_REFERENCE,
     MIN_LONGITUDINAL_FIELD_DAYS,
+    PDM_CONTRACT_VERSION,
     PdmClaimScope,
     PdmDatasetContext,
     PdmEpistemicAssessment,
     PdmEpistemicBoundaryProtocol,
     PdmEpistemicOverclaimError,
+    PdmFieldValidationEvidence,
     PdmMetricReport,
     PdmSchemaValidationError,
     PdmTaskOutput,
@@ -370,3 +372,50 @@ def test_fail_closed_schema_validation_immutability_and_zero_prod_asserts() -> N
     tree = ast.parse(module_path.read_text(encoding="utf-8"))
     assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     assert assert_nodes == []
+
+
+def test_unified_xai_causal_scope_and_structured_field_validation_digest() -> None:
+    """Valida escopo causal XAI, inconsistência de dias em PdmFieldValidationEvidence e digest RFC 8785 JCS."""
+    digest_hex = "b" * 64
+    field_ev = PdmFieldValidationEvidence(
+        asset_cohort_size=3,
+        longitudinal_duration_days=90,
+        observed_failure_cycles=4,
+        field_evidence_digest_sha256=digest_hex,
+        independent_maintenance_log_verified=True,
+    )
+
+    # Inconsistência entre longitudinal_field_days explícito e field_validation.longitudinal_duration_days falha
+    with pytest.raises(PdmSchemaValidationError, match="Inconsistência"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="field-days-mismatch",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            longitudinal_field_days=45,
+            field_validation=field_ev,
+        )
+
+    # XAI causal verificado em campo longitudinal é aceito com digest determinístico de 64 hex chars
+    causal_xai = PdmXaiDisclosure(
+        method="CausalDAG-FieldVerified",
+        auditable_artifact_uri=f"sha256:{digest_hex}",
+        human_operator_reviewed=True,
+        feature_attribution_summary=("vibration_rms_hz", "lube_pressure_bar"),
+        causal_field_verified=True,
+    )
+    assessment = enforce_pdm_epistemic_boundary(
+        model_or_report_id="field-causal-xai-ok",
+        dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+        task_output=PdmTaskOutput.FAULT_DETECTION,
+        claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
+        metrics=_valid_operational_metrics(),
+        xai_disclosure=causal_xai,
+        field_validation=field_ev,
+    )
+    assert assessment.allowed is True
+    assert assessment.contract_version == PDM_CONTRACT_VERSION
+    assert assessment.longitudinal_field_days == 90
+    assert assessment.field_validation == field_ev
+    assert len(assessment.assessment_digest_sha256) == 64
