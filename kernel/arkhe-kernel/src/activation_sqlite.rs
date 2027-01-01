@@ -520,7 +520,10 @@ impl SqliteActivationStore {
             return Err("stored bundle candidate_digest diverges from active state".into());
         }
 
-        let bundle: SignedPolicyBundle = serde_json::from_str(&bundle_json)
+        let bundle_value =
+            arkhe_verify_core::parse_json_value_no_duplicate_keys(bundle_json.as_bytes())
+                .map_err(|e| format!("corrupted persisted SignedPolicyBundle JSON: {e}"))?;
+        let bundle: SignedPolicyBundle = serde_json::from_value(bundle_value)
             .map_err(|e| format!("corrupted persisted SignedPolicyBundle JSON: {e}"))?;
 
         Ok(Some(LoadedActiveBundle {

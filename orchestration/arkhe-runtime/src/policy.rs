@@ -476,8 +476,25 @@ pub fn parse_trust_store_json_with_options(
     options: TrustStoreLoadOptions,
 ) -> Result<TrustStore, String> {
     const LABEL: &str = "trust_store";
+    const ALLOWED_V2_TOP_LEVEL_FIELDS: &[&str] = &[
+        "version",
+        "keys",
+        "anchors",
+        "revocation_epoch",
+        "min_revocation_epoch",
+        "snapshot_ttl_seconds",
+        "snapshot_fetched_at",
+        "snapshot_issued_at",
+        // Cabeçalho canônico de `GovernanceTrustRegistry` (v2).
+        "registry_id",
+        "threshold",
+        "min_distinct_orgs",
+        "min_distinct_jurisdictions",
+        "min_independent_custody",
+    ];
     let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid trust store JSON: {e}"))?;
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(raw.as_bytes())
+            .map_err(|e| format!("invalid trust store JSON: {e}"))?;
     let obj = value
         .as_object()
         .ok_or_else(|| "invalid trust store JSON: expected top-level JSON object".to_string())?;
@@ -505,6 +522,14 @@ pub fn parse_trust_store_json_with_options(
             TrustStoreFreshness::default(),
             options,
         );
+    }
+
+    for key in obj.keys() {
+        if !ALLOWED_V2_TOP_LEVEL_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "invalid trust store JSON: unknown field {key:?} in structured Trust Registry v2 payload"
+            ));
+        }
     }
 
     let snapshot_fetched_at = match parse_optional_i64_field(obj, "snapshot_fetched_at", LABEL)? {
@@ -617,7 +642,9 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
 
     let bundle_raw = read_env_json("ARKHE_POLICY_BUNDLE_PATH", "ARKHE_POLICY_BUNDLE_JSON")?
         .ok_or("ARKHE_POLICY_BUNDLE_PATH or ARKHE_POLICY_BUNDLE_JSON is required")?;
-    let bundle: SignedPolicyBundle = serde_json::from_str(&bundle_raw)
+    let bundle_value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bundle_raw.as_bytes())
+        .map_err(|e| format!("invalid signed policy bundle JSON: {e}"))?;
+    let bundle: SignedPolicyBundle = serde_json::from_value(bundle_value)
         .map_err(|e| format!("invalid signed policy bundle JSON: {e}"))?;
 
     let min_version = match env::var("ARKHE_POLICY_MIN_VERSION") {
@@ -633,7 +660,10 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
         "ARKHE_AUTH_POLICY_CONTEXT_JSON",
     )? {
         Some(raw) => {
-            let ctx: AuthenticatedPolicyContext = serde_json::from_str(&raw)
+            let ctx_value =
+                arkhe_verify_core::parse_json_value_no_duplicate_keys(raw.as_bytes())
+                    .map_err(|e| format!("invalid authenticated policy context JSON: {e}"))?;
+            let ctx: AuthenticatedPolicyContext = serde_json::from_value(ctx_value)
                 .map_err(|e| format!("invalid authenticated policy context JSON: {e}"))?;
             Some(ctx)
         }

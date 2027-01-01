@@ -216,7 +216,9 @@ pub(crate) fn run_verify_spdx(
         .context("system clock overflow")?,
     };
     let bundle_bytes = bounded_release_read(policy_bundle_path, 512 * 1024)?;
-    let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
+    let bundle_value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bundle_bytes)
+        .with_context(|| format!("parse policy bundle {policy_bundle_path}"))?;
+    let bundle: SignedPolicyBundle = serde_json::from_value(bundle_value)
         .with_context(|| format!("parse policy bundle {policy_bundle_path}"))?;
     let trust_bytes = bounded_release_read(trust_store_path, 65_536)?;
     let trust_json =
@@ -566,8 +568,9 @@ mod tests {
 
     #[test]
     fn verify_release_spdx_rejects_duplicate_bundle_keys() {
+        use arkhe_core::formal_proof::LicensePolicy;
         use arkhe_governance::license_policy::{
-            adopted_obligation_table, sign_license_policy_bundle, LicensePolicy,
+            adopted_obligation_table, sign_license_policy_bundle,
         };
         use ed25519_dalek::SigningKey;
         use std::collections::BTreeMap;

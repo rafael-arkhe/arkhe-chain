@@ -198,7 +198,11 @@ pub fn load_verified_license_policy(
 
 /// Load a deployment [`TrustStore`] from a JSON object mapping `key_id -> 64-char hex Ed25519 public key`.
 pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, LicensePolicyLoadError> {
-    let map: BTreeMap<String, String> = serde_json::from_str(raw).map_err(|e| {
+    let value =
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(raw.as_bytes()).map_err(|e| {
+            LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}"))
+        })?;
+    let map: BTreeMap<String, String> = serde_json::from_value(value).map_err(|e| {
         LicensePolicyLoadError::InvalidLicensePolicy(format!("trust store JSON: {e}"))
     })?;
     let mut store = TrustStore::new();
