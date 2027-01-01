@@ -5,6 +5,7 @@
 //! e `WireGuard` (peer-to-peer autenticado por chave pública Curve25519), com proibição
 //! explícita de execução em runtimes stateless (ex.: Vercel).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -29,6 +30,10 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
+
+use crate::pqc_transport::{
+    derive_wireguard_pq_psk, PqcTransportPolicy, WireGuardPqcPsk, ENV_OMNINODE_PQC_STRICT,
+};
 
 /// Variáveis de ambiente que identificam runtimes stateless proibidos para Domínio B.
 pub const PROHIBITED_STATELESS_ENV_VARS: &[&str] = &[
@@ -309,6 +314,12 @@ pub enum OverlayDialError {
     /// Erro de E/S subjacente.
     #[error("erro de E/S no overlay de privacidade: {0}")]
     Io(#[from] std::io::Error),
+
+    /// Túnel `WireGuard` sem `PresharedKey` pós-quântica (PQ-PSK) sob `pqc_strict`.
+    #[error(
+        "FAIL_CLOSED: túnel WireGuard sem PQ-PSK pós-quântica (ML-KEM-1024) rejeitado sob pqc_strict para par '{peer_key_hex}'"
+    )]
+    MissingPqcPsk { peer_key_hex: String },
 }
 
 /// Garante que o gateway de privacidade está executando em Domínio B (daemon/serviço com estado),
@@ -950,12 +961,15 @@ pub struct WireGuardPeerEntry {
     pub tunnel_endpoint: SocketAddr,
 }
 
-/// Configuração do adaptador `WireGuard` peer-to-peer.
+/// Configuração do adaptador `WireGuard` peer-to-peer com suporte a `PresharedKey`
+/// pós-quântica (PQ-PSK derivada de `ML-KEM-1024`) e enforcement *fail-closed* sob `pqc_strict`.
 #[derive(Clone, Debug)]
 pub struct WireGuardOverlayConfig {
     pub interface_name: String,
     pub peers: Vec<WireGuardPeerEntry>,
     pub dial_timeout: Duration,
+    pub pqc_policy: PqcTransportPolicy,
+    peer_pqc_psks: HashMap<WireGuardPeerPublicKey, WireGuardPqcPsk>,
 }
 
 impl WireGuardOverlayConfig {
@@ -975,7 +989,56 @@ impl WireGuardOverlayConfig {
             interface_name,
             peers,
             dial_timeout,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
+            peer_pqc_psks: HashMap::new(),
         })
+    }
+
+    /// Define a política PQC (`HybridPreferred` ou `PqcStrict`) aplicada aos túneis `WireGuard`.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, pqc_policy: PqcTransportPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
+    }
+
+    /// Anexa uma [`WireGuardPqcPsk`] pré-derivada a um par `WireGuard` autenticado.
+    #[must_use]
+    pub fn with_peer_pqc_psk(
+        mut self,
+        peer_key: WireGuardPeerPublicKey,
+        psk: WireGuardPqcPsk,
+    ) -> Self {
+        self.peer_pqc_psks.insert(peer_key, psk);
+        self
+    }
+
+    /// Deriva deterministicamente uma [`WireGuardPqcPsk`] a partir do segredo compartilhado
+    /// `ML-KEM-1024` (via BLAKE3 com separação de domínio) e a vincula ao `remote_pubkey`.
+    pub fn derive_and_attach_peer_psk(
+        &mut self,
+        local_pubkey: &WireGuardPeerPublicKey,
+        remote_pubkey: &WireGuardPeerPublicKey,
+        ml_kem_1024_shared_secret: &[u8; 32],
+        context_label: &[u8],
+    ) -> Result<WireGuardPqcPsk, OverlayDialError> {
+        let psk = derive_wireguard_pq_psk(
+            ml_kem_1024_shared_secret,
+            &local_pubkey.0,
+            &remote_pubkey.0,
+            context_label,
+        )
+        .map_err(|err| OverlayDialError::InvalidConfig(err.to_string()))?;
+        self.peer_pqc_psks.insert(*remote_pubkey, psk.clone());
+        Ok(psk)
+    }
+
+    /// Consulta a [`WireGuardPqcPsk`] configurada para `peer_key`, se presente.
+    #[must_use]
+    pub fn peer_pqc_psk(&self, peer_key: &WireGuardPeerPublicKey) -> Option<&WireGuardPqcPsk> {
+        self.peer_pqc_psks
+            .iter()
+            .find(|(k, _)| k.ct_eq(peer_key))
+            .map(|(_, v)| v)
     }
 }
 
@@ -1080,6 +1143,21 @@ impl OverlayDialer for WireGuardOverlayDialer {
                     peer_key_hex: public_key.to_hex(),
                 });
             };
+
+            if (self.config.pqc_policy.is_pqc_strict()
+                || self.config.pqc_policy.require_wireguard_pqc_psk)
+                && self.config.peer_pqc_psk(public_key).is_none()
+            {
+                tracing::warn!(
+                    service = "omninode",
+                    overlay = "wireguard",
+                    peer_key = %public_key,
+                    "Túnel WireGuard sem PQ-PSK pós-quântica (ML-KEM-1024) rejeitado sob pqc_strict (fail-closed)"
+                );
+                return Err(OverlayDialError::MissingPqcPsk {
+                    peer_key_hex: public_key.to_hex(),
+                });
+            }
 
             let iface = self.tunnel_probe.interface_name().to_string();
             if !self.tunnel_probe.is_tunnel_active() {
@@ -1268,6 +1346,10 @@ pub enum OverlayError {
         target: String,
         reason: String,
     },
+    #[error(
+        "interface WireGuard '{interface}' sem PQ-PSK pós-quântica (ML-KEM-1024) rejeitada sob pqc_strict (fail-closed)"
+    )]
+    MissingPqcPsk { interface: String },
 }
 
 impl From<OverlayError> for io::Error {
@@ -1277,7 +1359,8 @@ impl From<OverlayError> for io::Error {
                 io::ErrorKind::InvalidInput
             }
             OverlayError::ClearnetFallbackForbidden { .. }
-            | OverlayError::ClearnetDialBlocked { .. } => io::ErrorKind::PermissionDenied,
+            | OverlayError::ClearnetDialBlocked { .. }
+            | OverlayError::MissingPqcPsk { .. } => io::ErrorKind::PermissionDenied,
             OverlayError::TorSidecarUnreachable { .. }
             | OverlayError::WireGuardInterfaceAbsent { .. }
             | OverlayError::WireGuardInterfaceDown { .. } => io::ErrorKind::ConnectionRefused,
@@ -1319,6 +1402,12 @@ pub struct PrivacyOverlayPolicy {
     pub probe_timeout: Duration,
     /// Deve permanecer `false` para qualquer `mode != PrivacyMode::Standard` (`I-06`).
     pub allow_clearnet_fallback: bool,
+    /// Política PQC aplicada aos túneis WireGuard (`HybridPreferred` ou `PqcStrict`).
+    #[serde(default)]
+    pub pqc_policy: PqcTransportPolicy,
+    /// Indica se a `PresharedKey` pós-quântica (ML-KEM-1024) está configurada no túnel WireGuard.
+    #[serde(default)]
+    pub wireguard_pqc_psk_configured: bool,
 }
 
 impl Default for PrivacyOverlayPolicy {
@@ -1336,6 +1425,8 @@ impl PrivacyOverlayPolicy {
             wireguard_interface: None,
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
             allow_clearnet_fallback: true,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
+            wireguard_pqc_psk_configured: false,
         }
     }
 
@@ -1347,6 +1438,8 @@ impl PrivacyOverlayPolicy {
             wireguard_interface: None,
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
             allow_clearnet_fallback: false,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
+            wireguard_pqc_psk_configured: false,
         }
     }
 
@@ -1358,6 +1451,8 @@ impl PrivacyOverlayPolicy {
             wireguard_interface: Some(interface.into()),
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
             allow_clearnet_fallback: false,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
+            wireguard_pqc_psk_configured: false,
         }
     }
 
@@ -1370,12 +1465,28 @@ impl PrivacyOverlayPolicy {
             wireguard_interface: Some(interface.into()),
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
             allow_clearnet_fallback: false,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
+            wireguard_pqc_psk_configured: false,
         }
     }
 
     /// Ajusta o timeout aplicado à sonda de saúde do sidecar.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
+        self
+    }
+
+    /// Define a política PQC (`HybridPreferred` ou `PqcStrict`) aplicada ao overlay.
+    #[must_use]
+    pub fn with_pqc_policy(mut self, pqc_policy: PqcTransportPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
+    }
+
+    /// Sinaliza que o túnel WireGuard possui `PresharedKey` derivada de `ML-KEM-1024`.
+    #[must_use]
+    pub fn with_wireguard_pqc_psk(mut self, configured: bool) -> Self {
+        self.wireguard_pqc_psk_configured = configured;
         self
     }
 
@@ -1576,6 +1687,13 @@ impl PrivacyOverlayPolicy {
                 )));
             };
             validate_interface_name(iface)?;
+            if (self.pqc_policy.is_pqc_strict() || self.pqc_policy.require_wireguard_pqc_psk)
+                && !self.wireguard_pqc_psk_configured
+            {
+                return Err(OverlayError::MissingPqcPsk {
+                    interface: iface.clone(),
+                });
+            }
         }
 
         self.enforce_with_core_enforcer(detect_runtime_domain(), true, current_unix_secs())
@@ -1709,12 +1827,50 @@ impl PrivacyOverlayPolicy {
             None
         };
 
+        let pqc_policy = match lookup(ENV_OMNINODE_PQC_STRICT) {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => PqcTransportPolicy::hybrid_preferred(),
+                "true" | "1" => PqcTransportPolicy::pqc_strict(),
+                other => {
+                    return Err(OverlayError::InvalidPolicy(format!(
+                        "{ENV_OMNINODE_PQC_STRICT} inválido ('{other}'): use true/false ou 1/0"
+                    )));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => PqcTransportPolicy::hybrid_preferred(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(OverlayError::InvalidPolicy(format!(
+                    "{ENV_OMNINODE_PQC_STRICT} contém bytes UTF-8 inválidos"
+                )));
+            }
+        };
+
+        let wireguard_pqc_psk_configured = match lookup("OMNINODE_WG_PQC_PSK_CONFIGURED") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => false,
+                "true" | "1" => true,
+                other => {
+                    return Err(OverlayError::InvalidPolicy(format!(
+                        "OMNINODE_WG_PQC_PSK_CONFIGURED inválido ('{other}'): use true/false ou 1/0"
+                    )));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => false,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(OverlayError::InvalidPolicy(
+                    "OMNINODE_WG_PQC_PSK_CONFIGURED contém bytes UTF-8 inválidos".to_string(),
+                ));
+            }
+        };
+
         let policy = Self {
             mode,
             tor_socks_addr,
             wireguard_interface,
             probe_timeout,
             allow_clearnet_fallback,
+            pqc_policy,
+            wireguard_pqc_psk_configured,
         };
         policy.validate()?;
         Ok(policy)
