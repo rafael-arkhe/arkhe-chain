@@ -2753,6 +2753,46 @@ EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS: frozenset[RealityExtension] = f
         RealityExtension.QUANTUM,
     }
 )
+EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID = "MT50apLf6HA"
+EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03 = "H03"
+EXPERIMENTAL_NANOPHOTONICS_EXCLUDED_QUALIFICATION_SCOPES: frozenset[str] = frozenset(
+    {
+        EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+        "3GLRNV1z9q4",
+    }
+)
+EXPERIMENTAL_NANOPHOTONICS_RAY_TRACING_TOKENS: frozenset[str] = frozenset(
+    {
+        "ray_tracing_ideal",
+        "ray-tracing ideal",
+        "ideal_ray_tracing",
+        "zemax_ideal",
+        "zemax",
+    }
+)
+EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS: frozenset[str] = frozenset(
+    {
+        "post_selected_regime_forbids_deterministic_scalable_generation",
+        "optical_bench_only_forbids_quantum_gate_fidelity_measured",
+        "ray_tracing_ideal_not_equal_bench_prism_dichroic",
+        "hardware_rd_h03_boundary_requires_mt50aplf6ha_without_pv_qualification",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ExperimentalRegimeLocks:
+    """Travas epistêmicas de regime e fronteira sincronizadas com ARKHE-EXP-NANOPHOTONICS-DEVICES-CONTRACT-v0.1."""
+
+    post_selected_regime: bool = False
+    deterministic_scalable_generation: bool = False
+    optical_bench_only: bool = False
+    quantum_gate_fidelity_measured: bool = False
+    ray_tracing_ideal: bool = False
+    bench_measurement_claimed: bool = False
+    hardware_rd_loop_id: str | None = None
+    hardware_rd_domain: str | None = None
+    h03_pv_module_qualified: bool = False
 
 
 class ExperimentalEvidenceTier(str, Enum):
@@ -3151,11 +3191,23 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
     @property
     def supported_extensions(self) -> frozenset[RealityExtension]: ...
 
+    @property
+    def regime_invariants(self) -> frozenset[str]: ...
+
     def get_tier_spec(
         self, tier: ExperimentalEvidenceTier | str
     ) -> ExperimentalTierMappingSpec: ...
 
     def register_ontology(self, registry: OntologyRegistry) -> None: ...
+
+    def validate_regime_locks(
+        self,
+        locks: ExperimentalRegimeLocks,
+        *,
+        tier: ExperimentalEvidenceTier | str | None = None,
+        category: EpistemicCategory | str | None = None,
+        origin: DataOrigin | str | None = None,
+    ) -> None: ...
 
     def parse_node(
         self,
@@ -3174,6 +3226,14 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
         source_id: str | None = None,
         observation_record: RawObservationRecord | None = None,
         metadata: Mapping[str, Any] | None = None,
+        post_selected_regime: bool | None = None,
+        deterministic_scalable_generation: bool | None = None,
+        optical_bench_only: bool | None = None,
+        quantum_gate_fidelity_measured: bool | None = None,
+        ray_tracing_ideal: bool | None = None,
+        hardware_rd_loop_id: str | None = None,
+        hardware_rd_domain: str | None = None,
+        h03_pv_module_qualified: bool | None = None,
     ) -> EpistemicNode: ...
 
     def promote_node(
@@ -3207,6 +3267,26 @@ class ExperimentalNanophotonicsProfile:
     def supported_extensions(self) -> frozenset[RealityExtension]:
         """Extensões ontológicas permitidas pelo perfil (``RealityIR.Physical`` e ``RealityIR.Quantum``)."""
         return EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS
+
+    @property
+    def regime_invariants(self) -> frozenset[str]:
+        """Conjunto canônico de invariantes de regime/fronteira do contrato v0.1."""
+        return EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS
+
+    def validate_regime_locks(
+        self,
+        locks: ExperimentalRegimeLocks,
+        *,
+        tier: ExperimentalEvidenceTier | str | None = None,
+        category: EpistemicCategory | str | None = None,
+        origin: DataOrigin | str | None = None,
+    ) -> None:
+        """Valida travas fail-closed de regime e fronteira (implementado no commit de validação)."""
+        if not isinstance(locks, ExperimentalRegimeLocks):
+            raise EpistemicLaunderingError(
+                f"locks deve ser ExperimentalRegimeLocks; recebido {type(locks).__name__}."
+            )
+        _ = (tier, category, origin)
 
     def get_tier_spec(self, tier: ExperimentalEvidenceTier | str) -> ExperimentalTierMappingSpec:
         """Retorna a especificação normativa imutável de uma camada de ``ExperimentalEvidenceTier``."""
@@ -3260,8 +3340,26 @@ class ExperimentalNanophotonicsProfile:
         source_id: str | None = None,
         observation_record: RawObservationRecord | None = None,
         metadata: Mapping[str, Any] | None = None,
+        post_selected_regime: bool | None = None,
+        deterministic_scalable_generation: bool | None = None,
+        optical_bench_only: bool | None = None,
+        quantum_gate_fidelity_measured: bool | None = None,
+        ray_tracing_ideal: bool | None = None,
+        hardware_rd_loop_id: str | None = None,
+        hardware_rd_domain: str | None = None,
+        h03_pv_module_qualified: bool | None = None,
     ) -> EpistemicNode:
         """Valida o contrato fail-closed da camada experimental e delega a criação ao ``EpistemicParser``."""
+        _ = (
+            post_selected_regime,
+            deterministic_scalable_generation,
+            optical_bench_only,
+            quantum_gate_fidelity_measured,
+            ray_tracing_ideal,
+            hardware_rd_loop_id,
+            hardware_rd_domain,
+            h03_pv_module_qualified,
+        )
         resolved_tier = _coerce_experimental_tier(tier)
         spec = EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS[resolved_tier]
         resolved_category = _coerce_category(category)
