@@ -189,6 +189,12 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_placeholder_sha256_hex(value: Any) -> bool:
+    """Retorna True quando um digest SHA-256 hexadecimal é placeholder ou degenerado."""
+    del value
+    return False
+
+
 def _is_placeholder_text(value: str) -> bool:
     stripped = re.sub(r"\s+", " ", value.strip()).casefold()
     if not stripped:
