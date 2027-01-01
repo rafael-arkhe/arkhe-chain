@@ -151,6 +151,7 @@ class DriftVerdictStatus(str, Enum):
     REJECTED_QUALITY_REGRESSION = "REJECTED_QUALITY_REGRESSION"
     REJECTED_PRESTO_LEAKAGE = "REJECTED_PRESTO_LEAKAGE"
     REJECTED_PRESTO_CLAIM_BOUNDARY = "REJECTED_PRESTO_CLAIM_BOUNDARY"
+    REJECTED_COMPARABILITY_VIOLATION = "REJECTED_COMPARABILITY_VIOLATION"
     REJECTED_INVALID_RECORD = "REJECTED_INVALID_RECORD"
 
 
@@ -503,6 +504,34 @@ class PrestoClaimAndStatVerdict(Protocol):
         ...
 
 
+@runtime_checkable
+class MetricComparabilityVerdict(Protocol):
+    """Protocolo fino stdlib-only de veredito da auditoria de comparabilidade (Eixo 4)."""
+
+    @property
+    def passed(self) -> bool:
+        """Indica aprovação simultânea dos 6 controles do Eixo 4."""
+        ...
+
+    @property
+    def reasons(self) -> tuple[str, ...]:
+        """Códigos de rejeição fail-closed (vazio quando `passed=True`)."""
+        ...
+
+    @property
+    def receipt_digest(self) -> str:
+        """Digest SHA-256 canônico JCS (RFC 8785) do recibo de comparabilidade."""
+        ...
+
+    def compute_receipt_digest(self) -> str:
+        """Recalcula o digest SHA-256 canônico JCS do recibo de comparabilidade."""
+        ...
+
+    def verify_fail_closed(self) -> MetricComparabilityVerdict:
+        """Valida integridade estrutural e criptográfica em modo fail-closed."""
+        ...
+
+
 @dataclass(frozen=True)
 class PrestoClaimAndStatReceipt:
     """Implementação canônica stdlib-only de `PrestoClaimAndStatVerdict`."""
@@ -717,6 +746,7 @@ class DriftEnvelope:
     required_circular_ablation_features: tuple[str, ...] = ()
     presto_dataset_kind: str | None = None
     presto_claimed_scope: str | None = None
+    comparability_audit_receipt_digest: str | None = None
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -870,6 +900,14 @@ class DriftEnvelope:
             if self.presto_claimed_scope is None
             else _normalize_presto_claimed_scope(self.presto_claimed_scope, "presto_claimed_scope")
         )
+        comparability_audit_receipt_digest = (
+            None
+            if self.comparability_audit_receipt_digest is None
+            else _require_non_zero_hex(
+                self.comparability_audit_receipt_digest,
+                "comparability_audit_receipt_digest",
+            )
+        )
         canonical: dict[str, Any] = {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
@@ -903,6 +941,8 @@ class DriftEnvelope:
             canonical["presto_dataset_kind"] = presto_dataset_kind
         if presto_claimed_scope is not None:
             canonical["presto_claimed_scope"] = presto_claimed_scope
+        if comparability_audit_receipt_digest is not None:
+            canonical["comparability_audit_receipt_digest"] = comparability_audit_receipt_digest
         return canonical
 
     def compute_envelope_digest(self) -> str:
@@ -932,6 +972,7 @@ class EvalRunRecord:
     presto_dataset_kind: str | None = None
     presto_claimed_scope: str | None = None
     presto_stat_validation_receipt_digest: str | None = None
+    comparability_audit_receipt_digest: str | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -957,6 +998,7 @@ class EvalRunRecord:
         presto_dataset_kind: str | None = None,
         presto_claimed_scope: str | None = None,
         presto_stat_validation_receipt_digest: str | None = None,
+        comparability_audit_receipt_digest: str | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -1050,6 +1092,7 @@ class EvalRunRecord:
             presto_dataset_kind=presto_dataset_kind,
             presto_claimed_scope=presto_claimed_scope,
             presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
+            comparability_audit_receipt_digest=comparability_audit_receipt_digest,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -1130,6 +1173,14 @@ class EvalRunRecord:
                 "presto_stat_validation_receipt_digest",
             )
         )
+        comparability_audit_receipt_digest = (
+            None
+            if self.comparability_audit_receipt_digest is None
+            else _require_non_zero_hex(
+                self.comparability_audit_receipt_digest,
+                "comparability_audit_receipt_digest",
+            )
+        )
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
         canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
@@ -1163,6 +1214,8 @@ class EvalRunRecord:
             canonical["presto_stat_validation_receipt_digest"] = (
                 presto_stat_validation_receipt_digest
             )
+        if comparability_audit_receipt_digest is not None:
+            canonical["comparability_audit_receipt_digest"] = comparability_audit_receipt_digest
         return canonical
 
     def compute_record_digest(self) -> str:
@@ -1277,6 +1330,7 @@ class ExperimentTracker(Protocol):
         checked_at: int | None = None,
         presto_verdict: PrestoLeakageVerdict | None = None,
         presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
+        comparability_verdict: MetricComparabilityVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência contra `DriftEnvelope` em modo fail-closed."""
         ...
@@ -1328,6 +1382,7 @@ def evaluate_drift_envelope(
     checked_at: int | None = None,
     presto_verdict: PrestoLeakageVerdict | None = None,
     presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
+    comparability_verdict: MetricComparabilityVerdict | None = None,
 ) -> DriftCheckVerdict:
     """Avalia um `EvalRunRecord` contra `DriftEnvelope` em modo estritamente fail-closed."""
     if not isinstance(record, EvalRunRecord):
@@ -1353,6 +1408,7 @@ def evaluate_drift_envelope(
     has_missing = False
     has_presto_violation = False
     has_presto_claim_violation = False
+    has_comparability_violation = False
     has_drift_violation = False
     has_latency_violation = False
 
@@ -1651,6 +1707,81 @@ def evaluate_drift_envelope(
                     reasons.append(PRESTO_REASON_STAT_RECEIPT_MISMATCH)
                 has_presto_claim_violation = True
 
+    envelope_comparability_digest = canonical_envelope.get("comparability_audit_receipt_digest")
+    record_comparability_digest = canonical_record.get("comparability_audit_receipt_digest")
+    artifact_comparability_digest = canonical_record["artifact_digests"].get(
+        "comparability_audit_receipt_sha256"
+    )
+
+    if (
+        record_comparability_digest is not None
+        and artifact_comparability_digest is not None
+        and record_comparability_digest != artifact_comparability_digest
+    ):
+        if "comparability_audit_receipt_digest_mismatch" not in reasons:
+            reasons.append("comparability_audit_receipt_digest_mismatch")
+        has_comparability_violation = True
+
+    if comparability_verdict is not None:
+        if not isinstance(comparability_verdict, MetricComparabilityVerdict):
+            raise MlopsTrackingError(
+                "comparability_verdict deve implementar o protocolo MetricComparabilityVerdict.",
+                reason="invalid_comparability_verdict",
+            )
+        try:
+            comparability_verdict.verify_fail_closed()
+            computed_comp_digest = comparability_verdict.compute_receipt_digest()
+        except Exception as exc:
+            raise MlopsTrackingError(
+                f"FAIL_CLOSED: recibo de comparabilidade inválido: {exc}",
+                reason="invalid_comparability_verdict",
+            ) from exc
+        if comparability_verdict.receipt_digest != computed_comp_digest:
+            if "comparability_audit_receipt_digest_mismatch" not in reasons:
+                reasons.append("comparability_audit_receipt_digest_mismatch")
+            has_comparability_violation = True
+        if (
+            envelope_comparability_digest is not None
+            and computed_comp_digest != envelope_comparability_digest
+        ):
+            if "comparability_audit_receipt_digest_mismatch" not in reasons:
+                reasons.append("comparability_audit_receipt_digest_mismatch")
+            has_comparability_violation = True
+        if (
+            record_comparability_digest is not None
+            and computed_comp_digest != record_comparability_digest
+        ):
+            if "comparability_audit_receipt_digest_mismatch" not in reasons:
+                reasons.append("comparability_audit_receipt_digest_mismatch")
+            has_comparability_violation = True
+        if not comparability_verdict.passed:
+            has_comparability_violation = True
+            for comp_reason in comparability_verdict.reasons:
+                if comp_reason not in reasons:
+                    reasons.append(comp_reason)
+
+    if envelope_comparability_digest is not None:
+        effective_record_comp_digest = record_comparability_digest or artifact_comparability_digest
+        if effective_record_comp_digest is None:
+            if "missing_comparability_audit_receipt_digest" not in reasons:
+                reasons.append("missing_comparability_audit_receipt_digest")
+            has_missing = True
+        elif effective_record_comp_digest != envelope_comparability_digest:
+            if "comparability_audit_receipt_digest_mismatch" not in reasons:
+                reasons.append("comparability_audit_receipt_digest_mismatch")
+            has_comparability_violation = True
+
+        comp_passed_metric = metrics.get("comparability_audit_passed")
+        if comp_passed_metric is not None:
+            if comp_passed_metric not in (0.0, 1.0):
+                if "invalid_comparability_audit_passed" not in reasons:
+                    reasons.append("invalid_comparability_audit_passed")
+                has_missing = True
+            elif comp_passed_metric != 1.0:
+                if "comparability_audit_failed" not in reasons:
+                    reasons.append("comparability_audit_failed")
+                has_comparability_violation = True
+
     derived_state = _derive_epistemic_state(
         canonical_record,
         passed_artifact_checks=not reasons,
@@ -1678,6 +1809,9 @@ def evaluate_drift_envelope(
         passed = False
     elif has_presto_claim_violation:
         status = DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY
+        passed = False
+    elif has_comparability_violation:
+        status = DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
         passed = False
     elif has_missing:
         status = DriftVerdictStatus.REJECTED_INVALID_RECORD
@@ -1833,6 +1967,13 @@ class MlflowOrLocalTracker:
             mlflow_tags["arkhe.presto_stat_validation_receipt_digest"] = canonical_record[
                 "presto_stat_validation_receipt_digest"
             ]
+        if canonical_record.get("comparability_audit_receipt_digest") is not None:
+            mlflow_params["comparability_audit_receipt_digest"] = canonical_record[
+                "comparability_audit_receipt_digest"
+            ]
+            mlflow_tags["arkhe.comparability_audit_receipt_digest"] = canonical_record[
+                "comparability_audit_receipt_digest"
+            ]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -1872,6 +2013,7 @@ class MlflowOrLocalTracker:
         checked_at: int | None = None,
         presto_verdict: PrestoLeakageVerdict | None = None,
         presto_claim_verdict: PrestoClaimAndStatVerdict | None = None,
+        comparability_verdict: MetricComparabilityVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência fail-closed e persiste o veredito no ledger local."""
         verdict = evaluate_drift_envelope(
@@ -1880,6 +2022,7 @@ class MlflowOrLocalTracker:
             checked_at=checked_at,
             presto_verdict=presto_verdict,
             presto_claim_verdict=presto_claim_verdict,
+            comparability_verdict=comparability_verdict,
         )
         canonical_verdict = verdict.to_canonical_dict()
         verdict_digest = sha256_jcs_canonical(canonical_verdict)
@@ -1951,6 +2094,9 @@ class MlflowOrLocalTracker:
                 presto_claimed_scope=payload.get("presto_claimed_scope"),
                 presto_stat_validation_receipt_digest=payload.get(
                     "presto_stat_validation_receipt_digest"
+                ),
+                comparability_audit_receipt_digest=payload.get(
+                    "comparability_audit_receipt_digest"
                 ),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
