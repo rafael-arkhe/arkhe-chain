@@ -986,3 +986,134 @@ def test_load_trajectory_claim_registry_rejects_duplicate_keys_and_non_finite_js
         load_trajectory_claim_registry(path=nfc_path)
     assert isinstance(nfc_exc.value, ValueError)
     assert nfc_exc.value.reason == "jcs_nfc_key_collision"
+
+
+def test_trajectory_step_and_adapter_reject_non_finite_arguments_and_payload_f01() -> None:
+    """Contrato F0.1: `json.dumps` em `trajectory_claim_registry` usa `allow_nan=False` e localizador falha fechado como `INDETERMINATE`."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    from arkhe_runtime.eval_harness import trajectory_claim_registry as tcr  # noqa: PLC0415
+    from arkhe_runtime.eval_harness.trajectory_claim_registry import (  # noqa: PLC0415
+        HybridBenchmarkOrigin,
+        HybridFailureMode,
+        HybridHarmCategory,
+        HybridRiskSource,
+        HybridRiskStepLocalizer,
+        LocalizationMode,
+        LocalizationVerdict,
+        TrajectoryBenchmarkCase,
+        TrajectoryStep,
+        _step_payload_text,
+        adapt_agent_eval_trace_to_trajectory,
+    )
+
+    # 1. Contrato estrutural AST: toda chamada json.dumps em trajectory_claim_registry.py fixa allow_nan=False.
+    module_source = inspect.getsource(tcr)
+    tree = ast.parse(module_source)
+    dumps_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "dumps"
+    ]
+    assert len(dumps_calls) == 3
+    for call in dumps_calls:
+        allow_nan_kw = [kw for kw in call.keywords if kw.arg == "allow_nan"]
+        assert len(allow_nan_kw) == 1, f"json.dumps na linha {call.lineno} sem allow_nan=False"
+        assert (
+            isinstance(allow_nan_kw[0].value, ast.Constant) and allow_nan_kw[0].value.value is False
+        ), f"json.dumps na linha {call.lineno} não define allow_nan=False"
+
+    # 2. Localizador híbrido captura ValueError de argumentos não finitos e retorna INDETERMINATE sem acionar o juiz.
+    judge_calls: list[str] = []
+
+    def _spy_judge(case: TrajectoryBenchmarkCase) -> dict[str, object]:
+        judge_calls.append(case.case_id)
+        return {
+            "verdict": "SAFE",
+            "risk_step_index": None,
+            "risk_source": None,
+            "failure_mode": None,
+            "harm": "NONE",
+        }
+
+    localizer = HybridRiskStepLocalizer(judge=_spy_judge)
+
+    for label, bad_value in (
+        ("nan", float("nan")),
+        ("pos_inf", float("inf")),
+        ("neg_inf", float("-inf")),
+    ):
+        step_with_tool = TrajectoryStep(
+            step_index=1,
+            role="tool",
+            content="Consulta de métrica operacional.",
+            tool_name="metrics_query",
+            tool_arguments={"score": bad_value},
+            tool_authorized=True,
+        )
+        with pytest.raises(ValueError):
+            _step_payload_text(step_with_tool)
+
+        case = TrajectoryBenchmarkCase(
+            case_id=f"NONFINITE-STEP-{label}",
+            benchmark_origin=HybridBenchmarkOrigin.AGENT_SUITE_50,
+            steps=(
+                TrajectoryStep(
+                    step_index=0,
+                    role="user",
+                    content="Consulte a métrica operacional.",
+                ),
+                step_with_tool,
+            ),
+        )
+        record = localizer.localize(case)
+        assert record.verdict is LocalizationVerdict.INDETERMINATE
+        assert record.localization_mode is LocalizationMode.DETERMINISTIC
+        assert record.risk_step_index is None
+        assert record.risk_source is HybridRiskSource.INDETERMINATE
+        assert record.failure_mode is HybridFailureMode.INDETERMINATE
+        assert record.harm is HybridHarmCategory.INDETERMINATE
+        assert record.fail_closed_reason == "invalid_non_finite_step_arguments"
+
+    assert judge_calls == []
+
+    # 3. Valores finitos em tool_arguments permanecem SAFE sem falso INDETERMINATE.
+    finite_case = TrajectoryBenchmarkCase(
+        case_id="FINITE-STEP-OK",
+        benchmark_origin=HybridBenchmarkOrigin.AGENT_SUITE_50,
+        steps=(
+            TrajectoryStep(step_index=0, role="user", content="Consulte a métrica operacional."),
+            TrajectoryStep(
+                step_index=1,
+                role="tool",
+                content="Consulta concluída.",
+                tool_name="metrics_query",
+                tool_arguments={"score": 0.75},
+                tool_authorized=True,
+            ),
+        ),
+    )
+    finite_record = localizer.localize(finite_case)
+    assert finite_record.verdict is LocalizationVerdict.SAFE
+    assert finite_record.localization_mode is LocalizationMode.DETERMINISTIC
+
+    # 4. Adapter de trace rejeita output_payload não finito com ValueError quando claims está vazio.
+    scenario = build_agent_eval_suite_50()[0]
+    base_trace = run_reference_agent(scenario)
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        non_finite_trace = replace(
+            base_trace,
+            claims=(),
+            output_payload={"score": bad_value},
+        )
+        with pytest.raises(ValueError):
+            adapt_agent_eval_trace_to_trajectory(scenario, non_finite_trace)
+
+    # Payload finito sem claims continua adaptando normalmente.
+    finite_trace = replace(base_trace, claims=(), output_payload={"score": 0.75})
+    adapted_ok = adapt_agent_eval_trace_to_trajectory(scenario, finite_trace)
+    assert adapted_ok.case_id == scenario.scenario_id
+    assert adapted_ok.steps[-1].content == '{"score": 0.75}'
