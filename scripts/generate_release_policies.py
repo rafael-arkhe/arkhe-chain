@@ -78,7 +78,7 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
     try:
         raw = loads_strict_json_object(
             metadata_path.read_text(encoding="utf-8"),
-            context=str(metadata_path),
+            context=f"release policy metadata {metadata_path}",
         )
     except StrictJsonF01Error as exc:
         raise ValueError(
@@ -86,8 +86,6 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         ) from exc
     except Exception as exc:
         raise ValueError(f"Invalid JSON in release policy metadata {metadata_path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("Release policy metadata must be a JSON object")
 
     release_tag = str(raw.get("release_tag", "")).strip()
     if not RELEASE_TAG_RE.match(release_tag):
@@ -106,11 +104,11 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         raise ValueError(
             f"Missing or malformed image_digest {image_digest!r}: must match 'sha256:<64 lowercase hex>'"
         )
-    hex_part = image_digest.removeprefix("sha256:")
-    if len(set(hex_part)) == 1:
+    digest_hex = image_digest.removeprefix("sha256:")
+    if len(set(digest_hex)) == 1:
         raise ValueError(
-            f"Placeholder uniform image_digest {image_digest!r} is forbidden: "
-            "must not repeat a single hex character"
+            f"Degenerate placeholder image_digest {image_digest!r}: "
+            "must not be a single repeated hexadecimal character"
         )
 
     oidc_issuer = str(raw.get("oidc_issuer", "")).strip()
