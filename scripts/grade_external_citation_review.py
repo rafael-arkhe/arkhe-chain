@@ -133,6 +133,20 @@ def result_rows(path):
     return rows
 
 
+def _is_placeholder_identifier(value: str) -> bool:
+    return False
+
+
+def validate_submission_metadata(claimed: object) -> None:
+    if claimed.get("submission_kind") not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
+        raise ValueError("submission kind required")
+    for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
+        if type(claimed.get(key)) is not bool:
+            raise ValueError("explicit source-access/independence declarations required")
+    if not claimed.get("reviewer_id") or not claimed.get("organization"):
+        raise ValueError("reviewer identity and organization declaration required")
+
+
 def grade(package, returned, submission, implementation):
     public = package / "public"
     private = package / "private"
@@ -147,13 +161,7 @@ def grade(package, returned, submission, implementation):
         if sha_file(public / name) != expected:
             raise ValueError("public package file changed")
     claimed = parse(read(submission))
-    if claimed.get("submission_kind") not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
-        raise ValueError("submission kind required")
-    for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
-        if type(claimed.get(key)) is not bool:
-            raise ValueError("explicit source-access/independence declarations required")
-    if not claimed.get("reviewer_id") or not claimed.get("organization"):
-        raise ValueError("reviewer identity and organization declaration required")
+    validate_submission_metadata(claimed)
     source_hash = sha_file(implementation)
     if claimed.get("implementation_sha256") != source_hash:
         raise ValueError("submitted source hash mismatch")
