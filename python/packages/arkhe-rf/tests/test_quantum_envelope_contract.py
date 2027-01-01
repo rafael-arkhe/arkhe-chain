@@ -429,27 +429,58 @@ def test_historical_envelope_validator_rejects_unsanitized_btc_and_puzzle71_refe
     )
 
     circuit_src = f"// {forbidden_snippet}\nOPENQASM 2.0;\nqreg q[1];\nh q[0];\n"
-    env = build_quantum_execution_envelope(
-        execution_regime="local_aer_noisy",
-        provider="qiskit_aer_simulator",
-        backend_name="historical_nisq_noisy_archive",
-        sdk_version="openqasm2-historical-archive",
-        circuit_ir_format="openqasm3",
-        circuit_hash=compute_circuit_ir_hash(circuit_src),
-        seed=None,
-        shots=128,
-        calibration_timestamp="2026-12-30T00:00:00Z",
-        noise_model_applied=True,
-        authority_eligible=False,
-        signer_id="arkhe-historical-quantum-archive",
-        signed_at="2026-12-30T00:00:00Z",
-        payload={
+    circuit_hash = compute_circuit_ir_hash(circuit_src)
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        build_quantum_execution_envelope(
+            execution_regime="local_aer_noisy",
+            provider="qiskit_aer_simulator",
+            backend_name="historical_nisq_noisy_archive",
+            sdk_version="openqasm2-historical-archive",
+            circuit_ir_format="openqasm3",
+            circuit_hash=circuit_hash,
+            seed=None,
+            shots=128,
+            calibration_timestamp="2026-12-30T00:00:00Z",
+            noise_model_applied=True,
+            authority_eligible=False,
+            signer_id="arkhe-historical-quantum-archive",
+            signed_at="2026-12-30T00:00:00Z",
+            payload={
+                "historical_archive": True,
+                "circuit_source": circuit_src,
+            },
+        )
+
+    raw_env = {
+        "schema_version": "1.1.0",
+        "execution_regime": "local_aer_noisy",
+        "provider": "qiskit_aer_simulator",
+        "backend_name": "historical_nisq_noisy_archive",
+        "sdk_version": "openqasm2-historical-archive",
+        "circuit_ir_format": "openqasm3",
+        "circuit_hash": circuit_hash,
+        "seed": None,
+        "shots": 128,
+        "calibration_timestamp": "2026-12-30T00:00:00Z",
+        "noise_model_applied": True,
+        "authority_eligible": False,
+        "provenance_signature": {
+            "algorithm": "sha256-envelope-digest-v1",
+            "payload_sha256": "",
+            "signature_hex": "",
+            "signer_id": "arkhe-historical-quantum-archive",
+            "signed_at": "2026-12-30T00:00:00Z",
+        },
+        "payload": {
             "historical_archive": True,
             "circuit_source": circuit_src,
         },
-    )
+    }
+    digest = _canonical_provenance_sha256(raw_env)
+    raw_env["provenance_signature"]["payload_sha256"] = digest
+    raw_env["provenance_signature"]["signature_hex"] = digest
     with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
-        validate_historical_quantum_envelope(json.dumps(env), schema_path=SCHEMA_PATH)
+        validate_historical_quantum_envelope(json.dumps(raw_env), schema_path=SCHEMA_PATH)
 
 
 def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_flag() -> None:
@@ -607,3 +638,46 @@ def test_schema_and_python_reject_plasma_noise_in_ideal_and_empty_historical_sou
         schema_validator.validate(empty_hist)
     with pytest.raises(QuantumEnvelopeError, match="circuit_source"):
         validate_quantum_execution_envelope(empty_hist, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    "forbidden_note",
+    [
+        "contains forbidden krackpot marker",
+        "bc1p69jvvzlf0fcfnceh67s6v3ctcdgcdydy6hl6fermqf7f0r8y0pyq5efn47",
+        "bc1q5n4c8ey736k72e8jhd5uyuaquzte7ze0en04wj",
+        "Puzzle 71",
+    ],
+)
+def test_validate_quantum_execution_envelope_rejects_forbidden_historical_patterns(
+    forbidden_note: str,
+) -> None:
+    """Paridade fail-closed Python↔Rust: historical_archive=True rejeita padrões proibidos em validate_quantum_execution_envelope."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    artifact = (
+        REPO_ROOT
+        / "python"
+        / "packages"
+        / "arkhe-quantum-validator"
+        / "historical"
+        / "circuit_513_encoding.envelope.json"
+    )
+    env = json.loads(artifact.read_text(encoding="utf-8"))
+    validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+    tampered = copy.deepcopy(env)
+    tampered["payload"]["note"] = forbidden_note
+    digest = _canonical_provenance_sha256(tampered)
+    tampered["provenance_signature"]["payload_sha256"] = digest
+    tampered["provenance_signature"]["signature_hex"] = digest
+
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        validate_quantum_execution_envelope(tampered, schema_path=SCHEMA_PATH)
+
+    with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
+        parse_quantum_envelope_json(json.dumps(tampered), schema_path=SCHEMA_PATH)
