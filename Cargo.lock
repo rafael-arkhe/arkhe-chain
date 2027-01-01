@@ -1066,6 +1066,7 @@ name = "arkhe-flow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-strict-json",
  "clap",
  "ed25519-dalek",
  "hex",
@@ -1073,7 +1074,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "unicode-normalization",
 ]
 
 [[package]]
