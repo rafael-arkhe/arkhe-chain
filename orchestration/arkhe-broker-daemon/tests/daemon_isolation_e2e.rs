@@ -1664,6 +1664,47 @@ async fn broker_daemon_rejects_external_effect_without_verified_p8_p7_p6_envelop
     }
     assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
 
+    // 2b. Envelope válido mas com canonical_agent_id != job.requested_by deve ser rejeitado com UNVERIFIED_IDENTITY_SCOPE.
+    let wrong_actor_env = build_scoped_dispatch_envelope(
+        "impostor-agent",
+        "auth-dec-wrong-actor",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        3,
+    );
+    let op_wrong_actor = Digest32::blake3(b"agi-env-e2e", b"wrong-actor");
+    store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_wrong_actor,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({
+            "amount_cents": 1500,
+            "agi_protocol_envelope": wrong_actor_env,
+        }),
+        Digest32([2u8; 32]),
+    );
+    let outcome = daemon
+        .process_one(now)
+        .await
+        .expect("process_one deve rejeitar ator divergente");
+    match outcome {
+        ProcessOutcome::RejectedByAgiProtocol { code, .. } => {
+            assert_eq!(code, AgiProtocolRejectionCode::UnverifiedIdentityScope);
+        }
+        other => {
+            panic!("esperado UNVERIFIED_IDENTITY_SCOPE para ator divergente, obtido: {other:?}")
+        }
+    }
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
     // 3. Envelope canônico válido (P8 VERIFIED_IN_SCOPE + P7 HLC monotônico + P6 generation_epoch=3)
     //    deve ser aceito e executado exatamente uma vez.
     let valid_env = build_scoped_dispatch_envelope(
