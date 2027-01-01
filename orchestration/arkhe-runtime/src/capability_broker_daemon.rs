@@ -2384,6 +2384,90 @@ pub mod unix_sockets {
         serde_json::from_str(line.trim())
             .map_err(|e| format!("invalid dispatch response JSON: {e}"))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn broker_admin_request_strict_json_rejects_unknown_and_duplicate_fields() {
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"status"}"#
+                ),
+                Ok(BrokerAdminRequest::Status)
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"maintenance"}"#
+                ),
+                Ok(BrokerAdminRequest::Engage { ref reason }) if reason == "maintenance"
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"disengage","reason":"ready"}"#
+                ),
+                Ok(BrokerAdminRequest::Disengage { ref reason }) if reason == "ready"
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"audit"}"#
+                ),
+                Ok(BrokerAdminRequest::Audit)
+            ));
+
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"status","extra":true}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Status devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"audit","extra":true}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Audit devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"halt","unexpected":42}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Engage devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"disengage","reason":"ready","unexpected":42}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Disengage devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"a","reason":"b"}"#
+                )
+                .is_err(),
+                "chaves duplicadas em BrokerAdminRequest devem ser rejeitadas"
+            );
+        }
+
+        #[tokio::test]
+        async fn write_bounded_response_bounds_stalled_peer() {
+            let (mut server_side, _stalled_client) =
+                UnixStream::pair().expect("UnixStream::pair deve funcionar");
+            let large_payload = vec![b'x'; 8 * 1024 * 1024];
+            let err =
+                write_bounded_response(&mut server_side, &large_payload, Duration::from_millis(50))
+                    .await
+                    .expect_err("escrita em peer travado deve estourar timeout");
+            assert!(
+                err.contains("socket write timeout"),
+                "erro inesperado para timeout de escrita: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
