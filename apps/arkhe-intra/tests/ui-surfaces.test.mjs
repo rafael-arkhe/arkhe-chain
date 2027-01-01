@@ -7494,6 +7494,117 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
     );
   }
+
+  // 9. Evidence Inspector PQC (Ed25519 + ML-DSA-65) / C2PA / Rekor + Card O-06 (48/48) fail-closed
+  assert.equal(agi.deriveEvidencePqcHybridStatus(undefined), 'MISSING');
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'VERIFIED',
+        ml_dsa_65_status: 'VERIFIED',
+      },
+    }),
+    'VERIFIED',
+  );
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'VERIFIED',
+        ml_dsa_65_status: 'MISSING',
+      },
+    }),
+    'MISSING',
+  );
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'REVOKED',
+        ml_dsa_65_status: 'VERIFIED',
+      },
+    }),
+    'REVOKED',
+  );
+  assert.deepEqual(agi.deriveEvidenceProvenanceStatus(undefined), {
+    c2pa: 'MISSING',
+    rekor: 'MISSING',
+  });
+
+  const o06Digest = `sha256:${'a1b2c3d4'.repeat(8)}`;
+  const validO06Snap = structuredClone(validSnap);
+  validO06Snap.evaluation.checklist_o06 = {
+    schema_version: agi.USF_AGI_CHECKLIST_O06_SCHEMA,
+    total_items: 48,
+    verified_items: 48,
+    open_gap_items: 0,
+    missing_items: 0,
+    blocked_items: 0,
+    freeze_gate: 'FREEZE_NOT_AUTHORIZED',
+    all_domains_present: true,
+    open_gaps: [],
+    report_jcs_digest: o06Digest,
+  };
+  validO06Snap.evaluation.formal_invariants[0].attestation = {
+    pqc_hybrid: {
+      suite: 'Ed25519+ML-DSA-65',
+      ed25519_status: 'VERIFIED',
+      ml_dsa_65_status: 'VERIFIED',
+      ed25519_key_id: 'ed25519:intra-root-01',
+      ml_dsa_65_key_id: 'mldsa65:intra-pqc-01',
+    },
+    provenance: {
+      c2pa_status: 'VERIFIED',
+      c2pa_manifest_id: 'urn:uuid:c2pa-intra-001',
+      rekor_status: 'VERIFIED',
+      rekor_log_index: 9012,
+      rekor_log_id: 'rekor-intra-01',
+    },
+  };
+  validO06Snap.jcs_sha256 = agi.computeUsfAgiJcsSha256(validO06Snap);
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      agi.canonicalizeUsfAgiJcs(validO06Snap),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'VERIFIED',
+    'Snapshot com checklist_o06 (48/48) e attestation PQC/C2PA/Rekor válidos deve ser VERIFIED',
+  );
+
+  const illegalFreezeO06 = structuredClone(validO06Snap);
+  illegalFreezeO06.evaluation.checklist_o06 = {
+    ...validO06Snap.evaluation.checklist_o06,
+    verified_items: 47,
+    open_gap_items: 1,
+    open_gaps: ['O-05'],
+    freeze_gate: 'AUTHORIZED',
+  };
+  illegalFreezeO06.jcs_sha256 = agi.computeUsfAgiJcsSha256(illegalFreezeO06);
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      agi.canonicalizeUsfAgiJcs(illegalFreezeO06),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'INVALID',
+    'Trava O-06 deve rejeitar freeze_gate=AUTHORIZED quando verified_items < 48',
+  );
+
+  for (const token of [
+    'agi-evidence-pqc-hybrid',
+    'agi-evidence-c2pa',
+    'agi-evidence-rekor',
+    'Ed25519 + ML-DSA-65',
+    'agi-checklist-o06-card',
+    'agi-checklist-o06-score',
+    'agi_checklist_o06.py',
+    'btn-inspect-evidence-O06-48',
+  ]) {
+    assert.ok(
+      agiStudioSrc.includes(token),
+      `components/usf-agi-studio.tsx deve conter "${token}" para PQC/C2PA/Rekor e card O-06 (48/48)`,
+    );
+  }
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
