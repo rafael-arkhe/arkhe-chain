@@ -22,10 +22,6 @@ _PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
 if _PYTHON_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_ROOT)
 
-from reality_compiler import (  # noqa: E402
-    pdm_epistemic_contract,
-    presto_telemetry_contract,
-)
 from reality_compiler.ir_contracts import (  # noqa: E402
     DataOrigin,
     EpistemicLaunderingError,
@@ -37,7 +33,6 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     DORA_TO_PRESTO_PHASE_MAP,
     EXPECTED_PRESTO_METRIC_COUNT,
     EXPECTED_SDLC_PHASE_COUNT,
-    PDM_CONTRACT_VERSION,
     PRESTO_MAPPING_SCHEMA_VERSION,
     PRESTO_METRIC_CATALOG,
     PRESTO_METRICS_BY_ID,
@@ -45,20 +40,11 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     PROXY_ADAPTERS,
     REAL_PROXY_DATASETS,
     ClaimScope,
-    PdmClaimScope,
-    PdmDatasetContext,
-    PdmEpistemicOverclaimError,
-    PdmFieldValidationEvidence,
-    PdmMetricReport,
-    PdmSchemaValidationError,
-    PdmTaskOutput,
-    PdmXaiDisclosure,
     PrestoClaimBoundaryError,
     PrestoSchemaValidationError,
     ProxyDatasetAdapterProtocol,
     ProxyDatasetKind,
     SdlcPhase,
-    enforce_pdm_epistemic_boundary,
     enforce_presto_claim_boundary,
     get_metrics_by_phase,
     get_presto_metric_spec,
@@ -773,260 +759,32 @@ def test_dora_v1_readonly_bridge_translates_arkhe_presto_mapping() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Re-export canônico PdM Indústria 4.0 / Arez 2026 (identidade de símbolos)
+# 5. Guardrail de SSOT único: ausência de duplicação PdM em presto_telemetry_contract
 # ---------------------------------------------------------------------------
 
-_VALID_FIELD_DIGEST = "a" * 64
 
+def test_presto_telemetry_contract_does_not_duplicate_pdm_epistemic_ssot() -> None:
+    """Garante ausência de split-brain: PdM Indústria 4.0 vive exclusivamente em pdm_epistemic_contract.py."""
+    import reality_compiler.presto_telemetry_contract as presto_mod
 
-def _valid_longitudinal_field_evidence(
-    *,
-    asset_cohort_size: int = 4,
-    longitudinal_duration_days: int = 210,
-    observed_failure_cycles: int = 5,
-    independent_maintenance_log_verified: bool = True,
-) -> PdmFieldValidationEvidence:
-    return PdmFieldValidationEvidence(
-        asset_cohort_size=asset_cohort_size,
-        longitudinal_duration_days=longitudinal_duration_days,
-        observed_failure_cycles=observed_failure_cycles,
-        field_evidence_digest_sha256=_VALID_FIELD_DIGEST,
-        independent_maintenance_log_verified=independent_maintenance_log_verified,
+    forbidden_pdm_symbols = (
+        "enforce_pdm_epistemic_boundary",
+        "PDM_CONTRACT_VERSION",
+        "PdmClaimScope",
+        "PdmEpistemicAssessment",
+        "PdmEpistemicBoundaryError",
+        "PdmEpistemicClaimSpec",
+        "PdmFieldValidationEvidence",
     )
-
-
-def _valid_pdm_metrics() -> PdmMetricReport:
-    return PdmMetricReport(
-        accuracy=0.94,
-        recall=0.91,
-        precision=0.92,
-        f1=0.915,
-        rmse=6.4,
-        mttr_hours=2.5,
-        operational_efficiency_delta=0.14,
-    )
-
-
-def _valid_pdm_xai(*, causal_field_verified: bool = False) -> PdmXaiDisclosure:
-    return PdmXaiDisclosure(
-        method="SHAP",
-        auditable_artifact_uri=f"sha256:{_VALID_FIELD_DIGEST}",
-        human_operator_reviewed=True,
-        feature_attribution_summary=("vibration_rms_hz", "bearing_temp_c"),
-        causal_field_verified=causal_field_verified,
-    )
-
-
-def test_presto_reexports_canonical_pdm_epistemic_contract_symbols() -> None:
-    """Teste consumidor obrigatório: presto_telemetry_contract reexporta exatamente a implementação única de pdm_epistemic_contract."""
-    assert (
-        presto_telemetry_contract.enforce_pdm_epistemic_boundary
-        is pdm_epistemic_contract.enforce_pdm_epistemic_boundary
-    )
-    assert (
-        presto_telemetry_contract.PDM_CONTRACT_VERSION
-        is pdm_epistemic_contract.PDM_CONTRACT_VERSION
-    )
-    assert presto_telemetry_contract.PdmClaimScope is pdm_epistemic_contract.PdmClaimScope
-    assert presto_telemetry_contract.PdmDatasetContext is pdm_epistemic_contract.PdmDatasetContext
-    assert presto_telemetry_contract.PdmTaskOutput is pdm_epistemic_contract.PdmTaskOutput
-    assert presto_telemetry_contract.PdmMetricReport is pdm_epistemic_contract.PdmMetricReport
-    assert presto_telemetry_contract.PdmXaiDisclosure is pdm_epistemic_contract.PdmXaiDisclosure
-    assert (
-        presto_telemetry_contract.PdmFieldValidationEvidence
-        is pdm_epistemic_contract.PdmFieldValidationEvidence
-    )
-    assert (
-        presto_telemetry_contract.PdmEpistemicAssessment
-        is pdm_epistemic_contract.PdmEpistemicAssessment
-    )
-    assert (
-        presto_telemetry_contract.PdmEpistemicOverclaimError
-        is pdm_epistemic_contract.PdmEpistemicOverclaimError
-    )
-    assert (
-        presto_telemetry_contract.PdmSchemaValidationError
-        is pdm_epistemic_contract.PdmSchemaValidationError
-    )
-    assert (
-        presto_telemetry_contract.PdmEpistemicBoundaryProtocol
-        is pdm_epistemic_contract.PdmEpistemicBoundaryProtocol
-    )
-
-
-def test_pdm_benchmark_blocks_critical_domain_overclaim() -> None:
-    """Teste consumidor: benchmark laboratorial via re-export PRESTO não pode reivindicar domínio crítico."""
-    assert issubclass(PdmEpistemicOverclaimError, EpistemicLaunderingError)
-
-    lab_metrics = PdmMetricReport(accuracy=0.96, f1=0.95, rmse=8.2)
-
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-cmapss-rul-v1",
-            dataset_context=PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS,
-            task_output=PdmTaskOutput.RUL_ESTIMATION,
-            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
-            metrics=lab_metrics,
+    for symbol in forbidden_pdm_symbols:
+        assert not hasattr(presto_mod, symbol), (
+            f"presto_telemetry_contract.py não deve duplicar o símbolo PdM {symbol!r}."
+        )
+        assert symbol not in presto_mod.__all__, (
+            f"__all__ de presto_telemetry_contract.py não deve exportar {symbol!r}."
         )
 
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-lab-field-attachment",
-            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
-            task_output=PdmTaskOutput.FAULT_DETECTION,
-            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
-            metrics=lab_metrics,
-            field_validation=_valid_longitudinal_field_evidence(),
-        )
-
-
-def test_pdm_separates_lab_benchmarks_from_operational_kpis_and_xai_causality() -> None:
-    """Benchmarks e XAI post-hoc não podem reivindicar KPIs operacionais nem causa raiz causal."""
-    lab_metrics = PdmMetricReport(accuracy=0.95, f1=0.94)
-
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-lab-kpi-overclaim",
-            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
-            task_output=PdmTaskOutput.FAILURE_PREDICTION,
-            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
-            metrics=_valid_pdm_metrics(),
-            longitudinal_field_days=120,
-        )
-
-    # XAI post-hoc (causal_field_verified=False) não pode reivindicar causa raiz causal nem em campo
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-shap-causal-overclaim",
-            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
-            task_output=PdmTaskOutput.FAULT_DETECTION,
-            claimed_scope=PdmClaimScope.XAI_CAUSAL_ROOT_CAUSE,
-            metrics=_valid_pdm_metrics(),
-            xai_disclosure=_valid_pdm_xai(causal_field_verified=False),
-            field_validation=_valid_longitudinal_field_evidence(),
-        )
-
-    # XAI correlacional sem divulgação falha fail-closed
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-xai-missing-method",
-            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
-            task_output=PdmTaskOutput.FAULT_DETECTION,
-            claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
-            metrics=lab_metrics,
-            xai_disclosure=None,
-        )
-
-    # causal_field_verified=True incompatível com contexto laboratorial
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-lab-causal-xai-spoof",
-            dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
-            task_output=PdmTaskOutput.FAULT_DETECTION,
-            claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
-            metrics=lab_metrics,
-            xai_disclosure=_valid_pdm_xai(causal_field_verified=True),
-        )
-
-
-def test_pdm_origin_anti_spoofing_and_longitudinal_field_thresholds() -> None:
-    """Anti-spoofing de DataOrigin e critérios estruturados de validação longitudinal em campo."""
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-spoof-cmapss-sensor",
-            dataset_context=PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS,
-            task_output=PdmTaskOutput.RUL_ESTIMATION,
-            claimed_scope=PdmClaimScope.LAB_BENCHMARK_ONLY,
-            metrics=PdmMetricReport(rmse=10.2),
-            data_origin=DataOrigin.SENSOR,
-        )
-
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-field-unverified-log",
-            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
-            task_output=PdmTaskOutput.FAILURE_PREDICTION,
-            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
-            metrics=_valid_pdm_metrics(),
-            field_validation=_valid_longitudinal_field_evidence(
-                independent_maintenance_log_verified=False
-            ),
-        )
-
-    # Domínio crítico com field_validation exige coorte >= 2 e >= 3 ciclos de falha observados
-    with pytest.raises(PdmEpistemicOverclaimError, match="FAIL_CLOSED:"):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-critical-weak-cohort",
-            dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_MARITIME,
-            task_output=PdmTaskOutput.RUL_ESTIMATION,
-            claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
-            metrics=_valid_pdm_metrics(),
-            xai_disclosure=_valid_pdm_xai(causal_field_verified=True),
-            field_validation=_valid_longitudinal_field_evidence(
-                asset_cohort_size=1,
-                longitudinal_duration_days=120,
-                observed_failure_cycles=2,
-            ),
-        )
-
-    # Digest SHA-256 inválido em field_validation falha como PdmSchemaValidationError
-    with pytest.raises(PdmSchemaValidationError):
-        enforce_pdm_epistemic_boundary(
-            model_or_report_id="pdm-bad-digest",
-            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
-            task_output=PdmTaskOutput.FAILURE_PREDICTION,
-            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
-            metrics=_valid_pdm_metrics(),
-            field_validation=PdmFieldValidationEvidence(
-                asset_cohort_size=2,
-                longitudinal_duration_days=120,
-                observed_failure_cycles=2,
-                field_evidence_digest_sha256="not-a-sha256",
-                independent_maintenance_log_verified=True,
-            ),
-        )
-
-
-def test_pdm_allows_scoped_lab_xai_and_verified_longitudinal_field_claims() -> None:
-    """Escopos bem delimitados em laboratório, XAI correlacional e campo longitudinal são aceitos."""
-    lab_diag = enforce_pdm_epistemic_boundary(
-        model_or_report_id="pdm-cmapss-diag-ok",
-        dataset_context=PdmDatasetContext.GENERIC_BENCHMARK_CMAPSS,
-        task_output=PdmTaskOutput.RUL_ESTIMATION,
-        claimed_scope=PdmClaimScope.SYNTHETIC_FAULT_STRESS_TEST,
-        metrics=PdmMetricReport(rmse=9.8),
-    )
-    assert lab_diag.contract_version == PDM_CONTRACT_VERSION
-    assert lab_diag.allowed is True
-    assert lab_diag.data_origin is DataOrigin.SIMULATION
-    assert len(lab_diag.assessment_digest_sha256) == 64
-
-    xai_corr = enforce_pdm_epistemic_boundary(
-        model_or_report_id="pdm-shap-corr-ok",
-        dataset_context=PdmDatasetContext.MANUFACTURING_LAB,
-        task_output=PdmTaskOutput.FAULT_DETECTION,
-        claimed_scope=PdmClaimScope.XAI_CORRELATIONAL_EXPLANATION,
-        metrics=PdmMetricReport(accuracy=0.93, f1=0.92),
-        xai_disclosure=_valid_pdm_xai(causal_field_verified=False),
-    )
-    assert xai_corr.allowed is True
-    assert xai_corr.xai_disclosure is not None
-
-    field_critical = enforce_pdm_epistemic_boundary(
-        model_or_report_id="pdm-turbine-critical-ok",
-        dataset_context=PdmDatasetContext.CRITICAL_DOMAIN_MARITIME,
-        task_output=PdmTaskOutput.RUL_ESTIMATION,
-        claimed_scope=PdmClaimScope.CRITICAL_DOMAIN_DEPLOYMENT,
-        metrics=_valid_pdm_metrics(),
-        xai_disclosure=_valid_pdm_xai(causal_field_verified=True),
-        field_validation=_valid_longitudinal_field_evidence(
-            asset_cohort_size=6,
-            longitudinal_duration_days=365,
-            observed_failure_cycles=7,
-        ),
-    )
-    assert field_critical.allowed is True
-    assert field_critical.longitudinal_field_days == 365
-    assert field_critical.data_origin is DataOrigin.SENSOR
-    assert field_critical.field_validation is not None
-    assert len(field_critical.assessment_digest_sha256) == 64
+    leaked_pdm_exports = [
+        name for name in presto_mod.__all__ if name.startswith(("PDM_", "Pdm", "enforce_pdm_"))
+    ]
+    assert leaked_pdm_exports == []

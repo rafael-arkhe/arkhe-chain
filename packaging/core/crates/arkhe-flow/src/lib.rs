@@ -1080,11 +1080,14 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Faz parsing estrito (F0.1) de bytes JSON em [`Value`], rejeitando
-/// chaves duplicadas em qualquer profundidade antes da desserialização final.
+/// Faz parsing estrito (F0.1 / RFC 7515 §4) de bytes JSON em [`Value`], rejeitando
+/// chaves duplicadas em qualquer profundidade e números de ponto flutuante não-finitos
+/// antes da desserialização final.
 fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
     use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
     use std::fmt;
+
+    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
 
     struct NoDuplicateKeysValue(Value);
 
@@ -1096,7 +1099,7 @@ fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
                 type Value = NoDuplicateKeysValue;
 
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a valid JSON value without duplicate object keys")
+                    f.write_str("um valor JSON válido sem chaves de objeto duplicadas")
                 }
 
                 fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
@@ -1114,7 +1117,7 @@ fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
                 fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                     serde_json::Number::from_f64(v)
                         .map(|n| NoDuplicateKeysValue(Value::Number(n)))
-                        .ok_or_else(|| E::custom("non-finite floating point number"))
+                        .ok_or_else(|| E::custom("número de ponto flutuante não-finito"))
                 }
 
                 fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -1148,7 +1151,7 @@ fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
                     {
                         if out.contains_key(&key) {
                             return Err(de::Error::custom(format!(
-                                "chave JSON duplicada {key:?}"
+                                "{DUPLICATE_KEY_SENTINEL}chave JSON duplicada {key:?}"
                             )));
                         }
                         out.insert(key, value.0);
@@ -1164,7 +1167,15 @@ fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
     serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
         .map(|wrapped| wrapped.0)
         .map_err(|err| {
-            anyhow::anyhow!("FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {err}")
+            let msg = err.to_string();
+            if err.is_data() {
+                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
+                    return anyhow::anyhow!(
+                        "FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {stripped}"
+                    );
+                }
+            }
+            anyhow::anyhow!("FAIL_CLOSED: JSON inválido (F0.1): {msg}")
         })
 }
 
@@ -3088,6 +3099,21 @@ mod tests {
             "erro esperado de chave duplicada aninhada, obteve: {nested_err}"
         );
 
+        let receipt_path =
+            std::env::temp_dir().join(format!("arkhe-flow-dup-receipt-{pid}-{stamp}.json"));
+        fs::write(
+            &receipt_path,
+            br#"{"schema":"arkhe-receipt/v1","id":"abc","body":{"kind":"admission","kind":"commit"},"signer":"flow","signature":"00"}"#,
+        )
+        .expect("gravar receipt com chave duplicada");
+        let receipt_err = read_json::<Receipt>(&receipt_path)
+            .expect_err("read_json deve rejeitar chave duplicada aninhada em Receipt.body");
+        let _ = fs::remove_file(&receipt_path);
+        assert!(
+            receipt_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada em Receipt.body, obteve: {receipt_err}"
+        );
+
         let array_nested_path =
             std::env::temp_dir().join(format!("arkhe-flow-dup-array-{pid}-{stamp}.json"));
         fs::write(&array_nested_path, br#"{"items":[{"a":1,"a":2}]}"#)
@@ -3111,7 +3137,7 @@ mod tests {
             "arkhe-flow-oversized-{}-{stamp}.json",
             std::process::id()
         ));
-        let mut payload = b"{".to_vec();
+        let mut payload = b"{}".to_vec();
         payload.resize(MAX_READ_JSON_BYTES + 1, b' ');
         fs::write(&path, &payload).expect("gravar arquivo JSON acima do limite");
 
@@ -3121,7 +3147,7 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains("FAIL_CLOSED") && msg.contains("excede o limite"),
-            "erro deve indicar rejeição fail-closed por tamanho, obteve: {msg}"
+            "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
         );
     }
 }

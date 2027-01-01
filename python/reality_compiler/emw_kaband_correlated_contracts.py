@@ -33,6 +33,7 @@ de ``reality_compiler.ir_contracts``.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -73,6 +74,10 @@ EMW_KABAND_CORRELATED_PROFILE_ID = "emw_kaband_correlated_phases"
 EMW_KABAND_CORRELATED_SCHEMA_VERSION = "0.1.0"
 EMW_KABAND_MTM_ANTENNA_CONTRACT_ID = "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"
 EMW_CORRELATED_PHASES_CONTRACT_ID = "ARKHE-EMW-CORRELATED-PHASES-v0.1"
+EMW_KABAND_CORRELATED_CONTRACT_IDS: tuple[str, str] = (
+    EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
+    EMW_CORRELATED_PHASES_CONTRACT_ID,
+)
 
 HASSAN_2025_SENSORS_DOI = "doi:10.3390/s25113545"
 MAZUMDAR_2026_ARXIV_ID = "arXiv:2612.45355v1"
@@ -182,6 +187,9 @@ def canonical_contract_id_for_front(front: KaBandCorrelatedFront) -> str:
             f"Frente sem contract_id canônico registrado no SSOT modular: {front!r}."
         )
     return FRONT_TO_CANONICAL_CONTRACT_ID[front]
+
+
+resolve_canonical_contract_id = canonical_contract_id_for_front
 
 
 class KaBandCorrelatedBackend(str, Enum):
@@ -1590,6 +1598,7 @@ __all__ = [
     "DIM_MAGNETIC_FIELD",
     "DIM_TEMPERATURE",
     "EMW_CORRELATED_PHASES_CONTRACT_ID",
+    "EMW_KABAND_CORRELATED_CONTRACT_IDS",
     "EMW_KABAND_CORRELATED_PROFILE_ID",
     "EMW_KABAND_CORRELATED_SCHEMA_VERSION",
     "EMW_KABAND_MTM_ANTENNA_CONTRACT_ID",
@@ -1642,5 +1651,20 @@ __all__ = [
     "KaBandMtmAntennaEnvelope",
     "RhombohedralHexalayerCdwEnvelope",
     "canonical_contract_id_for_front",
+    "resolve_canonical_contract_id",
     "sha256_jcs_digest",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Compatibilidade temporária com depreciação explícita para ``EMW_KABAND_CORRELATED_CONTRACT_ID``."""
+    if name == "EMW_KABAND_CORRELATED_CONTRACT_ID":
+        warnings.warn(
+            "EMW_KABAND_CORRELATED_CONTRACT_ID está depreciado (o contrato monolítico "
+            "foi removido do SSOT em arkhe-os); utilize FRONT_TO_CANONICAL_CONTRACT_ID[front], "
+            "canonical_contract_id_for_front(front) ou EMW_KABAND_CORRELATED_CONTRACT_IDS.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return EMW_KABAND_CORRELATED_CONTRACT_IDS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

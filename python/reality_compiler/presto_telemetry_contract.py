@@ -31,33 +31,6 @@ from reality_compiler.ir_contracts import (
     RealityCompilerError,
     sha256_jcs_digest,
 )
-from reality_compiler.pdm_epistemic_contract import (
-    ALLOWED_FIELD_ORIGINS,
-    AREZ_2026_REFERENCE,
-    CRITICAL_MIN_ASSET_COHORT,
-    CRITICAL_MIN_OBSERVED_FAILURE_CYCLES,
-    FIELD_VALIDATED_DATASET_CONTEXTS,
-    FORBIDDEN_OPAQUE_XAI_METHODS,
-    LAB_METRIC_NAMES,
-    LAB_ONLY_DATASET_CONTEXTS,
-    MIN_LONGITUDINAL_FIELD_DAYS,
-    MIN_OBSERVED_FAILURE_CYCLES,
-    OPERATIONAL_CLAIM_SCOPES,
-    OPERATIONAL_KPI_NAMES,
-    PDM_CONTRACT_VERSION,
-    PDM_DATASET_DEFAULT_ORIGIN,
-    PdmClaimScope,
-    PdmDatasetContext,
-    PdmEpistemicAssessment,
-    PdmEpistemicBoundaryProtocol,
-    PdmEpistemicOverclaimError,
-    PdmFieldValidationEvidence,
-    PdmMetricReport,
-    PdmSchemaValidationError,
-    PdmTaskOutput,
-    PdmXaiDisclosure,
-    enforce_pdm_epistemic_boundary,
-)
 
 PRESTO_CONTRACT_VERSION = "presto-telemetry-contract.v1"
 PRESTO_MAPPING_SCHEMA_VERSION = "presto-sdlc-mapping.v1"
@@ -3159,35 +3132,15 @@ def translate_arkhe_phase_to_rc(arkhe_phase: str) -> SdlcPhase:
     return ARKHE_TO_RC_PHASE_ALIAS[arkhe_phase]
 
 
-# ---------------------------------------------------------------------------
-# Re-export fino do contrato epistêmico PdM Indústria 4.0 (`pdm_epistemic_contract.py`)
-# Implementação única mantida em `reality_compiler.pdm_epistemic_contract`.
-# ---------------------------------------------------------------------------
-
-
 __all__ = [
-    "ALLOWED_FIELD_ORIGINS",
-    "AREZ_2026_REFERENCE",
     "ARKHE_TO_RC_PHASE_ALIAS",
     "CANONICAL_SDLC_PHASES",
-    "CRITICAL_MIN_ASSET_COHORT",
-    "CRITICAL_MIN_OBSERVED_FAILURE_CYCLES",
     "DORA_REPORT_SCHEMA_VERSION",
     "DORA_TO_PRESTO_METRIC_ID",
     "DORA_TO_PRESTO_PHASE_MAP",
     "EXPECTED_PRESTO_METRIC_COUNT",
     "EXPECTED_SDLC_PHASE_COUNT",
-    "FIELD_VALIDATED_DATASET_CONTEXTS",
-    "FORBIDDEN_OPAQUE_XAI_METHODS",
-    "LAB_METRIC_NAMES",
-    "LAB_ONLY_DATASET_CONTEXTS",
-    "MIN_LONGITUDINAL_FIELD_DAYS",
-    "MIN_OBSERVED_FAILURE_CYCLES",
     "NON_PRODUCTION_CAUSAL_DATASETS",
-    "OPERATIONAL_CLAIM_SCOPES",
-    "OPERATIONAL_KPI_NAMES",
-    "PDM_CONTRACT_VERSION",
-    "PDM_DATASET_DEFAULT_ORIGIN",
     "PRESTO_CONTRACT_VERSION",
     "PRESTO_MAPPING_SCHEMA_VERSION",
     "PRESTO_METRICS_BY_ID",
@@ -3202,16 +3155,6 @@ __all__ = [
     "DoraProjectedMetric",
     "DoraV1BridgeProjection",
     "GHALogsAdapter",
-    "PdmClaimScope",
-    "PdmDatasetContext",
-    "PdmEpistemicAssessment",
-    "PdmEpistemicBoundaryProtocol",
-    "PdmEpistemicOverclaimError",
-    "PdmFieldValidationEvidence",
-    "PdmMetricReport",
-    "PdmSchemaValidationError",
-    "PdmTaskOutput",
-    "PdmXaiDisclosure",
     "PerfherderAdapter",
     "PrestoClaimAssessment",
     "PrestoClaimBoundaryError",
@@ -3225,7 +3168,6 @@ __all__ = [
     "TranslatedPrestoPhaseEntry",
     "TranslatedPrestoPhaseMapping",
     "TravisTorrentAdapter",
-    "enforce_pdm_epistemic_boundary",
     "enforce_presto_claim_boundary",
     "get_metrics_by_phase",
     "get_presto_metric_spec",

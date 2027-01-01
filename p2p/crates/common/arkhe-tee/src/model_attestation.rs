@@ -211,6 +211,10 @@ pub struct AacaModelBinding {
 }
 
 /// Adaptador ativo (ex.: LoRA/PEFT) carregado sobre o modelo base, com assinatura Ed25519.
+///
+/// Invariante canônica de codificação hexadecimal na serialização JSON:
+/// - `signer_pubkey_hex` deve conter exatamente 64 caracteres `[0-9a-f]` minúsculos, sem espaços;
+/// - `signature_hex` deve conter exatamente 128 caracteres `[0-9a-f]` minúsculos, sem espaços.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedModelAdapter {
@@ -466,8 +470,9 @@ pub struct ModelAttestationPolicy {
     /// Resumo SHA-256 esperado do modelo base (`--expected-model-digest`).
     /// Quando `Some(_)`, a presença de [`ModelAttestation`] na requisição torna-se obrigatória.
     pub expected_model_digest: Option<Digest32>,
-    /// Lista opcional de chaves públicas Ed25519 (hexadecimal de 32 bytes) autorizadas a assinar
-    /// adaptadores. Quando vazia, qualquer chave pública Ed25519 válida e não fraca é aceita.
+    /// Lista opcional de chaves públicas Ed25519 (hexadecimal canônico minúsculo de 32 bytes,
+    /// exatamente 64 caracteres `[0-9a-f]`, sem whitespace) autorizadas a assinar adaptadores.
+    /// Quando vazia, qualquer chave pública Ed25519 válida e não fraca é aceita.
     pub trusted_adapter_signers: Vec<String>,
 }
 
@@ -605,26 +610,19 @@ fn decode_verifying_key(
     hex_str: &str,
     adapter_id: &str,
 ) -> Result<VerifyingKey, ModelAttestationError> {
-    let trimmed = hex_str.trim();
-    if trimmed.is_empty() {
+    if hex_str.is_empty() {
         return Err(ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
             reason: "chave pública ausente".into(),
         });
     }
-    let bytes =
-        hex::decode(trimmed).map_err(|err| ModelAttestationError::InvalidAdapterSignerKey {
+    let pk = Ed25519PublicKey32::from_hex(hex_str).map_err(|err| {
+        ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
-            reason: format!("hexadecimal inválido: {err}"),
-        })?;
-    let arr: [u8; 32] =
-        bytes
-            .try_into()
-            .map_err(|_| ModelAttestationError::InvalidAdapterSignerKey {
-                adapter_id: adapter_id.to_owned(),
-                reason: "chave pública Ed25519 deve ter exatamente 32 bytes".into(),
-            })?;
-    verifying_key_from_bytes(&arr, adapter_id)
+            reason: err.to_string(),
+        }
+    })?;
+    verifying_key_from_bytes(pk.as_bytes(), adapter_id)
 }
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
