@@ -137,7 +137,6 @@ pub const fn default_safety_ipc_limits() -> UdsServerLimits {
         max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
     }
 }
-
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
 
@@ -2803,7 +2802,6 @@ async fn handle_peer(
             return Ok(());
         }
     };
-
     if read_bytes > max_line_bytes {
         let response = fail_closed_ipc_response(
             engine,
@@ -2991,5 +2989,33 @@ mod health_tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_ipc_line_times_out_fail_closed_on_stalled_peer() {
+        let (mut server_stream, _stalled_peer) =
+            UnixStream::pair().expect("criar par UnixStream para teste de write timeout");
+        let (_reader, mut writer_half) = server_stream.split();
+        // Payload de 2 MiB excede o buffer de envio do socket Unix quando o peer não lê.
+        let large_payload = vec![b'x'; 2 * 1024 * 1024];
+        let started = Instant::now();
+        let err = write_strict_line_with_timeout(
+            &mut writer_half,
+            &large_payload,
+            SAFETY_IPC_WRITE_TIMEOUT,
+        )
+        .await
+        .expect_err("write_strict_line_with_timeout deve expirar fail-closed em peer que não lê");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            err,
+            arkhe_safety_transport::TransportError::WriteTimeout {
+                timeout_ms: SAFETY_IPC_WRITE_TIMEOUT.as_millis() as u64,
+            }
+        );
+        assert!(
+            elapsed >= SAFETY_IPC_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "timeout deve respeitar SAFETY_IPC_WRITE_TIMEOUT (elapsed={elapsed:?})"
+        );
     }
 }
