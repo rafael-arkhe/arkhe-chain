@@ -154,14 +154,14 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_out_of_process() {
             & 0o777;
         assert_eq!(mode, 0o600, "socket evidencial deve ter permissão 0o600");
 
-        let resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+        let err = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
             .await
-            .expect("daemon deve responder JSON fail-closed para UID não autorizado");
-        assert!(!resp.ok, "UID não autorizado jamais deve ser aceito");
-        let err = resp.error.unwrap_or_default();
+            .expect_err(
+                "HardenedUnixListener deve encerrar conexão fail-closed para UID não autorizado",
+            );
         assert!(
-            err.contains("SO_PEERCRED"),
-            "erro deve citar SO_PEERCRED, obtido: {err}"
+            matches!(err, EvidentialError::Ipc(_)),
+            "UID não autorizado deve falhar fechado na fronteira de transporte IPC, obtido: {err:?}"
         );
         daemon.stop();
     }
@@ -1816,5 +1816,322 @@ async fn key_creation_enforces_atomic_0600_and_load_rejects_world_readable_or_ov
     assert!(
         !oversized_out.status.success(),
         "daemon deve rejeitar chave Ed25519 acima de MAX_ED25519_KEY_FILE_BYTES em modo fail-closed"
+    );
+}
+
+#[tokio::test]
+async fn evidential_and_constitutional_uds_enforce_concurrency_limit_and_write_timeout() {
+    use arkhe_attestation_daemon::{
+        default_evidential_ipc_server_limits, default_ipc_peer_policy, default_ipc_server_limits,
+        send_ipc_command, serve_evidential_unix_socket_with_shutdown,
+        serve_unix_socket_with_persistence_policy_and_shutdown, write_bounded_ipc_line,
+        AttestationIpcCommand, AttestationLedger, EvidentialService, FileAnchorStore,
+        IsolatedAttestationService, LedgerMmrPersistence, PeerAuthPolicy, PersistedFormalState,
+        RequestPolicyBindingProvider, UdsServerLimits, DEFAULT_IPC_WRITE_TIMEOUT,
+        DEFAULT_WINDOW_SECS, MAX_IPC_LINE_BYTES,
+    };
+    use arkhe_kernel::AttestedAgiState;
+    use ed25519_dalek::SigningKey;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    assert_eq!(
+        DEFAULT_IPC_WRITE_TIMEOUT,
+        Duration::from_secs(2),
+        "DEFAULT_IPC_WRITE_TIMEOUT deve ser padronizado em 2s"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+
+    // Construir serviços reais (constitucional e evidencial) isolados.
+    let att_db = tmp.path().join("att_limits.sqlite");
+    let ledger = AttestationLedger::open(&att_db).expect("abrir ledger");
+    ledger
+        .seed_genesis_if_empty(
+            "default",
+            PersistedFormalState {
+                state: AttestedAgiState {
+                    safety_e6: 920_000,
+                    utility_e6: 860_000,
+                    capability_e6: 500_000,
+                },
+                violations: 0,
+                committed_at: 1_000,
+            },
+        )
+        .expect("semear gênese");
+    let att_service = Arc::new(IsolatedAttestationService::new(
+        SigningKey::from_bytes(&[0x55u8; 32]),
+        ledger,
+        DEFAULT_WINDOW_SECS,
+    ));
+
+    let ev_db = tmp.path().join("ev_limits.sqlite");
+    let ev_key_path = tmp.path().join("ev_limits.mldsa65");
+    let ev_anchor_path = tmp.path().join("ev_limits.anchor");
+    let mldsa_key = EvidentialSigningKey::load_or_create(&ev_key_path).expect("chave ML-DSA-65");
+    let anchor_store = Arc::new(FileAnchorStore::new(ev_anchor_path));
+    let ev_service = Arc::new(
+        EvidentialService::open(&ev_db, mldsa_key, anchor_store)
+            .await
+            .expect("abrir EvidentialService"),
+    );
+
+    // 1. Limite inválido (max_concurrent_clients == 0) deve falhar fechado em ambos os servidores.
+    let zero_att_limits = UdsServerLimits {
+        max_concurrent_clients: 0,
+        ..default_ipc_server_limits()
+    };
+    let zero_att_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_unix_socket_with_persistence_policy_and_shutdown(
+            &tmp.path().join("att_zero.sock"),
+            Arc::clone(&att_service),
+            Arc::new(LedgerMmrPersistence::new(Arc::clone(&att_service))),
+            Arc::new(RequestPolicyBindingProvider),
+            default_ipc_peer_policy(),
+            zero_att_limits,
+            std::future::pending(),
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("servidor constitucional com max_concurrent_clients=0 deve falhar imediatamente");
+    assert!(
+        zero_att_res.is_err(),
+        "servidor constitucional deve rejeitar max_concurrent_clients=0 fail-closed"
+    );
+
+    let zero_ev_limits = UdsServerLimits {
+        max_concurrent_clients: 0,
+        ..default_evidential_ipc_server_limits()
+    };
+    let zero_ev_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_evidential_unix_socket_with_shutdown(
+            &tmp.path().join("ev_zero.sock"),
+            Arc::clone(&ev_service),
+            PeerAuthPolicy::new(vec![my_uid], None),
+            zero_ev_limits,
+            std::future::pending(),
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("servidor evidencial com max_concurrent_clients=0 deve falhar imediatamente");
+    assert!(
+        zero_ev_res.is_err(),
+        "servidor evidencial deve rejeitar max_concurrent_clients=0 fail-closed"
+    );
+
+    // 2. Semáforo pré-spawn com max_concurrent_clients=2 no socket constitucional.
+    {
+        let att_sock = tmp.path().join("att_conc.sock");
+        let limits = UdsServerLimits {
+            max_concurrent_clients: 2,
+            idle_read_timeout: Duration::from_millis(300),
+            max_line_bytes: MAX_IPC_LINE_BYTES,
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = att_sock.clone();
+        let svc_srv = Arc::clone(&att_service);
+        let server = tokio::spawn(async move {
+            serve_unix_socket_with_persistence_policy_and_shutdown(
+                &sock_srv,
+                Arc::clone(&svc_srv),
+                Arc::new(LedgerMmrPersistence::new(Arc::clone(&svc_srv))),
+                Arc::new(RequestPolicyBindingProvider),
+                default_ipc_peer_policy(),
+                limits,
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        wait_for_socket(&att_sock).await;
+
+        let mut stalled = Vec::new();
+        for _ in 0..2 {
+            let mut peer = UnixStream::connect(&att_sock)
+                .await
+                .expect("conectar peer constitucional");
+            peer.write_all(br#"{"cmd":"health""#)
+                .await
+                .expect("enviar prefixo parcial");
+            peer.flush().await.expect("flush prefixo");
+            stalled.push(peer);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut excess = UnixStream::connect(&att_sock)
+            .await
+            .expect("abrir 3ª conexão constitucional");
+        let _ = excess.write_all(b"{\"cmd\":\"health\"}\n").await;
+        let mut excess_buf = Vec::new();
+        let excess_read = tokio::time::timeout(
+            Duration::from_millis(200),
+            excess.read_to_end(&mut excess_buf),
+        )
+        .await;
+        let rejected = match excess_read {
+            Ok(Ok(0)) => true,
+            Ok(Ok(_)) => !String::from_utf8_lossy(&excess_buf).contains("\"ok\":true"),
+            Ok(Err(ref err)) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            Err(_) => false,
+        };
+        assert!(
+            rejected,
+            "3ª conexão constitucional acima de max_concurrent_clients=2 deve falhar fechado; res={excess_read:?}"
+        );
+        drop(excess);
+
+        // Após expiração do idle_read_timeout, permits são liberados e cliente legítimo passa.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        drop(stalled);
+        let recovered = send_ipc_command(&att_sock, &AttestationIpcCommand::Health)
+            .await
+            .expect("socket constitucional deve recuperar após liberação de permits");
+        assert!(recovered.ok);
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("join servidor constitucional")
+            .expect("encerramento limpo constitucional");
+    }
+
+    // 3. Semáforo pré-spawn com max_concurrent_clients=2 + rejeição de chave duplicada no socket evidencial.
+    {
+        let ev_sock = tmp.path().join("ev_conc.sock");
+        let limits = UdsServerLimits {
+            max_concurrent_clients: 2,
+            idle_read_timeout: Duration::from_millis(300),
+            max_line_bytes: MAX_EVIDENTIAL_IPC_LINE_BYTES,
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = ev_sock.clone();
+        let svc_srv = Arc::clone(&ev_service);
+        let server = tokio::spawn(async move {
+            serve_evidential_unix_socket_with_shutdown(
+                &sock_srv,
+                svc_srv,
+                PeerAuthPolicy::new(vec![my_uid], None),
+                limits,
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        wait_for_socket(&ev_sock).await;
+
+        let mut stalled = Vec::new();
+        for _ in 0..2 {
+            let mut peer = UnixStream::connect(&ev_sock)
+                .await
+                .expect("conectar peer evidencial");
+            peer.write_all(br#"{"cmd":"health""#)
+                .await
+                .expect("enviar prefixo parcial evidencial");
+            peer.flush().await.expect("flush prefixo evidencial");
+            stalled.push(peer);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut excess = UnixStream::connect(&ev_sock)
+            .await
+            .expect("abrir 3ª conexão evidencial");
+        let _ = excess.write_all(b"{\"cmd\":\"health\"}\n").await;
+        let mut excess_buf = Vec::new();
+        let excess_read = tokio::time::timeout(
+            Duration::from_millis(200),
+            excess.read_to_end(&mut excess_buf),
+        )
+        .await;
+        let rejected = match excess_read {
+            Ok(Ok(0)) => true,
+            Ok(Ok(_)) => !String::from_utf8_lossy(&excess_buf).contains("\"ok\":true"),
+            Ok(Err(ref err)) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            Err(_) => false,
+        };
+        assert!(
+            rejected,
+            "3ª conexão evidencial acima de max_concurrent_clients=2 deve falhar fechado; res={excess_read:?}"
+        );
+        drop(excess);
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        drop(stalled);
+
+        // Chave JSON duplicada no socket evidencial deve falhar fechado.
+        let mut dup_stream = UnixStream::connect(&ev_sock)
+            .await
+            .expect("conectar para chave duplicada evidencial");
+        dup_stream
+            .write_all(b"{\"cmd\":\"health\",\"cmd\":\"get_public_key\"}\n")
+            .await
+            .expect("enviar comando evidencial duplicado");
+        dup_stream.shutdown().await.expect("shutdown escrita");
+        let mut dup_reader = BufReader::new(dup_stream);
+        let mut dup_line = String::new();
+        dup_reader
+            .read_line(&mut dup_line)
+            .await
+            .expect("ler resposta evidencial duplicada");
+        assert!(
+            dup_line.contains("\"ok\":false") && dup_line.contains("duplicate JSON object key"),
+            "socket evidencial deve rejeitar chave JSON duplicada, obtido: {dup_line}"
+        );
+
+        let recovered =
+            send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+                .await
+                .expect("socket evidencial deve recuperar após liberação de permits");
+        assert!(recovered.ok);
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("join servidor evidencial")
+            .expect("encerramento limpo evidencial");
+    }
+
+    // 4. Timeout de escrita fail-closed (`write_bounded_ipc_line`) contra peer que não drena leitura.
+    let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+    let payload = vec![b'Z'; 512];
+    let write_timeout = Duration::from_millis(120);
+    let started = std::time::Instant::now();
+    let write_res = tokio::time::timeout(
+        Duration::from_secs(1),
+        write_bounded_ipc_line(&mut writer, &payload, write_timeout),
+    )
+    .await
+    .expect("write_bounded_ipc_line não deve travar indefinidamente contra peer lento");
+    let elapsed = started.elapsed();
+    let write_err = write_res.expect_err("escrita em peer travado deve retornar TimedOut");
+    assert_eq!(
+        write_err.kind(),
+        std::io::ErrorKind::TimedOut,
+        "erro de escrita deve ser TimedOut, obtido: {write_err}"
+    );
+    assert!(
+        elapsed >= write_timeout.saturating_sub(Duration::from_millis(30)),
+        "timeout de escrita não deve disparar prematuramente (elapsed={elapsed:?})"
     );
 }

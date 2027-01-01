@@ -391,8 +391,8 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_before_reading_in_attestat
         });
         wait_for_socket(&sock).await;
 
-        // Conecta sem enviar nenhum byte: se peer_cred() fosse validado após a leitura,
-        // ficaria travado até DEFAULT_IPC_READ_TIMEOUT. Deve responder imediatamente.
+        // Conecta sem enviar nenhum byte: HardenedUnixListener rejeita UID não autorizado
+        // imediatamente no accept() (encerrando a conexão pré-spawn, sem aguardar read timeout).
         let stream = UnixStream::connect(&sock)
             .await
             .expect("conectar cliente silencioso não autorizado");
@@ -400,36 +400,37 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_before_reading_in_attestat
         let started = std::time::Instant::now();
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        let read_res = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
             .await
-            .expect("SO_PEERCRED deve rejeitar antes da leitura (sem esperar read timeout)")
-            .expect("ler resposta fail-closed de SO_PEERCRED");
+            .expect("SO_PEERCRED deve rejeitar antes da leitura (sem esperar read timeout)");
         let elapsed = started.elapsed();
-        assert!(n > 0, "servidor deve responder JSON fail-closed");
         assert!(
             elapsed < DEFAULT_IPC_READ_TIMEOUT,
             "rejeição SO_PEERCRED deve ocorrer antes do read timeout (elapsed={elapsed:?})"
         );
-        let resp: AttestationIpcResponse =
-            arkhe_verify_core::from_json_str_strict(line.trim()).expect("JSON válido");
-        assert!(!resp.ok);
-        assert_eq!(
-            resp.error_code,
-            Some(AttestationIpcErrorCode::UnauthorizedPeer)
-        );
-        assert!(resp.attestation.is_none());
-        let err_msg = resp.error.as_deref().unwrap_or_default();
-        assert!(err_msg.contains("FAIL_CLOSED"));
-        assert!(err_msg.contains("SO_PEERCRED"));
+        match read_res {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!(
+                "HardenedUnixListener deve encerrar conexão de UID não autorizado imediatamente, obtido: {other:?}"
+            ),
+        }
 
         // Também via send_ipc_command: rejeita fail-closed.
-        let cmd_resp = send_ipc_command(&sock, &AttestationIpcCommand::Health)
+        let cmd_err = send_ipc_command(&sock, &AttestationIpcCommand::Health)
             .await
-            .expect("servidor deve devolver resposta estruturada fail-closed");
-        assert!(!cmd_resp.ok);
-        assert_eq!(
-            cmd_resp.error_code,
-            Some(AttestationIpcErrorCode::UnauthorizedPeer)
+            .expect_err(
+                "HardenedUnixListener deve encerrar conexão fail-closed para UID não autorizado",
+            );
+        assert!(
+            cmd_err.contains("FAIL_CLOSED"),
+            "erro de UID não autorizado deve indicar FAIL_CLOSED, obtido: {cmd_err}"
         );
 
         let _ = tx.send(());

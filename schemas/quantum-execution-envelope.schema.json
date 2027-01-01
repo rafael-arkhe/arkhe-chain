@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/quantum-execution-envelope.schema.json",
-  "title": "Arkhe Quantum Execution Envelope v1",
-  "description": "Contrato JSON Schema versionado e fail-closed para envelopes de execução quântica, governando provedores (local_aer_ideal, local_aer_noisy, ibm_quantum_qpu, azure_quantum_qpu), proveniência de circuito (OpenQASM 3 / QIR hash, seed, shots, calibration_timestamp, sdk_version) e barreira de autoridade (authority_eligible: false).",
+  "title": "Arkhe Quantum Execution Envelope v1.1",
+  "description": "Contrato JSON Schema versionado (1.1.0) e fail-closed para envelopes de execução quântica, governando provedores (local_aer_ideal, local_aer_noisy, ibm_quantum_qpu, azure_quantum_qpu), proveniência de circuito (OpenQASM 3 / QIR hash, seed, shots, calibration_timestamp, sdk_version), vínculo criptográfico canônico de payload (payload_canonical_sha256) e barreira de autoridade (authority_eligible: false).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,8 +24,8 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.0.0",
-      "description": "Versão canônica do contrato do envelope de execução quântica."
+      "const": "1.1.0",
+      "description": "Versão canônica do contrato do envelope de execução quântica (v1.1.0 com vínculo criptográfico de payload)."
     },
     "execution_regime": {
       "type": "string",
@@ -126,7 +126,7 @@
         "payload_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
-          "description": "SHA-256 canônico dos metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible)."
+          "description": "SHA-256 canônico da pré-imagem de proveniência contendo os 12 metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible) e payload_canonical_sha256 (SHA-256 da canonicalização JSON determinística de payload com chaves ordenadas, UTF-8 sem escapes ASCII, números normalizados RFC 8785/JCS e rejeição de NaN/Inf)."
         },
         "signature_hex": {
           "type": "string",
@@ -150,7 +150,26 @@
     },
     "payload": {
       "type": "object",
-      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos)."
+      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos), vinculados criptograficamente a provenance_signature.payload_sha256 via payload_canonical_sha256.",
+      "properties": {
+        "plasma_noise": {
+          "type": "boolean",
+          "description": "Indica perturbação de ruído de plasma; quando true, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
+        },
+        "density_perturb": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Magnitude da perturbação de densidade (>= 0); quando > 0, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
+        },
+        "historical_archive": {
+          "type": "boolean",
+          "description": "Marca artefatos históricos arquivados; quando true, exige payload.circuit_source não vazio com SHA-256 igual a circuit_hash."
+        },
+        "circuit_source": {
+          "type": "string",
+          "description": "Representação textual OpenQASM/QIR do circuito arquivado."
+        }
+      }
     }
   },
   "allOf": [
@@ -250,6 +269,103 @@
           },
           "calibration_timestamp": {
             "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "plasma_noise"
+            ],
+            "properties": {
+              "plasma_noise": {
+                "const": true
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_noisy"
+          },
+          "noise_model_applied": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "density_perturb"
+            ],
+            "properties": {
+              "density_perturb": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_noisy"
+          },
+          "noise_model_applied": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "historical_archive"
+            ],
+            "properties": {
+              "historical_archive": {
+                "const": true
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": [
+              "circuit_source"
+            ],
+            "properties": {
+              "circuit_source": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            }
           }
         }
       }

@@ -1967,6 +1967,15 @@ async fn commit_proposed_work_inner(
 
     let verified_agi_envelope = match agi_protocol_envelope.as_ref() {
         Some(envelope) => {
+            if let Err(err) = arkhe_runtime_client::verify_actor_binding(envelope, &auth.actor) {
+                return Err(HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    err.code().as_str(),
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string())));
+            }
             let observed_physical_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)

@@ -39,6 +39,7 @@ use arkhe_kernel::governed_execution::{
     ResolutionRecord, ReviewApproval, EXECUTION_RECEIPT_SCHEMA,
 };
 use arkhe_l10n::Locale;
+use arkhe_runtime_client::AgiProtocolVerifier;
 use arkhe_verify_core::rbb::mmr::Proof;
 use arkhe_warden::{
     canonical_grant_id, CheckGrantRequest, GrantCheckDecision, UnixSocketWardenClient, WardenClient,
@@ -1336,6 +1337,32 @@ impl GovernedGatewayState {
         self
     }
 
+    /// Indica se o `GovernedGateway` exige `AgiProtocolDispatchEnvelope` verificado
+    /// para efeitos protegidos (*fail-closed* em modo produção ou quando o verificador
+    /// ou `dispatch_broker` estiverem ativos).
+    fn agi_protocol_enforcement_required(&self) -> bool {
+        if self.agi_protocol_verifier.is_some() {
+            return true;
+        }
+        #[cfg(feature = "sqlite-dispatch")]
+        if self.dispatch_broker.is_some() {
+            return true;
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            true
+        }
+        #[cfg(debug_assertions)]
+        {
+            std::env::var("ARKHE_ENV").ok().is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "production" | "prod" | "staging"
+                )
+            })
+        }
+    }
+
     /// Replace the effect executor with a native async closure that executes outside
     /// all SQLite writer actors.
     pub fn with_async_effect(mut self, async_effect: Arc<AsyncEffectFn>) -> Self {
@@ -2256,6 +2283,15 @@ async fn governed_execute(
     // Verificação fail-closed do AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6) antes de qualquer efeito.
     match req.agi_protocol_envelope.as_ref() {
         Some(envelope) => {
+            if let Err(err) = arkhe_runtime_client::verify_actor_binding(envelope, &state.actor) {
+                return Err(governed_error(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    err.code().as_str(),
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string())));
+            }
             let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
             let verified = if let Some(verifier) = state.agi_protocol_verifier.as_deref() {
                 verifier.verify_chain(envelope, observed_physical_ms)
@@ -2273,9 +2309,9 @@ async fn governed_execute(
                 .with_field("reason", Value::String(err.to_string())));
             }
         }
-        None if arkhe_core::work::classify(&intent.intent_type)
-            == arkhe_core::work::Classification::Protected
-            && state.agi_protocol_verifier.is_some() =>
+        None if arkhe_kernel::classify(&intent.intent_type)
+            == arkhe_kernel::Classification::Protected
+            && state.agi_protocol_enforcement_required() =>
         {
             return Err(governed_error(
                 StatusCode::FORBIDDEN,
@@ -3467,6 +3503,9 @@ pub fn build_mounted_router_with_options(
     .with_resolver_trust(resolver_trust)
     .with_operator_trust(operator_trust)
     .with_operator_credentials(cfg.operator_token.clone(), cfg.operator_id.clone())
+    .with_agi_protocol_verifier(Arc::new(
+        arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+    ))
     .with_dispatch_broker(broker);
 
     if let Some(mirror) = evidence_mirror {
@@ -3568,5 +3607,321 @@ pub fn build_router_from_env(
             "ARKHE_GOVERNED_ACTIVATION_DB, ARKHE_GOVERNED_DISPATCH_DB, ARKHE_GOVERNED_TRUST_STORE, and ARKHE_GOVERNED_SIGNING_KEYS must all be set together to mount /v1/governed/*"
                 .to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "sqlite-dispatch")]
+    #[tokio::test]
+    async fn production_router_enforces_agi_protocol_verifier_and_actor_binding() {
+        use super::*;
+        use arkhe_governance::activation::{
+            candidate_digest, Proposal, TargetKind, PROPOSAL_SCHEMA,
+        };
+        use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload};
+        use arkhe_kernel::governed_execution::{ActivePolicyDocument, ACTIVE_POLICY_SCHEMA};
+        use arkhe_warden::{
+            CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+            RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
+        };
+        use arkhe_wormgraph::WormGraph;
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt;
+
+        struct AllowAllTestWarden;
+
+        #[async_trait::async_trait]
+        impl WardenClient for AllowAllTestWarden {
+            async fn check_grant(
+                &self,
+                request: &CheckGrantRequest,
+            ) -> Result<GrantCheckDecision, WardenError> {
+                Ok(GrantCheckDecision::Allow {
+                    epoch: 1,
+                    checked_at_unix: request.now_unix,
+                })
+            }
+
+            async fn revoke_grant(
+                &self,
+                _grant_id: &str,
+                _principal: &str,
+                _reason: &str,
+            ) -> Result<RevokedGrantRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn reset_with_signed_order(
+                &self,
+                _signed_order: &SignedWardenOrder,
+            ) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn record_outcome(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _outcome: KillHookOutcome,
+                _detail: &str,
+            ) -> Result<OutcomeReportRecord, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn check_zombie_bound(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _age_ms: u64,
+            ) -> Result<(), WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn status(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+
+            async fn health(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused in test fixture".into()))
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let now_ms = u64::try_from(now).unwrap() * 1_000;
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-gov-agi-verifier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy_signer = SigningKey::from_bytes(&[0x31; 32]);
+        let operator_signer = SigningKey::from_bytes(&[0x32; 32]);
+        let receipt_signer = SigningKey::from_bytes(&[0x33; 32]);
+        let checkpoint_signer = SigningKey::from_bytes(&[0x34; 32]);
+
+        let trust_cfg = GovernedTrustStoreConfig {
+            policy_trust: vec![TrustAnchorEntry {
+                key_id: "policy-k1".into(),
+                public_key_hex: hex::encode(policy_signer.verifying_key().to_bytes()),
+            }],
+            reviewer_trust: vec![],
+            contester_trust: vec![],
+            corrector_trust: vec![],
+            resolver_trust: vec![],
+            operator_trust: vec![TrustAnchorEntry {
+                key_id: "op-k1".into(),
+                public_key_hex: hex::encode(operator_signer.verifying_key().to_bytes()),
+            }],
+            revocation_epoch: Some(1),
+            min_revocation_epoch: Some(1),
+            snapshot_ttl_seconds: Some(300),
+            snapshot_fetched_at: Some(now - 5),
+        };
+        let keys_cfg = GovernedSigningKeysConfig {
+            receipt_key_id: "receipt-k1".into(),
+            receipt_signing_key_hex: hex::encode(receipt_signer.to_bytes()),
+            checkpoint_key_id: "checkpoint-k1".into(),
+            checkpoint_signing_key_hex: hex::encode(checkpoint_signer.to_bytes()),
+        };
+
+        let trust_path = dir.join("trust.json");
+        let keys_path = dir.join("keys.json");
+        std::fs::write(&trust_path, serde_json::to_vec(&trust_cfg).unwrap()).unwrap();
+        std::fs::write(&keys_path, serde_json::to_vec(&keys_cfg).unwrap()).unwrap();
+
+        let token = "tok-prod-agi-verifier-0123456789";
+        let actor = "agent-governed-prod";
+        let mount_cfg = GovernedMountConfig {
+            activation_db_path: dir.join("activation.sqlite"),
+            dispatch_db_path: dir.join("dispatch.sqlite"),
+            trust_store_path: trust_path,
+            signing_keys_path: keys_path,
+            capabilities_path: None,
+            token: token.into(),
+            actor: actor.into(),
+            operator_token: token.into(),
+            operator_id: "operator:prod-agi-test".into(),
+        };
+
+        let worm = Arc::new(WormGraph::new());
+        let (state, app) = build_mounted_router_with_options(
+            &mount_cfg,
+            Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
+            crate::policy::TrustStoreLoadOptions::production(now),
+        )
+        .expect("router de produção deve montar com agi_protocol_verifier");
+
+        assert!(
+            state.agi_protocol_verifier.is_some(),
+            "build_mounted_router_with_options deve configurar StatefulAgiProtocolVerifier"
+        );
+        assert!(state.agi_protocol_enforcement_required());
+
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (status, json)
+            }
+        };
+
+        // Ativa política permitindo Publish para garantir que qualquer 403 venha do verificador AGI.
+        let doc = ActivePolicyDocument {
+            schema: ACTIVE_POLICY_SCHEMA.into(),
+            allowed_intents: vec![WorkIntentType::Publish],
+            review_required_intents: vec![],
+        };
+        let cand = doc.to_bytes().unwrap();
+        let proposal = Proposal {
+            schema: PROPOSAL_SCHEMA.into(),
+            proposal_id: "11".repeat(16),
+            agent_id: actor.into(),
+            previous_candidate_digest: None,
+            target_kind: TargetKind::Policy,
+            candidate_digest: candidate_digest(&cand),
+            context_digest: format!("blake3:{}", "ab".repeat(32)),
+            scope: "prod".into(),
+        };
+        let bundle = sign_policy_bundle(
+            PolicyPayload {
+                policy_id: "policy-prod-agi".into(),
+                statements: serde_json::to_value(&proposal).unwrap(),
+            },
+            1,
+            1,
+            "arkhe-founder",
+            "policy-k1",
+            now - 60,
+            now + 3_600,
+            &policy_signer,
+        );
+        let (act_status, act_body) = post(
+            "/v1/policies/activate",
+            serde_json::to_value(ActivatePolicyRequest {
+                bundle,
+                candidate_bytes_hex: hex::encode(&cand),
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(act_status, StatusCode::OK, "ativação falhou: {act_body}");
+
+        // 1. Efeito protegido (Publish) SEM agi_protocol_envelope deve ser rejeitado fail-closed.
+        let (missing_status, missing_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-no-env"),
+                "request_key": "req-prod-no-env",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::FORBIDDEN);
+        assert_eq!(missing_body["code"], "UNVERIFIED_IDENTITY_SCOPE");
+
+        // 2. Envelope válido mas com canonical_agent_id divergente do ator autenticado -> 403 UNVERIFIED_IDENTITY_SCOPE.
+        let wrong_actor_env = arkhe_runtime_client::build_scoped_dispatch_envelope(
+            "impostor-agent",
+            "auth-dec-mismatch",
+            "prod-api",
+            "publish",
+            "domain.prod",
+            now_ms,
+            1,
+            2,
+        );
+        let (mismatch_status, mismatch_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-wrong-actor"),
+                "request_key": "req-prod-wrong-actor",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null,
+                "agi_protocol_envelope": wrong_actor_env
+            }),
+        )
+        .await;
+        assert_eq!(mismatch_status, StatusCode::FORBIDDEN);
+        assert_eq!(mismatch_body["code"], "UNVERIFIED_IDENTITY_SCOPE");
+        assert!(
+            mismatch_body["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("impostor-agent"),
+            "motivo deve citar o agente divergente: {mismatch_body}"
+        );
+
+        // 3. Envelope válido com canonical_agent_id == ator autenticado deve atravessar o portão AGI
+        //    (alcançando etapas posteriores como kill-switch, sem erro UNVERIFIED_IDENTITY_SCOPE).
+        let valid_env = arkhe_runtime_client::build_scoped_dispatch_envelope(
+            actor,
+            "auth-dec-ok",
+            "prod-api",
+            "publish",
+            "domain.prod",
+            now_ms,
+            2,
+            2,
+        );
+        let (_ok_status, ok_body) = post(
+            "/v1/governed/execute",
+            json!({
+                "policy_id": "policy-prod-agi",
+                "intent_type": "Publish",
+                "target_hex": "aa".repeat(32),
+                "action_input_hex": hex::encode(b"protected-valid-actor"),
+                "request_key": "req-prod-valid-actor",
+                "claimed_created_at": now,
+                "context_refs_hex": [],
+                "approval": null,
+                "agi_protocol_envelope": valid_env
+            }),
+        )
+        .await;
+        assert_ne!(
+            ok_body["code"].as_str(),
+            Some("UNVERIFIED_IDENTITY_SCOPE"),
+            "envelope válido com ator correspondente não pode ser rejeitado por UNVERIFIED_IDENTITY_SCOPE: {ok_body}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

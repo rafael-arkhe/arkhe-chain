@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
-    parse_expected_model_digest, read_secret_file_strict_0600,
-    serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
-    write_secret_file_atomic_0600, AttestationLedger, ComputeAttestationPolicy, EvidentialService,
-    EvidentialSigningKey, FileAnchorStore, IsolatedAttestationService, ModelAttestationPolicy,
-    PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
-    MAX_ED25519_KEY_FILE_BYTES,
+    default_evidential_ipc_server_limits, parse_expected_model_digest,
+    read_secret_file_strict_0600, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
+    serve_unix_socket_with_shutdown, write_secret_file_atomic_0600, AttestationLedger,
+    ComputeAttestationPolicy, EvidentialService, EvidentialSigningKey, FileAnchorStore,
+    IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy, PersistedFormalState,
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS, MAX_ED25519_KEY_FILE_BYTES,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
@@ -360,6 +360,7 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             evidential_socket,
             evidential_service,
             peer_policy,
+            default_evidential_ipc_server_limits(),
             async move {
                 while !*ev_rx.borrow() {
                     if ev_rx.changed().await.is_err() {

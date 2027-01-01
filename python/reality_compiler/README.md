@@ -26,4 +26,5 @@ PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_
 
 - **Frente 5 (`FRONT_5_KA_BAND_MTM_ANTENNA`):** emite `contract_id = "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"` (`EMW_KABAND_MTM_ANTENNA_CONTRACT_ID`).
 - **Frentes 6–7 (`FRONT_6_C4_MIRRORLESS_ALTERMAGNET`, `FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW`):** emitem `contract_id = "ARKHE-EMW-CORRELATED-PHASES-v0.1"` (`EMW_CORRELATED_PHASES_CONTRACT_ID`).
-- O mapeamento explícito por frente é mantido em `FRONT_TO_CANONICAL_CONTRACT_ID` e resolvido de forma fail-closed por `canonical_contract_id_for_front(front)` em `emw_kaband_correlated_contracts.py`.
+- O mapeamento explícito por frente é mantido em `FRONT_TO_CANONICAL_CONTRACT_ID` e resolvido de forma fail-closed por `canonical_contract_id_for_front(front)` (alias `resolve_canonical_contract_id(front)`) em `emw_kaband_correlated_contracts.py`.
+- **Período de depreciação:** o símbolo legado `EMW_KABAND_CORRELATED_CONTRACT_ID` (do contrato monolítico removido do SSOT em `arkhe-os`) não consta em `__all__`, emite `DeprecationWarning` ao ser importado/acessado externamente via `__getattr__` (PEP 562) e retorna a tupla imutável `EMW_KABAND_CORRELATED_CONTRACT_IDS = ("ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1", "ARKHE-EMW-CORRELATED-PHASES-v0.1")`.

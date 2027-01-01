@@ -41,6 +41,7 @@ from reality_compiler.emw_kaband_correlated_contracts import (  # noqa: E402
     DIM_FREQUENCY,
     DIM_TEMPERATURE,
     EMW_CORRELATED_PHASES_CONTRACT_ID,
+    EMW_KABAND_CORRELATED_CONTRACT_IDS,
     EMW_KABAND_CORRELATED_PROFILE_ID,
     EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
     FRONT_TO_CANONICAL_CONTRACT_ID,
@@ -63,6 +64,7 @@ from reality_compiler.emw_kaband_correlated_contracts import (  # noqa: E402
     KaBandMtmAntennaEnvelope,
     RhombohedralHexalayerCdwEnvelope,
     canonical_contract_id_for_front,
+    resolve_canonical_contract_id,
     sha256_jcs_digest,
 )
 from reality_compiler.ir_contracts import (  # noqa: E402
@@ -780,14 +782,18 @@ def test_vvuq_comparison_consistent_discrepant_and_rejects_numerical_vs_numerica
 
 
 def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None:
-    """Garante alinhamento por frente ao par modular SSOT de `arkhe-os` e rejeita ID monolítico órfão."""
+    """Garante alinhamento por frente ao par modular SSOT de `arkhe-os` e depreciação do símbolo legado."""
     deleted_monolithic_id = "ARKHE-EMW-" + "KABAND-CORRELATED-PHASES-v0.1"
     deleted_monolithic_symbol = "EMW_KABAND_CORRELATED_" + "CONTRACT_ID"
 
     assert EMW_KABAND_MTM_ANTENNA_CONTRACT_ID == "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"
     assert EMW_CORRELATED_PHASES_CONTRACT_ID == "ARKHE-EMW-CORRELATED-PHASES-v0.1"
+    assert EMW_KABAND_CORRELATED_CONTRACT_IDS == (
+        "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1",
+        "ARKHE-EMW-CORRELATED-PHASES-v0.1",
+    )
     assert set(FRONT_TO_CANONICAL_CONTRACT_ID.keys()) == set(KaBandCorrelatedFront)
-    assert not hasattr(emw_kaband_module, deleted_monolithic_symbol)
+    assert deleted_monolithic_id not in FRONT_TO_CANONICAL_CONTRACT_ID.values()
     assert deleted_monolithic_symbol not in emw_kaband_module.__all__
 
     with pytest.raises(TypeError):
@@ -797,6 +803,9 @@ def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None
 
     with pytest.raises(OntologyValidationError):
         canonical_contract_id_for_front("front_inexistente")  # type: ignore[arg-type]
+
+    with pytest.raises(OntologyValidationError):
+        resolve_canonical_contract_id("front_5_ka_band_mtm_antenna")  # type: ignore[arg-type]
 
     validator = KaBandCorrelatedValidator()
     cases = (
@@ -825,6 +834,7 @@ def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None
 
     for front, expected_contract_id, num_artifact, exp_artifact, max_delta in cases:
         assert canonical_contract_id_for_front(front) == expected_contract_id
+        assert resolve_canonical_contract_id(front) == expected_contract_id
         assert expected_contract_id != deleted_monolithic_id
 
         num_node = validator.to_physical_measurement_node(num_artifact)
@@ -864,11 +874,17 @@ def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None
             {**base_payload, "contract_id": deleted_monolithic_id}
         )
 
+    with pytest.warns(DeprecationWarning, match=deleted_monolithic_symbol):
+        deprecated_value = getattr(emw_kaband_module, deleted_monolithic_symbol)
+    assert deprecated_value == EMW_KABAND_CORRELATED_CONTRACT_IDS
+
+    with pytest.raises(AttributeError):
+        _ = emw_kaband_module.NON_EXISTENT_EMW_SYMBOL
+
     pkg_root = Path(__file__).resolve().parents[1]
     for rel_name in ("emw_kaband_correlated_contracts.py", "__init__.py", "README.md"):
         source_text = (pkg_root / rel_name).read_text(encoding="utf-8")
         assert deleted_monolithic_id not in source_text
-        assert deleted_monolithic_symbol not in source_text
 
     contracts_tree = ast.parse(
         (pkg_root / "emw_kaband_correlated_contracts.py").read_text(encoding="utf-8")
@@ -879,7 +895,6 @@ def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
     assert deleted_monolithic_id not in string_literals
-    assert deleted_monolithic_symbol not in string_literals
 
 
 # ---------------------------------------------------------------------------

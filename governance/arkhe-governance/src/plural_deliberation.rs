@@ -489,4 +489,57 @@ mod tests {
             "0929a2da8e9527184d6bdab31e46346009f0c9720ef7f2f4bccfe7f17c83e909"
         );
     }
+
+    #[test]
+    fn plural_deliberation_structs_reject_unknown_fields_fail_closed() {
+        let req_val = serde_json::to_value(PluralDeliberationRequirement::default()).unwrap();
+        let mut req_obj = req_val.as_object().unwrap().clone();
+        req_obj.insert("unexpected_field".into(), serde_json::json!(true));
+        let err = serde_json::from_value::<PluralDeliberationRequirement>(
+            serde_json::Value::Object(req_obj),
+        )
+        .expect_err("PluralDeliberationRequirement deve rejeitar campo desconhecido");
+        assert!(err.to_string().contains("unknown field"), "erro: {err}");
+
+        let att = PluralDeliberationAttestation {
+            schema_version: PLURAL_DELIBERATION_SCHEMA_VERSION.to_string(),
+            proposal_id: [0x11u8; 32],
+            policy_digest: [0x22u8; 32],
+            execution_digest: [0x44u8; 32],
+            bridging_score_bps: 7_500,
+            group_count: 3,
+            min_group_support_bps: 6_500,
+            participant_count: 12,
+            dissent_count: 2,
+            dissent_log_hash: [0x33u8; 32],
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            attestation_digest: [0u8; 32],
+        };
+        let mut att_obj = serde_json::to_value(&att)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        att_obj.insert("shadow_override".into(), serde_json::json!("bypass"));
+        let err = serde_json::from_value::<PluralDeliberationAttestation>(
+            serde_json::Value::Object(att_obj),
+        )
+        .expect_err("PluralDeliberationAttestation deve rejeitar campo desconhecido");
+        assert!(err.to_string().contains("unknown field"), "erro: {err}");
+
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let signed = SignedPluralDeliberationAttestation::sign(att, "plural-k1", &key);
+        let mut signed_obj = serde_json::to_value(&signed)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        signed_obj.insert("extra_meta".into(), serde_json::json!(1));
+        let err = serde_json::from_value::<SignedPluralDeliberationAttestation>(
+            serde_json::Value::Object(signed_obj),
+        )
+        .expect_err("SignedPluralDeliberationAttestation deve rejeitar campo desconhecido");
+        assert!(err.to_string().contains("unknown field"), "erro: {err}");
+    }
 }

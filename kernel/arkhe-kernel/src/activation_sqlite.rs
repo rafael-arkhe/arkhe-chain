@@ -520,10 +520,7 @@ impl SqliteActivationStore {
             return Err("stored bundle candidate_digest diverges from active state".into());
         }
 
-        let bundle_value =
-            arkhe_verify_core::parse_json_value_no_duplicate_keys(bundle_json.as_bytes())
-                .map_err(|e| format!("corrupted persisted SignedPolicyBundle JSON: {e}"))?;
-        let bundle: SignedPolicyBundle = serde_json::from_value(bundle_value)
+        let bundle = arkhe_governance::policy_bundle::parse_signed_policy_bundle_json(&bundle_json)
             .map_err(|e| format!("corrupted persisted SignedPolicyBundle JSON: {e}"))?;
 
         Ok(Some(LoadedActiveBundle {
@@ -843,7 +840,141 @@ impl ActivationStore for SqliteActivationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_governance::policy_bundle::PolicyPayload;
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload};
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn load_active_bundle_rejects_duplicate_keys_and_unknown_fields_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-kernel-activation-strict-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("activation.sqlite");
+        let store = SqliteActivationStore::open(&db_path, 5_000).unwrap();
+        let signer = SigningKey::from_bytes(&[73u8; 32]);
+        let bundle = sign_policy_bundle(
+            PolicyPayload {
+                policy_id: "pol-strict".into(),
+                statements: serde_json::json!({"allow": ["DraftDocument"]}),
+            },
+            1,
+            1,
+            "arkhe-governance",
+            "gov-k1",
+            1_000,
+            2_000,
+            &signer,
+        );
+        let valid_json = serde_json::to_string(&bundle).unwrap();
+        let candidate_bytes = b"{\"allow\":[\"DraftDocument\"]}".to_vec();
+        let candidate_digest = format!(
+            "blake3:{}",
+            arkhe_core::Digest32::blake3(b"test", &candidate_bytes).to_hex()
+        );
+        let bundle_digest = format!("blake3:{}", bundle.digest().to_hex());
+
+        let proposal_id = "a".repeat(32);
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_active
+                    (policy_id, version, candidate_digest, context_digest, proposal_id, activated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "pol-strict",
+                    1i64,
+                    &candidate_digest,
+                    "blake3:ctx",
+                    &proposal_id,
+                    1_500i64
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_outbox
+                    (policy_id, version, proposal_id, previous_candidate_digest,
+                     candidate_digest, context_digest, activated_at, event_digest, projected)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 0)",
+                params![
+                    "pol-strict",
+                    1i64,
+                    &proposal_id,
+                    &candidate_digest,
+                    "blake3:ctx",
+                    1_500i64,
+                    "blake3:evt"
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_bundles
+                    (proposal_id, policy_id, bundle_json, candidate_bytes, bundle_digest, candidate_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &proposal_id,
+                    "pol-strict",
+                    &valid_json,
+                    &candidate_bytes,
+                    &bundle_digest,
+                    &candidate_digest
+                ],
+            )
+            .unwrap();
+
+        // Baseline válido carrega normalmente.
+        let loaded = store
+            .load_active_bundle("pol-strict")
+            .expect("bundle persistido válido deve carregar")
+            .expect("registro ativo deve existir");
+        assert_eq!(loaded.bundle, bundle);
+
+        // 1. Chave JSON duplicada no bundle_json persistido deve falhar fechado.
+        let dup_json = valid_json.replacen("\"version\":1", "\"version\":9,\"version\":1", 1);
+        store
+            .conn
+            .execute(
+                "UPDATE activation_bundles SET bundle_json = ?1 WHERE proposal_id = ?2",
+                params![&dup_json, &proposal_id],
+            )
+            .unwrap();
+        let err = store
+            .load_active_bundle("pol-strict")
+            .expect_err("bundle_json persistido com chave duplicada deve falhar fechado");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "erro inesperado: {err}"
+        );
+
+        // 2. Campo desconhecido no bundle_json persistido deve falhar fechado.
+        let mut obj = serde_json::to_value(&bundle)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        obj.insert("shadow_flag".into(), serde_json::json!(true));
+        let unknown_json = serde_json::to_string(&serde_json::Value::Object(obj)).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE activation_bundles SET bundle_json = ?1 WHERE proposal_id = ?2",
+                params![&unknown_json, &proposal_id],
+            )
+            .unwrap();
+        let err = store
+            .load_active_bundle("pol-strict")
+            .expect_err("bundle_json persistido com campo desconhecido deve falhar fechado");
+        assert!(err.contains("unknown field"), "erro inesperado: {err}");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn load_active_bundle_rejects_duplicate_json_keys() {

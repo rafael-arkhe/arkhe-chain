@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-strict-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parser JSON estrito canônico AACA-F0.1 (profundidade máxima 32, rejeição de chaves duplicadas e colisões Unicode NFC, rejeição de TrailingData)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = "0.1"
