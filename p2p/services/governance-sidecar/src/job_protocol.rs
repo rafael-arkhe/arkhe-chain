@@ -385,6 +385,12 @@ impl WardenGate for SqliteWardenJobGate {
             } => Err(JobProtocolError::TokenRevoked {
                 token_id: grant_id.to_owned(),
             }),
+            GrantCheckDecision::Deny {
+                reason: GrantDenyReason::PrincipalQuarantined,
+                ..
+            } => Err(JobProtocolError::ProviderQuarantined {
+                provider_did: principal.to_owned(),
+            }),
         }
     }
 
@@ -555,6 +561,12 @@ impl WardenGate for WardenIpcJobGate {
             }) => Err(JobProtocolError::TokenRevoked {
                 token_id: grant_id.to_owned(),
             }),
+            Some(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::PrincipalQuarantined,
+                ..
+            }) => Err(JobProtocolError::ProviderQuarantined {
+                provider_did: principal.to_owned(),
+            }),
             None => Err(JobProtocolError::WardenUnavailable {
                 reason: "resposta W1 do arkhe-warden sem campo decision (fail-closed)".to_string(),
             }),
@@ -617,6 +629,11 @@ impl WardenGate for WardenIpcJobGate {
             }) => Ok(true),
             Some(GrantCheckDecision::Deny {
                 reason: GrantDenyReason::WardenHalted,
+                detail,
+                ..
+            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
+            Some(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::PrincipalQuarantined,
                 detail,
                 ..
             }) => Err(JobProtocolError::WardenHalted { reason: detail }),

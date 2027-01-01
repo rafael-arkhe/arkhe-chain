@@ -44,7 +44,7 @@ DEFAULT_MAX_REQUEST_BODY_BYTES: int = DEFAULT_MAX_BODY_BYTES
 EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
 
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z", flags=re.ASCII)
 _DIGEST_PREFIXES: tuple[str, ...] = ("sha256:", "blake3:", "0x")
 _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
     {
@@ -884,16 +884,16 @@ def discover_subsystems() -> tuple[SubsystemBinding, ...]:
 
 def _is_valid_sha256_digest(digest: str | None) -> bool:
     """Valida digest hexadecimal de 32 bytes (64 hex) não-zero (paridade gate Arkhe)."""
-    if not isinstance(digest, str):
+    if not isinstance(digest, str) or digest != digest.strip():
         return False
-    trimmed = digest.strip()
+    raw = digest
     for prefix in _DIGEST_PREFIXES:
-        if trimmed.startswith(prefix):
-            trimmed = trimmed[len(prefix) :]
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :]
             break
-    if not _HEX64_RE.match(trimmed):
+    if not _HEX64_RE.fullmatch(raw):
         return False
-    return any(ch != "0" for ch in trimmed)
+    return any(ch != "0" for ch in raw)
 
 
 def _normalize_evidence_bundle(

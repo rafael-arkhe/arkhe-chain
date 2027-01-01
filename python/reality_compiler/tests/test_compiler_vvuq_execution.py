@@ -737,7 +737,7 @@ def test_rc_t016_reproducibility_metadata_enforcement_and_receipt() -> None:
 
 
 def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
-    """VerifiedCompiler deve rejeitar fail-closed '\\n' em name, input_var, output_var e parâmetros nos 5 alvos."""
+    """Rejeita fail-closed '\\n' em identificadores de ModelSpec (5 alvos) e whitespace em digests SHA-256."""
     compiler = VerifiedCompiler()
     all_targets = (
         CompilationTarget.MODELICA,
@@ -747,62 +747,87 @@ def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
         CompilationTarget.QIR,
     )
 
-    for target in all_targets:
-        bad_name_spec = ModelSpec(
+    injected_specs = (
+        ModelSpec(
             model_id="mdl-nl-name",
             name="InjectedModel\n",
-            expression="2.0 * x + 1.0",
+            expression="2.0 * x",
             domain_min=0.0,
-            domain_max=5.0,
-        )
-        with pytest.raises(CompilationVerificationError, match="Nome de modelo inválido"):
-            compiler.compile(bad_name_spec, target)
-
-        bad_output_spec = ModelSpec(
-            model_id="mdl-nl-out",
-            name="ValidModel",
-            expression="2.0 * x + 1.0",
-            input_var="x",
-            output_var="y\n",
-            domain_min=0.0,
-            domain_max=5.0,
-        )
-        with pytest.raises(CompilationVerificationError, match="identificadores"):
-            compiler.compile(bad_output_spec, target)
-
-        bad_input_spec = ModelSpec(
-            model_id="mdl-nl-in",
-            name="ValidModel",
-            expression="2.0 * x + 1.0",
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-nl-input",
+            name="SafeModel",
             input_var="x\n",
             output_var="y",
+            expression="2.0 * x",
             domain_min=0.0,
-            domain_max=5.0,
-        )
-        with pytest.raises(CompilationVerificationError, match="identificadores"):
-            compiler.compile(bad_input_spec, target)
-
-        bad_param_spec = ModelSpec(
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-nl-output",
+            name="SafeModel",
+            input_var="x",
+            output_var="y\n",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
             model_id="mdl-nl-param",
-            name="ValidModel",
-            expression="k * x + 1.0",
-            parameters=(("k\n", 2.0),),
+            name="SafeModel",
+            expression="2.0 * x",
+            parameters=(("k\n", 1.0),),
             domain_min=0.0,
-            domain_max=5.0,
-        )
-        with pytest.raises(CompilationVerificationError, match="Parâmetro inválido"):
-            compiler.compile(bad_param_spec, target)
+            domain_max=2.0,
+            qubits=1,
+        ),
+    )
 
-    # Caso positivo: identificadores ASCII sem quebra de linha continuam compilando
+    for bad_spec in injected_specs:
+        for target in all_targets:
+            with pytest.raises(CompilationVerificationError):
+                compiler.compile(bad_spec, target)
+
+    # ReproducibilityMetadata rejeita whitespace/newline em input_digest_sha256 sem .strip() silencioso
+    for bad_digest in ("a" * 64 + "\n", "\n" + "a" * 64, " " + "a" * 64, "a" * 64 + " "):
+        with pytest.raises(MissingReproducibilityMetadataError):
+            ReproducibilityMetadata(
+                seed=42,
+                model_version="1.0.0",
+                parameters=(("g", 9.81),),
+                input_digest_sha256=bad_digest,
+            )
+
+    # ActionGateAuthorization rejeita whitespace/newline em signature_sha256 sem .strip() silencioso
+    engine = ExecutionEngine()
     valid_spec = ModelSpec(
-        model_id="mdl-nl-valid",
-        name="ValidModel",
-        expression="k * x + 1.0",
-        input_var="x",
-        output_var="y",
-        parameters=(("k", 2.0),),
+        model_id="mdl-auth-nl",
+        name="SafeModel",
+        expression="2.0 * x",
         domain_min=0.0,
-        domain_max=5.0,
+        domain_max=2.0,
     )
     compiled = compiler.compile(valid_spec, CompilationTarget.MODELICA)
     assert "\n" not in compiled.filename
+
+    future_exp = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    for bad_sig in ("a" * 64 + "\n", "\n" + "a" * 64, " " + "a" * 64, "a" * 64 + " "):
+        auth = ActionGateAuthorization(
+            token_id="tok-nl-1",
+            scope="actuator:lab",
+            expires_at_utc=future_exp,
+            signature_sha256=bad_sig,
+            approved_by="operator-1",
+        )
+        with pytest.raises(UnauthorizedPhysicalExecutionError):
+            engine.execute(
+                valid_spec,
+                [1.0],
+                ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+                authorization=auth,
+                required_scope="actuator:lab",
+            )

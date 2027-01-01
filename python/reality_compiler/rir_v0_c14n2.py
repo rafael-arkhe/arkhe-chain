@@ -72,7 +72,7 @@ _ALLOWED_DIGEST_ALGORITHMS: dict[str, int] = {
     "blake2b": 128,
     "blake2s": 64,
 }
-_LOWERCASE_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
+_LOWERCASE_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]+\Z", flags=re.ASCII)
 
 _ALLOWED_ROOT_FIELDS: frozenset[str] = frozenset(
     {

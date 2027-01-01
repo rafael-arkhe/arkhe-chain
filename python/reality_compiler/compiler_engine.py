@@ -150,8 +150,8 @@ class EpistemicCategory(Enum):
 # Utilitários Internos Determinísticos (Stdlib)
 # =============================================================================
 
-_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
-_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", flags=re.ASCII)
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z", flags=re.ASCII)
 
 _SAFE_MATH_FUNCS: Mapping[str, Callable[[float], float]] = {
     "abs": abs,
@@ -956,11 +956,14 @@ class ReproducibilityMetadata:
                 raise MissingReproducibilityMetadataError(
                     f"FAIL_CLOSED: parâmetro inválido em metadados de reprodução: {pname!r}={pval!r} (RC-I16/RC-T016)."
                 )
-        digest = (
-            self.input_digest_sha256.strip().lower()
-            if isinstance(self.input_digest_sha256, str)
-            else ""
-        )
+        if (
+            not isinstance(self.input_digest_sha256, str)
+            or self.input_digest_sha256 != self.input_digest_sha256.strip()
+        ):
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: metadados de reprodução exigem 'input_digest_sha256' SHA-256 hex de 64 caracteres não-zero (RC-I16/RC-T016)."
+            )
+        digest = self.input_digest_sha256.lower()
         if not _HEX64_RE.fullmatch(digest) or all(ch == "0" for ch in digest):
             raise MissingReproducibilityMetadataError(
                 "FAIL_CLOSED: metadados de reprodução exigem 'input_digest_sha256' SHA-256 hex de 64 caracteres não-zero (RC-I16/RC-T016)."
@@ -2539,7 +2542,11 @@ class ExecutionEngine:
                     f"ActionGateAuthorization inválido: campo obrigatório '{field_name}' vazio."
                 )
 
-        sig = authorization.signature_sha256.strip().lower()
+        if authorization.signature_sha256 != authorization.signature_sha256.strip():
+            raise UnauthorizedPhysicalExecutionError(
+                "ActionGateAuthorization inválido: signature_sha256 deve ser SHA-256 hex de 64 caracteres."
+            )
+        sig = authorization.signature_sha256.lower()
         if not _HEX64_RE.fullmatch(sig):
             raise UnauthorizedPhysicalExecutionError(
                 "ActionGateAuthorization inválido: signature_sha256 deve ser SHA-256 hex de 64 caracteres."
