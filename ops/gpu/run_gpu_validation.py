@@ -1087,7 +1087,7 @@ def validate_kernel_parity_record(
     if "kernel_sha256" in record:
         ksha = record["kernel_sha256"]
         if not is_strict_sha256_hex(ksha, allow_zero=False):
-            raise ValidationError("kernel_sha256 deve ser SHA-256 hexadecimal valido")
+            raise ValidationError("kernel_sha256 deve ser SHA-256 hexadecimal valido e nao nulo")
     if "autotune_config" in record and not isinstance(record["autotune_config"], dict):
         raise ValidationError("autotune_config deve ser um objeto JSON")
     if "cuda_comparison" in record and not isinstance(record["cuda_comparison"], dict):

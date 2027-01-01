@@ -1940,6 +1940,62 @@ class TestGpuRentalKit(unittest.TestCase):
                 )
                 self.assertEqual(proc.stdout.strip(), "OK")
 
+    def test_regexes_and_validators_reject_trailing_newline_and_zero_kernel_sha256(self) -> None:
+        manifest = runner.load_strict_manifest(MANIFEST_EXAMPLE)
+        manifest["expected_weights_sha256"] = ("a" * 64) + "\n"
+        with self.assertRaises(runner.ValidationError):
+            runner.GpuEvalManifest.from_dict(manifest)
+
+        valid_parity = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "backend": "cuda",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.2e-5,
+            "tflops": 1.42,
+            "gb_s": 210.5,
+            "verified": True,
+            "kernel_sha256": "b" * 64,
+        }
+        self.assertEqual(
+            runner.validate_kernel_parity_record(valid_parity)["kernel_sha256"],
+            "b" * 64,
+        )
+        for bad_ksha in (("b" * 64) + "\n", "0" * 64):
+            with self.subTest(kernel_sha256=bad_ksha):
+                bad_parity = dict(valid_parity, kernel_sha256=bad_ksha)
+                with self.assertRaises(runner.ValidationError):
+                    runner.validate_kernel_parity_record(bad_parity)
+
+        self.assertTrue(runner.is_strict_sha256_hex("a" * 64, allow_zero=False))
+        self.assertFalse(runner.is_strict_sha256_hex(("a" * 64) + "\n", allow_zero=False))
+        self.assertFalse(runner.is_strict_sha256_hex("0" * 64, allow_zero=False))
+
+        for regex, valid_tok, trailing_nl_tok in (
+            (runner.GPU_TOPO_DEV_RE, "GPU0", "GPU0\n"),
+            (runner.RDMA_TOPO_DEV_RE, "NIC0", "NIC0\n"),
+            (runner.NVLINK_TOKEN_RE, "NV12", "NV12\n"),
+        ):
+            with self.subTest(token=trailing_nl_tok):
+                self.assertIsNotNone(regex.fullmatch(valid_tok))
+                self.assertIsNone(regex.match(trailing_nl_tok))
+                self.assertIsNone(regex.fullmatch(trailing_nl_tok))
+
+        self.assertTrue(runner._is_topo_device("GPU0"))
+        self.assertTrue(runner._is_topo_device("NIC0"))
+        self.assertFalse(runner._is_topo_device("GPU0\n"))
+        self.assertFalse(runner._is_topo_device("NIC0\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
