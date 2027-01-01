@@ -28,6 +28,13 @@ from usf_mvp.agi_checklist_o06 import (
     AGI_CHECKLIST_DOMAIN_NAMES,
     AGI_CHECKLIST_ITEMS_BY_DOMAIN,
     AGI_CHECKLIST_TOTAL_ITEMS,
+    ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS,
+    ALLOWED_AUDIT_PROOF_BUNDLE_KEYS,
+    ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS,
+    ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS,
+    ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS,
+    ALLOWED_O06_CHECKLIST_BUNDLE_KEYS,
+    ALLOWED_XU_TGR_BUNDLE_KEYS,
     EXPLICIT_OPEN_GAP_ITEM_IDS,
     FREEZE_GATE_AUTHORIZED,
     FREEZE_GATE_NOT_AUTHORIZED,
@@ -37,13 +44,20 @@ from usf_mvp.agi_checklist_o06 import (
     ItemEvidenceStatus,
     audit_workspace_agi_checklist_48,
     build_agi_checklist_48_report,
+    build_audit_proof_bundle_v1,
     canonical_jcs_digest,
     load_closed_report_from_json,
     strict_json_loads,
+    validate_audit_proof_bundle_v1,
     validate_closed_report_dict,
 )
 from usf_mvp.contracts import ErrorCode, UsfError
 from usf_mvp.cross_repo_parity import verify_workspace_cross_repo_parity
+from usf_mvp.external_reproduction_o05 import (
+    O05_REPORT_SCHEMA_VERSION,
+    ExternalReproductionReport,
+    VerificationStatus,
+)
 from usf_mvp.mvp_runner import main as mvp_runner_main
 
 _ARKHE_CHAIN_ROOT = Path(__file__).resolve().parents[3]
@@ -667,3 +681,108 @@ def test_agi_checklist_o06_module_has_zero_assert_statements() -> None:
     tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
     assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     assert assert_lines == []
+
+
+def test_audit_proof_bundle_v1_json_key_parity_and_fail_closed_invariants(
+    tmp_path: Path,
+) -> None:
+    """Valida paridade de chaves JSON entre Python O-06/O-05 e contrato TypeScript AuditProofBundleV1."""
+    chain_root, arkhe_root, arkhe_os_root, qagi_root = _create_isolated_4repo_workspace(tmp_path)
+    o06_report = audit_workspace_agi_checklist_48(
+        repo_root=chain_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        require_all_repos=True,
+    )
+    o06_dict = o06_report.to_o06_checklist_bundle_dict()
+    assert set(o06_dict.keys()) == set(ALLOWED_O06_CHECKLIST_BUNDLE_KEYS)
+    assert o06_dict["passed"] == 48
+    assert o06_dict["total"] == 48
+    assert o06_dict["verdict"] == "PASS"
+    assert o06_dict["failing_ids"] == []
+
+    o05_report = ExternalReproductionReport(
+        schema_version=O05_REPORT_SCHEMA_VERSION,
+        status=VerificationStatus.VERIFIED,
+        failure_code=None,
+        reason="Reprodução independente verificada.",
+        bundle_id="bundle-o05-001",
+        producer_id="produtor-arkhe",
+        verifier_id="verificador-externo",
+        payload_jcs_digest=canonical_jcs_digest({"bundle": "o05-payload"}),
+        verified_artifacts_count=2,
+        verified_verdicts_count=1,
+        disk_artifacts_checked=True,
+        reproduced_verdicts=(),
+        report_jcs_digest=canonical_jcs_digest({"bundle": "o05-report"}),
+    )
+    o05_dict = o05_report.to_o05_reproduction_bundle_dict(independent_runs=3)
+    assert set(o05_dict.keys()) == set(ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS)
+    assert o05_dict["independent_runs"] == 3
+    assert o05_dict["verified"] is True
+
+    agitb_signals = [
+        {
+            "signal_id": f"S{idx + 1:02d}",
+            "name": f"Sinal AGITB {idx + 1}",
+            "status": "PASS",
+            "score": 0.92,
+            "tau": "VERIFIED",
+        }
+        for idx in range(12)
+    ]
+    bundle = build_audit_proof_bundle_v1(
+        o06_report=o06_report,
+        o05_reproduction=o05_dict,
+        agitb_signals=agitb_signals,
+        xu_tgr={"normative_generality_score": 0.91, "tau": "VERIFIED"},
+        ed25519_status="VERIFIED",
+        ml_dsa_65_status="VERIFIED",
+        c2pa_manifest_id="urn:c2pa:arkhe:manifest-o06-001",
+        rekor_log_index=424242,
+    )
+
+    assert set(bundle.keys()) == set(ALLOWED_AUDIT_PROOF_BUNDLE_KEYS)
+    assert set(bundle["o06_checklist"].keys()) == set(ALLOWED_O06_CHECKLIST_BUNDLE_KEYS)
+    assert set(bundle["o05_reproduction"].keys()) == set(ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS)
+    assert len(bundle["agitb_signals"]) == 12
+    assert set(bundle["agitb_signals"][0].keys()) == set(ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS)
+    assert set(bundle["xu_tgr"].keys()) == set(ALLOWED_XU_TGR_BUNDLE_KEYS)
+    assert set(bundle["evidence_signatures"].keys()) == set(
+        ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS | ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS
+    )
+
+    # Paridade de chaves com o contrato TypeScript em apps/arkhe-intra/lib/usf-agi-contract.ts
+    ts_contract_src = (
+        _ARKHE_CHAIN_ROOT / "apps" / "arkhe-intra" / "lib" / "usf-agi-contract.ts"
+    ).read_text(encoding="utf-8")
+    for expected_key in (
+        ALLOWED_AUDIT_PROOF_BUNDLE_KEYS
+        | ALLOWED_O06_CHECKLIST_BUNDLE_KEYS
+        | ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS
+        | ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS
+        | ALLOWED_XU_TGR_BUNDLE_KEYS
+        | ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS
+        | ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS
+    ):
+        assert f"'{expected_key}'" in ts_contract_src or f"{expected_key}:" in ts_contract_src
+
+    # Negativo fail-closed: passed < 48 com verdict="PASS" é rejeitado
+    tampered_o06 = dict(bundle)
+    tampered_o06["o06_checklist"] = {
+        "passed": 47,
+        "total": 48,
+        "verdict": "PASS",
+        "failing_ids": ["O-05"],
+    }
+    with pytest.raises(UsfError) as exc_info:
+        validate_audit_proof_bundle_v1(tampered_o06)
+    assert exc_info.value.code == ErrorCode.POLICY_DENIED
+
+    # Negativo fail-closed: menos de 12 sinais AGITB é rejeitado
+    tampered_agitb = dict(bundle)
+    tampered_agitb["agitb_signals"] = agitb_signals[:11]
+    with pytest.raises(UsfError) as exc_agitb:
+        validate_audit_proof_bundle_v1(tampered_agitb)
+    assert exc_agitb.value.code == ErrorCode.CONTRACT_MISMATCH

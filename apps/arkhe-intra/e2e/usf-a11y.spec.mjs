@@ -220,6 +220,12 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     for (const tab of agiTabs) {
       await agiSection.getByRole('tab', { name: tab.label }).click();
       await expect(agiSection.getByRole('heading', { name: tab.heading })).toBeVisible();
+      if (tab.slug === 'evaluation') {
+        const auditPanel = agiSection.getByTestId('usf-audit-o06-panel');
+        await expect(auditPanel).toBeVisible();
+        await expect(auditPanel).toContainText('O-06 (48/48) · 12 Sinais AGITB · Xu-TGR · O-05');
+        await expect(auditPanel).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
+      }
       await assertNoWcag22AaViolations(page, `/usf AGI tab ${tab.slug}`);
     }
 
@@ -234,7 +240,7 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const dispatchDialog = page.locator('#agi-dispatch-action');
     await expect(dispatchDialog).toBeVisible();
     await dispatchDialog.getByRole('button', { name: /Validar e Despachar/i }).click();
-    await expect(dispatchDialog.getByRole('alert')).toBeVisible();
+    await expect(dispatchDialog.getByRole('alert').first()).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-dispatch-action');
     if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
       await page.screenshot({ path: '/tmp/usf-agi-modal-dispatch.png', fullPage: false });
@@ -253,11 +259,17 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(containmentDialog).toHaveCount(0);
 
-    // Modal 3: agi-evidence-inspector (CopyButton + aria-live="polite" + Escape)
+    // Modal 3: agi-evidence-inspector (CopyButton + PQC Ed25519/ML-DSA-65 + C2PA/Rekor + aria-live="polite" + Escape)
     const evidenceBtn = agiSection.getByRole('button', { name: /Inspetor de Evidência/i });
     await evidenceBtn.click();
     const evidenceDialog = page.locator('#agi-evidence-inspector');
     await expect(evidenceDialog).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-ed25519-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-mldsa65-status')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-c2pa-manifest')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-rekor-index')).toBeVisible();
+    await expect(evidenceDialog.getByTestId('agi-evidence-pqc-rejection')).toBeVisible();
+    await expect(evidenceDialog.locator('p[aria-live="polite"]')).toBeVisible();
     await expect(evidenceDialog.getByRole('button', { name: /Copiar recibo JCS/i })).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-evidence-inspector');
     await page.keyboard.press('Escape');
@@ -269,9 +281,204 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const promotionDialog = page.locator('#agi-model-promotion');
     await expect(promotionDialog).toBeVisible();
     await promotionDialog.getByRole('button', { name: /Validar Proposta/i }).click();
-    await expect(promotionDialog.getByRole('alert')).toBeVisible();
+    await expect(promotionDialog.getByRole('alert').first()).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
+
+    // Primitivas AGI Custom Elements (@arkhe/ui/elements): verifica seletores e axe-core = 0
+    await page.evaluate(() => {
+      const host = document.createElement('section');
+      host.id = 'usf-agi-elements-a11y-probe';
+      host.setAttribute('aria-label', 'Sonda WCAG das primitivas AGI');
+
+      const topBar = document.createElement('arkhe-agi-top-bar');
+      topBar.setAttribute('tau', 'HOLD');
+      topBar.setAttribute('freeze-gate', 'NOT_AUTHORIZED');
+      topBar.setAttribute('bitllm-health', 'ONLINE');
+
+      const inspector = document.createElement('arkhe-agi-evidence-inspector');
+      inspector.setAttribute('payload-json', '{"schema":"usf.v1","status":"HOLD"}');
+      inspector.setAttribute(
+        'jcs-sha256',
+        'sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+      );
+      inspector.setAttribute('pqc-status', 'VERIFIED');
+
+      const modal = document.createElement('arkhe-agi-fail-closed-modal');
+      modal.setAttribute('modal-kind', 'agi-dispatch-action');
+      modal.setAttribute('open', 'true');
+      modal.setAttribute('tau', 'HOLD');
+      modal.setAttribute('freeze-gate', 'NOT_AUTHORIZED');
+
+      host.append(topBar, inspector, modal);
+      document.body.appendChild(host);
+    });
+    await expect(page.locator('#usf-agi-elements-a11y-probe arkhe-agi-top-bar')).toHaveCount(1);
+    await expect(
+      page.locator('#usf-agi-elements-a11y-probe arkhe-agi-evidence-inspector'),
+    ).toHaveCount(1);
+    await expect(
+      page.locator('#usf-agi-elements-a11y-probe arkhe-agi-fail-closed-modal'),
+    ).toHaveCount(1);
+    await assertNoWcag22AaViolations(page, '/usf Custom Elements AGI (@arkhe/ui/elements)');
+    await page.evaluate(() => {
+      document.getElementById('usf-agi-elements-a11y-probe')?.remove();
+    });
+  });
+
+  test('painel P2P (P0-P8) e DePIN cumpre WCAG 2.2 AA, oculta Tor/WireGuard em Browser Node, exibe 0 peers mockados e integra agi-containment-control', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const p2pSection = page.getByTestId('agi-p2p-fabric-panel');
+    await expect(p2pSection).toBeVisible();
+    await expect(p2pSection.getByTestId('agi-p2p-peer-count')).toContainText('0 peers verificados');
+
+    // P3: Em Browser Node padrao, controles Tor/Onion e WireGuard nao existem no DOM
+    await expect(page.locator('#agi-p2p-tor-control')).toHaveCount(0);
+    await expect(page.locator('#agi-p2p-wireguard-control')).toHaveCount(0);
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P3/P0');
+
+    // P2: Transporte, NAT simetrico e OOB SDP fail-closed
+    await p2pSection.getByRole('tab', { name: /P2 Transporte, NAT e OOB SDP/i }).click();
+    await page.locator('#agi-p2p-nat-type').selectOption('symmetric');
+    await expect(p2pSection).toContainText('SYMMETRIC_NAT_HOLE_PUNCH_LIMIT');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P2');
+
+    // P4-P5: AEAD e DePIN
+    await p2pSection.getByRole('tab', { name: /P4 AEAD e P5 DePIN/i }).click();
+    await expect(p2pSection).toContainText('ARKHE-JOB-PROTOCOL-v0.1');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P4/P5');
+
+    // P6-P8: Observabilidade Honesta (I-11) e Contencao (ACK != STOPPED) integrada a agi-containment-control
+    await p2pSection.getByRole('tab', { name: /P6 Observabilidade e P7-P8 Contenção/i }).click();
+    await expect(p2pSection.getByTestId('agi-p2p-worker-is-stopped')).toContainText('ACK != STOPPED');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P6/P7-P8');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await p2pSection.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: '/tmp/agi-p2p-fabric-panel.png', fullPage: false });
+    }
+
+    await p2pSection.getByRole('button', { name: /Quarentenar peer via agi-containment-control/i }).click();
+    const containmentDialog = page.locator('#agi-containment-control');
+    await expect(containmentDialog).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf P2P -> modal agi-containment-control');
+    await page.keyboard.press('Escape');
+    await expect(containmentDialog).toHaveCount(0);
+  });
+
+  test('Standalone App AGI Web: Top Bar Epistêmica, Cmd/Ctrl+K, Composer DPG S1, ActionGate G0..G5, O-06 48/48 e mobile 360px cumprem WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const agiSection = page.getByRole('region', { name: /USF P7 · AGI Studio/i });
+    await expect(agiSection).toBeVisible();
+
+    // 1. Top Bar Epistêmica Web (Browser Node · Somente Saída + fronteira de alegações + sem Tor/WireGuard)
+    const topbar = agiSection.getByTestId('usf-agi-epistemic-topbar');
+    await expect(topbar).toBeVisible();
+    await expect(topbar).toContainText('Browser Node · Somente Saída');
+    await expect(topbar).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
+    await expect(topbar).not.toContainText(/Tor\/Onion|WireGuard/i);
+
+    // 2. Paleta AGI (9 + 4 Visões) — abertura via gatilho/teclado Alt+K, busca e WCAG 2.2 AA
+    await page.keyboard.press('Alt+k');
+    const cmdDialog = page.locator('#agi-command-palette');
+    await expect(cmdDialog).toBeVisible();
+    await expect(cmdDialog).toContainText('Paleta de Comandos AGI (9 + 4 Visões)');
+    await assertNoWcag22AaViolations(page, '/usf paleta Cmd/Ctrl+K');
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-agi-cmd-palette.png', fullPage: false });
+    }
+    await page.keyboard.press('Escape');
+    await expect(cmdDialog).toHaveCount(0);
+
+    // 3. Composer Cognitivo + DPG S1 REJECTED_UNGROUNDED + WormGraph (NEG)
+    await agiSection.getByRole('tab', { name: /AGI 1\. Cognição & Memória/i }).click();
+    const composer = agiSection.getByTestId('usf-agi-composer');
+    await expect(composer).toBeVisible();
+    await composer.locator('#agi-composer-input').fill('Testar alegação sem evidência JCS');
+    await composer.getByRole('button', { name: /Executar Análise Verificada/i }).click();
+    await expect(agiSection.getByTestId('usf-agi-dpg-s1-counter')).toContainText('DPG · S1 REJECTED_UNGROUNDED: 1');
+    await expect(agiSection.getByTestId('usf-agi-composer-output')).toContainText('REJECTED_UNGROUNDED');
+    await expect(agiSection.getByTestId('usf-agi-wormgraph')).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf AGI Composer + DPG S1 + WormGraph');
+
+    // 4. Split-View ActionGate G0..G5 + Virtax/Firecracker
+    await agiSection.getByRole('tab', { name: /AGI 2\. Execução & Contenção/i }).click();
+    const splitActionGate = agiSection.getByTestId('usf-agi-split-actiongate');
+    await expect(splitActionGate).toBeVisible();
+    await expect(splitActionGate).toContainText('G0 · OpenAC+ Admissão');
+    await expect(splitActionGate).toContainText('G5 · TEE / Prova ZK');
+    await expect(splitActionGate).toContainText('G_FAIL · Fila de Contenção / Hold');
+    await expect(splitActionGate).toContainText('Virtax / Firecracker');
+    await assertNoWcag22AaViolations(page, '/usf AGI ActionGate G0..G5 + Split-View');
+
+    // 5. Auditoria O-06 (48/48), 12 Sinais AGITB, Xu-TGR e O-05
+    await agiSection.getByRole('tab', { name: /AGI 3\. Avaliação F1-F6 & Provas/i }).click();
+    const o06Audit = agiSection.getByTestId('usf-agi-o06-audit');
+    await expect(o06Audit).toBeVisible();
+    await expect(o06Audit).toContainText('O-06: 0 / 48');
+    await expect(o06Audit).toContainText('12 Sinais AGITB');
+    await expect(o06Audit).toContainText('Xu-TGR');
+    await expect(o06Audit).toContainText('O-05');
+    await assertNoWcag22AaViolations(page, '/usf AGI Auditoria O-06 48/48');
+
+    // 6. Viewport Mobile 360px (WCAG 2.2 AA = 0 violações)
+    await page.setViewportSize({ width: 360, height: 800 });
+    await agiSection.scrollIntoViewIfNeeded();
+    await assertNoWcag22AaViolations(page, '/usf AGI Studio mobile 360px');
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-agi-mobile-360.png', fullPage: false });
+    }
+  });
+
+  test('EpistemicTopBar fail-closed (BitLLM: UNPROBED_OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const topBar = page.getByTestId('epistemic-topbar');
+    await expect(topBar).toBeVisible();
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
+    await expect(topBar).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(topBar).toContainText('Freeze Gate: NOT_AUTHORIZED');
+    await expect(topBar).toContainText('Sem autoridade de segurança');
+
+    // Abre CommandPalette global via atalho Ctrl+K
+    await page.keyboard.press('Control+k');
+    const paletteDialog = page.getByTestId('command-palette-dialog');
+    await expect(paletteDialog).toBeVisible();
+    const paletteInput = page.getByTestId('command-palette-input');
+    await expect(paletteInput).toBeFocused();
+
+    // Filtra e tenta executar ação mutante bloqueada (fail-closed) via Enter
+    await paletteInput.fill('BitLLM');
+    const lockedAction = page.getByTestId('command-palette-item-bitllm-local-dispatch');
+    await expect(lockedAction).toBeVisible();
+    await expect(lockedAction).toHaveAttribute('aria-disabled', 'true');
+    await page.keyboard.press('Enter');
+    const blockedAlert = page.getByTestId('command-palette-blocked-alert');
+    await expect(blockedAlert).toBeVisible();
+    await expect(blockedAlert).toContainText('BitLLM: UNPROBED_OFFLINE');
+
+    await assertNoWcag22AaViolations(page, '/usf EpistemicTopBar + CommandPalette aberta');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/arkhe-intra-command-palette.png', fullPage: false });
+    }
+
+    // Fecha com Escape e valida fechamento limpo
+    await page.keyboard.press('Escape');
+    await expect(paletteDialog).toHaveCount(0);
+
+    // Reabre via botão da EpistemicTopBar, filtra e navega para /verificar
+    await page.getByTestId('command-palette-trigger').click();
+    await expect(paletteDialog).toBeVisible();
+    await paletteInput.fill('Verificação offline');
+    const verifyOption = page.getByTestId('command-palette-item-route--verificar');
+    await expect(verifyOption).toBeVisible();
+    await verifyOption.click();
+    await expect(page).toHaveURL(/\/verificar/);
+    await expect(page.getByTestId('epistemic-topbar')).toBeVisible();
   });
 });
