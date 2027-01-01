@@ -516,4 +516,98 @@ describe('CockpitTabComponent', () => {
     expect(deckBCard.textContent).not.toContain('44.1kHz');
     expect(deckBCard.textContent).not.toContain(scenarios[0].ledger.target_b.artist);
   });
+
+  it('integrates @arkhe/ui/elements AGI Custom Elements via Angular Signals and preserves fail-closed arkhe-submit gating', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.detectChanges();
+
+    const submitSpy = vi.fn();
+    fixture.componentInstance.agiActionSubmitted.subscribe(submitSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const topBar = el.querySelector('arkhe-agi-top-bar');
+    const inspector = el.querySelector('arkhe-agi-evidence-inspector');
+    const modal = el.querySelector('arkhe-agi-fail-closed-modal');
+
+    expect(topBar).toBeTruthy();
+    expect(inspector).toBeTruthy();
+    expect(modal).toBeTruthy();
+
+    expect(topBar?.getAttribute('tau')).toBe('MISSING');
+    expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
+    expect(topBar?.getAttribute('bitllm-health')).toBe('ONLINE');
+    expect(inspector?.getAttribute('jcs-sha256')).toContain('sha256:');
+
+    // Atualiza o signal verificationReport com verificação criptográfica aprovada -> tau reage para VERIFIED
+    fixture.componentRef.setInput('verificationReport', {
+      ...sampleReport,
+      checks: [
+        {
+          id: 'I01',
+          name: 'Integridade SHA-256',
+          result: 'PASS',
+          detail: 'Digest validado',
+          severity: 'hard',
+        },
+      ],
+    });
+    fixture.detectChanges();
+    expect(topBar?.getAttribute('tau')).toBe('VERIFIED');
+
+    // Abre o modal de despacho AGI e valida bloqueio fail-closed (Freeze Gate: NOT_AUTHORIZED)
+    const openDispatchBtn = el.querySelector(
+      '[data-testid="agi-open-dispatch-modal-btn"]',
+    ) as HTMLButtonElement;
+    expect(openDispatchBtn).toBeTruthy();
+    openDispatchBtn.click();
+    fixture.detectChanges();
+
+    expect(modal?.getAttribute('modal-kind')).toBe('agi-dispatch-action');
+    expect(modal?.getAttribute('open')).toBe('true');
+
+    const blockedSubmitBtn = modal?.shadowRoot?.querySelector(
+      '[data-testid="agi-modal-submit-btn"]',
+    ) as HTMLButtonElement | null;
+    expect(blockedSubmitBtn).toBeTruthy();
+    blockedSubmitBtn!.click();
+    expect(submitSpy).not.toHaveBeenCalled();
+    expect(modal?.shadowRoot?.querySelector('[data-testid="agi-modal-alert"]')).toBeTruthy();
+
+    // Libera todas as pré-condições fail-closed no Custom Element e confirma propagação via output()
+    modal!.setAttribute('freeze-gate', 'AUTHORIZED');
+    modal!.setAttribute('action-scope', 'usf://agi/preflight/verify');
+    modal!.setAttribute('consent-scope', 'lgpd:auditoria-preflight');
+    modal!.setAttribute('budget-cost', '5');
+    modal!.setAttribute('budget-remaining', '20');
+    modal!.setAttribute('pii-detected', 'false');
+    modal!.setAttribute('safety-veto', 'false');
+    modal!.setAttribute('gates-passed', 'G1,G2,G3,G4');
+
+    const allowedSubmitBtn = modal?.shadowRoot?.querySelector(
+      '[data-testid="agi-modal-submit-btn"]',
+    ) as HTMLButtonElement | null;
+    expect(allowedSubmitBtn).toBeTruthy();
+    allowedSubmitBtn!.click();
+
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(submitSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modalKind: 'agi-dispatch-action',
+        verdict: 'ALLOWED',
+      }),
+    );
+  });
 });
