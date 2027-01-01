@@ -56,9 +56,7 @@ fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension 
 }
 
 fn random_p256_signing_key() -> SigningKey {
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    SigningKey::from_slice(&seed).expect("valid P-256 scalar")
+    SigningKey::generate()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,7 +183,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
     let not_after = now + 86_400;
 
     let ca_dn = "CN=AC Raiz ICP-Brasil CLI Test,O=ICP-Brasil,C=BR";
-    let ca_key = SigningKey::generate();
+    let ca_key = random_p256_signing_key();
     let ca_cert = build_cert(
         1,
         ca_dn,
@@ -211,7 +209,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         ],
     );
 
-    let server_key = SigningKey::generate();
+    let server_key = random_p256_signing_key();
     let server_cert = build_cert(
         2,
         "CN=localhost,O=PSP CLI Test,C=BR",
@@ -241,7 +239,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         ],
     );
 
-    let client_key = SigningKey::generate();
+    let client_key = random_p256_signing_key();
     let client_cert = build_cert(
         3,
         "CN=certpic-cli.pix.example.br,O=Participante CLI,C=BR",
@@ -408,7 +406,46 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         }
     });
 
-    // 3. CLI verify-settlement with OAuth2 + mTLS.
+    // 3a. Without --allow-loopback, CLI verify-settlement fails closed under anti-SSRF policy without contacting server.
+    let ssrf_out = Command::new(cli_bin())
+        .args([
+            "verify-settlement",
+            "--e2eid",
+            e2eid,
+            "--base-url",
+            &format!("https://localhost:{port}/pix/v2"),
+            "--oauth-token-url",
+            &format!("https://localhost:{port}/oauth/token"),
+            "--oauth-client-id",
+            "cli-client",
+            "--oauth-client-secret",
+            "cli-secret",
+            "--now",
+            &now.to_string(),
+        ])
+        .arg("--client-cert")
+        .arg(&client_cert_path)
+        .arg("--client-key")
+        .arg(&client_key_path)
+        .arg("--server-ca")
+        .arg(&ca_path)
+        .arg("--ca-bundle")
+        .arg(&ca_path)
+        .arg("--crl")
+        .arg(&crl_path)
+        .output()
+        .unwrap();
+    assert!(
+        !ssrf_out.status.success(),
+        "verify-settlement without --allow-loopback must fail closed on localhost"
+    );
+    assert!(
+        String::from_utf8_lossy(&ssrf_out.stderr).contains("anti-SSRF"),
+        "expected anti-SSRF error, got: {}",
+        String::from_utf8_lossy(&ssrf_out.stderr)
+    );
+
+    // 3b. CLI verify-settlement with OAuth2 + mTLS and explicit --allow-loopback for local test server.
     let settle_out = Command::new(cli_bin())
         .args([
             "verify-settlement",
@@ -424,6 +461,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
             "cli-secret",
             "--now",
             &now.to_string(),
+            "--allow-loopback",
         ])
         .arg("--client-cert")
         .arg(&client_cert_path)
@@ -464,6 +502,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
             "cli-oauth-token",
             "--now",
             &now.to_string(),
+            "--allow-loopback",
         ])
         .arg("--client-cert")
         .arg(&client_cert_path)
