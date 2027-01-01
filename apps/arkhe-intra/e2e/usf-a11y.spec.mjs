@@ -234,7 +234,7 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const dispatchDialog = page.locator('#agi-dispatch-action');
     await expect(dispatchDialog).toBeVisible();
     await dispatchDialog.getByRole('button', { name: /Validar e Despachar/i }).click();
-    await expect(dispatchDialog.getByRole('alert')).toBeVisible();
+    await expect(dispatchDialog.getByRole('alert').first()).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-dispatch-action');
     if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
       await page.screenshot({ path: '/tmp/usf-agi-modal-dispatch.png', fullPage: false });
@@ -269,9 +269,74 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const promotionDialog = page.locator('#agi-model-promotion');
     await expect(promotionDialog).toBeVisible();
     await promotionDialog.getByRole('button', { name: /Validar Proposta/i }).click();
-    await expect(promotionDialog.getByRole('alert')).toBeVisible();
+    await expect(promotionDialog.getByRole('alert').first()).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
+  });
+
+  test('Standalone App AGI Web: Top Bar Epistêmica, Cmd/Ctrl+K, Composer DPG S1, ActionGate G0..G5, O-06 48/48 e mobile 360px cumprem WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const agiSection = page.getByRole('region', { name: /USF P7 · AGI Studio/i });
+    await expect(agiSection).toBeVisible();
+
+    // 1. Top Bar Epistêmica Web (Browser Node · Somente Saída + fronteira de alegações + sem Tor/WireGuard)
+    const topbar = agiSection.getByTestId('usf-agi-epistemic-topbar');
+    await expect(topbar).toBeVisible();
+    await expect(topbar).toContainText('Browser Node · Somente Saída');
+    await expect(topbar).toContainText('Simulação ≠ Autoridade ≠ AGI Demonstrada');
+    await expect(topbar).not.toContainText(/Tor\/Onion|WireGuard/i);
+
+    // 2. Paleta Global Cmd/Ctrl + K (abertura por teclado, busca e WCAG 2.2 AA)
+    await page.keyboard.press('Control+k');
+    const cmdDialog = page.locator('#agi-command-palette');
+    await expect(cmdDialog).toBeVisible();
+    await expect(cmdDialog).toContainText('Paleta de Comandos AGI (9 + 4 Visões)');
+    await assertNoWcag22AaViolations(page, '/usf paleta Cmd/Ctrl+K');
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-agi-cmd-palette.png', fullPage: false });
+    }
+    await page.keyboard.press('Escape');
+    await expect(cmdDialog).toHaveCount(0);
+
+    // 3. Composer Cognitivo + DPG S1 REJECTED_UNGROUNDED + WormGraph (NEG)
+    await agiSection.getByRole('tab', { name: /AGI 1\. Cognição & Memória/i }).click();
+    const composer = agiSection.getByTestId('usf-agi-composer');
+    await expect(composer).toBeVisible();
+    await composer.locator('#agi-composer-input').fill('Testar alegação sem evidência JCS');
+    await composer.getByRole('button', { name: /Executar Análise Verificada/i }).click();
+    await expect(agiSection.getByTestId('usf-agi-dpg-s1-counter')).toContainText('DPG · S1 REJECTED_UNGROUNDED: 1');
+    await expect(agiSection.getByTestId('usf-agi-composer-output')).toContainText('REJECTED_UNGROUNDED');
+    await expect(agiSection.getByTestId('usf-agi-wormgraph')).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf AGI Composer + DPG S1 + WormGraph');
+
+    // 4. Split-View ActionGate G0..G5 + Virtax/Firecracker
+    await agiSection.getByRole('tab', { name: /AGI 2\. Execução & Contenção/i }).click();
+    const splitActionGate = agiSection.getByTestId('usf-agi-split-actiongate');
+    await expect(splitActionGate).toBeVisible();
+    await expect(splitActionGate).toContainText('G0 · OpenAC+ Admissão');
+    await expect(splitActionGate).toContainText('G5 · TEE / Prova ZK');
+    await expect(splitActionGate).toContainText('G_FAIL · Fila de Contenção / Hold');
+    await expect(splitActionGate).toContainText('Virtax / Firecracker');
+    await assertNoWcag22AaViolations(page, '/usf AGI ActionGate G0..G5 + Split-View');
+
+    // 5. Auditoria O-06 (48/48), 12 Sinais AGITB, Xu-TGR e O-05
+    await agiSection.getByRole('tab', { name: /AGI 3\. Avaliação F1-F6 & Provas/i }).click();
+    const o06Audit = agiSection.getByTestId('usf-agi-o06-audit');
+    await expect(o06Audit).toBeVisible();
+    await expect(o06Audit).toContainText('O-06: 0 / 48');
+    await expect(o06Audit).toContainText('12 Sinais AGITB');
+    await expect(o06Audit).toContainText('Xu-TGR');
+    await expect(o06Audit).toContainText('O-05');
+    await assertNoWcag22AaViolations(page, '/usf AGI Auditoria O-06 48/48');
+
+    // 6. Viewport Mobile 360px (WCAG 2.2 AA = 0 violações)
+    await page.setViewportSize({ width: 360, height: 800 });
+    await agiSection.scrollIntoViewIfNeeded();
+    await assertNoWcag22AaViolations(page, '/usf AGI Studio mobile 360px');
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-agi-mobile-360.png', fullPage: false });
+    }
   });
 });

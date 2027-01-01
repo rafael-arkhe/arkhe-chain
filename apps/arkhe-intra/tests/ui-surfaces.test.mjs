@@ -8653,3 +8653,162 @@ test('offline verifier #download handler fails closed with pt-BR status feedback
     restoreGlobal('Blob', prevBlob);
   }
 });
+
+test('Standalone App AGI Web (/usf): fail-closed tau != VERIFIED, DPG S1, ActionGate G0..G5, O-06 48/48, Cmd/Ctrl+K e Browser Node sem Tor/WireGuard', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+
+  // 1. Fail-closed em tau != VERIFIED (HOLD, EXPIRED, MISSING, INVALID)
+  for (const blockedTau of ['HOLD', 'EXPIRED', 'MISSING', 'INVALID']) {
+    assert.equal(
+      agi.canExecuteAgiAuthorityMutation(blockedTau, 'AUTHORIZED'),
+      false,
+      `canExecuteAgiAuthorityMutation deve bloquear quando tau=${blockedTau}`,
+    );
+
+    const dispatchBlocked = agi.validateAgiDispatchAction({
+      actionScope: 'usf://agi/exec/test',
+      budgetCostUnits: 5,
+      budgetRemainingUnits: 100,
+      consentScopeLgpd: 'lgpd:operacao-auditada',
+      piiDetected: false,
+      gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+      safetyVetoActive: false,
+      freezeGateStatus: 'AUTHORIZED',
+      telemetryTau: blockedTau,
+    });
+    assert.equal(dispatchBlocked.allowed, false, `Despacho deve falhar fechado quando tau=${blockedTau}`);
+    assert.equal(dispatchBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+    const promoBlocked = agi.validateAgiModelPromotion({
+      modelId: 'arkhe-agi-v7-hybrid',
+      operation: 'promote',
+      expressivity: 'Hybrid',
+      pendingGatesCount: 0,
+      freezeGateStatus: 'AUTHORIZED',
+      evidenceDigest: makeTestSha256Digest(`promo:${blockedTau}`),
+      telemetryTau: blockedTau,
+      o06PassedCount: 48,
+    });
+    assert.equal(promoBlocked.allowed, false, `Promoção deve falhar fechado quando tau=${blockedTau}`);
+    assert.equal(promoBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+  }
+
+  assert.equal(
+    agi.canExecuteAgiAuthorityMutation('VERIFIED', agi.USF_AGI_FREEZE_GATE_STATUS),
+    false,
+    'Freeze Gate NOT_AUTHORIZED deve bloquear mutação mesmo com tau=VERIFIED',
+  );
+  assert.equal(
+    agi.canExecuteAgiAuthorityMutation('VERIFIED', 'AUTHORIZED'),
+    true,
+    'Apenas tau=VERIFIED e Freeze Gate autorizado habilitam mutação',
+  );
+
+  // 2. agi-containment-control bloqueia confirmação sem motivo auditável (>= 12 chars)
+  const containmentNoReason = agi.validateAgiContainmentControl({
+    action: 'InterruptAuthority',
+    targetId: 'node-alpha-01',
+    reason: 'curto',
+    explicitConfirmation: true,
+    graduatedStage: 4,
+  });
+  assert.equal(containmentNoReason.allowed, false);
+  assert.equal(containmentNoReason.verdict, 'VALIDATION_ERROR');
+  assert.ok(
+    containmentNoReason.errors.some(err => err.includes('12 caracteres')),
+    'agi-containment-control deve exigir motivo auditável >= 12 caracteres',
+  );
+
+  // 3. DPG S1 REJECTED_UNGROUNDED quando não há citação SHA-256 canônica verificada
+  const ungrounded = agi.evaluateDpgS1Grounding({
+    prompt: 'Promover candidato sem evidência',
+    runtime: 'bitllm_local',
+    citations: [],
+  });
+  assert.equal(ungrounded.verdict, 'REJECTED_UNGROUNDED');
+  assert.equal(ungrounded.citationCount, 0);
+
+  const grounded = agi.evaluateDpgS1Grounding({
+    prompt: 'Verificar snapshot JCS',
+    runtime: 'agievm_replay',
+    citations: [
+      {
+        id: 'cit-1',
+        label: 'Snapshot Verificado',
+        sourceRef: 'GET /api/usf/snapshot',
+        jcsSha256: makeTestSha256Digest('dpg-s1:grounded'),
+        signatureProfile: agi.USF_AGI_SIGNATURE_PROFILE,
+        c2paRekorRef: 'C2PA / Rekor',
+        verified: true,
+      },
+    ],
+  });
+  assert.equal(grounded.verdict, 'GROUNDED');
+  assert.equal(grounded.citationCount, 1);
+
+  // 4. Funil ActionGate G0..G5 + G_FAIL em modo fail-closed
+  const funnelMissing = agi.buildActionGateFunnelG0ToG5(null, 'MISSING', agi.USF_AGI_FREEZE_GATE_STATUS);
+  assert.deepEqual(
+    funnelMissing.map(s => s.gateId),
+    ['G0', 'G1', 'G2', 'G3', 'G4', 'G5', 'G_FAIL'],
+    'Funil ActionGate deve expor exatamente G0..G5 + G_FAIL',
+  );
+  assert.equal(funnelMissing[0].verdict, 'HOLD');
+  assert.equal(funnelMissing[funnelMissing.length - 1].verdict, 'BLOCKED');
+
+  // 5. Auditoria O-06 (48/48), 12 Sinais AGITB, Xu-TGR, O-05 e Virtax/Firecracker
+  const o06Missing = agi.buildO06ChecklistItems(null, 'MISSING');
+  assert.equal(o06Missing.length, 48, 'Checklist O-06 deve conter exatamente 48 itens');
+  assert.equal(
+    o06Missing.every(item => item.status === 'HOLD'),
+    true,
+    'Todos os 48 itens O-06 devem falhar fechado para HOLD quando tau != VERIFIED',
+  );
+  const auditSignals = agi.evaluateAgiAuditSignals(null, 'MISSING');
+  assert.equal(auditSignals.agitbSignals.length, 12, 'Devem existir exatamente 12 Sinais AGITB');
+  assert.equal(auditSignals.xuTgr.status, 'MISSING');
+  assert.equal(auditSignals.o05Repro.status, 'MISSING');
+  assert.equal(auditSignals.sandbox.engine, 'Virtax / Firecracker');
+
+  // 6. Paleta Cmd/Ctrl + K cobre 9 visões Foundry + 4 visões AGI + 4 modais fail-closed
+  const cmdItems = agi.buildUsfAgiCommandPaletteItems(USF_VIEWS);
+  assert.equal(cmdItems.length, 9 + 4 + 4, 'Paleta Cmd/Ctrl+K deve conter 9 Foundry + 4 AGI + 4 Modais');
+  const filteredCmd = agi.filterUsfAgiCommandItems(cmdItems, 'ModelRegistry');
+  assert.ok(filteredCmd.some(item => item.targetId === 'agi-model-promotion'));
+
+  // 7. Contrato de superfície Web em components/usf-agi-studio.tsx
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  for (const requiredToken of [
+    'USF_AGI_BROWSER_NODE_LABEL',
+    'USF_AGI_CLAIM_SEPARATION_LABEL',
+    'agi-command-palette',
+    'Paleta de Comandos (Ctrl+K)',
+    'DPG · S1 REJECTED_UNGROUNDED',
+    'WormGraph',
+    'Funil ActionGate (G0..G5 + G_FAIL / Hold)',
+    'Virtax / Firecracker',
+    '12 Sinais AGITB',
+    'Xu-TGR',
+    'O-05',
+    'ConfirmDialog',
+    'agi-model-promotion-confirm',
+  ]) {
+    assert.ok(
+      agiStudioSrc.includes(requiredToken),
+      `components/usf-agi-studio.tsx deve conter "${requiredToken}"`,
+    );
+  }
+  for (const forbiddenBrowserControl of ['Tor/Onion', 'WireGuard', 'wireguard']) {
+    assert.equal(
+      agiStudioSrc.includes(forbiddenBrowserControl),
+      false,
+      `Superfície Web Browser Node não pode expor controle "${forbiddenBrowserControl}"`,
+    );
+  }
+  assert.deepEqual(
+    auditIntraSurfaceContracts(agiStudioSrc, 'components/usf-agi-studio.tsx'),
+    [],
+    'components/usf-agi-studio.tsx não pode violar nenhum contrato de superfície Intra',
+  );
+});
+
