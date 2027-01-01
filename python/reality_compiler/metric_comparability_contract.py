@@ -828,8 +828,6 @@ class RunComparabilityAuditorProtocol(Protocol):
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
         evaluation_inflation: EvaluationInflationSpec | None = None,
-        literature_controls: LiteratureControlsBundle | None = None,
-        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def enforce(
@@ -841,8 +839,6 @@ class RunComparabilityAuditorProtocol(Protocol):
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
         evaluation_inflation: EvaluationInflationSpec | None = None,
-        literature_controls: LiteratureControlsBundle | None = None,
-        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def audit_payload(self, payload: Mapping[str, Any]) -> MetricComparabilityReceipt: ...
@@ -3166,7 +3162,6 @@ __all__ = [
     "EvaluationProtocolProfile",
     "GranularityHoldoutSpec",
     "GroundTruthReferenceType",
-    "LiteratureControlsBundle",
     "MetricAggregationMode",
     "MetricComparabilityAuditor",
     "MetricComparabilityAuditorProtocol",
