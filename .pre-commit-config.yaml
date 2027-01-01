@@ -49,7 +49,7 @@ repos:
         name: Verificador de fronteiras cognitivas e allowlist de dependências
         entry: python3 scripts/check_boundaries.py
         language: system
-        files: '^(Cargo\.toml|Cargo\.lock|cognition/|config/cognition-dependencies\.json|scripts/check_boundaries\.py|scripts/cognition_dependencies\.py)'
+        files: '^(Cargo\.toml|Cargo\.lock|cognition/|kernel/|verification/crates/|config/cognition-dependencies\.json|scripts/check_boundaries\.py|scripts/cognition_dependencies\.py)'
         pass_filenames: false
       - id: check-adr-epistemic
         name: Verificador de completude epistêmica de ADRs

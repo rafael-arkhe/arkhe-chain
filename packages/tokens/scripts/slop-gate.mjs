@@ -88,6 +88,17 @@ const BANNED_TAILWIND_CLASSES = [
   'bg-indigo-', 'text-indigo-', 'bg-violet-', 'text-violet-',
   'bg-purple-', 'text-purple-', 'text-zinc-500', 'opacity-40',
 ];
+const AGI_CUSTOM_ELEMENT_SELECTORS = [
+  'arkhe-agi-top-bar',
+  'arkhe-agi-evidence-inspector',
+  'arkhe-agi-fail-closed-modal',
+];
+const AGI_BANNED_HOST_ATTR_PATTERNS = [
+  /\bbackdrop-blur-md\b/,
+  /\btransition-all\b/,
+  /\banimate-(?:pulse|bounce)\b/,
+  /\b(?:bg|text)-(?:indigo|violet|purple)-/,
+];
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -238,6 +249,8 @@ function auditTarget(targetSpec, shared) {
   let proseExceedsCodeHits = 0;
   let facadeSurfacesHits = 0;
   let unverifiedClaimsHits = 0;
+  const agiElementsDetected = new Set();
+  let agiElementViolations = 0;
   let readmeDocsLoc = 0;
   let executableCodeLoc = 0;
   let testCodeLoc = 0;
@@ -342,6 +355,20 @@ function auditTarget(targetSpec, shared) {
     }
     if (!file.endsWith('.html') && /—/.test(text)) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
+
+    for (const selector of AGI_CUSTOM_ELEMENT_SELECTORS) {
+      const tagRe = new RegExp(`<${selector}\\b([^>]*)>`, 'gi');
+      for (const m of text.matchAll(tagRe)) {
+        agiElementsDetected.add(selector);
+        const attrText = m[1] ?? '';
+        for (const bannedRe of AGI_BANNED_HOST_ATTR_PATTERNS) {
+          if (bannedRe.test(attrText)) {
+            agiElementViolations++;
+            notes.push(`D3/D5 ${r}: banned style/class on <${selector}> (${bannedRe.source})`);
+          }
+        }
+      }
+    }
   }
 
   if (!reducedMotionOk) {
@@ -604,6 +631,7 @@ function auditTarget(targetSpec, shared) {
     prose_exceeds_code: proseExceedsCodeHits,
     facade_surfaces: facadeSurfacesHits,
     unverified_claims: unverifiedClaimsHits,
+    agi_element_violations: agiElementViolations,
   };
 
   // Transparent, UNCAPPED score breakdown (0 = spotless, higher = more slop)
@@ -630,6 +658,7 @@ function auditTarget(targetSpec, shared) {
     prose_exceeds_code: current.prose_exceeds_code * 10,
     facade_surfaces: current.facade_surfaces * 10,
     unverified_claims: current.unverified_claims * 12,
+    agi_element_violations: current.agi_element_violations * 10,
   };
   const tellScoreRaw = Object.values(breakdown).reduce((a, b) => a + b, 0);
 
@@ -700,6 +729,9 @@ function auditTarget(targetSpec, shared) {
     if (current.unverified_claims > 0) {
       failures.push({ gate: 'G6', code: 'REJECTED_UNVERIFIED_CLAIM', detail: `unverifiedClaims=${current.unverified_claims}` });
     }
+    if (current.agi_element_violations > 0) {
+      failures.push({ gate: 'G3', code: 'REJECTED_AGI_ELEMENT_VIOLATION', detail: `agiElementViolations=${current.agi_element_violations}` });
+    }
     if (tellScoreRaw > THRESHOLD || current.competing_libs > 0) {
       failures.push({ gate: 'G6', code: 'REJECTED_SLOP_THRESHOLD', detail: `tellScoreRaw=${tellScoreRaw} > ${THRESHOLD}` });
     }
@@ -741,6 +773,7 @@ function auditTarget(targetSpec, shared) {
     `    a11y: { p0_violations: ${current.interactive_divs + current.focus_removed}, interactive_divs: ${current.interactive_divs}, focus_removed: ${current.focus_removed} }`,
     `    ownership: { dtcg_registry_present: true, dtcg_inventory_hex: ${JSON.stringify(dtcgInventory)}, dtcg_semantic_refs: ${JSON.stringify(dtcgSemanticRefs)}, prose_exceeds_code: ${current.prose_exceeds_code}, unverified_claims: ${current.unverified_claims} }`,
     `    fragmentation: { competing_libs: ${current.competing_libs}, sparkles: ${current.sparkles}, em_dashes: ${current.em_dashes}, arrow_labels: ${current.arrow_labels}, facade_surfaces: ${current.facade_surfaces} }`,
+    `    agi_elements: { selectors_scanned: ${JSON.stringify(AGI_CUSTOM_ELEMENT_SELECTORS)}, detected: ${JSON.stringify(Array.from(agiElementsDetected).sort())}, violations: ${current.agi_element_violations} }`,
     `  regressions: ${regressions.length}`,
     `  improvements: ${improvements.length}`,
     `  verdict: "${verdict}"`,
