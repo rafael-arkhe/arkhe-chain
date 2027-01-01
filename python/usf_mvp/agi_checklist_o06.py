@@ -16,6 +16,9 @@ com:
 from __future__ import annotations
 
 import hashlib
+import json
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -94,6 +97,80 @@ ALLOWED_ITEM_JSON_KEYS: frozenset[str] = frozenset(
         "open_gap_reason",
     }
 )
+
+AUDIT_PROOF_BUNDLE_SCHEMA_VERSION = "usf.audit-proof-bundle.v1"
+AUDIT_AGITB_SIGNAL_COUNT = 12
+AUDIT_XU_TGR_MIN_VERIFIED_SCORE = 0.85
+
+ALLOWED_AUDIT_PROOF_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "o06_checklist",
+        "o05_reproduction",
+        "agitb_signals",
+        "xu_tgr",
+        "evidence_signatures",
+    }
+)
+
+ALLOWED_O06_CHECKLIST_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "passed",
+        "total",
+        "verdict",
+        "failing_ids",
+    }
+)
+
+ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "independent_runs",
+        "verified",
+        "artifact_digest",
+    }
+)
+
+ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "signal_id",
+        "name",
+        "status",
+        "score",
+        "tau",
+    }
+)
+
+ALLOWED_XU_TGR_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "normative_generality_score",
+        "tau",
+    }
+)
+
+ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "jcs_sha256",
+        "ed25519_status",
+        "ml_dsa_65_status",
+    }
+)
+
+ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS: frozenset[str] = frozenset(
+    {
+        "c2pa_manifest_id",
+        "rekor_log_index",
+    }
+)
+
+ALLOWED_EVIDENCE_SIGNATURES_KEYS: frozenset[str] = (
+    ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS | ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS
+)
+
+ALLOWED_AUDIT_VERDICT_VALUES: frozenset[str] = frozenset({"PASS", "HOLD", "FAIL"})
+ALLOWED_SIGNATURE_STATUS_VALUES: frozenset[str] = frozenset({"VERIFIED", "INVALID", "MISSING"})
+ALLOWED_AUDIT_TAU_VALUES: frozenset[str] = frozenset({"VERIFIED", "HOLD", "EXPIRED", "INVALID"})
+
+_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PLACEHOLDER_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-f])\1{63}$")
 
 
 class ItemEvidenceStatus(str, Enum):
@@ -326,6 +403,32 @@ class AgiChecklist48Report:
             "all_domains_present": self.all_domains_present,
             "open_gaps": list(self.open_gaps),
             "report_jcs_digest": self.report_jcs_digest,
+        }
+
+    def to_o06_checklist_bundle_dict(self) -> dict[str, Any]:
+        """Serializa o relatório O-06 no formato fechado ``AuditProofBundleV1.o06_checklist``."""
+        failing_ids = [
+            item.item_id
+            for domain in self.domains
+            for item in domain.items
+            if item.status != ItemEvidenceStatus.VERIFIED
+        ]
+        if (
+            self.verified_items == AGI_CHECKLIST_TOTAL_ITEMS
+            and self.all_domains_present
+            and not failing_ids
+            and self.freeze_gate == FREEZE_GATE_AUTHORIZED
+        ):
+            verdict = "PASS"
+        elif self.missing_items > 0 or self.blocked_items > 0:
+            verdict = "FAIL"
+        else:
+            verdict = "HOLD"
+        return {
+            "passed": self.verified_items,
+            "total": AGI_CHECKLIST_TOTAL_ITEMS,
+            "verdict": verdict,
+            "failing_ids": failing_ids,
         }
 
 
@@ -1538,6 +1641,383 @@ def audit_workspace_agi_checklist_48(
     return build_agi_checklist_48_report(domains, checked_repos=checked_repos)
 
 
+def _is_canonical_non_placeholder_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(_SHA256_DIGEST_RE.match(value))
+        and not bool(_PLACEHOLDER_SHA256_DIGEST_RE.match(value))
+    )
+
+
+def _is_strict_int_value(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_audit_proof_bundle_v1(raw: Any) -> dict[str, Any]:
+    """Valida em modo *fail-closed* um objeto ``AuditProofBundleV1`` fechado."""
+    if not isinstance(raw, Mapping):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "AuditProofBundleV1 deve ser um objeto JSON.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    _reject_extra_keys(raw, ALLOWED_AUDIT_PROOF_BUNDLE_KEYS, "AuditProofBundleV1")
+    missing_root = sorted(ALLOWED_AUDIT_PROOF_BUNDLE_KEYS - set(raw.keys()))
+    if missing_root:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"AuditProofBundleV1 sem campos obrigatórios: {missing_root}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+
+    # 1. o06_checklist
+    o06 = raw["o06_checklist"]
+    if not isinstance(o06, Mapping):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o06_checklist deve ser um objeto JSON.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    _reject_extra_keys(o06, ALLOWED_O06_CHECKLIST_BUNDLE_KEYS, "AuditProofBundleV1.o06_checklist")
+    if set(o06.keys()) != ALLOWED_O06_CHECKLIST_BUNDLE_KEYS:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o06_checklist com campos obrigatórios ausentes.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    o06_passed = o06["passed"]
+    o06_total = o06["total"]
+    o06_verdict = o06["verdict"]
+    o06_failing = o06["failing_ids"]
+    if (
+        not _is_strict_int_value(o06_passed)
+        or not _is_strict_int_value(o06_total)
+        or o06_total != AGI_CHECKLIST_TOTAL_ITEMS
+        or o06_passed < 0
+        or o06_passed > AGI_CHECKLIST_TOTAL_ITEMS
+    ):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o06_checklist requer total == 48 e passed inteiro em 0..48.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not isinstance(o06_verdict, str) or o06_verdict not in ALLOWED_AUDIT_VERDICT_VALUES:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"o06_checklist.verdict inválido: {o06_verdict!r}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not isinstance(o06_failing, list) or not all(
+        isinstance(item_id, str) and item_id.strip() for item_id in o06_failing
+    ):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o06_checklist.failing_ids deve ser lista de identificadores não vazios.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if (o06_passed < AGI_CHECKLIST_TOTAL_ITEMS or len(o06_failing) > 0) and o06_verdict == "PASS":
+        raise UsfError(
+            ErrorCode.POLICY_DENIED,
+            "Trava O-06 violada: o06_checklist não pode declarar verdict='PASS' com cobertura < 48/48 ou failing_ids não vazio.",
+            details={"checklist_code": ChecklistErrorCode.FREEZE_OVERRIDE_FORBIDDEN.value},
+        )
+
+    # 2. o05_reproduction
+    o05 = raw["o05_reproduction"]
+    if not isinstance(o05, Mapping):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o05_reproduction deve ser um objeto JSON.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    _reject_extra_keys(
+        o05, ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS, "AuditProofBundleV1.o05_reproduction"
+    )
+    if set(o05.keys()) != ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o05_reproduction com campos obrigatórios ausentes.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    o05_runs = o05["independent_runs"]
+    o05_verified = o05["verified"]
+    o05_digest = o05["artifact_digest"]
+    if not _is_strict_int_value(o05_runs) or o05_runs < 0:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o05_reproduction.independent_runs deve ser inteiro >= 0.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not isinstance(o05_verified, bool):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o05_reproduction.verified deve ser booleano.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if o05_verified and o05_runs < 1:
+        raise UsfError(
+            ErrorCode.POLICY_DENIED,
+            "o05_reproduction.verified=True exige independent_runs >= 1.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not _is_canonical_non_placeholder_sha256(o05_digest):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "o05_reproduction.artifact_digest deve ser sha256:<64 hex> não-placeholder.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+
+    # 3. agitb_signals (12 sinais únicos)
+    agitb = raw["agitb_signals"]
+    if not isinstance(agitb, list) or len(agitb) != AUDIT_AGITB_SIGNAL_COUNT:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"agitb_signals exige exatamente {AUDIT_AGITB_SIGNAL_COUNT} sinais.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    seen_signals: set[str] = set()
+    normalized_signals: list[dict[str, Any]] = []
+    for idx, signal in enumerate(agitb):
+        if not isinstance(signal, Mapping):
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}] deve ser objeto JSON.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        _reject_extra_keys(
+            signal, ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS, f"AuditProofBundleV1.agitb_signals[{idx}]"
+        )
+        if set(signal.keys()) != ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS:
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}] com campos obrigatórios ausentes.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        sig_id = signal["signal_id"]
+        sig_name = signal["name"]
+        sig_status = signal["status"]
+        sig_score = signal["score"]
+        sig_tau = signal["tau"]
+        if not isinstance(sig_id, str) or not sig_id.strip() or sig_id in seen_signals:
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}].signal_id inválido ou duplicado: {sig_id!r}.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        seen_signals.add(sig_id)
+        if not isinstance(sig_name, str) or not sig_name.strip():
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}].name deve ser string não vazia.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        if not isinstance(sig_status, str) or sig_status not in ALLOWED_AUDIT_VERDICT_VALUES:
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}].status inválido: {sig_status!r}.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        if (
+            isinstance(sig_score, bool)
+            or not isinstance(sig_score, int | float)
+            or not math.isfinite(float(sig_score))
+            or float(sig_score) < 0.0
+            or float(sig_score) > 1.0
+        ):
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}].score deve ser número finito em [0, 1].",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        if not isinstance(sig_tau, str) or sig_tau not in ALLOWED_AUDIT_TAU_VALUES:
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                f"agitb_signals[{idx}].tau inválido: {sig_tau!r}.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        normalized_signals.append(
+            {
+                "signal_id": sig_id,
+                "name": sig_name,
+                "status": sig_status,
+                "score": float(sig_score),
+                "tau": sig_tau,
+            }
+        )
+
+    # 4. xu_tgr
+    xu_tgr = raw["xu_tgr"]
+    if not isinstance(xu_tgr, Mapping):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "xu_tgr deve ser um objeto JSON.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    _reject_extra_keys(xu_tgr, ALLOWED_XU_TGR_BUNDLE_KEYS, "AuditProofBundleV1.xu_tgr")
+    if set(xu_tgr.keys()) != ALLOWED_XU_TGR_BUNDLE_KEYS:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "xu_tgr com campos obrigatórios ausentes.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    xu_score = xu_tgr["normative_generality_score"]
+    xu_tau = xu_tgr["tau"]
+    if (
+        isinstance(xu_score, bool)
+        or not isinstance(xu_score, int | float)
+        or not math.isfinite(float(xu_score))
+        or float(xu_score) < 0.0
+        or float(xu_score) > 1.0
+    ):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "xu_tgr.normative_generality_score deve ser número finito em [0, 1].",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not isinstance(xu_tau, str) or xu_tau not in ALLOWED_AUDIT_TAU_VALUES:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"xu_tgr.tau inválido: {xu_tau!r}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if xu_tau == "VERIFIED" and float(xu_score) < AUDIT_XU_TGR_MIN_VERIFIED_SCORE:
+        raise UsfError(
+            ErrorCode.POLICY_DENIED,
+            "xu_tgr declarou tau='VERIFIED' abaixo do limiar mínimo de generalidade normativa.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+
+    # 5. evidence_signatures
+    sigs = raw["evidence_signatures"]
+    if not isinstance(sigs, Mapping):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "evidence_signatures deve ser um objeto JSON.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    _reject_extra_keys(
+        sigs, ALLOWED_EVIDENCE_SIGNATURES_KEYS, "AuditProofBundleV1.evidence_signatures"
+    )
+    missing_sig_keys = sorted(ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS - set(sigs.keys()))
+    if missing_sig_keys:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"evidence_signatures sem campos obrigatórios: {missing_sig_keys}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if not _is_canonical_non_placeholder_sha256(sigs["jcs_sha256"]):
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            "evidence_signatures.jcs_sha256 deve ser sha256:<64 hex> não-placeholder.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if sigs["ed25519_status"] not in ALLOWED_SIGNATURE_STATUS_VALUES:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"evidence_signatures.ed25519_status inválido: {sigs['ed25519_status']!r}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    if sigs["ml_dsa_65_status"] not in ALLOWED_SIGNATURE_STATUS_VALUES:
+        raise UsfError(
+            ErrorCode.CONTRACT_MISMATCH,
+            f"evidence_signatures.ml_dsa_65_status inválido: {sigs['ml_dsa_65_status']!r}.",
+            details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+        )
+    normalized_sigs: dict[str, Any] = {
+        "jcs_sha256": sigs["jcs_sha256"],
+        "ed25519_status": sigs["ed25519_status"],
+        "ml_dsa_65_status": sigs["ml_dsa_65_status"],
+    }
+    if "c2pa_manifest_id" in sigs and sigs["c2pa_manifest_id"] is not None:
+        c2pa_id = sigs["c2pa_manifest_id"]
+        if not isinstance(c2pa_id, str) or not c2pa_id.strip():
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                "evidence_signatures.c2pa_manifest_id deve ser string não vazia.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        normalized_sigs["c2pa_manifest_id"] = c2pa_id
+    if "rekor_log_index" in sigs and sigs["rekor_log_index"] is not None:
+        rekor_idx = sigs["rekor_log_index"]
+        if not _is_strict_int_value(rekor_idx) or rekor_idx < 0:
+            raise UsfError(
+                ErrorCode.CONTRACT_MISMATCH,
+                "evidence_signatures.rekor_log_index deve ser inteiro >= 0.",
+                details={"checklist_code": ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value},
+            )
+        normalized_sigs["rekor_log_index"] = rekor_idx
+
+    return {
+        "o06_checklist": {
+            "passed": o06_passed,
+            "total": o06_total,
+            "verdict": o06_verdict,
+            "failing_ids": list(o06_failing),
+        },
+        "o05_reproduction": {
+            "independent_runs": o05_runs,
+            "verified": o05_verified,
+            "artifact_digest": o05_digest,
+        },
+        "agitb_signals": normalized_signals,
+        "xu_tgr": {
+            "normative_generality_score": float(xu_score),
+            "tau": xu_tau,
+        },
+        "evidence_signatures": normalized_sigs,
+    }
+
+
+def build_audit_proof_bundle_v1(
+    *,
+    o06_report: AgiChecklist48Report,
+    o05_reproduction: Mapping[str, Any],
+    agitb_signals: Sequence[Mapping[str, Any]],
+    xu_tgr: Mapping[str, Any],
+    ed25519_status: str,
+    ml_dsa_65_status: str,
+    c2pa_manifest_id: str | None = None,
+    rekor_log_index: int | None = None,
+) -> dict[str, Any]:
+    """Constrói e valida em modo *fail-closed* um ``AuditProofBundleV1`` canônico."""
+    o06_dict = o06_report.to_o06_checklist_bundle_dict()
+    o05_dict = dict(o05_reproduction)
+    signals_list = [dict(sig) for sig in agitb_signals]
+    xu_dict = dict(xu_tgr)
+
+    unsigned_body = {
+        "o06_checklist": o06_dict,
+        "o05_reproduction": o05_dict,
+        "agitb_signals": signals_list,
+        "xu_tgr": xu_dict,
+    }
+    canonical_bytes = json.dumps(
+        unsigned_body,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    sigs: dict[str, Any] = {
+        "jcs_sha256": "sha256:" + hashlib.sha256(canonical_bytes).hexdigest(),
+        "ed25519_status": ed25519_status,
+        "ml_dsa_65_status": ml_dsa_65_status,
+    }
+    if c2pa_manifest_id is not None:
+        sigs["c2pa_manifest_id"] = c2pa_manifest_id
+    if rekor_log_index is not None:
+        sigs["rekor_log_index"] = rekor_log_index
+
+    bundle = {
+        "o06_checklist": o06_dict,
+        "o05_reproduction": o05_dict,
+        "agitb_signals": signals_list,
+        "xu_tgr": xu_dict,
+        "evidence_signatures": sigs,
+    }
+    return validate_audit_proof_bundle_v1(bundle)
+
+
 __all__ = [
     "AGI_CHECKLIST_48_CATALOG",
     "AGI_CHECKLIST_48_SCHEMA_VERSION",
@@ -1547,10 +2027,24 @@ __all__ = [
     "AGI_CHECKLIST_ITEMS_BY_DOMAIN",
     "AGI_CHECKLIST_ITEMS_PER_DOMAIN",
     "AGI_CHECKLIST_TOTAL_ITEMS",
+    "ALLOWED_AGITB_SIGNAL_BUNDLE_KEYS",
+    "ALLOWED_AUDIT_PROOF_BUNDLE_KEYS",
+    "ALLOWED_AUDIT_TAU_VALUES",
+    "ALLOWED_AUDIT_VERDICT_VALUES",
     "ALLOWED_DOMAIN_JSON_KEYS",
+    "ALLOWED_EVIDENCE_SIGNATURES_KEYS",
+    "ALLOWED_EVIDENCE_SIGNATURES_OPTIONAL_KEYS",
+    "ALLOWED_EVIDENCE_SIGNATURES_REQUIRED_KEYS",
     "ALLOWED_FREEZE_GATE_VALUES",
     "ALLOWED_ITEM_JSON_KEYS",
+    "ALLOWED_O05_REPRODUCTION_BUNDLE_KEYS",
+    "ALLOWED_O06_CHECKLIST_BUNDLE_KEYS",
     "ALLOWED_REPORT_JSON_KEYS",
+    "ALLOWED_SIGNATURE_STATUS_VALUES",
+    "ALLOWED_XU_TGR_BUNDLE_KEYS",
+    "AUDIT_AGITB_SIGNAL_COUNT",
+    "AUDIT_PROOF_BUNDLE_SCHEMA_VERSION",
+    "AUDIT_XU_TGR_MIN_VERIFIED_SCORE",
     "EXPLICIT_OPEN_GAP_ITEM_IDS",
     "FREEZE_GATE_AUTHORIZED",
     "FREEZE_GATE_NOT_AUTHORIZED",
@@ -1563,8 +2057,10 @@ __all__ = [
     "ItemEvidenceStatus",
     "audit_workspace_agi_checklist_48",
     "build_agi_checklist_48_report",
+    "build_audit_proof_bundle_v1",
     "canonical_jcs_digest",
     "load_closed_report_from_json",
     "strict_json_loads",
+    "validate_audit_proof_bundle_v1",
     "validate_closed_report_dict",
 ]
