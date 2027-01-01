@@ -577,11 +577,54 @@ def load_registry(registry_path: Path) -> dict:
                         f"e não pode definir 'root' ({raw_root!r})"
                     )
                 raw_exceptions = ws_spec.get("exceptions", [])
-                if not isinstance(raw_exceptions, list) or raw_exceptions:
+                if not isinstance(raw_exceptions, list):
                     raise ValueError(
                         f'Seção [workspaces."{ws_repo}"] declara has_rust_workspace = false '
-                        "e deve manter 'exceptions = []'"
+                        f"com 'exceptions' inválido (esperado lista): {raw_exceptions!r}"
                     )
+                seen_exc_paths: set[str] = set()
+                for idx, exc in enumerate(raw_exceptions):
+                    if not isinstance(exc, dict):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions inválida '
+                            f"(esperado tabela): {exc!r}"
+                        )
+                    exc_path = exc.get("path")
+                    exc_wf = exc.get("ci_workflow")
+                    exc_reason = exc.get("reason")
+                    if (
+                        not isinstance(exc_path, str)
+                        or not exc_path.strip()
+                        or exc_path.strip() in {".", ".."}
+                        or Path(exc_path.strip()).is_absolute()
+                        or ".." in Path(exc_path.strip()).parts
+                    ):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"path inválido: {exc_path!r}"
+                        )
+                    norm_path = exc_path.strip().rstrip("/")
+                    if norm_path in seen_exc_paths:
+                        raise ValueError(
+                            f'Exceção duplicada em [workspaces."{ws_repo}"].exceptions: '
+                            f"{norm_path!r}"
+                        )
+                    seen_exc_paths.add(norm_path)
+                    if (
+                        not isinstance(exc_wf, str)
+                        or not exc_wf.strip()
+                        or Path(exc_wf.strip()).is_absolute()
+                        or ".." in Path(exc_wf.strip()).parts
+                    ):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"ci_workflow inválido: {exc_wf!r}"
+                        )
+                    if not isinstance(exc_reason, str) or not exc_reason.strip():
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"reason vazio ou inválido: {exc_reason!r}"
+                        )
 
     quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
     if isinstance(quadratic_spec, dict):
@@ -1190,11 +1233,36 @@ def validate_workspaces(
                 f"e não pode definir 'root' ({raw_root!r})"
             )
         raw_exceptions = spec.get("exceptions", [])
-        if not isinstance(raw_exceptions, list) or raw_exceptions:
+        if not isinstance(raw_exceptions, list):
             errors.append(
                 f'Seção [workspaces."{repo_name}"] declara has_rust_workspace = false '
-                "e deve manter 'exceptions = []'"
+                f"com 'exceptions' inválido (esperado lista): {raw_exceptions!r}"
             )
+            return errors
+        allowed_crates: dict[str, str] = {}
+        for exc in raw_exceptions:
+            if not isinstance(exc, dict):
+                errors.append(
+                    f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+                )
+                continue
+            exc_path = (
+                exc.get("path", "").strip().rstrip("/")
+                if isinstance(exc.get("path"), str)
+                else ""
+            )
+            exc_wf = (
+                exc.get("ci_workflow", "").strip()
+                if isinstance(exc.get("ci_workflow"), str)
+                else ""
+            )
+            if not exc_path or not exc_wf:
+                errors.append(
+                    f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+                )
+                continue
+            allowed_crates[exc_path] = exc_wf
+
         discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
         for ws_path in sorted(discovered):
             errors.append(
@@ -1202,14 +1270,31 @@ def validate_workspaces(
                 f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
             )
         parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+        found_manifest_dirs: set[str] = set()
         for _, rel_dir, _ in parsed_manifests:
-            if rel_dir in discovered:
+            found_manifest_dirs.add(rel_dir)
+            if rel_dir in discovered or rel_dir in allowed_crates:
                 continue
             rel_file = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
             errors.append(
                 f"Manifesto Cargo.toml proibido encontrado em {rel_file}; "
                 f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
             )
+        for exc_path, wf_rel in sorted(allowed_crates.items()):
+            if exc_path not in found_manifest_dirs:
+                errors.append(
+                    f"Crate isolado registrado {exc_path}/Cargo.toml ausente em {repo_name}"
+                )
+                continue
+            wf_path = repo_root / wf_rel
+            if not wf_path.is_file():
+                errors.append(f"Workflow de CI ausente para crate isolado {exc_path}: {wf_rel}")
+            else:
+                wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+                if exc_path not in wf_text:
+                    errors.append(
+                        f"Workflow {wf_rel} não referencia o crate isolado de exceção {exc_path!r}"
+                    )
         return errors
 
     expected_root = spec.get("root", ".")
