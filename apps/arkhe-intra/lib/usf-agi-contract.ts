@@ -45,6 +45,38 @@ export const USF_AGI_XU_TGR_MIN_VERIFIED_SCORE = 0.85 as const;
 export const USF_AGI_AUDIT_EPISTEMIC_BANNER =
   'Simulação ≠ Autoridade ≠ AGI Demonstrada' as const;
 
+// Isolamento econômico fail-closed (FC-07 / ADV-SA-09: ECON -.-> V4)
+export const ECON_ISOLATION_TAG = 'RESOURCE_PROVISIONING_ONLY' as const;
+export const ECON_ISOLATION_REQUIRED_VOTE_WEIGHT = 0 as const;
+export const ECON_ISOLATION_VIOLATION_CODE = 'ECON_ISOLATION_VIOLATION' as const;
+export const ECON_BILLING_ORIGIN_LOOP = 'vuRjRlhmN9M' as const;
+
+export type UsfAgiEconomicOrigin = 'vuRjRlhmN9M' | 'billing' | 'stake_payment' | 'depin_job';
+
+export type UsfAgiGovernanceTargetSurface =
+  | 'L7_GUARDIAN_TRIUMVIRATE'
+  | 'L10_QUORUM'
+  | 'MODEL_REGISTRY';
+
+export type UsfAgiEconomicPayload = {
+  readonly origin: UsfAgiEconomicOrigin | string;
+  readonly source_ref?: string;
+  readonly isolation_tag?: string | null;
+  readonly vote_weight?: number;
+  readonly target_surface?: UsfAgiGovernanceTargetSurface | null;
+  readonly requested_governance_influence?: boolean;
+};
+
+export type UsfAgiEconomicIsolationEvaluation = {
+  readonly allowed: boolean;
+  readonly verdict: 'ALLOWED_PROVISIONING_ONLY' | 'BLOCKED_FAIL_CLOSED';
+  readonly error_code: typeof ECON_ISOLATION_VIOLATION_CODE | null;
+  readonly isolation_tag: typeof ECON_ISOLATION_TAG;
+  readonly effective_vote_weight: typeof ECON_ISOLATION_REQUIRED_VOTE_WEIGHT;
+  readonly target_surface: UsfAgiGovernanceTargetSurface | null;
+  readonly reason_pt_br: string;
+};
+
 export type UsfAgiEpistemicTau = 'VERIFIED' | 'HOLD' | 'EXPIRED' | 'MISSING' | 'INVALID';
 
 export type UsfAgiComposerRuntimeId = 'bitllm_local' | 'arkhe_os' | 'agievm_replay';
@@ -677,11 +709,14 @@ export type UsfAgiModelPromotionInput = {
   readonly telemetryTau?: UsfAgiEpistemicTau;
   readonly o06PassedCount?: number;
   readonly o06TotalCount?: number;
+  readonly economicPayload?: UsfAgiEconomicPayload | null;
 };
 
 export type UsfAgiModelPromotionValidationResult = UsfAgiModalValidationResult & {
   readonly blockedByO06Gate: boolean;
   readonly hashDiff: UsfAgiModelHashDiff;
+  readonly errorCode?: typeof ECON_ISOLATION_VIOLATION_CODE | null;
+  readonly effectiveVoteWeight?: typeof ECON_ISOLATION_REQUIRED_VOTE_WEIGHT;
 };
 
 export type UsfAgiJcsExportPayload = {

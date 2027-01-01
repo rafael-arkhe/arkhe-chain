@@ -114,3 +114,10 @@ pub mod ontology_snapshot;
 pub mod plural_deliberation;
 pub mod political_economy;
 pub mod resolution_binding;
+
+pub use political_economy::{
+    EconomicIsolationError, EconomicIsolationGuard, EconomicIsolationVerdict,
+    EconomicPayloadOrigin, EconomicProvisioningPayload, GovernanceTargetSurface,
+    ECON_BILLING_ORIGIN_LOOP, ECON_ISOLATION_REQUIRED_VOTE_WEIGHT, ECON_ISOLATION_TAG,
+    ECON_ISOLATION_VIOLATION_CODE,
+};
