@@ -610,4 +610,78 @@ describe('CockpitTabComponent', () => {
       }),
     );
   });
+
+  it('degrades read-only arkhe-agi-top-bar and arkhe-agi-evidence-inspector to HOLD on hard failure without registering standalone mutating modal tags', () => {
+    const verifiedReport: PreflightVerificationReport = {
+      ...sampleReport,
+      checks: [
+        {
+          id: 'I1',
+          name: 'Integridade SHA-256',
+          result: 'PASS',
+          detail: 'Digest verificado',
+          severity: 'hard',
+        },
+      ],
+    };
+
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', verifiedReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioAComputedSha', 'sha256-target-a');
+    fixture.componentRef.setInput('audioBComputedSha', 'sha256-target-b');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const topBar = el.querySelector('[data-testid="preflight-agi-top-bar"]') as HTMLElement | null;
+    const inspector = el.querySelector(
+      '[data-testid="preflight-agi-evidence-inspector"]',
+    ) as HTMLElement | null;
+
+    expect(topBar).toBeTruthy();
+    expect(inspector).toBeTruthy();
+
+    expect(el.querySelector('arkhe-agi-dispatch-action')).toBeNull();
+    expect(el.querySelector('arkhe-agi-containment-control')).toBeNull();
+    expect(el.querySelector('arkhe-agi-model-promotion')).toBeNull();
+    expect(customElements.get('arkhe-agi-dispatch-action')).toBeUndefined();
+    expect(customElements.get('arkhe-agi-containment-control')).toBeUndefined();
+    expect(customElements.get('arkhe-agi-model-promotion')).toBeUndefined();
+
+    expect(topBar?.getAttribute('tau')).toBe('VERIFIED');
+    expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
+    expect(inspector?.shadowRoot?.querySelector('[data-testid="agi-evidence-payload"]')?.textContent).toContain(
+      '"overall_status": "PASS"',
+    );
+
+    // Transição reativa fail-closed via Angular Signals quando há falha impeditiva
+    fixture.componentRef.setInput('verificationReport', {
+      ...verifiedReport,
+      overallStatus: 'FAIL',
+      isReleaseGrade: false,
+      hardFailures: ['I2'],
+    });
+    fixture.componentRef.setInput('failCount', 1);
+    fixture.detectChanges();
+
+    expect(topBar?.getAttribute('tau')).toBe('HOLD');
+    expect(inspector?.shadowRoot?.querySelector('[data-testid="agi-evidence-payload"]')?.textContent).toContain(
+      '"overall_status": "FAIL"',
+    );
+    expect(inspector?.shadowRoot?.querySelector('[data-testid="agi-evidence-payload"]')?.textContent).toContain(
+      '"tau": "HOLD"',
+    );
+
+    // Transição reativa fail-closed quando não há checks verificados (NAO_DEMONSTRADO -> MISSING)
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.detectChanges();
+    expect(topBar?.getAttribute('tau')).toBe('MISSING');
+  });
 });
