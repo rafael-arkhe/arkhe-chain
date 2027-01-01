@@ -456,13 +456,9 @@ $$ LANGUAGE plpgsql;
             "multicloud-validate.yml deve invocar scripts/check_sql_migrations_zero_downtime.py com --check-rust-uuid-v4",
         )
 
-    def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
-        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
-        self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
-
-        # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
-        pr_paths: set[str] = set()
+    def _extract_multicloud_pr_paths(self, wf: str) -> list[str]:
+        # Extrai explicitamente as entradas sob on.pull_request.paths preservando duplicatas sem depender de PyYAML.
+        pr_paths: list[str] = []
         in_on = False
         in_pull_request = False
         in_paths = False
@@ -495,7 +491,15 @@ $$ LANGUAGE plpgsql;
                     continue
                 if stripped.startswith("- "):
                     item = stripped[2:].strip().strip("'\"")
-                    pr_paths.add(item)
+                    pr_paths.append(item)
+        return pr_paths
+
+    def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
+        self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
+
+        pr_paths = set(self._extract_multicloud_pr_paths(wf))
 
         self.assertIn(
             "evidence/aaca-evidence-api/migrations/**",
@@ -516,6 +520,46 @@ $$ LANGUAGE plpgsql;
             self.assertTrue(
                 covered,
                 f"multicloud-validate.yml on.pull_request.paths omite cobertura para '{rust_dir}'",
+            )
+
+    def test_ci_workflow_rust_persistence_dirs_parity_without_duplicates(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        pr_paths_list = self._extract_multicloud_pr_paths(wf)
+        self.assertTrue(
+            pr_paths_list,
+            "multicloud-validate.yml deve declarar entradas em on.pull_request.paths",
+        )
+
+        seen_paths: set[str] = set()
+        duplicate_paths: list[str] = []
+        for entry in pr_paths_list:
+            if entry in seen_paths:
+                duplicate_paths.append(entry)
+            seen_paths.add(entry)
+        self.assertEqual(
+            duplicate_paths,
+            [],
+            f"multicloud-validate.yml on.pull_request.paths contém entradas duplicadas: {duplicate_paths}",
+        )
+
+        self.assertEqual(
+            len(linter.DEFAULT_RUST_PERSISTENCE_DIRS),
+            len(set(linter.DEFAULT_RUST_PERSISTENCE_DIRS)),
+            "DEFAULT_RUST_PERSISTENCE_DIRS não deve conter diretórios duplicados",
+        )
+
+        for rust_dir in linter.DEFAULT_RUST_PERSISTENCE_DIRS:
+            self.assertTrue(
+                (ROOT / rust_dir).is_dir(),
+                f"Diretório de persistência Rust '{rust_dir}' não existe no repositório",
+            )
+            covered = any(
+                p == f"{rust_dir}/**" or (p.endswith("/**") and rust_dir.startswith(p[:-2]))
+                for p in pr_paths_list
+            )
+            self.assertTrue(
+                covered,
+                f"multicloud-validate.yml on.pull_request.paths não cobre '{rust_dir}' de DEFAULT_RUST_PERSISTENCE_DIRS",
             )
 
     def test_rejects_duplicate_index_definition(self) -> None:

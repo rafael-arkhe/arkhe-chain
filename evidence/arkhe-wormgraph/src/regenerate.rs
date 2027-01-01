@@ -1388,6 +1388,93 @@ mod tests {
         let _ = std::fs::remove_file(&manifest_path);
     }
 
+    #[test]
+    fn pitr_rejects_unknown_fields_in_nested_checkpoint_and_records() {
+        let all_records = records();
+        let full_checkpoint = checkpoint();
+
+        let unique_id = format!(
+            "arkhe-wormgraph-pitr-unknown-fields-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("relógio do sistema após UNIX_EPOCH")
+                .as_nanos()
+        );
+        let backup_path = std::env::temp_dir().join(format!("{unique_id}.backup.json"));
+        let manifest_path = std::env::temp_dir().join(format!("{unique_id}.manifest.json"));
+
+        let base_manifest = write_pitr_backup_with_manifest(
+            &backup_path,
+            &manifest_path,
+            &full_checkpoint,
+            &all_records,
+        )
+        .expect("gravação inicial do backup PITR com manifesto deve suceder");
+        let base_bytes =
+            std::fs::read(&backup_path).expect("leitura do backup PITR válido em disco");
+
+        let write_mutated_backup_and_manifest =
+            |mutated_json: &serde_json::Value| -> Result<SerializedPitrBackup, PitrError> {
+                let mutated_bytes = serde_json::to_vec(mutated_json)
+                    .expect("serialização do JSON adulterado de backup PITR");
+                let (sha256_hex, blake3_hex) = compute_backup_digests(&mutated_bytes);
+                let mut updated_manifest = base_manifest.clone();
+                updated_manifest.payload_bytes = mutated_bytes.len() as u64;
+                updated_manifest.sha256_hex = sha256_hex;
+                updated_manifest.blake3_hex = blake3_hex;
+
+                std::fs::write(&backup_path, &mutated_bytes)
+                    .expect("gravação do backup PITR adulterado");
+                std::fs::write(
+                    &manifest_path,
+                    serde_json::to_vec(&updated_manifest)
+                        .expect("serialização do manifesto PITR atualizado"),
+                )
+                .expect("gravação do manifesto PITR atualizado");
+
+                load_and_verify_pitr_backup(&backup_path, &manifest_path)
+            };
+
+        // 1. Campo desconhecido injetado dentro de `checkpoint` (CheckpointBinding).
+        let mut checkpoint_mutated: serde_json::Value =
+            serde_json::from_slice(&base_bytes).expect("parse JSON do backup PITR base");
+        checkpoint_mutated["checkpoint"]
+            .as_object_mut()
+            .expect("campo `checkpoint` deve ser um objeto JSON")
+            .insert(
+                "unexpected_checkpoint_field".to_owned(),
+                serde_json::json!("injected"),
+            );
+        let checkpoint_res = write_mutated_backup_and_manifest(&checkpoint_mutated);
+
+        // 2. Campo desconhecido injetado dentro de `records[0]` (SequencedRecord).
+        let mut record_mutated: serde_json::Value =
+            serde_json::from_slice(&base_bytes).expect("parse JSON do backup PITR base");
+        record_mutated["records"]
+            .as_array_mut()
+            .expect("campo `records` deve ser um array JSON")[0]
+            .as_object_mut()
+            .expect("elemento `records[0]` deve ser um objeto JSON")
+            .insert(
+                "unexpected_record_field".to_owned(),
+                serde_json::json!(12345),
+            );
+        let record_res = write_mutated_backup_and_manifest(&record_mutated);
+
+        let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::remove_file(&manifest_path);
+
+        assert!(
+            matches!(checkpoint_res, Err(PitrError::InvalidFormat(_))),
+            "campo desconhecido aninhado em `checkpoint` deve ser rejeitado com InvalidFormat, obtido: {checkpoint_res:?}"
+        );
+        assert!(
+            matches!(record_res, Err(PitrError::InvalidFormat(_))),
+            "campo desconhecido aninhado em `records[0]` deve ser rejeitado com InvalidFormat, obtido: {record_res:?}"
+        );
+    }
+
     fn pitr_temp_paths(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let unique_id = format!(
             "arkhe-wormgraph-pitr-{label}-{}-{}",
