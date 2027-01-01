@@ -881,3 +881,144 @@ fn test_c2pa_verify_standard_rejects_duplicate_json_keys_in_claim_and_roots() {
         "esperado InvalidInput para chave duplicada em trust_roots_json legado, obtido: {err_legacy_roots:?}"
     );
 }
+
+#[cfg(feature = "c2pa-standard")]
+#[test]
+fn test_c2pa_cose_pqc_strict_rejects_isolated_classical_and_approves_mldsa65_hybrid() {
+    use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
+    use arkhe_verify_core::c2pa::claim::canonicalize_claim_v2;
+    use arkhe_verify_core::c2pa::cose::{
+        build_ed25519_cert_der, cose_sig_structure, encode_cose_protected_header,
+        encode_cose_sign1, encode_cose_sign1_hybrid, parse_cose_sign1,
+        verify_cose_and_x509_with_policy, AnchorCert, CosePqcPolicy, PqcCoSignature,
+        C2PA_PQC_FIPS204_CONTEXT, COSE_ALG_EDDSA, COSE_ALG_ML_DSA_65, DEFAULT_C2PA_PQC_CUTOFF_UNIX,
+    };
+    use der::Decode;
+    use x509_cert::Certificate;
+
+    let valid_claim = claim();
+    let canonical = canonicalize_claim_v2(&valid_claim).expect("canonical claim");
+
+    // Construir cadeia X.509 Ed25519 (CA + folha) válida além do corte 2028-01-01.
+    let ca_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+    let leaf_sk = SigningKey::from_bytes(&[0x32u8; 32]);
+    let ca_der = build_ed25519_cert_der(
+        1,
+        "Arkhe PQC Test Root CA",
+        "Arkhe PQC Test Root CA",
+        1_700_000_000,
+        2_000_000_000,
+        &ca_sk.verifying_key(),
+        &ca_sk,
+        true,
+    )
+    .expect("ca cert der");
+    let leaf_der = build_ed25519_cert_der(
+        2,
+        "Arkhe PQC Test Leaf",
+        "Arkhe PQC Test Root CA",
+        1_700_000_000,
+        2_000_000_000,
+        &leaf_sk.verifying_key(),
+        &ca_sk,
+        false,
+    )
+    .expect("leaf cert der");
+    let anchor = AnchorCert {
+        anchor_id: "pqc-root-1".into(),
+        issuer_label: "Arkhe PQC Test Root CA".into(),
+        status: "active".into(),
+        cert: Certificate::from_der(&ca_der).expect("ca cert"),
+    };
+
+    let x5chain = vec![leaf_der.clone()];
+    let protected_raw = encode_cose_protected_header(COSE_ALG_EDDSA, &x5chain);
+    let sig_structure = cose_sig_structure(&protected_raw, &canonical);
+    let classical_sig = leaf_sk.sign(&sig_structure).to_bytes();
+
+    // 1. Assinatura clássica isolada: passa em LegacyAllowed, mas falha fechada em PqcStrict e pós-corte HybridPreferred.
+    let classical_cose = encode_cose_sign1(COSE_ALG_EDDSA, &x5chain, &classical_sig);
+    let parsed_classical = parse_cose_sign1(&classical_cose).expect("parse classical COSE");
+    assert!(parsed_classical.pqc_cosignature.is_none());
+
+    let legacy_ok = verify_cose_and_x509_with_policy(
+        &parsed_classical,
+        &canonical,
+        std::slice::from_ref(&anchor),
+        1_750_000_000,
+        CosePqcPolicy::LegacyAllowed,
+    )
+    .expect("legacy verify");
+    assert!(legacy_ok.signature_verified);
+    assert_eq!(legacy_ok.status, "SIGNATURE_VALID");
+
+    let strict_rejected = verify_cose_and_x509_with_policy(
+        &parsed_classical,
+        &canonical,
+        std::slice::from_ref(&anchor),
+        1_750_000_000,
+        CosePqcPolicy::PqcStrict,
+    )
+    .expect("strict verify");
+    assert!(!strict_rejected.signature_verified);
+    assert_eq!(strict_rejected.status, "SIGNATURE_PQC_REQUIRED");
+
+    let post_cutoff_rejected = verify_cose_and_x509_with_policy(
+        &parsed_classical,
+        &canonical,
+        std::slice::from_ref(&anchor),
+        DEFAULT_C2PA_PQC_CUTOFF_UNIX,
+        CosePqcPolicy::HybridPreferred,
+    )
+    .expect("post-cutoff verify");
+    assert!(!post_cutoff_rejected.signature_verified);
+    assert_eq!(post_cutoff_rejected.status, "SIGNATURE_PQC_REQUIRED");
+
+    // 2. Envelope híbrido (EdDSA + co-assinatura ML-DSA-65 via arkhe-pqc-core): aprova em PqcStrict e pós-corte.
+    let (pqc_pk, pqc_sk) = keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
+    let pqc_sig = pqc_sk
+        .sign_deterministic(&sig_structure, C2PA_PQC_FIPS204_CONTEXT)
+        .expect("ML-DSA-65 sign");
+    let pqc_cosig = PqcCoSignature {
+        alg: COSE_ALG_ML_DSA_65,
+        public_key: pqc_pk.to_bytes().to_vec(),
+        signature: pqc_sig.to_vec(),
+        context: C2PA_PQC_FIPS204_CONTEXT.to_vec(),
+    };
+    let hybrid_cose =
+        encode_cose_sign1_hybrid(COSE_ALG_EDDSA, &x5chain, &classical_sig, &pqc_cosig);
+    let parsed_hybrid = parse_cose_sign1(&hybrid_cose).expect("parse hybrid COSE");
+    assert!(parsed_hybrid.pqc_cosignature.is_some());
+
+    let hybrid_ok = verify_cose_and_x509_with_policy(
+        &parsed_hybrid,
+        &canonical,
+        std::slice::from_ref(&anchor),
+        DEFAULT_C2PA_PQC_CUTOFF_UNIX,
+        CosePqcPolicy::PqcStrict,
+    )
+    .expect("hybrid verify");
+    assert!(hybrid_ok.signature_verified);
+    assert_eq!(hybrid_ok.status, "SIGNATURE_VALID");
+    assert_eq!(
+        hybrid_ok.c2pa_standard_validation,
+        "COSE_SIGN1_X509_PQC_HYBRID_VERIFIED"
+    );
+
+    // 3. Co-assinatura ML-DSA-65 adulterada falha fechada mesmo em LegacyAllowed.
+    let mut tampered_cosig = pqc_cosig.clone();
+    tampered_cosig.signature[0] ^= 0x01;
+    let tampered_cose =
+        encode_cose_sign1_hybrid(COSE_ALG_EDDSA, &x5chain, &classical_sig, &tampered_cosig);
+    let parsed_tampered = parse_cose_sign1(&tampered_cose).expect("parse tampered hybrid COSE");
+    let tampered_res = verify_cose_and_x509_with_policy(
+        &parsed_tampered,
+        &canonical,
+        std::slice::from_ref(&anchor),
+        1_750_000_000,
+        CosePqcPolicy::LegacyAllowed,
+    )
+    .expect("tampered verify");
+    assert!(!tampered_res.signature_verified);
+    assert_eq!(tampered_res.status, "SIGNATURE_INVALID");
+}
