@@ -62,9 +62,11 @@ pub use promotion::{
     REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND, WEIGHT_UPLOAD_TTL_SECS,
 };
 pub use quorum::{
-    current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
-    ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
-    DEFAULT_WEIGHT_GATE_ID,
+    current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError, P2CanonicalError,
+    P2CanonicalErrorCode, ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult,
+    WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID, P2_CANONICAL_ERROR_CODES,
+    P2_CODE_BYPASS_ATTEMPT_DENIED, P2_CODE_ECON_ISOLATION_VIOLATION,
+    P2_CODE_LEDGER_PERSISTENCE_FAILURE, P2_CODE_REVOKED_AT_USE, P2_CODE_TARGET_AUTH_REJECTED,
 };
 pub use receipt::{
     ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
