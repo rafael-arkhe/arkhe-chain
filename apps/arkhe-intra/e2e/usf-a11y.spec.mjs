@@ -274,4 +274,53 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
   });
+
+  test('EpistemicTopBar fail-closed (BitLLM: UNPROBED_OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const topBar = page.getByTestId('epistemic-topbar');
+    await expect(topBar).toBeVisible();
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
+    await expect(topBar).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(topBar).toContainText('Freeze Gate: NOT_AUTHORIZED');
+    await expect(topBar).toContainText('Sem autoridade de segurança');
+
+    // Abre CommandPalette global via atalho Ctrl+K
+    await page.keyboard.press('Control+k');
+    const paletteDialog = page.getByTestId('command-palette-dialog');
+    await expect(paletteDialog).toBeVisible();
+    const paletteInput = page.getByTestId('command-palette-input');
+    await expect(paletteInput).toBeFocused();
+
+    // Filtra e tenta executar ação mutante bloqueada (fail-closed) via Enter
+    await paletteInput.fill('BitLLM');
+    const lockedAction = page.getByTestId('command-palette-item-bitllm-local-dispatch');
+    await expect(lockedAction).toBeVisible();
+    await expect(lockedAction).toHaveAttribute('aria-disabled', 'true');
+    await page.keyboard.press('Enter');
+    const blockedAlert = page.getByTestId('command-palette-blocked-alert');
+    await expect(blockedAlert).toBeVisible();
+    await expect(blockedAlert).toContainText('BitLLM: UNPROBED_OFFLINE');
+
+    await assertNoWcag22AaViolations(page, '/usf EpistemicTopBar + CommandPalette aberta');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/arkhe-intra-command-palette.png', fullPage: false });
+    }
+
+    // Fecha com Escape e valida fechamento limpo
+    await page.keyboard.press('Escape');
+    await expect(paletteDialog).toHaveCount(0);
+
+    // Reabre via botão da EpistemicTopBar, filtra e navega para /verificar
+    await page.getByTestId('command-palette-trigger').click();
+    await expect(paletteDialog).toBeVisible();
+    await paletteInput.fill('Verificação offline');
+    const verifyOption = page.getByTestId('command-palette-item-route--verificar');
+    await expect(verifyOption).toBeVisible();
+    await verifyOption.click();
+    await expect(page).toHaveURL(/\/verificar/);
+    await expect(page.getByTestId('epistemic-topbar')).toBeVisible();
+  });
 });
