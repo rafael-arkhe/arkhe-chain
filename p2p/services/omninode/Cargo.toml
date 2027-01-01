@@ -28,8 +28,11 @@ arkhe-kya-experimental = { path = "../../../integration/arkhe-kya" }
 arkhe-kya-primitives = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-primitives" }
 arkhe-kya-status = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-status" }
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
+# Justificativa: encapsulamento híbrido FIPS 203 (ML-KEM-1024) e assinatura FIPS 204 (ML-DSA-65) via wrapper canônico permitido por deny.toml (Lote 3A PQC).
+arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign", "kem"] }
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
 async-trait.workspace = true
+blake3.workspace = true
 bs58 = "0.5"
 chrono.workspace = true
 futures = "0.3"
@@ -67,6 +70,8 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Justificativa: troca de chaves clássica X25519 combinada com ML-KEM-1024 no KEM híbrido de handshake (já presente no Cargo.lock v2.0.1).
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
 arkhe-tee = { workspace = true, features = ["tdx"] }
