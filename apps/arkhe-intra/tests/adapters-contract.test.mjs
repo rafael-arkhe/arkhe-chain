@@ -406,7 +406,7 @@ test('usf.telemetry.agi-studio.v1 unified contract rejects legacy drift and enfo
       ],
     },
     execution: {
-      action_gates: ['G1', 'G2', 'G3', 'G4'].map((gate_id, idx) => ({
+      action_gates: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'].map((gate_id, idx) => ({
         gate_id,
         name: `ActionGate ${gate_id}`,
         decision: 'ALLOW',
