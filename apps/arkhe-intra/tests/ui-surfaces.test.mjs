@@ -7507,6 +7507,117 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
     );
   }
+
+  // 9. Evidence Inspector PQC (Ed25519 + ML-DSA-65) / C2PA / Rekor + Card O-06 (48/48) fail-closed
+  assert.equal(agi.deriveEvidencePqcHybridStatus(undefined), 'MISSING');
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'VERIFIED',
+        ml_dsa_65_status: 'VERIFIED',
+      },
+    }),
+    'VERIFIED',
+  );
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'VERIFIED',
+        ml_dsa_65_status: 'MISSING',
+      },
+    }),
+    'MISSING',
+  );
+  assert.equal(
+    agi.deriveEvidencePqcHybridStatus({
+      pqc_hybrid: {
+        suite: 'Ed25519+ML-DSA-65',
+        ed25519_status: 'REVOKED',
+        ml_dsa_65_status: 'VERIFIED',
+      },
+    }),
+    'REVOKED',
+  );
+  assert.deepEqual(agi.deriveEvidenceProvenanceStatus(undefined), {
+    c2pa: 'MISSING',
+    rekor: 'MISSING',
+  });
+
+  const o06Digest = `sha256:${'a1b2c3d4'.repeat(8)}`;
+  const validO06Snap = structuredClone(validSnap);
+  validO06Snap.evaluation.checklist_o06 = {
+    schema_version: agi.USF_AGI_CHECKLIST_O06_SCHEMA,
+    total_items: 48,
+    verified_items: 48,
+    open_gap_items: 0,
+    missing_items: 0,
+    blocked_items: 0,
+    freeze_gate: 'FREEZE_NOT_AUTHORIZED',
+    all_domains_present: true,
+    open_gaps: [],
+    report_jcs_digest: o06Digest,
+  };
+  validO06Snap.evaluation.formal_invariants[0].attestation = {
+    pqc_hybrid: {
+      suite: 'Ed25519+ML-DSA-65',
+      ed25519_status: 'VERIFIED',
+      ml_dsa_65_status: 'VERIFIED',
+      ed25519_key_id: 'ed25519:intra-root-01',
+      ml_dsa_65_key_id: 'mldsa65:intra-pqc-01',
+    },
+    provenance: {
+      c2pa_status: 'VERIFIED',
+      c2pa_manifest_id: 'urn:uuid:c2pa-intra-001',
+      rekor_status: 'VERIFIED',
+      rekor_log_index: 9012,
+      rekor_log_id: 'rekor-intra-01',
+    },
+  };
+  validO06Snap.jcs_sha256 = agi.computeUsfAgiJcsSha256(validO06Snap);
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      agi.canonicalizeUsfAgiJcs(validO06Snap),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'VERIFIED',
+    'Snapshot com checklist_o06 (48/48) e attestation PQC/C2PA/Rekor válidos deve ser VERIFIED',
+  );
+
+  const illegalFreezeO06 = structuredClone(validO06Snap);
+  illegalFreezeO06.evaluation.checklist_o06 = {
+    ...validO06Snap.evaluation.checklist_o06,
+    verified_items: 47,
+    open_gap_items: 1,
+    open_gaps: ['O-05'],
+    freeze_gate: 'AUTHORIZED',
+  };
+  illegalFreezeO06.jcs_sha256 = agi.computeUsfAgiJcsSha256(illegalFreezeO06);
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      agi.canonicalizeUsfAgiJcs(illegalFreezeO06),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'INVALID',
+    'Trava O-06 deve rejeitar freeze_gate=AUTHORIZED quando verified_items < 48',
+  );
+
+  for (const token of [
+    'agi-evidence-pqc-hybrid',
+    'agi-evidence-c2pa',
+    'agi-evidence-rekor',
+    'Ed25519 + ML-DSA-65',
+    'agi-checklist-o06-card',
+    'agi-checklist-o06-score',
+    'agi_checklist_o06.py',
+    'btn-inspect-evidence-O06-48',
+  ]) {
+    assert.ok(
+      agiStudioSrc.includes(token),
+      `components/usf-agi-studio.tsx deve conter "${token}" para PQC/C2PA/Rekor e card O-06 (48/48)`,
+    );
+  }
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
@@ -8770,5 +8881,328 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
     assistenteSrc.includes('WormGraph (NEG) + Timeline Causal JCS (RFC 8785)'),
     '/assistente deve expor aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)',
   );
+});
+
+test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-closed P3 Browser Node, P0 DID/Mandate/Bitstring, P2 arkhe-sdp1 sem downgrade, P4-P5 ActionGate, ACK != STOPPED e 0 peers mockados (I-11)', async () => {
+  const p2p = await import('../lib/agi-p2p-fabric-contract.ts');
+
+  const validDid = 'did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH';
+  const validPrincipalDid = 'did:key:z6MkrJVnaZkeFzdQyMZu1cgjg7k1pZZ6pvBQ7XJPt4swbTQ2';
+  const validSigHex = 'a1b2c3d4'.repeat(16);
+  const validSha256 = `sha256:${'9f8e7d6c'.repeat(8)}`;
+  const validBlake3Hex = '1a2b3c4d'.repeat(8);
+  const nowUnix = 1_780_000_000;
+
+  // 1. P3 Fronteira Hibrida: rejeicao estrita de Tor/Onion e WireGuard em Browser Node e contexto stateless
+  for (const cap of ['tor-onion', 'wireguard']) {
+    const browserRes = p2p.evaluateP3HybridCapability({
+      mode: 'browser-node',
+      capability: cap,
+      isStatelessContext: false,
+    });
+    assert.equal(browserRes.allowed, false);
+    assert.equal(browserRes.verdict, 'BLOCKED_FAIL_CLOSED');
+    assert.equal(browserRes.reasonCode, 'TOR_WIREGUARD_FORBIDDEN_IN_BROWSER_OR_STATELESS');
+
+    const statelessDaemonRes = p2p.evaluateP3HybridCapability({
+      mode: 'native-daemon',
+      capability: cap,
+      isStatelessContext: true,
+      daemonBackend: 'omninode',
+    });
+    assert.equal(statelessDaemonRes.allowed, false);
+    assert.equal(statelessDaemonRes.verdict, 'BLOCKED_FAIL_CLOSED');
+    assert.equal(statelessDaemonRes.reasonCode, 'TOR_WIREGUARD_FORBIDDEN_IN_BROWSER_OR_STATELESS');
+
+    const statefulDaemonRes = p2p.evaluateP3HybridCapability({
+      mode: 'native-daemon',
+      capability: cap,
+      isStatelessContext: false,
+      daemonBackend: 'arkhe-cathedral-p2p',
+    });
+    assert.equal(statefulDaemonRes.allowed, true);
+    assert.equal(statefulDaemonRes.verdict, 'ALLOWED');
+  }
+  const browserExposed = p2p.getExposedP3Capabilities({
+    mode: 'browser-node',
+    isStatelessContext: true,
+  });
+  assert.equal(browserExposed.includes('tor-onion'), false);
+  assert.equal(browserExposed.includes('wireguard'), false);
+  assert.equal(browserExposed.includes('tcp-quic-listen'), false);
+
+  // 2. P0 Admissao Fail-Closed (I-01 / I-02): DID/Ed25519 + Mandate monotonico + W3C Bitstring Status List v1.0
+  const baseMandate = {
+    mandateId: 'mnd-001',
+    principalDid: validPrincipalDid,
+    subjectDid: validDid,
+    audience: 'arkhe:omninode:p2p:v1',
+    actions: ['omninode:rpc'],
+    notBeforeUnix: nowUnix - 60,
+    expiresAtUnix: nowUnix + 3600,
+    principalSignatureHex: validSigHex,
+  };
+  const validBsl = {
+    kind: 'bitstring_status_list',
+    listId: 'arkhe-kya-status-local@1',
+    issuerDid: validPrincipalDid,
+    statusPurpose: 'revocation',
+    sequence: 5,
+    issuedAtUnix: nowUnix - 10,
+    validFromUnix: nowUnix - 60,
+    validUntilUnix: nowUnix + 300,
+    statusListIndex: 2,
+    bitstringBits: '00000000',
+    issuerSignatureHex: validSigHex,
+  };
+
+  // Sem Mandate ou sem Bitstring mesmo com transporte conectado -> REJECTED_FAIL_CLOSED (I-01/I-02)
+  const missingCreds = p2p.evaluateP0PeerAdmission({
+    transportConnected: true,
+    peerDid: 'invalid-did',
+    challengeNonce: 'short',
+    handshakeIssuedAtUnix: nowUnix,
+    handshakeSignatureHex: '0'.repeat(128),
+    mandate: null,
+    requiredAction: 'omninode:rpc',
+    expectedAudience: 'arkhe:omninode:p2p:v1',
+    revocationEvidence: { kind: 'missing' },
+    minStatusSequence: 1,
+    nowUnix,
+  });
+  assert.equal(missingCreds.admitted, false);
+  assert.equal(missingCreds.verdict, 'REJECTED_FAIL_CLOSED');
+  assert.ok(missingCreds.errorCodes.includes('INVALID_DID_FORMAT'));
+  assert.ok(missingCreds.errorCodes.includes('MISSING_MANDATE'));
+  assert.ok(missingCreds.errorCodes.includes('MISSING_BITSTRING_STATUS_LIST'));
+
+  // CRL parcial ou bit revogado (1) -> REJECTED_FAIL_CLOSED
+  const revokedBsl = p2p.evaluateP0PeerAdmission({
+    transportConnected: true,
+    peerDid: validDid,
+    challengeNonce: 'arkhe-challenge-nonce-valid-01',
+    handshakeIssuedAtUnix: nowUnix,
+    handshakeSignatureHex: validSigHex,
+    mandate: baseMandate,
+    requiredAction: 'omninode:rpc',
+    expectedAudience: 'arkhe:omninode:p2p:v1',
+    revocationEvidence: { ...validBsl, bitstringBits: '00100000' },
+    minStatusSequence: 5,
+    nowUnix,
+  });
+  assert.equal(revokedBsl.admitted, false);
+  assert.ok(revokedBsl.errorCodes.includes('CREDENTIAL_REVOKED'));
+
+  // Escala de TTL na cadeia de delegacao -> REJECTED_FAIL_CLOSED
+  const ttlEscalated = p2p.evaluateP0PeerAdmission({
+    transportConnected: true,
+    peerDid: validDid,
+    challengeNonce: 'arkhe-challenge-nonce-valid-01',
+    handshakeIssuedAtUnix: nowUnix,
+    handshakeSignatureHex: validSigHex,
+    mandate: { ...baseMandate, expiresAtUnix: nowUnix + 7200 },
+    delegationChain: [{ ...baseMandate, mandateId: 'mnd-parent', expiresAtUnix: nowUnix + 3600 }],
+    requiredAction: 'omninode:rpc',
+    expectedAudience: 'arkhe:omninode:p2p:v1',
+    revocationEvidence: validBsl,
+    minStatusSequence: 5,
+    nowUnix,
+  });
+  assert.equal(ttlEscalated.admitted, false);
+  assert.ok(ttlEscalated.errorCodes.includes('MANDATE_DELEGATION_TTL_ESCALATION'));
+
+  // Caso valido completo -> ADMITTED
+  const admitted = p2p.evaluateP0PeerAdmission({
+    transportConnected: true,
+    peerDid: validDid,
+    challengeNonce: 'arkhe-challenge-nonce-valid-01',
+    handshakeIssuedAtUnix: nowUnix,
+    handshakeSignatureHex: validSigHex,
+    mandate: baseMandate,
+    requiredAction: 'omninode:rpc',
+    expectedAudience: 'arkhe:omninode:p2p:v1',
+    revocationEvidence: validBsl,
+    minStatusSequence: 5,
+    nowUnix,
+  });
+  assert.equal(admitted.admitted, true);
+  assert.equal(admitted.verdict, 'ADMITTED');
+
+  // 3. P2 Transporte & NAT (SYMMETRIC_NAT_HOLE_PUNCH_LIMIT) + arkhe-sdp1:... Ed25519 real sem downgrade silencioso
+  const natEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['wss://relay.arkhe.internal/p2p', 'wss://evil.cloudflare.com/relay'],
+    natType: 'symmetric',
+  });
+  assert.equal(natEval.allowed, false);
+  assert.equal(natEval.dcutrHolePunchCapable, false);
+  assert.equal(natEval.natWarningCode, p2p.SYMMETRIC_NAT_HOLE_PUNCH_LIMIT);
+  assert.equal(natEval.rejectedRelays.length, 1);
+
+  const keyPair = await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const pubKeyRaw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey));
+  const pubKeyHex = Buffer.from(pubKeyRaw).toString('hex');
+  const unsignedSdp = {
+    version: 1,
+    did: validDid,
+    publicKeyHex: pubKeyHex,
+    sdpType: 'offer',
+    sdp: 'v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n',
+    nonce: 'oob-nonce-9876543210',
+    expiresAtUnix: nowUnix + 120,
+  };
+  const msgBytes = p2p.canonicalOobSdpSigningBytes(unsignedSdp);
+  const sigBuf = await globalThis.crypto.subtle.sign('Ed25519', keyPair.privateKey, msgBytes);
+  const realSigHex = Buffer.from(new Uint8Array(sigBuf)).toString('hex');
+  const validOobToken = p2p.encodeSignedOobSdpToken({ ...unsignedSdp, signatureHex: realSigHex });
+
+  const oobOk = await p2p.verifyWebRtcOobSdpToken({ rawToken: validOobToken, nowUnix });
+  assert.equal(oobOk.accepted, true);
+  assert.equal(oobOk.verdict, 'ACCEPTED_WEBRTC_DIRECT');
+  assert.equal(oobOk.activeTransport, 'webrtc-direct-oob');
+  assert.equal(oobOk.downgradeOccurred, false);
+
+  // Adulteracao de assinatura em arkhe-sdp1:... -> rejeicao fail-closed com zero downgrade silencioso
+  const tamperedSig = `${realSigHex.slice(0, 126)}${realSigHex.endsWith('00') ? 'ff' : '00'}`;
+  const tamperedToken = p2p.encodeSignedOobSdpToken({ ...unsignedSdp, signatureHex: tamperedSig });
+  const oobRejected = await p2p.verifyWebRtcOobSdpToken({ rawToken: tamperedToken, nowUnix });
+  assert.equal(oobRejected.accepted, false);
+  assert.equal(oobRejected.verdict, 'REJECTED_FAIL_CLOSED');
+  assert.equal(oobRejected.errorCode, 'OOB_SDP_SIGNATURE_INVALID');
+  assert.equal(oobRejected.downgradeOccurred, false);
+  assert.equal(oobRejected.activeTransport, null);
+
+  // 4. P4 AEAD & P5 DePIN ARKHE-JOB-PROTOCOL-v0.1 via ActionGate
+  const p4PlaintextRejected = p2p.evaluateP4EncryptedStorage({
+    algorithm: p2p.AEAD_ALGORITHM_XCHACHA20_POLY1305,
+    aadDomain: p2p.ENVELOPE_AAD_DOMAIN_V1,
+    nonceBytesLength: 24,
+    poly1305TagBytesLength: 16,
+    ciphertextCidV1: `${p2p.CID_V1_BLAKE3_PREFIX}${validBlake3Hex}`,
+    plaintextBlake3Hex: validBlake3Hex,
+    rawPlaintextUploadAttempted: true,
+    ipfsPinned: true,
+    filecoinDealVerdict: 'VERIFIED',
+  });
+  assert.equal(p4PlaintextRejected.valid, false);
+  assert.equal(p4PlaintextRejected.verdict, 'REJECTED_FAIL_CLOSED');
+
+  const p5Blocked = p2p.evaluateDepinJobDispatch({
+    jobId: 'job-depin-01',
+    providerDid: validDid,
+    providerQuarantined: false,
+    addressChecked: false,
+    addressEvidenceDigest: null,
+    callTokenId: 'tok-01',
+    callTokenNonce: 'nonce-01',
+    callTokenExpiresAtUnix: nowUnix + 300,
+    callTokenRevokedInWal: false,
+    callTokenAlreadyConsumed: false,
+    nowUnix,
+    actionGate: {
+      gatesPassed: ['G1', 'G2'],
+      safetyVetoActive: false,
+      piiDetected: false,
+      freezeGateStatus: 'NOT_AUTHORIZED',
+      wardenHalted: false,
+      consentScopeLgpd: 'depin:compute:v1',
+    },
+  });
+  assert.equal(p5Blocked.allowed, false);
+  assert.equal(p5Blocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  const p5BadReceipt = p2p.evaluateDepinReceiptIndependent({
+    jobId: 'job-depin-01',
+    expectedTokenId: 'tok-01',
+    expectedProviderDid: validDid,
+    expectedScopeDigest: validSha256,
+    receiptId: 'rcpt-01',
+    receiptJobId: 'job-depin-01',
+    receiptTokenId: 'tok-01',
+    receiptProviderDid: validDid,
+    receiptScopeDigest: validSha256,
+    resultDigest: `sha256:${'0'.repeat(64)}`,
+    providerSignatureHex: validSigHex,
+  });
+  assert.equal(p5BadReceipt.verified, false);
+  assert.equal(p5BadReceipt.nextState, 'QUARANTINE');
+  assert.equal(p5BadReceipt.quarantineProvider, true);
+
+  // 5. P6 Observabilidade Honesta (I-11: 0 peers mockados) e P7-P8 ACK != STOPPED (I-15)
+  const initialOffline = p2p.createInitialHonestP2pSnapshot({ isOnline: false });
+  assert.equal(initialOffline.connectedPeerCount, 0);
+  assert.equal(initialOffline.verifiedPeers.length, 0);
+  assert.equal(initialOffline.telemetrySource, 'offline-fail-closed');
+
+  const reqHalt = p2p.evaluateWorkerHaltTransition({
+    current: { status: 'NONE' },
+    event: {
+      kind: 'REQUEST_HALT',
+      nowUnix,
+      reason: 'Anomalia de execucao DePIN detectada no worker',
+    },
+  });
+  assert.equal(reqHalt.state.status, 'HALT_REQUESTED');
+  assert.equal(reqHalt.isStopped, false);
+
+  const ackHalt = p2p.evaluateWorkerHaltTransition({
+    current: reqHalt.state,
+    event: { kind: 'RECEIVE_HALT_ACK', nowUnix: nowUnix + 2, workerDid: validDid },
+  });
+  assert.equal(ackHalt.state.status, 'HALT_ACK');
+  assert.equal(ackHalt.isStopped, false, 'ACK != STOPPED: HALT_ACK nunca pode marcar worker como parado');
+  assert.equal(p2p.isWorkerHaltStopped(ackHalt.state), false);
+
+  // Sem revogacao em WAL -> permanece nao-STOPPED
+  const stopWithoutWal = p2p.evaluateWorkerHaltTransition({
+    current: ackHalt.state,
+    event: {
+      kind: 'CONFIRM_STOPPED',
+      nowUnix: nowUnix + 5,
+      revocationPersistedInWal: false,
+      revocationPersistedAtUnix: null,
+      confirmation: {
+        kind: 'signed_worker_termination',
+        jobId: 'job-depin-01',
+        tokenId: 'tok-01',
+        workerDid: validDid,
+        terminatedAtUnix: nowUnix + 4,
+        signatureHex: validSigHex,
+      },
+    },
+  });
+  assert.equal(stopWithoutWal.isStopped, false);
+
+  // Com revogacao em WAL + prova assinada -> STOPPED verificado
+  const stopVerified = p2p.evaluateWorkerHaltTransition({
+    current: ackHalt.state,
+    event: {
+      kind: 'CONFIRM_STOPPED',
+      nowUnix: nowUnix + 6,
+      revocationPersistedInWal: true,
+      revocationPersistedAtUnix: nowUnix + 5,
+      confirmation: {
+        kind: 'signed_worker_termination',
+        jobId: 'job-depin-01',
+        tokenId: 'tok-01',
+        workerDid: validDid,
+        terminatedAtUnix: nowUnix + 5,
+        signatureHex: validSigHex,
+      },
+    },
+  });
+  assert.equal(stopVerified.state.status, 'STOPPED');
+  assert.equal(stopVerified.isStopped, true);
+
+  // 6. Integridade estrutural do componente e integracao limpa em UsfAgiStudio
+  const panelSrc = readFileSync(join(root, 'components/agi-p2p-fabric-panel.tsx'), 'utf8');
+  const studioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.equal(panelSrc.includes('dangerouslySetInnerHTML'), false);
+  assert.equal(panelSrc.includes('\u2014'), false, 'agi-p2p-fabric-panel.tsx nao pode conter em-dash');
+  assert.equal(panelSrc.includes('URL.revokeObjectURL'), false);
+  assert.ok(panelSrc.includes('canExposeTorOrWireGuard'));
+  assert.ok(panelSrc.includes('SYMMETRIC_NAT_HOLE_PUNCH_LIMIT'));
+  assert.ok(panelSrc.includes('ACK != STOPPED'));
+  assert.ok(studioSrc.includes('<AgiP2pFabricPanel'));
+  assert.ok(studioSrc.includes('handleP2pContainmentRequest'));
 });
 
