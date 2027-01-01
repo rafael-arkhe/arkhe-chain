@@ -3087,6 +3087,51 @@ def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> 
     )
 
 
+_STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z")
+_STRICT_CHUNK_SIZE_HEX_RE = re.compile(rb"\A[0-9a-fA-F]+\Z")
+_MAX_CHUNK_LINE_BYTES: int = 8192
+_MAX_TRAILER_LINES: int = 64
+
+
+def _invalid_framing_response(message: str) -> ApiResponse:
+    return ApiResponse(
+        status_code=400,
+        body={
+            "error": {
+                "code": "INVALID_PAYLOAD",
+                "message": message,
+                "details": {},
+            }
+        },
+    )
+
+
+def _extract_header_values(headers: Any, header_name: str) -> list[str]:
+    if headers is None:
+        return []
+    if hasattr(headers, "get_all"):
+        raw_values = headers.get_all(header_name)
+        return [str(val) for val in raw_values] if raw_values else []
+    if hasattr(headers, "getlist"):
+        return [str(val) for val in headers.getlist(header_name)]
+    target = header_name.lower()
+    if isinstance(headers, Mapping):
+        return [
+            str(val)
+            for key, val in headers.items()
+            if isinstance(key, str) and key.lower() == target
+        ]
+    if isinstance(headers, Sequence) and not isinstance(headers, (str, bytes, bytearray)):
+        extracted: list[str] = []
+        for item in headers:
+            if isinstance(item, Sequence) and len(item) == 2:
+                key, val = item[0], item[1]
+                if isinstance(key, str) and key.lower() == target:
+                    extracted.append(str(val))
+        return extracted
+    return []
+
+
 def _validate_content_length_header(
     content_length_raw: str | None,
     *,
@@ -3094,36 +3139,167 @@ def _validate_content_length_header(
 ) -> tuple[int | None, ApiResponse | None]:
     if content_length_raw is None:
         return None, None
-    try:
-        content_length = int(content_length_raw)
-    except (TypeError, ValueError):
-        return None, ApiResponse(
-            status_code=400,
-            body={
-                "error": {
-                    "code": "INVALID_PAYLOAD",
-                    "message": "Cabeçalho Content-Length inválido.",
-                    "details": {},
-                }
-            },
-        )
-    if content_length < 0:
-        return None, ApiResponse(
-            status_code=400,
-            body={
-                "error": {
-                    "code": "INVALID_PAYLOAD",
-                    "message": "Cabeçalho Content-Length inválido.",
-                    "details": {},
-                }
-            },
-        )
+    if not isinstance(content_length_raw, str):
+        return None, _invalid_framing_response("Cabeçalho Content-Length inválido.")
+    normalized = content_length_raw.strip(" \t")
+    if not _STRICT_CONTENT_LENGTH_RE.fullmatch(normalized):
+        return None, _invalid_framing_response("Cabeçalho Content-Length inválido.")
+    content_length = int(normalized)
     if content_length > max_body_bytes:
         return None, _payload_too_large_response(
             received_bytes=content_length,
             max_body_bytes=max_body_bytes,
         )
     return content_length, None
+
+
+def _validate_http_framing_headers(
+    headers: Any,
+    *,
+    max_body_bytes: int,
+) -> tuple[int | None, bool, ApiResponse | None]:
+    """Valida enquadramento HTTP/1.1 (RFC 9112) para Content-Length e Transfer-Encoding.
+
+    Retorna ``(content_length, is_chunked, error_response)``.
+    """
+    cl_values = _extract_header_values(headers, "Content-Length")
+    te_values = _extract_header_values(headers, "Transfer-Encoding")
+
+    if cl_values and te_values:
+        return (
+            None,
+            False,
+            _invalid_framing_response(
+                "Cabeçalhos Content-Length e Transfer-Encoding não podem coexistir (RFC 9112)."
+            ),
+        )
+
+    if len(cl_values) > 1:
+        return (
+            None,
+            False,
+            _invalid_framing_response(
+                "Múltiplos cabeçalhos Content-Length não são permitidos (RFC 9112)."
+            ),
+        )
+
+    if te_values:
+        tokens: list[str] = []
+        for raw_te in te_values:
+            parts = raw_te.split(",")
+            for part in parts:
+                token = part.strip(" \t").lower()
+                if not token:
+                    return (
+                        None,
+                        False,
+                        _invalid_framing_response("Cabeçalho Transfer-Encoding inválido."),
+                    )
+                tokens.append(token)
+        if tokens != ["chunked"]:
+            return (
+                None,
+                False,
+                _invalid_framing_response(
+                    "Cabeçalho Transfer-Encoding suportado apenas como 'chunked' único (RFC 9112)."
+                ),
+            )
+        return None, True, None
+
+    if len(cl_values) == 1:
+        content_length, cl_error = _validate_content_length_header(
+            cl_values[0],
+            max_body_bytes=max_body_bytes,
+        )
+        return content_length, False, cl_error
+
+    return None, False, None
+
+
+def _read_chunked_body(
+    rfile: Any,
+    max_body_bytes: int,
+) -> tuple[bytes | None, ApiResponse | None]:
+    """Lê corpo HTTP com Transfer-Encoding: chunked sob limite estrito max_body_bytes."""
+    validated_limit = _validate_max_body_bytes(max_body_bytes)
+    chunks: list[bytes] = []
+    total_bytes = 0
+
+    while True:
+        size_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+        if not size_line:
+            return None, _invalid_framing_response(
+                "Corpo chunked truncado antes do terminador (RFC 9112)."
+            )
+        if len(size_line) > _MAX_CHUNK_LINE_BYTES or not size_line.endswith(b"\r\n"):
+            return None, _invalid_framing_response(
+                "Linha de tamanho chunked inválida ou sem CRLF (RFC 9112)."
+            )
+
+        raw_line = size_line[:-2]
+        if b"\r" in raw_line or b"\n" in raw_line:
+            return None, _invalid_framing_response(
+                "Linha de tamanho chunked malformada (RFC 9112)."
+            )
+
+        if b";" in raw_line:
+            size_part, _, _ = raw_line.partition(b";")
+            size_part = size_part.rstrip(b" \t")
+        else:
+            size_part = raw_line
+
+        if not _STRICT_CHUNK_SIZE_HEX_RE.fullmatch(size_part):
+            return None, _invalid_framing_response(
+                "Tamanho de chunk hexadecimal inválido (RFC 9112)."
+            )
+
+        chunk_size = int(size_part.decode("ascii"), 16)
+        if chunk_size == 0:
+            for _ in range(_MAX_TRAILER_LINES + 1):
+                trailer_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                if not trailer_line:
+                    return None, _invalid_framing_response(
+                        "Corpo chunked truncado na seção de trailers (RFC 9112)."
+                    )
+                if len(trailer_line) > _MAX_CHUNK_LINE_BYTES or not trailer_line.endswith(b"\r\n"):
+                    return None, _invalid_framing_response(
+                        "Trailer chunked inválido ou sem CRLF (RFC 9112)."
+                    )
+                if trailer_line == b"\r\n":
+                    return b"".join(chunks), None
+                raw_trailer = trailer_line[:-2]
+                if b"\r" in raw_trailer or b"\n" in raw_trailer or b":" not in raw_trailer:
+                    return None, _invalid_framing_response(
+                        "Cabeçalho de trailer chunked malformado (RFC 9112)."
+                    )
+                field_name, _, _ = raw_trailer.partition(b":")
+                if not field_name or b" " in field_name or b"\t" in field_name:
+                    return None, _invalid_framing_response(
+                        "Cabeçalho de trailer chunked malformado (RFC 9112)."
+                    )
+            return None, _invalid_framing_response(
+                "Número máximo de linhas de trailer chunked excedido (RFC 9112)."
+            )
+
+        next_total = total_bytes + chunk_size
+        if next_total > validated_limit:
+            return None, _payload_too_large_response(
+                received_bytes=next_total,
+                max_body_bytes=validated_limit,
+            )
+
+        chunk_data = rfile.read(chunk_size)
+        if len(chunk_data) != chunk_size:
+            return None, _invalid_framing_response(
+                "Corpo chunked truncado durante leitura de dados (RFC 9112)."
+            )
+        trailing_crlf = rfile.read(2)
+        if trailing_crlf != b"\r\n":
+            return None, _invalid_framing_response(
+                "Terminador CRLF ausente após dados do chunk (RFC 9112)."
+            )
+        chunks.append(chunk_data)
+        total_bytes = next_total
 
 
 def _make_request_handler(
@@ -3159,15 +3335,32 @@ def _make_request_handler(
         def _dispatch(self, method: str) -> None:
             parsed = urlsplit(self.path)
             body_obj: Mapping[str, Any] | None = None
-            content_length, content_length_error = _validate_content_length_header(
-                self.headers.get("Content-Length"),
+            content_length, is_chunked, framing_error = _validate_http_framing_headers(
+                self.headers,
                 max_body_bytes=validated_max_body_bytes,
             )
-            if content_length_error is not None:
-                self._send_api_response(content_length_error)
+            if framing_error is not None:
+                self._send_api_response(framing_error)
                 return
-            if content_length is not None and content_length > 0:
+            raw_body: bytes | None = None
+            if is_chunked:
+                raw_body, chunked_error = _read_chunked_body(
+                    self.rfile,
+                    validated_max_body_bytes,
+                )
+                if chunked_error is not None:
+                    self._send_api_response(chunked_error)
+                    return
+            elif content_length is not None and content_length > 0:
                 raw_body = self.rfile.read(content_length)
+                if len(raw_body) != content_length:
+                    self._send_api_response(
+                        _invalid_framing_response(
+                            "Corpo da requisição truncado em relação ao cabeçalho Content-Length."
+                        )
+                    )
+                    return
+            if raw_body:
                 try:
                     decoded = loads_strict_json_object(
                         raw_body.decode("utf-8"), context="Corpo JSON"
@@ -3289,22 +3482,12 @@ def build_fastapi_app(
 
     async def _dispatch_post(subpath: str, request: Any) -> Any:
         headers = getattr(request, "headers", None)
-        content_length_raw: str | None = None
-        if isinstance(headers, Mapping):
-            content_length_raw = next(
-                (
-                    val
-                    for key, val in headers.items()
-                    if isinstance(key, str) and key.lower() == "content-length"
-                ),
-                None,
-            )
-        _, content_length_error = _validate_content_length_header(
-            content_length_raw,
+        content_length, _, framing_error = _validate_http_framing_headers(
+            headers,
             max_body_bytes=validated_max_body_bytes,
         )
-        if content_length_error is not None:
-            return _to_json_response(content_length_error)
+        if framing_error is not None:
+            return _to_json_response(framing_error)
 
         if hasattr(request, "stream"):
             chunks: list[bytes] = []
@@ -3331,6 +3514,13 @@ def build_fastapi_app(
                         max_body_bytes=validated_max_body_bytes,
                     )
                 )
+
+        if content_length is not None and len(raw) != content_length:
+            return _to_json_response(
+                _invalid_framing_response(
+                    "Corpo da requisição truncado em relação ao cabeçalho Content-Length."
+                )
+            )
 
         body_obj: Mapping[str, Any] | None = {}
         if raw:
@@ -3523,6 +3713,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=8000,
         help="Porta TCP de escuta (use 0 para porta efêmera; padrão: 8000).",
+    )
+    p_serve.add_argument(
+        "--max-body-bytes",
+        type=int,
+        default=DEFAULT_MAX_BODY_BYTES,
+        help=(
+            "Limite máximo em bytes para o corpo de requisições HTTP "
+            f"(padrão: {DEFAULT_MAX_BODY_BYTES})."
+        ),
     )
 
     return parser
@@ -3717,7 +3916,23 @@ def main(
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "serve":
-        server = RealityCompilerHTTPServer((args.host, args.port), service=svc, quiet=False)
+        try:
+            validated_max_body_bytes = _validate_max_body_bytes(args.max_body_bytes)
+        except ValueError as exc:
+            err.write(
+                json.dumps(
+                    {"error": {"code": "INVALID_PAYLOAD", "message": str(exc)}},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            return EXIT_EPISTEMIC_OR_GATE_REJECTED
+        server = RealityCompilerHTTPServer(
+            (args.host, args.port),
+            service=svc,
+            quiet=False,
+            max_body_bytes=validated_max_body_bytes,
+        )
         out.write(
             json.dumps(
                 {
@@ -3725,6 +3940,7 @@ def main(
                     "base_url": server.base_url,
                     "api_prefix": API_PREFIX,
                     "contract_version": CONTRACT_VERSION,
+                    "max_body_bytes": server.max_body_bytes,
                 },
                 ensure_ascii=False,
             )
