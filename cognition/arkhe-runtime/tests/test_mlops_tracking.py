@@ -4528,7 +4528,9 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert verdict_ok.passed is True
     assert verdict_ok.status is DriftVerdictStatus.PASS
-    assert tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+    assert (
+        tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+    )
 
     # 2. FLOPs-only (sem wall_clock_seconds) -> bloqueado fail-closed pelo DriftEnvelope
     flops_only_cand = replace(
@@ -4782,3 +4784,144 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
         ]
     )
     assert rc_ok == record_mlops_eval.EXIT_OK
+
+    # 6. Acoplamento ponta a ponta no CLI para violações da literatura (7718, 7733/7734, 7729, 7444 §5.2)
+    from reality_compiler.metric_comparability_contract import (
+        REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING,
+        REASON_7718_GRANULARITY_PARITY_MISSING,
+        REASON_7729_GATING_REMOVAL_INFLATION,
+        REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER,
+    )
+
+    def _base_inflation_dict() -> dict[str, Any]:
+        return {
+            "granularity_holdout": {
+                "evaluation_id": "cli-7718",
+                "baseline_granularity": "whole_frames",
+                "candidate_granularity": "whole_frames",
+                "spatial_parity_verified": True,
+                "same_location_temporal_holdout": True,
+                "baseline_score": 0.80,
+                "candidate_score": 0.85,
+            },
+            "domain_barrier_split": {
+                "evaluation_id": "cli-7733",
+                "generalization_claim": "composite_domain_transfer",
+                "domain_barriers": ["sensor_shift", "weather_shift"],
+                "composite_domain_barrier": True,
+                "purged_block_split": True,
+                "identifier_leakage_checked": True,
+                "purge_gap_samples": 32,
+            },
+            "alarm_reliability": {
+                "evaluation_id": "cli-7729",
+                "f1_score": 0.91,
+                "false_alarms_per_hour": 0.25,
+                "gating_enabled": True,
+                "baseline_false_alarms_per_hour": 0.40,
+                "max_false_alarms_per_hour": 0.50,
+            },
+            "sync_subset_ground_truth": {
+                "evaluation_id": "cli-7444",
+                "baseline_evaluated_subset_hash": "sha256:subset-cli",
+                "candidate_evaluated_subset_hash": "sha256:subset-cli",
+                "baseline_sync_drop_rate": 0.01,
+                "candidate_sync_drop_rate": 0.01,
+                "ground_truth_reference_type": "INDEPENDENT_GROUND_TRUTH",
+                "claims_independent_ground_truth": True,
+                "direct_ranking_claimed": True,
+            },
+        }
+
+    literature_cases: list[tuple[str, dict[str, Any], str]] = []
+
+    inf_7718 = _base_inflation_dict()
+    inf_7718["granularity_holdout"]["candidate_granularity"] = "tiles"
+    inf_7718["granularity_holdout"]["spatial_parity_verified"] = False
+    literature_cases.append(("7718", inf_7718, REASON_7718_GRANULARITY_PARITY_MISSING))
+
+    inf_7733 = _base_inflation_dict()
+    inf_7733["domain_barrier_split"]["generalization_claim"] = "zero_shot"
+    literature_cases.append(("7733", inf_7733, REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER))
+
+    inf_7729 = _base_inflation_dict()
+    inf_7729["alarm_reliability"]["gating_enabled"] = False
+    inf_7729["alarm_reliability"]["false_alarms_per_hour"] = 1.8
+    literature_cases.append(("7729", inf_7729, REASON_7729_GATING_REMOVAL_INFLATION))
+
+    inf_7444 = _base_inflation_dict()
+    inf_7444["sync_subset_ground_truth"]["ground_truth_reference_type"] = (
+        "SHARED_MAP_ODOMETRY_AGREEMENT"
+    )
+    inf_7444["sync_subset_ground_truth"]["claims_independent_ground_truth"] = True
+    literature_cases.append(("7444", inf_7444, REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING))
+
+    for tag, inflation_payload, expected_reason in literature_cases:
+        case_file = tmp_path / f"comp_{tag}.json"
+        verdict_out = tmp_path / f"verdict_{tag}.json"
+        case_file.write_text(
+            json.dumps(
+                {
+                    "baseline": _run_dict("cli-base", wall_clock=100.0),
+                    "candidate": _run_dict(f"cli-{tag}", wall_clock=90.0),
+                    "evaluation_inflation": inflation_payload,
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_case = record_mlops_eval.main(
+            [
+                "--receipt",
+                str(receipt_file),
+                "--envelope",
+                str(env_cli_file),
+                "--ledger",
+                str(tmp_path / f"cli_ledger_{tag}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--metric",
+                "latency_p99_ms=45.0",
+                "--metric",
+                "embedding_drift_psi=0.04",
+                "--comparability-audit-json",
+                str(case_file),
+                "--verdict-out",
+                str(verdict_out),
+            ]
+        )
+        assert rc_case == record_mlops_eval.EXIT_DRIFT_REJECTED
+        verdict_data = json.loads(verdict_out.read_text(encoding="utf-8"))
+        assert verdict_data["status"] == DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION.value
+        assert expected_reason in verdict_data["reasons"]
+
+    # Payload unificado válido com os 4 controles da literatura -> EXIT_OK
+    comp_unified_ok = tmp_path / "comp_unified_ok.json"
+    comp_unified_ok.write_text(
+        json.dumps(
+            {
+                "baseline": _run_dict("cli-base", wall_clock=100.0),
+                "candidate": _run_dict("cli-unified-ok", wall_clock=90.0),
+                "evaluation_inflation": _base_inflation_dict(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_unified_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_unified_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_unified_ok),
+        ]
+    )
+    assert rc_unified_ok == record_mlops_eval.EXIT_OK

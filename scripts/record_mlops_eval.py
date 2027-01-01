@@ -395,8 +395,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Caminho opcional de JSON de auditoria de comparabilidade de métricas "
-            "(6 controles do Eixo 4: wall-clock vs FLOPs, sync-drop, hardware/precisão, "
-            "protocolo, multi-seed e estratificação demográfica/minoritária)."
+            "(contrato SSOT unificado do Eixo 4: 7718 granularidade/holdout, 7733/7734 domínio "
+            "composto/splits purgados, 7729 confiabilidade de alarme, 7444 sync-drop/verdade "
+            "terrestre, app16042024 wall-clock vs FLOPs/hardware e s25123762 estratificação)."
         ),
     )
     parser.add_argument(
@@ -1190,7 +1191,7 @@ def _load_and_audit_presto_stat_receipt(
 def _load_and_audit_comparability_payload(
     comparability_audit_path: Path,
 ) -> tuple[str, MetricComparabilityReceipt]:
-    """Carrega e audita payload de comparabilidade de métricas (6 controles Eixo 4) em modo fail-closed."""
+    """Carrega e audita payload unificado de comparabilidade de métricas (Eixo 4: 7718/7733/7734/7729/7444/app16042024/s25123762)."""
     raw = _read_json_object(comparability_audit_path, label="comparability_audit")
     receipt = audit_metric_comparability_payload(raw)
     return receipt.receipt_digest, receipt

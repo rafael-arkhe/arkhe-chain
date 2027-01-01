@@ -611,6 +611,7 @@ def test_strict_parsers_reject_extra_keys_and_dataclasses_are_frozen() -> None:
 # Testes consumidores Run-vs-Run & Recibo SHA-256 JCS (Eixo 4 — C1..C6)
 # ---------------------------------------------------------------------------
 
+
 def _hex64(ch: str) -> str:
     return ch * 64
 
@@ -928,7 +929,9 @@ def test_c6_blocks_missing_stratification_minority_regression_and_disparity_gap(
     # 2) Estratos divergentes
     assert (
         REASON_C6_UNMATCHED_STRATA
-        in audit_metric_comparability(base, replace(cand, subgroup_strata=cand.subgroup_strata[:2])).reasons
+        in audit_metric_comparability(
+            base, replace(cand, subgroup_strata=cand.subgroup_strata[:2])
+        ).reasons
     )
 
     # 3) Suporte insuficiente em estrato minoritário
@@ -939,7 +942,9 @@ def test_c6_blocks_missing_stratification_minority_regression_and_disparity_gap(
     )
     assert (
         REASON_C6_INSUFFICIENT_SUPPORT
-        in audit_metric_comparability(base, replace(cand, subgroup_strata=low_support_strata)).reasons
+        in audit_metric_comparability(
+            base, replace(cand, subgroup_strata=low_support_strata)
+        ).reasons
     )
 
     # 4) Ganho agregado mascarando regressão em classe minoritária + piso + disparidade
@@ -998,3 +1003,81 @@ def test_zero_production_asserts_and_no_direct_json_loads() -> None:
         if isinstance(node, ast.Attribute) and node.attr == "loads":
             if isinstance(node.value, ast.Name) and node.value.id == "json":
                 pytest.fail(f"json.loads direto proibido em {contract_path}:{node.lineno}")
+
+
+def test_unified_payload_audits_all_six_literature_controls_and_has_no_duplicate_helpers() -> None:
+    """Contrato SSOT unificado valida 7718/7733/7734/7729/7444/app16042024/s25123762 sem helpers duplicados."""
+    import reality_compiler.metric_comparability_contract as mcc
+
+    # Zero helpers duplicados (Bloco A vs Bloco B)
+    for forbidden_dup in (
+        "_require_run_non_empty_str",
+        "_require_run_strict_int",
+        "_require_finite_float",
+        "_require_bool",
+        "_reject_unknown_keys",
+    ):
+        assert not hasattr(mcc, forbidden_dup), f"Helper duplicado ainda presente: {forbidden_dup}"
+
+    base = _baseline_profile()
+    cand = _valid_candidate_profile()
+
+    # Política com require_literature_controls=True bloqueia ausência de controles da literatura
+    missing_lit = audit_metric_comparability(
+        base,
+        cand,
+        policy=ComparabilityPolicy(require_literature_controls=True),
+    )
+    assert missing_lit.passed is False
+    assert mcc.REASON_7718_TEMPORAL_HOLDOUT_MISSING in missing_lit.reasons
+    assert mcc.REASON_7734_UNPURGED_SPLIT in missing_lit.reasons
+    assert mcc.REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR in missing_lit.reasons
+    assert mcc.REASON_7444_SUBSET_HASH_MISMATCH in missing_lit.reasons
+
+    # Todos os 6 controles da literatura válidos via EvaluationInflationSpec -> PASS
+    full_inflation = mcc.EvaluationInflationSpec(
+        granularity_holdout=_valid_granularity_spec(),
+        domain_barrier_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_subset_ground_truth=_valid_sync_gt_spec(),
+        benchmark_runtime=_valid_benchmark_runtime_spec(),
+        subgroup_confusion=_valid_subgroup_confusion_spec(),
+    )
+    ok_receipt = audit_metric_comparability(
+        base,
+        replace(cand, evaluation_inflation=full_inflation),
+        policy=ComparabilityPolicy(require_literature_controls=True),
+    )
+    assert ok_receipt.passed is True
+    assert ok_receipt.reasons == ()
+    assert ok_receipt.verify_fail_closed().receipt_digest == ok_receipt.compute_receipt_digest()
+
+    # Violação em cada controle da literatura (7718/7733/7729/7444/app16042024/s25123762) falha no recibo unificado
+    bad_inflation = mcc.EvaluationInflationSpec(
+        granularity_holdout=replace(
+            _valid_granularity_spec(),
+            candidate_granularity=EvaluationGranularity.TILES,
+            spatial_parity_verified=False,
+        ),
+        domain_barrier_split=replace(
+            _valid_domain_split_spec(),
+            generalization_claim=DomainGeneralizationClaim.ZERO_SHOT,
+        ),
+        alarm_reliability=replace(_valid_alarm_spec(), false_alarms_per_hour=None),
+        sync_subset_ground_truth=replace(
+            _valid_sync_gt_spec(),
+            ground_truth_reference_type=GroundTruthReferenceType.SHARED_MAP_ODOMETRY_AGREEMENT,
+            claims_independent_ground_truth=True,
+        ),
+        benchmark_runtime=replace(_valid_benchmark_runtime_spec(), candidate_epochs=300),
+        subgroup_confusion=replace(_valid_subgroup_confusion_spec(), subgroup_metrics={}),
+    )
+    bad_receipt = audit_metric_comparability(base, cand, evaluation_inflation=bad_inflation)
+    assert bad_receipt.passed is False
+    assert mcc.REASON_7718_GRANULARITY_PARITY_MISSING in bad_receipt.reasons
+    assert mcc.REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER in bad_receipt.reasons
+    assert mcc.REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR in bad_receipt.reasons
+    assert mcc.REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING in bad_receipt.reasons
+    assert mcc.REASON_APP16042024_TABLE_PARITY_MISMATCH in bad_receipt.reasons
+    assert mcc.REASON_S25123762_SUBGROUP_METRICS_MISSING in bad_receipt.reasons
+    assert bad_receipt.verify_fail_closed().receipt_digest == bad_receipt.compute_receipt_digest()
