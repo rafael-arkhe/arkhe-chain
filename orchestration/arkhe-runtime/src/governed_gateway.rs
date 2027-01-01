@@ -1611,8 +1611,9 @@ pub async fn replay_pending_mirrors(
     let mut summary = MirrorReplaySummary::default();
     for item in pending {
         summary.attempted += 1;
-        let envelope: EvidenceEnvelope = serde_json::from_str(&item.envelope_json)
-            .map_err(|e| format!("corrupted queued mirror envelope: {e}"))?;
+        let envelope: EvidenceEnvelope =
+            arkhe_verify_core::from_json_str_strict(&item.envelope_json)
+                .map_err(|e| format!("corrupted queued mirror envelope: {e}"))?;
         match mirror.append_verified(envelope).await {
             Ok(_) => {
                 let now = (state.clock)();
@@ -3325,7 +3326,8 @@ pub fn build_mounted_router_with_options(
             cfg.trust_store_path.display()
         )
     })?;
-    let trust_cfg: GovernedTrustStoreConfig = serde_json::from_str(&trust_raw).map_err(|e| {
+    let trust_cfg: GovernedTrustStoreConfig = arkhe_verify_core::from_json_str_strict(&trust_raw)
+        .map_err(|e| {
         format!(
             "invalid ARKHE_GOVERNED_TRUST_STORE {}: {e}",
             cfg.trust_store_path.display()
@@ -3383,12 +3385,13 @@ pub fn build_mounted_router_with_options(
             cfg.signing_keys_path.display()
         )
     })?;
-    let keys_cfg: GovernedSigningKeysConfig = serde_json::from_str(&keys_raw).map_err(|e| {
-        format!(
-            "invalid ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
-            cfg.signing_keys_path.display()
-        )
-    })?;
+    let keys_cfg: GovernedSigningKeysConfig = arkhe_verify_core::from_json_str_strict(&keys_raw)
+        .map_err(|e| {
+            format!(
+                "invalid ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
+                cfg.signing_keys_path.display()
+            )
+        })?;
     if keys_cfg.receipt_key_id.trim().is_empty() || keys_cfg.checkpoint_key_id.trim().is_empty() {
         return Err("receipt_key_id and checkpoint_key_id must be non-empty".into());
     }
@@ -3922,6 +3925,184 @@ mod tests {
         );
 
         state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite-dispatch")]
+    #[tokio::test]
+    async fn build_mounted_router_rejects_duplicate_json_keys_in_trust_and_signing_configs() {
+        use super::*;
+        use arkhe_warden::{
+            CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+            RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
+        };
+        use arkhe_wormgraph::WormGraph;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct NoopWarden;
+
+        #[async_trait::async_trait]
+        impl WardenClient for NoopWarden {
+            async fn check_grant(
+                &self,
+                request: &CheckGrantRequest,
+            ) -> Result<GrantCheckDecision, WardenError> {
+                Ok(GrantCheckDecision::Allow {
+                    epoch: 1,
+                    checked_at_unix: request.now_unix,
+                })
+            }
+
+            async fn revoke_grant(
+                &self,
+                _grant_id: &str,
+                _principal: &str,
+                _reason: &str,
+            ) -> Result<RevokedGrantRecord, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn reset_with_signed_order(
+                &self,
+                _signed_order: &SignedWardenOrder,
+            ) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn record_outcome(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _outcome: KillHookOutcome,
+                _detail: &str,
+            ) -> Result<OutcomeReportRecord, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn check_zombie_bound(
+                &self,
+                _order_id: &str,
+                _target_address: &str,
+                _age_ms: u64,
+            ) -> Result<(), WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn status(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+
+            async fn health(&self) -> Result<WardenHaltState, WardenError> {
+                Err(WardenError::Protocol("unused".into()))
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-gov-gw-strict-json-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy_pk = hex::encode(
+            SigningKey::from_bytes(&[0x41; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let op_pk = hex::encode(
+            SigningKey::from_bytes(&[0x42; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let receipt_sk = hex::encode([0x43u8; 32]);
+        let checkpoint_sk = hex::encode([0x44u8; 32]);
+
+        let valid_trust_json = format!(
+            r#"{{"policy_trust":[{{"key_id":"policy-k1","public_key_hex":"{policy_pk}"}}],"operator_trust":[{{"key_id":"op-k1","public_key_hex":"{op_pk}"}}],"revocation_epoch":1,"min_revocation_epoch":1,"snapshot_ttl_seconds":300,"snapshot_fetched_at":{}}}"#,
+            now - 5
+        );
+        let dup_trust_json = format!(
+            r#"{{"policy_trust":[{{"key_id":"policy-k1","public_key_hex":"{policy_pk}","public_key_hex":"{policy_pk}"}}],"operator_trust":[{{"key_id":"op-k1","public_key_hex":"{op_pk}"}}],"revocation_epoch":1,"min_revocation_epoch":1,"snapshot_ttl_seconds":300,"snapshot_fetched_at":{}}}"#,
+            now - 5
+        );
+        let valid_keys_json = format!(
+            r#"{{"receipt_key_id":"receipt-k1","receipt_signing_key_hex":"{receipt_sk}","checkpoint_key_id":"checkpoint-k1","checkpoint_signing_key_hex":"{checkpoint_sk}"}}"#
+        );
+        let dup_keys_json = format!(
+            r#"{{"receipt_key_id":"receipt-k1","receipt_key_id":"receipt-k2","receipt_signing_key_hex":"{receipt_sk}","checkpoint_key_id":"checkpoint-k1","checkpoint_signing_key_hex":"{checkpoint_sk}"}}"#
+        );
+
+        let worm = Arc::new(WormGraph::new());
+
+        // 1. Chave duplicada em ARKHE_GOVERNED_TRUST_STORE deve falhar fechado.
+        let dup_trust_path = dir.join("dup_trust.json");
+        let valid_keys_path = dir.join("valid_keys.json");
+        std::fs::write(&dup_trust_path, &dup_trust_json).unwrap();
+        std::fs::write(&valid_keys_path, &valid_keys_json).unwrap();
+        let mount_dup_trust = GovernedMountConfig {
+            activation_db_path: dir.join("act1.sqlite"),
+            dispatch_db_path: dir.join("disp1.sqlite"),
+            trust_store_path: dup_trust_path,
+            signing_keys_path: valid_keys_path.clone(),
+            capabilities_path: None,
+            token: "tok-strict-1".into(),
+            actor: "agent-strict".into(),
+            operator_token: "tok-strict-1".into(),
+            operator_id: "op-strict".into(),
+        };
+        let err_trust = build_mounted_router_with_options(
+            &mount_dup_trust,
+            Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(NoopWarden),
+            crate::policy::TrustStoreLoadOptions::production(now),
+        )
+        .err()
+        .expect("chave JSON duplicada em ARKHE_GOVERNED_TRUST_STORE deve falhar fechado");
+        assert!(
+            err_trust.contains("ARKHE_GOVERNED_TRUST_STORE"),
+            "erro deve citar ARKHE_GOVERNED_TRUST_STORE: {err_trust}"
+        );
+
+        // 2. Chave duplicada em ARKHE_GOVERNED_SIGNING_KEYS deve falhar fechado.
+        let valid_trust_path = dir.join("valid_trust.json");
+        let dup_keys_path = dir.join("dup_keys.json");
+        std::fs::write(&valid_trust_path, &valid_trust_json).unwrap();
+        std::fs::write(&dup_keys_path, &dup_keys_json).unwrap();
+        let mount_dup_keys = GovernedMountConfig {
+            activation_db_path: dir.join("act2.sqlite"),
+            dispatch_db_path: dir.join("disp2.sqlite"),
+            trust_store_path: valid_trust_path,
+            signing_keys_path: dup_keys_path,
+            capabilities_path: None,
+            token: "tok-strict-2".into(),
+            actor: "agent-strict".into(),
+            operator_token: "tok-strict-2".into(),
+            operator_id: "op-strict".into(),
+        };
+        let err_keys = build_mounted_router_with_options(
+            &mount_dup_keys,
+            Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(NoopWarden),
+            crate::policy::TrustStoreLoadOptions::production(now),
+        )
+        .err()
+        .expect("chave JSON duplicada em ARKHE_GOVERNED_SIGNING_KEYS deve falhar fechado");
+        assert!(
+            err_keys.contains("ARKHE_GOVERNED_SIGNING_KEYS"),
+            "erro deve citar ARKHE_GOVERNED_SIGNING_KEYS: {err_keys}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
