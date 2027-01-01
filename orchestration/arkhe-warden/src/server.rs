@@ -837,12 +837,25 @@ impl WardenService for WardenEngine {
 
     async fn report_cog_subversion(
         &self,
-        _peer: WardenPeerCredentials,
-        _attempt: CogSubversionAttempt,
+        peer: WardenPeerCredentials,
+        attempt: CogSubversionAttempt,
     ) -> Result<CogSubversionTransition, WardenError> {
-        Err(WardenError::Protocol(
-            "report_cog_subversion pendente de implementação (fail-closed)".into(),
-        ))
+        let _role = self.peer_policy.authorize(peer)?;
+        attempt.validate()?;
+        let actor = peer.principal_label();
+        let now = unix_now();
+        let transition = {
+            let mut store = self.lock_store()?;
+            let transition =
+                store.quarantine_cog_subversion_and_engage_freeze_gate(&attempt, &actor, now)?;
+            store.register_pending_order(
+                &format!("freeze-gate-epoch-{}", transition.freeze_gate_state.epoch),
+                "warden:freeze_gate",
+                unix_now_ms(),
+            )?;
+            transition
+        };
+        Ok(transition)
     }
 
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError> {
