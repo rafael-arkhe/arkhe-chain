@@ -14,17 +14,16 @@ pub mod agi_protocol;
 pub mod http_egress;
 
 pub use agi_protocol::{
-    build_scoped_dispatch_envelope, compute_aos_intent_k_idem, AgiProtocolDispatchEnvelope,
-    AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier, AosCausalityRecord,
-    AosIdentityBindingRecord, AosIntentRecord, AosRiskTier, AuthTokenReference, CausalFrontierRef,
-    CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard, HybridLogicalClock,
-    IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
+    build_scoped_dispatch_envelope, compute_aos_intent_k_idem, verify_actor_binding,
+    AgiProtocolDispatchEnvelope, AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier,
+    AosCausalityRecord, AosIdentityBindingRecord, AosIntentRecord, AosRiskTier, AuthTokenReference,
+    CausalFrontierRef, CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard,
+    HybridLogicalClock, IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
     IdentityLifecycleState, ImmutableCoreContractRefs, OutboxStatus, ProtocolIdentityClaim,
-    ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation,
-    TransactionalOutboxRecord, VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID,
-    AOS_CAUSALITY_SCHEMA_VERSION, AOS_CORE_AUTH_CONTRACT_ID, AOS_CORE_EFFECT_CONTRACT_ID,
-    AOS_CORE_RECOVERY_CONTRACT_ID, AOS_IDENTITY_BINDING_CONTRACT_ID,
-    AOS_IDENTITY_BINDING_SCHEMA_VERSION, AOS_INTENT_CONTRACT_ID,
+    ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation, TransactionalOutboxRecord,
+    VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID, AOS_CAUSALITY_SCHEMA_VERSION,
+    AOS_CORE_AUTH_CONTRACT_ID, AOS_CORE_EFFECT_CONTRACT_ID, AOS_CORE_RECOVERY_CONTRACT_ID,
+    AOS_IDENTITY_BINDING_CONTRACT_ID, AOS_IDENTITY_BINDING_SCHEMA_VERSION, AOS_INTENT_CONTRACT_ID,
     AOS_INTENT_K_IDEM_DOMAIN_SEPARATOR, AOS_INTENT_SCHEMA_VERSION, USF_FREEZE_GATE_CODE,
 };
 
@@ -984,10 +983,7 @@ impl ProposedWork {
 
     /// Anexa um `AgiProtocolDispatchEnvelope` canônico (`P9 -> P8 -> P7-HLC -> P6`) à submissão `POST /v1/work`.
     #[must_use]
-    pub fn with_agi_protocol_envelope(
-        mut self,
-        envelope: AgiProtocolDispatchEnvelope,
-    ) -> Self {
+    pub fn with_agi_protocol_envelope(mut self, envelope: AgiProtocolDispatchEnvelope) -> Self {
         self.agi_protocol_envelope = Some(envelope);
         self
     }
