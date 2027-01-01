@@ -22,6 +22,9 @@ _PLACEHOLDER_EXACT: frozenset[str] = frozenset(
         "null",
         "nil",
         "unknown",
+        "anonymous",
+        "anon",
+        "redacted",
         "desconhecido",
         "desconhecida",
         "indefinido",
@@ -41,7 +44,7 @@ _PLACEHOLDER_EXACT: frozenset[str] = frozenset(
     }
 )
 _PLACEHOLDER_PREFIX_RE = re.compile(
-    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
+    r"^(?:todo|tbd|tba|placeholder|wip|preencher|a\s+definir)\b",
     re.IGNORECASE,
 )
 
@@ -177,41 +180,47 @@ def _is_placeholder_identifier(value: str) -> bool:
     stripped = re.sub(r"\s+", " ", value.strip()).casefold()
     if not stripped:
         return True
-    if stripped in _PLACEHOLDER_EXACT:
-        return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
+    unwrapped = re.sub(r"^[\[\(<]+|[\]\)>]+$", "", stripped).strip()
+    for candidate in (stripped, unwrapped):
+        if not candidate or candidate in _PLACEHOLDER_EXACT:
+            return True
+        if _PLACEHOLDER_PREFIX_RE.search(candidate):
+            return True
     compact = re.sub(r"\s+", "", stripped)
     if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
-    if re.fullmatch(r"[^0-9a-zA-Z]+", compact):
+    if not any(ch.isalnum() for ch in compact):
         return True
     return False
 
 
-def validate_submission_metadata(claimed: object) -> None:
+def validate_submission_metadata(claimed: object) -> dict:
     if not isinstance(claimed, dict):
-        raise ValueError("submission manifest must be a JSON object")
+        raise ValueError("submission metadata must be a JSON object")
     submission_kind = claimed.get("submission_kind")
-    if submission_kind not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
+    if type(submission_kind) is not str or submission_kind not in (
+        "EXTERNAL_REVIEW",
+        "ORGANIZER_SELF_TEST",
+    ):
         raise ValueError("submission kind required")
     for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
         if type(claimed.get(key)) is not bool:
             raise ValueError("explicit source-access/independence declarations required")
     if submission_kind == "ORGANIZER_SELF_TEST" and (
-        claimed["no_prior_implementation_access"] is True
-        or claimed["organization_independent_of_original_authors"] is True
+        claimed["no_prior_implementation_access"]
+        or claimed["organization_independent_of_original_authors"]
     ):
         raise ValueError(
-            "organizer self-test cannot claim no prior implementation access or "
+            "ORGANIZER_SELF_TEST cannot claim no prior implementation access or "
             "organizational independence"
         )
-    for field in ("reviewer_id", "organization"):
-        value = claimed.get(field)
-        if not isinstance(value, str) or not value.strip() or _is_placeholder_identifier(value):
+    for key in ("reviewer_id", "organization"):
+        value = claimed.get(key)
+        if type(value) is not str or not value.strip() or _is_placeholder_identifier(value):
             raise ValueError(
-                f"reviewer identity and organization declaration required (invalid {field})"
+                f"reviewer identity and organization declaration required (invalid {key})"
             )
+    return claimed
 
 
 def grade(package, returned, submission, implementation):
@@ -227,10 +236,7 @@ def grade(package, returned, submission, implementation):
     for name, expected in manifest["files_sha256"].items():
         if sha_file(public / name) != expected:
             raise ValueError("public package file changed")
-    claimed = parse(read(submission))
-    if not isinstance(claimed, dict):
-        raise ValueError("submission manifest must be a JSON object")
-    validate_submission_metadata(claimed)
+    claimed = validate_submission_metadata(parse(read(submission)))
     source_hash = sha_file(implementation)
     if claimed.get("implementation_sha256") != source_hash:
         raise ValueError("submitted source hash mismatch")

@@ -280,6 +280,142 @@ class ExternalReviewTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.grade()
 
+    def test_validate_submission_metadata_rejects_non_dict_and_cli_fails_closed(self):
+        for payload in ([], "not-an-object", 123, True, None):
+            with self.subTest(target="validate_submission_metadata", payload=payload):
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(payload)
+
+            with self.subTest(target="grade", payload=payload):
+                self.submission.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+        self.submission.write_text("[]", encoding="utf-8")
+        report_path = self.root / "non-dict-report.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-O",
+                str(Path(__file__).parents[1] / "grade_external_citation_review.py"),
+                "--package-dir",
+                str(self.package),
+                "--responses",
+                str(self.responses),
+                "--submission",
+                str(self.submission),
+                "--implementation-file",
+                str(self.implementation),
+                "--output",
+                str(report_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["conformance"], "INVALID_SUBMISSION")
+        self.assertFalse(report["reviewer_code_executed"])
+        self.assertFalse(report["organizational_independence_verified"])
+
+    def test_validate_submission_metadata_rejects_non_str_empty_and_placeholder_identities(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        invalid_values = (
+            None,
+            123,
+            True,
+            ["alice"],
+            {"id": "alice"},
+            "",
+            "   ",
+            "\t\n",
+            "TODO",
+            "TBD",
+            "TBA",
+            "N/A",
+            "NA",
+            "WIP",
+            "WIP: preencher",
+            "placeholder",
+            "unknown",
+            "none",
+            "null",
+            "anonymous",
+            "anon",
+            "redacted",
+            "pending",
+            "pendente",
+            "test",
+            "teste",
+            "---",
+            "???",
+            "...",
+            "aaaa",
+            "[TODO]",
+            "<TBD>",
+        )
+        for field in ("reviewer_id", "organization"):
+            for bad in invalid_values:
+                candidate = dict(base)
+                candidate[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        validate_submission_metadata(candidate)
+
+        for reviewer_id, organization in (
+            ("fixture", "organizer"),
+            ("ana", "bob"),
+            ("ext-01", "Universidade de São Paulo"),
+            ("João Silva", "Instituto Arkhe"),
+        ):
+            candidate = dict(base)
+            candidate["reviewer_id"] = reviewer_id
+            candidate["organization"] = organization
+            with self.subTest(valid=(reviewer_id, organization)):
+                self.assertEqual(validate_submission_metadata(candidate), candidate)
+
+    def test_validate_submission_metadata_rejects_organizer_selftest_claiming_independence(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        base["submission_kind"] = "ORGANIZER_SELF_TEST"
+        contradictory_pairs = (
+            (True, False),
+            (False, True),
+            (True, True),
+        )
+        for no_prior, org_indep in contradictory_pairs:
+            candidate = dict(base)
+            candidate["no_prior_implementation_access"] = no_prior
+            candidate["organization_independent_of_original_authors"] = org_indep
+            with self.subTest(no_prior=no_prior, org_indep=org_indep):
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(candidate)
+                self.submission.write_text(json.dumps(candidate), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+        valid_external = dict(base)
+        valid_external["submission_kind"] = "EXTERNAL_REVIEW"
+        valid_external["no_prior_implementation_access"] = True
+        valid_external["organization_independent_of_original_authors"] = True
+        self.assertEqual(validate_submission_metadata(valid_external), valid_external)
+
+    def test_ci_workflow_enforces_external_citation_review_suite(self):
+        workflow_path = (
+            Path(__file__).resolve().parents[2] / ".github" / "workflows" / "python-monorepo-ci.yml"
+        )
+        content = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "python -O -m pytest --noconftest -q scripts/tests/test_external_citation_review.py",
+            content,
+        )
+        for watched_path in (
+            "scripts/grade_external_citation_review.py",
+            "scripts/prepare_external_citation_review.py",
+            "scripts/tests/test_external_citation_review.py",
+        ):
+            self.assertIn(watched_path, content)
+
 
 if __name__ == "__main__":
     unittest.main()
