@@ -555,8 +555,8 @@ async fn build_real_ap2_payment_bundle(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reuse_rejection() {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
-        bind_restricted_socket, send_admin_command, send_dispatch_request, serve_admin_listener,
-        serve_dispatch_listener,
+        bind_admin_listener, bind_dispatch_listener, send_admin_command, send_dispatch_request,
+        serve_admin_listener, serve_dispatch_listener,
     };
 
     static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -664,11 +664,13 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
             executor,
             vec![my_uid],
         )
+        .unwrap()
+        .with_allowed_dispatch_uids(vec![my_uid])
         .unwrap(),
     );
 
-    let admin_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
-    let dispatch_listener = bind_restricted_socket(&dispatch_sock, 0o660).unwrap();
+    let admin_listener = bind_admin_listener(&admin_sock, &state).unwrap();
+    let dispatch_listener = bind_dispatch_listener(&dispatch_sock, &state).unwrap();
     let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
     let dispatch_task = tokio::spawn(serve_dispatch_listener(
         dispatch_listener,
@@ -1577,8 +1579,8 @@ async fn ap2_role_attest_ignores_backdated_client_now_for_expired_sd_jwt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transport_error() {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
-        bind_restricted_socket, send_admin_command, send_dispatch_request, serve_admin_listener,
-        serve_dispatch_listener,
+        bind_admin_listener, bind_dispatch_listener, send_admin_command, send_dispatch_request,
+        serve_admin_listener, serve_dispatch_listener,
     };
 
     let keys = TestKeys::deterministic();
@@ -1662,7 +1664,7 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
     let admin_sock = tmp.join("admin.sock");
     let dispatch_sock = tmp.join("dispatch.sock");
 
-    // Start with an admin allowlist that does NOT include my_uid -> SO_PEERCRED rejects.
+    // Start with an admin allowlist that does NOT include my_uid -> SO_PEERCRED rejects pre-spawn.
     let unauthorized_state = Arc::new(
         BrokerDaemonState::open_halted(
             &db_path,
@@ -1675,16 +1677,20 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
         )
         .unwrap(),
     );
-    let unauth_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
+    let unauth_listener = bind_admin_listener(&admin_sock, &unauthorized_state).unwrap();
     let unauth_task = tokio::spawn(serve_admin_listener(
         unauth_listener,
         Arc::clone(&unauthorized_state),
     ));
-    let unauth_resp = send_admin_command(&admin_sock, &BrokerAdminRequest::Status)
+    let unauth_err = send_admin_command(&admin_sock, &BrokerAdminRequest::Status)
         .await
-        .unwrap();
-    assert!(!unauth_resp.ok);
-    assert!(unauth_resp
+        .expect_err("HardenedUnixListener deve rejeitar UID não autorizado pré-spawn");
+    assert!(!unauth_err.is_empty());
+    let unauth_direct = unauthorized_state
+        .handle_admin_request(my_uid, None, BrokerAdminRequest::Status)
+        .await;
+    assert!(!unauth_direct.ok);
+    assert!(unauth_direct
         .error
         .as_deref()
         .unwrap_or("")
@@ -1710,10 +1716,12 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
             rail.executor(keys.broker_receipt.clone()),
             vec![my_uid],
         )
+        .unwrap()
+        .with_allowed_dispatch_uids(vec![my_uid])
         .unwrap(),
     );
-    let admin_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
-    let dispatch_listener = bind_restricted_socket(&dispatch_sock, 0o660).unwrap();
+    let admin_listener = bind_admin_listener(&admin_sock, &state).unwrap();
+    let dispatch_listener = bind_dispatch_listener(&dispatch_sock, &state).unwrap();
     let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
     let dispatch_task = tokio::spawn(serve_dispatch_listener(
         dispatch_listener,

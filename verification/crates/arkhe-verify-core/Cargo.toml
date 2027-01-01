@@ -31,11 +31,11 @@ spki = { version = "0.7.3", optional = true }
 subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 spdx = { version = "=0.13.8", default-features = false, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
-unicode-normalization = { version = "0.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
@@ -68,6 +68,7 @@ wasm-verifier = [
     "dep:serde_json",
     "dep:sha2",
     "dep:thiserror",
+    "dep:unicode-normalization",
 ]
 c2pa-standard = [
     "dep:const-oid",
@@ -92,6 +93,7 @@ kernel-verifier = [
     "dep:sha2",
     "dep:subtle",
     "dep:thiserror",
+    "dep:unicode-normalization",
 ]
 full = [
     "f02-verifier",

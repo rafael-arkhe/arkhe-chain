@@ -1023,6 +1023,9 @@ fn ledger_read_only_snapshot_rejects_all_mutations_fail_closed() {
         .replay_journal_entry(op_1)
         .expect("leitura de replay_journal_entry no snapshot RO")
         .expect("entrada de op_1 deve existir");
+    assert_eq!(journal_entry.operation_id, op_1);
+    assert_eq!(journal_entry.request_identity, req_1);
+    assert_eq!(journal_entry.intent_digest, intent_1);
     assert_eq!(journal_entry.model_attestation_digest, Some(model_1));
 
     // 4. Todas as tentativas de mutação no snapshot RO devem falhar fechado (DB-T19).
@@ -1109,4 +1112,7 @@ fn ledger_read_only_snapshot_rejects_all_mutations_fail_closed() {
             .expect("op_2 bloqueada não pode constar no replay_journal"),
         "mutação bloqueada em modo RO não pode deixar vestígio no replay_journal"
     );
+    assert!(!ro_snapshot
+        .has_replayed(op_2)
+        .expect("op_2 bloqueada não deve constar no snapshot RO"));
 }

@@ -676,3 +676,85 @@ def test_load_preflight_version_rejects_duplicate_keys_fail_closed(
     monkeypatch.setattr(arkhe_preflight, "__file__", str(fake_script))
 
     assert arkhe_preflight.load_preflight_version() == arkhe_preflight.DEFAULT_PREFLIGHT_VERSION
+
+
+def test_is_hex64_and_schema_reject_trailing_newline_and_noncanonical_hex() -> None:
+    """_is_hex64, Peak, PathStep e check_mmr devem rejeitar newline final e hex não canônico."""
+    valid_hex = "0123456789abcdef" * 4
+    assert arkhe_preflight._is_hex64(valid_hex) is True
+
+    invalid_values: list[object] = [
+        "a" * 64 + "\n",
+        "a" * 64 + "\r\n",
+        "\n" + "a" * 64,
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        "a" * 32 + " " + "a" * 32,
+        "a" * 32 + "\n" + "a" * 32,
+        "A" * 64,
+        "a" * 63 + "F",
+        "a" * 63,
+        "a" * 65,
+        "g" * 64,
+        "",
+        None,
+        123,
+        b"a" * 64,
+    ]
+
+    for bad in invalid_values:
+        assert arkhe_preflight._is_hex64(bad) is False, f"deveria rejeitar {bad!r}"
+
+    assert arkhe_preflight.PYDANTIC_AVAILABLE is True
+    assert arkhe_preflight.Peak(height=0, hash=valid_hex).hash == valid_hex
+    assert arkhe_preflight.PathStep(direction="L", sibling_hash=valid_hex).sibling_hash == valid_hex
+
+    for bad_str in (
+        "a" * 64 + "\n",
+        "a" * 64 + " ",
+        "A" * 64,
+        "a" * 63 + "F",
+    ):
+        with pytest.raises(ValueError):
+            arkhe_preflight.Peak(height=0, hash=bad_str)
+        with pytest.raises(ValueError):
+            arkhe_preflight.PathStep(direction="L", sibling_hash=bad_str)
+
+        result = arkhe_preflight.PreflightResult()
+        ledger = SimpleNamespace(anchor=SimpleNamespace(mmr_root=bad_str))
+        arkhe_preflight.check_mmr(result, ledger)
+        i8a_checks = [c for c in result.checks if c.id == "I8a"]
+        assert len(i8a_checks) == 1
+        assert i8a_checks[0].result == arkhe_preflight.FAIL
+        assert "hex64" in i8a_checks[0].detail
+
+
+def test_compute_anchor_commitment_rejects_whitespace_and_uppercase_hex() -> None:
+    """compute_anchor_commitment deve rejeitar whitespace, newline e hex maiúsculo (fail-closed)."""
+    valid_content = "a" * 64
+    valid_root = "b" * 64
+    expected = arkhe_preflight.hashlib.sha256(
+        arkhe_preflight.COMMITMENT_DOMAIN + bytes.fromhex(valid_content) + bytes.fromhex(valid_root)
+    ).digest()
+    assert arkhe_preflight.compute_anchor_commitment(valid_content, valid_root) == expected
+
+    invalid_hex_inputs: list[object] = [
+        "a" * 64 + "\n",
+        "a" * 64 + "\r\n",
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        "aa " * 31 + "aa",
+        "a" * 32 + "\t" + "a" * 32,
+        "A" * 64,
+        "a" * 63 + "F",
+        "a" * 63,
+        "a" * 65,
+        None,
+        b"a" * 64,
+    ]
+
+    for bad in invalid_hex_inputs:
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            arkhe_preflight.compute_anchor_commitment(bad, valid_root)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            arkhe_preflight.compute_anchor_commitment(valid_content, bad)  # type: ignore[arg-type]

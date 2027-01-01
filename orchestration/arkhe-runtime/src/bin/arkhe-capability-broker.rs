@@ -91,6 +91,9 @@ enum Commands {
         /// Allowed admin peer UID(s) for SO_PEERCRED authentication (defaults to broker EUID).
         #[arg(long)]
         allowed_admin_uid: Vec<u32>,
+        /// Allowlist explícita de UID(s) autorizados via SO_PEERCRED no socket dispatch (obrigatório; falha fechado se vazio).
+        #[arg(long)]
+        allowed_dispatch_uid: Vec<u32>,
         /// Allowed worker module ID(s) for payment evidence authorization.
         #[arg(long, default_value = "ap2-payment-worker")]
         allowed_module: Vec<String>,
@@ -242,12 +245,13 @@ async fn run_serve(
     kms_token_env: Option<String>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
+    allowed_dispatch_uids: Vec<u32>,
     allowed_modules: Vec<String>,
     runtime_url: Option<String>,
     runtime_token: Option<String>,
 ) -> Result<(), String> {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
-        bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
+        bind_admin_listener, bind_dispatch_listener, serve_admin_listener, serve_dispatch_listener,
     };
 
     let canonical_runtime_url = if let Some(cfg) = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
@@ -269,6 +273,11 @@ async fn run_serve(
     let broker_euid = enforce_l1_uid_separation(agent_uid)?;
     if allowed_admin_uids.is_empty() {
         allowed_admin_uids.push(broker_euid);
+    }
+    if allowed_dispatch_uids.is_empty() {
+        return Err(
+            "FAIL_CLOSED: --allowed-dispatch-uid é obrigatório e não pode estar vazio".into(),
+        );
     }
 
     let channels_raw = fs::read_to_string(&channels_config).map_err(|e| {
@@ -320,7 +329,8 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone())?,
             )
         }
         JournalBackend::Postgres => {
@@ -340,14 +350,15 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone())?,
             )
         }
     };
     let initial_ks = state.broker.journal().global_kill_switch_state().await?;
 
-    let admin_listener = bind_restricted_socket(&admin_socket, 0o600)?;
-    let dispatch_listener = bind_restricted_socket(&dispatch_socket, 0o660)?;
+    let admin_listener = bind_admin_listener(&admin_socket, &state)?;
+    let dispatch_listener = bind_dispatch_listener(&dispatch_socket, &state)?;
 
     println!(
         "{}",
@@ -356,6 +367,7 @@ async fn run_serve(
             "brokerEuid": broker_euid,
             "isolatedFromAgentUid": agent_uid,
             "allowedAdminUids": allowed_admin_uids,
+            "allowedDispatchUids": allowed_dispatch_uids,
             "journalBackend": state.backend_description,
             "adminSocket": admin_socket.display().to_string(),
             "dispatchSocket": dispatch_socket.display().to_string(),
@@ -392,10 +404,13 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
-    _signing_key: Option<PathBuf>,
-    _keys_dir: Option<PathBuf>,
+    _kms_url: Option<String>,
+    _kms_key_id: Option<String>,
+    _kms_public_key_hex: Option<String>,
+    _kms_token_env: Option<String>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
+    _allowed_dispatch_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
     _runtime_url: Option<String>,
     _runtime_token: Option<String>,
@@ -467,6 +482,7 @@ async fn main() {
             kms_token_env,
             agent_uid,
             allowed_admin_uid,
+            allowed_dispatch_uid,
             allowed_module,
             runtime_url,
             runtime_token,
@@ -486,6 +502,7 @@ async fn main() {
                 kms_token_env,
                 agent_uid,
                 allowed_admin_uid,
+                allowed_dispatch_uid,
                 allowed_module,
                 runtime_url,
                 runtime_token,

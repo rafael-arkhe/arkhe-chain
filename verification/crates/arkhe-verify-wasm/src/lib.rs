@@ -1999,4 +1999,41 @@ mod absence_tests {
             "esperava unknown field em evaluate_solana_swap_message_v0, obtido: {err}"
         );
     }
+
+    #[test]
+    fn wasm_strict_json_rejects_nfc_collision_depth_over_32_and_trailing_data() {
+        // 1. Colisão Unicode NFC ("é" U+00E9 vs "e\u{0301}" U+0065 U+0301) via consumidor WASM.
+        let nfc_req = "{\"é\":1,\"e\u{0301}\":2}";
+        let err = crate::compile_solana_swap_inner(nfc_req)
+            .expect_err("compile_solana_swap_inner deve rejeitar colisão NFC");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key para colisão NFC em WASM, obtido: {err}"
+        );
+
+        // 2. Profundidade 33 (> DEFAULT_MAX_JSON_DEPTH = 32) via consumidor WASM.
+        let mut deep_json = String::new();
+        for _ in 0..=arkhe_verify_core::DEFAULT_MAX_JSON_DEPTH {
+            deep_json.push_str(r#"{"a":"#);
+        }
+        deep_json.push('1');
+        for _ in 0..=arkhe_verify_core::DEFAULT_MAX_JSON_DEPTH {
+            deep_json.push('}');
+        }
+        let err = crate::compile_solana_swap_inner(&deep_json)
+            .expect_err("compile_solana_swap_inner deve rejeitar profundidade 33");
+        assert!(
+            err.contains("exceeds maximum of 32"),
+            "esperava erro de profundidade máxima 32 em WASM, obtido: {err}"
+        );
+
+        // 3. Trailing data (`{"a":1}{"b":2}`) via consumidor WASM.
+        let trailing_json = r#"{"a":1}{"b":2}"#;
+        let err = crate::verify_gov_lifecycle_inner(trailing_json, "{}", "{}")
+            .expect_err("verify_gov_lifecycle_inner deve rejeitar trailing data");
+        assert!(
+            err.contains("trailing data"),
+            "esperava trailing data em WASM, obtido: {err}"
+        );
+    }
 }

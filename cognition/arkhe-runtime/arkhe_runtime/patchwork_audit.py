@@ -241,7 +241,7 @@ AACA_MIN_EPISTEMIC_STATE_BY_LEVEL: Mapping[int, frozenset[str]] = MappingProxyTy
 )
 SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
 MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
-_TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TEST_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -2176,7 +2176,7 @@ class ExecutableEvidenceRef:
         if (
             not isinstance(self.test_name, str)
             or not self.test_name.strip()
-            or _TEST_NAME_RE.match(self.test_name) is None
+            or _TEST_NAME_RE.fullmatch(self.test_name) is None
             or not self.test_name.startswith(expected_prefix)
         ):
             raise PatchworkAuditError(
@@ -4489,7 +4489,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "schema_version": manifest.schema_version,
                     "status": "ok",
                 }
-                print(json.dumps(emit_summary, sort_keys=True, indent=2, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        emit_summary,
+                        sort_keys=True,
+                        indent=2,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    )
+                )
             else:
                 sys.stdout.write(canonical_bytes.decode("utf-8") + "\n")
             return 0
@@ -4559,7 +4567,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "spec_id": CANONICAL_PATCHWORK_V2_SPEC_ID,
         "status": "ok",
     }
-    print(json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            summary,
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
     return 0
 
 

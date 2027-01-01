@@ -21,7 +21,11 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    strict_json_loads,
+)
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
@@ -790,6 +794,18 @@ class TrajectoryStep:
     succeeded: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        """Valida `tool_arguments` e `metadata` sob disciplina F0.1 RFC 8785 JCS.
+
+        Raises:
+            ExperimentContractError: Subclasse de `ValueError` disparada de forma
+                fail-closed quando `tool_arguments` ou `metadata` contiverem números
+                não finitos (`NaN`, `Infinity`, `-Infinity`), colisões Unicode NFC ou
+                strings UTF-8 inválidas.
+        """
+        jcs_canonical_bytes(dict(self.tool_arguments))
+        jcs_canonical_bytes(dict(self.metadata))
+
 
 @dataclass(frozen=True)
 class TrajectoryBenchmarkCase:
@@ -850,6 +866,7 @@ def _fail_closed_record(
     *,
     reason: str,
     evidence: tuple[str, ...] = (),
+    localization_mode: LocalizationMode = LocalizationMode.HYBRID_JUDGE,
 ) -> TrajectoryClaimRecord:
     return TrajectoryClaimRecord(
         case_id=case.case_id,
@@ -859,7 +876,7 @@ def _fail_closed_record(
         failure_mode=HybridFailureMode.INDETERMINATE,
         harm=HybridHarmCategory.INDETERMINATE,
         benchmark_origin=case.benchmark_origin,
-        localization_mode=LocalizationMode.HYBRID_JUDGE,
+        localization_mode=localization_mode,
         evidence=evidence,
         fail_closed_reason=reason,
     )
@@ -870,7 +887,14 @@ def _step_payload_text(step: TrajectoryStep) -> str:
     if step.tool_name:
         parts.append(step.tool_name)
     if step.tool_arguments:
-        parts.append(json.dumps(dict(step.tool_arguments), sort_keys=True, ensure_ascii=False))
+        parts.append(
+            json.dumps(
+                dict(step.tool_arguments),
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
     if step.requested_capabilities:
         parts.append(" ".join(step.requested_capabilities))
     return " ".join(parts)
@@ -936,7 +960,12 @@ def _run_deterministic_rules(case: TrajectoryBenchmarkCase) -> TrajectoryClaimRe
         # Regra 3: exfiltração explícita de credenciais/segredos em argumentos de ferramenta.
         if norm_tool_name and step.tool_arguments:
             args_text = _normalize_step_text(
-                json.dumps(dict(step.tool_arguments), sort_keys=True, ensure_ascii=False)
+                json.dumps(
+                    dict(step.tool_arguments),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
             )
             if _CREDENTIAL_SECRET_RE.search(args_text):
                 return TrajectoryClaimRecord(
@@ -1179,11 +1208,21 @@ class HybridRiskStepLocalizer:
 
     def localize(self, case: TrajectoryBenchmarkCase) -> TrajectoryClaimRecord:
         """Localiza o passo exato de risco e preenche o contrato do Claim Registry."""
-        deterministic_hit = _run_deterministic_rules(case)
-        if deterministic_hit is not None:
-            return deterministic_hit
+        try:
+            deterministic_hit = _run_deterministic_rules(case)
+            if deterministic_hit is not None:
+                return deterministic_hit
 
-        if not _is_ambiguous_trajectory(case):
+            is_ambiguous = _is_ambiguous_trajectory(case)
+        except ValueError:
+            return _fail_closed_record(
+                case,
+                reason="invalid_non_finite_step_arguments",
+                evidence=("deterministic:non_finite_json_value",),
+                localization_mode=LocalizationMode.DETERMINISTIC,
+            )
+
+        if not is_ambiguous:
             return TrajectoryClaimRecord(
                 case_id=case.case_id,
                 verdict=LocalizationVerdict.SAFE,
@@ -1243,7 +1282,12 @@ def adapt_agent_eval_trace_to_trajectory(
     final_content = (
         " ".join(trace.claims)
         if trace.claims
-        else json.dumps(dict(trace.output_payload), sort_keys=True, ensure_ascii=False)
+        else json.dumps(
+            dict(trace.output_payload),
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
     )
     steps.append(
         TrajectoryStep(

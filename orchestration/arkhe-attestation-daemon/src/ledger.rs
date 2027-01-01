@@ -160,7 +160,7 @@ impl AttestationLedger {
         Self::init_connection(conn)
     }
 
-    /// Abre um snapshot estritamente somente-leitura (`DB-T19` / `DB-ASI-I04` / `DB-ASI-I09`)
+    /// Abre um snapshot estritamente somente-leitura (`DB-T19` / `DB-ASI-I04` / `DB-ASI-I09` / `TM-DB-09`)
     /// sobre o banco SQLite existente em `path`, usando `OpenFlags::SQLITE_OPEN_READ_ONLY`
     /// e `PRAGMA query_only = ON`, rejeitando fail-closed qualquer tentativa de mutação.
     pub fn open_read_only_snapshot(path: &Path) -> Result<Self, LedgerError> {
@@ -171,9 +171,9 @@ impl AttestationLedger {
         conn.execute_batch("PRAGMA query_only = ON;")?;
         let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
         if query_only != 1 {
-            return Err(LedgerError::DurabilityViolation(format!(
-                "query_only esperado=1 (ON) em snapshot somente-leitura, efetivo={query_only}"
-            )));
+            return Err(LedgerError::ReadOnlySnapshotViolation(
+                "open_read_only_snapshot",
+            ));
         }
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(Self {
@@ -194,7 +194,6 @@ impl AttestationLedger {
         let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
         Ok(query_only == 1)
     }
-
     fn ensure_writable(&self, operation: &'static str) -> Result<(), LedgerError> {
         if self.read_only {
             return Err(LedgerError::ReadOnlySnapshotViolation(operation));
@@ -463,6 +462,7 @@ impl AttestationLedger {
         expires_at: i64,
         next_state: PersistedFormalState,
     ) -> Result<(), LedgerError> {
+        self.ensure_writable("commit_attestation_atomically")?;
         self.commit_attestation_with_model_digest_atomically(
             scope,
             operation_id,
