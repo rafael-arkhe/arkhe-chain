@@ -3,7 +3,9 @@
 pub use arkhe_kya_primitives::LABEL;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
-use std::io::{Cursor, Read};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::sync::RwLock;
 
 pub const STATUS_PROFILE: &str = "arkhe-kya-status-local@1";
 /// Código de erro fail-closed obrigatório quando uma credencial é revogada/suspensa
@@ -261,4 +263,139 @@ pub fn check_status(e: &StatusEnvelope, trust: &StatusTrust) -> Result<StatusObs
         snapshot_valid_until: list.valid_until,
         evaluated_at: trust.now,
     })
+}
+
+/// Codifica um vetor de bits bruto W3C BSL v1.0 (`>= 16 KiB` e `<= 1 MiB`) em `u<base64url(gzip)>`.
+pub fn encode_bitstring_gzip(raw: &[u8]) -> Result<String, String> {
+    if raw.len() < 16 * 1024 || raw.len() > MAX_RAW {
+        return Err("STATUS_BITSTRING_INVALID".into());
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(raw)
+        .map_err(|_| "STATUS_GZIP_INVALID".to_string())?;
+    let compressed = encoder
+        .finish()
+        .map_err(|_| "STATUS_GZIP_INVALID".to_string())?;
+    if compressed.len() > MAX_COMPRESSED {
+        return Err("STATUS_ENCODING_TOO_LARGE".into());
+    }
+    Ok(format!("u{}", URL_SAFE_NO_PAD.encode(&compressed)))
+}
+
+#[derive(Clone, Debug)]
+struct SubjectStatusEntry {
+    policy: AtomicStatusPolicy,
+    envelope: StatusEnvelope,
+    minimum_sequence: u32,
+}
+
+/// Armazenamento concorrente em processo único de snapshots assinados W3C Bitstring Status List
+/// (`arkhe-kya-status-local@1`) com proteção contra rollback monotônico de `sequence` e
+/// revalidação atômica no momento do aceite (`ADV-SA-04` / `P4-R2`).
+#[derive(Debug, Default)]
+pub struct AtomicBitstringStatusListStore {
+    entries: RwLock<BTreeMap<String, SubjectStatusEntry>>,
+}
+
+impl AtomicBitstringStatusListStore {
+    /// Cria um store vazio (fail-closed até o registro explícito de cada sujeito).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registra a política externa e o snapshot inicial assinado da W3C Bitstring Status List
+    /// para `subject`.
+    pub fn register_subject(
+        &self,
+        subject: impl Into<String>,
+        policy: AtomicStatusPolicy,
+        envelope: StatusEnvelope,
+        minimum_sequence: u32,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| "STATUS_STORE_POISONED".to_string())?;
+        guard.insert(
+            subject.into(),
+            SubjectStatusEntry {
+                policy,
+                envelope,
+                minimum_sequence,
+            },
+        );
+        Ok(())
+    }
+
+    /// Publica atomicamente uma nova versão assinada da W3C Bitstring Status List para `subject`,
+    /// impondo monotonicidade de `sequence` (`>= minimum_sequence`) sob exclusão mútua de escrita.
+    pub fn publish_snapshot(&self, subject: &str, envelope: StatusEnvelope) -> Result<u32, String> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| "STATUS_STORE_POISONED".to_string())?;
+        let entry = guard
+            .get_mut(subject)
+            .ok_or_else(|| "STATUS_UNAVAILABLE".to_string())?;
+        let Some(signed_list) = envelope.status_list.as_ref() else {
+            return Err("STATUS_UNAVAILABLE".into());
+        };
+        let next_sequence = signed_list.list.sequence;
+        if next_sequence < entry.minimum_sequence {
+            return Err("STATUS_LIST_MISMATCH_OR_ROLLBACK".into());
+        }
+        entry.minimum_sequence = next_sequence;
+        entry.envelope = envelope;
+        Ok(next_sequence)
+    }
+}
+
+impl AtomicStatusListRevalidator for AtomicBitstringStatusListStore {
+    fn revalidate_at_use(
+        &self,
+        subject: &str,
+        now_unix: u64,
+    ) -> Result<StatusObservation, AtomicStatusRevalidationError> {
+        let guard = self.entries.read().map_err(|_| {
+            AtomicStatusRevalidationError::UnavailableOrInvalid {
+                subject: subject.to_owned(),
+                reason: "STATUS_STORE_POISONED".to_string(),
+            }
+        })?;
+        let Some(entry) = guard.get(subject) else {
+            return Err(AtomicStatusRevalidationError::UnavailableOrInvalid {
+                subject: subject.to_owned(),
+                reason: "STATUS_UNAVAILABLE".to_string(),
+            });
+        };
+        let trust = StatusTrust {
+            trusted_issuer: entry.policy.trusted_issuer.clone(),
+            expected_passport_digest: entry.policy.expected_passport_digest.clone(),
+            required_purpose: entry.policy.required_purpose,
+            now: now_unix,
+            minimum_sequence: entry.minimum_sequence,
+            max_snapshot_age_seconds: entry.policy.max_snapshot_age_seconds,
+        };
+        match check_status(&entry.envelope, &trust) {
+            Ok(observation) => Ok(observation),
+            Err(code) if code == "CredentialRevoked" || code == "CredentialSuspended" => {
+                let sequence = entry
+                    .envelope
+                    .status_list
+                    .as_ref()
+                    .map(|signed| signed.list.sequence)
+                    .unwrap_or(entry.minimum_sequence);
+                Err(AtomicStatusRevalidationError::RevokedAtUse {
+                    subject: subject.to_owned(),
+                    reason: code,
+                    sequence,
+                })
+            }
+            Err(code) => Err(AtomicStatusRevalidationError::UnavailableOrInvalid {
+                subject: subject.to_owned(),
+                reason: code,
+            }),
+        }
+    }
 }

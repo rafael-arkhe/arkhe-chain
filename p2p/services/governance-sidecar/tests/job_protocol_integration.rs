@@ -1122,3 +1122,527 @@ async fn e2e_sidecar_ipc_rejects_dispatch_without_call_token_and_enforces_ack_no
     let _ = warden_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// P4-R2 / ADV-SA-04: TOCTOU ponta a ponta em processo único com W3C Bitstring
+// Status List (`arkhe-kya-status`) + receptor-alvo (`governance-sidecar`).
+// ============================================================================
+
+fn build_signed_bitstring_envelope(
+    issuer_key: &SigningKey,
+    passport_digest: &str,
+    status_list_index: u32,
+    sequence: u32,
+    valid_from: u64,
+    valid_until: u64,
+    revoked_bit: bool,
+) -> (
+    arkhe_kya_status::AtomicStatusPolicy,
+    arkhe_kya_status::StatusEnvelope,
+) {
+    use arkhe_kya_primitives::did_key;
+    use arkhe_kya_status::{
+        binding_payload, encode_bitstring_gzip, list_payload, AtomicStatusPolicy, PassportStatus,
+        SignedStatusList, StatusEnvelope, StatusList, StatusPurpose, LABEL, STATUS_PROFILE,
+    };
+    use ed25519_dalek::Signer;
+
+    let issuer = did_key(issuer_key.verifying_key().as_bytes());
+    let mut raw = vec![0u8; 16 * 1024];
+    if revoked_bit {
+        raw[(status_list_index as usize) / 8] |= 0x80 >> (status_list_index % 8);
+    }
+    let encoded_list = encode_bitstring_gzip(&raw).expect("codificar W3C BSL v1.0");
+    let binding = PassportStatus {
+        profile: STATUS_PROFILE.to_owned(),
+        label: LABEL.to_owned(),
+        issuer: issuer.clone(),
+        passport_digest: passport_digest.to_owned(),
+        status_list_credential: "https://status.arkhe.test/list/1".to_owned(),
+        status_list_index,
+        status_purpose: StatusPurpose::Revocation,
+    };
+    let list = StatusList {
+        profile: STATUS_PROFILE.to_owned(),
+        label: LABEL.to_owned(),
+        id: binding.status_list_credential.clone(),
+        issuer: issuer.clone(),
+        status_purpose: StatusPurpose::Revocation,
+        sequence,
+        valid_from,
+        valid_until,
+        encoded_list,
+    };
+    let binding_signature = hex::encode(
+        issuer_key
+            .sign(&binding_payload(&binding).expect("binding_payload"))
+            .to_bytes(),
+    );
+    let list_signature = hex::encode(
+        issuer_key
+            .sign(&list_payload(&list).expect("list_payload"))
+            .to_bytes(),
+    );
+    let envelope = StatusEnvelope {
+        binding,
+        binding_signature,
+        status_list: Some(SignedStatusList {
+            list,
+            signature: list_signature,
+        }),
+    };
+    let policy = AtomicStatusPolicy {
+        trusted_issuer: issuer,
+        expected_passport_digest: passport_digest.to_owned(),
+        required_purpose: StatusPurpose::Revocation,
+        max_snapshot_age_seconds: 300,
+    };
+    (policy, envelope)
+}
+
+/// **P4-R2 / `ADV-SA-04`**: prova TOCTOU ponta a ponta em processo único combinando mutação
+/// concorrente do bit na W3C Bitstring Status List (`arkhe-kya-status`) com barreira de
+/// sincronização imediatamente antes do aceite de `DISPATCH` no `governance-sidecar`.
+#[test]
+fn adv_sa_04_concurrent_bitstring_revocation_blocks_dispatch_without_toctou_window() {
+    use arkhe_core::ERR_REVOKED_AT_USE;
+    use arkhe_kya_status::AtomicBitstringStatusListStore;
+    use governance_sidecar::BitstringStatusWardenGate;
+    use std::sync::Barrier;
+
+    let dir = unique_test_dir("adv-sa-04-toctou");
+    let db_path = dir.join("warden.sqlite");
+    let warden_store = Arc::new(Mutex::new(
+        SqliteWardenStore::open_with_mode(&db_path, InitialWardenMode::Open)
+            .expect("abrir SqliteWardenStore WAL"),
+    ));
+    let sqlite_gate =
+        SqliteWardenJobGate::new(Arc::clone(&warden_store), "governance-sidecar:test");
+
+    let status_issuer_key = deterministic_key(901);
+    let requester_did = "did:arkhe:requester-01";
+    let provider_did = "did:arkhe:provider-01";
+    let requester_digest = "11".repeat(32);
+    let provider_digest = "22".repeat(32);
+
+    let status_store = Arc::new(AtomicBitstringStatusListStore::new());
+    let (req_policy, req_env) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &requester_digest,
+        0,
+        7,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    let (prov_policy, prov_env_initial) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &provider_digest,
+        3,
+        7,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    status_store
+        .register_subject(requester_did, req_policy, req_env, 7)
+        .expect("registrar status inicial do requester");
+    status_store
+        .register_subject(provider_did, prov_policy, prov_env_initial, 7)
+        .expect("registrar status inicial do provider");
+
+    let gated_warden = BitstringStatusWardenGate::new(sqlite_gate, Arc::clone(&status_store));
+    let provider_key = deterministic_key(42);
+    let issuer_key = deterministic_key(7);
+    let mut checker = AllowlistAddressChecker::new();
+    checker.allow_provider(provider_did, "/ip4/10.20.0.10/tcp/4001");
+    let mut provider_keys = BTreeMap::new();
+    provider_keys.insert(provider_did.to_owned(), provider_key.verifying_key());
+    let crypto = Ed25519JobProtocolCrypto::new("sidecar-issuer-01", issuer_key, provider_keys);
+    let mut engine = build_sidecar_job_engine(checker, gated_warden, crypto);
+
+    // 1. Time-of-Check (TOC): bit=0, fluxo chega até emissão válida de CallToken.
+    let desc = sample_descriptor(
+        "job-adv-sa-04-toctou",
+        provider_did,
+        "/ip4/10.20.0.10/tcp/4001",
+    );
+    engine.discover(desc.clone()).expect("discover");
+    engine.negotiate(&desc.job_id).expect("negotiate");
+    engine
+        .check_address(&desc.job_id, BASE_NOW)
+        .expect("check_address");
+    let call_token = engine
+        .issue_call_token(&desc.job_id, "nonce-adv-sa-04-001", BASE_NOW + 1)
+        .expect("issue_call_token deve passar com bit=0");
+    assert_eq!(engine.job(&desc.job_id).unwrap().state, JobState::CallToken);
+
+    // 2. Barreira concorrente em processo único:
+    //    - Thread revogadora muta o bit 0 -> 1 na W3C Bitstring Status List (sequence 7 -> 8)
+    //      e publica atomicamente antes de liberar a barreira `revocation_committed`.
+    //    - Thread receptora aguarda a barreira e tenta aceitar `dispatch` imediatamente.
+    let start_barrier = Arc::new(Barrier::new(2));
+    let revocation_committed = Arc::new(Barrier::new(2));
+
+    let revoker_store = Arc::clone(&status_store);
+    let revoker_start = Arc::clone(&start_barrier);
+    let revoker_committed = Arc::clone(&revocation_committed);
+    let revoker_handle = std::thread::spawn(move || {
+        let (_policy, revoked_env) = build_signed_bitstring_envelope(
+            &status_issuer_key,
+            &provider_digest,
+            3,
+            8,
+            BASE_NOW,
+            BASE_NOW + 600,
+            true,
+        );
+        revoker_start.wait();
+        let published_seq = revoker_store
+            .publish_snapshot(provider_did, revoked_env)
+            .expect("publicar bitstring revogada atomicamente");
+        assert_eq!(published_seq, 8);
+        revoker_committed.wait();
+    });
+
+    start_barrier.wait();
+    revocation_committed.wait();
+
+    // 3. Time-of-Use (TOU): aceite de dispatch DEVE falhar fechado com REVOKED_AT_USE.
+    let err = engine
+        .dispatch(&desc.job_id, &call_token, BASE_NOW + 2)
+        .expect_err(
+            "dispatch após mutação concorrente do bit deve falhar fechado com REVOKED_AT_USE",
+        );
+    revoker_handle.join().expect("thread revogadora sem panic");
+
+    match &err {
+        JobProtocolError::RevokedAtUse { subject, reason } => {
+            assert_eq!(subject, provider_did);
+            assert!(
+                reason.contains("CredentialRevoked"),
+                "motivo deve refletir CredentialRevoked da W3C Bitstring Status List, obtido: {reason}"
+            );
+        }
+        other => panic!("esperado JobProtocolError::RevokedAtUse, obtido: {other:?}"),
+    }
+    assert!(
+        err.to_string().contains(ERR_REVOKED_AT_USE),
+        "mensagem de erro deve conter {ERR_REVOKED_AT_USE}, obtido: {err}"
+    );
+    assert_eq!(
+        engine.job(&desc.job_id).unwrap().state,
+        JobState::CallToken,
+        "estado do job NÃO pode transicionar para Dispatch após revogação no aceite"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **P4-R2 / `ADV-SA-04` (IPC real)**: prova o mesmo bloqueio TOCTOU ponta a ponta através do
+/// `SidecarServer` + `SidecarIpcClient` (`IpcRequest::DispatchJob`) em processo único.
+#[cfg(unix)]
+#[tokio::test]
+async fn adv_sa_04_ipc_dispatch_rejects_concurrent_bitstring_revocation_fail_closed() {
+    use arkhe_core::ERR_REVOKED_AT_USE;
+    use arkhe_kya_status::AtomicBitstringStatusListStore;
+    use governance_sidecar::BitstringStatusWardenGate;
+    use std::sync::Barrier;
+
+    let dir = unique_test_dir("adv-sa-04-ipc");
+    let db_path = dir.join("warden.sqlite");
+    let sidecar_sock = dir.join("sidecar.sock");
+
+    let warden_store = Arc::new(Mutex::new(
+        SqliteWardenStore::open_with_mode(&db_path, InitialWardenMode::Open)
+            .expect("abrir SqliteWardenStore WAL"),
+    ));
+    let sqlite_gate = SqliteWardenJobGate::new(Arc::clone(&warden_store), "governance-sidecar:ipc");
+
+    let status_issuer_key = deterministic_key(902);
+    let requester_did = "did:arkhe:requester-01";
+    let provider_did = "did:arkhe:provider-01";
+    let requester_digest = "33".repeat(32);
+    let provider_digest = "44".repeat(32);
+
+    let status_store = Arc::new(AtomicBitstringStatusListStore::new());
+    let (req_policy, req_env) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &requester_digest,
+        0,
+        10,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    let (prov_policy, prov_env_initial) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &provider_digest,
+        5,
+        10,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    status_store
+        .register_subject(requester_did, req_policy, req_env, 10)
+        .expect("registrar requester");
+    status_store
+        .register_subject(provider_did, prov_policy, prov_env_initial, 10)
+        .expect("registrar provider");
+
+    let gated_warden = BoxedWardenGate::new(BitstringStatusWardenGate::new(
+        sqlite_gate,
+        Arc::clone(&status_store),
+    ));
+
+    let provider_key = deterministic_key(142);
+    let issuer_key = deterministic_key(107);
+    let mut checker = AllowlistAddressChecker::new();
+    checker.allow_provider(provider_did, "/ip4/10.20.0.10/tcp/4001");
+    let mut provider_keys = BTreeMap::new();
+    provider_keys.insert(provider_did.to_owned(), provider_key.verifying_key());
+    let crypto = Ed25519JobProtocolCrypto::new("sidecar-issuer-ipc", issuer_key, provider_keys);
+    let job_engine = build_sidecar_job_engine(checker, gated_warden, crypto);
+
+    let validator_key = deterministic_key(311);
+    let operator_key = deterministic_key(313);
+    let mut validators = HashMap::new();
+    validators.insert("validator_0".to_owned(), validator_key.verifying_key());
+    let mut human_operators = HashMap::new();
+    human_operators.insert("operator_0".to_owned(), operator_key.verifying_key());
+
+    let gov_engine = GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: deterministic_key(301),
+        validators,
+        byzantine_nodes: 0,
+        human_operators,
+        human_quorum_threshold: 1,
+        lease_ttl_secs: 60,
+        ledger_path: None,
+        replay_journal_path: None,
+        trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
+        policy_manifest: None,
+        gateway_policy: arkhe_crypto::GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
+    })
+    .expect("GovernanceEngine");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = SidecarServer::bind(&sidecar_sock, gov_engine)
+        .expect("bind SidecarServer")
+        .with_job_protocol_engine(job_engine);
+    let server_handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let client = SidecarIpcClient::new(&sidecar_sock);
+    let desc = sample_descriptor(
+        "job-adv-sa-04-ipc-001",
+        provider_did,
+        "/ip4/10.20.0.10/tcp/4001",
+    );
+
+    let resp_addr = client
+        .send(&IpcRequest::CheckJobAddress {
+            descriptor: desc.clone(),
+            now_unix: Some(BASE_NOW),
+        })
+        .await
+        .expect("CheckJobAddress");
+    assert!(matches!(resp_addr, IpcResponse::JobAddressChecked { .. }));
+
+    let resp_tok = client
+        .send(&IpcRequest::IssueJobCallToken {
+            job_id: desc.job_id.clone(),
+            nonce: "nonce-adv-sa-04-ipc-001".to_owned(),
+            now_unix: Some(BASE_NOW + 1),
+        })
+        .await
+        .expect("IssueJobCallToken");
+    let token = match resp_tok {
+        IpcResponse::JobCallTokenIssued { token } => token,
+        other => panic!("esperado JobCallTokenIssued, obtido: {other:?}"),
+    };
+
+    // Mutação concorrente da W3C Bitstring Status List imediatamente antes do DispatchJob IPC.
+    let barrier = Arc::new(Barrier::new(2));
+    let revoker_barrier = Arc::clone(&barrier);
+    let revoker_store = Arc::clone(&status_store);
+    let revoker = std::thread::spawn(move || {
+        let (_policy, revoked_env) = build_signed_bitstring_envelope(
+            &status_issuer_key,
+            &provider_digest,
+            5,
+            11,
+            BASE_NOW,
+            BASE_NOW + 600,
+            true,
+        );
+        revoker_store
+            .publish_snapshot(provider_did, revoked_env)
+            .expect("publicar revogação concorrente");
+        revoker_barrier.wait();
+    });
+    barrier.wait();
+    revoker.join().expect("thread revogadora IPC");
+
+    let resp_dispatch = client
+        .send(&IpcRequest::DispatchJob {
+            job_id: desc.job_id.clone(),
+            call_token: Some(token),
+            now_unix: Some(BASE_NOW + 2),
+        })
+        .await
+        .expect("enviar DispatchJob");
+    assert!(
+        matches!(
+            resp_dispatch,
+            IpcResponse::Error { ref message } if message.contains(ERR_REVOKED_AT_USE)
+        ),
+        "DispatchJob IPC deve falhar fechado com {ERR_REVOKED_AT_USE}, obtido: {resp_dispatch:?}"
+    );
+
+    let resp_state = client
+        .send(&IpcRequest::GetJobState {
+            job_id: desc.job_id.clone(),
+        })
+        .await
+        .expect("GetJobState");
+    match resp_state {
+        IpcResponse::JobState { record } => {
+            assert_eq!(
+                record.state,
+                JobState::CallToken,
+                "job não pode ter sido despachado após revogação concorrente"
+            );
+        }
+        other => panic!("esperado JobState, obtido: {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Controle positivo e negativo fail-closed para `BitstringStatusWardenGate`:
+/// - bit=0 válido permite `DISPATCH`;
+/// - rollback de `sequence` é rejeitado por `publish_snapshot`;
+/// - sujeito sem snapshot registrado falha fechado no aceite.
+#[test]
+fn adv_sa_04_control_valid_bitstring_allows_dispatch_and_missing_status_fails_closed() {
+    use arkhe_kya_status::AtomicBitstringStatusListStore;
+    use governance_sidecar::BitstringStatusWardenGate;
+
+    let dir = unique_test_dir("adv-sa-04-control");
+    let db_path = dir.join("warden.sqlite");
+    let warden_store = Arc::new(Mutex::new(
+        SqliteWardenStore::open_with_mode(&db_path, InitialWardenMode::Open)
+            .expect("abrir SqliteWardenStore WAL"),
+    ));
+    let sqlite_gate =
+        SqliteWardenJobGate::new(Arc::clone(&warden_store), "governance-sidecar:ctrl");
+
+    let status_issuer_key = deterministic_key(903);
+    let requester_did = "did:arkhe:requester-01";
+    let provider_did = "did:arkhe:provider-01";
+    let unregistered_provider = "did:arkhe:provider-unregistered";
+
+    let status_store = Arc::new(AtomicBitstringStatusListStore::new());
+    let (req_policy, req_env) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &"55".repeat(32),
+        0,
+        20,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    let (prov_policy, prov_env) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &"66".repeat(32),
+        1,
+        20,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    status_store
+        .register_subject(requester_did, req_policy, req_env, 20)
+        .unwrap();
+    status_store
+        .register_subject(provider_did, prov_policy, prov_env, 20)
+        .unwrap();
+
+    // Rollback de sequence (19 < 20) deve ser rejeitado pelo store atômico.
+    let (_p, stale_seq_env) = build_signed_bitstring_envelope(
+        &status_issuer_key,
+        &"66".repeat(32),
+        1,
+        19,
+        BASE_NOW - 10,
+        BASE_NOW + 600,
+        false,
+    );
+    assert_eq!(
+        status_store
+            .publish_snapshot(provider_did, stale_seq_env)
+            .unwrap_err(),
+        "STATUS_LIST_MISMATCH_OR_ROLLBACK"
+    );
+
+    let gated_warden = BitstringStatusWardenGate::new(sqlite_gate, Arc::clone(&status_store));
+    let provider_key = deterministic_key(42);
+    let issuer_key = deterministic_key(7);
+    let mut checker = AllowlistAddressChecker::new();
+    checker.allow_provider(provider_did, "/ip4/10.20.0.10/tcp/4001");
+    checker.allow_provider(unregistered_provider, "/ip4/10.20.0.11/tcp/4001");
+    let mut provider_keys = BTreeMap::new();
+    provider_keys.insert(provider_did.to_owned(), provider_key.verifying_key());
+    provider_keys.insert(
+        unregistered_provider.to_owned(),
+        provider_key.verifying_key(),
+    );
+    let crypto = Ed25519JobProtocolCrypto::new("sidecar-issuer-ctrl", issuer_key, provider_keys);
+    let mut engine = build_sidecar_job_engine(checker, gated_warden, crypto);
+
+    // Controle positivo: bit=0 válido -> Dispatch aceito.
+    let ok_desc = sample_descriptor("job-adv-sa-04-ok", provider_did, "/ip4/10.20.0.10/tcp/4001");
+    engine.discover(ok_desc.clone()).unwrap();
+    engine.negotiate(&ok_desc.job_id).unwrap();
+    engine.check_address(&ok_desc.job_id, BASE_NOW).unwrap();
+    let ok_tok = engine
+        .issue_call_token(&ok_desc.job_id, "nonce-adv-sa-04-ok", BASE_NOW + 1)
+        .unwrap();
+    let dispatched = engine
+        .dispatch(&ok_desc.job_id, &ok_tok, BASE_NOW + 2)
+        .expect("bit=0 válido deve permitir dispatch");
+    assert_eq!(dispatched.state, JobState::Dispatch);
+
+    // Controle negativo fail-closed: provedor sem status registrado falha fechado no dispatch.
+    let missing_desc = sample_descriptor(
+        "job-adv-sa-04-missing",
+        unregistered_provider,
+        "/ip4/10.20.0.11/tcp/4001",
+    );
+    engine.discover(missing_desc.clone()).unwrap();
+    engine.negotiate(&missing_desc.job_id).unwrap();
+    engine
+        .check_address(&missing_desc.job_id, BASE_NOW)
+        .unwrap();
+    let missing_tok = engine
+        .issue_call_token(
+            &missing_desc.job_id,
+            "nonce-adv-sa-04-missing",
+            BASE_NOW + 1,
+        )
+        .unwrap();
+    let missing_err = engine
+        .dispatch(&missing_desc.job_id, &missing_tok, BASE_NOW + 2)
+        .expect_err("provedor sem W3C Bitstring Status List deve falhar fechado");
+    assert!(
+        matches!(missing_err, JobProtocolError::WardenUnavailable { .. }),
+        "esperado WardenUnavailable fail-closed para status ausente, obtido: {missing_err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
