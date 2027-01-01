@@ -308,9 +308,6 @@ jobs:
       - name: Run Reality Compiler stdlib-only test suite (python -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests
 
-      - name: Run EMW Fronts 1-7 fail-closed VVUQ and multiscale auditor suites (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
-
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 

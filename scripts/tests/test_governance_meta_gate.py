@@ -1677,5 +1677,137 @@ class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
                     self.assertTrue(errors, msg=f"Esperava erro fail-closed para caso {label}")
 
 
+def _find_non_test_serde_json_from_str_calls(source: str) -> list[tuple[int, str]]:
+    """Retorna `(linha, trecho)` de chamadas `serde_json::from_str` fora de blocos `#[cfg(test)]`."""
+    findings: list[tuple[int, str]] = []
+    brace_depth = 0
+    in_cfg_test_block = False
+    cfg_test_exit_depth = 0
+    pending_cfg_test = False
+    in_block_comment = False
+
+    for lineno, raw_line in enumerate(source.splitlines(), start=1):
+        # Remove comentários de linha/bloco e literais de string simples para rastrear `{`/`}` e código real.
+        cleaned_chars: list[str] = []
+        i = 0
+        n = len(raw_line)
+        in_string = False
+        while i < n:
+            ch = raw_line[i]
+            nxt = raw_line[i + 1] if i + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_string:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch == '"':
+                in_string = True
+                cleaned_chars.append('""')
+                i += 1
+                continue
+            cleaned_chars.append(ch)
+            i += 1
+
+        code_line = "".join(cleaned_chars)
+        stripped = code_line.strip()
+
+        if not in_cfg_test_block and "#[cfg(test)]" in stripped:
+            pending_cfg_test = True
+
+        line_is_test = in_cfg_test_block or pending_cfg_test
+        if not line_is_test and "serde_json::from_str" in code_line:
+            findings.append((lineno, raw_line.strip()))
+
+        for ch in code_line:
+            if ch == "{":
+                if pending_cfg_test and not in_cfg_test_block:
+                    in_cfg_test_block = True
+                    cfg_test_exit_depth = brace_depth
+                    pending_cfg_test = False
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if in_cfg_test_block and brace_depth == cfg_test_exit_depth:
+                    in_cfg_test_block = False
+            elif ch == ";" and pending_cfg_test and not in_cfg_test_block:
+                pending_cfg_test = False
+
+    return findings
+
+
+class StrictJsonGovernanceGuardTests(unittest.TestCase):
+    """Guarda estática: proíbe `serde_json::from_str` fora de `#[cfg(test)]` nas fronteiras de governança e WAL."""
+
+    GUARDED_RUNTIME_FILES = (
+        "orchestration/arkhe-runtime/src/governed_gateway.rs",
+        "orchestration/arkhe-runtime/src/governed_executor.rs",
+        "orchestration/arkhe-runtime/src/federation_config.rs",
+        "orchestration/arkhe-runtime/src/federation_wal.rs",
+        "orchestration/arkhe-runtime/src/cognition_orchestrator.rs",
+    )
+
+    def test_guarded_runtime_files_forbid_direct_serde_json_from_str_outside_cfg_test(self) -> None:
+        violations: list[str] = []
+        for rel in self.GUARDED_RUNTIME_FILES:
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), msg=f"Arquivo monitorado ausente: {rel}")
+            source = path.read_text(encoding="utf-8")
+            for lineno, snippet in _find_non_test_serde_json_from_str_calls(source):
+                violations.append(f"{rel}:{lineno}: {snippet}")
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                "Fronteiras de governança e replay WAL em arkhe-runtime devem usar "
+                "`arkhe_verify_core::from_json_str_strict` em vez de `serde_json::from_str`:\n"
+                + "\n".join(violations)
+            ),
+        )
+
+    def test_static_guard_detects_call_after_inline_cfg_test_helper_and_allows_test_mod(
+        self,
+    ) -> None:
+        synthetic_rs = (
+            "impl Store {\n"
+            "    #[cfg(test)]\n"
+            "    pub fn test_only() {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "\n"
+            "    pub fn replay_wal(raw: &str) {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn ok_in_test() {\n"
+            "        let _ = serde_json::from_str::<()>(raw);\n"
+            "    }\n"
+            "}\n"
+        )
+        findings = _find_non_test_serde_json_from_str_calls(synthetic_rs)
+        self.assertEqual(
+            findings,
+            [(8, "let _ = serde_json::from_str::<()>(raw);")],
+            msg=f"Guarda estática deve detectar chamada de produção após método #[cfg(test)]: {findings}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -98,9 +98,12 @@ pub fn parse_shadow_rsi_evaluator_pubkeys(raw: &str) -> Result<HashMap<String, [
     }
     let mut keys = HashMap::new();
     if trimmed.starts_with('{') {
-        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| {
-            format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})")
-        })?;
+        let parsed: BTreeMap<String, String> = arkhe_verify_core::from_json_str_strict(trimmed)
+            .map_err(|e| {
+                format!(
+                    "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})"
+                )
+            })?;
         for (key_id, hex_value) in parsed {
             let pubkey = decode_ed25519_pubkey_hex(&key_id, &hex_value)?;
             keys.insert(key_id, pubkey);
@@ -3679,5 +3682,33 @@ mod tests {
         );
         assert_eq!(store.mmr_len().await, initial_len);
         assert_eq!(store.mmr_root().await, initial_root);
+    }
+
+    #[test]
+    fn parse_shadow_rsi_evaluator_pubkeys_rejects_duplicate_json_keys() {
+        let pk_a = hex::encode(
+            SigningKey::from_bytes(&[0x11; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let pk_b = hex::encode(
+            SigningKey::from_bytes(&[0x22; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+
+        let valid_json = format!(r#"{{"eval-a":"{pk_a}","eval-b":"{pk_b}"}}"#);
+        let parsed = parse_shadow_rsi_evaluator_pubkeys(&valid_json)
+            .expect("JSON com chaves distintas deve ser aceito");
+        assert_eq!(parsed.len(), 2);
+
+        let dup_json = format!(r#"{{"eval-a":"{pk_a}","eval-a":"{pk_b}"}}"#);
+        let err = parse_shadow_rsi_evaluator_pubkeys(&dup_json).expect_err(
+            "chave duplicada em JSON de ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS deve falhar fechado",
+        );
+        assert!(
+            err.contains(SHADOW_RSI_EVALUATOR_PUBKEYS_ENV),
+            "erro deve citar {SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: {err}"
+        );
     }
 }

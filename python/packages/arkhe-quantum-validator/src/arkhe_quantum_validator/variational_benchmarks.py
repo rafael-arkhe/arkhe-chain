@@ -271,7 +271,8 @@ def _validate_hamiltonian(hamiltonian: Sequence[PauliTerm]) -> tuple[tuple[Pauli
             )
         terms.append(term)
 
-    assert num_qubits is not None
+    if num_qubits is None:
+        raise ValueError("Hamiltoniano inválido: num_qubits indefinido.")
     if num_qubits > 10:
         raise VariationalBenchmarkError(
             f"FAIL_CLOSED: diagonalização clássica exata limitada a <= 10 qubits, obtido {num_qubits}"

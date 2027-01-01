@@ -43,6 +43,7 @@ from reality_compiler.metric_comparability_contract import (
     REASON_LIT_GRANULARITY_HOLDOUT_7718,
     REASON_LIT_SUBGROUP_CONFUSION_S25123762,
     REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
+    RUN_COMPARABILITY_CONTRACT_VERSION,
     AlarmReliabilitySpec,
     BenchmarkComparabilityError,
     BenchmarkRuntimeSpec,
@@ -745,11 +746,15 @@ def test_valid_comparison_passes_all_six_axis4_controls_and_conforms_to_protocol
     """Comparação válida satisfaz os 6 controles do Eixo 4 e conformidade de protocolos."""
     auditor = DefaultMetricComparabilityAuditor()
     assert isinstance(auditor, RunComparabilityAuditorProtocol)
+    assert issubclass(MetricComparabilityError, RealityCompilerError)
     assert issubclass(MetricIncomparabilityOverclaimError, EpistemicLaunderingError)
+    assert RUN_COMPARABILITY_CONTRACT_VERSION == "arkhe.rc.metric-comparability-contract.v1"
     assert len(CANONICAL_AXIS4_CONTROLS) == AXIS4_CONTROL_COUNT == 6
 
     receipt = enforce_metric_comparability(_baseline_profile(), _valid_candidate_profile())
     assert isinstance(receipt, MetricComparabilityReceiptProtocol)
+    with pytest.raises(FrozenInstanceError):
+        receipt.passed = False  # type: ignore[misc]
     assert receipt.passed is True
     assert receipt.reasons == ()
     assert len(receipt.findings) == 6

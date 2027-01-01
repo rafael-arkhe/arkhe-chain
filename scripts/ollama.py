@@ -1,17 +1,14 @@
 """Run Arkhe with the installed local Ollama; never pulls models or enables external tools."""
 
 import argparse
-import json
-import math
 import os
 import stat
 import subprocess
 import time
-import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import tool_broker
 
@@ -29,62 +26,10 @@ ALLOWED_CONFIG_KEYS = frozenset(
 )
 
 
-def _reject_non_finite_constant(token: str) -> NoReturn:
-    raise ValueError(f"non-finite JSON constant is not allowed: {token}")
-
-
-def _parse_strict_finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError(f"non-finite JSON float is not allowed: {token!r}")
-    return value
-
-
-def _reject_duplicate_or_nfc_colliding_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        try:
-            key.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as error:
-            raise ValueError("JSON key must be valid UTF-8") from error
-        nfc_key = unicodedata.normalize("NFC", key)
-        if key in result:
-            raise ValueError(f"duplicate JSON key is not allowed: {key!r}")
-        if nfc_key in seen_nfc:
-            raise ValueError(f"NFC-colliding JSON key is not allowed: {nfc_key!r}")
-        seen_nfc.add(nfc_key)
-        result[key] = value
-    return result
-
-
-def _reject_invalid_utf8_strings(parsed: Any) -> Any:
-    stack: list[Any] = [parsed]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as error:
-                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from error
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-    return parsed
-
-
 def load_config(config_path: Path | str) -> tuple[dict[str, Any], str]:
     """Load and validate the local Ollama JSON config against the closed canonical schema."""
     raw_text = Path(config_path).read_text(encoding="utf-8")
-    config = _reject_invalid_utf8_strings(
-        json.loads(
-            raw_text,
-            parse_constant=_reject_non_finite_constant,
-            parse_float=_parse_strict_finite_float,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    )
+    config = tool_broker.parse_strict_json(raw_text)
     if not isinstance(config, dict):
         raise ValueError("Ollama config must be a JSON object")
     unknown_keys = sorted(set(config) - ALLOWED_CONFIG_KEYS)

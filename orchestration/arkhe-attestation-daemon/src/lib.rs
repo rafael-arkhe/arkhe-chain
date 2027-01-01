@@ -53,8 +53,8 @@ pub use ipc::{
     DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS, DEFAULT_SHUTDOWN_TIMEOUT, MAX_IPC_LINE_BYTES,
 };
 pub use ledger::{
-    AttestationLedger, LedgerError, PersistedFormalState, ReplayJournalEntry,
-    SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
+    AttestationLedger, ExpectedColumnSpec, LedgerError, ObservedColumnInfo, PersistedFormalState,
+    ReplayJournalEntry, SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
 };
 pub use verifier::{
     AttestationEmission, AttestationIdentity, AttestationRequest, CoiDeclaration,

@@ -6,10 +6,8 @@ strict total-token admission is unsupported and rejected before any HTTP call.
 
 import argparse
 import json
-import math
 import subprocess
 import sys
-import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -18,6 +16,7 @@ from tool_broker import (
     BudgetExceeded,
     ToolBroker,
     natural,
+    parse_strict_json,
     strict_loopback_http_url,
     strict_printable_str,
 )
@@ -44,69 +43,6 @@ def local_endpoint(value):
     return strict_loopback_http_url(value, "base_url")
 
 
-def _parse_strict_json(raw: str | bytes):
-    """Parse JSON under strict F0.1 discipline (UTF-8, finite, unique NFC keys, no surrogates)."""
-    if isinstance(raw, bytes):
-        try:
-            text = raw.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as error:
-            raise ValueError("JSON input must be valid UTF-8") from error
-    elif isinstance(raw, str):
-        try:
-            raw.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as error:
-            raise ValueError("JSON input must be valid UTF-8 without surrogates") from error
-        text = raw
-    else:
-        raise ValueError("JSON input must be str or bytes")
-
-    def reject_nonfinite(token):
-        raise ValueError(f"nonfinite JSON constant: {token}")
-
-    def parse_finite_float(token):
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError(f"nonfinite JSON float overflow: {token}")
-        return value
-
-    def unique_nfc_pairs(pairs):
-        result = {}
-        seen_nfc = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as error:
-                raise ValueError("JSON object key contains invalid UTF-8/surrogate") from error
-            nfc_key = unicodedata.normalize("NFC", key)
-            if key in result:
-                raise ValueError(f"duplicate JSON key: {key!r}")
-            if nfc_key in seen_nfc:
-                raise ValueError(f"duplicate JSON key after NFC normalization: {nfc_key!r}")
-            seen_nfc.add(nfc_key)
-            result[key] = value
-        return result
-
-    parsed = json.loads(
-        text,
-        object_pairs_hook=unique_nfc_pairs,
-        parse_constant=reject_nonfinite,
-        parse_float=parse_finite_float,
-    )
-    stack = [parsed]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as error:
-                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from error
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-    return parsed
-
-
 def request_json(base, route, payload, timeout):
     request = urllib.request.Request(
         base + route,
@@ -118,7 +54,7 @@ def request_json(base, route, payload, timeout):
         raw = response.read(2_000_001)
     if len(raw) > 2_000_000:
         raise ValueError("provider response too large")
-    return _parse_strict_json(raw)
+    return parse_strict_json(raw)
 
 
 def pinned_model(tags, config):
@@ -257,7 +193,7 @@ def generate(
         broker.reject_budget("timeout")
     if process.returncode:
         raise RuntimeError("provider request failed; token usage unresolved")
-    envelope = _parse_strict_json(process.stdout)
+    envelope = parse_strict_json(process.stdout)
     result = envelope["provider_response"]
     if messages is not None and isinstance(result.get("message"), dict):
         answer_text = result["message"].get("content")
@@ -356,7 +292,7 @@ def main():
         "--device-placement", choices=("provider-default", "cpu"), default="provider-default"
     )
     args = parser.parse_args()
-    config = _parse_strict_json(args.config.read_bytes())
+    config = parse_strict_json(args.config.read_bytes())
     prompt = args.prompt_file.read_text(encoding="utf-8")
     limits = {
         "max_tokens": args.max_tokens,
@@ -440,7 +376,7 @@ if __name__ == "__main__":
         raw = sys.stdin.buffer.read(131073)
         if len(raw) > 131072:
             raise SystemExit("worker input too large")
-        data = _parse_strict_json(raw)
+        data = parse_strict_json(raw)
         print(json.dumps(provider_worker(**data), allow_nan=False))
     else:
         main()
