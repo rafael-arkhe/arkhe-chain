@@ -18,11 +18,11 @@ pub use arkhe_tee::{
     MTACE_COMPUTE_RECEIPT_DOMAIN, MTACE_REQUIRED_TARGETS, PROOF_OF_TRAINING_DOMAIN,
 };
 pub use evidential::{
-    preview_incremental_mmr_root, send_evidential_ipc_command_pinned,
-    serve_evidential_unix_socket_with_shutdown, AnchorPersistence, EvidentialError,
-    EvidentialIoEnvelope, EvidentialIpcCommand, EvidentialIpcResponse,
-    EvidentialPersistenceEnvelope, EvidentialService, EvidentialSigningKey, FileAnchorStore,
-    MmrRootPreview, PeerAuthPolicy, SignedEvidentialReceipt, WorkloadIdentity,
+    default_evidential_ipc_server_limits, preview_incremental_mmr_root,
+    send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_shutdown,
+    AnchorPersistence, EvidentialError, EvidentialIoEnvelope, EvidentialIpcCommand,
+    EvidentialIpcResponse, EvidentialPersistenceEnvelope, EvidentialService, EvidentialSigningKey,
+    FileAnchorStore, MmrRootPreview, PeerAuthPolicy, SignedEvidentialReceipt, WorkloadIdentity,
     DEFAULT_EVIDENTIAL_MAX_IN_FLIGHT, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS,
     EVIDENTIAL_MLDSA65_CONTEXT, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
     EVIDENTIAL_MLDSA65_SK_LEN, MAX_EVIDENTIAL_IPC_LINE_BYTES,
@@ -35,17 +35,17 @@ pub use evidential_persistence::{
 
 pub use ipc::{
     build_health_registry, build_health_registry_with_envelope, build_health_registry_with_timeout,
-    read_bounded_ipc_line, send_ipc_command, serve_unix_socket,
-    serve_unix_socket_with_persistence_and_shutdown,
+    default_ipc_peer_policy, default_ipc_server_limits, read_bounded_ipc_line, send_ipc_command,
+    serve_unix_socket, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_persistence_policy_and_shutdown,
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
-    ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
-    AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
+    write_bounded_ipc_line, ActivePolicyVersionError, ActivePolicyVersionProvider,
+    AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
     AttestationPersistenceError, AuthorIdentity, BoundedIpcReadError, DurablePersistenceProof,
     IndependentReplicatorIdentity, LedgerMmrPersistence, RealtimePolicyVersionProvider,
     RequestPolicyBindingProvider, SignedCoiDeclaration, ThirdPartyAttestationHeader,
-    COI_DECLARATION_DOMAIN, DEFAULT_IPC_READ_TIMEOUT, DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT,
-    DEFAULT_SHUTDOWN_TIMEOUT, MAX_IPC_LINE_BYTES,
+    UdsServerLimits, COI_DECLARATION_DOMAIN, DEFAULT_IPC_READ_TIMEOUT, DEFAULT_IPC_WRITE_TIMEOUT,
+    DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT, MAX_IPC_LINE_BYTES,
 };
 pub use ledger::{
     AttestationLedger, LedgerError, PersistedFormalState, ReplayJournalEntry,

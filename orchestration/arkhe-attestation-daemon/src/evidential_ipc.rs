@@ -15,7 +15,19 @@ use crate::evidential::{
     EvidentialError, EvidentialIpcCommand, EvidentialIpcResponse, EvidentialService,
     PeerAuthPolicy, MAX_EVIDENTIAL_IPC_LINE_BYTES,
 };
-use crate::ipc::{read_bounded_ipc_line, BoundedIpcReadError, DEFAULT_IPC_READ_TIMEOUT};
+use crate::ipc::{
+    read_bounded_ipc_line, BoundedIpcReadError, UdsServerLimits, DEFAULT_IPC_READ_TIMEOUT,
+};
+
+/// Limites operacionais padrão fail-closed para o servidor IPC Unix evidencial.
+#[must_use]
+pub const fn default_evidential_ipc_server_limits() -> UdsServerLimits {
+    UdsServerLimits {
+        max_concurrent_clients: arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+        idle_read_timeout: DEFAULT_IPC_READ_TIMEOUT,
+        max_line_bytes: MAX_EVIDENTIAL_IPC_LINE_BYTES,
+    }
+}
 
 struct EvidentialSocketCleanupGuard {
     path: PathBuf,
@@ -59,6 +71,7 @@ pub async fn serve_evidential_unix_socket_with_shutdown<F>(
     socket_path: &Path,
     service: Arc<EvidentialService>,
     peer_policy: PeerAuthPolicy,
+    _limits: UdsServerLimits,
     shutdown: F,
     drain_timeout: Duration,
 ) -> std::io::Result<()>

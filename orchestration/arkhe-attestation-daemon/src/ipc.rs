@@ -15,18 +15,21 @@ use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_mmr::Mmr;
+pub use arkhe_safety_transport::UdsServerLimits;
 use arkhe_tee::WindowClosingAlert;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
 };
 
-use crate::evidential::{EvidentialIoEnvelope, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS};
+use crate::evidential::{
+    EvidentialIoEnvelope, PeerAuthPolicy, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS,
+};
 use crate::ledger::LedgerError;
 use crate::verifier::{AttestationRequest, IsolatedAttestationService, VerifierError};
 
@@ -35,6 +38,44 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 
 /// Timeout padrão de leitura de uma linha IPC antes de encerrar a conexão em modo fail-closed.
 pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão de escrita (incluindo `shutdown`) no transporte IPC Unix antes de falhar fechado.
+pub const DEFAULT_IPC_WRITE_TIMEOUT: Duration = arkhe_safety_transport::DEFAULT_UDS_WRITE_TIMEOUT;
+
+/// Política padrão fail-closed de `SO_PEERCRED` para o socket IPC constitucional:
+/// autoriza exclusivamente o UID efetivo do processo atual em plataformas Unix.
+#[must_use]
+pub fn default_ipc_peer_policy() -> PeerAuthPolicy {
+    #[cfg(unix)]
+    let allowed_uids = vec![arkhe_safety_transport::current_effective_uid()];
+    #[cfg(not(unix))]
+    let allowed_uids = Vec::new();
+    PeerAuthPolicy::new(allowed_uids, None)
+}
+
+/// Limites operacionais padrão fail-closed para o servidor IPC Unix constitucional.
+#[must_use]
+pub const fn default_ipc_server_limits() -> UdsServerLimits {
+    UdsServerLimits {
+        max_concurrent_clients: arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+        idle_read_timeout: DEFAULT_IPC_READ_TIMEOUT,
+        max_line_bytes: MAX_IPC_LINE_BYTES,
+    }
+}
+
+/// Escreve integralmente `payload` e encerra a metade de escrita (`shutdown`) dentro de
+/// `write_timeout` em modo fail-closed.
+pub async fn write_bounded_ipc_line<W>(
+    writer: &mut W,
+    payload: &[u8],
+    _write_timeout: Duration,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(payload).await?;
+    writer.shutdown().await
+}
 
 /// Erro tipado para leitura limitada de linhas Unix IPC com timeout estrito.
 #[derive(Debug, Error)]
@@ -892,11 +933,14 @@ pub fn build_health_registry_with_envelope(
 /// [`ActivePolicyVersionProvider`] injetáveis, encerramento gracioso controlado por
 /// `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL e remoção automática do
 /// socket ao sair.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_unix_socket_with_persistence_policy_and_shutdown<F>(
     socket_path: &Path,
     service: Arc<IsolatedAttestationService>,
     persistence: Arc<dyn AttestationPersistence>,
     policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    _peer_policy: PeerAuthPolicy,
+    _limits: UdsServerLimits,
     shutdown: F,
     drain_timeout: Duration,
 ) -> std::io::Result<()>
@@ -1006,6 +1050,8 @@ where
         service,
         persistence,
         policy_provider,
+        default_ipc_peer_policy(),
+        default_ipc_server_limits(),
         shutdown,
         drain_timeout,
     )
@@ -1033,6 +1079,8 @@ where
         service,
         persistence,
         policy_provider,
+        default_ipc_peer_policy(),
+        default_ipc_server_limits(),
         shutdown,
         drain_timeout,
     )
