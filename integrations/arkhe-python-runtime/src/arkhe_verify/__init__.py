@@ -92,6 +92,12 @@ def reject_observational_telemetry_payload(payload: Mapping[str, Any]) -> None:
 
 
 def _normalize_hash_hex(item: object) -> str:
+    """Normaliza um hash de prova MMR de 32 bytes para hexadecimal ASCII minúsculo estrito.
+
+    Quando ``item`` é ``str``, exige hexadecimal ASCII minúsculo canônico de 64 caracteres
+    (sem espaços, tabulações, quebras de linha ou letras maiúsculas), levantando
+    ``VerificationError`` em modo fail-closed caso contrário.
+    """
     if isinstance(item, str):
         raw = bytes.fromhex(item)
     elif isinstance(item, (bytes, bytearray)):
