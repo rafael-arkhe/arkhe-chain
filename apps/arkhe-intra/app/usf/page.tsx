@@ -3185,6 +3185,8 @@ function UsfUnifiedStudioContent() {
                     | 'agi-model-promotion')
                 : null
             }
+            activeFoundryView={activeView}
+            onSelectFoundryView={selectView}
           />
 
           {/* ================================================================
