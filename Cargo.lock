@@ -2755,6 +2755,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-sql",
+ "arkhe-strict-json",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",

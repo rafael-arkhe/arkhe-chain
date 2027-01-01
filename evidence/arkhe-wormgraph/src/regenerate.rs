@@ -61,6 +61,7 @@ pub fn advance_peaks(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointBinding {
     pub tenant_id: String,
     pub stream_id: String,
@@ -73,6 +74,7 @@ pub struct CheckpointBinding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SequencedRecord {
     pub append_sequence: u64,
     pub record_hash: Digest32,
@@ -715,7 +717,7 @@ pub fn write_pitr_backup_with_manifest(
 }
 
 /// Carrega o manifesto e os bytes brutos do backup em disco, validando `SHA-256` e `BLAKE3`
-/// antes da desserialização (`deny_unknown_fields`).
+/// antes da desserialização JSON estrita F0.1 (`arkhe-strict-json` + `deny_unknown_fields`).
 pub fn load_and_verify_pitr_backup(
     backup_path: &Path,
     manifest_path: &Path,
@@ -726,9 +728,11 @@ pub fn load_and_verify_pitr_backup(
             manifest_path.display()
         ))
     })?;
-    let manifest: PitrBackupManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
-        PitrError::InvalidFormat(format!("manifesto PITR inválido ou malformado: {e}"))
-    })?;
+    let manifest: PitrBackupManifest = arkhe_strict_json::from_slice_strict(
+        &manifest_bytes,
+        arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .map_err(|e| PitrError::InvalidFormat(format!("manifesto PITR inválido ou malformado: {e}")))?;
     if manifest.schema_version != PITR_BACKUP_MANIFEST_SCHEMA_VERSION {
         return Err(PitrError::InvalidFormat(format!(
             "schema_version do manifesto PITR divergente: esperado '{}', obtido '{}'",
@@ -765,7 +769,11 @@ pub fn load_and_verify_pitr_backup(
         )));
     }
 
-    let backup: SerializedPitrBackup = serde_json::from_slice(&raw_backup).map_err(|e| {
+    let backup: SerializedPitrBackup = arkhe_strict_json::from_slice_strict(
+        &raw_backup,
+        arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .map_err(|e| {
         PitrError::InvalidFormat(format!(
             "payload de backup PITR inválido ou malformado: {e}"
         ))
