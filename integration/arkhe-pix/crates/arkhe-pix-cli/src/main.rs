@@ -82,6 +82,9 @@ struct PspChannelArgs {
     /// Strict end-to-end HTTP/mTLS timeout in seconds.
     #[arg(long, default_value_t = 15)]
     timeout_secs: u64,
+    /// Permit loopback PSP endpoints (`localhost`, `127.0.0.0/8`, `::1`) for local integration tests (fail-closed default: false).
+    #[arg(long, default_value_t = false)]
+    allow_loopback: bool,
 }
 
 #[derive(Subcommand)]
@@ -271,7 +274,7 @@ fn setup_psp_client(
         channel_certificate_sha256: leaf_fp,
         server_ca_certs_pem: server_ca_pem,
         timeout: Duration::from_secs(channel.timeout_secs),
-        allow_loopback: false,
+        allow_loopback: channel.allow_loopback,
     })?);
 
     let mut client = NativeBcbClient::new(&channel.base_url).with_transport(transport);

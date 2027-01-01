@@ -21,12 +21,20 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::report_data::derive_report_data_with_domain;
-use crate::types::{Digest32, ReportData64};
+use crate::types::{Digest32, Ed25519PublicKey32, Ed25519Signature64, ReportData64};
 #[cfg(feature = "tdx")]
 use crate::{error::TeeError, error::TeeResult, quote_meta::TdxQuoteMetadata};
 
-/// Prefixo de separação de domínio para o resumo canônico de [`ModelAttestation`].
-pub const MODEL_ATTESTATION_DOMAIN: &[u8] = b"ARKHE-MODEL-ATTESTATION-V1";
+/// Prefixo de separação de domínio legado (v1) para o resumo de [`ModelAttestation`]
+/// (serialização anterior baseada em strings hexadecimais).
+pub const MODEL_ATTESTATION_DOMAIN_V1: &[u8] = b"ARKHE-MODEL-ATTESTATION-V1";
+
+/// Prefixo de separação de domínio vigente (v2) para o resumo canônico de [`ModelAttestation`],
+/// que hasheia diretamente os bytes brutos da chave pública (32 bytes) e da assinatura (64 bytes).
+pub const MODEL_ATTESTATION_DOMAIN_V2: &[u8] = b"ARKHE-MODEL-ATTESTATION-V2";
+
+/// Prefixo de separação de domínio canônico vigente para o resumo de [`ModelAttestation`].
+pub const MODEL_ATTESTATION_DOMAIN: &[u8] = MODEL_ATTESTATION_DOMAIN_V2;
 
 /// Prefixo de separação de domínio para a assinatura Ed25519 de cada [`SignedModelAdapter`].
 pub const MODEL_ADAPTER_SIG_DOMAIN: &[u8] = b"ARKHE-MODEL-ADAPTER-SIG-V1\0";
@@ -204,7 +212,7 @@ pub struct AacaModelBinding {
 
 /// Adaptador ativo (ex.: LoRA/PEFT) carregado sobre o modelo base, com assinatura Ed25519.
 ///
-/// Invariante canônica de codificação hexadecimal:
+/// Invariante canônica de codificação hexadecimal na serialização JSON:
 /// - `signer_pubkey_hex` deve conter exatamente 64 caracteres `[0-9a-f]` minúsculos, sem espaços;
 /// - `signature_hex` deve conter exatamente 128 caracteres `[0-9a-f]` minúsculos, sem espaços.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,12 +222,12 @@ pub struct SignedModelAdapter {
     pub adapter_id: String,
     /// Resumo SHA-256 (32 bytes) dos pesos imutáveis do adaptador.
     pub adapter_sha256: Digest32,
-    /// Chave pública Ed25519 (32 bytes) em hexadecimal canônico minúsculo estrito
-    /// (`[0-9a-f]`, exatamente 64 caracteres, sem whitespace).
-    pub signer_pubkey_hex: String,
-    /// Assinatura Ed25519 (64 bytes) em hexadecimal canônico minúsculo estrito
-    /// (`[0-9a-f]`, exatamente 128 caracteres, sem whitespace) sobre [`Self::signing_digest`].
-    pub signature_hex: String,
+    /// Chave pública Ed25519 (32 bytes) do signatário autorizado, serializada em hex minúsculo estrito.
+    #[serde(rename = "signer_pubkey_hex")]
+    pub signer_pubkey: Ed25519PublicKey32,
+    /// Assinatura Ed25519 (64 bytes) sobre [`Self::signing_digest`], serializada em hex minúsculo estrito.
+    #[serde(rename = "signature_hex")]
+    pub signature: Ed25519Signature64,
 }
 
 impl SignedModelAdapter {
@@ -262,15 +270,13 @@ impl SignedModelAdapter {
         Ok(Self {
             adapter_id,
             adapter_sha256,
-            signer_pubkey_hex: hex::encode(signing_key.verifying_key().to_bytes()),
-            signature_hex: hex::encode(signature.to_bytes()),
+            signer_pubkey: Ed25519PublicKey32::from(signing_key.verifying_key().to_bytes()),
+            signature: Ed25519Signature64::from(signature.to_bytes()),
         })
     }
 
-    /// Verifica em modo estritamente fail-closed a integridade do adaptador, a codificação
-    /// hexadecimal canônica minúscula estrita (`[0-9a-f]`, sem whitespace, 64 chars para
-    /// `signer_pubkey_hex` e 128 chars para `signature_hex`), a chave pública Ed25519
-    /// (rejeitando pontos de ordem fraca) e a assinatura via `verify_strict`.
+    /// Verifica em modo estritamente fail-closed a integridade do adaptador, a chave pública
+    /// Ed25519 (rejeitando pontos de ordem fraca) e a assinatura via `verify_strict`.
     pub fn verify_signature(
         &self,
         base_model_sha256: Digest32,
@@ -285,27 +291,21 @@ impl SignedModelAdapter {
                 adapter_id: self.adapter_id.clone(),
             });
         }
-        if self.signature_hex.is_empty() {
+        if self.signature.is_zero() {
             return Err(ModelAttestationError::MissingAdapterSignature {
                 adapter_id: self.adapter_id.clone(),
             });
         }
 
-        let vk = decode_verifying_key(&self.signer_pubkey_hex, &self.adapter_id)?;
+        let vk = verifying_key_from_bytes(self.signer_pubkey.as_bytes(), &self.adapter_id)?;
         if !trusted_signers.is_empty() && !trusted_signers.contains(&vk.to_bytes()) {
             return Err(ModelAttestationError::UntrustedAdapterSigner {
                 adapter_id: self.adapter_id.clone(),
-                signer_pubkey_hex: hex::encode(vk.to_bytes()),
+                signer_pubkey_hex: self.signer_pubkey.to_hex(),
             });
         }
 
-        let sig_arr = decode_canonical_lower_hex::<64>(&self.signature_hex).map_err(|reason| {
-            ModelAttestationError::InvalidAdapterSignature {
-                adapter_id: self.adapter_id.clone(),
-                reason,
-            }
-        })?;
-        let signature = Signature::from_bytes(&sig_arr);
+        let signature = Signature::from_bytes(self.signature.as_bytes());
 
         let digest = Self::signing_digest(base_model_sha256, trimmed_id, self.adapter_sha256);
         vk.verify_strict(digest.as_bytes(), &signature)
@@ -346,8 +346,8 @@ impl ModelAttestation {
         for adapter in &self.active_adapters {
             update_len_prefixed(&mut hasher, adapter.adapter_id.trim().as_bytes());
             update_len_prefixed(&mut hasher, adapter.adapter_sha256.as_bytes());
-            update_len_prefixed(&mut hasher, adapter.signer_pubkey_hex.trim().as_bytes());
-            update_len_prefixed(&mut hasher, adapter.signature_hex.trim().as_bytes());
+            update_len_prefixed(&mut hasher, adapter.signer_pubkey.as_bytes());
+            update_len_prefixed(&mut hasher, adapter.signature.as_bytes());
         }
         match &self.aaca_binding {
             Some(binding) => {
@@ -587,23 +587,11 @@ pub fn verify_model_attestation_quote(
     Ok(())
 }
 
-fn decode_verifying_key(
-    hex_str: &str,
+fn verifying_key_from_bytes(
+    arr: &[u8; 32],
     adapter_id: &str,
 ) -> Result<VerifyingKey, ModelAttestationError> {
-    if hex_str.is_empty() {
-        return Err(ModelAttestationError::InvalidAdapterSignerKey {
-            adapter_id: adapter_id.to_owned(),
-            reason: "chave pública ausente".into(),
-        });
-    }
-    let arr = decode_canonical_lower_hex::<32>(hex_str).map_err(|reason| {
-        ModelAttestationError::InvalidAdapterSignerKey {
-            adapter_id: adapter_id.to_owned(),
-            reason,
-        }
-    })?;
-    let vk = VerifyingKey::from_bytes(&arr).map_err(|err| {
+    let vk = VerifyingKey::from_bytes(arr).map_err(|err| {
         ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
             reason: format!("ponto Ed25519 inválido: {err}"),
@@ -618,23 +606,23 @@ fn decode_verifying_key(
     Ok(vk)
 }
 
-fn decode_canonical_lower_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
-    let expected_len = N * 2;
-    if raw.len() != expected_len {
-        return Err(format!(
-            "hexadecimal canônico deve ter exatamente {expected_len} caracteres ({N} bytes), obtido {}",
-            raw.len()
-        ));
+fn decode_verifying_key(
+    hex_str: &str,
+    adapter_id: &str,
+) -> Result<VerifyingKey, ModelAttestationError> {
+    if hex_str.is_empty() {
+        return Err(ModelAttestationError::InvalidAdapterSignerKey {
+            adapter_id: adapter_id.to_owned(),
+            reason: "chave pública ausente".into(),
+        });
     }
-    if !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(
-            "hexadecimal não canônico: apenas [0-9a-f] minúsculo sem whitespace é permitido".into(),
-        );
-    }
-    let bytes = hex::decode(raw).map_err(|err| format!("hexadecimal inválido: {err}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("esperado exatamente {N} bytes"))
+    let pk = Ed25519PublicKey32::from_hex(hex_str).map_err(|err| {
+        ModelAttestationError::InvalidAdapterSignerKey {
+            adapter_id: adapter_id.to_owned(),
+            reason: err.to_string(),
+        }
+    })?;
+    verifying_key_from_bytes(pk.as_bytes(), adapter_id)
 }
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {

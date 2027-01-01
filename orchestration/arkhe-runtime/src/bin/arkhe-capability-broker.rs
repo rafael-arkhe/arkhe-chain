@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
 use arkhe_runtime::{
-    canonical_submission::{CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig},
+    canonical_submission::{
+        CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig, ProtectedActionEnvelopeInputs,
+    },
     capability_broker_daemon::{
         enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
         HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
@@ -91,6 +93,9 @@ enum Commands {
         /// Allowed admin peer UID(s) for SO_PEERCRED authentication (defaults to broker EUID).
         #[arg(long)]
         allowed_admin_uid: Vec<u32>,
+        /// Allowlist explícita de UID(s) autorizados via SO_PEERCRED no socket dispatch (obrigatório; falha fechado se vazio).
+        #[arg(long)]
+        allowed_dispatch_uid: Vec<u32>,
         /// Allowed worker module ID(s) for payment evidence authorization.
         #[arg(long, default_value = "ap2-payment-worker")]
         allowed_module: Vec<String>,
@@ -129,6 +134,18 @@ enum Commands {
         /// Identificador do ator solicitante.
         #[arg(long, default_value = "arkhe-capability-broker")]
         actor: String,
+        /// Rótulo epistêmico `τ` não auto-autorizante (ou ARKHE_TAU_EPISTEMIC_LABEL).
+        #[arg(long)]
+        tau_epistemic_label: Option<String>,
+        /// Identificador lexical P9 do manifesto do adaptador (ou ARKHE_ADAPTER_MANIFEST_ID).
+        #[arg(long)]
+        adapter_manifest_id: Option<String>,
+        /// Caminho para arquivo JSON com `AgiProtocolDispatchEnvelope` (`P9->P8->P7-HLC->P6`) (ou ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+        #[arg(long)]
+        agi_protocol_envelope: Option<PathBuf>,
+        /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
+        #[arg(long)]
+        telemetry_json: Option<PathBuf>,
     },
 }
 
@@ -242,12 +259,13 @@ async fn run_serve(
     kms_token_env: Option<String>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
+    allowed_dispatch_uids: Vec<u32>,
     allowed_modules: Vec<String>,
     runtime_url: Option<String>,
     runtime_token: Option<String>,
 ) -> Result<(), String> {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
-        bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
+        bind_admin_listener, bind_dispatch_listener, serve_admin_listener, serve_dispatch_listener,
     };
 
     let canonical_runtime_url = if let Some(cfg) = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
@@ -269,6 +287,11 @@ async fn run_serve(
     let broker_euid = enforce_l1_uid_separation(agent_uid)?;
     if allowed_admin_uids.is_empty() {
         allowed_admin_uids.push(broker_euid);
+    }
+    if allowed_dispatch_uids.is_empty() {
+        return Err(
+            "FAIL_CLOSED: --allowed-dispatch-uid é obrigatório e não pode estar vazio".into(),
+        );
     }
 
     let channels_raw = fs::read_to_string(&channels_config).map_err(|e| {
@@ -320,7 +343,8 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone())?,
             )
         }
         JournalBackend::Postgres => {
@@ -340,14 +364,15 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone())?,
             )
         }
     };
     let initial_ks = state.broker.journal().global_kill_switch_state().await?;
 
-    let admin_listener = bind_restricted_socket(&admin_socket, 0o600)?;
-    let dispatch_listener = bind_restricted_socket(&dispatch_socket, 0o660)?;
+    let admin_listener = bind_admin_listener(&admin_socket, &state)?;
+    let dispatch_listener = bind_dispatch_listener(&dispatch_socket, &state)?;
 
     println!(
         "{}",
@@ -356,6 +381,7 @@ async fn run_serve(
             "brokerEuid": broker_euid,
             "isolatedFromAgentUid": agent_uid,
             "allowedAdminUids": allowed_admin_uids,
+            "allowedDispatchUids": allowed_dispatch_uids,
             "journalBackend": state.backend_description,
             "adminSocket": admin_socket.display().to_string(),
             "dispatchSocket": dispatch_socket.display().to_string(),
@@ -392,10 +418,13 @@ async fn run_serve(
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
     _payment_policy: PathBuf,
-    _signing_key: Option<PathBuf>,
-    _keys_dir: Option<PathBuf>,
+    _kms_url: Option<String>,
+    _kms_key_id: Option<String>,
+    _kms_public_key_hex: Option<String>,
+    _kms_token_env: Option<String>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
+    _allowed_dispatch_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
     _runtime_url: Option<String>,
     _runtime_token: Option<String>,
@@ -428,6 +457,7 @@ async fn run_admin(_socket: PathBuf, _action: AdminAction) -> Result<(), String>
     Err("arkhe-capability-broker admin Unix socket requires a Unix/Linux host".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_submit_action(
     runtime_url: Option<String>,
     runtime_token: Option<String>,
@@ -435,13 +465,31 @@ async fn run_submit_action(
     summary: String,
     trust_anchor: Option<String>,
     actor: String,
+    tau_epistemic_label: Option<String>,
+    adapter_manifest_id: Option<String>,
+    agi_protocol_envelope: Option<PathBuf>,
+    telemetry_json: Option<PathBuf>,
 ) -> Result<(), String> {
     let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
         .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let protected_inputs = ProtectedActionEnvelopeInputs::from_cli_or_env(
+        tau_epistemic_label,
+        adapter_manifest_id,
+        agi_protocol_envelope,
+        telemetry_json,
+    )?;
     let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
         .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
     let resp = client
-        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .submit_protected_action(
+            &capability,
+            &summary,
+            trust_anchor.as_deref(),
+            protected_inputs.tau_epistemic_label,
+            &protected_inputs.adapter_manifest_id,
+            protected_inputs.agi_protocol_envelope,
+            protected_inputs.telemetry,
+        )
         .await
         .map_err(|e| format!("falha ao submeter ação ao pipeline canônico: {e}"))?;
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
@@ -467,6 +515,7 @@ async fn main() {
             kms_token_env,
             agent_uid,
             allowed_admin_uid,
+            allowed_dispatch_uid,
             allowed_module,
             runtime_url,
             runtime_token,
@@ -486,6 +535,7 @@ async fn main() {
                 kms_token_env,
                 agent_uid,
                 allowed_admin_uid,
+                allowed_dispatch_uid,
                 allowed_module,
                 runtime_url,
                 runtime_token,
@@ -500,6 +550,10 @@ async fn main() {
             summary,
             trust_anchor,
             actor,
+            tau_epistemic_label,
+            adapter_manifest_id,
+            agi_protocol_envelope,
+            telemetry_json,
         } => {
             run_submit_action(
                 runtime_url,
@@ -508,6 +562,10 @@ async fn main() {
                 summary,
                 trust_anchor,
                 actor,
+                tau_epistemic_label,
+                adapter_manifest_id,
+                agi_protocol_envelope,
+                telemetry_json,
             )
             .await
         }
