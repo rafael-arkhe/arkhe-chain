@@ -173,6 +173,9 @@ async fn control_plane_returns_pt_br_errors() {
                 evidence: Arc::new(WormGraph::new()),
                 queue: Arc::new(FailingQueue),
                 telemetry_verifying_key: None,
+                agi_protocol_verifier: Arc::new(
+                    arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+                ),
             },
             token: TOKEN.into(),
             actor: "ops".into(),

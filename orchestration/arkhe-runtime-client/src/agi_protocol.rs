@@ -62,6 +62,9 @@ pub enum AgiProtocolRejectionCode {
     /// Falha de intenção ou *generation fencing* (`P6`): `generation_epoch` obsoleta,
     /// `K_idem` divergente/conflitante ou outbox sem `durable_fsync_confirmed`.
     IntentFenceStale,
+    /// Falha de vinculação de ator autenticado (`P8`): `canonical_agent_id` do envelope
+    /// diverge do ator autenticado esperado (`requested_by` / `state.actor`).
+    ActorIdentityMismatch,
 }
 
 impl AgiProtocolRejectionCode {
@@ -72,6 +75,7 @@ impl AgiProtocolRejectionCode {
             Self::UnverifiedIdentityScope => "UNVERIFIED_IDENTITY_SCOPE",
             Self::CausalFrontierBroken => "CAUSAL_FRONTIER_BROKEN",
             Self::IntentFenceStale => "INTENT_FENCE_STALE",
+            Self::ActorIdentityMismatch => "ACTOR_IDENTITY_MISMATCH",
         }
     }
 }
@@ -442,6 +446,30 @@ pub trait AgiProtocolVerifier: Send + Sync {
         envelope: &AgiProtocolDispatchEnvelope,
         observed_physical_ms: u64,
     ) -> Result<VerifiedAgiProtocolEnvelope, AgiProtocolError>;
+
+    /// Executa a verificação composta `P8 -> P7-HLC -> P6` vinculada ao ator autenticado
+    /// (`expected_actor`), rejeitando *fail-closed* com [`AgiProtocolRejectionCode::ActorIdentityMismatch`]
+    /// antes de qualquer mutação de estado quando `expected_actor` é vazio ou
+    /// `envelope.identity_binding.canonical_agent_id != expected_actor`.
+    fn verify_chain_for_actor(
+        &self,
+        envelope: &AgiProtocolDispatchEnvelope,
+        observed_physical_ms: u64,
+        expected_actor: &str,
+    ) -> Result<VerifiedAgiProtocolEnvelope, AgiProtocolError> {
+        if expected_actor.trim().is_empty()
+            || envelope.identity_binding.canonical_agent_id != expected_actor
+        {
+            return Err(AgiProtocolError::new(
+                AgiProtocolRejectionCode::ActorIdentityMismatch,
+                format!(
+                    "P8/AOS-IDENTITY-BINDING-001: canonical_agent_id ('{}') diverge do ator autenticado esperado ('{}')",
+                    envelope.identity_binding.canonical_agent_id, expected_actor
+                ),
+            ));
+        }
+        self.verify_chain(envelope, observed_physical_ms)
+    }
 
     /// Avança monotonicamente o piso de *generation fencing* (`P6`) para `target_resource`.
     fn advance_fencing_generation(

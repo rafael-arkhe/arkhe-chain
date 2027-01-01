@@ -1224,7 +1224,7 @@ pub struct GovernedGatewayState {
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
     pub evidence_reader: Arc<dyn EvidenceReader>,
     warden: Arc<dyn WardenClient>,
-    agi_protocol_verifier: Option<Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>>,
+    agi_protocol_verifier: Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
 }
@@ -1321,7 +1321,9 @@ impl GovernedGatewayState {
             evidence_mirror: None,
             evidence_reader,
             warden,
-            agi_protocol_verifier: None,
+            agi_protocol_verifier: Arc::new(
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+            ),
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
@@ -1332,7 +1334,7 @@ impl GovernedGatewayState {
         mut self,
         verifier: Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>,
     ) -> Self {
-        self.agi_protocol_verifier = Some(verifier);
+        self.agi_protocol_verifier = verifier;
         self
     }
 
@@ -2257,12 +2259,9 @@ async fn governed_execute(
     match req.agi_protocol_envelope.as_ref() {
         Some(envelope) => {
             let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
-            let verified = if let Some(verifier) = state.agi_protocol_verifier.as_deref() {
-                verifier.verify_chain(envelope, observed_physical_ms)
-            } else {
-                arkhe_runtime_client::StatefulAgiProtocolVerifier::new()
-                    .verify_chain(envelope, observed_physical_ms)
-            };
+            let verified = state
+                .agi_protocol_verifier
+                .verify_chain(envelope, observed_physical_ms);
             if let Err(err) = verified {
                 return Err(governed_error(
                     StatusCode::FORBIDDEN,
@@ -2273,9 +2272,8 @@ async fn governed_execute(
                 .with_field("reason", Value::String(err.to_string())));
             }
         }
-        None if arkhe_core::work::classify(&intent.intent_type)
-            == arkhe_core::work::Classification::Protected
-            && state.agi_protocol_verifier.is_some() =>
+        None if arkhe_kernel::classify(&intent.intent_type)
+            == arkhe_kernel::Classification::Protected =>
         {
             return Err(governed_error(
                 StatusCode::FORBIDDEN,

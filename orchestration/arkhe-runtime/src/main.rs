@@ -409,6 +409,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             evidence: store.clone(),
             queue: dispatch_queue.clone(),
             telemetry_verifying_key,
+            agi_protocol_verifier: Arc::new(
+                arkhe_runtime_client::StatefulAgiProtocolVerifier::new(),
+            ),
         },
         token: token.clone(),
         actor: actor.clone(),

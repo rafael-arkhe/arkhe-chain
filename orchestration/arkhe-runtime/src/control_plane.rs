@@ -780,6 +780,8 @@ pub struct ControlPlaneAdmission<E: EvidenceReader, Q: BrokerDispatchEnqueue> {
     pub queue: Arc<Q>,
     /// Chave pública Ed25519 imutável para verificar `SignedHostTelemetryBundle`.
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Verificador *fail-closed* de `AgiProtocolDispatchEnvelope` (`P8 -> P7-HLC -> P6`).
+    pub agi_protocol_verifier: Arc<dyn arkhe_runtime_client::AgiProtocolVerifier>,
 }
 
 impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
