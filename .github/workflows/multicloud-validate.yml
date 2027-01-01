@@ -51,6 +51,7 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/dependabot.yml'
       - '.github/workflows/multicloud-validate.yml'
+      - 'storage/sql/crates/arkhe-sql-pool/**'
   workflow_dispatch:
     inputs:
       # BEGIN GENERATED:release-policy-inputs
