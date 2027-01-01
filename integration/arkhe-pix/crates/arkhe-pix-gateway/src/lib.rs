@@ -196,16 +196,77 @@ impl PixGatewayServer {
     #[cfg(unix)]
     pub async fn serve_unix_with_shutdown<F>(
         self: Arc<Self>,
-        _listener: HardenedUnixListener,
-        _shutdown: F,
-        _max_requests: Option<usize>,
+        listener: HardenedUnixListener,
+        shutdown: F,
+        max_requests: Option<usize>,
     ) -> Result<(), GatewayServerError>
     where
         F: std::future::Future<Output = ()>,
     {
-        Err(GatewayServerError::InvalidConfig(
-            "hardened Unix listener dispatch not yet implemented",
-        ))
+        if max_requests == Some(0) {
+            return Ok(());
+        }
+
+        let Some(limit) = max_requests else {
+            let server = Arc::clone(&self);
+            listener
+                .serve_with_shutdown(shutdown, move |conn| {
+                    let server = Arc::clone(&server);
+                    async move {
+                        server.handle_hardened_unix_connection(conn).await;
+                    }
+                })
+                .await?;
+            return Ok(());
+        };
+
+        tokio::pin!(shutdown);
+        let mut served = 0usize;
+        let mut tasks = tokio::task::JoinSet::new();
+
+        while served < limit {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let conn = accepted?;
+                    served += 1;
+                    let server = Arc::clone(&self);
+                    tasks.spawn(async move {
+                        server.handle_hardened_unix_connection(conn).await;
+                    });
+                }
+            }
+            while tasks.try_join_next().is_some() {}
+        }
+
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn handle_hardened_unix_connection(
+        self: Arc<Self>,
+        conn: arkhe_safety_transport::HardenedUnixConnection,
+    ) {
+        let read_timeout = conn.read_timeout();
+        let write_timeout = conn.write_timeout();
+        let Ok((mut std_stream, guard)) = conn.into_std() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if std_stream.set_nonblocking(false).is_err() {
+                return;
+            }
+            let _ = std_stream.set_read_timeout(Some(read_timeout));
+            let _ = std_stream.set_write_timeout(Some(write_timeout));
+            if let Ok(now) = current_unix_secs() {
+                let _ = self.handle_stream(&mut std_stream, now);
+            }
+        })
+        .await;
     }
 
     /// Processes a single mutually authenticated HTTP/1.1 request on `stream`.

@@ -304,27 +304,126 @@ pub fn require_verifying_key(
     verifying_key.ok_or(TransportError::MissingVerifyingKey)
 }
 
-/// Cria e vincula um [`tokio::net::UnixListener`] com permissão estrita `0o600`.
+/// Cria e vincula um [`tokio::net::UnixListener`] com permissão estrita `0o700` no diretório
+/// pai dedicado (não-sticky), proteção anti-symlink fail-closed e permissão `0o600` no socket.
 ///
-/// Se a aplicação ou verificação da permissão `0o600` falhar, remove o socket e retorna erro.
+/// Se qualquer verificação anti-symlink ou de permissão `0o700`/`0o600` falhar, remove o socket
+/// recém-criado e retorna erro.
 #[cfg(unix)]
 pub fn bind_restricted_unix_listener(
     socket_path: &Path,
 ) -> Result<tokio::net::UnixListener, TransportError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            match std::fs::symlink_metadata(parent) {
+                Ok(parent_meta) => {
+                    if parent_meta.file_type().is_symlink() {
+                        return Err(TransportError::Io(format!(
+                            "diretório pai do socket Unix {} é um symlink (rejeitado fail-closed)",
+                            parent.display()
+                        )));
+                    }
+                    if !parent_meta.is_dir() {
+                        return Err(TransportError::Io(format!(
+                            "diretório pai do socket Unix {} não é um diretório",
+                            parent.display()
+                        )));
+                    }
+                    let full_mode = parent_meta.permissions().mode() & 0o7777;
+                    if (full_mode & 0o1000) == 0 && parent_meta.uid() == current_effective_uid() {
+                        if (full_mode & 0o777) != 0o700 {
+                            std::fs::set_permissions(
+                                parent,
+                                std::fs::Permissions::from_mode(0o700),
+                            )
+                            .map_err(|e| {
+                                TransportError::Io(format!(
+                                    "falha ao restringir permissões 0o700 em {}: {e}",
+                                    parent.display()
+                                ))
+                            })?;
+                        }
+                        let verified = std::fs::symlink_metadata(parent).map_err(|e| {
+                            TransportError::Io(format!(
+                                "falha ao verificar metadados de {}: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                        if verified.file_type().is_symlink()
+                            || (verified.permissions().mode() & 0o777) != 0o700
+                        {
+                            return Err(TransportError::Io(format!(
+                                "diretório pai do socket Unix {} não atende 0o700 anti-symlink",
+                                parent.display()
+                            )));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(parent).map_err(|err| {
+                        TransportError::Io(format!(
+                            "falha ao criar diretório do socket {}: {err}",
+                            parent.display()
+                        ))
+                    })?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|err| {
+                            TransportError::Io(format!(
+                                "falha ao restringir permissões 0o700 em {}: {err}",
+                                parent.display()
+                            ))
+                        })?;
+                    let verified = std::fs::symlink_metadata(parent).map_err(|err| {
+                        TransportError::Io(format!(
+                            "falha ao verificar metadados de {}: {err}",
+                            parent.display()
+                        ))
+                    })?;
+                    if verified.file_type().is_symlink()
+                        || (verified.permissions().mode() & 0o777) != 0o700
+                    {
+                        return Err(TransportError::Io(format!(
+                            "diretório pai do socket Unix {} não atende 0o700 anti-symlink",
+                            parent.display()
+                        )));
+                    }
+                }
+                Err(e) => {
+                    return Err(TransportError::Io(format!(
+                        "falha ao inspecionar diretório pai do socket {}: {e}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(TransportError::Io(format!(
+                    "caminho do socket Unix {} é um symlink (rejeitado fail-closed)",
+                    socket_path.display()
+                )));
+            }
+            std::fs::remove_file(socket_path).map_err(|e| {
                 TransportError::Io(format!(
-                    "falha ao criar diretório do socket {}: {e}",
-                    parent.display()
+                    "falha ao remover socket Unix anterior {}: {e}",
+                    socket_path.display()
                 ))
             })?;
         }
-    }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TransportError::Io(format!(
+                "falha ao inspecionar caminho do socket Unix {}: {e}",
+                socket_path.display()
+            )));
+        }
     }
 
     let listener = tokio::net::UnixListener::bind(socket_path).map_err(|e| {
@@ -342,13 +441,20 @@ pub fn bind_restricted_unix_listener(
         )));
     }
 
-    let meta = std::fs::metadata(socket_path).map_err(|e| {
+    let meta = std::fs::symlink_metadata(socket_path).map_err(|e| {
         let _ = std::fs::remove_file(socket_path);
         TransportError::Io(format!(
             "falha ao verificar metadados de {}: {e}",
             socket_path.display()
         ))
     })?;
+    if meta.file_type().is_symlink() {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(TransportError::Io(format!(
+            "caminho do socket Unix {} tornou-se symlink pós-bind (rejeitado fail-closed)",
+            socket_path.display()
+        )));
+    }
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         let _ = std::fs::remove_file(socket_path);
@@ -852,5 +958,59 @@ mod tests {
                 .await
                 .unwrap_err();
         assert_eq!(timeout_err, TransportError::WriteTimeout { timeout_ms: 30 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restricted_unix_listener_enforces_0700_parent_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "arkhe-safety-transport-hardened-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Diretório pai criado automaticamente recebe 0o700 e socket recebe 0o600.
+        let sock_dir = base.join("dedicated");
+        let sock_path = sock_dir.join("service.sock");
+        let listener = bind_restricted_unix_listener(&sock_path)
+            .expect("vincular socket em diretório dedicado");
+        let dir_mode = std::fs::symlink_metadata(&sock_dir)
+            .expect("metadados do diretório pai")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::symlink_metadata(&sock_path)
+            .expect("metadados do socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+        drop(listener);
+
+        // 2. Symlink no caminho do socket (inclusive pendente) é rejeitado fail-closed.
+        let dangling_link = sock_dir.join("dangling.sock");
+        symlink(sock_dir.join("nonexistent-target"), &dangling_link)
+            .expect("criar symlink pendente");
+        let err = bind_restricted_unix_listener(&dangling_link)
+            .expect_err("symlink no socket deve ser rejeitado");
+        assert!(
+            matches!(&err, TransportError::Io(msg) if msg.contains("symlink")),
+            "esperado erro anti-symlink, obtido: {err:?}"
+        );
+
+        // 3. Symlink no diretório pai é rejeitado fail-closed.
+        let symlink_parent = base.join("parent-link");
+        symlink(&sock_dir, &symlink_parent).expect("criar symlink de diretório pai");
+        let err = bind_restricted_unix_listener(&symlink_parent.join("child.sock"))
+            .expect_err("diretório pai symlink deve ser rejeitado");
+        assert!(
+            matches!(&err, TransportError::Io(msg) if msg.contains("symlink")),
+            "esperado erro anti-symlink no diretório pai, obtido: {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
