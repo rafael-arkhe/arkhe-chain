@@ -61,6 +61,7 @@ pub fn advance_peaks(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointBinding {
     pub tenant_id: String,
     pub stream_id: String,
@@ -73,6 +74,7 @@ pub struct CheckpointBinding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SequencedRecord {
     pub append_sequence: u64,
     pub record_hash: Digest32,
