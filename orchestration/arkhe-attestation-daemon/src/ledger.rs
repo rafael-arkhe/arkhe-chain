@@ -135,11 +135,16 @@ pub enum LedgerError {
     },
     #[error("FAIL_CLOSED: violação de faixa de inteiro no campo {field} (valor={value})")]
     IntegerRangeViolation { field: &'static str, value: String },
+    #[error(
+        "FAIL_CLOSED: operação de mutação '{0}' bloqueada em snapshot somente-leitura (DB-T19)"
+    )]
+    ReadOnlySnapshotViolation(&'static str),
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
 pub struct AttestationLedger {
     conn: Mutex<Connection>,
+    read_only: bool,
 }
 
 impl AttestationLedger {
@@ -153,6 +158,24 @@ impl AttestationLedger {
     pub fn open_in_memory() -> Result<Self, LedgerError> {
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn)
+    }
+
+    /// Abre um snapshot estritamente somente-leitura (`DB-T19` / `DB-ASI-I04` / `DB-ASI-I09`)
+    /// sobre o banco SQLite existente em `path`, usando `OpenFlags::SQLITE_OPEN_READ_ONLY`
+    /// e `PRAGMA query_only = ON`, rejeitando fail-closed qualquer tentativa de mutação.
+    pub fn open_read_only_snapshot(_path: &Path) -> Result<Self, LedgerError> {
+        unimplemented!("DB-T19: AttestationLedger::open_read_only_snapshot pendente")
+    }
+
+    /// Indica se esta instância do razão foi aberta em modo snapshot somente-leitura (`DB-T19`).
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Consulta diretamente no SQLite se `PRAGMA query_only` está ativo (`1`).
+    pub fn query_only_enabled(&self) -> Result<bool, LedgerError> {
+        unimplemented!("DB-T19: AttestationLedger::query_only_enabled pendente")
     }
 
     fn init_connection(conn: Connection) -> Result<Self, LedgerError> {
@@ -182,6 +205,7 @@ impl AttestationLedger {
         Self::ensure_replay_journal_model_attestation_column(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_only: false,
         })
     }
 

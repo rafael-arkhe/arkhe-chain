@@ -34,6 +34,7 @@ use arkhe_exec_adapter::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
+pub use arkhe_wormgraph::retention::ERR_UNSAFE_RECLAIM_SEQ;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,6 +181,8 @@ pub enum DispatchOutboxError {
     NotFound(String),
     #[error("FAIL_CLOSED: erro de persistência no outbox durável: {0}")]
     Storage(String),
+    #[error("{0}")]
+    UnsafeWalTruncation(String),
 }
 
 /// Contrato de outbox durável para o despacho HTTP direto em [`ExecAdapterCapabilityExecutor`].
@@ -693,6 +696,15 @@ pub enum OutboxActorCommand {
     SaturateBloomFilterForKey {
         idempotency_key: String,
         reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
+    /// Solicita compactação/truncamento explícito do WAL do outbox até
+    /// `requested_truncate_seq`, enforçando em modo fail-closed a barreira
+    /// `min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / [`ERR_UNSAFE_RECLAIM_SEQ`]).
+    CompactWalBounded {
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, DispatchOutboxError>>,
     },
 }
 
@@ -1238,6 +1250,19 @@ impl OutboxWalActor {
                     let result = self.handle_saturate_bloom_filter_for_key(&idempotency_key);
                     let _ = reply.send(result);
                 }
+                OutboxActorCommand::CompactWalBounded {
+                    requested_truncate_seq,
+                    checkpoint_seq,
+                    replication_ack_seq,
+                    reply,
+                } => {
+                    let result = self.handle_compact_wal_bounded(
+                        requested_truncate_seq,
+                        checkpoint_seq,
+                        replication_ack_seq,
+                    );
+                    let _ = reply.send(result);
+                }
             }
         }
     }
@@ -1291,6 +1316,17 @@ impl OutboxWalActor {
         let saturated_bits = self.bloom_filter.probe_positions(idempotency_key).len();
         self.bloom_filter.insert(idempotency_key);
         Ok(saturated_bits)
+    }
+
+    fn handle_compact_wal_bounded(
+        &mut self,
+        _requested_truncate_seq: u64,
+        _checkpoint_seq: u64,
+        _replication_ack_seq: u64,
+    ) -> Result<u64, DispatchOutboxError> {
+        Err(DispatchOutboxError::Storage(
+            "DB-T22: handle_compact_wal_bounded pendente".into(),
+        ))
     }
 
     fn rollback_entry(
@@ -2027,6 +2063,24 @@ impl FileDurableDispatchOutbox {
         let idempotency_key = idempotency_key.to_owned();
         self.send_command(|reply| OutboxActorCommand::SaturateBloomFilterForKey {
             idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Solicita compactação/truncamento explícito do WAL do outbox até
+    /// `requested_truncate_seq`, acoplando a barreira fail-closed
+    /// `min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / [`ERR_UNSAFE_RECLAIM_SEQ`]).
+    pub async fn compact_wal_bounded(
+        &self,
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+    ) -> Result<u64, DispatchOutboxError> {
+        self.send_command(|reply| OutboxActorCommand::CompactWalBounded {
+            requested_truncate_seq,
+            checkpoint_seq,
+            replication_ack_seq,
             reply,
         })
         .await
