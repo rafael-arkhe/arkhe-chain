@@ -1223,6 +1223,195 @@ func BenchmarkGetEvidence304(b *testing.B) {
 	}
 }
 
+// helperDeterministicMLDSA65Tag gera uma assinatura sintética determinística de
+// exatamente MLDSA65SignatureSize (3309) bytes vinculada a (pubKey, message, fips204Context)
+// para validar o contrato fail-closed do StaticHybridVerifier sem dependências externas.
+func helperDeterministicMLDSA65Tag(pubKey, message, fips204Context []byte) []byte {
+	sig := make([]byte, MLDSA65SignatureSize)
+	h := sha256.New()
+	_, _ = h.Write([]byte("ARKHE_TEST_ML_DSA_65_V1\x00"))
+	_, _ = h.Write(pubKey)
+	_, _ = h.Write([]byte{0x00})
+	_, _ = h.Write(fips204Context)
+	_, _ = h.Write([]byte{0x00})
+	_, _ = h.Write(message)
+	sum := h.Sum(nil)
+	copy(sig[:len(sum)], sum)
+	return sig
+}
+
+func helperDeterministicMLDSA65Verifier(pubKey, message, signature, fips204Context []byte) error {
+	if len(pubKey) != MLDSA65PublicKeySize || len(signature) != MLDSA65SignatureSize || len(fips204Context) == 0 {
+		return errors.New("parâmetros ML-DSA-65 inválidos")
+	}
+	expected := helperDeterministicMLDSA65Tag(pubKey, message, fips204Context)
+	if !bytes.Equal(expected, signature) {
+		return errors.New("assinatura ML-DSA-65 inválida")
+	}
+	return nil
+}
+
+func TestConsumerHybridPQCFailClosedDowngradePartialAndSuccess(t *testing.T) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("falha ao gerar chave Ed25519: %v", err)
+	}
+	mlPub := bytes.Repeat([]byte{0x65}, MLDSA65PublicKeySize)
+
+	store := NewInMemoryEvidenceStore()
+	verifier := NewStaticHybridVerifier(
+		map[string]HybridPublicKey{
+			"key-pqc-1": {
+				Ed25519: edPub,
+				MLDSA65: mlPub,
+			},
+		},
+		SignaturePolicyPQCStrict,
+		helperDeterministicMLDSA65Verifier,
+	)
+	handler := NewHandler(Config{
+		Store:      store,
+		Verifier:   verifier,
+		RLSAuditor: NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL),
+		Metrics:    NewPrometheusMetrics(),
+	})
+
+	postEnvelope := func(env SignedEvidenceEnvelope) *httptest.ResponseRecorder {
+		bodyBytes, err := json.Marshal(env)
+		if err != nil {
+			t.Fatalf("falha ao serializar envelope: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderTenantID, env.TenantID)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rawPayload := `{"k":"v","n":1}`
+	canonical, err := CanonicalizeJCS([]byte(rawPayload))
+	if err != nil {
+		t.Fatalf("falha JCS: %v", err)
+	}
+	digest := sha256.Sum256(canonical)
+	digestHex := hex.EncodeToString(digest[:])
+	edSig := ed25519.Sign(edPriv, canonical)
+	mlSig := helperDeterministicMLDSA65Tag(mlPub, canonical, []byte(DefaultEvidenceFIPS204Context))
+
+	// 1. Downgrade clássico ED25519 isolado DEVE falhar fail-closed (422) sob SignaturePolicyPQCStrict.
+	downgradeEnv := SignedEvidenceEnvelope{
+		EnvelopeVersion: EnvelopeVersionV1,
+		TenantID:        "tenant-pqc",
+		IdempotencyKey:  "idem-pqc-downgrade",
+		EvidenceType:    "aaca.pqc.audit",
+		Payload:         json.RawMessage(rawPayload),
+		PayloadSHA256:   digestHex,
+		Signature: DetachedSignature{
+			Algorithm: SignatureAlgorithmEd25519,
+			KeyID:     "key-pqc-1",
+			Value:     base64.StdEncoding.EncodeToString(edSig),
+		},
+	}
+	if rec := postEnvelope(downgradeEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para downgrade ED25519 sob pqc_strict, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Algoritmo desconhecido DEVE falhar fail-closed (422).
+	unknownAlgEnv := downgradeEnv
+	unknownAlgEnv.IdempotencyKey = "idem-pqc-unknown-alg"
+	unknownAlgEnv.Signature.Algorithm = "RSA_PSS_2048"
+	if rec := postEnvelope(unknownAlgEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para algoritmo desconhecido, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Assinatura híbrida parcial (sem MLDSA65Value) DEVE falhar fail-closed (422).
+	partialEnv := downgradeEnv
+	partialEnv.IdempotencyKey = "idem-pqc-partial-missing"
+	partialEnv.Signature = DetachedSignature{
+		Algorithm:      SignatureAlgorithmHybridEd25519MLDSA65,
+		KeyID:          "key-pqc-1",
+		Value:          base64.StdEncoding.EncodeToString(edSig),
+		FIPS204Context: DefaultEvidenceFIPS204Context,
+	}
+	if rec := postEnvelope(partialEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para assinatura híbrida parcial sem ML-DSA-65, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Assinatura híbrida com ML-DSA-65 corrompido DEVE falhar fail-closed (422).
+	badMLSig := append([]byte(nil), mlSig...)
+	badMLSig[0] ^= 0xff
+	corruptedMLEnv := partialEnv
+	corruptedMLEnv.IdempotencyKey = "idem-pqc-corrupted-ml"
+	corruptedMLEnv.Signature.MLDSA65Value = base64.StdEncoding.EncodeToString(badMLSig)
+	if rec := postEnvelope(corruptedMLEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para híbrida com ML-DSA-65 corrompido, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Assinatura híbrida com Ed25519 corrompido DEVE falhar fail-closed (422).
+	badEdSig := append([]byte(nil), edSig...)
+	badEdSig[0] ^= 0xff
+	corruptedEdEnv := partialEnv
+	corruptedEdEnv.IdempotencyKey = "idem-pqc-corrupted-ed"
+	corruptedEdEnv.Signature.Value = base64.StdEncoding.EncodeToString(badEdSig)
+	corruptedEdEnv.Signature.MLDSA65Value = base64.StdEncoding.EncodeToString(mlSig)
+	if rec := postEnvelope(corruptedEdEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para híbrida com Ed25519 corrompido, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Contexto FIPS 204 vazio DEVE falhar fail-closed (422).
+	emptyCtxEnv := partialEnv
+	emptyCtxEnv.IdempotencyKey = "idem-pqc-empty-ctx"
+	emptyCtxEnv.Signature.MLDSA65Value = base64.StdEncoding.EncodeToString(mlSig)
+	emptyCtxEnv.Signature.FIPS204Context = ""
+	if rec := postEnvelope(emptyCtxEnv); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para contexto FIPS 204 vazio, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Assinatura híbrida válida HYBRID_ED25519_ML_DSA_65 DEVE ser aceita (201 Created).
+	validHybridEnv := partialEnv
+	validHybridEnv.IdempotencyKey = "idem-pqc-hybrid-ok"
+	validHybridEnv.Signature.MLDSA65Value = base64.StdEncoding.EncodeToString(mlSig)
+	if rec := postEnvelope(validHybridEnv); rec.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 para HYBRID_ED25519_ML_DSA_65 válido, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Assinatura pura válida ML_DSA_65 DEVE ser aceita (201 Created).
+	validMLEnv := downgradeEnv
+	validMLEnv.IdempotencyKey = "idem-pqc-mldsa65-ok"
+	validMLEnv.Signature = DetachedSignature{
+		Algorithm:      SignatureAlgorithmMLDSA65,
+		KeyID:          "key-pqc-1",
+		Value:          base64.StdEncoding.EncodeToString(mlSig),
+		FIPS204Context: DefaultEvidenceFIPS204Context,
+	}
+	if rec := postEnvelope(validMLEnv); rec.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 para ML_DSA_65 válido, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Modo legado pré-2028 explícito permite ED25519 válido (201 Created).
+	legacyVerifier := NewStaticHybridVerifier(
+		map[string]HybridPublicKey{"key-pqc-1": {Ed25519: edPub}},
+		SignaturePolicyLegacyAllowEd25519,
+		nil,
+	)
+	legacyHandler := NewHandler(Config{
+		Store:      NewInMemoryEvidenceStore(),
+		Verifier:   legacyVerifier,
+		RLSAuditor: NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL),
+		Metrics:    NewPrometheusMetrics(),
+	})
+	bodyBytes, _ := json.Marshal(downgradeEnv)
+	req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderTenantID, downgradeEnv.TenantID)
+	rec := httptest.NewRecorder()
+	legacyHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 para ED25519 sob política legada explícita, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestConsumerAacaEvidencesPQCMigrationContract valida que a migração aditiva PQC
 // (20270101000002_aaca_evidences_pqc_algorithms.sql) expande signature_algorithm para o
 // conjunto fechado ('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65') sem enfraquecer

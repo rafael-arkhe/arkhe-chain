@@ -316,18 +316,127 @@ impl ResetLatchOrder {
     pub fn sign(&self, signing_key: &SigningKey) -> Result<SignedWardenOrder, WardenError> {
         SignedWardenOrder::sign(self.to_order_payload(), signing_key)
     }
+
+    /// Assina a ordem de reset de latch em modo híbrido (`HYBRID_ED25519_ML_DSA_65`).
+    pub fn sign_hybrid(
+        &self,
+        ed25519_signing_key: &SigningKey,
+        ml_dsa_65_secret_key: &arkhe_pqc_core::MlDsa65PrivateKey,
+    ) -> Result<SignedWardenOrder, WardenError> {
+        SignedWardenOrder::sign_hybrid(
+            self.to_order_payload(),
+            ed25519_signing_key,
+            ml_dsa_65_secret_key,
+        )
+    }
+
+    /// Assina a ordem de reset de latch em modo pós-quântico puro (`ML_DSA_65`).
+    pub fn sign_ml_dsa_65(
+        &self,
+        ml_dsa_65_secret_key: &arkhe_pqc_core::MlDsa65PrivateKey,
+    ) -> Result<SignedWardenOrder, WardenError> {
+        SignedWardenOrder::sign_ml_dsa_65(self.to_order_payload(), ml_dsa_65_secret_key)
+    }
 }
 
-/// Ordem Warden assinada em Ed25519 pronta para validação em W1 e transporte IPC.
+/// Contexto FIPS 204 canônico não vazio para assinatura ML-DSA-65 de ordens Warden (`W1`/`W4`).
+pub const WARDEN_ORDER_FIPS204_CONTEXT: &[u8] = b"arkhe-warden-order-v1";
+
+/// Algoritmo criptográfico de assinatura aceito no envelope [`SignedWardenOrder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WardenSignatureAlgorithm {
+    /// Assinatura clássica Ed25519 (permitida apenas sob modo legado pré-2028).
+    #[default]
+    #[serde(rename = "ED25519")]
+    Ed25519,
+    /// Assinatura pós-quântica pura NIST FIPS 204 ML-DSA-65.
+    #[serde(rename = "ML_DSA_65")]
+    MlDsa65,
+    /// Assinatura híbrida fail-closed exigindo Ed25519 + ML-DSA-65 simultaneamente.
+    #[serde(rename = "HYBRID_ED25519_ML_DSA_65")]
+    HybridEd25519MlDsa65,
+}
+
+impl WardenSignatureAlgorithm {
+    /// Representação textual canônica do algoritmo.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ED25519",
+            Self::MlDsa65 => "ML_DSA_65",
+            Self::HybridEd25519MlDsa65 => "HYBRID_ED25519_ML_DSA_65",
+        }
+    }
+}
+
+/// Política de transição pós-quântica aplicada na validação de ordens Warden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardenPqcPolicy {
+    /// Modo legado pré-2028: aceita `ED25519`, `ML_DSA_65` e `HYBRID_ED25519_ML_DSA_65`.
+    LegacyAllowEd25519,
+    /// Modo PQC estrito (padrão pós-2027): rejeita `ED25519` isolado em modo fail-closed.
+    #[default]
+    PqcStrict,
+}
+
+/// Material de chave confiável de uma autoridade Warden (Ed25519, ML-DSA-65 ou híbrido).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedWardenAuthorityKey {
+    pub ed25519_key: Option<VerifyingKey>,
+    pub ml_dsa_65_public_key: Option<Vec<u8>>,
+    pub role: Option<AuthorityRole>,
+}
+
+impl TrustedWardenAuthorityKey {
+    /// Cria uma credencial de autoridade híbrida (Ed25519 + ML-DSA-65).
+    pub fn hybrid(
+        ed25519_key: VerifyingKey,
+        ml_dsa_65_public_key: Vec<u8>,
+        role: Option<AuthorityRole>,
+    ) -> Self {
+        Self {
+            ed25519_key: Some(ed25519_key),
+            ml_dsa_65_public_key: Some(ml_dsa_65_public_key),
+            role,
+        }
+    }
+
+    /// Cria uma credencial de autoridade exclusivamente ML-DSA-65.
+    pub fn ml_dsa_65_only(ml_dsa_65_public_key: Vec<u8>, role: Option<AuthorityRole>) -> Self {
+        Self {
+            ed25519_key: None,
+            ml_dsa_65_public_key: Some(ml_dsa_65_public_key),
+            role,
+        }
+    }
+
+    /// Cria uma credencial legada Ed25519 (rejeitada sob [`WardenPqcPolicy::PqcStrict`]).
+    pub fn legacy_ed25519(ed25519_key: VerifyingKey, role: Option<AuthorityRole>) -> Self {
+        Self {
+            ed25519_key: Some(ed25519_key),
+            ml_dsa_65_public_key: None,
+            role,
+        }
+    }
+}
+
+/// Ordem Warden assinada pronta para validação em W1 e transporte IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedWardenOrder {
     pub payload: WardenOrderPayload,
+    #[serde(default)]
+    pub algorithm: WardenSignatureAlgorithm,
+    #[serde(default)]
     pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_65_signature_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fips204_context: Option<String>,
 }
 
 impl SignedWardenOrder {
-    /// Assina uma ordem Warden com a chave Ed25519 do emissor autorizado.
+    /// Assina uma ordem Warden com a chave Ed25519 do emissor autorizado (modo legado).
     pub fn sign(
         payload: WardenOrderPayload,
         signing_key: &SigningKey,
@@ -336,7 +445,58 @@ impl SignedWardenOrder {
         let sig: Signature = signing_key.sign(&bytes);
         Ok(Self {
             payload,
+            algorithm: WardenSignatureAlgorithm::Ed25519,
             signature_hex: hex::encode(sig.to_bytes()),
+            ml_dsa_65_signature_hex: None,
+            fips204_context: None,
+        })
+    }
+
+    /// Assina uma ordem Warden em modo híbrido fail-closed (`HYBRID_ED25519_ML_DSA_65`)
+    /// usando `arkhe-pqc-core` com contexto FIPS 204 não vazio [`WARDEN_ORDER_FIPS204_CONTEXT`].
+    pub fn sign_hybrid(
+        payload: WardenOrderPayload,
+        ed25519_signing_key: &SigningKey,
+        ml_dsa_65_secret_key: &arkhe_pqc_core::MlDsa65PrivateKey,
+    ) -> Result<Self, WardenError> {
+        let bytes = payload.canonical_signing_bytes()?;
+        let ed_sig: Signature = ed25519_signing_key.sign(&bytes);
+        let ml_sig = ml_dsa_65_secret_key
+            .sign_deterministic(&bytes, WARDEN_ORDER_FIPS204_CONTEXT)
+            .map_err(|e| WardenError::InvalidOrderSignature {
+                reason: format!("falha ao assinar ordem Warden com ML-DSA-65: {e}"),
+            })?;
+        Ok(Self {
+            payload,
+            algorithm: WardenSignatureAlgorithm::HybridEd25519MlDsa65,
+            signature_hex: hex::encode(ed_sig.to_bytes()),
+            ml_dsa_65_signature_hex: Some(hex::encode(ml_sig)),
+            fips204_context: Some(
+                String::from_utf8_lossy(WARDEN_ORDER_FIPS204_CONTEXT).into_owned(),
+            ),
+        })
+    }
+
+    /// Assina uma ordem Warden em modo pós-quântico puro (`ML_DSA_65`) usando `arkhe-pqc-core`
+    /// com contexto FIPS 204 não vazio [`WARDEN_ORDER_FIPS204_CONTEXT`].
+    pub fn sign_ml_dsa_65(
+        payload: WardenOrderPayload,
+        ml_dsa_65_secret_key: &arkhe_pqc_core::MlDsa65PrivateKey,
+    ) -> Result<Self, WardenError> {
+        let bytes = payload.canonical_signing_bytes()?;
+        let ml_sig = ml_dsa_65_secret_key
+            .sign_deterministic(&bytes, WARDEN_ORDER_FIPS204_CONTEXT)
+            .map_err(|e| WardenError::InvalidOrderSignature {
+                reason: format!("falha ao assinar ordem Warden com ML-DSA-65: {e}"),
+            })?;
+        Ok(Self {
+            payload,
+            algorithm: WardenSignatureAlgorithm::MlDsa65,
+            signature_hex: String::new(),
+            ml_dsa_65_signature_hex: Some(hex::encode(ml_sig)),
+            fips204_context: Some(
+                String::from_utf8_lossy(WARDEN_ORDER_FIPS204_CONTEXT).into_owned(),
+            ),
         })
     }
 }
@@ -490,6 +650,14 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
         })?;
 
         // 1. Verificação estrita da assinatura Ed25519 antes de registrar estado anti-replay.
+        if order.algorithm != WardenSignatureAlgorithm::Ed25519 {
+            return Err(WardenError::InvalidOrderSignature {
+                reason: format!(
+                    "validador Ed25519 legado rejeita algoritmo {}",
+                    order.algorithm.as_str()
+                ),
+            });
+        }
         let signing_bytes = payload.canonical_signing_bytes()?;
         let signature = decode_ed25519_order_signature(&order.signature_hex)?;
         verifying_key
@@ -517,6 +685,262 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
 
         // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed em RAM
         //    (fail-closed em envenenamento de lock).
+        let expires_at = payload.issued_at.saturating_add(effective_max_age);
+        let mut seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        seen.retain(|_, &mut entry_expires_at| entry_expires_at >= now_secs);
+        if seen.contains_key(&payload.order_id) {
+            return Err(WardenError::ReplayedOrder {
+                order_id: payload.order_id.clone(),
+            });
+        }
+        if self.max_seen_order_ids == 0 || seen.len() >= self.max_seen_order_ids {
+            return Err(WardenError::SeenOrderCapacityExceeded {
+                active_entries: seen.len(),
+                max_entries: self.max_seen_order_ids,
+            });
+        }
+        seen.insert(payload.order_id.clone(), expires_at);
+
+        let digest = *blake3::hash(&signing_bytes).as_bytes();
+        Ok(ValidatedWardenOrder {
+            payload: payload.clone(),
+            order_digest: digest,
+        })
+    }
+}
+
+/// Validador híbrido/PQC fail-closed de W1 (`WardenOrderValidator`) suportando
+/// `HYBRID_ED25519_ML_DSA_65`, `ML_DSA_65` e `ED25519` legado (apenas sob
+/// [`WardenPqcPolicy::LegacyAllowEd25519`]).
+pub struct HybridWardenOrderValidator {
+    trusted_authorities: BTreeMap<String, TrustedWardenAuthorityKey>,
+    pqc_policy: WardenPqcPolicy,
+    max_order_age_secs: u64,
+    max_clock_skew_secs: u64,
+    max_seen_order_ids: usize,
+    seen_order_ids: Mutex<HashMap<String, u64>>,
+}
+
+impl HybridWardenOrderValidator {
+    /// Cria um validador híbrido em modo fail-closed [`WardenPqcPolicy::PqcStrict`].
+    pub fn new(
+        trusted_authorities: BTreeMap<String, TrustedWardenAuthorityKey>,
+        max_order_age_secs: u64,
+        max_clock_skew_secs: u64,
+    ) -> Self {
+        Self {
+            trusted_authorities,
+            pqc_policy: WardenPqcPolicy::PqcStrict,
+            max_order_age_secs,
+            max_clock_skew_secs,
+            max_seen_order_ids: DEFAULT_MAX_SEEN_ORDER_IDS,
+            seen_order_ids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Define explicitamente a política PQC ([`WardenPqcPolicy::PqcStrict`] ou
+    /// [`WardenPqcPolicy::LegacyAllowEd25519`]).
+    pub fn with_pqc_policy(mut self, pqc_policy: WardenPqcPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
+    }
+
+    /// Configura explicitamente o teto máximo fail-closed de entradas em `seen_order_ids`.
+    pub fn with_max_seen_order_ids(mut self, max_seen_order_ids: usize) -> Self {
+        self.max_seen_order_ids = max_seen_order_ids;
+        self
+    }
+
+    /// Retorna a janela máxima de idade permitida para ordens (em segundos).
+    pub const fn max_order_age_secs(&self) -> u64 {
+        self.max_order_age_secs
+    }
+
+    /// Retorna a tolerância máxima de clock skew (em segundos).
+    pub const fn max_clock_skew_secs(&self) -> u64 {
+        self.max_clock_skew_secs
+    }
+
+    /// Retorna o teto máximo configurado de entradas ativas em memória em `seen_order_ids`.
+    pub const fn max_seen_order_ids(&self) -> usize {
+        self.max_seen_order_ids
+    }
+
+    /// Retorna a quantidade atual de entradas mantidas em memória em `seen_order_ids`.
+    pub fn seen_order_ids_len(&self) -> Result<usize, WardenError> {
+        let seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        Ok(seen.len())
+    }
+
+    /// Retorna a política PQC ativa neste validador.
+    pub const fn pqc_policy(&self) -> WardenPqcPolicy {
+        self.pqc_policy
+    }
+
+    /// Retorna o papel de autoridade vinculado criptograficamente a `issuer`, se configurado.
+    pub fn issuer_role(&self, issuer: &str) -> Option<AuthorityRole> {
+        self.trusted_authorities
+            .get(issuer)
+            .and_then(|entry| entry.role)
+    }
+}
+
+fn resolve_warden_fips204_context(order: &SignedWardenOrder) -> Result<&[u8], WardenError> {
+    let raw =
+        order
+            .fips204_context
+            .as_deref()
+            .ok_or_else(|| WardenError::InvalidOrderSignature {
+                reason: "contexto FIPS 204 obrigatório ausente para assinatura PQC".into(),
+            })?;
+    if raw.trim().is_empty() {
+        return Err(WardenError::InvalidOrderSignature {
+            reason: "contexto FIPS 204 vazio é proibido (fail-closed)".into(),
+        });
+    }
+    if raw.as_bytes() != WARDEN_ORDER_FIPS204_CONTEXT {
+        return Err(WardenError::InvalidOrderSignature {
+            reason: format!("contexto FIPS 204 não autorizado: '{raw}'"),
+        });
+    }
+    Ok(WARDEN_ORDER_FIPS204_CONTEXT)
+}
+
+fn decode_ml_dsa_65_order_signature(signature_hex: Option<&str>) -> Result<Vec<u8>, WardenError> {
+    let hex_str = signature_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| WardenError::InvalidOrderSignature {
+            reason: "assinatura ML-DSA-65 ausente no envelope da ordem".into(),
+        })?;
+    let raw = hex::decode(hex_str).map_err(|e| WardenError::InvalidOrderSignature {
+        reason: format!("hex inválido na assinatura ML-DSA-65: {e}"),
+    })?;
+    if raw.len() != arkhe_pqc_core::ML_DSA_65_SIG_LEN {
+        return Err(WardenError::InvalidOrderSignature {
+            reason: format!(
+                "assinatura ML-DSA-65 deve conter exatamente {} bytes (recebido {})",
+                arkhe_pqc_core::ML_DSA_65_SIG_LEN,
+                raw.len()
+            ),
+        });
+    }
+    Ok(raw)
+}
+
+impl WardenOrderValidator for HybridWardenOrderValidator {
+    fn validate_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+    ) -> Result<ValidatedWardenOrder, WardenError> {
+        let payload = &order.payload;
+        if payload.order_id.trim().is_empty()
+            || payload.issuer.trim().is_empty()
+            || payload.target_address.trim().is_empty()
+            || payload.reason.trim().is_empty()
+        {
+            return Err(WardenError::InvalidOrderPayload {
+                reason: "order_id, issuer, target_address e reason são obrigatórios".into(),
+            });
+        }
+
+        let authority = self
+            .trusted_authorities
+            .get(&payload.issuer)
+            .ok_or_else(|| WardenError::UnauthorizedIssuer {
+                issuer: payload.issuer.clone(),
+            })?;
+
+        // 1. Verificação criptográfica fail-closed antes de registrar estado anti-replay.
+        let signing_bytes = payload.canonical_signing_bytes()?;
+        match order.algorithm {
+            WardenSignatureAlgorithm::Ed25519 => {
+                if self.pqc_policy == WardenPqcPolicy::PqcStrict {
+                    return Err(WardenError::InvalidOrderSignature {
+                        reason: "downgrade clássico ED25519 rejeitado sob política pqc_strict (fail-closed)"
+                            .into(),
+                    });
+                }
+                let vk = authority.ed25519_key.as_ref().ok_or_else(|| {
+                    WardenError::InvalidOrderSignature {
+                        reason: "autoridade sem chave pública Ed25519 configurada".into(),
+                    }
+                })?;
+                let signature = decode_ed25519_order_signature(&order.signature_hex)?;
+                vk.verify_strict(&signing_bytes, &signature).map_err(|e| {
+                    WardenError::InvalidOrderSignature {
+                        reason: format!("verificação Ed25519 falhou: {e}"),
+                    }
+                })?;
+            }
+            WardenSignatureAlgorithm::MlDsa65 => {
+                let ctx = resolve_warden_fips204_context(order)?;
+                let ml_pk = authority.ml_dsa_65_public_key.as_deref().ok_or_else(|| {
+                    WardenError::InvalidOrderSignature {
+                        reason: "autoridade sem chave pública ML-DSA-65 configurada".into(),
+                    }
+                })?;
+                let ml_sig =
+                    decode_ml_dsa_65_order_signature(order.ml_dsa_65_signature_hex.as_deref())?;
+                arkhe_pqc_core::verify_ml_dsa_65(ml_pk, &signing_bytes, &ml_sig, ctx).map_err(
+                    |e| WardenError::InvalidOrderSignature {
+                        reason: format!("verificação ML-DSA-65 falhou: {e}"),
+                    },
+                )?;
+            }
+            WardenSignatureAlgorithm::HybridEd25519MlDsa65 => {
+                let ctx = resolve_warden_fips204_context(order)?;
+                let vk = authority.ed25519_key.as_ref().ok_or_else(|| {
+                    WardenError::InvalidOrderSignature {
+                        reason: "autoridade híbrida sem chave pública Ed25519 configurada".into(),
+                    }
+                })?;
+                let ml_pk = authority.ml_dsa_65_public_key.as_deref().ok_or_else(|| {
+                    WardenError::InvalidOrderSignature {
+                        reason: "autoridade híbrida sem chave pública ML-DSA-65 configurada".into(),
+                    }
+                })?;
+                let ed_sig = decode_ed25519_order_signature(&order.signature_hex)?;
+                vk.verify_strict(&signing_bytes, &ed_sig).map_err(|e| {
+                    WardenError::InvalidOrderSignature {
+                        reason: format!("componente Ed25519 da assinatura híbrida falhou: {e}"),
+                    }
+                })?;
+                let ml_sig =
+                    decode_ml_dsa_65_order_signature(order.ml_dsa_65_signature_hex.as_deref())?;
+                arkhe_pqc_core::verify_ml_dsa_65(ml_pk, &signing_bytes, &ml_sig, ctx).map_err(
+                    |e| WardenError::InvalidOrderSignature {
+                        reason: format!("componente ML-DSA-65 da assinatura híbrida falhou: {e}"),
+                    },
+                )?;
+            }
+        }
+
+        // 2. Validação de frescor e janela de clock skew.
+        if payload.issued_at > now_secs.saturating_add(self.max_clock_skew_secs) {
+            return Err(WardenError::FutureOrderTimestamp {
+                issued_at: payload.issued_at,
+                now: now_secs,
+            });
+        }
+        let effective_max_age = payload.ttl_secs.min(self.max_order_age_secs);
+        if effective_max_age == 0 || now_secs.saturating_sub(payload.issued_at) > effective_max_age
+        {
+            return Err(WardenError::StaleOrder {
+                issued_at: payload.issued_at,
+                now: now_secs,
+                max_age_secs: effective_max_age,
+            });
+        }
+
+        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed em RAM.
         let expires_at = payload.issued_at.saturating_add(effective_max_age);
         let mut seen = self
             .seen_order_ids

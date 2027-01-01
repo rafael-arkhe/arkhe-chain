@@ -10,6 +10,7 @@ name = "arkhe-warden"
 path = "src/main.rs"
 
 [dependencies]
+arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 arkhe-safety-protocol.workspace = true
 arkhe-safety-transport.workspace = true
 arkhe-telemetry.workspace = true

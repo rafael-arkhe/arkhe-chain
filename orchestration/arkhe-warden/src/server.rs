@@ -2,18 +2,18 @@
 
 use crate::protocol::{
     decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
-    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
-    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenCommand,
-    WardenError, WardenHaltState, WardenOrderKind, WardenOrderValidator, WardenPeerCredentials,
-    WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService, ZombieBoundConfig,
-    ZombieBoundMonitor, CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED,
-    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST,
-    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER,
-    CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED,
-    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, HybridWardenOrderValidator,
+    KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder,
+    TrustedWardenAuthorityKey, ValidatedWardenOrder, WardenCommand, WardenError, WardenHaltState,
+    WardenOrderKind, WardenOrderValidator, WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole,
+    WardenPqcPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
+    CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED, CODE_INVALID_ORDER_PAYLOAD,
+    CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
+    CODE_OK, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE,
+    CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS,
+    DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
@@ -108,13 +108,39 @@ pub fn validate_positive_zombie_bound_config(
     Ok(config)
 }
 
+enum ActiveWardenOrderValidator {
+    Ed25519(Ed25519WardenOrderValidator),
+    Hybrid(HybridWardenOrderValidator),
+}
+
+impl ActiveWardenOrderValidator {
+    fn validate_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+    ) -> Result<ValidatedWardenOrder, WardenError> {
+        match self {
+            Self::Ed25519(v) => v.validate_order(order, now_secs),
+            Self::Hybrid(v) => v.validate_order(order, now_secs),
+        }
+    }
+
+    fn issuer_role(&self, issuer: &str) -> Option<AuthorityRole> {
+        match self {
+            Self::Ed25519(v) => v.issuer_role(issuer),
+            Self::Hybrid(v) => v.issuer_role(issuer),
+        }
+    }
+}
+
 /// Motor isolado do `arkhe-warden` servindo `W1–W4` sobre SQLite WAL append-only,
-/// validação criptográfica Ed25519 (`SignedWardenOrder`), `ZombieBoundMonitor` (`R-I37`)
-/// e `SO_PEERCRED` (`Client` / `Operator` / `ResetAuthority`) como camada de defesa em profundidade.
+/// validação criptográfica Ed25519/ML-DSA-65/Híbrida (`SignedWardenOrder`),
+/// `ZombieBoundMonitor` (`R-I37`) e `SO_PEERCRED` (`Client` / `Operator` / `ResetAuthority`)
+/// como camada de defesa em profundidade.
 pub struct WardenEngine {
     store: Mutex<SqliteWardenStore>,
     peer_policy: WardenPeerPolicy,
-    order_validator: Ed25519WardenOrderValidator,
+    order_validator: ActiveWardenOrderValidator,
     zombie_bound_monitor: ZombieBoundMonitor,
 }
 
@@ -127,7 +153,8 @@ impl WardenEngine {
     /// Abre o motor com modo inicial explícito (`Halted` ou `Open`).
     ///
     /// Por padrão inicia fail-closed sem autoridades de reset confiáveis configuradas e com
-    /// `ZombieBoundConfig::default()`; configure ambos via [`Self::with_trusted_authorities`]
+    /// `ZombieBoundConfig::default()`; configure ambos via [`Self::with_trusted_hybrid_authorities`],
+    /// [`Self::with_hybrid_order_validator`], [`Self::with_trusted_authorities`]
     /// (ou [`Self::with_order_validator`]) e [`Self::with_zombie_bound_monitor`].
     pub fn open_with_mode(
         db_path: &Path,
@@ -138,18 +165,46 @@ impl WardenEngine {
         Ok(Self {
             store: Mutex::new(store),
             peer_policy,
-            order_validator: Ed25519WardenOrderValidator::with_trusted_authorities(
-                BTreeMap::new(),
-                DEFAULT_ORDER_MAX_AGE_SECS,
-                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            order_validator: ActiveWardenOrderValidator::Ed25519(
+                Ed25519WardenOrderValidator::with_trusted_authorities(
+                    BTreeMap::new(),
+                    DEFAULT_ORDER_MAX_AGE_SECS,
+                    DEFAULT_MAX_CLOCK_SKEW_SECS,
+                ),
             ),
             zombie_bound_monitor: ZombieBoundMonitor::new(ZombieBoundConfig::default()),
         })
     }
 
-    /// Configura um validador [`Ed25519WardenOrderValidator`] explícito para ordens assinadas (`R-I40`).
+    /// Configura um validador legado [`Ed25519WardenOrderValidator`] explícito para ordens assinadas (`R-I40`).
     pub fn with_order_validator(mut self, order_validator: Ed25519WardenOrderValidator) -> Self {
-        self.order_validator = order_validator;
+        self.order_validator = ActiveWardenOrderValidator::Ed25519(order_validator);
+        self
+    }
+
+    /// Configura um validador híbrido/PQC [`HybridWardenOrderValidator`] fail-closed para ordens assinadas.
+    pub fn with_hybrid_order_validator(
+        mut self,
+        order_validator: HybridWardenOrderValidator,
+    ) -> Self {
+        self.order_validator = ActiveWardenOrderValidator::Hybrid(order_validator);
+        self
+    }
+
+    /// Configura autoridades híbridas/PQC confiáveis sob a política [`WardenPqcPolicy`] informada.
+    pub fn with_trusted_hybrid_authorities(
+        mut self,
+        trusted_authorities: BTreeMap<String, TrustedWardenAuthorityKey>,
+        pqc_policy: WardenPqcPolicy,
+    ) -> Self {
+        self.order_validator = ActiveWardenOrderValidator::Hybrid(
+            HybridWardenOrderValidator::new(
+                trusted_authorities,
+                DEFAULT_ORDER_MAX_AGE_SECS,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            )
+            .with_pqc_policy(pqc_policy),
+        );
         self
     }
 
@@ -159,10 +214,12 @@ impl WardenEngine {
         mut self,
         trusted_authorities: BTreeMap<String, (VerifyingKey, AuthorityRole)>,
     ) -> Self {
-        self.order_validator = Ed25519WardenOrderValidator::with_trusted_authorities(
-            trusted_authorities,
-            DEFAULT_ORDER_MAX_AGE_SECS,
-            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        self.order_validator = ActiveWardenOrderValidator::Ed25519(
+            Ed25519WardenOrderValidator::with_trusted_authorities(
+                trusted_authorities,
+                DEFAULT_ORDER_MAX_AGE_SECS,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ),
         );
         self
     }
@@ -947,4 +1004,193 @@ pub async fn serve_unix_socket(
     let bound_ms = engine.zombie_bound_monitor().config().bound_ms();
     let sweep_interval = Duration::from_millis((bound_ms / 2).clamp(10, 500));
     serve_unix_socket_with_sweep_interval(socket_path, engine, shutdown, sweep_interval).await
+}
+
+#[cfg(test)]
+mod pqc_hybrid_tests {
+    use super::*;
+    use crate::protocol::{
+        ResetLatchOrder, WardenPqcPolicy, WardenSignatureAlgorithm, WARDEN_GLOBAL_ADDRESS,
+    };
+    use ed25519_dalek::SigningKey;
+
+    fn test_reset_order(order_id: &str, now_secs: u64) -> ResetLatchOrder {
+        ResetLatchOrder {
+            order_id: order_id.to_string(),
+            issuer: "safety-officer-pqc".to_string(),
+            target_address: WARDEN_GLOBAL_ADDRESS.to_string(),
+            role: AuthorityRole::SafetyOfficer,
+            reason: "reset auditado com assinatura PQC".to_string(),
+            issued_at: now_secs,
+            ttl_secs: 120,
+        }
+    }
+
+    fn test_peer_policy() -> (WardenPeerPolicy, WardenPeerCredentials) {
+        let policy = WardenPeerPolicy::new(vec![1000], vec![1500], vec![2000], None)
+            .expect("valid peer policy");
+        let peer = WardenPeerCredentials {
+            uid: 2000,
+            gid: 2000,
+            pid: Some(4242),
+        };
+        (policy, peer)
+    }
+
+    #[tokio::test]
+    async fn warden_engine_pqc_strict_accepts_hybrid_and_ml_dsa_65_and_rejects_downgrade_and_partial(
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("warden-pqc-strict.sqlite");
+        let (policy, peer) = test_peer_policy();
+
+        let ed_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let (ml_pk, ml_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x22u8; 32]);
+
+        let mut authorities = BTreeMap::new();
+        authorities.insert(
+            "safety-officer-pqc".to_string(),
+            TrustedWardenAuthorityKey::hybrid(
+                ed_sk.verifying_key(),
+                ml_pk.to_bytes().to_vec(),
+                Some(AuthorityRole::SafetyOfficer),
+            ),
+        );
+
+        let engine = WardenEngine::open_halted(&db_path, policy)
+            .expect("open halted")
+            .with_trusted_hybrid_authorities(authorities, WardenPqcPolicy::PqcStrict);
+
+        let now = u64::try_from(unix_now()).unwrap_or(1_700_000_000);
+
+        // 1. Downgrade clássico ED25519 isolado DEVE falhar fail-closed sob PqcStrict.
+        let legacy_ed = test_reset_order("ord-downgrade-ed", now)
+            .sign(&ed_sk)
+            .expect("sign ed25519");
+        let downgrade_err = engine
+            .reset_with_signed_order(peer, legacy_ed)
+            .await
+            .expect_err("ED25519 isolado deve ser rejeitado sob PqcStrict");
+        assert!(
+            matches!(downgrade_err, WardenError::InvalidOrderSignature { .. }),
+            "erro inesperado em downgrade: {downgrade_err:?}"
+        );
+
+        // 2. Assinatura híbrida parcial (sem componente ML-DSA-65) DEVE falhar fail-closed.
+        let mut partial_missing_ml = test_reset_order("ord-partial-missing-ml", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        partial_missing_ml.ml_dsa_65_signature_hex = None;
+        let partial_err = engine
+            .reset_with_signed_order(peer, partial_missing_ml)
+            .await
+            .expect_err("híbrida sem ML-DSA-65 deve falhar");
+        assert!(matches!(
+            partial_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 3. Assinatura híbrida com componente ML-DSA-65 corrompido DEVE falhar fail-closed.
+        let mut corrupted_ml = test_reset_order("ord-corrupted-ml", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        let mut ml_bytes = hex::decode(corrupted_ml.ml_dsa_65_signature_hex.as_ref().unwrap())
+            .expect("decode ml sig");
+        ml_bytes[0] ^= 0xff;
+        corrupted_ml.ml_dsa_65_signature_hex = Some(hex::encode(ml_bytes));
+        let corrupted_ml_err = engine
+            .reset_with_signed_order(peer, corrupted_ml)
+            .await
+            .expect_err("híbrida com ML-DSA-65 corrompido deve falhar");
+        assert!(matches!(
+            corrupted_ml_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 4. Assinatura híbrida com componente Ed25519 corrompido DEVE falhar fail-closed.
+        let mut corrupted_ed = test_reset_order("ord-corrupted-ed", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        let mut ed_bytes = hex::decode(&corrupted_ed.signature_hex).expect("decode ed sig");
+        ed_bytes[0] ^= 0xff;
+        corrupted_ed.signature_hex = hex::encode(ed_bytes);
+        let corrupted_ed_err = engine
+            .reset_with_signed_order(peer, corrupted_ed)
+            .await
+            .expect_err("híbrida com Ed25519 corrompido deve falhar");
+        assert!(matches!(
+            corrupted_ed_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 5. Contexto FIPS 204 vazio DEVE falhar fail-closed.
+        let mut empty_ctx = test_reset_order("ord-empty-ctx", now)
+            .sign_ml_dsa_65(&ml_sk)
+            .expect("sign ml-dsa-65");
+        empty_ctx.fips204_context = Some(String::new());
+        let empty_ctx_err = engine
+            .reset_with_signed_order(peer, empty_ctx)
+            .await
+            .expect_err("contexto FIPS 204 vazio deve falhar");
+        assert!(matches!(
+            empty_ctx_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 6. Assinatura válida HYBRID_ED25519_ML_DSA_65 DEVE ser aceita.
+        let valid_hybrid = test_reset_order("ord-valid-hybrid", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        assert_eq!(
+            valid_hybrid.algorithm,
+            WardenSignatureAlgorithm::HybridEd25519MlDsa65
+        );
+        let state = engine
+            .reset_with_signed_order(peer, valid_hybrid)
+            .await
+            .expect("assinatura híbrida válida deve resetar latch");
+        assert!(!state.halted);
+
+        // 7. Assinatura válida ML_DSA_65 pura DEVE ser aceita.
+        let valid_ml = test_reset_order("ord-valid-ml-dsa-65", now)
+            .sign_ml_dsa_65(&ml_sk)
+            .expect("sign ml-dsa-65");
+        assert_eq!(valid_ml.algorithm, WardenSignatureAlgorithm::MlDsa65);
+        let state = engine
+            .reset_with_signed_order(peer, valid_ml)
+            .await
+            .expect("assinatura ML-DSA-65 válida deve ser aceita");
+        assert!(!state.halted);
+    }
+
+    #[tokio::test]
+    async fn warden_engine_legacy_policy_explicitly_allows_ed25519_pre_2028() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("warden-pqc-legacy.sqlite");
+        let (policy, peer) = test_peer_policy();
+
+        let ed_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let mut authorities = BTreeMap::new();
+        authorities.insert(
+            "safety-officer-pqc".to_string(),
+            TrustedWardenAuthorityKey::legacy_ed25519(
+                ed_sk.verifying_key(),
+                Some(AuthorityRole::SafetyOfficer),
+            ),
+        );
+
+        let engine = WardenEngine::open_halted(&db_path, policy)
+            .expect("open halted")
+            .with_trusted_hybrid_authorities(authorities, WardenPqcPolicy::LegacyAllowEd25519);
+
+        let now = u64::try_from(unix_now()).unwrap_or(1_700_000_000);
+        let legacy_ed = test_reset_order("ord-legacy-ok", now)
+            .sign(&ed_sk)
+            .expect("sign ed25519");
+        let state = engine
+            .reset_with_signed_order(peer, legacy_ed)
+            .await
+            .expect("ED25519 deve ser aceito apenas sob política legada explícita");
+        assert!(!state.halted);
+    }
 }
