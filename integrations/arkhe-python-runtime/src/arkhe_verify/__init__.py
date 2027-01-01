@@ -6,6 +6,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from arkhe_attestation.contract import decode_strict_hex
 from arkhe_attestation.gate import AuthorizationRejected, SignedAttestationGate
 from arkhe_native import AKG_MMR_V2_PROFILE_ID, verify_mmr_v2_inclusion
 
@@ -99,7 +100,12 @@ def _normalize_hash_hex(item: object) -> str:
     ``VerificationError`` em modo fail-closed caso contrário.
     """
     if isinstance(item, str):
-        raw = bytes.fromhex(item)
+        try:
+            raw = decode_strict_hex(item, field_name="mmr_hash", expected_bytes=32)
+        except ValueError as exc:
+            raise VerificationError(
+                "each MMR proof hash must be a canonical 64-char lowercase hex string"
+            ) from exc
     elif isinstance(item, (bytes, bytearray)):
         raw = bytes(item)
     elif isinstance(item, list):
