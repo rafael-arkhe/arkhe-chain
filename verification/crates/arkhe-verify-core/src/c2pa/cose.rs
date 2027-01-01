@@ -37,10 +37,40 @@ pub const COSE_ALG_ES256: i64 = -7;
 pub const COSE_ALG_EDDSA: i64 = -8;
 pub const COSE_ALG_ES384: i64 = -35;
 pub const COSE_ALG_PS256: i64 = -37;
+/// Identificador COSE para ML-DSA-65 (NIST FIPS 204 / draft-ietf-cose-dilithium).
+pub const COSE_ALG_ML_DSA_65: i64 = -49;
 
 const COSE_TAG_SIGN1: u64 = 18;
 const COSE_HEADER_ALG: i64 = 1;
 const COSE_HEADER_X5CHAIN: i64 = 33;
+/// Cabeçalho COSE de uso privado para envelope de co-assinatura híbrida PQC (ML-DSA-65).
+pub const COSE_HEADER_PQC_COSIG: i64 = -65537;
+
+/// Contexto FIPS 204 canônico para co-assinatura híbrida ML-DSA-65 sobre COSE_Sign1 C2PA.
+pub const C2PA_PQC_FIPS204_CONTEXT: &[u8] = b"AKG:C2PA-COSE-PQC:v1";
+
+/// Corte temporal padrão da janela de transição PQC: `2028-01-01T00:00:00Z`.
+pub const DEFAULT_C2PA_PQC_CUTOFF_UNIX: u64 = 1_830_297_600;
+
+/// Política explícita de transição pós-quântica para verificação COSE_Sign1 C2PA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CosePqcPolicy {
+    /// Aceita assinaturas clássicas isoladas e híbridas (se houver co-assinatura PQC, ela é verificada).
+    LegacyAllowed,
+    /// Rejeita assinatura clássica isolada a partir de `DEFAULT_C2PA_PQC_CUTOFF_UNIX` (`2028-01-01`).
+    HybridPreferred,
+    /// Modo fail-closed estrito: rejeita qualquer assinatura clássica isolada e exige co-assinatura ML-DSA-65 válida.
+    PqcStrict,
+}
+
+/// Envelope de co-assinatura híbrida PQC (`ML-DSA-65`) anexado a um `COSE_Sign1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqcCoSignature {
+    pub alg: i64,
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub context: Vec<u8>,
+}
 
 pub const MAX_COSE_BYTES: usize = 128 * 1024;
 pub const MAX_ASSET_CBOR_BYTES: usize = 2 * 1024 * 1024;
@@ -55,6 +85,7 @@ pub struct ParsedCoseSign1 {
     pub x5chain_der: Vec<Vec<u8>>,
     pub payload: Option<Vec<u8>>,
     pub signature: Vec<u8>,
+    pub pqc_cosignature: Option<PqcCoSignature>,
 }
 
 fn find_header(entries: &[(CborValue, CborValue)], label: i64) -> Option<&CborValue> {
@@ -236,6 +267,7 @@ fn parse_cose_sign1_inner(
         x5chain_der,
         payload,
         signature,
+        pqc_cosignature: None,
     })
 }
 

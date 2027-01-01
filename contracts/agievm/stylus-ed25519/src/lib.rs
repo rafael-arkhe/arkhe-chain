@@ -37,6 +37,23 @@ pub const REASON_INVALID_SIGNATURE: B256 =
 pub const SCHEME_ED25519: B256 =
     fixed_bytes!("ee84c76c1e42c9ba9a1fa8a78ef86e69b10a2533fca7160ac7bbb096eef94959");
 
+/// `keccak256("REJECTED_CLASSICAL_ALGORITHM_DISALLOWED")` — idêntico a `PqcTransitionPolicy.sol`.
+pub const REASON_CLASSICAL_ALGORITHM_DISALLOWED: B256 =
+    fixed_bytes!("a94509dbaab95b76642c5adcdaa8b041ace21627fabb8adf6d53831aacbde7d8");
+
+/// Timestamp Unix de corte padrão da janela de transição PQC (`2028-01-01T00:00:00Z`).
+pub const DEFAULT_PQC_CUTOFF_TIMESTAMP: u64 = 1_830_297_600;
+
+/// Classificação normativa da janela de transição PQC (em paridade com `PqcTransitionPolicy.sol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PqcTransitionStatus {
+    /// Verificador clássico legado/depreciado dentro da janela pré-corte.
+    LegacyDeprecated = 1,
+    /// Verificador clássico proibido isoladamente pós-corte (exige rota híbrida/PQC).
+    DisallowedPostCutoff = 2,
+}
+
 /// Núcleo puro de verificação Ed25519 estrita compatível com `ISignatureVerifier.verify`.
 pub fn verify_ed25519_core(
     message_hash: B256,

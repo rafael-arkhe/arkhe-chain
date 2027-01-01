@@ -9,7 +9,27 @@ import { TrustedRoot } from '@sigstore/protobuf-specs';
 import { Verifier, toSignedEntity, toTrustMaterial } from '@sigstore/verify';
 
 export const PROFILE = 'arkhe/memo-rekor/v1';
+export const HYBRID_PROFILE = 'arkhe/memo-rekor-pqc-hybrid/v1';
+export const PQC_ATTESTATION_SCHEMA = 'arkhe/pqc-sidecar-mldsa65/v1';
+export const PQC_ATTESTATION_CONTEXT = 'AKG:REKOR-PQC-HYBRID:v1';
+export const DEFAULT_PQC_CUTOFF_UNIX = 1_830_297_600;
+export const ML_DSA_65_PK_BYTES = 1952;
+export const ML_DSA_65_SIG_BYTES = 3309;
+export const SUPPORTED_CLASSICAL_CURVES = new Set(['prime256v1', 'secp384r1']);
 export const sha256 = (v) => createHash('sha256').update(v).digest('hex');
+
+/** Payload canônico assinado pelo sidecar ML-DSA-65 vinculando commitment e entrada Rekor. */
+export function pqcCommitmentBytes(commitmentSha256, rekorLogId, rekorLogIndex) {
+  check(/^[0-9a-f]{64}$/.test(commitmentSha256), 'invalid PQC commitment digest');
+  check(/^[0-9a-f]{64}$/.test(rekorLogId), 'invalid PQC Rekor log ID');
+  check(/^(0|[1-9][0-9]*)$/.test(String(rekorLogIndex)), 'invalid PQC Rekor log index');
+  return Buffer.from(JSON.stringify([
+    'arkhe/rekor-pqc-hybrid-commitment/v1',
+    commitmentSha256,
+    rekorLogId,
+    String(rekorLogIndex),
+  ]));
+}
 const check = (v, message) => { if (!v) throw new Error(message); };
 function fields(value, names) {
   check(value && typeof value === 'object' && !Array.isArray(value)

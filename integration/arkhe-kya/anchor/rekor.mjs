@@ -8,6 +8,26 @@ const { bundleFromJSON } = require('@sigstore/bundle');
 const { TrustedRoot } = require('@sigstore/protobuf-specs');
 const { Verifier, toSignedEntity, toTrustMaterial } = require('@sigstore/verify');
 export const ANCHOR_PROFILE = 'arkhe-kya-rekor-experimental@1';
+export const ANCHOR_HYBRID_PROFILE = 'arkhe-kya-rekor-pqc-hybrid@1';
+export const PQC_ATTESTATION_SCHEMA = 'arkhe/pqc-sidecar-mldsa65/v1';
+export const PQC_ATTESTATION_CONTEXT = 'AKG:REKOR-PQC-HYBRID:v1';
+export const DEFAULT_PQC_CUTOFF_UNIX = 1_830_297_600;
+export const ML_DSA_65_PK_BYTES = 1952;
+export const ML_DSA_65_SIG_BYTES = 3309;
+export const SUPPORTED_CLASSICAL_CURVES = new Set(['prime256v1', 'secp384r1']);
+
+/** Payload canônico assinado pelo sidecar ML-DSA-65 vinculando commitment KYA e entrada Rekor. */
+export function pqcCommitmentBytes(commitmentSha256, rekorLogId, rekorLogIndex) {
+  check(/^[0-9a-f]{64}$/.test(commitmentSha256), 'PQC_COMMITMENT_INVALID');
+  check(/^[0-9a-f]{64}$/.test(rekorLogId), 'PQC_LOG_ID_INVALID');
+  check(/^(0|[1-9][0-9]*)$/.test(String(rekorLogIndex)), 'PQC_LOG_INDEX_INVALID');
+  return Buffer.from(JSON.stringify([
+    'arkhe/kya-rekor-pqc-hybrid-commitment/v1',
+    commitmentSha256,
+    rekorLogId,
+    String(rekorLogIndex),
+  ]));
+}
 
 export function commitmentBytes(checkpoint) {
   fields(checkpoint, ['profile', 'label', 'mmr_root', 'leaf_count']);
