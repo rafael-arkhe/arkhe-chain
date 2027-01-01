@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Mapping
 from typing import Any
@@ -91,8 +92,15 @@ def reject_observational_telemetry_payload(payload: Mapping[str, Any]) -> None:
             )
 
 
+_STRICT_HASH_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+
+
 def _normalize_hash_hex(item: object) -> str:
     if isinstance(item, str):
+        if _STRICT_HASH_HEX_RE.fullmatch(item) is None:
+            raise VerificationError(
+                "each MMR proof hash must be a 64-character lowercase ASCII hex string"
+            )
         raw = bytes.fromhex(item)
     elif isinstance(item, (bytes, bytearray)):
         raw = bytes(item)
