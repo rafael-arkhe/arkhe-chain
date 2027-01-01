@@ -58,14 +58,32 @@ def _reject_duplicate_or_nfc_colliding_keys(pairs: list[tuple[str, Any]]) -> dic
     return result
 
 
+def _reject_invalid_utf8_strings(parsed: Any) -> Any:
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as error:
+                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from error
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
+
+
 def load_config(config_path: Path | str) -> tuple[dict[str, Any], str]:
     """Load and validate the local Ollama JSON config against the closed canonical schema."""
     raw_text = Path(config_path).read_text(encoding="utf-8")
-    config = json.loads(
-        raw_text,
-        parse_constant=_reject_non_finite_constant,
-        parse_float=_parse_strict_finite_float,
-        object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+    config = _reject_invalid_utf8_strings(
+        json.loads(
+            raw_text,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_strict_finite_float,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+        )
     )
     if not isinstance(config, dict):
         raise ValueError("Ollama config must be a JSON object")
