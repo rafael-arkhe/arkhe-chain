@@ -1927,22 +1927,41 @@ def test_http_chunked_streaming_enforces_limit_and_rejects_smuggling() -> None:
         assert body_chunked["lab_id"] == "RC-LAB-001"
         assert body_chunked["seed"] == 99
 
-        # 4. Chunked com extensão e trailer válido -> 200
-        chunked_trailer = (
+        # 4a. Transfer-Encoding: CHUNKED (case-insensitive) sem extensão nem trailer -> 200
+        chunked_upper = (
             f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
             "Content-Type: application/json\r\n"
             "Transfer-Encoding: CHUNKED\r\n"
             "Connection: close\r\n"
             "\r\n"
-            'c;ext=1\r\n{"seed": 17}\r\n'
+            'c\r\n{"seed": 17}\r\n'
             "0\r\n"
-            "X-Checksum: ok\r\n"
             "\r\n"
         ).encode("ascii")
-        st_trailer, body_trailer = _raw_http_request(host, port, chunked_trailer)
-        assert st_trailer == 200
-        assert body_trailer["seed"] == 17
+        st_upper, body_upper = _raw_http_request(host, port, chunked_upper)
+        assert st_upper == 200
+        assert body_upper["seed"] == 17
+
+        # 4b. Extensões de chunk (chunk-ext) e trailers não vazios após 0\r\n -> 400 INVALID_PAYLOAD (fail-closed)
+        rejected_ext_or_trailer_cases = (
+            b'c;ext=1\r\n{"seed": 17}\r\n0\r\n\r\n',
+            b'c\r\n{"seed": 17}\r\n0;ext=1\r\n\r\n',
+            b'c\r\n{"seed": 17}\r\n0\r\nX-Checksum: ok\r\n\r\n',
+            b'c\r\n{"seed": 17}\r\n0\r\nServer-Timing: miss\r\n\r\n',
+        )
+        for bad_ext_or_trailer in rejected_ext_or_trailer_cases:
+            req_ext_or_trailer = (
+                f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                "Transfer-Encoding: CHUNKED\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii") + bad_ext_or_trailer
+            st_rej, body_rej = _raw_http_request(host, port, req_ext_or_trailer)
+            assert st_rej == 400
+            assert body_rej["error"]["code"] == "INVALID_PAYLOAD"
 
         # 5. Soma dos chunks acima de max_body_bytes (40 + 40 = 80 > 64) -> 413 PAYLOAD_TOO_LARGE
         chunked_oversized = (
@@ -2032,6 +2051,7 @@ def test_http_chunked_streaming_enforces_limit_and_rejects_smuggling() -> None:
             (b"+5\r\nhello\r\n0\r\n\r\n", False),
             (b"5\r\nhelloXX0\r\n\r\n", False),
             (b'5\r\n{"see\r\n', True),
+            (b'c\r\n{"seed": 17}\r\n0\r\n', True),
         )
         for bad_chunk_body, close_wr in malformed_chunked_cases:
             bad_chunk_req = (
@@ -2063,6 +2083,42 @@ def test_http_chunked_streaming_enforces_limit_and_rejects_smuggling() -> None:
             st_bad_te, body_bad_te = _raw_http_request(host, port, bad_te_req)
             assert st_bad_te == 400
             assert body_bad_te["error"]["code"] == "INVALID_PAYLOAD"
+
+        # 12. Teto estrito de wire_bytes (total_bytes <= 64, mas wire_bytes > 192) -> 400 INVALID_PAYLOAD
+        wire_flood_body = (b"1\r\na\r\n" * 35) + b"0\r\n\r\n"
+        wire_flood_req = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii") + wire_flood_body
+        st_wire, body_wire = _raw_http_request(host, port, wire_flood_req)
+        assert st_wire == 400
+        assert body_wire["error"]["code"] == "INVALID_PAYLOAD"
+        assert (
+            body_wire["error"]["details"]["wire_bytes"]
+            > body_wire["error"]["details"]["max_wire_bytes"]
+        )
+
+    # 13. Teto estrito de _MAX_CHUNK_COUNT (total_bytes e wire_bytes dentro do limite) -> 400 INVALID_PAYLOAD
+    with _running_http_server(service, max_body_bytes=16384) as server_many:
+        host_many, port_many = server_many.server_address[:2]
+        too_many_chunks_body = (b"1\r\na\r\n" * (_MAX_CHUNK_COUNT + 1)) + b"0\r\n\r\n"
+        too_many_chunks_req = (
+            f"POST {API_PREFIX}/lab/rc-lab-001 HTTP/1.1\r\n"
+            f"Host: {host_many}:{port_many}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii") + too_many_chunks_body
+        st_many, body_many = _raw_http_request(host_many, port_many, too_many_chunks_req)
+        assert st_many == 400
+        assert body_many["error"]["code"] == "INVALID_PAYLOAD"
+        assert body_many["error"]["details"] == {
+            "chunk_count": _MAX_CHUNK_COUNT + 1,
+            "max_chunk_count": _MAX_CHUNK_COUNT,
+        }
 
 
 def _extract_service_handle_routes() -> set[tuple[str, str]]:
@@ -2512,18 +2568,14 @@ def test_http_server_rejects_chunked_wire_amplification_and_ctl_bytes() -> None:
     with _running_http_server(service, max_body_bytes=64) as server:
         host, port = server.server_address[:2]
 
-        # 1. Controle positivo: chunk-ext com quoted-string escapada, flag e trailer com HTAB -> 200 OK
-        valid_ext_and_trailer = (
-            b'c ; ext="v\\"1" ; flag\r\n{"seed": 23}\r\n0\r\nX-Checksum: \tok-123\t\r\n\r\n'
-        )
-        st_ok, body_ok = _raw_http_request(
-            host, port, _chunked_req(host, port, valid_ext_and_trailer)
-        )
+        # 1. Controle positivo: corpo chunked válido sem extensões nem trailers -> 200 OK
+        valid_chunked = b'c\r\n{"seed": 23}\r\n0\r\n\r\n'
+        st_ok, body_ok = _raw_http_request(host, port, _chunked_req(host, port, valid_chunked))
         assert st_ok == 200
         assert body_ok["lab_id"] == "RC-LAB-001"
         assert body_ok["seed"] == 23
 
-        # 2. Vetor TCP wire_amplification via extensões de chunk (payload = 11B <= 64B, fio > 4160B) -> 413
+        # 2. Vetor TCP wire_amplification via extensões de chunk -> 400 INVALID_PAYLOAD (fail-closed)
         ext_pad = b"a" * 600
         amp_chunks = b"".join(
             b"1;pad=" + ext_pad + b"\r\n" + ch.to_bytes(1, "big") + b"\r\n" for ch in b'{"seed": 7}'
@@ -2531,18 +2583,18 @@ def test_http_server_rejects_chunked_wire_amplification_and_ctl_bytes() -> None:
         st_amp_ext, body_amp_ext = _raw_http_request(
             host, port, _chunked_req(host, port, amp_chunks + b"0\r\n\r\n")
         )
-        assert st_amp_ext == 413
-        assert body_amp_ext["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert st_amp_ext == 400
+        assert body_amp_ext["error"]["code"] == "INVALID_PAYLOAD"
 
-        # 3. Vetor TCP wire_amplification via trailers (payload = 12B <= 64B, trailers > 4160B) -> 413
+        # 3. Vetor TCP wire_amplification via trailers -> 400 INVALID_PAYLOAD (fail-closed)
         amp_trailers = (
             b'c\r\n{"seed": 17}\r\n0\r\n' + (b"X-Pad: " + b"v" * 600 + b"\r\n") * 8 + b"\r\n"
         )
         st_amp_tr, body_amp_tr = _raw_http_request(
             host, port, _chunked_req(host, port, amp_trailers)
         )
-        assert st_amp_tr == 413
-        assert body_amp_tr["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert st_amp_tr == 400
+        assert body_amp_tr["error"]["code"] == "INVALID_PAYLOAD"
 
         # 4. Vetor TCP chunk_ext_nul + CTLs e sintaxe RFC 9112 malformada -> 400 INVALID_PAYLOAD
         bad_ext_cases = (
@@ -2597,14 +2649,23 @@ def test_http_server_rejects_chunked_wire_amplification_and_ctl_bytes() -> None:
 
     # 8. Validação direta de max_wire_bytes explícito em _read_chunked_body
     raw_ok, err_wire = _read_chunked_body(
-        io.BytesIO(b'c;ext=abcdef\r\n{"seed": 17}\r\n0\r\n\r\n'),
+        io.BytesIO(b'c\r\n{"seed": 17}\r\n0\r\n\r\n'),
         max_body_bytes=64,
         max_wire_bytes=20,
     )
     assert raw_ok is None
     assert err_wire is not None
-    assert err_wire.status_code == 413
-    assert err_wire.body["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert err_wire.status_code == 400
+    assert err_wire.body["error"]["code"] == "INVALID_PAYLOAD"
+    assert err_wire.body["error"]["details"]["max_wire_bytes"] == 20
+
+    raw_within, err_within = _read_chunked_body(
+        io.BytesIO(b'c\r\n{"seed": 17}\r\n0\r\n\r\n'),
+        max_body_bytes=64,
+        max_wire_bytes=22,
+    )
+    assert err_within is None
+    assert raw_within == b'{"seed": 17}'
 
     for invalid_wire in (0, -1, True):
         with pytest.raises(ValueError, match="max_wire_bytes"):

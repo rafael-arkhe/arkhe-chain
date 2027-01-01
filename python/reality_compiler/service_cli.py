@@ -3089,18 +3089,9 @@ def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> 
 
 _STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z", flags=re.ASCII)
 _STRICT_CHUNK_SIZE_HEX_RE = re.compile(rb"\A[0-9a-fA-F]+\Z")
-_MAX_CHUNK_LINE_BYTES: int = 8192
-_MAX_TRAILER_LINES: int = 64
+_MAX_CHUNK_LINE_BYTES: int = 64
 _MAX_CHUNK_COUNT: int = 1024
-# RFC 9110 §5.6.2 (token = 1*tchar) e §5.5 (field-value + OWS sem CTLs 0x00-0x08, 0x0A-0x1F, 0x7F)
-_STRICT_TOKEN_RE = re.compile(rb"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
-_STRICT_FIELD_VALUE_RE = re.compile(rb"\A[\x09\x20-\x7e\x80-\xff]*\Z")
-# RFC 9112 §7.1.1 (chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ))
-_STRICT_CHUNK_EXT_RE = re.compile(
-    rb"\A(?:[ \t]*;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-    rb"(?:[ \t]*=[ \t]*(?:[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-    rb'|"(?:[\x09\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\x09\x20-\x7e\x80-\xff])*"))?)+\Z'
-)
+_MAX_CHUNK_WIRE_OVERHEAD_BYTES: int = 64
 
 
 def _invalid_framing_response(
@@ -3250,13 +3241,14 @@ def _read_chunked_body(
     max_body_bytes: int,
     max_wire_bytes: int | None = None,
 ) -> tuple[bytes | None, ApiResponse | None]:
-    """Lê corpo HTTP com Transfer-Encoding: chunked sob limites estritos de payload e bytes no fio."""
+    """Lê corpo HTTP com Transfer-Encoding: chunked sob limites estritos fail-closed.
+
+    Rejeita ``chunk-ext`` (``;...``), trailers não vazios após ``0\\r\\n`` e excessos
+    de ``wire_bytes`` ou ``_MAX_CHUNK_COUNT`` com ``400 INVALID_PAYLOAD``.
+    """
     validated_limit = _validate_max_body_bytes(max_body_bytes)
     if max_wire_bytes is None:
-        validated_wire_limit = min(
-            max(validated_limit * 2, validated_limit + 4096),
-            validated_limit + 65536,
-        )
+        validated_wire_limit = validated_limit * 2 + _MAX_CHUNK_WIRE_OVERHEAD_BYTES
     else:
         if (
             isinstance(max_wire_bytes, bool)
@@ -3265,7 +3257,6 @@ def _read_chunked_body(
         ):
             raise ValueError("max_wire_bytes deve ser um inteiro positivo.")
         validated_wire_limit = max_wire_bytes
-
     chunks: list[bytes] = []
     total_bytes = 0
     wire_bytes = 0
@@ -3281,12 +3272,14 @@ def _read_chunked_body(
             return None, _invalid_framing_response(
                 "Linha de tamanho chunked inválida ou sem CRLF (RFC 9112)."
             )
-
         wire_bytes += len(size_line)
         if wire_bytes > validated_wire_limit:
-            return None, _payload_too_large_response(
-                received_bytes=wire_bytes,
-                max_body_bytes=validated_wire_limit,
+            return None, _invalid_framing_response(
+                "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                details={
+                    "wire_bytes": wire_bytes,
+                    "max_wire_bytes": validated_wire_limit,
+                },
             )
 
         raw_line = size_line[:-2]
@@ -3294,59 +3287,36 @@ def _read_chunked_body(
             return None, _invalid_framing_response(
                 "Linha de tamanho chunked malformada (RFC 9112)."
             )
-
         if b";" in raw_line:
-            size_part, sep, ext_part = raw_line.partition(b";")
-            size_part = size_part.rstrip(b" \t")
-            if not _STRICT_CHUNK_EXT_RE.fullmatch(sep + ext_part):
-                return None, _invalid_framing_response(
-                    "Extensão de chunk inválida ou com bytes de controle (RFC 9112)."
-                )
-        else:
-            size_part = raw_line
-
-        if not _STRICT_CHUNK_SIZE_HEX_RE.fullmatch(size_part):
+            return None, _invalid_framing_response(
+                "Extensões de chunk (chunk-ext) não são permitidas (RFC 9112)."
+            )
+        if not _STRICT_CHUNK_SIZE_HEX_RE.fullmatch(raw_line):
             return None, _invalid_framing_response(
                 "Tamanho de chunk hexadecimal inválido (RFC 9112)."
             )
 
-        chunk_size = int(size_part.decode("ascii"), 16)
+        chunk_size = int(raw_line.decode("ascii"), 16)
         if chunk_size == 0:
-            for _ in range(_MAX_TRAILER_LINES + 1):
-                trailer_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
-                if not trailer_line:
-                    return None, _invalid_framing_response(
-                        "Corpo chunked truncado na seção de trailers (RFC 9112)."
-                    )
-                if len(trailer_line) > _MAX_CHUNK_LINE_BYTES or not trailer_line.endswith(b"\r\n"):
-                    return None, _invalid_framing_response(
-                        "Trailer chunked inválido ou sem CRLF (RFC 9112)."
-                    )
-                wire_bytes += len(trailer_line)
-                if wire_bytes > validated_wire_limit:
-                    return None, _payload_too_large_response(
-                        received_bytes=wire_bytes,
-                        max_body_bytes=validated_wire_limit,
-                    )
-                if trailer_line == b"\r\n":
-                    return b"".join(chunks), None
-                raw_trailer = trailer_line[:-2]
-                if b"\r" in raw_trailer or b"\n" in raw_trailer or b":" not in raw_trailer:
-                    return None, _invalid_framing_response(
-                        "Cabeçalho de trailer chunked malformado (RFC 9112)."
-                    )
-                field_name, _, field_value = raw_trailer.partition(b":")
-                if not _STRICT_TOKEN_RE.fullmatch(field_name):
-                    return None, _invalid_framing_response(
-                        "Nome de cabeçalho de trailer chunked inválido (RFC 9110/9112)."
-                    )
-                if not _STRICT_FIELD_VALUE_RE.fullmatch(field_value):
-                    return None, _invalid_framing_response(
-                        "Valor de cabeçalho de trailer chunked contém bytes de controle inválidos (RFC 9110/9112)."
-                    )
-            return None, _invalid_framing_response(
-                "Número máximo de linhas de trailer chunked excedido (RFC 9112)."
-            )
+            trailer_end = rfile.read(2)
+            wire_bytes += len(trailer_end)
+            if len(trailer_end) != 2:
+                return None, _invalid_framing_response(
+                    "Corpo chunked truncado após o terminador 0\\r\\n (RFC 9112)."
+                )
+            if trailer_end != b"\r\n":
+                return None, _invalid_framing_response(
+                    "Trailers chunked não são permitidos após o terminador 0\\r\\n (RFC 9112)."
+                )
+            if wire_bytes > validated_wire_limit:
+                return None, _invalid_framing_response(
+                    "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                    details={
+                        "wire_bytes": wire_bytes,
+                        "max_wire_bytes": validated_wire_limit,
+                    },
+                )
+            return b"".join(chunks), None
 
         chunk_count += 1
         if chunk_count > _MAX_CHUNK_COUNT:
@@ -3367,9 +3337,12 @@ def _read_chunked_body(
 
         next_wire = wire_bytes + chunk_size + 2
         if next_wire > validated_wire_limit:
-            return None, _payload_too_large_response(
-                received_bytes=next_wire,
-                max_body_bytes=validated_wire_limit,
+            return None, _invalid_framing_response(
+                "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                details={
+                    "wire_bytes": next_wire,
+                    "max_wire_bytes": validated_wire_limit,
+                },
             )
 
         chunk_data = rfile.read(chunk_size)
@@ -3382,9 +3355,9 @@ def _read_chunked_body(
             return None, _invalid_framing_response(
                 "Terminador CRLF ausente após dados do chunk (RFC 9112)."
             )
+        wire_bytes = next_wire
         chunks.append(chunk_data)
         total_bytes = next_total
-        wire_bytes = next_wire
 
 
 def _make_request_handler(
