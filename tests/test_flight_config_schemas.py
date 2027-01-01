@@ -1369,6 +1369,79 @@ def test_rejects_arm_inverted_dir_and_isolated_fc_always_armed_range() -> None:
         assert normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (900, 1999),
+        (1001, 2100),
+        (1100, 1800),
+        (1299, 1701),
+    ],
+)
+def test_rejects_arm_range_without_disarmed_margin_in_parity_with_fpv_gate(
+    start: int, end: int
+) -> None:
+    """Rejeita faixas ARM que violam `start >= 1300 or end <= 1700` em FC_PROFILE_SCHEMA."""
+    diff_no_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        f"aux 0 0 0 {start} {end} 0 0",
+    )
+    fc_profile = normalizer.normalize_diff_all(diff_no_margin)
+    errors = normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+    assert errors, f"Faixa ARM [{start}, {end}] sem margem desarmada deveria falhar."
+    assert any("margem desarmada" in err and "always-armed" in err for err in errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (1300, 2100),
+        (900, 1700),
+        (1700, 2100),
+    ],
+)
+def test_accepts_arm_range_on_valid_disarmed_margin_boundaries(start: int, end: int) -> None:
+    """Aceita faixas ARM que preservam `start >= 1300 or end <= 1700` no perfil FC isolado."""
+    diff_valid_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        f"aux 0 0 0 {start} {end} 0 0",
+    )
+    fc_profile = normalizer.normalize_diff_all(diff_valid_margin)
+    assert normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_parity_vectors_pin_cd805df_and_exact_arkhe_fpv_gate_rule_ids() -> None:
+    """Verifica pinagem em arkhe-fpv-gate@cd805df e rule_ids exatos emitidos por betaflight_elrs.rs."""
+    bundle = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    assert (
+        bundle["canonical_authority"]["pinned_commit"] == "cd805df053dc9a5b1576838542b06705cb620407"
+    )
+
+    by_id = {vec["id"]: vec for vec in bundle["diff_all_vectors"]}
+    expected_rules = {
+        "bf_bypass_aux_arm_inverted_dir1": "BF_AUX_ARM_INVERTED_LOGIC",
+        "bf_bypass_aux_arm_always_armed_900_2100": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_always_armed_1000_2000": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_900_1999": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_1001_2100": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_1100_1800": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_missing_disarmed_margin_1100_1900": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_multiple_slots_same_aux1": "BF_AUX_ARM_MULTIPLE_SLOTS",
+        "bf_bypass_aux_arm_secondary_channel_aux2": "BF_AUX_ARM_MULTIPLE_SLOTS",
+        "bf_bypass_vbat_min_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
+        "bf_bypass_vbat_warning_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
+        "bf_bypass_vbat_warning_below_min": "BF_VBAT_CELL_LIMITS",
+    }
+    for vec_id, expected_rule in expected_rules.items():
+        assert vec_id in by_id, f"Vetor obrigatório ausente: {vec_id}"
+        assert by_id[vec_id]["arkhe_fpv_gate_rule"] == expected_rule, (
+            f"[{vec_id}] esperado rule_id={expected_rule!r}, "
+            f"obtido={by_id[vec_id].get('arkhe_fpv_gate_rule')!r}"
+        )
+
+
 def test_parity_vectors_closed_rule_catalog_and_schema_reject_unknown_rules() -> None:
     """Valida o conjunto fechado `canonical_rule_ids` e rejeição fail-closed de regras desconhecidas."""
     schema_path = SCHEMAS_DIR / normalizer.PARITY_VECTORS_SCHEMA

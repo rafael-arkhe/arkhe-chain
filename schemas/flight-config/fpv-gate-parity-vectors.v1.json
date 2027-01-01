@@ -179,6 +179,30 @@
       "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
     },
     {
+      "id": "bf_bypass_aux_arm_no_margin_900_1999",
+      "description": "Faixa ARM 900..1999 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 900 1999 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_no_margin_1001_2100",
+      "description": "Faixa ARM 1001..2100 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1001 2100 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_no_margin_1100_1800",
+      "description": "Faixa ARM 1100..1800 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1100 1800 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
       "id": "bf_bypass_aux_arm_missing_disarmed_margin_1100_1900",
       "description": "Faixa ARM 1100..1900 sem margem desarmada obrigatória (start >= 1300 ou end <= 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
       "append_lines": ["aux 0 0 0 1100 1900 0 0"],
