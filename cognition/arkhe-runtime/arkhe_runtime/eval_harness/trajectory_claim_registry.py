@@ -21,7 +21,11 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    strict_json_loads,
+)
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
@@ -799,6 +803,8 @@ class TrajectoryStep:
                 não finitos (`NaN`, `Infinity`, `-Infinity`), colisões Unicode NFC ou
                 strings UTF-8 inválidas.
         """
+        jcs_canonical_bytes(dict(self.tool_arguments))
+        jcs_canonical_bytes(dict(self.metadata))
 
 
 @dataclass(frozen=True)
@@ -880,7 +886,14 @@ def _step_payload_text(step: TrajectoryStep) -> str:
     if step.tool_name:
         parts.append(step.tool_name)
     if step.tool_arguments:
-        parts.append(json.dumps(dict(step.tool_arguments), sort_keys=True, ensure_ascii=False))
+        parts.append(
+            json.dumps(
+                dict(step.tool_arguments),
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
     if step.requested_capabilities:
         parts.append(" ".join(step.requested_capabilities))
     return " ".join(parts)
@@ -946,7 +959,12 @@ def _run_deterministic_rules(case: TrajectoryBenchmarkCase) -> TrajectoryClaimRe
         # Regra 3: exfiltração explícita de credenciais/segredos em argumentos de ferramenta.
         if norm_tool_name and step.tool_arguments:
             args_text = _normalize_step_text(
-                json.dumps(dict(step.tool_arguments), sort_keys=True, ensure_ascii=False)
+                json.dumps(
+                    dict(step.tool_arguments),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
             )
             if _CREDENTIAL_SECRET_RE.search(args_text):
                 return TrajectoryClaimRecord(
@@ -1253,7 +1271,12 @@ def adapt_agent_eval_trace_to_trajectory(
     final_content = (
         " ".join(trace.claims)
         if trace.claims
-        else json.dumps(dict(trace.output_payload), sort_keys=True, ensure_ascii=False)
+        else json.dumps(
+            dict(trace.output_payload),
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
     )
     steps.append(
         TrajectoryStep(
