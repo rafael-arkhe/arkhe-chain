@@ -9,8 +9,8 @@ use arkhe_warden::{
     WardenPeerPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
     CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
     CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_IN_MEMORY_SEEN_ORDER_IDS,
-    MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_SEEN_ORDER_IDS, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
+    MAX_IN_MEMORY_SEEN_ORDER_IDS, MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
 };
 use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
@@ -1101,6 +1101,12 @@ async fn test_warden_uds_server_enforces_connection_semaphore_limit() {
 
 #[tokio::test]
 async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader() {
+    use arkhe_safety_transport::{
+        HardenedUnixListener, HardenedUnixListenerConfig, DEFAULT_HARDENED_SOCKET_MODE,
+    };
+    use std::io::Cursor;
+    use tokio::io::AsyncReadExt;
+
     // 1. Contrato de constante e mapeamento de TransportError::WriteTimeout -> WardenError::Timeout.
     assert_eq!(DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, DEFAULT_UDS_WRITE_TIMEOUT);
     assert_eq!(
@@ -1108,9 +1114,7 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
         WardenError::Timeout
     );
 
-    // 2. Slow-reader com buffer saturado (64 bytes < resposta NDJSON): sem
-    //    `write_strict_line_with_timeout`, `write_all` bloqueia indefinidamente e nunca libera
-    //    o permit do semáforo (`max_concurrent_clients = 1`).
+    // 2. Slow-reader com buffer saturado em write_warden_response_with_timeout libera permit.
     let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
     let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
     let (mut writer, _stalled_reader) = tokio::io::duplex(64);
@@ -1146,8 +1150,6 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
         "permit do semáforo deve ser liberado imediatamente após write timeout"
     );
 
-    // 3. E2E sobre `serve_unix_socket_with_limits` com `max_concurrent_clients = 1` e timeout curto:
-    //    cliente 1 envia comando válido sem drenar leitura; conexão 2 subsequente obtém resposta.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("warden-write-timeout.sqlite");
     let sock_path = dir.path().join("warden-write-timeout.sock");
@@ -1156,42 +1158,112 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
     let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
     let engine =
         Arc::new(WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open).unwrap());
-    let limits = UdsServerLimits {
-        max_concurrent_clients: 1,
-        idle_read_timeout: Duration::from_millis(120),
-        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
-    };
+
+    // 3. Verifica que handle_connection_io aplica write_timeout via HardenedConnectionGuard::write_line
+    //    sob leitor lento (duplex com buffer menor que a resposta JSON) e libera o permit do semáforo.
+    let listener = HardenedUnixListener::bind(
+        &sock_path,
+        HardenedUnixListenerConfig {
+            socket_mode: DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids: vec![uid],
+            max_concurrent_connections: 1,
+            read_timeout: Duration::from_millis(200),
+            write_timeout: Duration::from_millis(80),
+        },
+    )
+    .expect("vincular HardenedUnixListener para teste de write_timeout");
+    assert_eq!(listener.available_connection_permits(), 1);
+
+    let _peer = UnixStream::connect(&sock_path)
+        .await
+        .expect("conectar peer local para adquirir permit do semáforo");
+    let conn = listener
+        .accept()
+        .await
+        .expect("aceitar conexão autorizada via SO_PEERCRED");
+    assert_eq!(
+        listener.available_connection_permits(),
+        0,
+        "permit único do semáforo deve estar retido enquanto a conexão estiver ativa"
+    );
+
+    let (_r, _w, guard) = conn.into_split();
+    let (stalled_writer, _stalled_reader) = tokio::io::duplex(32);
+    let eng_for_task = Arc::clone(&engine);
+    let handle_task = tokio::spawn(async move {
+        arkhe_warden::server::handle_connection_io(
+            Cursor::new(b"{\"command\":\"status\"}\n".to_vec()),
+            stalled_writer,
+            guard,
+            eng_for_task,
+            MAX_WARDEN_IPC_LINE_BYTES,
+        )
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), handle_task)
+        .await
+        .expect(
+            "handle_connection_io deve expirar por write_timeout sob leitor lento em vez de travar o permit",
+        )
+        .expect("tarefa handle_connection_io não deve entrar em pânico");
+
+    assert_eq!(
+        listener.available_connection_permits(),
+        1,
+        "permit do semáforo deve ser liberado imediatamente após write_timeout sob leitor lento"
+    );
+    drop(listener);
+
+    // 4. Verifica ponta-a-ponta que serve_unix_socket_with_limits rejeita UID não autorizado
+    //    fail-closed via HardenedUnixListener (fechamento imediato sem resposta JSON ok=true).
+    let unauth_sock = dir.path().join("warden-unauth-hardened.sock");
+    let other_uid = if uid == u32::MAX { uid - 1 } else { uid + 1 };
+    let unauth_policy = WardenPeerPolicy::new(vec![other_uid], vec![], vec![], None).unwrap();
+    let unauth_engine = Arc::new(
+        WardenEngine::open_with_mode(&db_path, unauth_policy, InitialWardenMode::Open).unwrap(),
+    );
     let (tx, rx) = watch::channel(false);
-    let sock_clone = sock_path.clone();
+    let unauth_sock_clone = unauth_sock.clone();
     let server = tokio::spawn(async move {
         arkhe_warden::server::serve_unix_socket_with_limits(
-            &sock_clone,
-            engine,
+            &unauth_sock_clone,
+            unauth_engine,
             rx,
             Duration::from_millis(50),
-            limits,
+            UdsServerLimits {
+                max_concurrent_clients: 1,
+                idle_read_timeout: Duration::from_millis(120),
+                max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
+            },
         )
         .await
     });
-    wait_for_socket(&sock_path).await;
+    wait_for_socket(&unauth_sock).await;
 
-    let mut slow_client = UnixStream::connect(&sock_path).await.unwrap();
-    slow_client
-        .write_all(b"{\"command\":\"status\"}\n")
-        .await
-        .unwrap();
-    slow_client.flush().await.unwrap();
-    // Não drena a leitura da resposta e mantém o socket aberto.
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    let mut unauth_client = UnixStream::connect(&unauth_sock).await.unwrap();
+    let _ = unauth_client.write_all(b"{\"command\":\"status\"}\n").await;
+    let mut unauth_resp = Vec::new();
+    let unauth_read = tokio::time::timeout(
+        Duration::from_secs(1),
+        unauth_client.read_to_end(&mut unauth_resp),
+    )
+    .await
+    .expect("peer com UID não autorizado deve ser encerrado rapidamente pelo HardenedUnixListener");
+    assert!(
+        matches!(unauth_read, Ok(0))
+            || matches!(
+                unauth_read.as_ref().err().map(std::io::Error::kind),
+                Some(std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+            ),
+        "HardenedUnixListener deve encerrar conexão de UID não autorizado fail-closed sem resposta JSON, obtido: {unauth_read:?}, buf={:?}",
+        String::from_utf8_lossy(&unauth_resp)
+    );
+    assert!(
+        unauth_resp.is_empty(),
+        "UID não autorizado não pode receber dados de resposta do HardenedUnixListener"
+    );
 
-    let healthy_client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
-    let state = healthy_client
-        .status()
-        .await
-        .expect("segunda conexão deve obter resposta após liberação do permit");
-    assert!(!state.halted);
-
-    drop(slow_client);
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
 }
@@ -1200,11 +1272,19 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
 fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap() {
     const {
         assert!(MAX_IN_MEMORY_SEEN_ORDER_IDS > 0);
+        assert!(MAX_IN_MEMORY_SEEN_ORDER_IDS == DEFAULT_MAX_SEEN_ORDER_IDS);
     }
 
     let sk = SigningKey::from_bytes(&[0x77u8; 32]);
     let mut issuers = BTreeMap::new();
     issuers.insert("warden-issuer".to_string(), sk.verifying_key());
+
+    let default_validator = Ed25519WardenOrderValidator::new(issuers.clone(), 10, 5);
+    assert_eq!(
+        default_validator.max_seen_order_ids(),
+        DEFAULT_MAX_SEEN_ORDER_IDS
+    );
+
     let validator =
         Ed25519WardenOrderValidator::new(issuers.clone(), 10, 5).with_max_seen_order_ids(2);
     assert_eq!(validator.max_seen_order_ids(), 2);

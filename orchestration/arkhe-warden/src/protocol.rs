@@ -28,7 +28,7 @@ pub const DEFAULT_WARDEN_IPC_WRITE_TIMEOUT: Duration = DEFAULT_UDS_WRITE_TIMEOUT
 
 /// Teto máximo padrão de entradas ativas em memória no cache anti-replay `seen_order_ids`
 /// de [`Ed25519WardenOrderValidator`] (`R-I25`, `R-I26`).
-pub const MAX_IN_MEMORY_SEEN_ORDER_IDS: usize = 65_536;
+pub const MAX_IN_MEMORY_SEEN_ORDER_IDS: usize = DEFAULT_MAX_SEEN_ORDER_IDS;
 
 pub const CODE_OK: &str = "OK";
 pub const CODE_GRANT_REVOKED: &str = "GRANT_REVOKED";
@@ -58,6 +58,9 @@ pub const DEFAULT_ORDER_MAX_AGE_SECS: u64 = 60;
 
 /// Tolerância máxima padrão de clock skew para timestamps (em segundos).
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
+
+/// Teto padrão de `order_id`s retidos em memória no cache anti-replay de [`Ed25519WardenOrderValidator`].
+pub const DEFAULT_MAX_SEEN_ORDER_IDS: usize = 65_536;
 
 /// Endereço coringa que representa o latch global do Warden.
 pub const WARDEN_GLOBAL_ADDRESS: &str = "*";
@@ -399,7 +402,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles: BTreeMap::new(),
             max_order_age_secs,
             max_clock_skew_secs,
-            max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
+            max_seen_order_ids: DEFAULT_MAX_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashMap::new()),
         }
     }
@@ -422,7 +425,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles,
             max_order_age_secs,
             max_clock_skew_secs,
-            max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
+            max_seen_order_ids: DEFAULT_MAX_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashMap::new()),
         }
     }
@@ -437,7 +440,7 @@ impl Ed25519WardenOrderValidator {
         )
     }
 
-    /// Configura o teto máximo fail-closed de entradas ativas em memória em `seen_order_ids`.
+    /// Configura explicitamente o teto máximo fail-closed de entradas ativas no cache anti-replay `seen_order_ids`.
     pub fn with_max_seen_order_ids(mut self, max_seen_order_ids: usize) -> Self {
         self.max_seen_order_ids = max_seen_order_ids;
         self
@@ -512,13 +515,14 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
             });
         }
 
-        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed
+        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed em RAM
         //    (fail-closed em envenenamento de lock).
+        let expires_at = payload.issued_at.saturating_add(effective_max_age);
         let mut seen = self
             .seen_order_ids
             .lock()
             .map_err(|_| WardenError::LockPoisoned)?;
-        seen.retain(|_, expires_at| *expires_at >= now_secs);
+        seen.retain(|_, &mut entry_expires_at| entry_expires_at >= now_secs);
         if seen.contains_key(&payload.order_id) {
             return Err(WardenError::ReplayedOrder {
                 order_id: payload.order_id.clone(),
@@ -530,7 +534,6 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
                 max_entries: self.max_seen_order_ids,
             });
         }
-        let expires_at = payload.issued_at.saturating_add(effective_max_age);
         seen.insert(payload.order_id.clone(), expires_at);
 
         let digest = *blake3::hash(&signing_bytes).as_bytes();
@@ -722,6 +725,19 @@ impl WardenPeerPolicy {
 
     pub fn allowed_pids(&self) -> Option<&[i32]> {
         self.allowed_pids.as_deref()
+    }
+
+    /// Retorna a união de todos os UIDs autorizados (`client_uids`, `operator_uids` e
+    /// `reset_authority_uids`) para pré-filtragem no `HardenedUnixListener`, mantendo a
+    /// classificação tripartida de papéis em [`Self::authorize`] (`R-I40`).
+    pub fn all_allowed_uids(&self) -> Vec<u32> {
+        let mut uids = Vec::with_capacity(
+            self.client_uids.len() + self.operator_uids.len() + self.reset_authority_uids.len(),
+        );
+        uids.extend_from_slice(&self.client_uids);
+        uids.extend_from_slice(&self.operator_uids);
+        uids.extend_from_slice(&self.reset_authority_uids);
+        uids
     }
 
     /// Classifica o peer autenticado pelo kernel via `SO_PEERCRED` nos três conjuntos disjuntos

@@ -19,6 +19,7 @@ pub use arkhe_tee::{
 };
 pub use evidential::{
     preview_incremental_mmr_root, send_evidential_ipc_command_pinned,
+    serve_evidential_unix_socket_with_limits_and_shutdown,
     serve_evidential_unix_socket_with_shutdown, AnchorPersistence, EvidentialError,
     EvidentialIoEnvelope, EvidentialIpcCommand, EvidentialIpcResponse,
     EvidentialPersistenceEnvelope, EvidentialService, EvidentialSigningKey, FileAnchorStore,
@@ -36,15 +37,16 @@ pub use evidential_persistence::{
 pub use ipc::{
     build_health_registry, build_health_registry_with_envelope, build_health_registry_with_timeout,
     read_bounded_ipc_line, send_ipc_command, serve_unix_socket,
-    serve_unix_socket_with_persistence_and_shutdown,
+    serve_unix_socket_with_hardening_and_shutdown, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_persistence_policy_and_shutdown,
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
-    ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
-    AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
+    write_ipc_payload_with_timeout, ActivePolicyVersionError, ActivePolicyVersionProvider,
+    AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
     AttestationPersistenceError, AuthorIdentity, BoundedIpcReadError, DurablePersistenceProof,
     IndependentReplicatorIdentity, LedgerMmrPersistence, RealtimePolicyVersionProvider,
     RequestPolicyBindingProvider, SignedCoiDeclaration, ThirdPartyAttestationHeader,
-    COI_DECLARATION_DOMAIN, DEFAULT_IPC_READ_TIMEOUT, DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT,
+    COI_DECLARATION_DOMAIN, DEFAULT_IPC_READ_TIMEOUT, DEFAULT_IPC_WRITE_TIMEOUT,
+    DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT, DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS,
     DEFAULT_SHUTDOWN_TIMEOUT, MAX_IPC_LINE_BYTES,
 };
 pub use ledger::{
