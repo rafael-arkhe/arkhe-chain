@@ -3069,6 +3069,17 @@ def _validate_max_body_bytes(max_body_bytes: int) -> int:
     return max_body_bytes
 
 
+def _parse_positive_body_bytes(raw_value: str) -> int:
+    try:
+        parsed = int(raw_value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("max_body_bytes deve ser um inteiro positivo.") from exc
+    try:
+        return _validate_max_body_bytes(parsed)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> ApiResponse:
     return ApiResponse(
         status_code=413,
@@ -3124,6 +3135,22 @@ def _validate_content_length_header(
             max_body_bytes=max_body_bytes,
         )
     return content_length, None
+
+
+def _validate_http_framing_headers(
+    headers: Any,
+    *,
+    max_body_bytes: int,
+    allow_chunked: bool = False,
+) -> tuple[int | None, ApiResponse | None]:
+    """Valida cabeçalhos de enquadramento HTTP (RFC 9112) de forma fail-closed.
+
+    Aceita ``http.client.HTTPMessage`` (``get_all``), ``Headers`` ASGI (``getlist``),
+    ``Mapping`` ou iteráveis de pares ``(name, value)``.
+    """
+    _validate_max_body_bytes(max_body_bytes)
+    _ = (headers, allow_chunked)
+    raise NotImplementedError("Implementação RFC 9112 de _validate_http_framing_headers pendente.")
 
 
 def _make_request_handler(
@@ -3523,6 +3550,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=8000,
         help="Porta TCP de escuta (use 0 para porta efêmera; padrão: 8000).",
+    )
+    p_serve.add_argument(
+        "--max-body-bytes",
+        type=_parse_positive_body_bytes,
+        default=DEFAULT_MAX_BODY_BYTES,
+        help=(
+            "Tamanho máximo aceito para o corpo HTTP em bytes "
+            f"(inteiro positivo; padrão: {DEFAULT_MAX_BODY_BYTES})."
+        ),
     )
 
     return parser
