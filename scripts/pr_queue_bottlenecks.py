@@ -127,8 +127,9 @@ def _validate_closed_keys(
         raise ValueError(f"Chave(s) desconhecida(s) proibida(s) em {context}: {unknown}.")
 
 
-# Os 7 repositórios do ecossistema Arkhe
+# Os 8 repositórios do ecossistema Arkhe
 DEFAULT_REPOS: tuple[str, ...] = (
+    "rafael-arkhe/DataTablesSrc",
     "rafael-arkhe/arkhe",
     "rafael-arkhe/arkhe-chain",
     "rafael-arkhe/arkhe-os",
