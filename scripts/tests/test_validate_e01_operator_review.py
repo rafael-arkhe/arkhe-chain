@@ -346,6 +346,86 @@ def test_rejects_non_bool_flags_informal_decisions_and_status_mismatch() -> None
         assert set(res.reason_codes).issubset(validator.REJECTION_CODES)
 
 
+def test_rejects_placeholder_kit_sha256_digests() -> None:
+    """Rejeita digests SHA-256 triviais ou periódicos em decisões finais e --allow-pending."""
+    placeholder_digests = (
+        "0" * 64,
+        "a" * 64,
+        "f" * 64,
+        "F" * 64,
+        "ab" * 32,
+        "deadbeef" * 8,
+        "DEADBEEF" * 8,
+    )
+    template = _load_template()
+    assert validator.is_placeholder_sha256_hex(template["kit_sha256"]) is False
+
+    for digest in placeholder_digests:
+        assert validator.is_placeholder_sha256_hex(digest) is True
+
+        approved = _make_valid_approved_record()
+        approved["kit_sha256"] = digest
+        res_approved = validator.validate_operator_review(approved)
+        assert res_approved.valid is False
+        assert validator.E01_INVALID_KIT_SHA256 in res_approved.reason_codes
+
+        pending = _load_template()
+        pending["kit_sha256"] = digest
+        res_pending = validator.validate_operator_review(pending, allow_pending=True)
+        assert res_pending.valid is False
+        assert validator.E01_INVALID_KIT_SHA256 in res_pending.reason_codes
+
+
+def test_rejects_placeholder_identities_and_spoofed_independence() -> None:
+    """Rejeita placeholders em identidades/cohort/kit_version e falsa independência."""
+    placeholder_fields = (
+        ("operator", "TODO"),
+        ("observer", "N/A"),
+        ("reviewer", "TBD"),
+        ("cohort", "TBD"),
+        ("kit_version", "placeholder"),
+    )
+    for field, bad_value in placeholder_fields:
+        rec = _make_valid_approved_record()
+        rec[field] = bad_value
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_INVALID_SCHEMA in res.reason_codes
+
+        pending = _load_template()
+        pending[field] = bad_value
+        res_pending = validator.validate_operator_review(pending, allow_pending=True)
+        assert res_pending.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_pending.reason_codes
+
+    # Combinação com independent_review=True e identidades placeholder deve falhar com
+    # E01_INVALID_SCHEMA e E01_SPOOFED_INDEPENDENT_REVIEW.
+    spoofed_combined = _make_valid_approved_record()
+    spoofed_combined["operator"] = "TODO"
+    spoofed_combined["observer"] = "N/A"
+    spoofed_combined["reviewer"] = "TBD"
+    spoofed_combined["independent_review"] = True
+    spoofed_combined["kit_sha256"] = "0" * 64
+    res_combined = validator.validate_operator_review(spoofed_combined)
+    assert res_combined.valid is False
+    assert validator.E01_INVALID_SCHEMA in res_combined.reason_codes
+    assert validator.E01_INVALID_KIT_SHA256 in res_combined.reason_codes
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_combined.reason_codes
+
+    # Mesmo quando apenas um dos três papéis é placeholder com independent_review=True.
+    for role_field, bad_value in (("operator", "TODO"), ("observer", "N/A"), ("reviewer", "TBD")):
+        rec_ind = _make_valid_approved_record()
+        rec_ind["operator"] = "operador-alpha"
+        rec_ind["observer"] = "observador-beta"
+        rec_ind["reviewer"] = "revisor-gamma"
+        rec_ind["independent_review"] = True
+        rec_ind[role_field] = bad_value
+        res_ind = validator.validate_operator_review(rec_ind)
+        assert res_ind.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_ind.reason_codes
+        assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_ind.reason_codes
+
+
 def test_is_placeholder_sha256_hex_contract_and_validator_rejection() -> None:
     """Rejeita digests SHA-256 placeholder ou degenerados em modo fail-closed."""
     sig = inspect.signature(validator.is_placeholder_sha256_hex)

@@ -97,12 +97,14 @@ pub enum ContextKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContextEntry {
     pub kind: ContextKind,
     pub hash: ContentHash,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JulesWorkIntent {
     pub requested_by: Did,
     pub intent_type: WorkIntentType,
@@ -142,6 +144,7 @@ impl JulesWorkIntent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SidecarEvalRequest {
     pub intent: JulesWorkIntent,
     pub policy_digest: ContentHash,

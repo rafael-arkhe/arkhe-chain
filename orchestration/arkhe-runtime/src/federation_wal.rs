@@ -1047,11 +1047,59 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             .published
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        let Some(order_ids) = guard.instance_index.get(&normalized) else {
-            return Ok(Vec::new());
-        };
-        let mut active = Vec::with_capacity(order_ids.len());
-        for order_id in order_ids {
+
+        // Checagem autoritativa de equivalência índice–tabela (DB-ASI-I05 / DB-T13):
+        // o conjunto de order_ids no índice secundário para `normalized` deve coincidir
+        // estritamente com a varredura autoritativa em `guard.entries`.
+        let authoritative_ids: BTreeSet<&str> = guard
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.target_instance_id.as_deref() == Some(normalized.as_str())
+                    && entry.state != EffectLedgerState::Compensate
+            })
+            .map(|entry| entry.order_id.as_str())
+            .collect();
+
+        let indexed_entry = guard.instance_index.get(&normalized);
+        if let Some(order_ids) = indexed_entry {
+            if order_ids.is_empty() {
+                return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                    "chave '{normalized}' presente com conjunto vazio no índice secundário"
+                )));
+            }
+            for order_id in order_ids {
+                let Some(entry) = guard.entries.get(order_id) else {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' presente no índice secundário para '{normalized}' ausente da tabela autoritativa"
+                    )));
+                };
+                if entry.target_instance_id.as_deref() != Some(normalized.as_str()) {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' indexado sob '{normalized}' pertence a target_instance_id={:?} na tabela autoritativa",
+                        entry.target_instance_id
+                    )));
+                }
+                if entry.state == EffectLedgerState::Compensate {
+                    return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                        "order_id '{order_id}' em estado Compensate permaneceu no índice secundário para '{normalized}'"
+                    )));
+                }
+            }
+        }
+
+        let indexed_ids: BTreeSet<&str> = indexed_entry
+            .map(|set| set.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        if indexed_ids != authoritative_ids {
+            return Err(QuarantineLedgerError::IndexTableDrift(format!(
+                "divergência entre índice secundário ({:?}) e tabela autoritativa ({:?}) para '{normalized}'",
+                indexed_ids, authoritative_ids
+            )));
+        }
+
+        let mut active = Vec::with_capacity(indexed_ids.len());
+        for order_id in indexed_ids {
             if let Some(entry) = guard.entries.get(order_id) {
                 if entry.is_quarantine_active(now_unix) {
                     active.push(entry.clone());
@@ -1906,6 +1954,163 @@ mod tests {
             .expect("consulta pós-rollback deve suceder");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].order_id, "q-rollback-base");
+
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-quarantine-index-drift-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let now = 1_760_000_000i64;
+        let store = WalQuarantineLedgerStore::open(wal_path.clone())
+            .expect("abertura inicial do WAL de quarentena deve suceder");
+
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-victim-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-victim".into()),
+                now,
+            )
+            .expect("preparo de ordem para node-victim deve suceder");
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-other-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-other".into()),
+                now,
+            )
+            .expect("preparo de ordem para node-other deve suceder");
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-comp-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-victim".into()),
+                now,
+            )
+            .expect("preparo de ordem compensada deve suceder");
+        store
+            .transition(
+                "q-comp-1",
+                EffectLedgerState::Compensate,
+                vec![],
+                vec![],
+                None,
+                Some("cleared".into()),
+                now,
+            )
+            .expect("transição para Compensate deve suceder");
+
+        // Baseline íntegro: índice secundário equivale exatamente à tabela autoritativa.
+        let baseline = store
+            .active_entries_for_instance("node-victim", now + 10)
+            .expect("consulta íntegra deve suceder antes do envenenamento");
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline[0].order_id, "q-victim-1");
+
+        // 1. Envenenamento cruzado: injetar order_id pertencente a outra instância no índice.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-victim".into())
+                .or_default()
+                .insert("q-other-1".into());
+        }
+        let cross_err = store
+            .active_entries_for_instance("node-victim", now + 10)
+            .expect_err("envenenamento cruzado no índice secundário deve falhar fechado");
+        assert!(
+            matches!(cross_err, QuarantineLedgerError::IndexTableDrift(_)),
+            "esperado IndexTableDrift para envenenamento cruzado, obtido: {cross_err:?}"
+        );
+        assert!(
+            cross_err
+                .to_string()
+                .contains(crate::effect_ledger::ERR_DB_ASI_INDEX_TABLE_DRIFT),
+            "mensagem de erro deve conter ERR_DB_ASI_INDEX_TABLE_DRIFT: {cross_err}"
+        );
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-victim")
+                .unwrap()
+                .remove("q-other-1");
+        }
+
+        // 2. Ponteiro fantasma: order_id inexistente na tabela autoritativa.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-victim".into())
+                .or_default()
+                .insert("q-phantom-999".into());
+        }
+        let phantom_err = store
+            .active_entries_for_instance("node-victim", now + 10)
+            .expect_err("ponteiro fantasma no índice secundário deve falhar fechado");
+        assert!(
+            matches!(phantom_err, QuarantineLedgerError::IndexTableDrift(_)),
+            "esperado IndexTableDrift para ponteiro fantasma, obtido: {phantom_err:?}"
+        );
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-victim")
+                .unwrap()
+                .remove("q-phantom-999");
+        }
+
+        // 3. Rejeição de entrada Compensate reinjetada indevidamente no índice secundário.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-victim".into())
+                .or_default()
+                .insert("q-comp-1".into());
+        }
+        let comp_err = store
+            .active_entries_for_instance("node-victim", now + 10)
+            .expect_err("entrada Compensate no índice secundário deve falhar fechado");
+        assert!(
+            matches!(comp_err, QuarantineLedgerError::IndexTableDrift(_)),
+            "esperado IndexTableDrift para entrada Compensate indexada, obtido: {comp_err:?}"
+        );
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-victim")
+                .unwrap()
+                .remove("q-comp-1");
+        }
+
+        // 4. Supressão silenciosa: remover entrada ativa do índice secundário (evitando fail-open).
+        {
+            let mut guard = store.published.write().unwrap();
+            guard.instance_index.remove("node-victim");
+        }
+        let suppressed_err = store
+            .active_entries_for_instance("node-victim", now + 10)
+            .expect_err("supressão de entrada ativa no índice secundário deve falhar fechado");
+        assert!(
+            matches!(suppressed_err, QuarantineLedgerError::IndexTableDrift(_)),
+            "esperado IndexTableDrift para supressão no índice secundário, obtido: {suppressed_err:?}"
+        );
+        assert!(
+            suppressed_err
+                .to_string()
+                .contains(crate::effect_ledger::ERR_DB_ASI_INDEX_TABLE_DRIFT),
+            "mensagem de erro deve conter ERR_DB_ASI_INDEX_TABLE_DRIFT: {suppressed_err}"
+        );
 
         let _ = std::fs::remove_file(&wal_path);
     }

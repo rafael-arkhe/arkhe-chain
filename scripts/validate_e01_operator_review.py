@@ -203,12 +203,14 @@ def is_placeholder_sha256_hex(value: Any) -> bool:
     """Retorna True quando um digest SHA-256 hexadecimal é placeholder ou degenerado."""
     if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
         return False
-    normalized = value.lower()
+    normalized = value.casefold()
     if len(set(normalized)) <= 3:
         return True
-    for period in (1, 2, 4, 8, 16, 32):
-        if normalized == normalized[:period] * (64 // period):
-            return True
+    if any(
+        normalized == (normalized[:period] * ((64 // period) + 1))[:64]
+        for period in (*range(1, 17), 32)
+    ):
+        return True
     if normalized.startswith(_SHA256_SENTINEL_PREFIXES) and (
         len(set(normalized[8:])) <= 2 or normalized.endswith(_SHA256_SENTINEL_PREFIXES)
     ):
@@ -225,7 +227,7 @@ def _is_placeholder_identifier(value: str) -> bool:
     if _PLACEHOLDER_PREFIX_RE.search(stripped):
         return True
     compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 1:
+    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
     if re.fullmatch(r"[^0-9a-zA-Z]+", compact):
         return True
@@ -241,7 +243,7 @@ def _is_placeholder_text(value: str) -> bool:
     if _PLACEHOLDER_PREFIX_RE.search(stripped):
         return True
     compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 3:
+    if len(set(compact)) == 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
     return False
 
@@ -370,7 +372,8 @@ def validate_operator_review(
             codes,
             errors,
             E01_INVALID_KIT_SHA256,
-            "O campo 'kit_sha256' deve conter exatamente 64 caracteres hexadecimais.",
+            "O campo 'kit_sha256' deve conter um digest SHA-256 válido de 64 caracteres "
+            "hexadecimais (sem placeholders triviais ou padrões periódicos).",
         )
     elif is_placeholder_sha256_hex(kit_sha256):
         _record_issue(

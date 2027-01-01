@@ -128,6 +128,11 @@
           "pattern": "^[0-9a-f]{64}$",
           "description": "SHA-256 canônico dos metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible)."
         },
+        "observational_payload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 canônico (JSON com chaves ordenadas, sem espaços e UTF-8 sem escape ASCII) do objeto `payload` observacional. Obrigatório para novos emissores a partir de 2027-01-01 (janela de transição legada até 2027-06-30; verificado fail-closed sempre que presente e exigido por padrão em `arkhe-verify-cli`)."
+        },
         "signature_hex": {
           "type": "string",
           "pattern": "^[0-9a-f]{64,16384}$",
@@ -146,11 +151,30 @@
           "description": "Timestamp RFC 3339 da geração da assinatura de proveniência."
         }
       },
-      "description": "Assinatura de proveniência vinculada aos metadados do circuito."
+      "description": "Assinatura de proveniência vinculada aos metadados do circuito e, opcionalmente na transição v1.0.0 (obrigatório para novos emissores a partir de 2027-01-01), ao digest criptográfico do payload observacional."
     },
     "payload": {
       "type": "object",
-      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos)."
+      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos).",
+      "properties": {
+        "plasma_noise": {
+          "type": "boolean",
+          "description": "Indica perturbação de ruído de plasma ativa; quando true, exige execution_regime='local_aer_noisy' e noise_model_applied=true."
+        },
+        "density_perturb": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Amplitude não negativa de perturbação de densidade de plasma; valores > 0 exigem execution_regime='local_aer_noisy' e noise_model_applied=true."
+        },
+        "historical_archive": {
+          "type": "boolean",
+          "description": "Marca envelope arquivado historicamente; quando true, exige payload.circuit_source não vazio cujo SHA-256 coincida com circuit_hash."
+        },
+        "circuit_source": {
+          "type": "string",
+          "description": "Código-fonte OpenQASM / QIR associado ao circuito (obrigatório e não vazio quando historical_archive=true)."
+        }
+      }
     }
   },
   "allOf": [
@@ -250,6 +274,103 @@
           },
           "calibration_timestamp": {
             "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "plasma_noise"
+            ],
+            "properties": {
+              "plasma_noise": {
+                "const": true
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_noisy"
+          },
+          "noise_model_applied": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "density_perturb"
+            ],
+            "properties": {
+              "density_perturb": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_noisy"
+          },
+          "noise_model_applied": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "historical_archive"
+            ],
+            "properties": {
+              "historical_archive": {
+                "const": true
+              }
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": [
+              "circuit_source"
+            ],
+            "properties": {
+              "circuit_source": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            }
           }
         }
       }
