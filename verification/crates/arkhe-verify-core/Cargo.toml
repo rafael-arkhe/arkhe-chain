@@ -73,6 +73,7 @@ wasm-verifier = [
     "dep:thiserror",
 ]
 c2pa-standard = [
+    "dep:arkhe-pqc-core",
     "dep:const-oid",
     "dep:der",
     "dep:p256",

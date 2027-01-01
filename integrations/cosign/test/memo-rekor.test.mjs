@@ -3,7 +3,18 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { verifyMemoAnchor, verifyAnchoredMemo, sha256, checkpointBytes } from '../memo-rekor.mjs';
+import {
+  verifyMemoAnchor,
+  verifyAnchoredMemo,
+  sha256,
+  checkpointBytes,
+  HYBRID_PROFILE,
+  PQC_ATTESTATION_SCHEMA,
+  PQC_ATTESTATION_CONTEXT,
+  ML_DSA_65_PK_BYTES,
+  ML_DSA_65_SIG_BYTES,
+  pqcCommitmentBytes,
+} from '../memo-rekor.mjs';
 
 const fixture = name => readFileSync(new URL(`./fixtures/memo-rekor/${name}`, import.meta.url));
 const original = JSON.parse(fixture('bundle.json'));
@@ -72,3 +83,74 @@ test('CLI performs complete verification without sockets', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).decision.status, 'Matched');
 });
+
+test('PQC strict and post-cutoff reject isolated P-256 and approve ML-DSA-65 hybrid sidecar', () => {
+  const b = fresh();
+  const baseReport = verifyMemoAnchor(b, root, policy);
+  assert.equal(baseReport.valid, true);
+  assert.equal(baseReport.pqc_hybrid_verified, false);
+
+  // 1. Modo pqc_strict rejeita P-256 isolado fail-closed.
+  assert.throws(
+    () => verifyMemoAnchor(fresh(), root, { ...policy, pqcMode: 'pqc_strict' }),
+    /PQC hybrid ML-DSA-65 attestation required/,
+  );
+
+  // 2. Pós-corte temporal (integrated_time >= pqcCutoffUnix) rejeita P-256 isolado fail-closed.
+  assert.throws(
+    () => verifyMemoAnchor(fresh(), root, { ...policy, pqcCutoffUnix: baseReport.integrated_time }),
+    /PQC hybrid ML-DSA-65 attestation required/,
+  );
+
+  // 3. Envelope híbrido com sidecar ML-DSA-65 vinculado ao commitment + entrada Rekor aprova em pqc_strict.
+  const pkBytes = Buffer.alloc(ML_DSA_65_PK_BYTES, 0x42);
+  const sigBytes = Buffer.alloc(ML_DSA_65_SIG_BYTES, 0x99);
+  const expectedPayload = pqcCommitmentBytes(baseReport.checkpoint_sha256, baseReport.log_id, baseReport.log_index);
+  const hybridAnchor = {
+    ...fresh(),
+    profile: HYBRID_PROFILE,
+    pqc_attestation: {
+      schema: PQC_ATTESTATION_SCHEMA,
+      algorithm: 'ML-DSA-65',
+      context: PQC_ATTESTATION_CONTEXT,
+      commitment_sha256: baseReport.checkpoint_sha256,
+      rekor_log_id: baseReport.log_id,
+      rekor_log_index: baseReport.log_index,
+      public_key_b64: pkBytes.toString('base64'),
+      signature_b64: sigBytes.toString('base64'),
+    },
+  };
+  const hybridPolicy = {
+    ...policy,
+    profile: HYBRID_PROFILE,
+    pqcMode: 'pqc_strict',
+    pqcCutoffUnix: baseReport.integrated_time,
+    pqcSignerPubKeySha256: sha256(pkBytes),
+  };
+
+  // Sem verificador ML-DSA-65 injetado, falha fechado (nunca aprova silenciosamente).
+  assert.throws(
+    () => verifyMemoAnchor(hybridAnchor, root, hybridPolicy),
+    /ML-DSA-65 verifier required/,
+  );
+
+  const verifyMlDsa65 = (pk, msg, sig, ctx) =>
+    pk.equals(pkBytes)
+    && msg.equals(expectedPayload)
+    && sig.equals(sigBytes)
+    && ctx.toString('utf8') === PQC_ATTESTATION_CONTEXT;
+
+  const hybridReport = verifyMemoAnchor(hybridAnchor, root, hybridPolicy, { verifyMlDsa65 });
+  assert.equal(hybridReport.valid, true);
+  assert.equal(hybridReport.pqc_hybrid_verified, true);
+  assert.equal(hybridReport.profile, HYBRID_PROFILE);
+
+  // 4. Sidecar adulterado falha fechado.
+  const tamperedAnchor = structuredClone(hybridAnchor);
+  tamperedAnchor.pqc_attestation.signature_b64 = Buffer.alloc(ML_DSA_65_SIG_BYTES, 0x01).toString('base64');
+  assert.throws(
+    () => verifyMemoAnchor(tamperedAnchor, root, hybridPolicy, { verifyMlDsa65 }),
+    /ML-DSA-65 hybrid signature invalid/,
+  );
+});
+

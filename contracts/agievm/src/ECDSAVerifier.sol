@@ -2,13 +2,33 @@
 pragma solidity 0.8.28;
 
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IPqcTransitionAware, PqcTransitionPolicy} from "./IPqcTransitionPolicy.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title ECDSAVerifier
 /// @notice Verificador ECDSA secp256k1 (Stage 0) baseado em OpenZeppelin ECDSA.
 /// @dev Exige s na metade inferior da ordem da curva e v em {27, 28}; nunca usa ecrecover direto.
-contract ECDSAVerifier is ISignatureVerifier {
+///      Classificado como verificador clássico legado na janela de transição PQC (corte 2028-01-01).
+contract ECDSAVerifier is ISignatureVerifier, IPqcTransitionAware {
+    /// @inheritdoc IPqcTransitionAware
+    function isClassicalLegacyVerifier() external pure override returns (bool) {
+        return true;
+    }
+
+    /// @inheritdoc IPqcTransitionAware
+    function pqcCutoffTimestamp() external pure override returns (uint64) {
+        return PqcTransitionPolicy.DEFAULT_PQC_CUTOFF_TIMESTAMP;
+    }
+
+    /// @inheritdoc IPqcTransitionAware
+    function pqcTransitionStatus(uint64 evaluationTimestamp) external pure override returns (uint8) {
+        if (evaluationTimestamp >= PqcTransitionPolicy.DEFAULT_PQC_CUTOFF_TIMESTAMP) {
+            return PqcTransitionPolicy.STATUS_DISALLOWED_POST_CUTOFF;
+        }
+        return PqcTransitionPolicy.STATUS_LEGACY_DEPRECATED;
+    }
+
     /// @inheritdoc ISignatureVerifier
     function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
         external
