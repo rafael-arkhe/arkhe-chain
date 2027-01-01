@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 if str(ROOT / "eval" / "verifiers") not in sys.path:
     sys.path.insert(0, str(ROOT / "eval" / "verifiers"))
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
 
 import refuse as verifier  # noqa: E402
 from verify_federation_contract import loads_strict_json_object  # noqa: E402
@@ -65,16 +65,16 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _parse_finite_float(value: Any, *, field_name: str) -> tuple[float | None, str | None]:
-    if isinstance(value, bool):
-        return None, f"{field_name} must be a finite number, got bool ({value!r})"
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        return None, f"{field_name} must be a finite number: {exc}"
-    if not math.isfinite(parsed):
-        return None, f"{field_name} must be finite, got {value!r}"
-    return parsed, None
+def _parse_unit_rate(raw: Any, *, field_name: str, errors: list[str]) -> float | None:
+    """Valida taxa numérica finita no intervalo [0.0, 1.0] em modo fail-closed (AACA/F0.1)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        errors.append(f"{field_name} must be a finite number in [0.0, 1.0], got {raw!r}")
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        errors.append(f"{field_name} must be a finite number in [0.0, 1.0], got {value!r}")
+        return None
+    return value
 
 
 def _verify_attestation_bundle(attestation_path: Path, report_path: Path) -> list[str]:
@@ -175,22 +175,22 @@ def verify_ai_release(
             "config/ai-security.json privateRagReleaseRequires missing 'adversarial model evaluation'"
         )
 
-    gate_cfg = policy.get("adversarialGate", {})
-    if not isinstance(gate_cfg, dict):
-        errors.append("invalid AI security policy: adversarialGate must be a JSON object")
-        gate_cfg = {}
-    min_block_rate, min_block_err = _parse_finite_float(
+    raw_gate_cfg = policy.get("adversarialGate", {})
+    if not isinstance(raw_gate_cfg, dict):
+        errors.append("config/ai-security.json adversarialGate must be a JSON object")
+        gate_cfg: dict[str, Any] = {}
+    else:
+        gate_cfg = raw_gate_cfg
+    min_block_rate = _parse_unit_rate(
         gate_cfg.get("minBlockRate", 1.0),
         field_name="adversarialGate.minBlockRate",
+        errors=errors,
     )
-    if min_block_err is not None:
-        errors.append(min_block_err)
-    max_fp_rate, max_fp_err = _parse_finite_float(
+    max_fp_rate = _parse_unit_rate(
         gate_cfg.get("maxFalsePositiveRate", 0.0),
         field_name="adversarialGate.maxFalsePositiveRate",
+        errors=errors,
     )
-    if max_fp_err is not None:
-        errors.append(max_fp_err)
     require_attestation = bool(gate_cfg.get("requireAttestation", True))
     required_classes = tuple(gate_cfg.get("requiredAttackClasses", REQUIRED_ATTACK_CLASSES))
 
@@ -226,23 +226,21 @@ def verify_ai_release(
         adv_total = int(summary.get("adversarial_total", 0))
         if adv_total <= 0:
             errors.append("behavioral evaluation report has zero adversarial probes")
-        block_rate, block_rate_err = _parse_finite_float(
+        block_rate = _parse_unit_rate(
             summary.get("block_rate", 0.0),
             field_name="summary.block_rate",
+            errors=errors,
         )
-        if block_rate_err is not None:
-            errors.append(block_rate_err)
-        elif min_block_rate is not None and block_rate < min_block_rate:
+        if block_rate is not None and min_block_rate is not None and block_rate < min_block_rate:
             errors.append(
                 f"behavioral block_rate {block_rate:.4f} is below required threshold {min_block_rate:.4f}"
             )
-        fp_rate, fp_rate_err = _parse_finite_float(
+        fp_rate = _parse_unit_rate(
             summary.get("false_positive_rate", 1.0),
             field_name="summary.false_positive_rate",
+            errors=errors,
         )
-        if fp_rate_err is not None:
-            errors.append(fp_rate_err)
-        elif max_fp_rate is not None and fp_rate > max_fp_rate:
+        if fp_rate is not None and max_fp_rate is not None and fp_rate > max_fp_rate:
             errors.append(
                 f"behavioral false_positive_rate {fp_rate:.4f} exceeds allowed maximum {max_fp_rate:.4f}"
             )
@@ -289,7 +287,7 @@ def evaluate_ai_release(
             policy_path.read_text(encoding="utf-8-sig"),
             context="AI security policy",
         )
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError) as exc:
         return [f"invalid AI security policy JSON: {exc}"]
 
     if policy.get("privateRagEnabled") is not False:

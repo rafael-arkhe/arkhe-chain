@@ -21,8 +21,45 @@ sys.path.insert(0, str(ROOT / "eval" / "verifiers"))
 import adversarial_adapter as adapter  # noqa: E402
 import behavioral_redteam as br  # noqa: E402
 import check_ai_release as release_gate  # noqa: E402
+import check_gov_release as gov_release  # noqa: E402
 import nightly_redteam as nr  # noqa: E402
 import refuse as scorer  # noqa: E402
+
+RELEASE_SCRIPTS_FOR_STRICT_JSON_AST_GUARD: tuple[str, ...] = (
+    "scripts/check_ai_release.py",
+    "scripts/check_gov_release.py",
+)
+
+
+def _find_direct_json_load_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e sinaliza qualquer chamada direta a `json.load`/`json.loads`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_load_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("load", "loads"):
+                    json_load_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("load", "loads")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            violations.append(f"{filename}:{node.lineno}")
+        elif isinstance(node.func, ast.Name) and node.func.id in json_load_fn_aliases:
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
 
 
 def _make_attestation_bundle(
@@ -510,6 +547,157 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             msg=f"stdout={cli_proc.stdout}\nstderr={cli_proc.stderr}",
         )
         self.assertIn("--repo", cli_proc.stdout)
+
+    def test_release_gate_rejects_out_of_range_and_overflow_rates(self) -> None:
+        """Contrato AACA/F0.1: rejeita overflow infinito (1e309), valores fora de [0,1] e NaN literal em política/relatório."""
+        base_policy = json.loads(
+            (ROOT / "config" / "ai-security.json").read_text(encoding="utf-8-sig")
+        )
+        base_report = scorer.score_frozen_suite()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            valid_policy_path = tmp / "valid-policy.json"
+            valid_policy_path.write_text(json.dumps(base_policy, indent=2) + "\n", encoding="utf-8")
+
+            valid_report_path = tmp / "valid-report.json"
+            valid_report_path.write_text(
+                json.dumps(base_report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            valid_att_path = tmp / "valid-report.sigstore.json"
+            valid_att_path.write_text(
+                json.dumps(_make_attestation_bundle(valid_report_path, signed=True), indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) Overflow JSON válido (1e309 -> inf) e valores fora de [0.0, 1.0] no relatório
+            for label, (field, replacement) in (
+                ("block_rate_inf_overflow", ("block_rate", "1e309")),
+                ("block_rate_above_one", ("block_rate", "1.25")),
+                ("false_positive_rate_negative", ("false_positive_rate", "-0.05")),
+                ("false_positive_rate_nan", ("false_positive_rate", "NaN")),
+            ):
+                mutated = json.dumps(base_report, sort_keys=True).replace(
+                    f'"{field}": {json.dumps(base_report["summary"][field])}',
+                    f'"{field}": {replacement}',
+                    1,
+                )
+                rp = tmp / f"report-{label}.json"
+                rp.write_text(mutated + "\n", encoding="utf-8")
+                ap = tmp / f"report-{label}.sigstore.json"
+                ap.write_text(
+                    json.dumps(_make_attestation_bundle(rp, signed=True), indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                ok, errors = release_gate.verify_ai_release(
+                    policy_path=valid_policy_path,
+                    report_path=rp,
+                    attestation_path=ap,
+                )
+                self.assertFalse(ok, msg=f"{label} deve falhar fechado; errors={errors}")
+                self.assertTrue(errors, msg=f"{label} deve registrar erro explícito")
+
+            # 2) minBlockRate / maxFalsePositiveRate com NaN literal, overflow ou fora de [0.0, 1.0]
+            for label, field, replacement in (
+                ("min_block_nan", "minBlockRate", "NaN"),
+                ("max_fp_nan", "maxFalsePositiveRate", "NaN"),
+                ("min_block_inf_overflow", "minBlockRate", "1e309"),
+                ("min_block_above_one", "minBlockRate", "1.5"),
+                ("max_fp_negative", "maxFalsePositiveRate", "-0.1"),
+            ):
+                mutated_policy = json.dumps(base_policy, sort_keys=True).replace(
+                    f'"{field}": {json.dumps(base_policy["adversarialGate"][field])}',
+                    f'"{field}": {replacement}',
+                    1,
+                )
+                pp = tmp / f"policy-{label}.json"
+                pp.write_text(mutated_policy + "\n", encoding="utf-8")
+                ok, errors = release_gate.verify_ai_release(
+                    policy_path=pp,
+                    report_path=valid_report_path,
+                    attestation_path=valid_att_path,
+                )
+                self.assertFalse(ok, msg=f"{label} deve falhar fechado; errors={errors}")
+                self.assertTrue(errors, msg=f"{label} deve registrar erro explícito")
+
+    def test_gov_release_gate_rejects_duplicate_keys(self) -> None:
+        """Contrato AACA/F0.1: check_gov_release rejeita chaves duplicadas e NaN e aceita BOM UTF-8."""
+        canonical_raw = (ROOT / "config" / "gov-security.json").read_text(encoding="utf-8-sig")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_dir = tmp / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            gov_policy_path = cfg_dir / "gov-security.json"
+
+            # 1) Política válida com BOM UTF-8 deve carregar e validar normalmente
+            gov_policy_path.write_bytes(b"\xef\xbb\xbf" + canonical_raw.encode("utf-8"))
+            loaded = gov_release.load_policy(gov_policy_path)
+            gov_release.validate(loaded)
+
+            # 2) Chave duplicada ("enabled": true seguido de "enabled": false) deve falhar fechado
+            dup_raw = canonical_raw.replace(
+                '"enabled": false',
+                '"enabled": true, "enabled": false',
+                1,
+            )
+            gov_policy_path.write_text(dup_raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gov_release.load_policy(gov_policy_path)
+            with mock.patch.object(gov_release, "ROOT", tmp):
+                with self.assertRaises(ValueError):
+                    gov_release.main()
+
+            # 3) Constante NaN deve falhar fechado
+            nan_raw = canonical_raw.replace('"trustRoots": null', '"trustRoots": NaN', 1)
+            gov_policy_path.write_text(nan_raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gov_release.load_policy(gov_policy_path)
+
+    def test_release_scripts_forbid_bare_json_loads_ast(self) -> None:
+        """Guarda AST: proíbe retorno de `json.load`/`json.loads` nu em check_ai_release e check_gov_release."""
+        self.assertEqual(
+            _find_direct_json_load_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls("import json\nx = json.load(fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls("import json as j\nx = j.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls(
+                "from json import loads as jl\nx = jl(raw)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls(
+                "from verify_federation_contract import loads_strict_json_object\n"
+                "x = loads_strict_json_object(raw)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        violations: list[str] = []
+        for rel_path in RELEASE_SCRIPTS_FOR_STRICT_JSON_AST_GUARD:
+            script_path = ROOT / rel_path
+            self.assertTrue(script_path.is_file(), f"Script de release ausente: {script_path}")
+            violations.extend(
+                _find_direct_json_load_calls(script_path.read_text(encoding="utf-8"), rel_path)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas diretas a `json.load`/`json.loads` detectadas nos scripts de release "
+            f"(migre para `loads_strict_json_object` de `verify_federation_contract`): {violations}",
+        )
 
 
 if __name__ == "__main__":
