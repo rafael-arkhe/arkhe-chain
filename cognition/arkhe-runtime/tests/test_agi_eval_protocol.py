@@ -5147,3 +5147,19 @@ def test_agi_eval_protocol_bytes32_validators_reject_whitespace_and_uppercase(
         _validate_bytes32_hex(bad_bytes32, field_name="claim_hash")
     with pytest.raises(AgiEvalProtocolError):
         _validate_asm_g2_bytes32_hex(bad_bytes32, field_name="receipt_digest")
+
+
+def test_patchwork_executable_evidence_ref_rejects_trailing_newline_test_name() -> None:
+    """Consumidor fail-closed: ExecutableEvidenceRef deve rejeitar quebra de linha final em test_name."""
+    from arkhe_runtime.patchwork_audit import (
+        ExecutableEvidenceRef,
+        PatchworkAuditError,
+    )
+
+    for bad_test_name in ("test_ok\n", "test_ok\r\n"):
+        with pytest.raises(PatchworkAuditError) as exc_info:
+            ExecutableEvidenceRef(
+                test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+                test_name=bad_test_name,
+            )
+        assert exc_info.value.reason == "invalid_executable_evidence_name"
