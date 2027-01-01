@@ -9,7 +9,6 @@ import hashlib
 import json
 import subprocess
 import sys
-import urllib.parse
 from pathlib import Path
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -20,32 +19,7 @@ import tool_broker  # noqa: E402
 
 
 def _validate_url(url, label):
-    if not isinstance(url, str) or not url:
-        raise ValueError(f"{label} must be a non-empty URL string")
-    if any(ch.isspace() for ch in url) or not url.isprintable():
-        raise ValueError(f"{label} must not contain whitespace or control characters")
-    parsed = urllib.parse.urlsplit(url)
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"{label} has an invalid port") from exc
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or "@" in parsed.netloc
-        or parsed.netloc.endswith(":")
-        or (port is not None and not (1 <= port <= 65535))
-    ):
-        raise ValueError(f"{label} must not contain credentials or invalid port")
-    if parsed.scheme == "https":
-        if not parsed.hostname:
-            raise ValueError(f"{label} must include a non-empty hostname")
-        return
-    if parsed.scheme == "http":
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        tool_broker.strict_loopback_http_url(origin, label)
-        return
-    raise ValueError(f"{label} must use https:// or loopback http://")
+    return tool_broker.strict_https_or_loopback_url(url, label)
 
 
 def _validate_pubkey_hex(value, label):
@@ -77,21 +51,23 @@ def qualify(
     database_url=None,
     journal=None,
 ):
-    _validate_url(worker_kms_url, "worker_kms_url")
-    _validate_url(log_kms_url, "log_kms_url")
+    worker_kms_url = _validate_url(worker_kms_url, "worker_kms_url")
+    log_kms_url = _validate_url(log_kms_url, "log_kms_url")
     _validate_pubkey_hex(worker_public_key_hex, "worker_public_key_hex")
     _validate_pubkey_hex(log_public_key_hex, "log_public_key_hex")
     if tsa_url is not None:
-        _validate_url(tsa_url, "tsa_url")
+        tsa_url = _validate_url(tsa_url, "tsa_url")
     if database_url is None and journal is None:
         raise ValueError("either database_url or journal is required")
 
     output.mkdir(parents=True, exist_ok=False)
 
     def save(name, value):
-        (output / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        (output / name).write_text(
+            json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
-    trust = tool_broker.parse_strict_json(Path(trust_path).read_text(encoding="utf-8"))
+    trust = tool_broker.parse_strict_json(Path(trust_path).read_bytes())
 
     def command(*args):
         return subprocess.run(
@@ -153,9 +129,7 @@ def qualify(
     save("verification.json", verification)
 
     # Negative check 1: tampered WER output digest must be rejected.
-    tampered = tool_broker.parse_strict_json(
-        (output / "portable-wer.json").read_text(encoding="utf-8")
-    )
+    tampered = tool_broker.parse_strict_json((output / "portable-wer.json").read_bytes())
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
     rejected = command(
@@ -236,5 +210,6 @@ if __name__ == "__main__":
                 journal=args.journal,
             ),
             indent=2,
+            allow_nan=False,
         )
     )

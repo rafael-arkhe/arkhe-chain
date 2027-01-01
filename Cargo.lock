@@ -1867,6 +1867,7 @@ dependencies = [
  "hex",
  "p256",
  "rand_core 0.6.4",
+ "rustix 1.1.7",
  "rustls",
  "rustls-pki-types",
  "serde",
