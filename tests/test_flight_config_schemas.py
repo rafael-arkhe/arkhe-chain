@@ -33,6 +33,7 @@ NORMALIZER_SCRIPT = ROOT / "scripts" / "flight_config_normalizer.py"
 
 sys.path.insert(0, str(ROOT))
 from scripts import flight_config_normalizer as normalizer  # noqa: E402
+from scripts import verify_fpv_gate_parity as parity_verifier  # noqa: E402
 
 VALID_BETAFLIGHT_DIFF_ALL = """\
 # diff all
@@ -110,6 +111,7 @@ def test_all_flight_config_schemas_are_valid_draft_2020_12_and_strictly_closed()
         normalizer.FC_PROFILE_SCHEMA,
         normalizer.RADIO_PROFILE_SCHEMA,
         normalizer.BUNDLE_SCHEMA,
+        normalizer.PARITY_VECTORS_SCHEMA,
     }
     assert {p.name for p in schema_files} == expected
 
@@ -1335,8 +1337,17 @@ def test_rejects_arm_inverted_dir_and_isolated_fc_always_armed_range() -> None:
     fixed_profile = normalizer.normalize_diff_all(diff_lww_fixed)
     assert normalizer.validate_profile(fixed_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
-    # 4. Faixa ARM cobrindo [1000, 2000] deve falhar no FC_PROFILE_SCHEMA isolado (diff all e manual_json)
-    for start, end in ((900, 2100), (1000, 2000), (900, 2000), (1000, 2100)):
+    # 4. Faixa ARM cobrindo [1000, 2000] ou sem margem desarmada (start >= 1300 ou end <= 1700)
+    #    deve falhar no FC_PROFILE_SCHEMA isolado (diff all e manual_json)
+    for start, end in (
+        (900, 2100),
+        (1000, 2000),
+        (900, 2000),
+        (1000, 2100),
+        (1100, 1900),
+        (1200, 1800),
+        (1299, 1701),
+    ):
         diff_always_armed = VALID_BETAFLIGHT_DIFF_ALL.replace(
             "aux 0 0 0 1700 2100 0 0",
             f"aux 0 0 0 {start} {end} 0 0",
@@ -1347,3 +1358,61 @@ def test_rejects_arm_inverted_dir_and_isolated_fc_always_armed_range() -> None:
         assert any("always-armed" in err for err in errors)
         with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
             normalizer.validate_or_raise(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+
+    # 5. Controles de fronteira com margem desarmada válida (start >= 1300 ou end <= 1700) passam
+    for start, end in ((1300, 2100), (900, 1700)):
+        diff_valid_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "aux 0 0 0 1700 2100 0 0",
+            f"aux 0 0 0 {start} {end} 0 0",
+        )
+        fc_profile = normalizer.normalize_diff_all(diff_valid_margin)
+        assert normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_parity_vectors_closed_rule_catalog_and_schema_reject_unknown_rules() -> None:
+    """Valida o conjunto fechado `canonical_rule_ids` e rejeição fail-closed de regras desconhecidas."""
+    schema_path = SCHEMAS_DIR / normalizer.PARITY_VECTORS_SCHEMA
+    assert schema_path.is_file(), f"Schema de vetores de paridade ausente: {schema_path}"
+
+    vectors_doc = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    # 1. Documento canônico atual passa integralmente no schema fechado e no verificador de catálogo
+    assert parity_verifier.validate_parity_vectors_document(vectors_doc, schema_doc) == []
+
+    canonical_rules = vectors_doc["canonical_rule_ids"]
+    assert canonical_rules == sorted(set(canonical_rules))
+    assert "BF_AUX_ARM_INVERTED_LOGIC" in canonical_rules
+    assert "BF_AUX_ARM_ALWAYS_ARMED" in canonical_rules
+    assert "BF_AUX_ARM_MULTIPLE_SLOTS" in canonical_rules
+    assert "BF_VBAT_CELL_LIMITS" in canonical_rules
+
+    # 2. Todo vetor que referencia `arkhe_fpv_gate_rule` pertence ao conjunto fechado
+    canonical_rule_set = set(canonical_rules)
+    referenced_rules: set[str] = set()
+    for section in ("diff_all_vectors", "radio_profile_vectors", "bundle_vectors"):
+        for vec in vectors_doc[section]:
+            if "arkhe_fpv_gate_rule" in vec:
+                rule_id = vec["arkhe_fpv_gate_rule"]
+                assert rule_id in canonical_rule_set, (
+                    f"[{section}:{vec['id']}] rule_id `{rule_id}` fora do catálogo fechado."
+                )
+                referenced_rules.add(rule_id)
+    assert referenced_rules, "Esperado ao menos um vetor referenciando `arkhe_fpv_gate_rule`."
+
+    # 3. Mutação negativa: regra inexistente/legada no vetor deve ser rejeitada pelo schema e verificador
+    for bad_rule in ("BF_VBAT_MIN_CELL_VOLTAGE", "BF_VBAT_WARNING_CELL_VOLTAGE", "BF_UNKNOWN_RULE"):
+        mutated = copy.deepcopy(vectors_doc)
+        mutated["diff_all_vectors"][1]["arkhe_fpv_gate_rule"] = bad_rule
+        schema_errors = list(Draft202012Validator(schema_doc).iter_errors(mutated))
+        assert schema_errors, f"Schema deveria rejeitar `arkhe_fpv_gate_rule={bad_rule!r}`."
+        verifier_errors = parity_verifier.validate_parity_vectors_document(mutated, schema_doc)
+        assert verifier_errors, f"Verificador deveria rejeitar `arkhe_fpv_gate_rule={bad_rule!r}`."
+
+    # 4. Mutação negativa: regra desconhecida inserida em `canonical_rule_ids` deve ser rejeitada
+    mutated_catalog = copy.deepcopy(vectors_doc)
+    mutated_catalog["canonical_rule_ids"].append("BF_INVENTED_RULE")
+    assert list(Draft202012Validator(schema_doc).iter_errors(mutated_catalog)), (
+        "Schema fechado deve rejeitar regra desconhecida em `canonical_rule_ids`."
+    )
+    assert parity_verifier.validate_parity_vectors_document(mutated_catalog, schema_doc)
