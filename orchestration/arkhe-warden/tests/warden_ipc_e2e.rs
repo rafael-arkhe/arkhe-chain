@@ -1369,3 +1369,246 @@ fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap()
         }
     );
 }
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn test_warden_binary_ipc_uds_pqc_manifest_hybrid_and_ml_dsa_65() {
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("warden-pqc-e2e.sock");
+    let db_path = dir.path().join("warden-pqc-e2e.sqlite");
+    let manifest_path = dir.path().join("trusted-authorities.json");
+    let uid = current_effective_uid().unwrap();
+
+    let ed_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let (ml_pk_hybrid, ml_sk_hybrid) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x62u8; 32]);
+    let (ml_pk_pure, ml_sk_pure) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x63u8; 32]);
+
+    let manifest_json = serde_json::json!({
+        "pqc_policy": "pqc_strict",
+        "authorities": [
+            {
+                "issuer": "safety-officer-hybrid-e2e",
+                "role": "SAFETY_OFFICER",
+                "ed25519_public_key_hex": hex::encode(ed_sk.verifying_key().to_bytes()),
+                "ml_dsa_65_public_key_hex": hex::encode(ml_pk_hybrid.to_bytes()),
+            },
+            {
+                "issuer": "custodian-mldsa-e2e",
+                "role": "CUSTODIAN_QUORUM",
+                "ml_dsa_65_public_key_hex": hex::encode(ml_pk_pure.to_bytes()),
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&manifest_path, manifest_json).expect("gravar manifesto PQC");
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))
+        .expect("definir permissão 0o600 no manifesto");
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let child = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--db-path",
+            db_path.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--trusted-authorities-file",
+            manifest_path.to_str().unwrap(),
+        ])
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("iniciar binário arkhe-warden com manifesto PQC");
+    let mut guard = ChildGuard(child);
+
+    // Aguarda socket UDS ficar pronto (falhando cedo se o daemon encerrar com erro).
+    let mut ready = false;
+    for _ in 0..200 {
+        if sock_path.exists() {
+            ready = true;
+            break;
+        }
+        if let Some(status) = guard.0.try_wait().expect("consultar status do daemon") {
+            let mut stderr_buf = String::new();
+            if let Some(mut stderr) = guard.0.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut stderr_buf);
+            }
+            panic!("arkhe-warden encerrou prematuramente com {status:?}; stderr={stderr_buf}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "socket do arkhe-warden não ficou disponível em {}",
+        sock_path.display()
+    );
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(3));
+    let initial = client.status().await.expect("status inicial");
+    assert!(initial.halted, "daemon deve iniciar em modo halted=true");
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 1. Downgrade clássico ED25519 isolado DEVE ser rejeitado via IPC sob pqc_strict.
+    let legacy_ed_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-downgrade-ed".into(),
+        issuer: "safety-officer-hybrid-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "tentativa_downgrade_ed25519_ipc".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign(&ed_sk)
+    .expect("assinar ED25519");
+    let downgrade_err = client
+        .reset_with_signed_order(&legacy_ed_order)
+        .await
+        .expect_err("ED25519 isolado deve falhar fechado sob pqc_strict via IPC");
+    assert!(
+        matches!(downgrade_err, WardenError::InvalidOrderSignature { .. }),
+        "erro inesperado em downgrade IPC: {downgrade_err:?}"
+    );
+    assert!(client.status().await.unwrap().halted);
+
+    // 2. Ordem híbrida HYBRID_ED25519_ML_DSA_65 válida DEVE ser aceita via IPC UDS.
+    let hybrid_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-hybrid-001".into(),
+        issuer: "safety-officer-hybrid-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset_hibrido_e2e_uds".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign_hybrid(&ed_sk, &ml_sk_hybrid)
+    .expect("assinar HYBRID_ED25519_ML_DSA_65");
+    let state_after_hybrid = client
+        .reset_with_signed_order(&hybrid_order)
+        .await
+        .expect("reset HYBRID_ED25519_ML_DSA_65 deve ser aceito pelo daemon");
+    assert!(!state_after_hybrid.halted);
+
+    // 3. Reengaja halt e valida ordem pós-quântica pura ML_DSA_65 via IPC UDS.
+    let halted_again = client
+        .engage_halt("reengajar_halt_para_teste_mldsa65")
+        .await
+        .expect("engage_halt via IPC");
+    assert!(halted_again.halted);
+
+    let mldsa_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-mldsa65-002".into(),
+        issuer: "custodian-mldsa-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::CustodianQuorum,
+        reason: "reset_mldsa65_puro_e2e_uds".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign_ml_dsa_65(&ml_sk_pure)
+    .expect("assinar ML_DSA_65");
+    let state_after_mldsa = client
+        .reset_with_signed_order(&mldsa_order)
+        .await
+        .expect("reset ML_DSA_65 puro deve ser aceito pelo daemon");
+    assert!(!state_after_mldsa.halted);
+}
+
+#[test]
+fn test_warden_startup_rejects_invalid_or_loose_authorities_manifest_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let uid = current_effective_uid().unwrap();
+    let dir = tempdir().unwrap();
+    let (ml_pk, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x64u8; 32]);
+    let ml_hex = hex::encode(ml_pk.to_bytes());
+
+    // Caso 1: permissões frouxas (0o644) via --trusted-authorities-file falham fechado.
+    let loose_manifest = dir.path().join("loose-manifest.json");
+    let valid_json = serde_json::json!({
+        "pqc_policy": "pqc_strict",
+        "authorities": [{
+            "issuer": "custodian-loose",
+            "role": "CUSTODIAN_QUORUM",
+            "ml_dsa_65_public_key_hex": ml_hex,
+        }]
+    })
+    .to_string();
+    std::fs::write(&loose_manifest, valid_json).unwrap();
+    std::fs::set_permissions(&loose_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let sock1 = dir.path().join("warden-loose.sock");
+    let db1 = dir.path().join("warden-loose.sqlite");
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock1.to_str().unwrap(),
+            "--db-path",
+            db1.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--trusted-authorities-file",
+            loose_manifest.to_str().unwrap(),
+        ])
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
+        .output()
+        .expect("executar arkhe-warden com manifesto 0o644");
+    assert!(!out1.status.success());
+    let log1 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        log1.contains("permissões frouxas"),
+        "erro de startup deve citar permissões frouxas: {log1}"
+    );
+    assert!(!sock1.exists());
+
+    // Caso 2: manifesto com campo desconhecido/segredo via ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE falha fechado.
+    let secret_manifest = dir.path().join("secret-manifest.json");
+    let secret_json = format!(
+        r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"custodian-secret","role":"CUSTODIAN_QUORUM","ml_dsa_65_public_key_hex":"{ml_hex}","ml_dsa_65_secret_key_hex":"00112233"}}]}}"#
+    );
+    std::fs::write(&secret_manifest, secret_json).unwrap();
+    std::fs::set_permissions(&secret_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sock2 = dir.path().join("warden-secret.sock");
+    let db2 = dir.path().join("warden-secret.sqlite");
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--db-path",
+            db2.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+        ])
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE", &secret_manifest)
+        .output()
+        .expect("executar arkhe-warden com manifesto contendo campo de segredo");
+    assert!(!out2.status.success());
+    assert!(!sock2.exists());
+}
