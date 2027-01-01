@@ -299,46 +299,83 @@ class FailsafeSummary:
         if not isinstance(self.thrust_cutoff_verified, bool):
             raise ValueError("thrust_cutoff_verified deve ser booleano.")
         if not self.injected:
+            optional_fields = (
+                ("link_loss_step", self.link_loss_step),
+                ("first_cutoff_step", self.first_cutoff_step),
+                ("cutoff_latency_steps", self.cutoff_latency_steps),
+                ("max_rpm_after_link_loss", self.max_rpm_after_link_loss),
+                ("altitude_at_link_loss_m", self.altitude_at_link_loss_m),
+                ("min_altitude_after_link_loss_m", self.min_altitude_after_link_loss_m),
+                ("altitude_drop_m", self.altitude_drop_m),
+            )
+            populated = [name for name, val in optional_fields if val is not None]
+            if populated:
+                raise ValueError(
+                    "FailsafeSummary inconsistente: injected=False com campos preenchidos: "
+                    f"{populated}."
+                )
             if self.thrust_cutoff_verified:
                 raise ValueError(
-                    "FailsafeSummary inconsistente: injected=False exige thrust_cutoff_verified=False."
-                )
-            non_null_fields = [
-                field_name
-                for field_name in (
-                    "link_loss_step",
-                    "first_cutoff_step",
-                    "cutoff_latency_steps",
-                    "max_rpm_after_link_loss",
-                    "altitude_at_link_loss_m",
-                    "min_altitude_after_link_loss_m",
-                    "altitude_drop_m",
-                )
-                if getattr(self, field_name) is not None
-            ]
-            if non_null_fields:
-                raise ValueError(
-                    "FailsafeSummary inconsistente: injected=False exige campos pós-perda nulos "
-                    f"(preenchidos: {', '.join(non_null_fields)})."
+                    "FailsafeSummary inconsistente: thrust_cutoff_verified=True com injected=False."
                 )
         else:
-            _require_strict_int(self.link_loss_step, "link_loss_step", minimum=0)
+            loss_step = _require_strict_int(self.link_loss_step, "link_loss_step", minimum=0)
+            first_cutoff: int | None = None
             if self.first_cutoff_step is not None:
-                _require_strict_int(self.first_cutoff_step, "first_cutoff_step", minimum=0)
+                first_cutoff = _require_strict_int(
+                    self.first_cutoff_step, "first_cutoff_step", minimum=loss_step
+                )
+            latency: int | None = None
             if self.cutoff_latency_steps is not None:
-                _require_strict_int(self.cutoff_latency_steps, "cutoff_latency_steps", minimum=0)
+                latency = _require_strict_int(
+                    self.cutoff_latency_steps, "cutoff_latency_steps", minimum=0
+                )
+            if first_cutoff is None:
+                if latency is not None:
+                    raise ValueError(
+                        "FailsafeSummary inconsistente: cutoff_latency_steps preenchido "
+                        "com first_cutoff_step=None."
+                    )
+            else:
+                expected_latency = first_cutoff - loss_step
+                if latency != expected_latency:
+                    raise ValueError(
+                        "FailsafeSummary inconsistente: cutoff_latency_steps "
+                        f"({latency}) difere de first_cutoff_step - link_loss_step ({expected_latency})."
+                    )
+            max_rpm: float | None = None
             if self.max_rpm_after_link_loss is not None:
-                _require_finite_float(
+                max_rpm = _require_finite_float(
                     self.max_rpm_after_link_loss, "max_rpm_after_link_loss", minimum=0.0
                 )
+            alt_at_loss: float | None = None
             if self.altitude_at_link_loss_m is not None:
-                _require_finite_float(self.altitude_at_link_loss_m, "altitude_at_link_loss_m")
+                alt_at_loss = _require_finite_float(
+                    self.altitude_at_link_loss_m, "altitude_at_link_loss_m"
+                )
+            min_alt_after: float | None = None
             if self.min_altitude_after_link_loss_m is not None:
-                _require_finite_float(
+                min_alt_after = _require_finite_float(
                     self.min_altitude_after_link_loss_m, "min_altitude_after_link_loss_m"
                 )
+            alt_drop: float | None = None
             if self.altitude_drop_m is not None:
-                _require_finite_float(self.altitude_drop_m, "altitude_drop_m")
+                alt_drop = _require_finite_float(self.altitude_drop_m, "altitude_drop_m")
+            if alt_at_loss is not None and min_alt_after is not None and alt_drop is not None:
+                expected_drop = alt_at_loss - min_alt_after
+                if not math.isclose(alt_drop, expected_drop, rel_tol=1e-6, abs_tol=1e-6):
+                    raise ValueError(
+                        "FailsafeSummary inconsistente: altitude_drop_m "
+                        f"({alt_drop}) difere de altitude_at_link_loss_m - min_altitude_after_link_loss_m "
+                        f"({expected_drop})."
+                    )
+            if self.thrust_cutoff_verified:
+                if first_cutoff != loss_step or latency != 0 or max_rpm != 0.0:
+                    raise ValueError(
+                        "FailsafeSummary inconsistente: thrust_cutoff_verified=True exige "
+                        "first_cutoff_step == link_loss_step, cutoff_latency_steps == 0 e "
+                        "max_rpm_after_link_loss == 0.0."
+                    )
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -23,6 +23,7 @@ DEFAULT_SCHEMAS_DIR = REPO_ROOT / "schemas" / "flight-config"
 FC_PROFILE_SCHEMA = "flight-controller-profile.v1.schema.json"
 RADIO_PROFILE_SCHEMA = "radio-profile.v1.schema.json"
 BUNDLE_SCHEMA = "flight-profile-bundle.v1.schema.json"
+PARITY_VECTORS_SCHEMA = "fpv-gate-parity-vectors.v1.schema.json"
 PARITY_VECTORS_FILE = "fpv-gate-parity-vectors.v1.json"
 
 _HEADER_RE = re.compile(
@@ -520,7 +521,7 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
                     violations.append(
                         f"{prefix}modes.arm: "
                         f"faixa ARM [{start}, {end}] não preserva margem desarmada obrigatória "
-                        f"(exigido range_start >= {_ARM_MARGIN_MIN_START_US} ou "
+                        f"(exige range_start >= {_ARM_MARGIN_MIN_START_US} ou "
                         f"range_end <= {_ARM_MARGIN_MAX_END_US}; configuração always-armed proibida)"
                     )
 

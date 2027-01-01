@@ -7,6 +7,36 @@
     "source_file": "crates/arkhe-fpv-gate/src/betaflight_elrs.rs",
     "pinned_commit": "cd805df053dc9a5b1576838542b06705cb620407"
   },
+  "canonical_rule_ids": [
+    "BF_AUX_ANGLE_MODE",
+    "BF_AUX_ARM_ALWAYS_ARMED",
+    "BF_AUX_ARM_AUX1",
+    "BF_AUX_ARM_INVERTED_LOGIC",
+    "BF_AUX_ARM_MULTIPLE_SLOTS",
+    "BF_CHANNEL_MAP",
+    "BF_DSHOT_BIDIR",
+    "BF_FAILSAFE_PROCEDURE",
+    "BF_FEATURE_RX_SERIAL",
+    "BF_MOTOR_PWM_PROTOCOL",
+    "BF_PROPS_OFF_FAILSAFE_TEST",
+    "BF_SERIALRX_PROVIDER",
+    "BF_SERIAL_RX_UART",
+    "BF_VBAT_CELL_LIMITS",
+    "CROSS_CHANNEL_MAP_CONSISTENCY",
+    "ELRS_AUX1_ALL_PACKETS",
+    "ELRS_BINDING_PHRASE",
+    "ELRS_BINDING_PHRASE_NO_PLAINTEXT",
+    "ELRS_CHANNEL_ORDER",
+    "ELRS_INTERNAL_RF",
+    "ELRS_MAJOR_VERSION_MATCH",
+    "ELRS_PACKET_RATE_HZ"
+  ],
+  "canonical_error_codes": [
+    "BF_PARSE_ERROR",
+    "ELRS_DUPLICATE_KEY",
+    "ELRS_STRICT_PARSE_ERROR",
+    "IO_ERROR"
+  ],
   "policy": {
     "min_elrs_major_version": 3,
     "aux_conflict_resolution": "last_write_wins_by_slot_index",
@@ -168,6 +198,14 @@
       "id": "bf_bypass_aux_arm_no_margin_1100_1800",
       "description": "Faixa ARM 1100..1800 sem margem desarmada (start < 1300 e end > 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
       "append_lines": ["aux 0 0 0 1100 1800 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "always-armed",
+      "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
+    },
+    {
+      "id": "bf_bypass_aux_arm_missing_disarmed_margin_1100_1900",
+      "description": "Faixa ARM 1100..1900 sem margem desarmada obrigatória (start >= 1300 ou end <= 1700) deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["aux 0 0 0 1100 1900 0 0"],
       "expected": "schema_error",
       "expected_error_substring": "always-armed",
       "arkhe_fpv_gate_rule": "BF_AUX_ARM_ALWAYS_ARMED"
