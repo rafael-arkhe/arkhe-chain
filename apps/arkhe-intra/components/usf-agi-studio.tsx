@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Tabs from '@radix-ui/react-tabs';
 import {
+  Columns2,
   Command,
   Download,
   FileSearch,
@@ -19,6 +20,7 @@ import {
   buildActionGateFunnelG0ToG5,
   buildAgiJcsExportPayload,
   buildO06ChecklistItems,
+  buildSplitArtifactsFromTelemetry,
   buildUsfAgiCommandPaletteItems,
   buildWormGraphTimeline,
   canExecuteAgiAuthorityMutation,
@@ -26,6 +28,7 @@ import {
   defaultUsfAgiNormativeGates,
   deriveEvidencePqcHybridStatus,
   deriveEvidenceProvenanceStatus,
+  deriveHoldQueueEntries,
   deriveUsfAgiFailHoldQueue,
   evaluateAgiAuditSignals,
   evaluateDpgS1Grounding,
@@ -34,7 +37,8 @@ import {
   filterUsfAgiCommandItems,
   isUsfAgiTelemetryVerified,
   mapUsfAgiTauToCanonical,
-  SCHEMA_USF_AGI_TELEMETRY_V1,
+  SCHEMA_USF_AGI_TELEMETRY_V2,
+  USF_AGI_ACTION_GATE_STAGES,
   USF_AGI_AUDIT_EPISTEMIC_BANNER,
   USF_AGI_BROWSER_NODE_LABEL,
   USF_AGI_CHECKLIST_O06_TOTAL_ITEMS,
@@ -49,12 +53,14 @@ import {
   USF_AGI_POLICY_ENGINE_ID,
   USF_AGI_SIGNATURE_PROFILE,
   USF_AGI_VIEWS,
+  computeUsfAgiModelHashDiff,
   validateAgiContainmentControl,
   validateAgiDispatchAction,
   validateAgiModelPromotion,
   type AuditChecklistVerdict,
   type AuditEvidenceSignaturesV1,
   type EvidenceItem,
+  type SplitArtifactKind,
   type UsfAgiCitation,
   type UsfAgiCommandItem,
   type UsfAgiComposerMode,
@@ -101,6 +107,8 @@ export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
   readonly isOnline?: boolean;
+  readonly requestedView?: UsfAgiViewId | null;
+  readonly requestedModal?: UsfAgiModalId | null;
   readonly activeFoundryView?: UsfViewId;
   readonly onSelectFoundryView?: (viewId: UsfViewId) => void;
 }
@@ -167,14 +175,31 @@ export function UsfAgiStudio({
   agiTelemetry,
   repositorySnapshot,
   isOnline = true,
+  requestedView = null,
+  requestedModal = null,
   activeFoundryView,
   onSelectFoundryView,
 }: UsfAgiStudioProps) {
-  const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
-  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
+  const [activeView, setActiveView] = useState<UsfAgiViewId>(requestedView ?? 'cognition');
+  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(requestedModal);
+
+  useEffect(() => {
+    if (requestedView) {
+      setActiveView(requestedView);
+    }
+  }, [requestedView]);
+
+  useEffect(() => {
+    if (requestedModal) {
+      setActiveModal(requestedModal);
+    }
+  }, [requestedModal]);
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
   const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);
+  const [splitViewOpen, setSplitViewOpen] = useState(false);
+  const [splitViewWidth, setSplitViewWidth] = useState<'compact' | 'normal' | 'wide'>('normal');
+  const [selectedSplitKind, setSelectedSplitKind] = useState<SplitArtifactKind>('lean4-wasm');
 
   // Paleta global Cmd/Ctrl + K
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -244,13 +269,14 @@ export function UsfAgiStudio({
     DEFAULT_EVIDENCE_COPY_FEEDBACK,
   );
 
-  // Estado do modal 4: agi-model-promotion + ConfirmDialog em 2 etapas
+  // Estado do modal 4: agi-model-promotion (2 etapas com ConfirmDialog)
   const [promoModelId, setPromoModelId] = useState('');
   const [promoOp, setPromoOp] = useState<UsfAgiModelRegistryOp>('promote');
   const [promoExpr, setPromoExpr] = useState<UsfAgiExpressivityClass>('Hybrid');
   const [promoDigest, setPromoDigest] = useState('');
+  const [promoStep2Open, setPromoStep2Open] = useState(false);
+  const [promoStep2Confirmed, setPromoStep2Confirmed] = useState(false);
   const [promoResult, setPromoResult] = useState<UsfAgiModalValidationResult | null>(null);
-  const [promoConfirmOpen, setPromoConfirmOpen] = useState(false);
   const [promoLedgerReceipt, setPromoLedgerReceipt] = useState<UsfAgiLedgerMutationReceipt | null>(null);
 
   const verified = isUsfAgiTelemetryVerified(agiTelemetry) ? agiTelemetry : null;
@@ -345,24 +371,42 @@ export function UsfAgiStudio({
   }, [composerInput]);
 
   const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
-  const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi : null;
-  const actionGates = verified ? verified.snapshot.containment.action_gates : [];
-  const virtaxSummary = verified ? (verified.snapshot.containment.virtax_firecracker ?? null) : null;
+  const dreamRsi = verified ? (verified.snapshot.cognition.dream_rsi_cycles[0] ?? null) : null;
+  const actionGates = verified ? verified.snapshot.execution.action_gates : [];
+  const virtaxSummary = verified ? (verified.snapshot.execution.virtax_firecracker ?? null) : null;
   const failHoldQueue = useMemo(
     () =>
       verified
         ? deriveUsfAgiFailHoldQueue(
-            verified.snapshot.containment.action_gates,
-            verified.snapshot.containment.g_fail_hold_queue,
+            verified.snapshot.execution.action_gates,
+            verified.snapshot.execution.g_fail_hold_queue,
           )
         : [],
     [verified],
   );
-  const safetyPlane = verified ? verified.snapshot.containment.safety_plane : null;
+  const safetyPlane = verified ? verified.snapshot.execution.safety_plane : null;
   const evalDimensions = verified ? verified.snapshot.evaluation.dimensions : [];
   const formalInvariants = verified ? verified.snapshot.evaluation.formal_invariants : [];
   const checklistO06 = verified ? (verified.snapshot.evaluation.checklist_o06 ?? null) : null;
   const modelEntries = verified ? verified.snapshot.governance.model_registry : [];
+  const triumvirate = verified ? verified.snapshot.governance.guardian_triumvirate : null;
+  const l8Authority = verified ? verified.snapshot.governance.l8_authority : null;
+  const l10Federation = verified ? verified.snapshot.governance.l10_federation : null;
+  const promoGuard = verified ? verified.snapshot.governance.model_promotion_guard : null;
+  const promoO06Passed = promoGuard?.o06_passed_48_of_48 === true;
+  const activeFreezeGate: string = repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS;
+  const promoFreezeAuthorized =
+    promoGuard?.freeze_gate_authorized === true && activeFreezeGate === 'AUTHORIZED';
+  const promoStep2CanSubmit =
+    !busyModal && promoStep2Confirmed && promoO06Passed && promoFreezeAuthorized;
+  const promoHashDiff = useMemo(
+    () =>
+      computeUsfAgiModelHashDiff(
+        promoGuard?.current_hash,
+        promoGuard?.candidate_hash ?? promoDigest,
+      ),
+    [promoGuard?.current_hash, promoGuard?.candidate_hash, promoDigest],
+  );
   const auditBundle = verified?.snapshot.audit_proof_bundle ?? null;
   const auditPqcEval = useMemo(
     () => (auditBundle ? evaluateEvidenceSignaturesFailClosed(auditBundle.evidence_signatures) : null),
@@ -398,7 +442,7 @@ export function UsfAgiStudio({
         actionGates,
         gateQuery,
         gate =>
-          `${gate.gate_id} ${gate.name} ${gate.verdict} ${gate.summary_pt_br} ${gate.blocking_reason_pt_br ?? ''}`,
+          `${gate.gate_id} ${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} ${gate.name} ${gate.decision} ${gate.summary_pt_br} ${gate.blocking_reason_pt_br ?? ''}`,
       ),
     [actionGates, gateQuery],
   );
@@ -409,9 +453,39 @@ export function UsfAgiStudio({
         failHoldQueue,
         gateQuery,
         entry =>
-          `${entry.queue_id} ${entry.gate_id} ${entry.queue_state} ${entry.verdict} ${entry.blocking_reason_pt_br}`,
+          `${entry.queue_id} ${entry.gate_id} ${entry.queue_state} ${entry.decision} ${entry.blocking_reason_pt_br}`,
       ),
     [failHoldQueue, gateQuery],
+  );
+
+  const holdQueue = useMemo(
+    () => (verified ? deriveHoldQueueEntries(verified.snapshot) : []),
+    [verified],
+  );
+
+  const splitArtifacts = useMemo(
+    () => (verified ? buildSplitArtifactsFromTelemetry(verified.snapshot) : []),
+    [verified],
+  );
+
+  const activeSplitArtifact = useMemo(
+    () => splitArtifacts.find(item => item.kind === selectedSplitKind) ?? splitArtifacts[0] ?? null,
+    [selectedSplitKind, splitArtifacts],
+  );
+
+  const virtaxTelemetry = useMemo(
+    () =>
+      verified
+        ? (verified.snapshot.execution.virtax_telemetry ?? {
+            microvm_id: 'virtax-fc-failclosed-00',
+            isolation_mode: 'Firecracker + Landlock + Seccomp (fail-closed)',
+            memory_mb: 128,
+            memory_limit_mb: 512,
+            network_blocked: true as const,
+            snapshot_digest: verified.snapshot.jcs_sha256,
+          })
+        : null,
+    [verified],
   );
 
   const filteredDimensions = useMemo(
@@ -420,7 +494,7 @@ export function UsfAgiStudio({
         evalDimensions,
         evalQuery,
         dim =>
-          `${dim.id} ${dim.name} ${dim.abstention_tau} ${mapUsfAgiTauToCanonical(dim.abstention_tau)}`,
+          `${dim.code} ${dim.title} ${dim.tau} ${mapUsfAgiTauToCanonical(dim.tau)}`,
       ),
     [evalDimensions, evalQuery],
   );
@@ -430,8 +504,10 @@ export function UsfAgiStudio({
       filterAgiItems(
         formalInvariants,
         invQuery,
-        inv =>
-          `${inv.id} ${inv.lean_theorem} ${inv.wasm_parity} ${mapUsfAgiTauToCanonical(inv.wasm_parity)} ${inv.tau} ${mapUsfAgiTauToCanonical(inv.tau)}`,
+        inv => {
+          const wasmTau: UsfAgiTauLabel = inv.wasm_parity === 'DIVERGENT' ? 'INVALID' : inv.wasm_parity;
+          return `${inv.inv_id} ${inv.lean_module} ${inv.wasm_parity} ${mapUsfAgiTauToCanonical(wasmTau)} ${inv.tau} ${mapUsfAgiTauToCanonical(inv.tau)}`;
+        },
       ),
     [formalInvariants, invQuery],
   );
@@ -445,7 +521,7 @@ export function UsfAgiStudio({
       byExpr,
       modelQuery,
       m =>
-        `${m.model_id} ${m.operation} ${m.expressivity} ${m.status} ${m.guardian_quorum} ${m.tee_workload_id}`,
+        `${m.model_id} ${m.operation} ${m.expressivity} ${m.status} ${m.authority_token_seam} ${m.tee_workload_id}`,
     );
   }, [modelEntries, modelExprFilter, modelQuery]);
 
@@ -554,7 +630,7 @@ export function UsfAgiStudio({
         ? [
             {
               id: 'cit-root-jcs',
-              label: `Snapshot ${SCHEMA_USF_AGI_TELEMETRY_V1}`,
+              label: `Snapshot ${SCHEMA_USF_AGI_TELEMETRY_V2}`,
               sourceRef: 'GET /api/usf/snapshot',
               jcsSha256: verified.snapshot.jcs_sha256,
               signatureProfile: USF_AGI_SIGNATURE_PROFILE,
@@ -592,17 +668,20 @@ export function UsfAgiStudio({
     try {
       const parsedCost = Number(dispatchCost);
       const passedGates = actionGates
-        .filter(gate => gate.verdict === 'PASS')
+        .filter(gate => gate.decision === 'ALLOW')
         .map(gate => gate.gate_id);
+      const budgetRemaining = safetyPlane
+        ? Math.max(0, safetyPlane.budget_limit_cents - safetyPlane.budget_used_cents)
+        : 0;
       const result = validateAgiDispatchAction({
         actionScope: dispatchScope,
         budgetCostUnits: Number.isFinite(parsedCost) ? parsedCost : 0,
-        budgetRemainingUnits: safetyPlane?.budget_remaining_units ?? 0,
+        budgetRemainingUnits: budgetRemaining,
         consentScopeLgpd: dispatchConsent,
         piiDetected: dispatchPii,
         gatesPassed: passedGates,
         safetyVetoActive: safetyPlane ? safetyPlane.safety_veto_active : true,
-        freezeGateStatus,
+        freezeGateStatus: activeFreezeGate,
         telemetryTau: effectiveTelemetryStatus,
       });
       setDispatchResult(result);
@@ -661,43 +740,77 @@ export function UsfAgiStudio({
     setBusyModal(true);
     try {
       const pendingGates = verified
-        ? verified.snapshot.containment.action_gates.filter(g => g.verdict !== 'PASS').length
+        ? verified.snapshot.execution.action_gates.filter(g => g.decision !== 'ALLOW').length
         : 6;
       const result = validateAgiModelPromotion({
         modelId: promoModelId,
         operation: promoOp,
         expressivity: promoExpr,
         pendingGatesCount: pendingGates,
-        freezeGateStatus,
+        freezeGateStatus: activeFreezeGate,
         evidenceDigest: promoDigest,
+        currentHash: promoGuard?.current_hash ?? '',
+        candidateHash: promoGuard?.candidate_hash ?? '',
+        o06Passed48Of48: promoO06Passed,
+        freezeGateAuthorized: promoFreezeAuthorized,
+        step2Confirmed: false,
         telemetryTau: effectiveTelemetryStatus,
         o06PassedCount: o06VerifiedCount,
       });
       setPromoResult(result);
-      if (result.allowed && authorityMutationUnlocked) {
-        setPromoConfirmOpen(true);
-      }
       setLiveMessage(result.summary_pt_br);
+      if (promoModelId.trim().length > 0 && promoDigest.trim().length > 0) {
+        setPromoStep2Confirmed(false);
+        setPromoStep2Open(true);
+      }
     } finally {
       setBusyModal(false);
     }
   }
 
-  function handleConfirmTwoStepPromotion() {
-    setPromoConfirmOpen(false);
-    setPromoLedgerReceipt({
-      confirmed: false,
-      ledgerStatus: 'BLOCKED_FAIL_CLOSED',
-      modalId: 'agi-model-promotion',
-      jcsSha256: activeExportPayload.jcs_sha256,
-      signatureProfile: USF_AGI_SIGNATURE_PROFILE,
-      recordedAtUtc: agiTelemetry?.evaluated_at_utc ?? '2026-12-28T00:00:00Z',
-      messagePtBr:
-        'Etapa 2 registrada: estado de autoridade no ModelRegistry permanece imutável até confirmação criptográfica real do ledger USF-FND-003.',
-    });
-    setLiveMessage(
-      'Confirmação em 2 etapas registrada; aguardando confirmação real do ledger USF-FND-003.',
-    );
+  function handleConfirmPromotionStep2() {
+    setBusyModal(true);
+    try {
+      const pendingGates = verified
+        ? verified.snapshot.execution.action_gates.filter(g => g.decision !== 'ALLOW').length
+        : 6;
+      const result = validateAgiModelPromotion({
+        modelId: promoModelId,
+        operation: promoOp,
+        expressivity: promoExpr,
+        pendingGatesCount: pendingGates,
+        freezeGateStatus: activeFreezeGate,
+        evidenceDigest: promoDigest,
+        currentHash: promoGuard?.current_hash ?? '',
+        candidateHash: promoGuard?.candidate_hash ?? '',
+        o06Passed48Of48: promoO06Passed,
+        freezeGateAuthorized: promoFreezeAuthorized,
+        step2Confirmed: promoStep2Confirmed,
+        telemetryTau: effectiveTelemetryStatus,
+        o06PassedCount: o06VerifiedCount,
+      });
+      setPromoResult(result);
+      if (result.allowed) {
+        setPromoStep2Open(false);
+        setPromoLedgerReceipt({
+          confirmed: false,
+          ledgerStatus: 'BLOCKED_FAIL_CLOSED',
+          modalId: 'agi-model-promotion',
+          jcsSha256: activeExportPayload.jcs_sha256,
+          signatureProfile: USF_AGI_SIGNATURE_PROFILE,
+          recordedAtUtc: agiTelemetry?.evaluated_at_utc ?? '2026-12-28T00:00:00Z',
+          messagePtBr:
+            'Etapa 2 registrada: estado de autoridade no ModelRegistry permanece imutável até confirmação criptográfica real do ledger USF-FND-003.',
+        });
+        setLiveMessage(
+          'Confirmação em 2 etapas registrada; aguardando confirmação real do ledger USF-FND-003.',
+        );
+      } else {
+        setLiveMessage(result.summary_pt_br);
+      }
+    } finally {
+      setBusyModal(false);
+    }
   }
 
   const gates = defaultUsfAgiNormativeGates();
@@ -772,9 +885,9 @@ export function UsfAgiStudio({
           <h2>USF P7 · AGI Studio (Sub-hub Operacional Fail-Closed)</h2>
           <p>
             Visões operacionais de Cognição (ASM/Dream-RSI/ACAL), Contenção Fail-Closed
-            (ActionGate G0-G5/Virtax/SafetyPlane), Avaliação F1-F6/O-06/Provas Formais (Lean 4/WASM) e
+            (ActionGate G0-G5/SafetyPlane/Virtax), Avaliação F1-F6/O-06/Provas Formais (Lean 4/WASM) e
             Governança ASI L7-L10 (ModelRegistry/AGIEVM/Juno) sob contrato fechado{' '}
-            <code>{SCHEMA_USF_AGI_TELEMETRY_V1}</code>.
+            <code>{SCHEMA_USF_AGI_TELEMETRY_V2}</code>.
           </p>
         </div>
         <div className="usf-context-pills">
@@ -839,10 +952,32 @@ export function UsfAgiStudio({
           aria-haspopup="dialog"
           onClick={() => {
             setPromoResult(null);
+            setPromoStep2Confirmed(false);
+            setPromoStep2Open(false);
             setActiveModal('agi-model-promotion');
           }}
         >
           <Layers size={15} aria-hidden="true" /> Promoção no ModelRegistry
+        </button>
+        <button
+          type="button"
+          className="button secondary"
+          aria-expanded={splitViewOpen}
+          aria-controls="usf-agi-split-view-panel"
+          data-testid="btn-toggle-split-view"
+          disabled={!verified}
+          onClick={() => {
+            const next = !splitViewOpen;
+            setSplitViewOpen(next);
+            setLiveMessage(
+              next
+                ? 'Painel Split-View Artifacts aberto lado a lado.'
+                : 'Painel Split-View Artifacts recolhido.',
+            );
+          }}
+        >
+          <Columns2 size={15} aria-hidden="true" />{' '}
+          {splitViewOpen ? 'Recolher Split-View' : 'Split-View Artifacts'}
         </button>
         <button
           type="button"
@@ -894,6 +1029,14 @@ export function UsfAgiStudio({
         </div>
       ) : null}
 
+      <div
+        className={
+          splitViewOpen && verified
+            ? `usf-agi-split-layout usf-agi-split-layout--${splitViewWidth}`
+            : 'usf-agi-split-layout usf-agi-split-layout--collapsed'
+        }
+      >
+        <div className="usf-agi-split-main">
       <Tabs.Root
         value={activeView}
         onValueChange={val => {
@@ -947,7 +1090,7 @@ export function UsfAgiStudio({
                 <UsfAgiTauPill
                   code={
                     dreamRsi
-                      ? effectiveTau(dreamRsi.consolidation_tau)
+                      ? effectiveTau(dreamRsi.tau)
                       : effectiveTelemetryStatus
                   }
                 />
@@ -1315,16 +1458,18 @@ export function UsfAgiStudio({
               <small>Orçamento SafetyPlane</small>
               <strong>
                 {safetyPlane
-                  ? `${safetyPlane.budget_remaining_units} / ${safetyPlane.budget_limit_units}`
+                  ? `${Math.max(0, safetyPlane.budget_limit_cents - safetyPlane.budget_used_cents)} / ${safetyPlane.budget_limit_cents}`
                   : '0 / 0'}
               </strong>
               <span>SAFETY_VETO não-sobreponível</span>
             </div>
             <div className="usf-kpi">
               <small>LGPD / Guarda PII</small>
-              <strong>{safetyPlane ? safetyPlane.consent_scope_lgpd : 'SEM_CONSENTIMENTO'}</strong>
+              <strong>{safetyPlane ? safetyPlane.lgpd_consent_scope : 'SEM_CONSENTIMENTO'}</strong>
               <span>
-                {safetyPlane?.pii_guard_active ? 'Guarda PII ativo' : 'Bloqueio fail-closed'}
+                {safetyPlane?.pii_guard_status === 'ENFORCED'
+                  ? 'Guarda PII ativo'
+                  : 'Bloqueio fail-closed'}
               </span>
             </div>
             <div className="usf-kpi">
@@ -1475,6 +1620,35 @@ export function UsfAgiStudio({
             </div>
           </div>
 
+          {actionGates.length > 0 ? (
+            <ol
+              className="usf-gate-funnel"
+              aria-label="Funil sequencial ActionGate G0 a G5"
+              data-testid="usf-agi-gate-funnel"
+            >
+              {actionGates.map(gate => (
+                <li
+                  key={gate.gate_id}
+                  className="usf-gate-funnel-step"
+                  data-gate-id={gate.gate_id}
+                  data-verdict={gate.decision}
+                >
+                  <div className="usf-gate-funnel-head">
+                    <span className="usf-mono">{gate.gate_id}</span>
+                    <span
+                      className="usf-pill"
+                      data-tone={gate.decision === 'ALLOW' ? 'success' : 'danger'}
+                    >
+                      {gate.decision}
+                    </span>
+                  </div>
+                  <strong>{USF_AGI_ACTION_GATE_STAGES[gate.gate_id]}</strong>
+                  <small>{gate.name}</small>
+                </li>
+              ))}
+            </ol>
+          ) : null}
+
           {filteredGates.length === 0 ? (
             <Empty title="Nenhum portão ActionGate G0-G5 verificado">
               <p>
@@ -1498,7 +1672,7 @@ export function UsfAgiStudio({
                 <thead>
                   <tr>
                     <th scope="col">Portão</th>
-                    <th scope="col">Descrição</th>
+                    <th scope="col">Estágio Canônico / Descrição</th>
                     <th scope="col">Veredito</th>
                     <th scope="col">Digest</th>
                   </tr>
@@ -1508,7 +1682,9 @@ export function UsfAgiStudio({
                     <tr key={gate.gate_id}>
                       <td className="usf-mono">{gate.gate_id}</td>
                       <td>
-                        <strong>{gate.name}</strong>
+                        <strong>
+                          {USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} · {gate.name}
+                        </strong>
                         <div>
                           <small>{gate.summary_pt_br}</small>
                         </div>
@@ -1517,14 +1693,14 @@ export function UsfAgiStudio({
                         <span
                           className="usf-pill"
                           data-tone={
-                            gate.verdict === 'PASS'
+                            gate.decision === 'ALLOW'
                               ? 'success'
-                              : gate.verdict === 'HOLD'
+                              : gate.decision === 'HOLD'
                                 ? 'warn'
                                 : 'danger'
                           }
                         >
-                          {gate.verdict}
+                          {gate.decision}
                         </span>
                       </td>
                       <td className="usf-mono">
@@ -1560,7 +1736,7 @@ export function UsfAgiStudio({
                     <th scope="col">ID</th>
                     <th scope="col">Portão</th>
                     <th scope="col">Fila</th>
-                    <th scope="col">Veredito</th>
+                    <th scope="col">Decisão</th>
                     <th scope="col">Motivo de Bloqueio</th>
                     <th scope="col">Digest</th>
                   </tr>
@@ -1578,7 +1754,7 @@ export function UsfAgiStudio({
                           {entry.queue_state}
                         </span>
                       </td>
-                      <td className="usf-mono">{entry.verdict}</td>
+                      <td className="usf-mono">{entry.decision}</td>
                       <td>{entry.blocking_reason_pt_br}</td>
                       <td className="usf-mono">
                         <Digest value={entry.evidence_digest} compact />
@@ -1642,6 +1818,72 @@ export function UsfAgiStudio({
               </tbody>
             </table>
           </div>
+
+          <div className="usf-agi-ops-grid">
+            <section
+              className="usf-ops-card"
+              aria-label="Fila G_FAIL e Hold"
+              data-testid="usf-agi-hold-queue"
+            >
+              <h4>Fila G_FAIL / Hold ({holdQueue.length})</h4>
+              {holdQueue.length === 0 ? (
+                <p>Nenhuma ação retida na fila G_FAIL / Hold.</p>
+              ) : (
+                <ul className="usf-step-list">
+                  {holdQueue.map(entry => (
+                    <li key={entry.id} className="usf-hold-entry">
+                      <div className="usf-filters">
+                        <span className="usf-mono">{entry.id}</span>
+                        <span className="usf-pill" data-tone="danger">
+                          {entry.failed_gate} · {USF_AGI_ACTION_GATE_STAGES[entry.failed_gate]}
+                        </span>
+                        <span className="usf-mono">microVM: {entry.microvm_id}</span>
+                      </div>
+                      <small>{entry.reason_pt_br}</small>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section
+              className="usf-ops-card"
+              aria-label="Telemetria Virtax e Firecracker"
+              data-testid="usf-agi-virtax-telemetry"
+            >
+              <h4>Telemetria Virtax / Firecracker (MicroVM)</h4>
+              {virtaxTelemetry ? (
+                <dl className="usf-dl">
+                  <div>
+                    <dt>MicroVM ID</dt>
+                    <dd className="usf-mono">{virtaxTelemetry.microvm_id}</dd>
+                  </div>
+                  <div>
+                    <dt>Isolamento</dt>
+                    <dd>{virtaxTelemetry.isolation_mode}</dd>
+                  </div>
+                  <div>
+                    <dt>Memória</dt>
+                    <dd className="usf-mono">
+                      {virtaxTelemetry.memory_mb} / {virtaxTelemetry.memory_limit_mb} MiB
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Rede</dt>
+                    <dd>
+                      <span className="usf-pill" data-tone="success">
+                        {virtaxTelemetry.network_blocked
+                          ? 'BLOQUEADA (fail-closed)'
+                          : 'NÃO ISOLADA'}
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p>Telemetria Virtax / Firecracker indisponível (fail-closed).</p>
+              )}
+            </section>
+          </div>
         </Tabs.Content>
 
         {/* VISÃO AGI 3: AVALIAÇÃO F1-F6, CALIBRAÇÃO & PROVAS FORMAIS */}
@@ -1672,7 +1914,7 @@ export function UsfAgiStudio({
               <small>Calibração ECE / Brier / HOLD</small>
               <strong>
                 {evalDimensions.length > 0
-                  ? `ECE ${evalDimensions[0].ece.toFixed(3)} · Brier ${evalDimensions[0].brier.toFixed(3)}`
+                  ? `ECE ${evalDimensions[0].ece.toFixed(3)} · Brier ${evalDimensions[0].brier_score.toFixed(3)}`
                   : mapUsfAgiTauToCanonical('HOLD')}
               </strong>
               <span>Abstenção calibrada obrigatória</span>
@@ -1885,24 +2127,24 @@ export function UsfAgiStudio({
                 </thead>
                 <tbody>
                   {filteredDimensions.map(dim => (
-                    <tr key={dim.id}>
-                      <td className="usf-mono">{dim.id}</td>
-                      <td>{dim.name}</td>
-                      <td className="usf-mono">{(dim.human_baseline_score * 100).toFixed(1)}%</td>
-                      <td className="usf-mono">{(dim.candidate_score * 100).toFixed(1)}%</td>
+                    <tr key={dim.code}>
+                      <td className="usf-mono">{dim.code}</td>
+                      <td>{dim.title}</td>
+                      <td className="usf-mono">{dim.human_baseline_pct.toFixed(1)}%</td>
+                      <td className="usf-mono">{dim.score_pct.toFixed(1)}%</td>
                       <td>
                         <span
                           className="usf-pill"
-                          data-tone={dim.jagged_frontier_detected ? 'danger' : 'success'}
+                          data-tone={dim.jagged_frontier_flag ? 'danger' : 'success'}
                         >
-                          {dim.jagged_frontier_detected ? 'COLAPSO_DETECTADO' : 'ESTÁVEL'}
+                          {dim.jagged_frontier_flag ? 'COLAPSO_DETECTADO' : 'ESTÁVEL'}
                         </span>
                       </td>
                       <td className="usf-mono">
-                        {dim.ece.toFixed(3)} / {dim.brier.toFixed(3)}
+                        {dim.ece.toFixed(3)} / {dim.brier_score.toFixed(3)}
                       </td>
                       <td>
-                        <UsfAgiTauPill code={effectiveTau(dim.abstention_tau)} />
+                        <UsfAgiTauPill code={effectiveTau(dim.tau)} />
                       </td>
                     </tr>
                   ))}
@@ -1966,12 +2208,16 @@ export function UsfAgiStudio({
                 </thead>
                 <tbody>
                   {filteredInvariants.map(inv => (
-                    <tr key={inv.id}>
-                      <td className="usf-mono">{inv.id}</td>
-                      <td className="usf-mono">{inv.lean_theorem}</td>
+                    <tr key={inv.inv_id}>
+                      <td className="usf-mono">{inv.inv_id}</td>
+                      <td className="usf-mono">{inv.lean_module}</td>
                       <td className="usf-mono">{inv.sorry_count}</td>
                       <td>
-                        <UsfAgiTauPill code={effectiveTau(inv.wasm_parity)} />
+                        <UsfAgiTauPill
+                          code={effectiveTau(
+                            inv.wasm_parity === 'DIVERGENT' ? 'INVALID' : inv.wasm_parity,
+                          )}
+                        />
                       </td>
                       <td>
                         <UsfAgiTauPill code={effectiveTau(inv.tau)} />
@@ -1982,7 +2228,7 @@ export function UsfAgiStudio({
                           className="button secondary"
                           onClick={() =>
                             openEvidenceInspector({
-                              id: inv.id,
+                              id: inv.inv_id,
                               kind: 'Prova Formal Lean 4 + Paridade WASM',
                               tau: effectiveTau(inv.tau),
                               digest: inv.proof_digest,
@@ -2200,6 +2446,106 @@ export function UsfAgiStudio({
             </div>
           </div>
 
+          {triumvirate && l8Authority && l10Federation ? (
+            <div
+              className="usf-kpi-grid"
+              data-testid="usf-agi-l7-l10-panel"
+              style={{ marginBottom: 16 }}
+            >
+              <div className="usf-kpi" data-testid="usf-agi-warden-triumvirate">
+                <small>L7 Warden Triumvirate (α / β / γ)</small>
+                <strong>
+                  <span
+                    className="usf-pill"
+                    data-tone={triumvirate.divergence_detected ? 'danger' : 'success'}
+                    data-testid="usf-agi-triumvirate-status"
+                  >
+                    {triumvirate.divergence_detected
+                      ? `DIVERGÊNCIA (${triumvirate.fail_closed_action})`
+                      : `CONSENSUAL (${triumvirate.fail_closed_action})`}
+                  </span>
+                </strong>
+                <ul className="usf-step-list" style={{ marginTop: 8 }}>
+                  {[triumvirate.alpha, triumvirate.beta, triumvirate.gamma].map(member => (
+                    <li
+                      key={member.seat}
+                      className="usf-step-item"
+                      data-testid={`usf-agi-triumvirate-${member.seat}`}
+                    >
+                      <strong>
+                        {member.label} · {member.guardian_id}
+                      </strong>{' '}
+                      <span className="usf-mono">
+                        ({member.vote} · auto-relato bloqueado)
+                      </span>
+                      <div>
+                        <Digest value={member.evidence_digest} compact />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="usf-kpi" data-testid="usf-agi-l8-graduated-response">
+                <small>L8 Graduated Response (0-4 · Somente Leitura)</small>
+                <strong data-testid="usf-agi-l8-stage-badge">
+                  Estágio {l8Authority.graduated_response_stage}/4
+                </strong>
+                <span className="usf-mono">
+                  Token {l8Authority.token_id} · TTL {l8Authority.envelope_ttl_sec}s
+                </span>
+                <div className="usf-filters" style={{ marginTop: 8 }}>
+                  {[
+                    [0, '0 · Nominal'],
+                    [1, '1 · Observação'],
+                    [2, '2 · Restrição'],
+                    [3, '3 · Contenção Parcial'],
+                    [4, '4 · Quarentena / Kill-Switch'],
+                  ].map(([stage, label]) => (
+                    <span
+                      key={String(stage)}
+                      className="usf-pill"
+                      data-tone={
+                        l8Authority.graduated_response_stage === stage ? 'warn' : 'neutral'
+                      }
+                    >
+                      {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="usf-kpi" data-testid="usf-agi-l10-federation">
+                <small>Quórum Federado L10 (4/7)</small>
+                <strong data-testid="usf-agi-l10-quorum-badge">
+                  {l10Federation.approving_nodes.length}/{l10Federation.quorum_total} (mín.{' '}
+                  {l10Federation.quorum_required}/{l10Federation.quorum_total})
+                </strong>
+                <span className="usf-mono">
+                  Aprovadores: {l10Federation.approving_nodes.join(', ') || 'nenhum'}
+                </span>
+                <span className="usf-mono">
+                  Quarentena: {l10Federation.quarantined_nodes.join(', ') || 'nenhum'}
+                </span>
+                <div style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    aria-haspopup="dialog"
+                    data-testid="btn-open-agi-containment-from-l10"
+                    onClick={() => {
+                      setContainmentAction('ContainmentGate');
+                      setContainmentResult(null);
+                      setActiveModal('agi-containment-control');
+                    }}
+                  >
+                    <ShieldAlert size={15} aria-hidden="true" /> Acionar Contenção Fail-Closed L10
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <div className="usf-toolbar">
             <div
               className="usf-filters"
@@ -2286,10 +2632,9 @@ export function UsfAgiStudio({
                       </td>
                       <td className="usf-mono">{m.expressivity}</td>
                       <td>
-                        <div>{m.guardian_quorum}</div>
+                        <div>Seam {m.authority_token_seam}</div>
                         <small className="usf-mono">
-                          Seam {m.authority_token_seam} · L10:{' '}
-                          {m.l10_quarantine ? 'QUARENTENA' : 'NOMINAL'}
+                          L10: {m.l10_quarantine ? 'QUARENTENA' : 'NOMINAL'}
                         </small>
                       </td>
                       <td className="usf-mono">
@@ -2321,13 +2666,102 @@ export function UsfAgiStudio({
           )}
         </Tabs.Content>
       </Tabs.Root>
+        </div>
+
+        {splitViewOpen && verified ? (
+          <aside
+            id="usf-agi-split-view-panel"
+            className="usf-ops-card usf-agi-split-pane"
+            aria-label="Split-View Artifacts"
+            data-testid="usf-agi-split-view"
+          >
+            <div className="usf-toolbar">
+              <div>
+                <h3>Split-View Artifacts</h3>
+                <p>Provas Lean 4 + WASM, diffs e matrizes de ablação ACAL lado a lado.</p>
+              </div>
+              <div className="usf-filters">
+                <div role="group" aria-label="Largura do painel Split-View" className="usf-filters">
+                  {(
+                    [
+                      ['compact', 'Compacto'],
+                      ['normal', 'Padrão'],
+                      ['wide', 'Amplo'],
+                    ] as const
+                  ).map(([sizeKey, label]) => (
+                    <button
+                      key={sizeKey}
+                      type="button"
+                      className="catalog-pill"
+                      aria-pressed={splitViewWidth === sizeKey}
+                      data-testid={`btn-split-width-${sizeKey}`}
+                      onClick={() => setSplitViewWidth(sizeKey)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="button secondary"
+                  aria-label="Fechar Split-View Artifacts"
+                  data-testid="btn-close-split-view"
+                  onClick={() => setSplitViewOpen(false)}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="usf-filters"
+              role="group"
+              aria-label="Selecionar tipo de artefato Split-View"
+              style={{ marginBottom: 12 }}
+            >
+              {(
+                [
+                  ['lean4-wasm', 'Lean 4 + WASM'],
+                  ['diff', 'Diff'],
+                  ['acal-ablation', 'Ablação ACAL'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="catalog-pill"
+                  aria-pressed={selectedSplitKind === kind}
+                  data-testid={`btn-split-artifact-${kind}`}
+                  onClick={() => setSelectedSplitKind(kind)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {activeSplitArtifact ? (
+              <div data-testid="usf-agi-split-artifact-detail">
+                <h4>{activeSplitArtifact.title}</h4>
+                <div style={{ marginBottom: 8 }}>
+                  <Digest value={activeSplitArtifact.jcs_sha256} compact />
+                </div>
+                <pre className="usf-pre" data-testid="usf-agi-split-artifact-content">
+                  {activeSplitArtifact.content}
+                </pre>
+              </div>
+            ) : (
+              <p>Nenhum artefato disponível no snapshot atual.</p>
+            )}
+          </aside>
+        ) : null}
+      </div>
 
       <AgiP2pFabricPanel
         isOnline={isOnline}
         freezeGateStatus={repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS}
         passedActionGates={
           actionGates.some(
-            gate => (gate.gate_id === 'G0' || gate.gate_id === 'G5') && gate.verdict !== 'PASS',
+            gate => (gate.gate_id === 'G0' || gate.gate_id === 'G5') && gate.decision !== 'ALLOW',
           )
             ? []
             : actionGates
@@ -2337,7 +2771,7 @@ export function UsfAgiStudio({
                   ): gate is (typeof actionGates)[number] & {
                     readonly gate_id: 'G1' | 'G2' | 'G3' | 'G4';
                   } =>
-                    gate.verdict === 'PASS' &&
+                    gate.decision === 'ALLOW' &&
                     (gate.gate_id === 'G1' ||
                       gate.gate_id === 'G2' ||
                       gate.gate_id === 'G3' ||
@@ -2783,12 +3217,41 @@ export function UsfAgiStudio({
             <code>{USF_AGI_POLICY_ENGINE_ID}</code> ·{' '}
             <code>{USF_AGI_ORIGINAL_RC4_LABEL}</code>.
           </Notice>
-          <dl className="usf-dl">
+          <dl className="usf-dl" data-testid="agi-promo-guard-summary">
             <div>
-              <dt>Hash Delta (Diff)</dt>
+              <dt>Portão O-06 (48/48)</dt>
+              <dd data-testid="agi-promo-o06-status">
+                {promoO06Passed ? '48/48 APROVADO' : 'PENDENTE / BLOQUEADO'}
+              </dd>
+            </div>
+            <div>
+              <dt>Freeze Gate</dt>
+              <dd data-testid="agi-promo-freeze-status">
+                {promoFreezeAuthorized ? 'AUTHORIZED' : 'NOT_AUTHORIZED'}
+              </dd>
+            </div>
+            <div data-testid="agi-promo-hash-diff">
+              <dt>Diff de Hashes (Atual -&gt; Candidato)</dt>
               <dd className="usf-mono">
-                Atual: {modelEntries[0]?.agievm_replay_digest ?? 'sem-digest-ativo'} | Candidato:{' '}
-                {promoDigest.trim() || 'não informado'}
+                <div>
+                  Atual:{' '}
+                  {promoGuard?.current_hash ? (
+                    <Digest value={promoGuard.current_hash} compact />
+                  ) : (
+                    'INDISPONIVEL_FAIL_CLOSED'
+                  )}
+                </div>
+                <div>
+                  Candidato:{' '}
+                  {promoGuard?.candidate_hash ? (
+                    <Digest value={promoGuard.candidate_hash} compact />
+                  ) : (
+                    'INDISPONIVEL_FAIL_CLOSED'
+                  )}
+                </div>
+                <div>
+                  Estado ({promoHashDiff.status}): {promoHashDiff.labelPtBr}
+                </div>
               </dd>
             </div>
           </dl>
@@ -2842,7 +3305,7 @@ export function UsfAgiStudio({
           </label>
           <button type="submit" className="button" disabled={busyModal}>
             <Layers size={15} aria-hidden="true" />{' '}
-            {busyModal ? 'Validando...' : 'Validar Proposta'}
+            {busyModal ? 'Validando...' : 'Revisar Diff e Avançar para Etapa 2'}
           </button>
           {promoResult ? (
             <>
@@ -2869,26 +3332,70 @@ export function UsfAgiStudio({
         </form>
       </SlideOverDialog>
 
-      {/* ETAPA 2: ConfirmDialog DE PROMOÇÃO NO MODELREGISTRY */}
+      {/* ETAPA 2 (ConfirmDialog): confirmação explícita de promoção no ModelRegistry */}
       <ConfirmDialog
-        id="agi-model-promotion-confirm"
-        open={promoConfirmOpen}
-        onOpenChange={setPromoConfirmOpen}
-        eyebrow="CONFIRMAÇÃO EM 2 ETAPAS · MODELREGISTRY"
+        id="agi-model-promotion-confirm-dialog"
+        open={promoStep2Open}
+        onOpenChange={open => {
+          setPromoStep2Open(open);
+          if (!open) setPromoStep2Confirmed(false);
+        }}
+        eyebrow="ETAPA 2 DE 2 · CONFIRMAÇÃO FAIL-CLOSED"
         title="Confirmar Promoção no ModelRegistry"
-        description="Etapa 2 obrigatória: a promoção só altera autoridade após confirmação criptográfica real do ledger USF-FND-003."
+        description="A promoção só é liberada quando O-06 = 48/48, Freeze Gate = AUTHORIZED e a confirmação explícita do diff de hashes estiver marcada."
         details={[
           { label: 'Modelo', value: promoModelId || 'não informado', mono: true },
-          { label: 'Operação', value: promoOp, mono: true },
-          { label: 'Expressividade', value: promoExpr, mono: true },
-          { label: 'Checklist O-06', value: `${o06VerifiedCount}/${USF_AGI_O06_TOTAL_ITEMS}`, mono: true },
-          { label: 'Digest Candidato', value: promoDigest || 'não informado', mono: true },
+          { label: 'Operação / Expressividade', value: `${promoOp} (${promoExpr})`, mono: true },
+          {
+            label: 'Portão O-06',
+            value: promoO06Passed ? '48/48 APROVADO' : 'PENDENTE / BLOQUEADO',
+            mono: true,
+          },
+          {
+            label: 'Freeze Gate',
+            value: promoFreezeAuthorized ? 'AUTHORIZED' : 'NOT_AUTHORIZED',
+            mono: true,
+          },
+          {
+            label: 'Hash Atual (current_hash)',
+            value: promoGuard?.current_hash ?? 'INDISPONIVEL_FAIL_CLOSED',
+            mono: true,
+          },
+          {
+            label: 'Hash Candidato (candidate_hash)',
+            value: promoGuard?.candidate_hash ?? 'INDISPONIVEL_FAIL_CLOSED',
+            mono: true,
+          },
         ]}
-        warning="Ação fail-closed: se o Freeze Gate ou tau não estiverem VERIFIED no ledger, a operação será rejeitada."
-        confirmLabel="Confirmar Envio ao Ledger"
-        tone="danger"
-        onConfirm={handleConfirmTwoStepPromotion}
-      />
+        warning={
+          !promoO06Passed || !promoFreezeAuthorized
+            ? 'Bloqueio fail-closed ativo: verifique O-06 (48/48) e Freeze Gate = AUTHORIZED antes de promover.'
+            : undefined
+        }
+        confirmLabel="Confirmar Promoção (Etapa 2)"
+        cancelLabel="Voltar à Etapa 1"
+        busy={busyModal}
+        confirmDisabled={!promoStep2CanSubmit}
+        onConfirm={handleConfirmPromotionStep2}
+      >
+        <label
+          htmlFor="agi-promo-step2-confirm"
+          style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}
+        >
+          <input
+            id="agi-promo-step2-confirm"
+            type="checkbox"
+            style={{ width: 'auto' }}
+            checked={promoStep2Confirmed}
+            disabled={busyModal}
+            onChange={event => setPromoStep2Confirmed(event.target.checked)}
+          />
+          <span>
+            Confirmo explicitamente a revisão do diff de hashes (current_hash -&gt; candidate_hash) e
+            dos portões O-06/Freeze Gate
+          </span>
+        </label>
+      </ConfirmDialog>
 
       {/* PALETA GLOBAL DE COMANDOS (CMD/CTRL + K) */}
       <Dialog.Root open={cmdOpen} onOpenChange={setCmdOpen}>

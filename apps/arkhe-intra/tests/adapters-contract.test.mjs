@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash, generateKeyPairSync, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   blake3Hex,
   computeRequestDigest,
@@ -342,5 +345,99 @@ test('HttpCustodyClient fails closed with 503 when tsa_sealed is false or servic
       snapshotCheckpoint: { tenant_id: 't1' },
     }),
     (err) => err instanceof CustodyServiceError && err.status === 503,
+  );
+});
+
+test('usf.telemetry.agi-studio.v2 shared JSON fixture parity (arkhe-ui <-> arkhe-intra) and O-06/step-2 fail-closed guard', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const fixtureRaw = readFileSync(join(here, 'fixtures/usf-agi-studio.v2.fixture.json'), 'utf8');
+  const fixtureNowUtc = '2026-12-28T03:05:00Z';
+
+  const evalV2 = agi.evaluateUsfAgiTelemetryJson(fixtureRaw, fixtureNowUtc, 'fixture:v2');
+  assert.equal(evalV2.status, 'VERIFIED', evalV2.reason_pt_br);
+  assert.equal(evalV2.snapshot?.schema_version, agi.SCHEMA_USF_AGI_TELEMETRY_V2);
+  assert.equal(evalV2.snapshot?.governance.guardian_triumvirate.alpha.guardian_id, 'warden-alpha-01');
+  assert.equal(evalV2.snapshot?.governance.guardian_triumvirate.divergence_detected, true);
+  assert.equal(evalV2.snapshot?.governance.l8_authority.graduated_response_stage, 2);
+  assert.equal(evalV2.snapshot?.governance.l10_federation.quorum_required, 4);
+  assert.equal(evalV2.snapshot?.governance.l10_federation.quorum_total, 7);
+  assert.equal(evalV2.snapshot?.governance.model_promotion_guard.o06_passed_48_of_48, true);
+  assert.equal(evalV2.snapshot?.governance.model_promotion_guard.freeze_gate_authorized, false);
+
+  // Legacy divergent v1 schema must fail closed as INVALID
+  const legacyV1Raw = fixtureRaw.replace(
+    '"schema_version": "usf.telemetry.agi-studio.v2"',
+    '"schema_version": "usf.telemetry.agi-studio.v1"',
+  );
+  const evalLegacy = agi.evaluateUsfAgiTelemetryJson(legacyV1Raw, fixtureNowUtc, 'fixture:v1');
+  assert.equal(evalLegacy.status, 'INVALID');
+  assert.equal(evalLegacy.snapshot, null);
+
+  const { current_hash, candidate_hash } = evalV2.snapshot.governance.model_promotion_guard;
+  // Blocking agi-model-promotion without O-06 48/48 or without Step 2 confirmation
+  const noO06 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-nc1-candidate-v4',
+    operation: 'promote',
+    expressivity: 'NC1',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: candidate_hash,
+    currentHash: current_hash,
+    candidateHash: candidate_hash,
+    o06Passed48Of48: false,
+    freezeGateAuthorized: true,
+    step2Confirmed: true,
+  });
+  assert.equal(noO06.allowed, false);
+  assert.equal(noO06.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  const noStep2 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-nc1-candidate-v4',
+    operation: 'promote',
+    expressivity: 'NC1',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'AUTHORIZED',
+    evidenceDigest: candidate_hash,
+    currentHash: current_hash,
+    candidateHash: candidate_hash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: true,
+    step2Confirmed: false,
+  });
+  assert.equal(noStep2.allowed, false);
+  assert.equal(noO06.blockedByO06Gate, true);
+  assert.equal(noO06.hashDiff.status, 'CHANGED');
+  assert.equal(noStep2.blockedByO06Gate, false);
+  assert.equal(noStep2.hashDiff.status, 'CHANGED');
+
+  assert.equal(agi.computeUsfAgiModelHashDiff(current_hash, current_hash).status, 'UNCHANGED');
+  assert.equal(agi.computeUsfAgiModelHashDiff(null, candidate_hash).status, 'NEW_PIN');
+  assert.equal(
+    agi.computeUsfAgiModelHashDiff(current_hash, `sha256:${'0'.repeat(64)}`).status,
+    'INVALID_CANDIDATE',
+  );
+
+  // Consumer check: Modal 4 (agi-model-promotion) must enforce 2-step ConfirmDialog + O-06 + hash diff
+  const agiStudioSrc = readFileSync(join(here, '../components/usf-agi-studio.tsx'), 'utf8');
+  assert.ok(
+    agiStudioSrc.includes('id="agi-model-promotion-confirm-dialog"'),
+    'usf-agi-studio.tsx deve montar ConfirmDialog 2 etapas para agi-model-promotion',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-o06-status"'),
+    'usf-agi-studio.tsx deve exibir estado do gate O-06 (48/48) em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-hash-diff"'),
+    'usf-agi-studio.tsx deve exibir diff de hash SHA-256 em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('computeUsfAgiModelHashDiff'),
+    'usf-agi-studio.tsx deve consumir computeUsfAgiModelHashDiff no Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('onConfirm={handleConfirmPromotionStep2}'),
+    'ConfirmDialog de Modal 4 deve delegar validação final a handleConfirmPromotionStep2',
   );
 });

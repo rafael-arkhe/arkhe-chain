@@ -39,7 +39,9 @@ import {
 } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import {
+  buildUsfEpistemicCommandActions,
   createFailClosedEpistemicTopBarState,
+  DEFAULT_WORKSPACE_ID,
   type CommandPaletteAction,
 } from '@/lib/epistemic-topbar';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
@@ -122,6 +124,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false);
+  const [workspaceId, setWorkspaceId] = useState<string>(DEFAULT_WORKSPACE_ID);
   const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
     onLogout: async () => {
       await api('logout', {});
@@ -204,8 +207,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
       createFailClosedEpistemicTopBarState({
         tau: dashboard.isError ? 'INVALID' : connectivity.offline ? 'HOLD' : 'HOLD',
         activeSurface: 'Arkhe-Intra',
+        workspaceId,
       }),
-    [connectivity.offline, dashboard.isError],
+    [connectivity.offline, dashboard.isError, workspaceId],
   );
 
   const commandActions = useMemo<readonly CommandPaletteAction[]>(() => {
@@ -227,6 +231,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
         });
       }
     }
+
+    actions.push(
+      ...buildUsfEpistemicCommandActions({
+        includeUsfTargets: canAccessRoute('/usf', userRole),
+        onNavigate: href => {
+          router.push(href);
+        },
+        onSelectWorkspace: nextWorkspaceId => {
+          setWorkspaceId(nextWorkspaceId);
+        },
+      }),
+    );
 
     actions.push({
       id: 'focus-document-search',

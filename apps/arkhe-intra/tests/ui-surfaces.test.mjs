@@ -102,6 +102,19 @@ import {
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
 import {
+  assertLocalLoopbackUrl,
+  buildCitationEvidencePayload,
+  canDispatchCognitivePrompt,
+  COGNITIVE_RUNTIMES,
+  consumeCognitiveSseStream,
+  createInitialRuntimeHealthMap,
+  createInitialTurnState,
+  filterWormGraphEdges,
+  isLocalLoopbackUrl,
+  parseCognitiveStreamEvent,
+  reduceCognitiveStreamState,
+} from '../lib/cognitive-stream.ts';
+import {
   canonicalizeUsfJcs,
   computeUsfAcMatrixJcsSha256,
   evaluateUsfAcMatrixTelemetryJson,
@@ -3875,8 +3888,8 @@ test('test_assistant_supports_client_cancel_via_abort_controller', async () => {
   );
   assert.match(
     assistantPage,
-    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    'send() deve criar AbortController, armazenar em abortControllerRef e repassar { signal: controller.signal } para api()',
+    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    'send() deve criar AbortController, armazenar em abortControllerRef e repassar signal: controller.signal para fetch/SSE',
   );
   const catchMatch = assistantPage.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
   assert.ok(catchMatch, 'send() deve possuir bloco catch seguido de finally');
@@ -3974,8 +3987,8 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   );
   assert.match(
     assistenteSrc,
-    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
+    /fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    '/assistente deve encaminhar signal: controller.signal na chamada streaming fetch(\'/api/assistant\', ...) e consumeCognitiveSseStream',
   );
   assert.match(
     assistenteSrc,
@@ -6792,8 +6805,10 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   const agi = await import('../lib/usf-agi-contract.ts');
 
   function makeValidAgiSnapshot(overrides = {}) {
+    const currentHash = makeTestSha256Digest('usf-agi:model:current');
+    const candidateHash = makeTestSha256Digest('usf-agi:model:candidate');
     const base = {
-      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V2,
       measured_at_utc: '2026-12-28T03:00:00Z',
       max_age_seconds: 900,
       status: 'VERIFIED',
@@ -6802,30 +6817,59 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id, idx) => ({
           id,
           name: `Invariante ASM ${id}`,
+          status: 'PASS',
           tau: 'VERIFIED',
+          working_memory_slots: 12,
           multi_seed_runs: 5,
           ablation_delta: 0.14,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
           summary_pt_br: `Invariante ${id} verificado em ablação multi-seed.`,
         })),
-        dream_rsi: {
-          cycle_id: 'dream-rsi-2026-12-28',
-          consolidation_tau: 'VERIFIED',
-          causal_counterfactual_consistency: 0.94,
-          phi_claim_blocked: true,
-          self_report_blocked: true,
-          evidence_digest: makeTestSha256Digest('usf-agi:dream-rsi-2026-12-28'),
-          summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
-        },
+        dream_rsi_cycles: [
+          {
+            cycle_id: 'dream-rsi-2026-12-28',
+            consolidated_episodes: 18,
+            forgetting_delta: 0.004,
+            rag_traceable: true,
+            causal_counterfactual_consistency: 0.94,
+            phi_claim_blocked: true,
+            self_report_blocked: true,
+            tau: 'VERIFIED',
+            receipt_digest: makeTestSha256Digest('usf-agi:dream-rsi-2026-12-28'),
+            summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
+          },
+        ],
+        causal_models: [
+          {
+            model_id: 'cwm-do-01',
+            counterfactual_query: 'do(veto=true) -> risco seletivo',
+            structural_consistency: 0.95,
+            ood_regime_shift: false,
+            tau: 'VERIFIED',
+          },
+        ],
+        acal_evidence: [
+          {
+            evidence_id: 'ACAL-MULTI-01',
+            ablation_contract: 'GWT+HOT vs ablação de acoplamento',
+            seeds_count: 10,
+            p_value: 0.001,
+            effect_size: 1.4,
+            tau: 'VERIFIED',
+            jcs_receipt_digest: makeTestSha256Digest('usf-agi:acal:01'),
+          },
+        ],
       },
-      containment: {
+      execution: {
         action_gates: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'].map((gateId, idx) => ({
           gate_id: gateId,
-          name: `ActionGate ${gateId}`,
-          verdict: 'PASS',
+          name: `${agi.USF_AGI_ACTION_GATE_STAGES[gateId]} · ActionGate ${gateId}`,
+          decision: 'ALLOW',
           fail_closed: true,
+          latency_ms: 12,
+          policy_ref: `USF-FND-003/${gateId}`,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
-          summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
+          summary_pt_br: `Portão ${gateId} (${agi.USF_AGI_ACTION_GATE_STAGES[gateId]}) operando em modo fail-closed.`,
         })),
         virtax_firecracker: {
           runtime_id: 'virtax-fc-intra-01',
@@ -6837,34 +6881,87 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           jailer_enforced: true,
           tau: 'VERIFIED',
         },
+        hold_queue: [
+          {
+            id: 'HOLD-G4-001',
+            failed_gate: 'G4',
+            reason_pt_br: 'Bloqueio normativo Freeze Gate: NOT_AUTHORIZED em G4.',
+            microvm_id: 'virtax-fc-intra-01',
+          },
+        ],
+        virtax_telemetry: {
+          microvm_id: 'virtax-fc-intra-01',
+          isolation_mode: 'Firecracker + Landlock + Seccomp (fail-closed)',
+          memory_mb: 192,
+          memory_limit_mb: 512,
+          network_blocked: true,
+          snapshot_digest: makeTestSha256Digest('usf-agi:virtax:virtax-fc-intra-01'),
+        },
+        split_artifacts: [
+          {
+            kind: 'lean4-wasm',
+            title: 'INV-ARKHE-02 · ActionGate G0..G5 (Lean 4 + WASM)',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:lean4-wasm'),
+            content: 'theorem action_gate_g0_g5_fail_closed : True := trivial',
+          },
+          {
+            kind: 'diff',
+            title: 'Diff ActionGate G1..G4 -> G0..G5',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:diff'),
+            content: '+ G0 (OpenAC+ / PQC)\n+ G5 (TEE / ZK / Virtax-Firecracker)',
+          },
+          {
+            kind: 'acal-ablation',
+            title: 'ACAL-MULTI-01 · Ablação Multi-Seed',
+            jcs_sha256: makeTestSha256Digest('usf-agi:split:acal'),
+            content: 'seeds=5 | delta=0.140 | tau=VERIFIED',
+          },
+        ],
         safety_plane: {
-          budget_remaining_units: 750,
-          budget_limit_units: 1000,
-          safety_veto_non_overridable: true,
           safety_veto_active: false,
-          consent_scope_lgpd: 'lgpd:operacional:auditado',
-          pii_guard_active: true,
+          non_overridable: true,
+          lgpd_consent_scope: 'lgpd:operacional:auditado',
+          pii_guard_status: 'ENFORCED',
+          budget_used_cents: 250,
+          budget_limit_cents: 1000,
           fallback_verdict: 'REJECTED_INDETERMINATE',
           containment_gate_state: 'ENFORCED',
           interrupt_authority_state: 'ARMED',
           rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
         },
+        containment_controls: [
+          {
+            control_id: 'CTL-INT-01',
+            target: 'InterruptAuthority',
+            state: 'ARMED',
+            epoch: 14,
+            kill_switch_ready: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:ctl:int'),
+          },
+        ],
       },
       evaluation: {
-        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((id, idx) => ({
-          id,
-          name: `Dimensão ${id}`,
-          human_baseline_score: 0.82,
-          candidate_score: 0.85,
-          jagged_frontier_detected: false,
+        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((code, idx) => ({
+          code,
+          title: `Dimensão ${code}`,
+          score_pct: 85.0,
+          human_baseline_pct: 82.0,
+          jagged_frontier_flag: false,
           ece: 0.03,
-          brier: 0.07,
-          abstention_tau: 'VERIFIED',
+          brier_score: 0.07,
+          tau: 'VERIFIED',
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
         })),
+        calibration: {
+          ece: 0.03,
+          brier_score: 0.07,
+          selective_risk: 0.02,
+          abstention_hold_rate_pct: 10.0,
+          tau: 'VERIFIED',
+        },
         formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
-          id: invId,
-          lean_theorem: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
+          inv_id: invId,
+          lean_module: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
           sorry_count: 0,
           wasm_parity: 'VERIFIED',
           tau: 'VERIFIED',
@@ -6877,8 +6974,9 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             model_id: 'arkhe-agi-v7-hybrid',
             operation: 'pin',
             expressivity: 'Hybrid',
-            status: 'BLOCKED_FREEZE_GATE',
-            guardian_quorum: '3/3 Guardian AIs',
+            pinned_digest: currentHash,
+            status: 'BLOCKED',
+            negative_benchmark_passed: true,
             authority_token_seam: 'S7',
             l10_quarantine: false,
             agievm_replay_digest: makeTestSha256Digest('usf-agi:model-registry:arkhe-agi-v7-hybrid'),
@@ -6887,6 +6985,80 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             tee_workload_id: 'wavs-sgx-workload-01',
           },
         ],
+        guardians: [
+          {
+            guardian_id: 'warden-alpha-01',
+            tier: 'L7',
+            authority_token_id: 'tok-l8-seam-s7-001',
+            seam: 'S7',
+            quarantine_status: 'ACTIVE',
+          },
+        ],
+        agievm_replays: [
+          {
+            replay_id: 'AGIEVM-RPL-101',
+            ichatmodel_ref: '0x3165ad0000000000000000000000000000000001',
+            wormgraph_root: makeTestSha256Digest('usf-agi:worm:101'),
+            deterministic_match: true,
+            chain_id: 421614,
+            receipt_digest: makeTestSha256Digest('usf-agi:rcpt:101'),
+          },
+        ],
+        juno_anchors: [
+          {
+            anchor_id: 'JUNO-ANC-301',
+            receipt_anchor_tx: '0x9f8e7d6c5b4a3210',
+            bn254_proof_verified: true,
+            tee_workload_id: 'wavs-sgx-workload-01',
+            ttl_remaining_seconds: 600,
+            tau: 'VERIFIED',
+          },
+        ],
+        guardian_triumvirate: {
+          alpha: {
+            seat: 'alpha',
+            label: 'α',
+            guardian_id: 'warden-alpha-01',
+            vote: 'APPROVE',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:alpha'),
+          },
+          beta: {
+            seat: 'beta',
+            label: 'β',
+            guardian_id: 'warden-beta-02',
+            vote: 'APPROVE',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:beta'),
+          },
+          gamma: {
+            seat: 'gamma',
+            label: 'γ',
+            guardian_id: 'warden-gamma-03',
+            vote: 'HOLD',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:gamma'),
+          },
+          divergence_detected: true,
+          fail_closed_action: 'HOLD',
+        },
+        l8_authority: {
+          token_id: 'tok-l8-seam-s7-001',
+          graduated_response_stage: 2,
+          envelope_ttl_sec: 3600,
+        },
+        l10_federation: {
+          quorum_required: 4,
+          quorum_total: 7,
+          approving_nodes: ['node-sp-01', 'node-rj-02', 'node-df-03', 'node-mg-04'],
+          quarantined_nodes: ['node-ext-06'],
+        },
+        model_promotion_guard: {
+          current_hash: currentHash,
+          candidate_hash: candidateHash,
+          o06_passed_48_of_48: true,
+          freeze_gate_authorized: false,
+        },
       },
       ...overrides,
     };
@@ -6907,34 +7079,37 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   assert.equal(verified.age_seconds, 300);
   assert.equal(verified.summary?.verified_asm_count, 7);
   assert.equal(verified.summary?.passed_action_gates, 6);
+  assert.equal(verified.summary?.total_action_gates, 6);
   assert.equal(verified.summary?.g_fail_hold_count, 0);
   assert.equal(verified.summary?.verified_formal_invariants, 18);
 
-  // Snapshot truncado para G1..G4 deve falhar fechado (INVALID)
-  const truncatedG1G4 = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
-      action_gates: validSnap.containment.action_gates.filter(
-        g => g.gate_id !== 'G0' && g.gate_id !== 'G5',
-      ),
+  // Contrato estrito G1..G4 / G0..G5: snapshot com lista truncada de portões deve falhar fechado (INVALID)
+  const truncatedGates = makeValidAgiSnapshot({
+    execution: {
+      ...validSnap.execution,
+      action_gates: validSnap.execution.action_gates.slice(0, 3),
     },
   });
-  const truncatedEval = agi.evaluateUsfAgiTelemetryJson(
-    agi.canonicalizeUsfAgiJcs(truncatedG1G4),
+  const truncatedRes = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(truncatedGates),
     '2026-12-28T03:05:00Z',
   );
-  assert.equal(truncatedEval.status, 'INVALID');
-  assert.match(truncatedEval.reason_pt_br, /G0\.\.G5/);
+  assert.equal(truncatedRes.status, 'INVALID');
+  assert.match(truncatedRes.reason_pt_br, /4 portões \(G1\.\.G4\) ou 6 portões \(G0\.\.G5\)/);
 
   // Fila G_FAIL / Hold derivada de portões bloqueados em G0..G5
   const heldSnap = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
-      action_gates: validSnap.containment.action_gates.map(g =>
+    execution: {
+      ...validSnap.execution,
+      action_gates: validSnap.execution.action_gates.map(g =>
         g.gate_id === 'G3'
-          ? { ...g, verdict: 'HOLD', blocking_reason_pt_br: 'Evidência pendente em G3.' }
+          ? { ...g, decision: 'HOLD', blocking_reason_pt_br: 'Evidência pendente em G3.' }
           : g.gate_id === 'G5'
-            ? { ...g, verdict: 'G_FAIL', blocking_reason_pt_br: 'Prova TEE/ZK ausente em G5.' }
+            ? {
+                ...g,
+                decision: 'REJECTED_INDETERMINATE',
+                blocking_reason_pt_br: 'Prova TEE/ZK ausente em G5.',
+              }
             : g,
       ),
     },
@@ -6946,17 +7121,17 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   assert.equal(heldEval.status, 'VERIFIED');
   assert.equal(heldEval.summary?.passed_action_gates, 4);
   assert.equal(heldEval.summary?.g_fail_hold_count, 2);
-  const derivedQueue = agi.deriveUsfAgiFailHoldQueue(heldEval.snapshot.containment.action_gates);
+  const derivedQueue = agi.deriveUsfAgiFailHoldQueue(heldEval.snapshot.execution.action_gates);
   assert.equal(derivedQueue.length, 2);
   assert.equal(derivedQueue[0].queue_state, 'HOLD');
   assert.equal(derivedQueue[1].queue_state, 'G_FAIL');
 
   // Virtax / Firecracker com VERIFIED e jailer_enforced=false deve falhar fechado (INVALID)
   const unsafeVf = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
+    execution: {
+      ...validSnap.execution,
       virtax_firecracker: {
-        ...validSnap.containment.virtax_firecracker,
+        ...validSnap.execution.virtax_firecracker,
         jailer_enforced: false,
         tau: 'VERIFIED',
       },
@@ -6968,6 +7143,47 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   );
   assert.equal(unsafeVfEval.status, 'INVALID');
   assert.match(unsafeVfEval.reason_pt_br, /jailer_enforced=true/);
+
+  // Virtax/Firecracker com network_blocked=false deve ser rejeitado fail-closed
+  const unsafeVirtax = makeValidAgiSnapshot({
+    execution: {
+      ...validSnap.execution,
+      virtax_telemetry: {
+        ...validSnap.execution.virtax_telemetry,
+        network_blocked: false,
+      },
+    },
+  });
+  const unsafeVirtaxRes = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(unsafeVirtax),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(unsafeVirtaxRes.status, 'INVALID');
+  assert.match(unsafeVirtaxRes.reason_pt_br, /network_blocked=true/);
+
+  // Verificação dos 6 estágios canônicos G0..G5, HoldQueueEntry e SplitArtifactItem
+  assert.deepEqual(agi.USF_AGI_ACTION_GATE_IDS, ['G0', 'G1', 'G2', 'G3', 'G4', 'G5']);
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G0, 'OpenAC+ / PQC');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G1, 'SafetyPlane');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G2, 'Política / LGPD consent_scope');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G3, 'Evidência / Disciplina tau');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G4, 'Canário / Freeze Gate');
+  assert.equal(agi.USF_AGI_ACTION_GATE_STAGES.G5, 'TEE / ZK / Virtax-Firecracker');
+  assert.equal(agi.deriveHoldQueueEntries(validSnap).length, 1);
+  assert.deepEqual(
+    agi.buildSplitArtifactsFromTelemetry(validSnap).map(a => a.kind),
+    ['lean4-wasm', 'diff', 'acal-ablation'],
+  );
+
+  // Superfície UI de usf-agi-studio.tsx deve renderizar funil G0..G5, Hold, Virtax e Split-View
+  const agiFunnelStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-gate-funnel"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-hold-queue"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-virtax-telemetry"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="usf-agi-split-view"/);
+  assert.match(agiFunnelStudioSrc, /data-testid="btn-toggle-split-view"/);
+  assert.match(agiFunnelStudioSrc, /lean4-wasm/);
+  assert.match(agiFunnelStudioSrc, /acal-ablation/);
 
   const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
   assert.equal(missing.status, 'MISSING');
@@ -7054,81 +7270,82 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
-  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_flag=true com tau=VERIFIED
   const badEceVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e tau=VERIFIED deve retornar INVALID',
   );
 
   const badBrierVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+        idx === 1 ? { ...dim, brier_score: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e tau=VERIFIED deve retornar INVALID',
   );
 
   const outOfRangeBrier = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+        idx === 0 ? { ...dim, brier_score: 1.2, tau: 'HOLD' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+    'brier_score fora de [0, 1] deve falhar fechado (INVALID)',
   );
 
   const badJaggedVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+        idx === 2 ? { ...dim, jagged_frontier_flag: true, tau: 'VERIFIED' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+    'dimensão com jagged_frontier_flag=true e tau=VERIFIED deve retornar INVALID',
   );
 
-  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  // Controle positivo: jagged_frontier_flag=true com tau=HOLD é honesto e aceito
   const honestJaggedHold = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+        idx === 2 ? { ...dim, jagged_frontier_flag: true, ece: 0.12, tau: 'HOLD' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
     'VERIFIED',
-    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+    'dimensão degradada com tau=HOLD deve permanecer válida',
   );
 
   // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
   const badPromotedQuarantine = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7147,6 +7364,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const badPromotedNoBn254 = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7165,6 +7383,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const badPromotedNoTee = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7184,6 +7403,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
   const validPromoted = makeValidAgiSnapshot({
     governance: {
+      ...validSnap.governance,
       model_registry: [
         {
           ...validSnap.governance.model_registry[0],
@@ -7204,83 +7424,89 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
   const badNegativeBudget = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
+    execution: {
+      ...validSnap.execution,
       safety_plane: {
-        ...validSnap.containment.safety_plane,
-        budget_remaining_units: -1,
+        ...validSnap.execution.safety_plane,
+        budget_used_cents: -1,
       },
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+    'safety_plane com budget_used_cents negativo deve retornar INVALID',
   );
 
   const badExcessBudget = makeValidAgiSnapshot({
-    containment: {
-      ...validSnap.containment,
+    execution: {
+      ...validSnap.execution,
       safety_plane: {
-        ...validSnap.containment.safety_plane,
-        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+        ...validSnap.execution.safety_plane,
+        budget_used_cents: validSnap.execution.safety_plane.budget_limit_cents + 1,
       },
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+    'safety_plane com budget_used_cents acima de budget_limit_cents deve retornar INVALID',
   );
 
   // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
   const badCausalVerified = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'VERIFIED',
-        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'VERIFIED',
+          causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+    'dream_rsi_cycles com causal_counterfactual_consistency abaixo do limiar e tau=VERIFIED deve retornar INVALID',
   );
 
   const badCausalOutOfRange = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'HOLD',
-        causal_counterfactual_consistency: 1.25,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'HOLD',
+          causal_counterfactual_consistency: 1.25,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+    'dream_rsi_cycles com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
   );
 
-  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  // Controle positivo: consistência causal baixa com tau=HOLD é honesta e aceita
   const honestCausalHold = makeValidAgiSnapshot({
     cognition: {
       ...validSnap.cognition,
-      dream_rsi: {
-        ...validSnap.cognition.dream_rsi,
-        consolidation_tau: 'HOLD',
-        causal_counterfactual_consistency: 0.6,
-      },
+      dream_rsi_cycles: [
+        {
+          ...validSnap.cognition.dream_rsi_cycles[0],
+          tau: 'HOLD',
+          causal_counterfactual_consistency: 0.6,
+        },
+      ],
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
     'VERIFIED',
-    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+    'dream_rsi_cycles com consistência causal baixa e tau=HOLD deve permanecer válido',
   );
 
   // Lacuna 5 (fail-closed): digests SHA-256 placeholder triviais (0000..., aaaa..., ffff...) rejeitados mesmo com jcs_sha256 recalculado
@@ -7307,13 +7533,15 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       makeValidAgiSnapshot({
         cognition: {
           ...validSnap.cognition,
-          dream_rsi: { ...validSnap.cognition.dream_rsi, evidence_digest: placeholder },
+          dream_rsi_cycles: [
+            { ...validSnap.cognition.dream_rsi_cycles[0], receipt_digest: placeholder },
+          ],
         },
       }),
       makeValidAgiSnapshot({
-        containment: {
-          ...validSnap.containment,
-          action_gates: validSnap.containment.action_gates.map((gate, idx) =>
+        execution: {
+          ...validSnap.execution,
+          action_gates: validSnap.execution.action_gates.map((gate, idx) =>
             idx === 0 ? { ...gate, evidence_digest: placeholder } : gate,
           ),
         },
@@ -7336,6 +7564,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       }),
       makeValidAgiSnapshot({
         governance: {
+          ...validSnap.governance,
           model_registry: validSnap.governance.model_registry.map((m, idx) =>
             idx === 0 ? { ...m, agievm_replay_digest: placeholder } : m,
           ),
@@ -7392,6 +7621,8 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   });
   assert.equal(containmentValid.allowed, true);
 
+  const { current_hash: guardCurrentHash, candidate_hash: guardCandidateHash } =
+    validSnap.governance.model_promotion_guard;
   const promotionBlocked = agi.validateAgiModelPromotion({
     modelId: 'arkhe-agi-v7-hybrid',
     operation: 'promote',
@@ -7399,6 +7630,11 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'NOT_AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:arkhe-agi-v7-hybrid'),
+    currentHash: guardCurrentHash,
+    candidateHash: guardCandidateHash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: false,
+    step2Confirmed: true,
   });
   assert.equal(promotionBlocked.allowed, false);
   assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
@@ -7411,6 +7647,11 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       pendingGatesCount: 0,
       freezeGateStatus: 'AUTHORIZED',
       evidenceDigest: placeholder,
+      currentHash: guardCurrentHash,
+      candidateHash: guardCandidateHash,
+      o06Passed48Of48: true,
+      freezeGateAuthorized: true,
+      step2Confirmed: true,
     });
     assert.equal(promotionPlaceholder.allowed, false);
     assert.equal(promotionPlaceholder.verdict, 'VALIDATION_ERROR');
@@ -7427,6 +7668,11 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:authorized'),
+    currentHash: guardCurrentHash,
+    candidateHash: guardCandidateHash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: true,
+    step2Confirmed: true,
   });
   assert.equal(promotionValid.allowed, true);
   assert.equal(promotionValid.verdict, 'ALLOWED');
@@ -7479,6 +7725,10 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'triggerBlobDownload',
     'CopyButton',
     'SlideOverDialog',
+    'ConfirmDialog',
+    'agi-model-promotion-confirm-dialog',
+    'usf-agi-l7-l10-panel',
+    'btn-open-agi-containment-from-l10',
     'SearchFilterField',
     'Empty',
     'agi-dispatch-action',
@@ -8892,6 +9142,201 @@ test('offline verifier #download handler fails closed with pt-BR status feedback
     restoreGlobal('window', prevWindow);
     restoreGlobal('URL', prevURL);
     restoreGlobal('Blob', prevBlob);
+  }
+});
+
+test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/Ollama fail-closed, DPG S1 REJECTED_UNGROUNDED, citações JCS e WormGraph (NEG)', async () => {
+  // 1. Loopback estrito e default fail-closed do seletor de runtime
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
+  assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
+  assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
+
+  const initialHealth = createInitialRuntimeHealthMap();
+  assert.equal(canDispatchCognitivePrompt(null, initialHealth), false, 'default null deve ser fail-closed');
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', initialHealth),
+    false,
+    'runtime selecionado sem health check healthy deve permanecer bloqueado',
+  );
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', {
+      ...initialHealth,
+      'bitllm-local-7778': { ...initialHealth['bitllm-local-7778'], status: 'healthy' },
+    }),
+    true,
+    'runtime explicitamente selecionado com health check healthy habilita despacho',
+  );
+  assert.equal(COGNITIVE_RUNTIMES['bitllm-local-7778'].baseUrl, 'http://127.0.0.1:7778');
+
+  // 2. Parser fail-closed para CognitiveStreamEventV1
+  const badRuntime = parseCognitiveStreamEvent({ runtime: 'cloud-gpt', type: 'output_delta', delta: 'x' });
+  assert.equal(badRuntime.ok, false);
+  const badCitation = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'citation',
+    jcs_sha256: 'not-a-sha256',
+    source_uri: 'arkhe://doc/1',
+    signature_status: 'VERIFIED',
+  });
+  assert.equal(badCitation.ok, false);
+  const badDpg = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'dpg_reject',
+    code: 'OTHER',
+    reason_pt_br: 'motivo',
+  });
+  assert.equal(badDpg.ok, false);
+
+  // 3. Consumo executável de ReadableStream SSE com todos os eventos discriminados
+  const digest = makeTestSha256Digest('citation-jcs-1');
+  const parentDigest = makeTestSha256Digest('wormgraph-parent-1');
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'reasoning_delta', delta: 'Verificando lastro JCS...' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Proposta auditável emitida.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'tool_call', call_id: 'tc-1', tool_name: 'verify_jcs', arguments_jcs: '{}', status: 'executed' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: digest, source_uri: 'arkhe://receipts/r-01', signature_status: 'VERIFIED', label: 'Recibo R-01' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'dpg_reject', code: 'REJECTED_UNGROUNDED', reason_pt_br: 'Afirmação sem evidência verificável na política DPG S1.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'wormgraph_edge', node_id: 'wg-neg-01', parent_jcs_sha256: parentDigest, polarity: 'NEG', label_pt_br: 'Aresta negativa DPG S1' })}\n\n`,
+    'data: [DONE]\n\n',
+  ];
+  const sseStream = new ReadableStream({
+    start(controller) {
+      for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+
+  let state = createInitialTurnState('bitllm-local-7778');
+  const consumed = await consumeCognitiveSseStream(sseStream, ev => {
+    state = reduceCognitiveStreamState(state, ev);
+  });
+  assert.equal(consumed.eventsProcessed, 6);
+  assert.equal(state.reasoning, 'Verificando lastro JCS...');
+  assert.equal(state.output, 'Proposta auditável emitida.');
+  assert.equal(state.toolCalls.length, 1);
+  assert.equal(state.citations.length, 1);
+  assert.equal(state.dpgReject?.code, 'REJECTED_UNGROUNDED');
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'NEG').length, 1);
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'POS').length, 0);
+
+  const evidencePayload = buildCitationEvidencePayload(state.citations[0], 'req-01');
+  assert.equal(evidencePayload.rfc, 'RFC-8785-JCS');
+  assert.ok(evidencePayload.canonical_json.includes(digest));
+
+  // 4. Contrato consumidor em app/assistente/page.tsx (falha se deletado)
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.equal(
+    assistenteSrc.includes('INTELIGÊNCIA / OLLAMA LOCAL'),
+    false,
+    'app/assistente/page.tsx deve remover o rótulo hardcoded OLLAMA LOCAL',
+  );
+  assert.equal(
+    assistenteSrc.includes("api<AssistantResponse>('assistant'"),
+    false,
+    'app/assistente/page.tsx deve remover o POST síncrono único api<AssistantResponse>',
+  );
+  assert.ok(assistenteSrc.includes('cognitive-runtime-selector'), '/assistente deve renderizar seletor de runtime BitLLM/Ollama');
+  assert.ok(assistenteSrc.includes('canDispatchCognitivePrompt'), '/assistente deve bloquear envio em modo fail-closed até health check');
+  assert.ok(assistenteSrc.includes('composer-reasoning-details'), '/assistente deve renderizar reasoning_delta em <details> colapsável');
+  assert.ok(assistenteSrc.includes('composer-citation-badge'), '/assistente deve renderizar selos clicáveis de citações JCS');
+  assert.ok(assistenteSrc.includes('id="agi-evidence-inspector"'), '/assistente deve abrir modal agi-evidence-inspector ao clicar em citação');
+  assert.ok(assistenteSrc.includes('dpg-s1-reject-banner') && assistenteSrc.includes('DPG · S1'), '/assistente deve renderizar banner vermelho fail-closed DPG · S1 REJECTED_UNGROUNDED');
+  assert.ok(
+    assistenteSrc.includes('WormGraph (NEG) + Timeline Causal JCS (RFC 8785)'),
+    '/assistente deve expor aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)',
+  );
+});
+
+test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
+  const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+
+  // 1. Contrato de interface AssistantStructuredResponseV1 e ASSISTANT_RUNTIMES em lib/types.ts
+  assert.match(
+    typesSrc,
+    /export\s+type\s+AssistantStructuredResponseV1\s*=\s*\{[\s\S]*?\breasoning\?:\s*string\s*\|\s*null;[\s\S]*?\bcitations\?:\s*readonly\s+AssistantJcsCitation\[\];[\s\S]*?\bdpgStatus\?:/,
+    'lib/types.ts deve exportar a interface AssistantStructuredResponseV1 com reasoning, citations e dpgStatus',
+  );
+  assert.ok(
+    typesSrc.includes('BitLLM 127.0.0.1:7778') && typesSrc.includes("endpoint: 'http://127.0.0.1:7778'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime BitLLM 127.0.0.1:7778',
+  );
+  assert.ok(
+    typesSrc.includes("label: 'Ollama'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime Ollama',
+  );
+
+  // 2. Roteamento de runtime em lib/http.mjs e comportamento executável de askBitLlm()
+  assert.ok(
+    httpSrc.includes("if (runtime === 'bitllm')") && httpSrc.includes('askBitLlm('),
+    'lib/http.mjs deve rotear runtime bitllm para askBitLlm() preservando validação fail-closed',
+  );
+
+  const { askBitLlm } = await import('../lib/ollama.mjs');
+  const originalFetch = globalThis.fetch;
+  const prevBitLlmUrl = process.env.ARKHE_BITLLM_URL;
+  try {
+    // 2a. Resposta estruturada BitLLM com reasoning + citações JCS
+    let capturedUrl = '';
+    let capturedBody = null;
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          answer: 'Resposta fundamentada via BitLLM.',
+          reasoning: 'Etapa 1: verificar evidências JCS.',
+          citations: [{ id: 'cit-1', label: 'Norma 01', jcsDigest: makeTestSha256Digest('cit-1') }],
+          dpgStatus: 'ACCEPTED',
+          dpgStage: 'S1',
+          status: 'UNTRUSTED_PROPOSAL',
+          tauStatus: 'HIPÓTESE',
+          requestId: 'req-bitllm-ok',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+    const okRes = await askBitLlm('Validar política');
+    assert.equal(capturedUrl, 'http://127.0.0.1:7778/v1/assistant');
+    assert.equal(capturedBody.schemaVersion, 'assistant.structured.v1');
+    assert.equal(okRes.runtime, 'bitllm');
+    assert.equal(okRes.reasoning, 'Etapa 1: verificar evidências JCS.');
+    assert.equal(okRes.citations.length, 1);
+    assert.equal(okRes.dpgStatus, 'ACCEPTED');
+
+    // 2b. Resposta BitLLM bloqueada por DPG · S1 REJECTED_UNGROUNDED -> fail-closed
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          answer: '',
+          dpgStatus: 'REJECTED_UNGROUNDED',
+          dpgStage: 'S1',
+          dpgReason: 'Nenhuma citação JCS verificável encontrada.',
+          tauStatus: 'VERIFICADO',
+          requestId: 'req-dpg-s1-reject',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    const rejectedRes = await askBitLlm('Pergunta sem lastro');
+    assert.equal(rejectedRes.dpgStatus, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.status, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.tauStatus, 'NÃO ENCONTRADO');
+    assert.equal(rejectedRes.degraded, true);
+    assert.equal(rejectedRes.dpgReason, 'Nenhuma citação JCS verificável encontrada.');
+
+    // 2c. Bloqueio SSRF fail-closed quando ARKHE_BITLLM_URL aponta fora de loopback
+    process.env.ARKHE_BITLLM_URL = 'https://evil.example.com:7778';
+    await assert.rejects(
+      () => askBitLlm('Teste loopback'),
+      (err) => err?.status === 500 && /loopback local/i.test(err?.message || ''),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevBitLlmUrl === undefined) delete process.env.ARKHE_BITLLM_URL;
+    else process.env.ARKHE_BITLLM_URL = prevBitLlmUrl;
   }
 });
 

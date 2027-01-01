@@ -13,6 +13,12 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = Path("docs/COGNITION-SDK.md")
 AGI_PREFLIGHT_SCHEMA_VERSION = "arkhe.agi_preflight.v1"
@@ -469,7 +475,9 @@ def digest(path):
 
 
 def write_json(path, data):
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+    )
 
 
 def run_gate(gate, output):
@@ -525,8 +533,14 @@ def safe_file(folder, relative):
 
 
 def validate_gate(folder, gate, expected_context, expected_spec):
-    receipt = json.loads(safe_file(folder, "receipt.json").read_text(encoding="utf-8"))
-    data = json.loads(safe_file(folder, "results.json").read_text(encoding="utf-8"))
+    receipt = loads_strict_json_object(
+        safe_file(folder, "receipt.json").read_text(encoding="utf-8"),
+        context="receipt.json",
+    )
+    data = loads_strict_json_object(
+        safe_file(folder, "results.json").read_text(encoding="utf-8"),
+        context="results.json",
+    )
     if receipt["gate"] != gate or receipt["exit_code"] != 0:
         raise ValueError("gate failed or identity mismatched")
     if receipt["context"] != expected_context:
@@ -561,8 +575,12 @@ def validate_gate(folder, gate, expected_context, expected_spec):
         if digest(safe_file(folder, attempt["log"])) != attempt["log_sha256"]:
             raise ValueError("log hash mismatched")
         inputs_path = safe_file(folder, attempt["inputs"])
-        inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
-        encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+        inputs = loads_strict_json_object(
+            inputs_path.read_text(encoding="utf-8"), context=attempt["inputs"]
+        )
+        encoded = json.dumps(
+            inputs, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
         identity = hashlib.sha256(encoded).hexdigest()
         if identity != attempt["source_before_sha256"]:
             raise ValueError("source inventory hash mismatched")
@@ -601,7 +619,10 @@ def bundle(inputs, output, expected_context=None, job_results=None):
             folders = [
                 p.parent
                 for p in inputs.glob("*/receipt.json")
-                if json.loads(p.read_text(encoding="utf-8")).get("gate") == gate
+                if loads_strict_json_object(p.read_text(encoding="utf-8"), context=str(p)).get(
+                    "gate"
+                )
+                == gate
             ]
             if len(folders) != 1:
                 raise ValueError("expected exactly one receipt")
@@ -723,7 +744,7 @@ def main():
                     "gates": [gate.to_dict() for gate in gates],
                 }
                 if args.as_json:
-                    print(json.dumps(payload, indent=2, ensure_ascii=False))
+                    print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
                 else:
                     for idx, gate in enumerate(gates, start=1):
                         print(f"{idx:2d}. [{gate.category}] {gate.gate_id}: {gate.description}")
@@ -746,7 +767,7 @@ def main():
             return 1
 
         if args.as_json:
-            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(format_agi_preflight_report(report))
         return 0 if report.ok else 1
@@ -754,7 +775,9 @@ def main():
     if os.environ.get("GITHUB_ACTIONS") == "true" and len(context) != len(CONTEXT):
         raise ValueError("incomplete GitHub run identity")
     jobs = (
-        json.loads(os.environ["ARKHE_JOB_RESULTS"]) if "ARKHE_JOB_RESULTS" in os.environ else None
+        loads_strict_json_object(os.environ["ARKHE_JOB_RESULTS"], context="ARKHE_JOB_RESULTS")
+        if "ARKHE_JOB_RESULTS" in os.environ
+        else None
     )
     return bundle(args.inputs, args.output, context, jobs)
 

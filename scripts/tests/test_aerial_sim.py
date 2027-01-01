@@ -192,6 +192,199 @@ class TestEpisodeContractFailClosed(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     contract_mod.parse_strict_json_object(bad_raw, source="unit-test")
 
+    def test_failsafe_summary_rejects_non_null_telemetry_or_verified_when_not_injected(
+        self,
+    ) -> None:
+        base_kwargs: dict[str, Any] = {
+            "injected": False,
+            "link_loss_step": None,
+            "first_cutoff_step": None,
+            "cutoff_latency_steps": None,
+            "max_rpm_after_link_loss": None,
+            "altitude_at_link_loss_m": None,
+            "min_altitude_after_link_loss_m": None,
+            "altitude_drop_m": None,
+            "thrust_cutoff_verified": False,
+        }
+        valid_summary = contract_mod.FailsafeSummary(**base_kwargs)
+        self.assertFalse(valid_summary.injected)
+        self.assertFalse(valid_summary.thrust_cutoff_verified)
+
+        invalid_overrides: list[dict[str, Any]] = [
+            {"thrust_cutoff_verified": True},
+            {"link_loss_step": 0},
+            {"first_cutoff_step": 0},
+            {"cutoff_latency_steps": 0},
+            {"max_rpm_after_link_loss": 0.0},
+            {"altitude_at_link_loss_m": 1.0},
+            {"min_altitude_after_link_loss_m": 0.0},
+            {"altitude_drop_m": 0.0},
+        ]
+        for override in invalid_overrides:
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    contract_mod.FailsafeSummary(**{**base_kwargs, **override})
+
+    def test_failsafe_summary_rejects_inconsistent_fields_fail_closed(self) -> None:
+        valid_uninjected = contract_mod.FailsafeSummary(
+            injected=False,
+            link_loss_step=None,
+            first_cutoff_step=None,
+            cutoff_latency_steps=None,
+            max_rpm_after_link_loss=None,
+            altitude_at_link_loss_m=None,
+            min_altitude_after_link_loss_m=None,
+            altitude_drop_m=None,
+            thrust_cutoff_verified=False,
+        )
+        self.assertFalse(valid_uninjected.injected)
+
+        valid_injected = contract_mod.FailsafeSummary(
+            injected=True,
+            link_loss_step=10,
+            first_cutoff_step=10,
+            cutoff_latency_steps=0,
+            max_rpm_after_link_loss=0.0,
+            altitude_at_link_loss_m=1.2,
+            min_altitude_after_link_loss_m=0.5,
+            altitude_drop_m=0.7,
+            thrust_cutoff_verified=True,
+        )
+        self.assertTrue(valid_injected.thrust_cutoff_verified)
+
+        invalid_kwargs_cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "uninjected_with_verified_true",
+                {
+                    "injected": False,
+                    "link_loss_step": None,
+                    "first_cutoff_step": None,
+                    "cutoff_latency_steps": None,
+                    "max_rpm_after_link_loss": None,
+                    "altitude_at_link_loss_m": None,
+                    "min_altitude_after_link_loss_m": None,
+                    "altitude_drop_m": None,
+                    "thrust_cutoff_verified": True,
+                },
+            ),
+            (
+                "uninjected_with_max_rpm",
+                {
+                    "injected": False,
+                    "link_loss_step": None,
+                    "first_cutoff_step": None,
+                    "cutoff_latency_steps": None,
+                    "max_rpm_after_link_loss": 0.0,
+                    "altitude_at_link_loss_m": None,
+                    "min_altitude_after_link_loss_m": None,
+                    "altitude_drop_m": None,
+                    "thrust_cutoff_verified": False,
+                },
+            ),
+            (
+                "uninjected_with_cutoff_latency",
+                {
+                    "injected": False,
+                    "link_loss_step": None,
+                    "first_cutoff_step": None,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": None,
+                    "altitude_at_link_loss_m": None,
+                    "min_altitude_after_link_loss_m": None,
+                    "altitude_drop_m": None,
+                    "thrust_cutoff_verified": False,
+                },
+            ),
+            (
+                "first_cutoff_before_link_loss",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": 9,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": 0.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.5,
+                    "altitude_drop_m": 0.5,
+                    "thrust_cutoff_verified": False,
+                },
+            ),
+            (
+                "latency_mismatch",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": 12,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": 0.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.5,
+                    "altitude_drop_m": 0.5,
+                    "thrust_cutoff_verified": False,
+                },
+            ),
+            (
+                "latency_present_without_first_cutoff",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": None,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": 1200.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.8,
+                    "altitude_drop_m": 0.2,
+                    "thrust_cutoff_verified": False,
+                },
+            ),
+            (
+                "altitude_drop_inconsistent",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": 10,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": 0.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.5,
+                    "altitude_drop_m": 0.1,
+                    "thrust_cutoff_verified": True,
+                },
+            ),
+            (
+                "verified_true_with_nonzero_rpm",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": 10,
+                    "cutoff_latency_steps": 0,
+                    "max_rpm_after_link_loss": 500.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.5,
+                    "altitude_drop_m": 0.5,
+                    "thrust_cutoff_verified": True,
+                },
+            ),
+            (
+                "verified_true_with_delayed_cutoff",
+                {
+                    "injected": True,
+                    "link_loss_step": 10,
+                    "first_cutoff_step": 11,
+                    "cutoff_latency_steps": 1,
+                    "max_rpm_after_link_loss": 0.0,
+                    "altitude_at_link_loss_m": 1.0,
+                    "min_altitude_after_link_loss_m": 0.5,
+                    "altitude_drop_m": 0.5,
+                    "thrust_cutoff_verified": True,
+                },
+            ),
+        ]
+        for label, kwargs in invalid_kwargs_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    contract_mod.FailsafeSummary(**kwargs)
+
 
 class TestDeterministicEpisodeRunnerStdlib(unittest.TestCase):
     """Testes determinísticos do executor de episódio e corte de empuxo sem dependência de PyBullet."""
