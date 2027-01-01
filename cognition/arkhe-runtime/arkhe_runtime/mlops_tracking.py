@@ -455,6 +455,201 @@ def _try_import_presto_telemetry_contract() -> Any | None:
         return None
 
 
+PDM_REASON_EPISTEMIC_OVERCLAIM = "pdm_epistemic_overclaim"
+PDM_REASON_CONTRACT_UNAVAILABLE = "pdm_epistemic_contract_unavailable"
+
+
+def _try_import_pdm_epistemic_contract() -> Any | None:
+    """Importa o SSOT único `reality_compiler.pdm_epistemic_contract` (stdlib-only) quando disponível."""
+    try:
+        return importlib.import_module("reality_compiler.pdm_epistemic_contract")
+    except ModuleNotFoundError:
+        python_root = Path(__file__).resolve().parents[3] / "python"
+        if (python_root / "reality_compiler" / "pdm_epistemic_contract.py").is_file():
+            root_str = str(python_root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            try:
+                return importlib.import_module("reality_compiler.pdm_epistemic_contract")
+            except ModuleNotFoundError:
+                return None
+        return None
+
+
+@runtime_checkable
+class PdmEpistemicBoundaryVerdict(Protocol):
+    """Protocolo stdlib-only de veredito da fronteira epistêmica PdM Indústria 4.0 (Arez 2026)."""
+
+    @property
+    def passed(self) -> bool: ...
+
+    @property
+    def model_or_report_id(self) -> str: ...
+
+    @property
+    def contract_version(self) -> str | None: ...
+
+    @property
+    def reasons(self) -> tuple[str, ...]: ...
+
+
+@dataclass(frozen=True)
+class PdmEpistemicBoundaryReceipt:
+    """Recibo auditável stdlib-only retornado pelo consumidor PdM em `mlops_tracking`."""
+
+    passed: bool
+    model_or_report_id: str
+    dataset_context: str
+    task_output: str
+    claimed_scope: str
+    data_origin: str | None
+    longitudinal_field_days: int
+    observed_failure_cycles: int
+    asset_cohort_size: int
+    contract_version: str | None
+    reasons: tuple[str, ...]
+    boundary_note: str
+
+
+def evaluate_pdm_epistemic_boundary(
+    *,
+    model_or_report_id: str,
+    dataset_context: str,
+    task_output: str,
+    claimed_scope: str,
+    metrics: Mapping[str, float | None],
+    data_origin: str | None = None,
+    longitudinal_field_days: int = 0,
+    observed_failure_cycles: int = 0,
+    asset_cohort_size: int = 1,
+    xai_disclosure: Mapping[str, Any] | None = None,
+) -> PdmEpistemicBoundaryReceipt:
+    """Consumidor real stdlib-only que delega exclusivamente ao SSOT `reality_compiler.pdm_epistemic_contract`.
+
+    Falha fechado (`passed=False`) quando o contrato SSOT não está disponível ou quando
+    há overclaim epistêmico; rejeita com `MlopsTrackingError` em violações de schema.
+    """
+    report_id = _require_non_empty_str(model_or_report_id, "model_or_report_id")
+    norm_dataset = _require_non_empty_str(dataset_context, "dataset_context")
+    norm_task = _require_non_empty_str(task_output, "task_output")
+    norm_scope = _require_non_empty_str(claimed_scope, "claimed_scope")
+    if not isinstance(metrics, Mapping):
+        raise MlopsTrackingError(
+            f"Campo 'metrics' deve ser Mapping; recebido {type(metrics).__name__}.",
+            reason="invalid_pdm_metrics",
+        )
+
+    contract_mod = _try_import_pdm_epistemic_contract()
+    if contract_mod is None:
+        return PdmEpistemicBoundaryReceipt(
+            passed=False,
+            model_or_report_id=report_id,
+            dataset_context=norm_dataset,
+            task_output=norm_task,
+            claimed_scope=norm_scope,
+            data_origin=data_origin,
+            longitudinal_field_days=longitudinal_field_days,
+            observed_failure_cycles=observed_failure_cycles,
+            asset_cohort_size=asset_cohort_size,
+            contract_version=None,
+            reasons=(PDM_REASON_CONTRACT_UNAVAILABLE,),
+            boundary_note=(
+                "FAIL_CLOSED: contrato SSOT reality_compiler.pdm_epistemic_contract indisponível."
+            ),
+        )
+
+    try:
+        enum_context = contract_mod.PdmDatasetContext(norm_dataset)
+        enum_task = contract_mod.PdmTaskOutput(norm_task)
+        enum_scope = contract_mod.PdmClaimScope(norm_scope)
+        enum_origin = None
+        if data_origin is not None:
+            ir_mod = importlib.import_module("reality_compiler.ir_contracts")
+            enum_origin = ir_mod.DataOrigin(data_origin)
+        metric_report = contract_mod.PdmMetricReport(
+            accuracy=metrics.get("accuracy"),
+            recall=metrics.get("recall"),
+            precision=metrics.get("precision"),
+            f1=metrics.get("f1"),
+            rmse=metrics.get("rmse"),
+            mttr_hours=metrics.get("mttr_hours"),
+            mtbf=metrics.get("mtbf"),
+            oee=metrics.get("oee"),
+            operational_efficiency_delta=metrics.get("operational_efficiency_delta"),
+            false_alarm_rate=metrics.get("false_alarm_rate"),
+        )
+        xai_obj = None
+        if xai_disclosure is not None:
+            if not isinstance(xai_disclosure, Mapping):
+                raise MlopsTrackingError(
+                    "Campo 'xai_disclosure' deve ser Mapping ou None.",
+                    reason="invalid_pdm_xai_disclosure",
+                )
+            raw_attrs = xai_disclosure.get("feature_attribution_summary", ())
+            attrs = tuple(raw_attrs) if isinstance(raw_attrs, (list, tuple)) else raw_attrs
+            xai_obj = contract_mod.PdmXaiDisclosure(
+                method=xai_disclosure.get("method", ""),
+                auditable_artifact_uri=xai_disclosure.get("auditable_artifact_uri", ""),
+                human_operator_reviewed=xai_disclosure.get("human_operator_reviewed", False),
+                feature_attribution_summary=attrs,
+                causal_field_verified=xai_disclosure.get("causal_field_verified", False),
+            )
+    except (ValueError, TypeError, contract_mod.PdmSchemaValidationError) as exc:
+        raise MlopsTrackingError(
+            f"Schema inválido para avaliação PdM {report_id!r}: {exc}",
+            reason="invalid_pdm_schema",
+        ) from exc
+
+    try:
+        assessment = contract_mod.enforce_pdm_epistemic_boundary(
+            model_or_report_id=report_id,
+            dataset_context=enum_context,
+            task_output=enum_task,
+            claimed_scope=enum_scope,
+            metrics=metric_report,
+            data_origin=enum_origin,
+            longitudinal_field_days=longitudinal_field_days,
+            observed_failure_cycles=observed_failure_cycles,
+            asset_cohort_size=asset_cohort_size,
+            xai_disclosure=xai_obj,
+        )
+    except contract_mod.PdmEpistemicOverclaimError as exc:
+        return PdmEpistemicBoundaryReceipt(
+            passed=False,
+            model_or_report_id=report_id,
+            dataset_context=enum_context.value,
+            task_output=enum_task.value,
+            claimed_scope=enum_scope.value,
+            data_origin=None if enum_origin is None else enum_origin.value,
+            longitudinal_field_days=longitudinal_field_days,
+            observed_failure_cycles=observed_failure_cycles,
+            asset_cohort_size=asset_cohort_size,
+            contract_version=contract_mod.PDM_CONTRACT_VERSION,
+            reasons=(PDM_REASON_EPISTEMIC_OVERCLAIM,),
+            boundary_note=str(exc),
+        )
+    except contract_mod.PdmSchemaValidationError as exc:
+        raise MlopsTrackingError(
+            f"Violação de schema PdM em {report_id!r}: {exc}",
+            reason="invalid_pdm_schema",
+        ) from exc
+
+    return PdmEpistemicBoundaryReceipt(
+        passed=assessment.allowed,
+        model_or_report_id=assessment.model_or_report_id,
+        dataset_context=assessment.dataset_context.value,
+        task_output=assessment.task_output.value,
+        claimed_scope=assessment.claimed_scope.value,
+        data_origin=assessment.data_origin.value,
+        longitudinal_field_days=assessment.longitudinal_field_days,
+        observed_failure_cycles=assessment.observed_failure_cycles,
+        asset_cohort_size=assessment.asset_cohort_size,
+        contract_version=assessment.contract_version,
+        reasons=(),
+        boundary_note=assessment.boundary_note,
+    )
+
+
 @runtime_checkable
 class PrestoClaimAndStatVerdict(Protocol):
     """Protocolo stdlib-only de veredito da fronteira epistêmica (`ClaimScope`) e recibo estatístico PRESTO."""
@@ -2525,6 +2720,8 @@ __all__ = [
     "MLOPS_LEDGER_FILENAME",
     "MLOPS_TRACKING_INVARIANT",
     "MLOPS_TRACKING_SCHEMA_VERSION",
+    "PDM_REASON_CONTRACT_UNAVAILABLE",
+    "PDM_REASON_EPISTEMIC_OVERCLAIM",
     "PRESTO_ALLOWED_CLAIM_SCOPES",
     "PRESTO_ALLOWED_DATA_ORIGINS",
     "PRESTO_ALLOWED_DATASET_KINDS",
@@ -2552,11 +2749,14 @@ __all__ = [
     "MlflowTrackingError",
     "MlopsConfigError",
     "MlopsTrackingError",
+    "PdmEpistemicBoundaryReceipt",
+    "PdmEpistemicBoundaryVerdict",
     "PrestoClaimAndStatReceipt",
     "PrestoClaimAndStatVerdict",
     "build_tracking_client_for_repo",
     "compute_dvc_manifest_sha256",
     "evaluate_drift_envelope",
+    "evaluate_pdm_epistemic_boundary",
     "evaluate_presto_claim_boundary",
     "load_dvc_remote_config",
 ]
