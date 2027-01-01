@@ -327,10 +327,25 @@
     },
     {
       "protocol_id": "DB-T19",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I04",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-09",
+      "description": "Snapshot somente-leitura via AttestationLedger::open_read_only_snapshot (OpenFlags::SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON) bloqueia fail-closed todas as mutações preservando leituras e estado intactos.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_read_only_snapshot_rejects_all_mutations_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T20",
@@ -378,10 +393,25 @@
     },
     {
       "protocol_id": "DB-T22",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I03",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-13",
+      "description": "Barreira fail-closed validate_wal_truncation (ERR_UNSAFE_RECLAIM_SEQ) acoplada ao comando CompactWalBounded do actor WAL do FileDurableDispatchOutbox bloqueia truncamento acima de min(checkpoint_seq, replication_ack_seq) preservando segmentos intactos.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T23",

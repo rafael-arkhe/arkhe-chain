@@ -227,11 +227,20 @@ impl SafeReclaimWatermark {
     /// `commit_seq` desta marca d'água e `min(checkpoint_seq, replication_ack_seq)` (`DB-T22`).
     pub fn validate_wal_truncation(
         &self,
-        _requested_truncate_seq: u64,
-        _checkpoint_seq: u64,
-        _replication_ack_seq: u64,
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
     ) -> Result<u64, WatermarkError> {
-        unimplemented!("DB-T22: SafeReclaimWatermark::validate_wal_truncation pendente")
+        let barrier = checkpoint_seq.min(replication_ack_seq).min(self.commit_seq);
+        if requested_truncate_seq > barrier {
+            return Err(WatermarkError::UnsafeReclaimSeq {
+                requested_truncate_seq,
+                safe_reclaim_seq: barrier,
+                checkpoint_seq,
+                replication_ack_seq,
+            });
+        }
+        Ok(barrier)
     }
 }
 
@@ -243,11 +252,20 @@ impl SafeReclaimWatermark {
 /// ou `Err(WatermarkError::UnsafeReclaimSeq { .. })` (contendo [`ERR_UNSAFE_RECLAIM_SEQ`])
 /// caso contrário.
 pub fn validate_wal_truncation(
-    _requested_truncate_seq: u64,
-    _checkpoint_seq: u64,
-    _replication_ack_seq: u64,
+    requested_truncate_seq: u64,
+    checkpoint_seq: u64,
+    replication_ack_seq: u64,
 ) -> Result<u64, WatermarkError> {
-    unimplemented!("DB-T22: validate_wal_truncation pendente")
+    let safe_reclaim_seq = checkpoint_seq.min(replication_ack_seq);
+    if requested_truncate_seq > safe_reclaim_seq {
+        return Err(WatermarkError::UnsafeReclaimSeq {
+            requested_truncate_seq,
+            safe_reclaim_seq,
+            checkpoint_seq,
+            replication_ack_seq,
+        });
+    }
+    Ok(safe_reclaim_seq)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]

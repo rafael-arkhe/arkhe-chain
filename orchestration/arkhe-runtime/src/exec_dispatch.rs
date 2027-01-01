@@ -1320,13 +1320,18 @@ impl OutboxWalActor {
 
     fn handle_compact_wal_bounded(
         &mut self,
-        _requested_truncate_seq: u64,
-        _checkpoint_seq: u64,
-        _replication_ack_seq: u64,
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
     ) -> Result<u64, DispatchOutboxError> {
-        Err(DispatchOutboxError::Storage(
-            "DB-T22: handle_compact_wal_bounded pendente".into(),
-        ))
+        let safe_reclaim_seq = arkhe_wormgraph::retention::validate_wal_truncation(
+            requested_truncate_seq,
+            checkpoint_seq,
+            replication_ack_seq,
+        )
+        .map_err(|err| DispatchOutboxError::UnsafeWalTruncation(err.to_string()))?;
+        self.compact_atomic()?;
+        Ok(safe_reclaim_seq)
     }
 
     fn rollback_entry(
