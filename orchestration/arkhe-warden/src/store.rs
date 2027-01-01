@@ -1366,6 +1366,8 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         updated_by,
         updated_at_unix,
         revoked_grants_count,
+        quarantined_principals_count: 0,
+        freeze_gate_active: false,
         last_reset_authority_role,
     })
 }

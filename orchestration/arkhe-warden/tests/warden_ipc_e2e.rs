@@ -1127,6 +1127,7 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
         revocation: None,
         state: None,
         outcome_report: None,
+        subversion_transition: None,
         error: Some("x".repeat(512)),
     };
 
