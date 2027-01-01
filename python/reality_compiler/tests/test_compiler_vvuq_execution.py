@@ -734,3 +734,97 @@ def test_rc_t016_reproducibility_metadata_enforcement_and_receipt() -> None:
     assert res.reproducibility_metadata == meta
     assert len(res.reproducibility_metadata.input_digest_sha256) == 64
     assert res.execution_id.startswith("sim-")
+
+
+def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
+    """Rejeita fail-closed '\\n' em identificadores de ModelSpec (5 alvos) e whitespace em digests SHA-256."""
+    compiler = VerifiedCompiler()
+    all_targets = (
+        CompilationTarget.MODELICA,
+        CompilationTarget.FMI_3_0_2,
+        CompilationTarget.SED_ML,
+        CompilationTarget.OPENQASM_3,
+        CompilationTarget.QIR,
+    )
+
+    injected_specs = (
+        ModelSpec(
+            model_id="mdl-nl-name",
+            name="InjectedModel\n",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-nl-input",
+            name="SafeModel",
+            input_var="x\n",
+            output_var="y",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-nl-output",
+            name="SafeModel",
+            input_var="x",
+            output_var="y\n",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-nl-param",
+            name="SafeModel",
+            expression="2.0 * x",
+            parameters=(("k\n", 1.0),),
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+    )
+
+    for bad_spec in injected_specs:
+        for target in all_targets:
+            with pytest.raises(CompilationVerificationError):
+                compiler.compile(bad_spec, target)
+
+    # ReproducibilityMetadata rejeita whitespace/newline em input_digest_sha256 sem .strip() silencioso
+    for bad_digest in ("a" * 64 + "\n", "\n" + "a" * 64, " " + "a" * 64, "a" * 64 + " "):
+        with pytest.raises(MissingReproducibilityMetadataError):
+            ReproducibilityMetadata(
+                seed=42,
+                model_version="1.0.0",
+                parameters=(("g", 9.81),),
+                input_digest_sha256=bad_digest,
+            )
+
+    # ActionGateAuthorization rejeita whitespace/newline em signature_sha256 sem .strip() silencioso
+    engine = ExecutionEngine()
+    valid_spec = ModelSpec(
+        model_id="mdl-auth-nl",
+        name="SafeModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+    )
+    future_exp = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    for bad_sig in ("a" * 64 + "\n", "\n" + "a" * 64, " " + "a" * 64, "a" * 64 + " "):
+        auth = ActionGateAuthorization(
+            token_id="tok-nl-1",
+            scope="actuator:lab",
+            expires_at_utc=future_exp,
+            signature_sha256=bad_sig,
+            approved_by="operator-1",
+        )
+        with pytest.raises(UnauthorizedPhysicalExecutionError):
+            engine.execute(
+                valid_spec,
+                [1.0],
+                ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+                authorization=auth,
+                required_scope="actuator:lab",
+            )
