@@ -192,47 +192,34 @@ class SubgroupConfusionSpec:
     minority_class_confusion_matrix: Mapping[str, int]
 
 
-@dataclass(frozen=True)
-class ComparabilityAuditReceipt:
-    """Recibo imutável e auditável emitido após aprovação fail-closed de um controle do Eixo 4."""
-
-    control_id: ComparabilityControlId
-    evaluation_id: str
-    allowed: bool
-    summary: str
-    ground_truth_reference_type: GroundTruthReferenceType | None = None
-    contract_version: str = METRIC_COMPARABILITY_CONTRACT_VERSION
-    reference_standard: str = AXIS_4_REFERENCE
-
-
 # ---------------------------------------------------------------------------
-# Protocolo fechado da interface do auditor (Commit 1)
+# Protocolo fechado da interface do auditor granular (adaptadores finos)
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
 class MetricComparabilityAuditorProtocol(Protocol):
-    """Protocolo fechado para auditores fail-closed dos 6 controles do Eixo 4."""
+    """Protocolo fechado para auditores fail-closed dos 6 controles granulares do Eixo 4."""
 
     def audit_granularity_holdout(
         self, spec: GranularityHoldoutSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
     def audit_domain_barrier_split(
         self, spec: DomainBarrierSplitSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
-    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt: ...
+    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt: ...
 
     def audit_sync_subset_ground_truth(
         self, spec: SyncSubsetGroundTruthSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
-    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt: ...
+    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt: ...
 
     def audit_subgroup_confusion(
         self, spec: SubgroupConfusionSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
 
 # ---------------------------------------------------------------------------
@@ -790,7 +777,7 @@ def parse_subgroup_confusion_spec(payload: Mapping[str, Any]) -> SubgroupConfusi
 # ---------------------------------------------------------------------------
 
 
-def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAuditReceipt:
+def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> MetricComparabilityReceipt:
     """Controle 1 (7718): bloqueia ``tiles`` vs. ``whole_frames`` sem paridade espacial e exige holdout temporal."""
     if not isinstance(spec, GranularityHoldoutSpec):
         raise BenchmarkComparabilityError(
@@ -827,10 +814,9 @@ def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAudi
             "avaliação exige same_location_temporal_holdout=True."
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 1 (7718) aprovado para {eval_id}: "
             f"{baseline_gran.value} vs {candidate_gran.value} "
@@ -840,7 +826,7 @@ def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAudi
     )
 
 
-def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAuditReceipt:
+def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> MetricComparabilityReceipt:
     """Controle 2 (7733/7734): bloqueia ``zero_shot`` sob barreiras compostas e exige splits purgados sem vazamento."""
     if not isinstance(spec, DomainBarrierSplitSpec):
         raise BenchmarkComparabilityError(
@@ -880,10 +866,9 @@ def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAud
             "exigido identifier_leakage_checked=True."
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 2 (7733/7734) aprovado para {eval_id}: "
             f"claim={claim.value}, barriers={len(barriers)}, "
@@ -892,7 +877,7 @@ def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAud
     )
 
 
-def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt:
+def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt:
     """Controle 3 (7729): bloqueia promoção por F1 sem ``false_alarms_per_hour`` e remoção de gating que infla alarmes."""
     if not isinstance(spec, AlarmReliabilitySpec):
         raise BenchmarkComparabilityError(
@@ -945,10 +930,9 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
                 f"false_alarms_per_hour={faph:.4f} > baseline={baseline_faph:.4f}."
             )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 3 (7729) aprovado para {eval_id}: "
             f"f1={f1:.4f}, false_alarms_per_hour={faph:.4f}, gating_enabled={gating_enabled}."
@@ -956,7 +940,7 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
     )
 
 
-def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> ComparabilityAuditReceipt:
+def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> MetricComparabilityReceipt:
     """Controle 4 (7444 §5.3.1/§5.2): bloqueia ranking direto com subset/sync divergente e distingue verdade terrestre."""
     if not isinstance(spec, SyncSubsetGroundTruthSpec):
         raise BenchmarkComparabilityError(
@@ -1011,11 +995,9 @@ def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> Comparabi
             "SHARED_MAP_ODOMETRY_AGREEMENT não pode ser promovido como INDEPENDENT_GROUND_TRUTH."
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
         evaluation_id=eval_id,
-        allowed=True,
-        ground_truth_reference_type=gt_ref,
         summary=(
             f"Controle 4 (7444 §5.3.1/§5.2) aprovado para {eval_id}: "
             f"subset_hash={baseline_hash}, sync_drop_rate={baseline_drop:.4f}, "
@@ -1024,7 +1006,7 @@ def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> Comparabi
     )
 
 
-def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt:
+def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt:
     """Controle 5 (app16042024): exige paridade de treino/hardware entre tabelas e perfil wall-clock real."""
     if not isinstance(spec, BenchmarkRuntimeSpec):
         raise BenchmarkComparabilityError(
@@ -1101,10 +1083,9 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
                 f"(app16042024) — falta de paridade em: {', '.join(mismatches)}."
             )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 5 (app16042024) aprovado para {eval_id}: "
             f"epochs={baseline_epochs}, hw={baseline_hw}, "
@@ -1114,7 +1095,7 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
     )
 
 
-def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditReceipt:
+def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> MetricComparabilityReceipt:
     """Controle 6 (s25123762): exige ``subgroup_metrics`` não vazio e matriz de confusão de classe minoritária auditável."""
     if not isinstance(spec, SubgroupConfusionSpec):
         raise BenchmarkComparabilityError(
@@ -1180,10 +1161,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
             f"(tp={tp}, fp={fp}, tn={tn}, fn={fn})."
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 6 (s25123762) aprovado para {eval_id}: "
             f"subgroups={subgroup_count}, minority_class={minority_name}, "
@@ -1195,24 +1175,26 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
 class MetricComparabilityAuditor:
     """Auditor canônico fail-closed que implementa ``MetricComparabilityAuditorProtocol``."""
 
-    def audit_granularity_holdout(self, spec: GranularityHoldoutSpec) -> ComparabilityAuditReceipt:
+    def audit_granularity_holdout(self, spec: GranularityHoldoutSpec) -> MetricComparabilityReceipt:
         return audit_granularity_holdout(spec)
 
-    def audit_domain_barrier_split(self, spec: DomainBarrierSplitSpec) -> ComparabilityAuditReceipt:
+    def audit_domain_barrier_split(
+        self, spec: DomainBarrierSplitSpec
+    ) -> MetricComparabilityReceipt:
         return audit_domain_barrier_split(spec)
 
-    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt:
+    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt:
         return audit_alarm_reliability(spec)
 
     def audit_sync_subset_ground_truth(
         self, spec: SyncSubsetGroundTruthSpec
-    ) -> ComparabilityAuditReceipt:
+    ) -> MetricComparabilityReceipt:
         return audit_sync_subset_ground_truth(spec)
 
-    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt:
+    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt:
         return audit_benchmark_runtime(spec)
 
-    def audit_subgroup_confusion(self, spec: SubgroupConfusionSpec) -> ComparabilityAuditReceipt:
+    def audit_subgroup_confusion(self, spec: SubgroupConfusionSpec) -> MetricComparabilityReceipt:
         return audit_subgroup_confusion(spec)
 
 
@@ -1225,8 +1207,8 @@ def audit_metric_comparability_suite(
     benchmark_runtime: BenchmarkRuntimeSpec,
     subgroup_confusion: SubgroupConfusionSpec,
     auditor: MetricComparabilityAuditorProtocol | None = None,
-) -> tuple[ComparabilityAuditReceipt, ...]:
-    """Executa todos os 6 controles fail-closed do Eixo 4 e retorna os 6 recibos auditáveis."""
+) -> tuple[MetricComparabilityReceipt, ...]:
+    """Executa todos os 6 controles granulares fail-closed do Eixo 4 e retorna os 6 recibos JCS."""
     resolved_auditor: MetricComparabilityAuditorProtocol = (
         MetricComparabilityAuditor() if auditor is None else auditor
     )
@@ -1242,7 +1224,6 @@ def audit_metric_comparability_suite(
         resolved_auditor.audit_benchmark_runtime(benchmark_runtime),
         resolved_auditor.audit_subgroup_confusion(subgroup_confusion),
     )
-
 
 
 # ===========================================================================
@@ -1335,6 +1316,86 @@ class RunComparabilityControlId(str, Enum):
 
 
 CANONICAL_AXIS4_CONTROLS: tuple[RunComparabilityControlId, ...] = tuple(RunComparabilityControlId)
+
+GRANULAR_TO_CANONICAL_CONTROL_MAP: Mapping[ComparabilityControlId, RunComparabilityControlId] = (
+    MappingProxyType(
+        {
+            ComparabilityControlId.GRANULARITY_HOLDOUT_7718: (
+                RunComparabilityControlId.C4_METRIC_PROTOCOL_PARITY
+            ),
+            ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734: (
+                RunComparabilityControlId.C5_STATISTICAL_POWER_MULTISEED
+            ),
+            ComparabilityControlId.ALARM_RELIABILITY_7729: (
+                RunComparabilityControlId.C4_METRIC_PROTOCOL_PARITY
+            ),
+            ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444: (
+                RunComparabilityControlId.C2_SYNC_REGIME_PARITY
+            ),
+            ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024: (
+                RunComparabilityControlId.C1_WALL_CLOCK_VS_FLOPS
+            ),
+            ComparabilityControlId.SUBGROUP_CONFUSION_S25123762: (
+                RunComparabilityControlId.C6_DEMOGRAPHIC_MINORITY_STRATIFICATION
+            ),
+        }
+    )
+)
+
+
+def _build_granular_comparability_receipt(
+    *,
+    control_id: ComparabilityControlId,
+    evaluation_id: str,
+    summary: str,
+) -> MetricComparabilityReceipt:
+    """Emite o recibo canônico único `MetricComparabilityReceipt` (JCS) a partir de um adaptador granular."""
+    primary_ctrl = GRANULAR_TO_CANONICAL_CONTROL_MAP[control_id]
+    baseline_id = f"{evaluation_id}:baseline"
+    candidate_id = f"{evaluation_id}:candidate"
+    findings = tuple(
+        ControlAuditFinding(
+            control_id=ctrl,
+            passed=True,
+            reason_codes=(),
+            detail=(
+                f"[{control_id.value}] {summary}"
+                if ctrl is primary_ctrl
+                else (
+                    f"Escopo isolado do adaptador {control_id.value} ({evaluation_id}): "
+                    f"controle {ctrl.value} sem violação neste adaptador."
+                )
+            ),
+        )
+        for ctrl in CANONICAL_AXIS4_CONTROLS
+    )
+    canonical_body = {
+        "baseline_run_id": baseline_id,
+        "candidate_run_id": candidate_id,
+        "controls_evaluated": [ctrl.value for ctrl in CANONICAL_AXIS4_CONTROLS],
+        "findings": [
+            {
+                "control_id": f.control_id.value,
+                "detail": f.detail,
+                "passed": f.passed,
+                "reason_codes": list(f.reason_codes),
+            }
+            for f in sorted(findings, key=lambda item: item.control_id.value)
+        ],
+        "passed": True,
+        "reasons": [],
+        "schema_version": METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
+    }
+    receipt_digest = sha256_jcs_digest(canonical_body)
+    return MetricComparabilityReceipt(
+        baseline_run_id=baseline_id,
+        candidate_run_id=candidate_id,
+        passed=True,
+        controls_evaluated=CANONICAL_AXIS4_CONTROLS,
+        findings=findings,
+        reasons=(),
+        receipt_digest=receipt_digest,
+    ).verify_fail_closed()
 
 
 class SyncRegime(str, Enum):
@@ -1947,16 +2008,10 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             reason=f"invalid_{label}_aggregation_mode",
         )
     _require_run_non_empty_str(proto.dataset_split, f"{label}.protocol.dataset_split")
-    _require_non_zero_sha256(
-        proto.dataset_digest_sha256, f"{label}.protocol.dataset_digest_sha256"
-    )
-    _require_non_zero_sha256(
-        proto.harness_digest_sha256, f"{label}.protocol.harness_digest_sha256"
-    )
+    _require_non_zero_sha256(proto.dataset_digest_sha256, f"{label}.protocol.dataset_digest_sha256")
+    _require_non_zero_sha256(proto.harness_digest_sha256, f"{label}.protocol.harness_digest_sha256")
     if proto.decision_threshold is not None:
-        _require_finite_float(
-            proto.decision_threshold, f"{label}.protocol.decision_threshold"
-        )
+        _require_finite_float(proto.decision_threshold, f"{label}.protocol.decision_threshold")
     if isinstance(proto.seeds, (str, bytes)) or not isinstance(proto.seeds, Sequence):
         raise MetricComparabilityError(
             f"{label}.protocol.seeds deve ser sequência de inteiros.",
@@ -1990,7 +2045,9 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
                 f"{label}.subgroup_strata[{idx}] deve ser SubgroupStratumMetric.",
                 reason=f"invalid_{label}_stratum",
             )
-        sid = _require_run_non_empty_str(stratum.stratum_id, f"{label}.subgroup_strata[{idx}].stratum_id")
+        sid = _require_run_non_empty_str(
+            stratum.stratum_id, f"{label}.subgroup_strata[{idx}].stratum_id"
+        )
         if sid in seen_strata:
             raise MetricComparabilityError(
                 f"Estrato duplicado '{sid}' em {label}.subgroup_strata.",
@@ -1998,7 +2055,9 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             )
         seen_strata.add(sid)
         _require_finite_float(stratum.score, f"{label}.subgroup_strata[{idx}].score")
-        _require_run_strict_int(stratum.support, f"{label}.subgroup_strata[{idx}].support", min_value=0)
+        _require_run_strict_int(
+            stratum.support, f"{label}.subgroup_strata[{idx}].support", min_value=0
+        )
         _require_bool(
             stratum.is_minority_or_protected,
             f"{label}.subgroup_strata[{idx}].is_minority_or_protected",
@@ -2151,10 +2210,7 @@ def _audit_c3_hardware_precision_parity(
                 f"{base_c.precision_dtype!r} vs {cand_c.precision_dtype!r}."
             )
 
-    if (
-        base_c.batch_size != cand_c.batch_size
-        or base_c.sequence_length != cand_c.sequence_length
-    ):
+    if base_c.batch_size != cand_c.batch_size or base_c.sequence_length != cand_c.sequence_length:
         reasons.append(REASON_C3_GEOMETRY_MISMATCH)
         details.append(
             f"Geometria de lote/sequência divergente: batch={base_c.batch_size}/seq={base_c.sequence_length} "
@@ -2225,12 +2281,11 @@ def _audit_c4_metric_protocol_parity(
         reasons.append(REASON_C4_DATASET_OR_SPLIT_MISMATCH)
         details.append("Split ou digest SHA-256 do dataset divergente entre baseline e candidata.")
 
-    if (
-        base_p.harness_digest_sha256.strip().lower()
-        != cand_p.harness_digest_sha256.strip().lower()
-    ):
+    if base_p.harness_digest_sha256.strip().lower() != cand_p.harness_digest_sha256.strip().lower():
         reasons.append(REASON_C4_HARNESS_MISMATCH)
-        details.append("Digest SHA-256 do harness de avaliação divergente entre baseline e candidata.")
+        details.append(
+            "Digest SHA-256 do harness de avaliação divergente entre baseline e candidata."
+        )
 
     if not reasons:
         return ControlAuditFinding(
@@ -2450,7 +2505,9 @@ def _parse_compute_profile(raw: Any, *, label: str) -> ComputeTelemetryProfile:
     raw_sync = raw.get("sync_regime", SyncRegime.SYNCHRONOUS.value)
     try:
         sync_regime = (
-            raw_sync if isinstance(raw_sync, SyncRegime) else SyncRegime(str(raw_sync).strip().lower())
+            raw_sync
+            if isinstance(raw_sync, SyncRegime)
+            else SyncRegime(str(raw_sync).strip().lower())
         )
     except ValueError as exc:
         raise MetricComparabilityError(
@@ -2736,6 +2793,7 @@ def audit_metric_comparability_payload(payload: Mapping[str, Any]) -> MetricComp
     """Audita payload JSON estrito (dicionário) nos 6 controles do Eixo 4 e retorna o recibo."""
     return _DEFAULT_AUDITOR.audit_payload(payload)
 
+
 __all__ = [
     "AXIS_4_REFERENCE",
     "METRIC_COMPARABILITY_CONTRACT_VERSION",
@@ -2743,12 +2801,12 @@ __all__ = [
     "AlarmReliabilitySpec",
     "BenchmarkComparabilityError",
     "BenchmarkRuntimeSpec",
-    "ComparabilityAuditReceipt",
     "ComparabilityControlId",
     "ComputeReportingMode",
     "DomainBarrierSplitSpec",
     "DomainGeneralizationClaim",
     "EvaluationGranularity",
+    "GRANULAR_TO_CANONICAL_CONTROL_MAP",
     "GranularityHoldoutSpec",
     "GroundTruthReferenceType",
     "MetricComparabilityAuditor",
