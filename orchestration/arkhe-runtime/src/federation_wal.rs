@@ -2114,4 +2114,57 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal_path);
     }
+
+    #[test]
+    fn wal_replay_rejects_duplicate_json_keys_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-fed-wal-strict-json-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. WAL Seam S7 com chave duplicada na linha NDJSON deve falhar como CorruptedWal.
+        let seam_wal = dir.join("seam_s7_dup.wal.ndjson");
+        std::fs::write(
+            &seam_wal,
+            "{\"kind\":\"aborted\",\"token_id\":\"tok-1\",\"token_id\":\"tok-2\",\"reason\":\"err\"}\n",
+        )
+        .unwrap();
+        let seam_err = WalSeamS7AuthorityStore::open(seam_wal)
+            .err()
+            .expect("linha WAL Seam S7 com chave duplicada deve falhar fechado");
+        assert!(
+            matches!(seam_err, SeamS7AuthorityStoreError::CorruptedWal(_)),
+            "esperado CorruptedWal para WAL Seam S7 com chave duplicada, obtido: {seam_err:?}"
+        );
+
+        // 2. WAL de quarentena com chave duplicada em registro válido deve falhar como CorruptedWal.
+        let quarantine_wal = dir.join("quarantine_dup.wal.ndjson");
+        let now = 1_760_000_000i64;
+        {
+            let store = WalQuarantineLedgerStore::open(quarantine_wal.clone())
+                .expect("abertura inicial do WAL de quarentena deve suceder");
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-dup-1", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-dup".into()),
+                    now,
+                )
+                .expect("preparo inicial deve suceder");
+        }
+        let valid_line = std::fs::read_to_string(&quarantine_wal).unwrap();
+        let dup_line = valid_line.replacen("\"fence\":1", "\"fence\":1,\"fence\":1", 1);
+        assert_ne!(valid_line, dup_line, "linha WAL deve conter campo fence:1");
+        std::fs::write(&quarantine_wal, dup_line).unwrap();
+        let q_err = WalQuarantineLedgerStore::open(quarantine_wal)
+            .err()
+            .expect("linha WAL de quarentena com chave duplicada deve falhar fechado");
+        assert!(
+            matches!(q_err, QuarantineLedgerError::CorruptedWal(_)),
+            "esperado CorruptedWal para WAL de quarentena com chave duplicada, obtido: {q_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
