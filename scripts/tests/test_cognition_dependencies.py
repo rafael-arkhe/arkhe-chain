@@ -450,3 +450,224 @@ class CognitionDependenciesTests(unittest.TestCase):
             agents_text,
             "AGENTS.md must document python3 scripts/check_boundaries.py",
         )
+
+    def test_arkhe_strict_json_and_verify_core_closure_within_allowlist(self):
+        approved = json.loads(
+            (self.root / "config/cognition-dependencies.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            approved.get("arkhe-strict-json"),
+            {
+                "manifest": "kernel/arkhe-strict-json/Cargo.toml",
+                "source": None,
+                "version": "0.1.0",
+            },
+            "arkhe-strict-json must be registered in config/cognition-dependencies.json",
+        )
+
+        # 1. arkhe-strict-json must not introduce signing, crypto, or barrier crates.
+        forbidden_for_strict_json = {
+            "arkhe-barrier",
+            "arkhe-safety-mcu",
+            "arkhe-wormgraph",
+            "x25519-dalek",
+            "ed25519-dalek",
+            "ed25519",
+            "ecdsa",
+            "k256",
+            "p256",
+            "ring",
+            "aws-lc-rs",
+            "fips204",
+        }
+        raw_strict_tree = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                "arkhe-strict-json",
+                "-e",
+                "normal,build,dev",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            cwd=self.root,
+            text=True,
+        )
+        strict_closure = parse_cargo_tree_packages(raw_strict_tree)
+        strict_names = {name for name, _version in strict_closure}
+        self.assertEqual(
+            forbidden_for_strict_json & strict_names,
+            set(),
+            "arkhe-strict-json must never pull signing, crypto, or barrier crates",
+        )
+
+        strict_src = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((self.root / "kernel/arkhe-strict-json/src").rglob("*.rs"))
+        )
+        for token in ["SigningKey", "Keypair::sign", "ed25519_dalek::Signer"]:
+            self.assertNotIn(
+                token,
+                strict_src,
+                f"arkhe-strict-json source must not contain signing capability token {token}",
+            )
+
+        # 2. The normal+build transitive closure of arkhe-verify-core must include
+        #    arkhe-strict-json, exclude forbidden barrier/crypto crates, and stay
+        #    entirely within config/cognition-dependencies.json.
+        raw_verify_tree = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                "arkhe-verify-core",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            cwd=self.root,
+            text=True,
+        )
+        verify_closure = parse_cargo_tree_packages(raw_verify_tree)
+        verify_names = {name for name, _version in verify_closure}
+        self.assertIn(
+            "arkhe-strict-json",
+            verify_names,
+            "arkhe-verify-core transitive closure must include arkhe-strict-json",
+        )
+        forbidden_for_verify = {
+            "arkhe-barrier",
+            "arkhe-safety-mcu",
+            "arkhe-wormgraph",
+            "x25519-dalek",
+        }
+        self.assertEqual(
+            forbidden_for_verify & verify_names,
+            set(),
+            "arkhe-verify-core transitive closure must not introduce forbidden barrier/crypto crates",
+        )
+
+        unapproved: list[str] = []
+        for pkg_name, pkg_version in sorted(verify_closure):
+            entry = approved.get(pkg_name)
+            entries = entry if isinstance(entry, list) else ([entry] if entry is not None else [])
+            if not any(item.get("version") == pkg_version for item in entries):
+                unapproved.append(f"{pkg_name}@{pkg_version}")
+        self.assertEqual(
+            unapproved,
+            [],
+            "arkhe-verify-core transitive closure must remain inside config/cognition-dependencies.json",
+        )
+
+    def _assert_pull_request_triggers_on_path_prefix(
+        self, workflow_name: str, workflow_text: str, path_prefix: str
+    ):
+        on_block = self._extract_top_level_block(workflow_text, "on")
+        self.assertTrue(on_block, f"{workflow_name} must define an `on:` trigger block")
+        self.assertRegex(
+            on_block,
+            r"(?m)^  pull_request:",
+            f"{workflow_name} must trigger on pull_request events",
+        )
+        pr_block = self._extract_indented_block(on_block, "pull_request", indent=2)
+        paths_block = self._extract_indented_block(pr_block, "paths", indent=4)
+        if paths_block:
+            top_prefix = path_prefix.split("/", 1)[0] + "/"
+            self.assertTrue(
+                any(
+                    candidate in paths_block
+                    for candidate in (
+                        path_prefix,
+                        top_prefix,
+                        f"{path_prefix}**",
+                        f"{top_prefix}**",
+                    )
+                ),
+                f"{workflow_name} pull_request paths filter must cover {path_prefix}",
+            )
+        paths_ignore_block = self._extract_indented_block(pr_block, "paths-ignore", indent=4)
+        if paths_ignore_block:
+            top_prefix = path_prefix.split("/", 1)[0] + "/"
+            for candidate in (path_prefix, top_prefix):
+                self.assertNotIn(
+                    candidate,
+                    paths_ignore_block,
+                    f"{workflow_name} pull_request paths-ignore must not exclude {path_prefix}",
+                )
+
+    def test_ci_workflows_and_precommit_validate_boundaries_for_kernel_and_verification_crates(
+        self,
+    ):
+        required_prefixes = ("kernel/", "verification/crates/")
+
+        ci_workflow = (self.root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        monorepo_workflow = (self.root / ".github/workflows/monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        for prefix in required_prefixes:
+            self._assert_pull_request_triggers_on_path_prefix(
+                ".github/workflows/ci.yml", ci_workflow, prefix
+            )
+            self._assert_pull_request_triggers_on_path_prefix(
+                ".github/workflows/monorepo-ci.yml", monorepo_workflow, prefix
+            )
+
+        monorepo_jobs = self._extract_top_level_block(monorepo_workflow, "jobs")
+        metadata_gate = self._extract_indented_block(
+            monorepo_jobs, "workspace-metadata-gate", indent=2
+        )
+        self.assertNotRegex(
+            metadata_gate,
+            r"(?m)^    if:",
+            "monorepo-ci.yml workspace-metadata-gate must run unconditionally on pull_request",
+        )
+        self.assertIn(
+            "scripts/check_boundaries.py",
+            metadata_gate,
+            "monorepo-ci.yml workspace-metadata-gate must run scripts/check_boundaries.py",
+        )
+
+        detect_changes = self._extract_indented_block(monorepo_jobs, "detect-changes", indent=2)
+        self.assertIn(
+            "kernel/",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track kernel/ crates",
+        )
+        self.assertIn(
+            "verification/",
+            detect_changes,
+            "monorepo-ci.yml detect-changes must track verification/ crates",
+        )
+
+        precommit_text = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        hook_match = re.search(
+            r"(?ms)^(?P<indent>\s*)-\s+id:\s*check-boundaries\s*\n"
+            r"(?P<body>.*?)(?=^(?P=indent)-\s+id:|^\s*-\s+repo:|\Z)",
+            precommit_text,
+        )
+        self.assertIsNotNone(hook_match)
+        files_match = re.search(
+            r"""(?m)^\s+files:\s*['"](?P<pattern>.+?)['"]\s*$""",
+            hook_match.group("body"),
+        )
+        self.assertIsNotNone(
+            files_match,
+            "check-boundaries pre-commit hook must declare a files regex",
+        )
+        files_pattern = files_match.group("pattern")
+        self.assertIsNotNone(
+            re.search(files_pattern, "kernel/arkhe-strict-json/Cargo.toml"),
+            "check-boundaries pre-commit hook files regex must match kernel/ crates",
+        )
+        self.assertIsNotNone(
+            re.search(files_pattern, "verification/crates/arkhe-verify-core/Cargo.toml"),
+            "check-boundaries pre-commit hook files regex must match verification/crates/ crates",
+        )
