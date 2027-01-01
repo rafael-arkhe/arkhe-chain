@@ -72,3 +72,43 @@ fn test_mode_requires_opt_in_and_profile_is_enforced() {
     wrong_key.key_id = hex::encode([0u8; 32]);
     assert!(entitlement::sign(&wrong_key, &k).is_err());
 }
+
+#[test]
+fn pqc_strict_accepts_hybrid_and_mldsa65_and_rejects_isolated_ed25519() {
+    use arkhe_core::pqc_auth::{keygen_ml_dsa_65_from_seed, PqcAuthProfile};
+    use arkhe_verify_core::entitlement::TrustedEntitlementKey;
+
+    let (ed_sk, ed_pk) = issuer();
+    let (pqc_pk, pqc_sk) = keygen_ml_dsa_65_from_seed(&[0x77u8; 32]);
+    let strict = PqcAuthProfile::pqc_strict();
+
+    let trusted = vec![
+        TrustedEntitlementKey::HybridEd25519MlDsa65 {
+            ed25519: ed_pk,
+            ml_dsa_65: pqc_pk.clone(),
+        },
+        TrustedEntitlementKey::MlDsa65(pqc_pk.clone()),
+    ];
+
+    let ent_hybrid = sample(&ed_sk, "prod");
+    let tok_hybrid = entitlement::sign_hybrid(&ent_hybrid, &ed_sk, &pqc_sk).unwrap();
+    assert_eq!(
+        entitlement::verify_with_profile(&raw(&tok_hybrid), &trusted, &strict, 1_500, false)
+            .unwrap(),
+        ent_hybrid
+    );
+
+    let mut ent_pqc = sample(&ed_sk, "prod");
+    ent_pqc.key_id = entitlement::ml_dsa_65_key_id_hex(&pqc_pk);
+    let tok_pqc = entitlement::sign_ml_dsa_65(&ent_pqc, &pqc_pk, &pqc_sk).unwrap();
+    assert_eq!(
+        entitlement::verify_with_profile(&raw(&tok_pqc), &trusted, &strict, 1_500, false).unwrap(),
+        ent_pqc
+    );
+
+    // Ed25519 isolado deve ser rejeitado fail-closed sob pqc_strict.
+    let tok_legacy = entitlement::sign(&sample(&ed_sk, "prod"), &ed_sk).unwrap();
+    let err = entitlement::verify_with_profile(&raw(&tok_legacy), &trusted, &strict, 1_500, false)
+        .expect_err("Ed25519 isolado deve falhar fechado sob pqc_strict");
+    assert!(err.contains("pqc_strict"));
+}

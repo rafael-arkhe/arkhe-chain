@@ -102,6 +102,7 @@ full = [
     "wasm-verifier",
     "kernel-verifier",
     "c2pa-standard",
+    "arkhe-core?/pqc-auth",
     "dep:arkhe-verify-primitives",
     "dep:arkhe-pqc-core",
     "dep:getrandom",

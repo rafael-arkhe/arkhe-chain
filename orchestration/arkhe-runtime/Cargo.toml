@@ -6,7 +6,7 @@ license.workspace = true
 default-run = "arkhe-runtime"
 
 [dependencies]
-arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress", "pqc-auth"] }
 arkhe-onchain-client = { path = "onchain-client" }
 arkhe-attestation-daemon = { path = "../arkhe-attestation-daemon" }
 arkhe-lease-distributor = { path = "../arkhe-lease-distributor" }
