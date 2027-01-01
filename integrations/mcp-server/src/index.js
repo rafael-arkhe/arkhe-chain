@@ -10,6 +10,7 @@ import {
   HEADER_FENCING_EPOCH,
   MCP_AUTHORITY_MODE,
   MCP_MEDIATION_POLICY,
+  MCP_SUBMIT_WORK_INPUT_SCHEMA,
   RUNTIME_SCOPE_WORK_SUBMIT,
   assertContainmentDecision,
   buildProposedWorkPayload,
@@ -76,6 +77,7 @@ export function createRuntimeContainmentClient({
     endpoint,
     timeoutMs: resolvedTimeoutMs,
     async authorize(mediatedRequest) {
+      const body = buildProposedWorkPayload(mediatedRequest);
       const token = signDelegatedRuntimeToken(
         {
           tenantId: mediatedRequest.tenantId,
@@ -84,7 +86,6 @@ export function createRuntimeContainmentClient({
         },
         delegationKey,
       );
-      const body = buildProposedWorkPayload(mediatedRequest);
 
       let response;
       try {
@@ -330,6 +331,7 @@ export function createMcpServer(options = {}) {
                     description:
                       "Submete intenção mutável ao arkhe-runtime obrigatoriamente mediada pelo ContainmentGate.",
                     mediation: MCP_AUTHORITY_MODE,
+                    inputSchema: MCP_SUBMIT_WORK_INPUT_SCHEMA,
                   },
                 ],
               },

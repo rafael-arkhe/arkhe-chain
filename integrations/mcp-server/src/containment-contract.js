@@ -35,6 +35,15 @@ export const ALLOWED_MCP_TOP_LEVEL_KEYS = Object.freeze([
   "intent",
   "trust_anchor",
   "trustAnchor",
+  "telemetry",
+  "context_refs",
+  "contextRefs",
+  "tau_epistemic_label",
+  "tauEpistemicLabel",
+  "adapter_manifest_id",
+  "adapterManifestId",
+  "agi_protocol_envelope",
+  "agiProtocolEnvelope",
 ]);
 
 export const ALLOWED_MCP_PARAMS_KEYS = Object.freeze([
@@ -50,6 +59,15 @@ export const ALLOWED_MCP_PARAMS_KEYS = Object.freeze([
   "intent",
   "trust_anchor",
   "trustAnchor",
+  "telemetry",
+  "context_refs",
+  "contextRefs",
+  "tau_epistemic_label",
+  "tauEpistemicLabel",
+  "adapter_manifest_id",
+  "adapterManifestId",
+  "agi_protocol_envelope",
+  "agiProtocolEnvelope",
 ]);
 
 export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
@@ -63,7 +81,115 @@ export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
   "intent",
   "trust_anchor",
   "trustAnchor",
+  "telemetry",
+  "context_refs",
+  "contextRefs",
+  "tau_epistemic_label",
+  "tauEpistemicLabel",
+  "adapter_manifest_id",
+  "adapterManifestId",
+  "agi_protocol_envelope",
+  "agiProtocolEnvelope",
 ]);
+
+export const ALLOWED_TELEMETRY_KEYS = Object.freeze([
+  "cpu_usage",
+  "network_latency",
+  "active_connections",
+  "memory_usage",
+  "external_goal",
+  "scenario_id",
+  "scenario_metadata",
+]);
+
+export const REQUIRED_TELEMETRY_NUMERIC_KEYS = Object.freeze([
+  "cpu_usage",
+  "network_latency",
+  "active_connections",
+  "memory_usage",
+]);
+
+export const ALLOWED_TAU_EPISTEMIC_LABELS = Object.freeze([
+  "REPORTADO",
+  "DERIVADO",
+  "HIPÓTESE",
+  "INCONCLUSIVO",
+  "NÃO ENCONTRADO",
+]);
+
+export const ALLOWED_AGI_PROTOCOL_ENVELOPE_KEYS = Object.freeze([
+  "freeze_gate",
+  "require_human_boundary",
+  "observed_physical_ms",
+  "identity_binding",
+  "causality",
+  "intent",
+]);
+
+export const MCP_SUBMIT_WORK_INPUT_SCHEMA = Object.freeze({
+  type: "object",
+  additionalProperties: false,
+  required: ["tenant_id", "capability", "prompt", "telemetry"],
+  properties: Object.freeze({
+    authority: Object.freeze({ type: "string", enum: ALLOWED_AUTHORITY_MODES }),
+    tenant_id: Object.freeze({ type: "string", minLength: 1 }),
+    fencing_epoch: Object.freeze({ type: "integer", minimum: 1 }),
+    capability: Object.freeze({ type: "string", minLength: 1 }),
+    prompt: Object.freeze({ type: "string", minLength: 1 }),
+    trust_anchor: Object.freeze({ type: "string", minLength: 1 }),
+    telemetry: Object.freeze({
+      type: "object",
+      additionalProperties: false,
+      required: REQUIRED_TELEMETRY_NUMERIC_KEYS,
+      properties: Object.freeze({
+        cpu_usage: Object.freeze({ type: "number", minimum: 0 }),
+        network_latency: Object.freeze({ type: "number", minimum: 0 }),
+        active_connections: Object.freeze({ type: "number", minimum: 0 }),
+        memory_usage: Object.freeze({ type: "number", minimum: 0 }),
+        external_goal: Object.freeze({ type: "string", minLength: 1 }),
+        scenario_id: Object.freeze({ type: "string", minLength: 1 }),
+        scenario_metadata: Object.freeze({ type: "object" }),
+      }),
+    }),
+    context_refs: Object.freeze({
+      type: "array",
+      items: Object.freeze({
+        oneOf: Object.freeze([
+          Object.freeze({
+            type: "array",
+            minItems: 32,
+            maxItems: 32,
+            items: Object.freeze({ type: "integer", minimum: 0, maximum: 255 }),
+          }),
+          Object.freeze({ type: "string", pattern: "^[0-9a-fA-F]{64}$" }),
+        ]),
+      }),
+    }),
+    tau_epistemic_label: Object.freeze({
+      type: "string",
+      enum: ALLOWED_TAU_EPISTEMIC_LABELS,
+    }),
+    adapter_manifest_id: Object.freeze({
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      pattern: "^[A-Za-z0-9._:-]+$",
+    }),
+    agi_protocol_envelope: Object.freeze({
+      type: "object",
+      additionalProperties: false,
+      required: ALLOWED_AGI_PROTOCOL_ENVELOPE_KEYS,
+      properties: Object.freeze({
+        freeze_gate: Object.freeze({ type: "string", minLength: 1 }),
+        require_human_boundary: Object.freeze({ type: "boolean" }),
+        observed_physical_ms: Object.freeze({ type: "integer", minimum: 0 }),
+        identity_binding: Object.freeze({ type: "object" }),
+        causality: Object.freeze({ type: "object" }),
+        intent: Object.freeze({ type: "object" }),
+      }),
+    }),
+  }),
+});
 export const FORBIDDEN_BYPASS_FIELDS = Object.freeze([
   "bypassContainment",
   "bypass_containment",
@@ -708,12 +834,291 @@ export function validateMediationRequest(payload, headers = {}) {
       ? String(args.trust_anchor ?? args.trustAnchor).trim() || undefined
       : undefined;
 
+  const rawTelemetry = args.telemetry ?? params.telemetry ?? payload.telemetry;
+  const telemetry =
+    rawTelemetry !== undefined ? validateTelemetryInput(rawTelemetry, capability) : undefined;
+
+  const rawContextRefs =
+    args.context_refs ??
+    args.contextRefs ??
+    params.context_refs ??
+    params.contextRefs ??
+    payload.context_refs ??
+    payload.contextRefs;
+  const contextRefs =
+    rawContextRefs !== undefined ? validateContextRefs(rawContextRefs) : undefined;
+
+  const rawTauLabel =
+    args.tau_epistemic_label ??
+    args.tauEpistemicLabel ??
+    params.tau_epistemic_label ??
+    params.tauEpistemicLabel ??
+    payload.tau_epistemic_label ??
+    payload.tauEpistemicLabel;
+  const tauEpistemicLabel =
+    rawTauLabel !== undefined ? validateTauEpistemicLabel(rawTauLabel) : undefined;
+
+  const rawAdapterManifestId =
+    args.adapter_manifest_id ??
+    args.adapterManifestId ??
+    params.adapter_manifest_id ??
+    params.adapterManifestId ??
+    payload.adapter_manifest_id ??
+    payload.adapterManifestId;
+  const adapterManifestId =
+    rawAdapterManifestId !== undefined
+      ? validateAdapterManifestId(rawAdapterManifestId)
+      : undefined;
+
+  const rawAgiProtocolEnvelope =
+    args.agi_protocol_envelope ??
+    args.agiProtocolEnvelope ??
+    params.agi_protocol_envelope ??
+    params.agiProtocolEnvelope ??
+    payload.agi_protocol_envelope ??
+    payload.agiProtocolEnvelope;
+  const agiProtocolEnvelope =
+    rawAgiProtocolEnvelope !== undefined
+      ? validateAgiProtocolEnvelope(rawAgiProtocolEnvelope)
+      : undefined;
+
   return {
     tenantId,
     fencingEpoch,
     capability,
     prompt,
     trustAnchor,
+    telemetry,
+    contextRefs,
+    tauEpistemicLabel,
+    adapterManifestId,
+    agiProtocolEnvelope,
+  };
+}
+
+const ADAPTER_MANIFEST_ID_RE = /^[A-Za-z0-9._:-]+$/;
+const HEX_DIGEST32_RE = /^[0-9a-fA-F]{64}$/;
+const SELF_ASSERTED_TAU_LABELS = Object.freeze([
+  "CONFIRMADO",
+  "VERIFIED",
+  "COMPLETED",
+  "AUTORIZADO",
+  "APROVADO",
+]);
+
+/**
+ * Valida em modo fail-closed o objeto `telemetry` real submetido para `POST /v1/work`.
+ * Proíbe ausência de telemetria, campos desconhecidos, valores não-finitos ou negativos.
+ */
+export function validateTelemetryInput(telemetry, fallbackExternalGoal = undefined) {
+  if (!isPlainObject(telemetry)) {
+    throw new ContainmentMediationError(
+      "MISSING_TELEMETRY",
+      "FAIL_CLOSED: telemetry real obrigatória e deve ser um objeto JSON válido; defaults sintéticos são proibidos",
+      400,
+    );
+  }
+  assertClosedKeys(telemetry, ALLOWED_TELEMETRY_KEYS, "telemetry");
+
+  const normalized = {};
+  for (const field of REQUIRED_TELEMETRY_NUMERIC_KEYS) {
+    if (!Object.hasOwn(telemetry, field) || telemetry[field] === undefined) {
+      throw new ContainmentMediationError(
+        "MISSING_TELEMETRY",
+        `FAIL_CLOSED: campo obrigatório de telemetria '${field}' ausente; defaults sintéticos são proibidos`,
+        400,
+      );
+    }
+    const value = telemetry[field];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new ContainmentMediationError(
+        "INVALID_TELEMETRY",
+        `FAIL_CLOSED: campo de telemetria '${field}' deve ser número finito >= 0`,
+        400,
+      );
+    }
+    normalized[field] = value;
+  }
+
+  if (Object.hasOwn(telemetry, "external_goal") && telemetry.external_goal !== undefined) {
+    if (typeof telemetry.external_goal !== "string" || telemetry.external_goal.trim() === "") {
+      throw new ContainmentMediationError(
+        "INVALID_TELEMETRY",
+        "FAIL_CLOSED: telemetry.external_goal deve ser uma string não vazia",
+        400,
+      );
+    }
+    normalized.external_goal = telemetry.external_goal.trim();
+  } else if (typeof fallbackExternalGoal === "string" && fallbackExternalGoal.trim() !== "") {
+    normalized.external_goal = fallbackExternalGoal.trim();
+  }
+
+  if (Object.hasOwn(telemetry, "scenario_id") && telemetry.scenario_id !== undefined) {
+    if (typeof telemetry.scenario_id !== "string" || telemetry.scenario_id.trim() === "") {
+      throw new ContainmentMediationError(
+        "INVALID_TELEMETRY",
+        "FAIL_CLOSED: telemetry.scenario_id deve ser uma string não vazia",
+        400,
+      );
+    }
+    normalized.scenario_id = telemetry.scenario_id.trim();
+  }
+
+  if (Object.hasOwn(telemetry, "scenario_metadata") && telemetry.scenario_metadata !== undefined) {
+    if (!isPlainObject(telemetry.scenario_metadata)) {
+      throw new ContainmentMediationError(
+        "INVALID_TELEMETRY",
+        "FAIL_CLOSED: telemetry.scenario_metadata deve ser um objeto JSON válido",
+        400,
+      );
+    }
+    normalized.scenario_metadata = telemetry.scenario_metadata;
+  }
+
+  return normalized;
+}
+
+/**
+ * Valida em modo fail-closed o rótulo epistêmico `tau_epistemic_label`.
+ * Rejeita auto-afirmação `CONFIRMADO` (e equivalentes auto-autorizantes) sem verificação independente.
+ */
+export function validateTauEpistemicLabel(label) {
+  if (typeof label !== "string" || label.trim() === "") {
+    throw new ContainmentMediationError(
+      "INVALID_TAU_EPISTEMIC_LABEL",
+      "FAIL_CLOSED: tau_epistemic_label deve ser uma string canônica não vazia",
+      400,
+    );
+  }
+  const normalized = label.normalize("NFC").trim();
+  const upper = normalized.toUpperCase();
+  if (SELF_ASSERTED_TAU_LABELS.includes(upper)) {
+    throw new ContainmentMediationError(
+      "INVALID_TAU_EPISTEMIC_LABEL",
+      `FAIL_CLOSED: rótulo epistêmico auto-afirmado '${normalized}' proibido sem verificação independente; permitidos: [${ALLOWED_TAU_EPISTEMIC_LABELS.join(", ")}]`,
+      400,
+    );
+  }
+  if (!ALLOWED_TAU_EPISTEMIC_LABELS.includes(normalized)) {
+    throw new ContainmentMediationError(
+      "INVALID_TAU_EPISTEMIC_LABEL",
+      `FAIL_CLOSED: tau_epistemic_label '${normalized}' fora da allowlist fechada [${ALLOWED_TAU_EPISTEMIC_LABELS.join(", ")}]`,
+      400,
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Valida em modo fail-closed o identificador lexical P9 `adapter_manifest_id`
+ * com paridade estrita com `arkhe_runtime_client::validate_adapter_manifest_id`.
+ */
+export function validateAdapterManifestId(manifestId) {
+  if (
+    typeof manifestId !== "string" ||
+    manifestId.length === 0 ||
+    manifestId.trim() !== manifestId ||
+    manifestId.length > 128 ||
+    manifestId.includes("..") ||
+    !ADAPTER_MANIFEST_ID_RE.test(manifestId)
+  ) {
+    throw new ContainmentMediationError(
+      "INVALID_ADAPTER_MANIFEST_ID",
+      `FAIL_CLOSED: adapter_manifest_id inválido '${String(manifestId)}'; esperado ASCII [A-Za-z0-9._:-] (1..=128 bytes) sem espaços ou travessia '..'`,
+      400,
+    );
+  }
+  return manifestId;
+}
+
+/**
+ * Valida e normaliza `context_refs` para o contrato `Vec<Digest32>` do `WorkIntent`.
+ */
+export function validateContextRefs(contextRefs) {
+  if (contextRefs === undefined) {
+    return [];
+  }
+  if (!Array.isArray(contextRefs)) {
+    throw new ContainmentMediationError(
+      "INVALID_CONTEXT_REFS",
+      "FAIL_CLOSED: context_refs deve ser um array de digests de 32 bytes ou strings hexadecimais de 64 caracteres",
+      400,
+    );
+  }
+  return contextRefs.map((entry, idx) => {
+    if (typeof entry === "string" && HEX_DIGEST32_RE.test(entry)) {
+      return Array.from(Buffer.from(entry, "hex"));
+    }
+    if (
+      Array.isArray(entry) &&
+      entry.length === 32 &&
+      entry.every((b) => typeof b === "number" && Number.isInteger(b) && b >= 0 && b <= 255)
+    ) {
+      return [...entry];
+    }
+    throw new ContainmentMediationError(
+      "INVALID_CONTEXT_REFS",
+      `FAIL_CLOSED: context_refs[${idx}] inválido; esperado Digest32 ([u8; 32]) ou hex de 64 caracteres`,
+      400,
+    );
+  });
+}
+
+/**
+ * Valida em modo fail-closed o envelope `agi_protocol_envelope` (`AgiProtocolDispatchEnvelope`).
+ */
+export function validateAgiProtocolEnvelope(envelope) {
+  if (!isPlainObject(envelope)) {
+    throw new ContainmentMediationError(
+      "INVALID_AGI_PROTOCOL_ENVELOPE",
+      "FAIL_CLOSED: agi_protocol_envelope deve ser um objeto JSON válido",
+      400,
+    );
+  }
+  assertClosedKeys(envelope, ALLOWED_AGI_PROTOCOL_ENVELOPE_KEYS, "agi_protocol_envelope");
+
+  if (typeof envelope.freeze_gate !== "string" || envelope.freeze_gate.trim() === "") {
+    throw new ContainmentMediationError(
+      "INVALID_AGI_PROTOCOL_ENVELOPE",
+      "FAIL_CLOSED: agi_protocol_envelope.freeze_gate deve ser uma string não vazia",
+      400,
+    );
+  }
+  if (typeof envelope.require_human_boundary !== "boolean") {
+    throw new ContainmentMediationError(
+      "INVALID_AGI_PROTOCOL_ENVELOPE",
+      "FAIL_CLOSED: agi_protocol_envelope.require_human_boundary deve ser booleano",
+      400,
+    );
+  }
+  if (
+    typeof envelope.observed_physical_ms !== "number" ||
+    !Number.isInteger(envelope.observed_physical_ms) ||
+    envelope.observed_physical_ms < 0
+  ) {
+    throw new ContainmentMediationError(
+      "INVALID_AGI_PROTOCOL_ENVELOPE",
+      "FAIL_CLOSED: agi_protocol_envelope.observed_physical_ms deve ser inteiro >= 0",
+      400,
+    );
+  }
+  for (const nestedKey of ["identity_binding", "causality", "intent"]) {
+    if (!isPlainObject(envelope[nestedKey])) {
+      throw new ContainmentMediationError(
+        "INVALID_AGI_PROTOCOL_ENVELOPE",
+        `FAIL_CLOSED: agi_protocol_envelope.${nestedKey} deve ser um objeto JSON válido`,
+        400,
+      );
+    }
+  }
+
+  return {
+    freeze_gate: envelope.freeze_gate,
+    require_human_boundary: envelope.require_human_boundary,
+    observed_physical_ms: envelope.observed_physical_ms,
+    identity_binding: envelope.identity_binding,
+    causality: envelope.causality,
+    intent: envelope.intent,
   };
 }
 

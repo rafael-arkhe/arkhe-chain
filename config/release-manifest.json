@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "9b795c975598c322e7ed01aa6f1ba2d036c7bb5088ffc6177e843c147bc39dda"
+    "manifest_content_sha256": "d62e33845ce7370221bb34d7df732d3c45f8ba16fb3313f906043cee4f6f02ae"
   },
   "interfaces": [
     {
@@ -319,8 +319,8 @@
           "id": "mcp-server-entrypoint",
           "path": "integrations/mcp-server/src/index.js",
           "kind": "mcp-server-source",
-          "sha256": "381b7a03b33779485a2200e1344c0e2248050552aaa90097a07196acc61e49d6",
-          "size_bytes": 14601
+          "sha256": "5b92a1b4c2ba930df06e5c88d1f180cd1481b2210289637ea28598c53f580c9e",
+          "size_bytes": 14698
         },
         {
           "id": "verify-mcp-package",
