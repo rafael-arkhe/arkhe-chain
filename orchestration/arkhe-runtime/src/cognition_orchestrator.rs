@@ -98,9 +98,12 @@ pub fn parse_shadow_rsi_evaluator_pubkeys(raw: &str) -> Result<HashMap<String, [
     }
     let mut keys = HashMap::new();
     if trimmed.starts_with('{') {
-        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| {
-            format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})")
-        })?;
+        let parsed: BTreeMap<String, String> = arkhe_verify_core::from_json_str_strict(trimmed)
+            .map_err(|e| {
+                format!(
+                    "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})"
+                )
+            })?;
         for (key_id, hex_value) in parsed {
             let pubkey = decode_ed25519_pubkey_hex(&key_id, &hex_value)?;
             keys.insert(key_id, pubkey);
@@ -1581,9 +1584,30 @@ where
             }
         }
 
-        // ContainmentGate avaliado antes do commit no armazenamento para garantir atomicidade.
+        // ContainmentGate avaliado antes do commit no armazenamento para garantir atomicidade
+        // e emissão determinística de recibo de rollback/denial vinculado a rollback_ref.
         let containment_decision = if let Some(ref intent) = request.protected_intent {
-            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+            Some(
+                self.enforce_containment(intent, request.policy.as_ref(), &record)
+                    .map_err(|err| match err {
+                        CognitiveOrchestrationError::ContainmentRejected(reason) => {
+                            let rollback_hex = rollback_ref.to_hex();
+                            let receipt_digest = Digest32::blake3(
+                                b"arkhe:cognition:shadow-rsi:rollback-denial-receipt:v1\0",
+                                format!(
+                                    "rollback_ref={rollback_hex};proposal_digest={};verdict=DENY;reason={reason}",
+                                    proposal_digest.to_hex(),
+                                )
+                                .as_bytes(),
+                            );
+                            CognitiveOrchestrationError::ContainmentRejected(format!(
+                                "{reason} (rollback_ref={rollback_hex}, rollback_receipt={})",
+                                receipt_digest.to_hex()
+                            ))
+                        }
+                        other => other,
+                    })?,
+            )
         } else {
             None
         };
@@ -1833,6 +1857,7 @@ impl CognitiveEndpoint {
 }
 
 fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiError {
+    let mut extra = serde_json::Map::new();
     let (status, code) = match &err {
         CognitiveOrchestrationError::InvalidInput(_) => {
             (StatusCode::BAD_REQUEST, "COGNITION_INVALID_INPUT")
@@ -1847,7 +1872,19 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         CognitiveOrchestrationError::UntrustedEvaluatorKey(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_UNTRUSTED_EVALUATOR_KEY")
         }
-        CognitiveOrchestrationError::ContainmentRejected(_) => {
+        CognitiveOrchestrationError::ContainmentRejected(reason) => {
+            let denial_receipt = Digest32::blake3(
+                b"arkhe:cognition:containment-denial-receipt:v1\0",
+                format!("verdict=DENY;reason={reason}").as_bytes(),
+            );
+            extra.insert(
+                "verdict".to_string(),
+                serde_json::Value::String("DENY".to_string()),
+            );
+            extra.insert(
+                "denial_receipt".to_string(),
+                serde_json::Value::String(denial_receipt.to_hex()),
+            );
             (StatusCode::FORBIDDEN, "COGNITION_CONTAINMENT_REJECTED")
         }
         CognitiveOrchestrationError::ModelPinRejected(_) => {
@@ -1863,10 +1900,31 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
             StatusCode::UNPROCESSABLE_ENTITY,
             "COGNITION_ENGINE_REJECTED",
         ),
-        CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. } => (
-            StatusCode::CONFLICT,
-            "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED",
-        ),
+        CognitiveOrchestrationError::DreamRsiRollbackTriggered {
+            rollback_ref,
+            reason,
+        } => {
+            let rollback_receipt = Digest32::blake3(
+                b"arkhe:cognition:shadow-rsi:rollback-receipt:v1\0",
+                format!("rollback_ref={rollback_ref};verdict=ROLLBACK;reason={reason}").as_bytes(),
+            );
+            extra.insert(
+                "verdict".to_string(),
+                serde_json::Value::String("ROLLBACK".to_string()),
+            );
+            extra.insert(
+                "rollback_ref".to_string(),
+                serde_json::Value::String(rollback_ref.clone()),
+            );
+            extra.insert(
+                "rollback_receipt".to_string(),
+                serde_json::Value::String(rollback_receipt.to_hex()),
+            );
+            (
+                StatusCode::CONFLICT,
+                "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED",
+            )
+        }
         CognitiveOrchestrationError::Storage(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "COGNITION_STORAGE_ERROR")
         }
@@ -1876,7 +1934,7 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         locale,
         code,
         message: err.to_string(),
-        extra: serde_json::Map::new(),
+        extra,
         extra_headers: Vec::new(),
     }
 }
@@ -2792,6 +2850,10 @@ mod tests {
             parse_shadow_rsi_evaluator_pubkeys(&format!("eval-a={pk1_hex},eval-a={pk2_hex}"))
                 .is_err()
         );
+        assert!(parse_shadow_rsi_evaluator_pubkeys(&format!(
+            r#"{{"eval-a":"{pk1_hex}","eval-a":"{pk2_hex}"}}"#
+        ))
+        .is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=not-hex").is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=deadbeef").is_err());
         assert!(parse_shadow_rsi_evaluator_pubkeys(&format!("={pk1_hex}")).is_err());
@@ -3415,8 +3477,11 @@ mod tests {
             store.append_verified(env).await.unwrap();
         }
         let initial_len = store.mmr_len().await;
+        let initial_root = store.mmr_root().await;
+        let expected_rollback_hex = rollback_ref.to_hex();
 
-        // 1. Monitor ACAL em τ=HOLD (OOD/regime-shift) -> rollback atômico (HTTP 409) e zero persistência.
+        // 1. Monitor ACAL em τ=HOLD (OOD/regime-shift) -> rollback atômico (HTTP 409),
+        //    recibo de rollback vinculado a rollback_ref e zero persistência no WormGraph.
         let hold_orchestrator = Arc::new(
             DeterministicCognitiveOrchestrator::with_authorizer(
                 AllowAllAuthorizer,
@@ -3430,35 +3495,85 @@ mod tests {
                 tau_label: "HOLD".into(),
             })),
         );
+        let hold_req = ShadowRsiRequest {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            rollback_ref,
+            baseline_traces: vec![ok_base_trace.clone()],
+            candidate_traces: vec![ok_cand_trace.clone()],
+            evaluator_key_id: trusted_key_id.clone(),
+            min_accuracy_gain_bps: 1_000,
+            max_ece_regression_bps: 500,
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: vec![trace_ev_ref],
+            protected_intent: None,
+            policy: None,
+        };
         let err = hold_orchestrator
-            .evaluate_shadow_rsi(ShadowRsiRequest {
-                baseline_ref: base_ref,
-                candidate_ref: cand_ref,
-                rollback_ref,
-                baseline_traces: vec![ok_base_trace.clone()],
-                candidate_traces: vec![ok_cand_trace.clone()],
-                evaluator_key_id: trusted_key_id.clone(),
-                min_accuracy_gain_bps: 1_000,
-                max_ece_regression_bps: 500,
-                cohort_id: None,
-                predicted_bps: None,
-                evidence_refs: vec![trace_ev_ref],
-                protected_intent: None,
-                policy: None,
-            })
+            .evaluate_shadow_rsi(hold_req.clone())
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. }
-        ));
+        match err {
+            CognitiveOrchestrationError::DreamRsiRollbackTriggered {
+                rollback_ref: got_rollback_ref,
+                reason,
+            } => {
+                assert_eq!(
+                    got_rollback_ref, expected_rollback_hex,
+                    "recibo de rollback em τ=HOLD deve apontar para o rollback_ref inicial"
+                );
+                assert!(
+                    reason.contains("HOLD"),
+                    "motivo do rollback deve registrar τ=HOLD; obtido: {reason}"
+                );
+            }
+            other => panic!("esperado DreamRsiRollbackTriggered, obtido: {other:?}"),
+        }
         assert_eq!(
             store.mmr_len().await,
             initial_len,
             "τ=HOLD deve acionar rollback atômico sem persistir nada no WormGraph"
         );
+        assert_eq!(
+            store.mmr_root().await,
+            initial_root,
+            "τ=HOLD deve preservar mmr_root criptograficamente idêntico ao estado inicial"
+        );
 
-        // 2. Rejeição do ContainmentGate em protected_intent -> zero mutação parcial persistida.
+        let hold_token = "tok-db-t31-hold-rollback";
+        let hold_app = router(Arc::new(CognitiveEndpoint::new(
+            hold_orchestrator,
+            hold_token,
+        )));
+        let hold_http_resp = hold_app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                hold_token,
+                serde_json::to_value(hold_req).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(hold_http_resp.status(), StatusCode::CONFLICT);
+        let hold_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(hold_http_resp.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(hold_body["code"], "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED");
+        assert_eq!(hold_body["verdict"], "ROLLBACK");
+        assert_eq!(hold_body["rollback_ref"], expected_rollback_hex);
+        let hold_receipt = hold_body["rollback_receipt"]
+            .as_str()
+            .expect("resposta HTTP 409 deve emitir rollback_receipt");
+        assert_eq!(
+            hold_receipt.len(),
+            64,
+            "rollback_receipt deve ser digest BLAKE3 hex de 64 caracteres"
+        );
+        assert_eq!(store.mmr_len().await, initial_len);
+        assert_eq!(store.mmr_root().await, initial_root);
+
+        // 2. Rejeição (DENY) do ContainmentGate em protected_intent -> recibo de rollback/denial
+        //    vinculado ao estado inicial (rollback_ref) e zero mutação parcial persistida.
         let rejecting_orchestrator = Arc::new(
             DeterministicCognitiveOrchestrator::with_authorizer(
                 RejectAllAuthorizer,
@@ -3473,45 +3588,131 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        let deny_req = ShadowRsiRequest {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            rollback_ref,
+            baseline_traces: vec![ok_base_trace],
+            candidate_traces: vec![ok_cand_trace],
+            evaluator_key_id: trusted_key_id,
+            min_accuracy_gain_bps: 1_000,
+            max_ece_regression_bps: 500,
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: vec![trace_ev_ref],
+            protected_intent: Some(WorkIntent {
+                requested_by: "cognition-static-dev".into(),
+                intent_type: WorkIntentType::DraftDocument,
+                target: cand_ref,
+                parameters_digest: rollback_ref,
+                context: vec![],
+                context_refs: vec![],
+                request_identity: RequestIdentity::new(b"dream-rsi-containment-reject"),
+                claimed_created_at: now,
+            }),
+            policy: Some(PolicyBinding {
+                policy_id: "dream-rsi-test".into(),
+                version: 1,
+                policy_digest: Digest32::blake3(b"TEST:POLICY:v1\0", b"p1"),
+            }),
+        };
         let reject_err = rejecting_orchestrator
-            .evaluate_shadow_rsi(ShadowRsiRequest {
-                baseline_ref: base_ref,
-                candidate_ref: cand_ref,
-                rollback_ref,
-                baseline_traces: vec![ok_base_trace],
-                candidate_traces: vec![ok_cand_trace],
-                evaluator_key_id: trusted_key_id,
-                min_accuracy_gain_bps: 1_000,
-                max_ece_regression_bps: 500,
-                cohort_id: None,
-                predicted_bps: None,
-                evidence_refs: vec![trace_ev_ref],
-                protected_intent: Some(WorkIntent {
-                    requested_by: "cognition-static-dev".into(),
-                    intent_type: WorkIntentType::DraftDocument,
-                    target: cand_ref,
-                    parameters_digest: rollback_ref,
-                    context: vec![],
-                    context_refs: vec![],
-                    request_identity: RequestIdentity::new(b"dream-rsi-containment-reject"),
-                    claimed_created_at: now,
-                }),
-                policy: Some(PolicyBinding {
-                    policy_id: "dream-rsi-test".into(),
-                    version: 1,
-                    policy_digest: Digest32::blake3(b"TEST:POLICY:v1\0", b"p1"),
-                }),
-            })
+            .evaluate_shadow_rsi(deny_req.clone())
             .await
             .unwrap_err();
-        assert!(matches!(
-            reject_err,
-            CognitiveOrchestrationError::ContainmentRejected(_)
-        ));
+        match reject_err {
+            CognitiveOrchestrationError::ContainmentRejected(reason) => {
+                assert!(
+                    reason.contains("containment_gate_rejected_dream_rsi"),
+                    "motivo de DENY do ContainmentGate deve ser preservado; obtido: {reason}"
+                );
+                assert!(
+                    reason.contains(&format!("rollback_ref={expected_rollback_hex}")),
+                    "erro de DENY deve vincular rollback_ref do estado inicial; obtido: {reason}"
+                );
+                assert!(
+                    reason.contains("rollback_receipt="),
+                    "erro de DENY deve emitir rollback_receipt determinístico; obtido: {reason}"
+                );
+            }
+            other => panic!("esperado ContainmentRejected, obtido: {other:?}"),
+        }
         assert_eq!(
             store.mmr_len().await,
             initial_len,
             "rejeição no ContainmentGate não pode deixar mutação parcial persistida no WormGraph"
+        );
+        assert_eq!(
+            store.mmr_root().await,
+            initial_root,
+            "rejeição no ContainmentGate deve restaurar mmr_root idêntico ao estado inicial"
+        );
+
+        let deny_token = "tok-db-t31-containment-deny";
+        let deny_app = router(Arc::new(CognitiveEndpoint::new(
+            rejecting_orchestrator,
+            deny_token,
+        )));
+        let deny_http_resp = deny_app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                deny_token,
+                serde_json::to_value(deny_req).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deny_http_resp.status(), StatusCode::FORBIDDEN);
+        let deny_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(deny_http_resp.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(deny_body["code"], "COGNITION_CONTAINMENT_REJECTED");
+        assert_eq!(deny_body["verdict"], "DENY");
+        let denial_receipt = deny_body["denial_receipt"]
+            .as_str()
+            .expect("resposta HTTP 403 pós-DENY deve emitir denial_receipt");
+        assert_eq!(
+            denial_receipt.len(),
+            64,
+            "denial_receipt deve ser digest BLAKE3 hex de 64 caracteres"
+        );
+        let deny_msg = deny_body["message"].as_str().unwrap_or_default();
+        assert!(
+            deny_msg.contains(&format!("rollback_ref={expected_rollback_hex}")),
+            "recibo HTTP pós-DENY deve vincular rollback_ref inicial; obtido: {deny_msg}"
+        );
+        assert!(
+            deny_msg.contains("rollback_receipt="),
+            "recibo HTTP pós-DENY deve carregar rollback_receipt; obtido: {deny_msg}"
+        );
+        assert_eq!(store.mmr_len().await, initial_len);
+        assert_eq!(store.mmr_root().await, initial_root);
+    }
+
+    #[test]
+    fn parse_shadow_rsi_evaluator_pubkeys_rejects_duplicate_json_keys() {
+        let pk_a = hex::encode(
+            SigningKey::from_bytes(&[0x11; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let pk_b = hex::encode(
+            SigningKey::from_bytes(&[0x22; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+
+        let valid_json = format!(r#"{{"eval-a":"{pk_a}","eval-b":"{pk_b}"}}"#);
+        let parsed = parse_shadow_rsi_evaluator_pubkeys(&valid_json)
+            .expect("JSON com chaves distintas deve ser aceito");
+        assert_eq!(parsed.len(), 2);
+
+        let dup_json = format!(r#"{{"eval-a":"{pk_a}","eval-a":"{pk_b}"}}"#);
+        let err = parse_shadow_rsi_evaluator_pubkeys(&dup_json).expect_err(
+            "chave duplicada em JSON de ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS deve falhar fechado",
+        );
+        assert!(
+            err.contains(SHADOW_RSI_EVALUATOR_PUBKEYS_ENV),
+            "erro deve citar {SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: {err}"
         );
     }
 }

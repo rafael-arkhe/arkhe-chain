@@ -342,6 +342,7 @@ PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
             "rafael-arkhe/arkhe-chain",
         ],
     ),
+    ("cognition-boundaries", [sys.executable, "scripts/check_boundaries.py"]),
     ("release-gates", [sys.executable, "scripts/check_release_gates.py", "--check"]),
     (
         "unified-release-manifest",

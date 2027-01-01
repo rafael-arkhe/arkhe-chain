@@ -38,7 +38,7 @@ services:
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8788:8080"]
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
+      test: ["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -97,7 +97,7 @@ services:
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "src/index.js", "--probe-readyz"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -234,7 +234,7 @@ services:
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
     ports: ["127.0.0.1:8789:8080"]
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
+      test: ["CMD", "/usr/local/bin/arkhe-runtime", "--probe-readyz"]
       interval: 5s
       timeout: 3s
       retries: 10

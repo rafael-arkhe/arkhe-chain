@@ -149,6 +149,67 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool_broker.strict_loopback_http_url(bad_url)
 
+    def test_strict_https_or_loopback_url_contract(self):
+        import tool_broker
+
+        for good_url in (
+            "https://kms.example/sign",
+            "https://kms.example:8443/v1/sign",
+            "https://tsa.example/rfc3161",
+            "https://127.0.0.1:8443/sign",
+            "https://[::1]:8443/sign",
+            "http://127.0.0.1:8080/sign",
+            "http://localhost:8080/sign",
+            "http://[::1]:8080/sign",
+            "http://localhost",
+        ):
+            with self.subTest(good_url=good_url):
+                self.assertEqual(
+                    tool_broker.strict_https_or_loopback_url(good_url, "endpoint"),
+                    good_url,
+                )
+
+        for bad_url in (
+            None,
+            123,
+            "",
+            "   ",
+            " https://kms.example/sign",
+            "https://kms.example/sign ",
+            "https://kms.example/sign\r\nX-Injected: 1",
+            "https://kms.example/sign\n",
+            "https://kms.example/sign\t",
+            "https://kms.example/sign\x00",
+            "https://kms.example/sign\u200b",
+            "https://kms.example/cafe\u0301",
+            "https://kms.example/a b",
+            "https://",
+            "https:///sign",
+            "https://:443/sign",
+            "ftp://kms.example/sign",
+            "file:///etc/passwd",
+            "https://kms.example:",
+            "https://kms.example:0/sign",
+            "https://kms.example:65536/sign",
+            "https://kms.example:abc/sign",
+            "https://user:pass@kms.example/sign",
+            "https://@kms.example/sign",
+            "http://127.0.0.1@evil.example/sign",
+            "http://user@127.0.0.1:8080/sign",
+            "http://:@localhost:8080/sign",
+            "http://kms.example/sign",
+            "http://127.0.0.1.evil.example/sign",
+            "http://localhost.evil.example/sign",
+            "http://[::1].evil.example/sign",
+            "http://127.0.0.2:8080/sign",
+            "http://0.0.0.0:8080/sign",
+            "http://127.0.0.1\\@evil.example/sign",
+            "http://[::1/sign",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    tool_broker.strict_https_or_loopback_url(bad_url, "endpoint")
+
     def test_settle_tokens_rejects_boolean_grants_and_preserves_reservation(self):
         broker = ToolBroker(self.limits)
         grant_zero = broker.reserve_tokens(5)
@@ -164,6 +225,39 @@ class BrokerTests(unittest.TestCase):
         broker.settle_tokens(grant_zero, 5)
         broker.settle_tokens(grant_one, 1)
         self.assertEqual(broker.finish()["tokens"], 6)
+
+    def test_parse_strict_json_f01_contract(self):
+        import tool_broker
+
+        self.assertEqual(
+            tool_broker.parse_strict_json('{"a": 1, "b": "caf\\u00e9", "c": [true, null]}'),
+            {"a": 1, "b": "café", "c": [True, None]},
+        )
+        self.assertEqual(
+            tool_broker.parse_strict_json(b'{"ok": true, "n": 1.25}'),
+            {"ok": True, "n": 1.25},
+        )
+        for bad_payload in (
+            None,
+            123,
+            {},
+            b'{"a": "\xff"}',
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"a": 1, "a": 2}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"café": 1, "cafe\u0301": 2}',
+            '{"a": "\\ud800"}',
+            '["\\udfff"]',
+            '{"\\ud800": 1}',
+            '{"a": "\ud800"}',
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    tool_broker.parse_strict_json(bad_payload)
 
 
 class RunnerTests(unittest.TestCase):

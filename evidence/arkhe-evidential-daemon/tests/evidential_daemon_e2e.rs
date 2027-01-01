@@ -1459,6 +1459,9 @@ async fn daemon_offloads_wal_lock_and_fifo_anchor_with_write_backpressure() {
         arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(&anchor_signer);
     let daemon_signer =
         Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let daemon_pk_hex = arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(
+        daemon_signer.as_ref(),
+    );
     let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
 
     // Parte 1: bloqueia o SQLite WAL externamente via `BEGIN IMMEDIATE` em outra conexão
@@ -1655,6 +1658,78 @@ async fn daemon_offloads_wal_lock_and_fifo_anchor_with_write_backpressure() {
     assert!(!fifo_resp.ok);
     assert_eq!(fifo_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
     assert_eq!(fifo_resp.wal_len, 0);
+
+    // Parte 3 (DB-T18): payload IPC excedendo `MAX_EVIDENTIAL_IPC_LINE_BYTES` deve ser rejeitado
+    // em modo fail-closed sem corromper o WAL nem impedir atendimento a clientes legítimos.
+    use arkhe_evidential_daemon::server::{serve_unix_socket, MAX_EVIDENTIAL_IPC_LINE_BYTES};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::sync::watch;
+
+    let oversized_socket_path = tmp.path().join("offload-oversized.sock");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = serve_unix_socket(
+        &oversized_socket_path,
+        Arc::clone(&engine),
+        shutdown_rx,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("iniciar socket Unix do daemon para validação de payload oversized");
+
+    let mut attacker = UnixStream::connect(&oversized_socket_path)
+        .await
+        .expect("conectar cliente oversized ao socket Unix do daemon");
+    let chunk = vec![b'A'; 16 * 1024];
+    let target_bytes = MAX_EVIDENTIAL_IPC_LINE_BYTES + 64 * 1024;
+    let mut sent = 0usize;
+    let mut write_failed_early = false;
+    while sent < target_bytes {
+        match tokio::time::timeout(Duration::from_secs(1), attacker.write_all(&chunk)).await {
+            Ok(Ok(())) => sent += chunk.len(),
+            Ok(Err(_)) => {
+                write_failed_early = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if !write_failed_early {
+        let mut probe = [0u8; 64];
+        let close_res = tokio::time::timeout(Duration::from_secs(1), attacker.read(&mut probe))
+            .await
+            .expect(
+                "daemon deve encerrar conexão com payload oversized fail-closed antes do read_timeout",
+            );
+        match close_res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!(
+                "daemon não pode aceitar payload excedendo MAX_EVIDENTIAL_IPC_LINE_BYTES; recebeu {n} bytes inesperados"
+            ),
+        }
+    }
+    drop(attacker);
+
+    // Após a rejeição do payload oversized, cliente legítimo deve continuar recebendo Status OK
+    // com exatamente o mesmo estado comprometido (wal_len == 2, mmr_len == 2) e sem bypass.
+    let legit_client = EvidentialDaemonClient::new(&oversized_socket_path, &daemon_pk_hex)
+        .expect("criar cliente legítimo após rejeição de payload oversized");
+    let status_after_oversized =
+        tokio::time::timeout(Duration::from_secs(2), legit_client.status())
+            .await
+            .expect("cliente legítimo não pode expirar após rejeição de payload oversized")
+            .expect("cliente legítimo deve receber resposta de status válida");
+    assert!(
+        status_after_oversized.ok,
+        "status após rejeição de payload oversized deve retornar ok"
+    );
+    assert_eq!(status_after_oversized.code, CODE_OK);
+    assert_eq!(status_after_oversized.wal_len, 2);
+    assert_eq!(status_after_oversized.mmr_len, 2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
 }
 
 fn inject_unknown_field(mut value: serde_json::Value) -> serde_json::Value {

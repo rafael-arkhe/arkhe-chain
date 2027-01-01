@@ -21,6 +21,9 @@ use arkhe_barrier::{
     verify_sealed_qualification_digest, Channel, HoldReason, MediatedGrant, Release,
 };
 use arkhe_gate::{Decision, DenyReason};
+use arkhe_runtime_client::{
+    AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier, StatefulAgiProtocolVerifier,
+};
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
 use arkhe_warden::{canonical_grant_id, CheckGrantRequest, GrantCheckDecision, WardenClient};
 use async_trait::async_trait;
@@ -201,6 +204,11 @@ pub enum ProcessOutcome {
         operation_id: String,
         reason: String,
     },
+    RejectedByAgiProtocol {
+        operation_id: String,
+        code: AgiProtocolRejectionCode,
+        reason: String,
+    },
     HeldByBarrier {
         operation_id: String,
         channel: Channel,
@@ -227,6 +235,7 @@ pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub preemption_driver: Arc<dyn PreemptionDriver>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
     warden: Option<Arc<dyn WardenClient>>,
+    agi_verifier: Arc<dyn AgiProtocolVerifier>,
 }
 
 impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
@@ -265,7 +274,20 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             preemption_driver,
             receipt_signer,
             warden,
+            agi_verifier: Arc::new(StatefulAgiProtocolVerifier::new()),
         }
+    }
+
+    /// Anexa explicitamente um verificador [`AgiProtocolVerifier`] ao `BrokerDaemon`.
+    pub fn with_agi_verifier(mut self, verifier: Arc<dyn AgiProtocolVerifier>) -> Self {
+        self.agi_verifier = verifier;
+        self
+    }
+
+    /// Retorna referência ao verificador [`AgiProtocolVerifier`] ativo do `BrokerDaemon`.
+    #[must_use]
+    pub fn agi_verifier(&self) -> &Arc<dyn AgiProtocolVerifier> {
+        &self.agi_verifier
     }
 
     /// Anexa explicitamente um cliente [`WardenClient`] ao `BrokerDaemon`.
@@ -414,6 +436,93 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                             reason: msg,
                         });
                     }
+                }
+            }
+        }
+
+        // 3c. Fail-closed verification of canonical AgiProtocolDispatchEnvelope (P8 -> P7-HLC -> P6)
+        // via AgiProtocolVerifier::verify_chain before OS barrier or external effect execution.
+        match job.extract_agi_protocol_envelope() {
+            Err(err) => {
+                let msg = err.to_string();
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Failed {
+                        reason: msg.clone(),
+                    },
+                    "agi_protocol_envelope_malformed",
+                )
+                .await?;
+                return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                    operation_id: op_hex,
+                    code: err.code(),
+                    reason: msg,
+                });
+            }
+            Ok(None) if self.config.is_agi_envelope_bypass_allowed_for_tests() => {
+                tracing::warn!(
+                    operation_id = %op_hex,
+                    "allow_insecure_no_agi_envelope_for_tests ativo em build de teste; ignorando verificação P8/P7/P6"
+                );
+            }
+            Ok(None) => {
+                let err = AgiProtocolError::new(
+                    AgiProtocolRejectionCode::UnverifiedIdentityScope,
+                    "efeito externo rejeitado fail-closed: AgiProtocolDispatchEnvelope (P8->P7-HLC->P6) ausente",
+                );
+                let msg = err.to_string();
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Failed {
+                        reason: msg.clone(),
+                    },
+                    "agi_protocol_envelope_missing",
+                )
+                .await?;
+                return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                    operation_id: op_hex,
+                    code: err.code(),
+                    reason: msg,
+                });
+            }
+            Ok(Some(envelope)) => {
+                if let Err(err) =
+                    arkhe_runtime_client::verify_actor_binding(&envelope, &job.requested_by)
+                {
+                    let msg = err.to_string();
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "agi_protocol_actor_mismatch",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                        operation_id: op_hex,
+                        code: err.code(),
+                        reason: msg,
+                    });
+                }
+                let observed_physical_ms = u64::try_from(now).unwrap_or(0).saturating_mul(1_000);
+                if let Err(err) = self
+                    .agi_verifier
+                    .verify_chain(&envelope, observed_physical_ms)
+                {
+                    let msg = err.to_string();
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "agi_protocol_envelope_rejected",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::RejectedByAgiProtocol {
+                        operation_id: op_hex,
+                        code: err.code(),
+                        reason: msg,
+                    });
                 }
             }
         }

@@ -15,6 +15,7 @@ arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
 arkhe-agi-lean-bridge.workspace = true
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
+arkhe-safety-transport.workspace = true
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
@@ -60,7 +61,7 @@ tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
-metrics = "0.24"
+metrics.workspace = true
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 
 [features]

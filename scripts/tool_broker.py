@@ -64,6 +64,94 @@ def strict_loopback_http_url(value, name="base_url"):
     return url.rstrip("/")
 
 
+def strict_https_or_loopback_url(url, label="url"):
+    cleaned = strict_printable_str(url, label, max_len=2048)
+    if any(c.isspace() for c in cleaned):
+        raise ValueError(f"{label} must use https:// or loopback http://")
+    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(f"{label} has an invalid port") from error
+    hostname = parsed.hostname
+    if (
+        parsed.scheme not in ("https", "http")
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "\\" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or (port is not None and not (1 <= port <= 65535))
+        or (parsed.scheme == "http" and hostname not in ("127.0.0.1", "localhost", "::1"))
+    ):
+        raise ValueError(f"{label} must use https:// or loopback http://")
+    return cleaned
+
+
+def parse_strict_json(raw: str | bytes):
+    """Parse JSON under strict AACA/F0.1 discipline (UTF-8, finite, unique NFC keys, no surrogates)."""
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8") from exc
+    elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8 without surrogates") from exc
+        text = raw
+    else:
+        raise ValueError("JSON input must be str or bytes")
+
+    def reject_nonfinite(token):
+        raise ValueError(f"nonfinite JSON constant: {token}")
+
+    def parse_finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"nonfinite JSON float overflow: {token}")
+        return value
+
+    def unique_nfc_pairs(pairs):
+        result = {}
+        seen_nfc = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("JSON object key contains invalid UTF-8/surrogate") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"duplicate JSON key after NFC normalization: {nfc_key!r}")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    parsed = json.loads(
+        text,
+        object_pairs_hook=unique_nfc_pairs,
+        parse_constant=reject_nonfinite,
+        parse_float=parse_finite_float,
+    )
+    stack = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
+
+
 class ToolBroker:
     """One instance per task/arm/attempt; same limits, independent counters.
 
@@ -86,7 +174,7 @@ class ToolBroker:
         self._clock = clock
         self._started = clock()
         self._deadline = self._started + wall
-        self._data = json.loads(json.dumps(data or {}, allow_nan=False))
+        self._data = parse_strict_json(json.dumps(data or {}, allow_nan=False))
         self._lock = RLock()
         self._grants = {}
         self._next_grant = 0
@@ -176,7 +264,7 @@ class ToolBroker:
             self._check()
             if process.returncode:
                 raise ValueError("tool rejected arguments")
-            result = json.loads(process.stdout)
+            result = parse_strict_json(process.stdout)
             self.events.append({"event": "tool_finished", "name": name, "call": self._calls})
             return result
 
@@ -236,4 +324,4 @@ if __name__ == "__main__":
     raw = sys.stdin.buffer.read(65537)
     if len(raw) > 65536:
         raise SystemExit("input too large")
-    print(json.dumps(worker(json.loads(raw)), allow_nan=False))
+    print(json.dumps(worker(parse_strict_json(raw)), allow_nan=False))

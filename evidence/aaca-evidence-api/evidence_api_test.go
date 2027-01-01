@@ -1222,3 +1222,37 @@ func BenchmarkGetEvidence304(b *testing.B) {
 		}
 	}
 }
+
+// TestConsumerAacaEvidencesPQCMigrationContract valida que a migração aditiva PQC
+// (20270101000002_aaca_evidences_pqc_algorithms.sql) expande signature_algorithm para o
+// conjunto fechado ('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65') sem enfraquecer
+// ENABLE/FORCE ROW LEVEL SECURITY ou introduzir Oracle VPD.
+func TestConsumerAacaEvidencesPQCMigrationContract(t *testing.T) {
+	migPath := filepath.Join("migrations", "20270101000002_aaca_evidences_pqc_algorithms.sql")
+	raw, err := os.ReadFile(migPath)
+	if err != nil {
+		t.Fatalf("falha ao ler migração PQC %s: %v", migPath, err)
+	}
+	pqcSQL := string(raw)
+
+	for _, required := range []string{
+		"SET LOCAL lock_timeout = '5s';",
+		"chk_aaca_evidences_signature_algorithm_pqc",
+		"('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65')",
+		"NOT VALID;",
+		"VALIDATE CONSTRAINT chk_aaca_evidences_signature_algorithm_pqc;",
+		"DROP CONSTRAINT IF EXISTS aaca_evidences_signature_algorithm_check;",
+		"ALTER TABLE aaca_evidences ENABLE ROW LEVEL SECURITY;",
+		"ALTER TABLE aaca_evidences FORCE ROW LEVEL SECURITY;",
+	} {
+		if !strings.Contains(pqcSQL, required) {
+			t.Fatalf("migração PQC %s não contém cláusula obrigatória %q", migPath, required)
+		}
+	}
+
+	// A composição da migração base + migração aditiva PQC DEVE continuar aprovada pelo auditor RLS.
+	combined := PostgresRLSMigrationSQL + "\n" + pqcSQL
+	if err := ValidatePostgresRLSMigration(combined); err != nil {
+		t.Fatalf("composição RLS + migração PQC deveria ser válida: %v", err)
+	}
+}

@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-QUANTUM_ENVELOPE_SCHEMA_VERSION = "1.0.0"
+QUANTUM_ENVELOPE_SCHEMA_VERSION = "1.1.0"
 
 VALID_EXECUTION_REGIMES = frozenset(
     {
@@ -62,6 +63,13 @@ _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX_SIG_RE = re.compile(r"^[0-9a-f]{64,16384}$")
 _RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
+FORBIDDEN_HISTORICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("btc_bech32m_bc1p", re.compile(r"\bbc1p[0-9a-z]{30,}\b", re.IGNORECASE)),
+    ("btc_bech32_bc1q", re.compile(r"\bbc1q[0-9a-z]{25,}\b", re.IGNORECASE)),
+    ("krackpot_ref", re.compile(r"\bkrackpot\b", re.IGNORECASE)),
+    ("puzzle71_ref", re.compile(r"\bpuzzle[\s_#-]*71\b", re.IGNORECASE)),
+)
+
 _REQUIRED_TOP_LEVEL_KEYS = frozenset(
     {
         "schema_version",
@@ -91,7 +99,7 @@ _REQUIRED_SIG_KEYS = frozenset(
     }
 )
 
-SCHEMA_PATH = Path(__file__).resolve().parents[4] / "schemas" / "quantum-execution-envelope.schema.json"
+SCHEMA_PATH = Path(__file__).resolve().parents[5] / "schemas" / "quantum-execution-envelope.schema.json"
 
 
 class QuantumEnvelopeError(ValueError):
@@ -116,8 +124,17 @@ def _is_valid_rfc3339(ts: Any) -> bool:
     return isinstance(ts, str) and bool(_RFC3339_RE.fullmatch(ts))
 
 
+def _check_forbidden_historical_patterns(text: str) -> None:
+    """Rejeita fail-closed referências históricas proibidas no conteúdo serializado."""
+    for label, pattern in FORBIDDEN_HISTORICAL_PATTERNS:
+        if pattern.search(text):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: referência proibida ({label}) detectada no envelope histórico."
+            )
+
+
 def _default_utc_timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def detect_qiskit_sdk_version() -> str:
@@ -155,8 +172,90 @@ def compute_circuit_ir_hash(ir_source: str) -> str:
     return hashlib.sha256(ir_source.encode("utf-8")).hexdigest()
 
 
+def _format_jcs_float(value: float) -> str:
+    """Formata float IEEE-754 segundo RFC 8785 (JCS / ECMAScript) com paridade Python↔Rust."""
+    if not math.isfinite(value):
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: valor numérico não finito rejeitado na canonicalização JSON: {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    if value.is_integer() and abs(value) < 9_007_199_254_740_992.0:
+        return str(int(value))
+
+    sign = "-" if value < 0.0 else ""
+    raw = repr(abs(value))
+    if "e" in raw or "E" in raw:
+        mantissa_str, exp_str = raw.lower().split("e", 1)
+        exp = int(exp_str)
+    else:
+        mantissa_str = raw
+        exp = 0
+
+    if "." in mantissa_str:
+        int_part, frac_part = mantissa_str.split(".", 1)
+        combined = int_part + frac_part
+        first_nonzero = 0
+        while first_nonzero < len(combined) and combined[first_nonzero] == "0":
+            first_nonzero += 1
+        digits = combined[first_nonzero:].rstrip("0")
+        exp += len(int_part) - first_nonzero - 1
+    else:
+        stripped = mantissa_str.lstrip("0")
+        digits = stripped.rstrip("0")
+        exp += len(stripped) - 1
+
+    k = len(digits)
+    n = exp + 1
+    if k <= n <= 21:
+        return f"{sign}{digits}{'0' * (n - k)}"
+    if 0 < n <= 21:
+        return f"{sign}{digits[:n]}.{digits[n:]}"
+    if -6 < n <= 0:
+        return f"{sign}0.{'0' * (-n)}{digits}"
+    exp_sign = "+" if exp >= 0 else "-"
+    if k == 1:
+        return f"{sign}{digits}e{exp_sign}{abs(exp)}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{exp_sign}{abs(exp)}"
+
+
+def _canonicalize_json_value(value: Any) -> str:
+    """Serializa valor JSON em forma canônica determinística (paridade byte-a-byte Python↔Rust)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _format_jcs_float(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonicalize_json_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for key in sorted(value.keys()):
+            if not isinstance(key, str):
+                raise QuantumEnvelopeError(
+                    f"FAIL_CLOSED: chave JSON não textual rejeitada na canonicalização: {key!r}"
+                )
+            parts.append(f"{json.dumps(key, ensure_ascii=False)}:{_canonicalize_json_value(value[key])}")
+        return "{" + ",".join(parts) + "}"
+    raise QuantumEnvelopeError(f"FAIL_CLOSED: tipo não serializável em JSON canônico: {type(value).__name__}")
+
+
+def compute_payload_canonical_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 canônico determinístico do objeto `payload` (paridade com Rust)."""
+    if not isinstance(payload, Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
+    canonical = _canonicalize_json_value(payload).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 canônico dos metadados de proveniência (paridade com Rust)."""
+    """Calcula SHA-256 canônico dos metadados de proveniência + hash canônico de `payload` (v1.1.0)."""
+    payload_canonical_sha256 = compute_payload_canonical_sha256(envelope["payload"])
     metadata = {
         "authority_eligible": envelope["authority_eligible"],
         "backend_name": envelope["backend_name"],
@@ -165,13 +264,14 @@ def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
         "circuit_ir_format": envelope["circuit_ir_format"],
         "execution_regime": envelope["execution_regime"],
         "noise_model_applied": envelope["noise_model_applied"],
+        "payload_canonical_sha256": payload_canonical_sha256,
         "provider": envelope["provider"],
         "schema_version": envelope["schema_version"],
         "sdk_version": envelope["sdk_version"],
         "seed": envelope["seed"],
         "shots": envelope["shots"],
     }
-    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = _canonicalize_json_value(metadata).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -276,6 +376,63 @@ def validate_quantum_execution_envelope(
     if not isinstance(sig["signature_hex"], str) or not _HEX_SIG_RE.fullmatch(sig["signature_hex"]):
         raise QuantumEnvelopeError("FAIL_CLOSED: provenance_signature.signature_hex inválido.")
 
+    if not isinstance(envelope["payload"], Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
+
+    payload_obj = envelope["payload"]
+    has_plasma_noise = False
+    if "plasma_noise" in payload_obj:
+        plasma_flag = payload_obj["plasma_noise"]
+        if not isinstance(plasma_flag, bool):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.plasma_noise deve ser booleano, obtido {plasma_flag!r}"
+            )
+        has_plasma_noise = plasma_flag
+
+    has_positive_density_perturb = False
+    if "density_perturb" in payload_obj:
+        dp_val = payload_obj["density_perturb"]
+        if (
+            isinstance(dp_val, bool)
+            or not isinstance(dp_val, int | float)
+            or not math.isfinite(float(dp_val))
+        ):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.density_perturb deve ser numérico finito, obtido {dp_val!r}"
+            )
+        if float(dp_val) < 0.0:
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.density_perturb deve ser >= 0.0, obtido {dp_val!r}"
+            )
+        has_positive_density_perturb = float(dp_val) > 0.0
+
+    if (has_plasma_noise or has_positive_density_perturb) and (
+        regime != "local_aer_noisy" or noise_applied is not True
+    ):
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: metadados de perturbação de plasma (plasma_noise/density_perturb > 0) "
+            "exigem execution_regime='local_aer_noisy' e noise_model_applied=True."
+        )
+
+    if "historical_archive" in payload_obj:
+        hist_flag = payload_obj["historical_archive"]
+        if not isinstance(hist_flag, bool):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.historical_archive deve ser booleano, obtido {hist_flag!r}"
+            )
+        if hist_flag is True:
+            circuit_source = payload_obj.get("circuit_source")
+            if not isinstance(circuit_source, str) or not circuit_source.strip():
+                raise QuantumEnvelopeError(
+                    "FAIL_CLOSED: envelope histórico deve incluir payload.circuit_source não vazio."
+                )
+            expected_circuit_hash = compute_circuit_ir_hash(circuit_source)
+            if envelope["circuit_hash"] != expected_circuit_hash:
+                raise QuantumEnvelopeError(
+                    "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
+                )
+            _check_forbidden_historical_patterns(_canonicalize_json_value(envelope))
+
     expected_digest = compute_provenance_payload_sha256(envelope)
     if sig["payload_sha256"] != expected_digest:
         raise QuantumEnvelopeError(
@@ -285,9 +442,6 @@ def validate_quantum_execution_envelope(
         raise QuantumEnvelopeError(
             "FAIL_CLOSED: signature_hex deve coincidir com payload_sha256 em sha256-envelope-digest-v1"
         )
-
-    if not isinstance(envelope["payload"], Mapping):
-        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
 
     resolved_schema = schema_path if schema_path is not None else SCHEMA_PATH
     if resolved_schema.is_file():
@@ -306,7 +460,11 @@ def validate_quantum_execution_envelope(
     return dict(envelope)
 
 
-def parse_quantum_envelope_json(raw_json: str | bytes) -> dict[str, Any]:
+def parse_quantum_envelope_json(
+    raw_json: str | bytes,
+    *,
+    schema_path: Path | None = None,
+) -> dict[str, Any]:
     """Faz parsing estrito de JSON rejeitando chaves duplicadas e valida o envelope."""
 
     def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -324,7 +482,57 @@ def parse_quantum_envelope_json(raw_json: str | bytes) -> dict[str, Any]:
     except Exception as exc:
         raise QuantumEnvelopeError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
 
-    return validate_quantum_execution_envelope(parsed)
+    return validate_quantum_execution_envelope(parsed, schema_path=schema_path)
+
+
+def validate_historical_quantum_envelope(
+    raw_json: str | bytes,
+    *,
+    schema_path: Path | None = None,
+) -> dict[str, Any]:
+    """Valida um envelope quântico histórico arquivado em modo estritamente fail-closed.
+
+    Exige:
+    - Ausência de endereços BTC (`bc1p...`/`bc1q...`) e referências sanitizadas
+      (`krackpot`, `puzzle 71`) em todo o conteúdo serializado.
+    - Conformidade integral com `schemas/quantum-execution-envelope.schema.json`
+      e `authority_eligible === false`.
+    - Marcador explícito `payload.historical_archive === true`.
+    - Integridade criptográfica entre `payload.circuit_source` e `circuit_hash`.
+    """
+    if isinstance(raw_json, bytes):
+        try:
+            raw_text = raw_json.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise QuantumEnvelopeError(f"FAIL_CLOSED: encoding UTF-8 inválido: {exc}") from exc
+    elif isinstance(raw_json, str):
+        raw_text = raw_json
+    else:
+        raise QuantumEnvelopeError("FAIL_CLOSED: envelope histórico deve ser str ou bytes JSON.")
+
+    _check_forbidden_historical_patterns(raw_text)
+
+    envelope = parse_quantum_envelope_json(raw_text, schema_path=schema_path)
+    payload = envelope["payload"]
+
+    if payload.get("historical_archive") is not True:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: envelope histórico deve declarar payload.historical_archive === true."
+        )
+
+    circuit_source = payload.get("circuit_source")
+    if not isinstance(circuit_source, str) or not circuit_source.strip():
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: envelope histórico deve incluir payload.circuit_source não vazio."
+        )
+
+    expected_circuit_hash = compute_circuit_ir_hash(circuit_source)
+    if envelope["circuit_hash"] != expected_circuit_hash:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
+        )
+
+    return envelope
 
 
 def build_quantum_execution_envelope(
@@ -343,6 +551,8 @@ def build_quantum_execution_envelope(
     signer_id: str = "arkhe-rf-quantum-adapter",
     signed_at: str | None = None,
     payload: Mapping[str, Any] | None = None,
+    plasma_noise: bool | None = None,
+    density_perturb: float | None = None,
 ) -> dict[str, Any]:
     """Constrói, assina e valida fail-closed um envelope de execução quântica."""
     if authority_eligible is not False:
@@ -354,6 +564,11 @@ def build_quantum_execution_envelope(
         (execution_regime != "local_aer_ideal") if noise_model_applied is None else noise_model_applied
     )
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
+    merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
+    if plasma_noise is not None:
+        merged_payload["plasma_noise"] = plasma_noise
+    if density_perturb is not None:
+        merged_payload["density_perturb"] = density_perturb
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
@@ -375,7 +590,7 @@ def build_quantum_execution_envelope(
             "signer_id": signer_id,
             "signed_at": resolved_signed_at,
         },
-        "payload": dict(payload) if payload is not None else {},
+        "payload": merged_payload,
     }
 
     digest = compute_provenance_payload_sha256(envelope)
@@ -680,6 +895,7 @@ class AzureQuantumAdapter:
 __all__ = [
     "AerSimulatorAdapter",
     "AzureQuantumAdapter",
+    "FORBIDDEN_HISTORICAL_PATTERNS",
     "IbmQuantumRuntimeAdapter",
     "QUANTUM_ENVELOPE_SCHEMA_VERSION",
     "QuantumEnvelopeError",
@@ -691,9 +907,11 @@ __all__ = [
     "VALID_PROVIDERS",
     "build_quantum_execution_envelope",
     "compute_circuit_ir_hash",
+    "compute_payload_canonical_sha256",
     "compute_provenance_payload_sha256",
     "detect_qiskit_sdk_version",
     "export_circuit_openqasm3",
     "parse_quantum_envelope_json",
+    "validate_historical_quantum_envelope",
     "validate_quantum_execution_envelope",
 ]

@@ -4767,8 +4767,43 @@ def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
 
 
 def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> None:
-    """Guarda consumidor AST (F0.1): proíbe `json.loads(...)` em patchwork_audit, independent_assurance e blind_replication_cli."""
+    """Guarda consumidor AST (F0.1 + regex `$` com `.match()`): proíbe `json.loads(...)` em patchwork_audit, independent_assurance e blind_replication_cli, e proíbe regex terminada em `$` invocada com `.match(...)` nos módulos normativos de avaliação."""
     import ast
+
+    def _ends_with_unescaped_dollar(pattern: str) -> bool:
+        if not pattern.endswith("$"):
+            return False
+        trailing_backslashes = 0
+        idx = len(pattern) - 2
+        while idx >= 0 and pattern[idx] == "\\":
+            trailing_backslashes += 1
+            idx -= 1
+        return trailing_backslashes % 2 == 0
+
+    def _is_re_compile_dollar_call(
+        call_node: ast.AST,
+        re_aliases: set[str],
+        compile_aliases: set[str],
+    ) -> str | None:
+        if not isinstance(call_node, ast.Call) or not call_node.args:
+            return None
+        func = call_node.func
+        is_compile = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "compile"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in re_aliases
+        ) or (isinstance(func, ast.Name) and func.id in compile_aliases)
+        if not is_compile:
+            return None
+        first_arg = call_node.args[0]
+        if (
+            isinstance(first_arg, ast.Constant)
+            and isinstance(first_arg.value, str)
+            and _ends_with_unescaped_dollar(first_arg.value)
+        ):
+            return first_arg.value
+        return None
 
     runtime_root = Path(__file__).resolve().parents[1]
     guarded_relative_paths = (
@@ -4776,8 +4811,15 @@ def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> N
         Path("arkhe_runtime") / "independent_assurance.py",
         Path("scripts") / "blind_replication_cli.py",
     )
+    regex_guarded_relative_paths = (
+        *guarded_relative_paths,
+        Path("arkhe_runtime") / "agi_eval_protocol.py",
+        Path("arkhe_runtime") / "eval_harness" / "agent_suite_50.py",
+        Path("arkhe_runtime") / "eval_harness" / "trajectory_claim_registry.py",
+    )
     violations: list[str] = []
     missing_strict_parser: list[str] = []
+    regex_match_violations: list[str] = []
 
     for rel_path in guarded_relative_paths:
         module_path = runtime_root / rel_path
@@ -4835,6 +4877,88 @@ def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> N
         if not calls_strict_json_loads:
             missing_strict_parser.append(str(rel_path))
 
+    for rel_path in regex_guarded_relative_paths:
+        module_path = runtime_root / rel_path
+        assert module_path.is_file(), f"Módulo normativo de avaliação ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        re_module_aliases: set[str] = set()
+        re_compile_aliases: set[str] = set()
+        re_match_aliases: set[str] = set()
+        dollar_anchored_regex_vars: dict[str, str] = {}
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "re":
+                        re_module_aliases.add(alias.asname or "re")
+            elif isinstance(node, ast.ImportFrom) and node.module == "re":
+                for alias in node.names:
+                    if alias.name == "compile":
+                        re_compile_aliases.add(alias.asname or "compile")
+                    elif alias.name == "match":
+                        re_match_aliases.add(alias.asname or "match")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                pattern = _is_re_compile_dollar_call(
+                    node.value, re_module_aliases, re_compile_aliases
+                )
+                if pattern is not None:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            dollar_anchored_regex_vars[target.id] = pattern
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                pattern = _is_re_compile_dollar_call(
+                    node.value, re_module_aliases, re_compile_aliases
+                )
+                if pattern is not None and isinstance(node.target, ast.Name):
+                    dollar_anchored_regex_vars[node.target.id] = pattern
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "match":
+                if isinstance(func.value, ast.Name) and func.value.id in dollar_anchored_regex_vars:
+                    regex_match_violations.append(
+                        f"{rel_path}:{node.lineno}: `{func.value.id}.match(...)` usado com regex terminada em `$` "
+                        f"({dollar_anchored_regex_vars[func.value.id]!r}); use `.fullmatch(...)` ou `\\Z`"
+                    )
+                else:
+                    inline_pattern = _is_re_compile_dollar_call(
+                        func.value, re_module_aliases, re_compile_aliases
+                    )
+                    if inline_pattern is not None:
+                        regex_match_violations.append(
+                            f"{rel_path}:{node.lineno}: `re.compile({inline_pattern!r}).match(...)` usado com `$`; "
+                            "use `.fullmatch(...)` ou `\\Z`"
+                        )
+                    elif (
+                        isinstance(func.value, ast.Name)
+                        and func.value.id in re_module_aliases
+                        and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and _ends_with_unescaped_dollar(node.args[0].value)
+                    ):
+                        regex_match_violations.append(
+                            f"{rel_path}:{node.lineno}: `{func.value.id}.match({node.args[0].value!r}, ...)` "
+                            "usado com `$`; use `.fullmatch(...)` ou `\\Z`"
+                        )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id in re_match_aliases
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and _ends_with_unescaped_dollar(node.args[0].value)
+            ):
+                regex_match_violations.append(
+                    f"{rel_path}:{node.lineno}: `{func.id}({node.args[0].value!r}, ...)` "
+                    "usado com `$`; use `.fullmatch(...)` ou `\\Z`"
+                )
+
     assert not violations, (
         "Módulos Patchwork/Assurance/CLI devem usar exclusivamente "
         f"`strict_json_loads` (F0.1); violações AST encontradas: {violations}"
@@ -4842,6 +4966,10 @@ def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> N
     assert not missing_strict_parser, (
         "Módulos Patchwork/Assurance/CLI devem invocar `strict_json_loads`: "
         f"ausente em {missing_strict_parser}"
+    )
+    assert not regex_match_violations, (
+        "Módulos normativos de avaliação não podem chamar `.match(...)` em regex terminada em `$` "
+        f"(aceita `\\n` final em Python); violações AST encontradas: {regex_match_violations}"
     )
 
 
@@ -5147,3 +5275,30 @@ def test_agi_eval_protocol_bytes32_validators_reject_whitespace_and_uppercase(
         _validate_bytes32_hex(bad_bytes32, field_name="claim_hash")
     with pytest.raises(AgiEvalProtocolError):
         _validate_asm_g2_bytes32_hex(bad_bytes32, field_name="receipt_digest")
+
+
+@pytest.mark.parametrize(
+    ("test_path", "bad_test_name"),
+    [
+        ("cognition/arkhe-runtime/tests/test_agi_eval_protocol.py", "test_valid_case\n"),
+        ("cognition/arkhe-runtime/tests/test_agi_eval_protocol.py", "test_valid_case\r\n"),
+        ("contracts/agievm/test/ActionGate.t.sol", "testValidSolidity\n"),
+        ("evidence/arkhe-wormgraph/src/lib.rs", "test_rust_case\n"),
+    ],
+)
+def test_patchwork_executable_evidence_ref_rejects_trailing_newline_test_name(
+    test_path: str,
+    bad_test_name: str,
+) -> None:
+    """Consumidor fail-closed: ExecutableEvidenceRef deve rejeitar `test_name` com quebra de linha final."""
+    from arkhe_runtime.patchwork_audit import ExecutableEvidenceRef, PatchworkAuditError
+
+    with pytest.raises(PatchworkAuditError) as exc_info:
+        ExecutableEvidenceRef(test_path=test_path, test_name=bad_test_name)
+    assert exc_info.value.reason == "invalid_executable_evidence_name"
+
+    clean_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_valid_case",
+    )
+    assert clean_ref.test_name == "test_valid_case"

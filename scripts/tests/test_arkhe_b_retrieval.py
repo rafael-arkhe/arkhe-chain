@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 import arkhe_b_retrieval as adapter
 from generality_pilot import digest
 from prompt_firewall import PromptInjectionDetected, build_structured_messages
+from tool_broker import ToolBroker
 
 
 class LiveRetrievalTests(unittest.TestCase):
@@ -558,6 +560,41 @@ class LiveRetrievalTests(unittest.TestCase):
             digest(canonical_messages_digest_input(msgs_a)),
             digest(canonical_messages_digest_input(msgs_b)),
         )
+
+    def test_verify_pinned_nli_model_rejects_all_zero_digest(self):
+        with self.assertRaises(ValueError):
+            adapter.verify_pinned_nli_model({"sha256": "0" * 64})
+
+    def test_retrieval_call_and_seal_evidence_reject_non_strict_json(self):
+        bad_payloads = [
+            ("nan_constant", b'{"score": NaN}'),
+            ("float_overflow", b'{"score": 1e309}'),
+            ("negative_float_overflow", b'{"score": -1e309}'),
+            ("duplicate_keys", b'{"phase": "a", "phase": "b"}'),
+            ("nfc_key_collision", b'{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("lone_surrogate", b'{"bad": "\\ud800"}'),
+            ("invalid_utf8", b'{"bad": "\xff"}'),
+        ]
+        evidence = {
+            "trust": self.exe,
+            "worker_key_file": self.exe,
+            "log_key_file": self.exe,
+            "journal": self.root / "journal",
+        }
+        out_dir = self.root / "seal-out"
+        out_dir.mkdir()
+        for label, stdout_bytes in bad_payloads:
+            completed = subprocess.CompletedProcess([], 0, stdout=stdout_bytes, stderr=b"")
+            with self.subTest(fn="retrieval_call", case=label):
+                broker = ToolBroker(self.limits)
+                with patch.object(adapter.subprocess, "run", return_value=completed):
+                    with self.assertRaises(ValueError):
+                        adapter.retrieval_call(self.exe, {"query": "test"}, broker)
+            with self.subTest(fn="seal_evidence", case=label):
+                broker = ToolBroker(self.limits)
+                with patch.object(adapter.subprocess, "run", return_value=completed):
+                    with self.assertRaises(ValueError):
+                        adapter.seal_evidence(self.exe, out_dir, evidence, broker)
 
 
 if __name__ == "__main__":

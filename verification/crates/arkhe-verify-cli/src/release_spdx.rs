@@ -200,7 +200,7 @@ pub(crate) fn run_verify_spdx(
     use arkhe_core::formal_proof::{LicenseInput, SbomIssuerSignature};
     use arkhe_governance::{
         license_policy::{load_trust_store_from_json, load_verified_license_policy},
-        policy_bundle::SignedPolicyBundle,
+        policy_bundle::parse_signed_policy_bundle_json,
     };
     use arkhe_verify_core::license::{
         evaluate, evaluate_spdx_document, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
@@ -216,7 +216,10 @@ pub(crate) fn run_verify_spdx(
         .context("system clock overflow")?,
     };
     let bundle_bytes = bounded_release_read(policy_bundle_path, 512 * 1024)?;
-    let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
+    let bundle_json =
+        std::str::from_utf8(&bundle_bytes).context("policy bundle file is not valid UTF-8")?;
+    let bundle = parse_signed_policy_bundle_json(bundle_json)
+        .map_err(anyhow::Error::msg)
         .with_context(|| format!("parse policy bundle {policy_bundle_path}"))?;
     let trust_bytes = bounded_release_read(trust_store_path, 65_536)?;
     let trust_json =
@@ -559,6 +562,252 @@ mod tests {
         assert!(
             format!("{err:#}").contains("duplicate JSON object key"),
             "esperava erro de chave duplicada no relatório Sigstore, obtido: {err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_verify_spdx_rejects_duplicate_keys_and_unknown_fields_in_bundle_and_trust_store() {
+        use arkhe_core::formal_proof::LicensePolicy;
+        use arkhe_governance::license_policy::{
+            adopted_obligation_table, sign_license_policy_bundle,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-spdx-strict-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+        let gov_key_alt = SigningKey::from_bytes(&[52u8; 32]);
+        let sbom_key = SigningKey::from_bytes(&[53u8; 32]);
+        let (obligations, permitted_obligations) = adopted_obligation_table();
+        let policy = LicensePolicy {
+            version: 1,
+            obligations,
+            permitted_obligations,
+            require_zk: false,
+            zk_config: None,
+            require_tee: false,
+            tee_config: None,
+            trusted_sbom_issuers: BTreeMap::from([(
+                "release-sbom-issuer-v1".into(),
+                sbom_key.verifying_key().to_bytes(),
+            )]),
+            sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
+        };
+        let bundle = sign_license_policy_bundle(
+            &policy,
+            2,
+            1,
+            "arkhe-governance",
+            "gov-root-v1",
+            1_000,
+            2_000,
+            &gov_key,
+        )
+        .unwrap();
+        let valid_bundle_json = serde_json::to_string(&bundle).unwrap();
+        let valid_trust_json = serde_json::json!({
+            "gov-root-v1": hex::encode(gov_key.verifying_key().to_bytes()),
+        })
+        .to_string();
+
+        let valid_bundle_path = dir.join("bundle-valid.json");
+        let valid_trust_path = dir.join("trust-valid.json");
+        std::fs::write(&valid_bundle_path, &valid_bundle_json).unwrap();
+        std::fs::write(&valid_trust_path, &valid_trust_json).unwrap();
+
+        // Baseline válido passa em --verify-bundle-only.
+        let ok = run_verify_spdx(
+            valid_bundle_path.to_str().unwrap(),
+            valid_trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect("bundle e trust store válidos devem ser aceitos");
+        assert_eq!(ok["status"], serde_json::json!("bundle_verified"));
+
+        // 1. Chave duplicada no SignedPolicyBundle deve falhar fechado.
+        let dup_bundle_json =
+            valid_bundle_json.replacen("\"version\":2", "\"version\":1,\"version\":2", 1);
+        let dup_bundle_path = dir.join("bundle-dup.json");
+        std::fs::write(&dup_bundle_path, &dup_bundle_json).unwrap();
+        let err = run_verify_spdx(
+            dup_bundle_path.to_str().unwrap(),
+            valid_trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect_err("SignedPolicyBundle com chave duplicada deve falhar fechado");
+        assert!(
+            format!("{err:#}").contains("duplicate JSON object key"),
+            "erro inesperado: {err:#}"
+        );
+
+        // 2. Campo desconhecido no SignedPolicyBundle deve falhar fechado.
+        let mut bundle_obj = serde_json::to_value(&bundle)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        bundle_obj.insert("injected_policy_override".into(), serde_json::json!(true));
+        let unknown_bundle_path = dir.join("bundle-unknown.json");
+        std::fs::write(
+            &unknown_bundle_path,
+            serde_json::to_string(&serde_json::Value::Object(bundle_obj)).unwrap(),
+        )
+        .unwrap();
+        let err = run_verify_spdx(
+            unknown_bundle_path.to_str().unwrap(),
+            valid_trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect_err("SignedPolicyBundle com campo desconhecido deve falhar fechado");
+        assert!(
+            format!("{err:#}").contains("unknown field"),
+            "erro inesperado: {err:#}"
+        );
+
+        // 3. key_id duplicado no TrustStore deve falhar fechado.
+        let dup_trust_json = format!(
+            r#"{{"gov-root-v1":"{}","gov-root-v1":"{}"}}"#,
+            hex::encode(gov_key_alt.verifying_key().to_bytes()),
+            hex::encode(gov_key.verifying_key().to_bytes()),
+        );
+        let dup_trust_path = dir.join("trust-dup.json");
+        std::fs::write(&dup_trust_path, &dup_trust_json).unwrap();
+        let err = run_verify_spdx(
+            valid_bundle_path.to_str().unwrap(),
+            dup_trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect_err("TrustStore com key_id duplicado deve falhar fechado");
+        assert!(
+            format!("{err:#}").contains("duplicate JSON object key"),
+            "erro inesperado: {err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_release_spdx_rejects_duplicate_bundle_keys() {
+        use arkhe_core::formal_proof::LicensePolicy;
+        use arkhe_governance::license_policy::{
+            adopted_obligation_table, sign_license_policy_bundle,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-spdx-dup-bundle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+        let sbom_key = SigningKey::from_bytes(&[52u8; 32]);
+        let (obligations, permitted_obligations) = adopted_obligation_table();
+        let policy = LicensePolicy {
+            version: 1,
+            obligations,
+            permitted_obligations,
+            require_zk: false,
+            zk_config: None,
+            require_tee: false,
+            tee_config: None,
+            trusted_sbom_issuers: BTreeMap::from([(
+                "release-sbom-issuer-v1".into(),
+                sbom_key.verifying_key().to_bytes(),
+            )]),
+            sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
+        };
+        let bundle = sign_license_policy_bundle(
+            &policy,
+            1,
+            1,
+            "arkhe-governance",
+            "gov-root-v1",
+            1_000,
+            2_000,
+            &gov_key,
+        )
+        .unwrap();
+
+        let trust_path = dir.join("trust.json");
+        std::fs::write(
+            &trust_path,
+            serde_json::json!({
+                "gov-root-v1": hex::encode(gov_key.verifying_key().to_bytes())
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Injetar chave duplicada dentro de `payload.statements` (onde `serde_json::Value`
+        // aceitaria last-key-wins sem o parser F0.1 `parse_json_value_no_duplicate_keys`).
+        let canonical_json = serde_json::to_string(&bundle).unwrap();
+        let dup_json = canonical_json.replacen(
+            r#""require_zk":false"#,
+            r#""require_zk":true,"require_zk":false"#,
+            1,
+        );
+        assert_ne!(canonical_json, dup_json);
+        let bundle_path = dir.join("bundle-dup.json");
+        std::fs::write(&bundle_path, dup_json).unwrap();
+
+        let err = run_verify_spdx(
+            bundle_path.to_str().unwrap(),
+            trust_path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            Some(1_500),
+            true,
+            false,
+        )
+        .expect_err("run_verify_spdx deve rejeitar chaves duplicadas no SignedPolicyBundle (F0.1)");
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "esperava rejeição por chave JSON duplicada no bundle, obtido: {err_chain}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

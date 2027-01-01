@@ -3,7 +3,48 @@
 import argparse
 import hashlib
 import json
+import math
+import re
+import unicodedata
 from pathlib import Path
+
+_PLACEHOLDER_EXACT = frozenset(
+    {
+        "todo",
+        "tbd",
+        "tba",
+        "wip",
+        "n/a",
+        "na",
+        "ok",
+        "lgtm",
+        "none",
+        "null",
+        "nil",
+        "unknown",
+        "anonymous",
+        "anon",
+        "redacted",
+        "desconhecido",
+        "desconhecida",
+        "indefinido",
+        "indefinida",
+        "placeholder",
+        "nenhuma",
+        "nenhum",
+        "a definir",
+        "pendente",
+        "pending",
+        "teste",
+        "test",
+        "...",
+        "---",
+    }
+)
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:todo|tbd|tba|placeholder|wip|preencher|a\s+definir)\b",
+    re.IGNORECASE,
+)
 
 
 def sha_file(path):
@@ -15,18 +56,65 @@ def sha_file(path):
 
 
 def parse(text):
+    if isinstance(text, bytes):
+        try:
+            decoded = text.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8") from exc
+    elif isinstance(text, str):
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("JSON input must be valid UTF-8 without surrogates") from exc
+        decoded = text
+    else:
+        raise ValueError("JSON input must be str or bytes")
+
     def unique(pairs):
         result = {}
+        seen_nfc = set()
         for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("JSON object key contains invalid UTF-8/surrogate") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
             if key in result:
                 raise ValueError("duplicate JSON key")
+            if nfc_key in seen_nfc:
+                raise ValueError("duplicate JSON key after NFC normalization")
+            seen_nfc.add(nfc_key)
             result[key] = value
         return result
 
     def nonfinite(_):
         raise ValueError("nonfinite JSON")
 
-    return json.loads(text, object_pairs_hook=unique, parse_constant=nonfinite)
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite JSON float overflow")
+        return value
+
+    parsed = json.loads(
+        decoded,
+        object_pairs_hook=unique,
+        parse_constant=nonfinite,
+        parse_float=finite_float,
+    )
+    stack = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("decoded JSON string contains invalid UTF-8/surrogate") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return parsed
 
 
 def read(path):
@@ -84,6 +172,51 @@ def result_rows(path):
     return rows
 
 
+def _is_placeholder_identifier(value):
+    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
+    if not stripped:
+        return True
+    unwrapped = re.sub(r"^[\[\(<]+|[\]\)>]+$", "", stripped).strip()
+    for candidate in (stripped, unwrapped):
+        if not candidate or candidate in _PLACEHOLDER_EXACT:
+            return True
+        if _PLACEHOLDER_PREFIX_RE.search(candidate):
+            return True
+    compact = re.sub(r"\s+", "", stripped)
+    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
+        return True
+    if not any(ch.isalnum() for ch in compact):
+        return True
+    return False
+
+
+def validate_submission_metadata(claimed):
+    if not isinstance(claimed, dict):
+        raise ValueError("submission metadata must be a JSON object")
+    submission_kind = claimed.get("submission_kind")
+    if type(submission_kind) is not str or submission_kind not in (
+        "EXTERNAL_REVIEW",
+        "ORGANIZER_SELF_TEST",
+    ):
+        raise ValueError("submission kind required")
+    for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
+        if type(claimed.get(key)) is not bool:
+            raise ValueError("explicit source-access/independence declarations required")
+    if submission_kind == "ORGANIZER_SELF_TEST" and (
+        claimed["no_prior_implementation_access"]
+        or claimed["organization_independent_of_original_authors"]
+    ):
+        raise ValueError(
+            "ORGANIZER_SELF_TEST cannot claim no prior implementation access or "
+            "organizational independence"
+        )
+    for key in ("reviewer_id", "organization"):
+        value = claimed.get(key)
+        if type(value) is not str or not value.strip() or _is_placeholder_identifier(value):
+            raise ValueError("reviewer identity and organization declaration required")
+    return claimed
+
+
 def grade(package, returned, submission, implementation):
     public = package / "public"
     private = package / "private"
@@ -97,14 +230,7 @@ def grade(package, returned, submission, implementation):
     for name, expected in manifest["files_sha256"].items():
         if sha_file(public / name) != expected:
             raise ValueError("public package file changed")
-    claimed = parse(read(submission))
-    if claimed.get("submission_kind") not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
-        raise ValueError("submission kind required")
-    for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
-        if type(claimed.get(key)) is not bool:
-            raise ValueError("explicit source-access/independence declarations required")
-    if not claimed.get("reviewer_id") or not claimed.get("organization"):
-        raise ValueError("reviewer identity and organization declaration required")
+    claimed = validate_submission_metadata(parse(read(submission)))
     source_hash = sha_file(implementation)
     if claimed.get("implementation_sha256") != source_hash:
         raise ValueError("submitted source hash mismatch")

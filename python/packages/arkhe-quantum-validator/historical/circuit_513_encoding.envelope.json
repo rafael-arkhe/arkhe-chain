@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.1.0",
+  "execution_regime": "local_aer_ideal",
+  "provider": "qiskit_statevector_sampler",
+  "backend_name": "historical_static_circuit",
+  "sdk_version": "openqasm2-historical-archive",
+  "circuit_ir_format": "openqasm3",
+  "circuit_hash": "a48e1b2f6ee22d65a81f6f71375608e5da14c877664a477f2bd02f8f08b40610",
+  "seed": null,
+  "shots": 1,
+  "calibration_timestamp": null,
+  "noise_model_applied": false,
+  "authority_eligible": false,
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "bc23a1171ce379b72123f6bd4c2a40932436709c8e7cc98e599d047f82105318",
+    "signature_hex": "bc23a1171ce379b72123f6bd4c2a40932436709c8e7cc98e599d047f82105318",
+    "signer_id": "arkhe-historical-quantum-archive",
+    "signed_at": "2026-12-30T00:00:00Z"
+  },
+  "payload": {
+    "historical_archive": true,
+    "legacy_origin": "rafael-arkhe/arkhe@be43485e:arkhe-monorepo/circuit_513_encoding.qasm",
+    "legacy_source_sha256": "75896eb55b4c98400bb31bdbd5e7c4dfc5fe62d56c039b9eb3d0d101c92442b9",
+    "legacy_ir_dialect": "openqasm2",
+    "description": "Circuito estático histórico de codificação QEC [[5,1,3]] (5 qubits) arquivado sem elegibilidade de autoridade.",
+    "canonical_replacement": "arkhe_quantum_validator.circuit_513_encoding",
+    "circuit_source": "// openqasm3-fallback-from-qasm2\nOPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[5];\ncx q[3],q[4];\ncx q[0],q[4];\nh q[4];\nsdg q[4];\nh q[3];\ncx q[3],q[4];\nsdg q[4];\nsdg q[4];\nsdg q[4];\nh q[3];\ncx q[0],q[3];\nsdg q[3];\nsdg q[3];\nh q[3];\nsdg q[3];\nh q[3];\nh q[2];\ncx q[2],q[4];\nh q[2];\nh q[2];\nh q[1];\ncx q[1],q[3];\nh q[1];\ncx q[2],q[1];\nh q[1];\nswap q[1],q[0];\nh q[1];\ncx q[1],q[4];\nh q[1];\ncx q[3],q[1];\ncx q[2],q[1];\nh q[1];"
+  }
+}

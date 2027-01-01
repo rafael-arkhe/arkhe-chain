@@ -6,6 +6,9 @@
 
 use arkhe_barrier::Channel;
 use arkhe_core::Digest32;
+use arkhe_runtime_client::{
+    AgiProtocolDispatchEnvelope, AgiProtocolError, AgiProtocolRejectionCode,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +43,32 @@ pub struct LeasedBrokerJob {
     pub fence: i64,
     pub attempts: i32,
     pub owner_token: Uuid,
+}
+
+impl LeasedBrokerJob {
+    /// Extrai e desserializa de forma estrita (`deny_unknown_fields`) o contrato canônico
+    /// [`AgiProtocolDispatchEnvelope`] transportado no payload do job cercado.
+    pub fn extract_agi_protocol_envelope(
+        &self,
+    ) -> Result<Option<AgiProtocolDispatchEnvelope>, AgiProtocolError> {
+        let Some(raw) = self.payload.get("agi_protocol_envelope") else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value::<AgiProtocolDispatchEnvelope>(raw.clone())
+            .map(Some)
+            .map_err(|err| {
+                AgiProtocolError::new(
+                    AgiProtocolRejectionCode::UnverifiedIdentityScope,
+                    format!(
+                        "AgiProtocolDispatchEnvelope malformado no job '{}': {err}",
+                        self.operation_id.to_hex()
+                    ),
+                )
+            })
+    }
 }
 
 /// Terminal or intermediate outcome recorded for a leased job.
@@ -1867,6 +1896,40 @@ impl InMemoryBrokerDispatchStore {
                 result: None,
             },
         );
+    }
+
+    /// Enfileira diretamente um [`arkhe_runtime::control_plane::FencedDispatchJob`] canônico,
+    /// propagando `agi_protocol_envelope` no payload para consumo pelo `BrokerDaemon`.
+    pub fn enqueue_fenced_job(
+        &self,
+        job: &arkhe_runtime::control_plane::FencedDispatchJob,
+    ) -> Result<(), String> {
+        let mut channels = Vec::with_capacity(job.required_channels.len());
+        for name in &job.required_channels {
+            channels.push(parse_channel(name)?);
+        }
+        let mut payload = job.payload.clone();
+        if let Some(ref envelope) = job.agi_protocol_envelope {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "agi_protocol_envelope".to_owned(),
+                    serde_json::to_value(envelope).map_err(|e| e.to_string())?,
+                );
+            }
+        }
+        self.enqueue_ready(
+            job.tenant_id.clone(),
+            job.requested_by.clone(),
+            job.operation_id,
+            job.policy_digest,
+            job.authorization_ref,
+            job.action.clone(),
+            job.scope.clone(),
+            channels,
+            payload,
+            job.admission_digest,
+        );
+        Ok(())
     }
 }
 

@@ -4795,6 +4795,55 @@ def test_f01_jcs_core_decode_strict_hex_bytes() -> None:
         decode_strict_hex_bytes("deadbeef", expected_len=7)
 
 
+def test_f01_jcs_core_parse_strict_hex_bytes() -> None:
+    """Guardrail #1: parse_strict_hex_bytes exige hex minúsculo de tamanho fixo e rejeita whitespace/\\n/maiúsculas."""
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        parse_strict_hex_bytes,
+    )
+
+    valid_hex64 = "0123456789abcdef" * 4
+    parsed = parse_strict_hex_bytes(valid_hex64, expected_bytes=32)
+    assert isinstance(parsed, bytes)
+    assert len(parsed) == 32
+    assert parsed == bytes.fromhex(valid_hex64)
+    assert parse_strict_hex_bytes("deadbeef", expected_bytes=4) == b"\xde\xad\xbe\xef"
+
+    invalid_hex64_cases: tuple[object, ...] = (
+        valid_hex64 + "\n",
+        "\n" + valid_hex64,
+        valid_hex64[:32] + "\n" + valid_hex64[32:],
+        valid_hex64[:32] + "\n" + valid_hex64[33:],
+        " " + valid_hex64,
+        valid_hex64 + " ",
+        valid_hex64[:32] + " " + valid_hex64[32:],
+        valid_hex64[:32] + "\t" + valid_hex64[32:],
+        valid_hex64[:32] + "\r" + valid_hex64[32:],
+        valid_hex64.upper(),
+        valid_hex64[:-1] + "F",
+        valid_hex64[:-2],
+        valid_hex64[:-1],
+        valid_hex64 + "00",
+        "0x" + valid_hex64,
+        "sha256:" + valid_hex64,
+        "",
+        "g" * 64,
+        None,
+        1234,
+        valid_hex64.encode("ascii"),
+    )
+    for bad in invalid_hex64_cases:
+        with pytest.raises(F01JcsCanonicalizationError) as exc_info:
+            parse_strict_hex_bytes(bad, expected_bytes=32)  # type: ignore[arg-type]
+        assert isinstance(exc_info.value, ValueError)
+        assert exc_info.value.invariant == "F0-I03"
+        assert exc_info.value.reason == "invalid_strict_hex"
+
+    for bad_expected_bytes in (0, -1, True, False, "32"):
+        with pytest.raises(F01JcsCanonicalizationError):
+            parse_strict_hex_bytes(valid_hex64, expected_bytes=bad_expected_bytes)  # type: ignore[arg-type]
+
+
 def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
     """Teste consumidor: load_model_pin e validate_promoted_pretraining_pin aceitam os.PathLike[str]."""
     import inspect

@@ -504,3 +504,183 @@ async fn rejects_oversized_payload_without_newline_and_times_out_silent_client()
         .expect("join servidor IPC")
         .expect("encerramento limpo");
 }
+
+#[tokio::test]
+async fn constitutional_ipc_rejects_duplicate_json_keys_and_unauthorized_uid() {
+    use arkhe_attestation_daemon::{
+        default_ipc_peer_policy, default_ipc_server_limits,
+        serve_unix_socket_with_persistence_policy_and_shutdown, LedgerMmrPersistence,
+        PeerAuthPolicy, RequestPolicyBindingProvider,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("dup_and_uid.sqlite");
+    let service = build_service(&db_path);
+    let my_uid = std::fs::metadata(tmp.path())
+        .expect("metadata tempdir")
+        .uid();
+
+    // 1. Política SO_PEERCRED vazia deve falhar fechado no bind do socket constitucional.
+    let empty_uid_sock = tmp.path().join("empty_uid.sock");
+    let empty_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_unix_socket_with_persistence_policy_and_shutdown(
+            &empty_uid_sock,
+            Arc::clone(&service),
+            Arc::new(LedgerMmrPersistence::new(Arc::clone(&service))),
+            Arc::new(RequestPolicyBindingProvider),
+            PeerAuthPolicy::new(vec![], None),
+            default_ipc_server_limits(),
+            std::future::pending(),
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("PeerAuthPolicy vazia deve falhar fechado imediatamente sem entrar em loop accept");
+    assert!(
+        empty_res.is_err(),
+        "PeerAuthPolicy vazia deve falhar fechado antes de escutar no socket constitucional"
+    );
+
+    // 2. UID não autorizado via SO_PEERCRED deve ter conexão derrubada fail-closed.
+    {
+        let unauth_sock = tmp.path().join("unauth_uid.sock");
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = unauth_sock.clone();
+        let svc_srv = Arc::clone(&service);
+        let server = tokio::spawn(async move {
+            serve_unix_socket_with_persistence_policy_and_shutdown(
+                &sock_srv,
+                Arc::clone(&svc_srv),
+                Arc::new(LedgerMmrPersistence::new(Arc::clone(&svc_srv))),
+                Arc::new(RequestPolicyBindingProvider),
+                PeerAuthPolicy::new(vec![my_uid.saturating_add(1)], None),
+                default_ipc_server_limits(),
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        wait_for_socket(&unauth_sock).await;
+
+        let mode = std::fs::metadata(&unauth_sock)
+            .expect("metadata do socket constitucional")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "socket constitucional deve ter permissão 0o600"
+        );
+
+        let unauth_err = send_ipc_command(&unauth_sock, &AttestationIpcCommand::Health)
+            .await
+            .expect_err("UID não autorizado deve ser rejeitado fail-closed via SO_PEERCRED");
+        assert!(
+            unauth_err.contains("FAIL_CLOSED"),
+            "erro de UID não autorizado deve indicar FAIL_CLOSED, obtido: {unauth_err}"
+        );
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("join servidor unauth")
+            .expect("encerramento limpo unauth");
+    }
+
+    // 3. Socket constitucional autorizado rejeita chaves JSON duplicadas (servidor + cliente).
+    {
+        let auth_sock = tmp.path().join("auth_dup_keys.sock");
+        let (tx, rx) = oneshot::channel::<()>();
+        let sock_srv = auth_sock.clone();
+        let svc_srv = Arc::clone(&service);
+        let server = tokio::spawn(async move {
+            serve_unix_socket_with_persistence_policy_and_shutdown(
+                &sock_srv,
+                Arc::clone(&svc_srv),
+                Arc::new(LedgerMmrPersistence::new(Arc::clone(&svc_srv))),
+                Arc::new(RequestPolicyBindingProvider),
+                default_ipc_peer_policy(),
+                default_ipc_server_limits(),
+                async move {
+                    let _ = rx.await;
+                },
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        wait_for_socket(&auth_sock).await;
+
+        // 3a. Chave duplicada na raiz do comando IPC constitucional.
+        let mut stream = UnixStream::connect(&auth_sock)
+            .await
+            .expect("conectar ao socket constitucional");
+        stream
+            .write_all(b"{\"cmd\":\"health\",\"cmd\":\"get_public_key\"}\n")
+            .await
+            .expect("enviar comando com chave duplicada");
+        stream.shutdown().await.expect("encerrar escrita");
+
+        let mut reader = BufReader::new(stream);
+        let mut response_line = String::new();
+        reader
+            .read_line(&mut response_line)
+            .await
+            .expect("ler resposta para chave duplicada");
+        let resp: AttestationIpcResponse =
+            serde_json::from_str(response_line.trim()).expect("desserializar resposta fail-closed");
+        assert!(
+            !resp.ok,
+            "comando JSON com chave duplicada deve ser rejeitado fail-closed: {resp:?}"
+        );
+        assert_eq!(
+            resp.error_code,
+            Some(AttestationIpcErrorCode::InvalidCommand),
+            "chave duplicada deve retornar InvalidCommand: {resp:?}"
+        );
+        let err_msg = resp.error.as_deref().unwrap_or_default();
+        assert!(
+            err_msg.contains("duplicate JSON object key"),
+            "mensagem deve indicar chave JSON duplicada, obtido: {err_msg}"
+        );
+
+        // 3b. Controle positivo: cliente legítimo continua sendo atendido.
+        let ok_health = send_ipc_command(&auth_sock, &AttestationIpcCommand::Health)
+            .await
+            .expect("Health autorizado deve responder");
+        assert!(ok_health.ok);
+
+        let _ = tx.send(());
+        server
+            .await
+            .expect("join servidor auth")
+            .expect("encerramento limpo auth");
+    }
+
+    // 4. Lado cliente (`send_ipc_command`): rejeita resposta JSON com chave duplicada.
+    {
+        let mock_sock = tmp.path().join("mock_dup_resp.sock");
+        let listener = tokio::net::UnixListener::bind(&mock_sock).expect("bind mock socket");
+        let mock_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept mock");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let _ = write_half.write_all(b"{\"ok\":true,\"ok\":false}\n").await;
+            let _ = write_half.shutdown().await;
+        });
+
+        let err = send_ipc_command(&mock_sock, &AttestationIpcCommand::Health)
+            .await
+            .expect_err("send_ipc_command deve rejeitar resposta JSON com chave duplicada");
+        mock_server.abort();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "erro do cliente deve indicar chave JSON duplicada, obtido: {err}"
+        );
+    }
+}

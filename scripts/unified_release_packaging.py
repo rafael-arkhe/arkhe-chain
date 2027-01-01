@@ -683,6 +683,189 @@ def _smoke_desktop_linux(root: Path) -> ReleaseSmokeStatus:
     )
 
 
+_DOCKERFILE_FROM_RE = re.compile(
+    r"^FROM\s+(?:--\S+\s+)*([^\s#]+)(?:\s+AS\s+\S+)?\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
+_DOCKERFILE_USER_RE = re.compile(r"^USER\s+([^\s#]+)", re.IGNORECASE)
+_DOCKERFILE_HEALTHCHECK_NONE_RE = re.compile(
+    r"^HEALTHCHECK\s+NONE(?:\s|$)",
+    re.IGNORECASE,
+)
+_DOCKERFILE_HEALTHCHECK_EXEC_RE = re.compile(
+    r"^HEALTHCHECK(?:\s+--[a-z-]+=[0-9a-zA-Z]+)*\s+CMD\s*(\[.*\])\s*$",
+    re.IGNORECASE,
+)
+_DOCKERFILE_FORBIDDEN_FINAL_STAGE_TOOLS_RE = re.compile(
+    r"(?:^|[\s;&|])(apt-get|bash|curl)(?:[\s;&|]|$)",
+    re.IGNORECASE,
+)
+_DISTROLESS_RUNTIME_DOCKERFILES: dict[str, str] = {
+    "ops/runtime/Dockerfile": "/usr/local/bin/arkhe-runtime",
+    "deploy/federation/Dockerfile.arkhe-runtime": "/usr/local/bin/arkhe-runtime",
+}
+_PROBE_READYZ_NON_DISTROLESS_DOCKERFILES: dict[str, tuple[str, ...]] = {
+    "ops/mcp/Dockerfile": ("node", "src/index.js", "--probe-readyz"),
+}
+
+
+def _extract_final_dockerfile_stage(text: str) -> list[str]:
+    """Extrai as instruções normalizadas do estágio final (último FROM) de um Dockerfile."""
+    stage: list[str] = []
+    buf = ""
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r").strip()
+        if not buf and (not line or line.startswith("#")):
+            continue
+        if line.endswith("\\"):
+            buf += line[:-1] + " "
+            continue
+        full = (buf + line).strip()
+        buf = ""
+        if not full:
+            continue
+        if re.match(r"^FROM\s+", full, re.IGNORECASE):
+            stage = [full]
+        elif stage:
+            stage.append(full)
+    if buf.strip() and stage:
+        stage.append(buf.strip())
+    return stage
+
+
+def _parse_healthcheck_exec_cmd(healthcheck_line: str) -> list[str] | None:
+    """Retorna o array JSON de `HEALTHCHECK ... CMD [...]` ou None se inválido/forma shell."""
+    match = _DOCKERFILE_HEALTHCHECK_EXEC_RE.match(healthcheck_line)
+    if match is None:
+        return None
+    try:
+        parsed = loads_strict_json(match.group(1))
+    except Exception:
+        return None
+    if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) for x in parsed):
+        return None
+    return parsed
+
+
+def _validate_dockerfile_hardening(rel_path: str, text: str) -> list[str]:
+    """Valida endurecimento fail-closed no estágio final de um Dockerfile."""
+    errors: list[str] = []
+    final_stage = _extract_final_dockerfile_stage(text)
+    if not final_stage:
+        return [f"Dockerfile inválido (sem instrução FROM): {rel_path}"]
+
+    final_from = final_stage[0]
+    from_match = _DOCKERFILE_FROM_RE.match(final_from)
+    if from_match is None:
+        return [f"Dockerfile inválido (FROM malformado '{final_from}'): {rel_path}"]
+    base_image = from_match.group(1).strip().strip("\"'")
+    base_lower = base_image.lower()
+    is_distroless = base_lower.startswith("gcr.io/distroless/") or "distroless" in base_lower
+    is_distroless_or_scratch = base_lower == "scratch" or is_distroless
+
+    # 1. Todos os Dockerfiles devem declarar USER não-root no estágio final.
+    final_user = ""
+    for line in final_stage[1:]:
+        user_match = _DOCKERFILE_USER_RE.match(line)
+        if user_match is not None:
+            final_user = user_match.group(1)
+    primary_user = final_user.split(":", 1)[0].strip().strip("\"'").lower()
+    if not primary_user:
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile '{rel_path}' não declara USER não-root no estágio final "
+            "(encontrado: '<ausente>')."
+        )
+    elif primary_user == "root" or (primary_user.isdigit() and int(primary_user) == 0):
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile '{rel_path}' proibido com USER root/0 (exige USER não-root) "
+            f"no estágio final (encontrado: '{final_user}')."
+        )
+
+    # 2. Extrair instruções HEALTHCHECK do estágio final.
+    final_healthchecks = [
+        line for line in final_stage[1:] if re.match(r"^HEALTHCHECK\s+", line, re.IGNORECASE)
+    ]
+    final_healthcheck = final_healthchecks[-1] if final_healthchecks else ""
+
+    if final_healthcheck and _DOCKERFILE_HEALTHCHECK_NONE_RE.match(final_healthcheck):
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile '{rel_path}' não pode desabilitar sonda com "
+            "`HEALTHCHECK NONE` no estágio final."
+        )
+
+    if is_distroless_or_scratch:
+        for hc_line in final_healthchecks:
+            hc_args = re.sub(r"^HEALTHCHECK\s+", "", hc_line, count=1, flags=re.IGNORECASE).strip()
+            if "cmd-shell" in hc_args.lower() or re.search(
+                r"\bCMD\s+(?!\[)", hc_args, re.IGNORECASE
+            ):
+                errors.append(
+                    f"FAIL_CLOSED: Dockerfile distroless/scratch '{rel_path}' sem shell não pode "
+                    f"declarar HEALTHCHECK baseado em CMD-SHELL/shell (encontrado: '{hc_line}')."
+                )
+
+    healthcheck_cmd = (
+        None
+        if not final_healthcheck or _DOCKERFILE_HEALTHCHECK_NONE_RE.match(final_healthcheck)
+        else _parse_healthcheck_exec_cmd(final_healthcheck)
+    )
+
+    # 3. Dockerfiles não-distroless exigem HEALTHCHECK ativo em forma exec JSON.
+    if not is_distroless_or_scratch and healthcheck_cmd is None:
+        errors.append(
+            f"FAIL_CLOSED: Dockerfile não-distroless '{rel_path}' deve declarar HEALTHCHECK "
+            f"ativo em forma exec JSON (CMD [...]) no estágio final "
+            f"(encontrado: '{final_healthcheck or '<ausente>'}')."
+        )
+
+    # 4. Dockerfiles de runtime/federação migrados para distroless + --probe-readyz.
+    if rel_path in _DISTROLESS_RUNTIME_DOCKERFILES:
+        expected_bin = _DISTROLESS_RUNTIME_DOCKERFILES[rel_path]
+        if base_lower != "gcr.io/distroless/cc-debian12:nonroot":
+            errors.append(
+                f"FAIL_CLOSED: '{rel_path}' deve usar 'gcr.io/distroless/cc-debian12:nonroot' "
+                f"no estágio final (encontrado: '{base_image}')."
+            )
+        if any(_DOCKERFILE_FORBIDDEN_FINAL_STAGE_TOOLS_RE.search(line) for line in final_stage):
+            errors.append(
+                f"FAIL_CLOSED: '{rel_path}' não deve instalar ou invocar apt-get/bash/curl "
+                "no estágio final."
+            )
+        if (
+            healthcheck_cmd is None
+            or expected_bin not in healthcheck_cmd
+            or "--probe-readyz" not in healthcheck_cmd
+        ):
+            errors.append(
+                f"FAIL_CLOSED: '{rel_path}' deve declarar HEALTHCHECK em forma exec JSON "
+                f"invocando '{expected_bin}' com '--probe-readyz' "
+                f"(encontrado: '{final_healthcheck or '<ausente>'}')."
+            )
+
+    # 5. Dockerfile MCP deve declarar HEALTHCHECK exec JSON com --probe-readyz sem curl/apt-get/bash.
+    if rel_path in _PROBE_READYZ_NON_DISTROLESS_DOCKERFILES:
+        expected_cmd = list(_PROBE_READYZ_NON_DISTROLESS_DOCKERFILES[rel_path])
+        if any(_DOCKERFILE_FORBIDDEN_FINAL_STAGE_TOOLS_RE.search(line) for line in final_stage):
+            errors.append(
+                f"FAIL_CLOSED: '{rel_path}' não deve instalar ou invocar apt-get/bash/curl "
+                "no estágio final."
+            )
+        if healthcheck_cmd != expected_cmd:
+            errors.append(
+                f"FAIL_CLOSED: '{rel_path}' deve declarar HEALTHCHECK em forma exec JSON "
+                f"{expected_cmd!r} (encontrado: '{final_healthcheck or '<ausente>'}')."
+            )
+
+    return errors
+
+
+def _validate_dockerfile_prod_hardening(rel: str, text: str) -> None:
+    """Valida endurecimento de produção no estágio final de um Dockerfile (fail-closed)."""
+    errors = _validate_dockerfile_hardening(rel, text)
+    if errors:
+        raise RuntimeError("\n".join(errors))
+
+
 def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
     compose_files = (
         "docker-compose.yml",
@@ -701,11 +884,14 @@ def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
         text = (root / rel).read_text(encoding="utf-8")
         if "services:" not in text:
             raise RuntimeError(f"Arquivo Compose inválido (sem bloco services): {rel}")
+        if rel == "docker-compose.yml" and '"curl"' in text:
+            raise RuntimeError(
+                f"FAIL_CLOSED: '{rel}' não deve depender de curl em healthchecks de imagens distroless."
+            )
         checked.append(rel)
     for rel in dockerfiles:
         text = (root / rel).read_text(encoding="utf-8")
-        if "FROM " not in text:
-            raise RuntimeError(f"Dockerfile inválido (sem instrução FROM): {rel}")
+        _validate_dockerfile_prod_hardening(rel, text)
         checked.append(rel)
     return ReleaseSmokeStatus(
         command="python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
@@ -743,12 +929,21 @@ def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
     )
 
 
-def _smoke_mcp_server(root: Path) -> ReleaseSmokeStatus:
+MCP_MANIFEST_SYNC_GUARD_TEST = "test_mcp_server_artifacts_synced_with_release_manifest"
+
+
+def _smoke_mcp_server(root: Path, *, generating_manifest: bool = False) -> ReleaseSmokeStatus:
     node = shutil.which("node")
     if node is None:
         raise RuntimeError("node é obrigatório para smoke test do MCP Server.")
+    cmd = [node, "--test"]
+    if generating_manifest:
+        # Durante `--generate`, o manifesto ainda está sendo recalculado; evita deadlock circular
+        # mantendo todos os testes funcionais fail-closed do MCP Server ativos.
+        cmd.append(f"--test-skip-pattern=^{MCP_MANIFEST_SYNC_GUARD_TEST}$")
+    cmd.append(str(root / "integrations/mcp-server/tests/health.test.mjs"))
     proc = subprocess.run(
-        [node, "--test", str(root / "integrations/mcp-server/tests/health.test.mjs")],
+        cmd,
         cwd=root,
         capture_output=True,
         text=True,
@@ -820,7 +1015,10 @@ SMOKE_RUNNERS = {
 
 
 def run_all_smoke_tests(
-    *, root: Path = DEFAULT_ROOT, families: tuple[str, ...] | None = None
+    *,
+    root: Path = DEFAULT_ROOT,
+    families: tuple[str, ...] | None = None,
+    generating_manifest: bool = False,
 ) -> dict[str, Any]:
     """Executa os smoke tests automatizados para todas as famílias solicitadas."""
     selected = families or REQUIRED_RELEASE_INTERFACE_FAMILIES
@@ -831,7 +1029,10 @@ def run_all_smoke_tests(
         if runner is None:
             raise ValueError(f"Família de interface desconhecida: {family}")
         try:
-            outcome = runner(root)
+            if family == "mcp_server" and generating_manifest:
+                outcome = _smoke_mcp_server(root, generating_manifest=True)
+            else:
+                outcome = runner(root)
             results[family] = outcome.to_dict()
         except Exception as exc:  # noqa: BLE001
             overall_ok = False
@@ -855,7 +1056,7 @@ def build_release_manifest(
     """Constrói o manifesto único de release com checksums SHA-256 reais e status de smoke."""
     version = _read_workspace_version(root)
     if smoke_results is None:
-        smoke_report = run_all_smoke_tests(root=root)
+        smoke_report = run_all_smoke_tests(root=root, generating_manifest=True)
         if smoke_report["status"] != "PASS":
             raise RuntimeError(
                 f"FAIL_CLOSED: smoke tests falharam ao gerar manifesto: {json.dumps(smoke_report, indent=2)}"

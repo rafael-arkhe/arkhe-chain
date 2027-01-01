@@ -35,6 +35,7 @@ on:
       - 'integration/arkhe-ritual/src/**'
       - 'kernel/arkhe-core/**'
       - 'kernel/arkhe-safety-core/**'
+      - 'kernel/arkhe-strict-json/**'
       - 'orchestration/arkhe-broker-daemon/src/**'
       - 'orchestration/arkhe-runtime/src/**'
       - 'orchestration/arkhe-telemetry/**'
@@ -42,6 +43,7 @@ on:
       - 'packaging/core/deploy/cloud/**'
       - 'packaging/core/deploy/cloud/migrations/**'
       - 'storage/sql/crates/arkhe-sql/**'
+      - 'storage/sql/crates/arkhe-sql-pool/**'
       - 'storage/sql/migrations/**'
       - 'verification/crates/arkhe-spdx-eval/**'
       - 'verification/crates/arkhe-verify-core/**'
@@ -91,7 +93,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
-      - run: pip install -r ops/multicloud/evidence/requirements.txt
+      - run: |
+          pip install -r ops/multicloud/evidence/requirements.txt
+          pip install "pglast>=7.0"
       - run: python -m unittest discover -s ops/multicloud/tests -v
       - name: Incident Response Tabletop & Chaos Simulation (Quarantine, Forensics SHA-256, MTTD/MTTR)
         run: python -m unittest discover -s ops/multicloud/tests -p "test_ir_tabletop_chaos.py" -v
@@ -100,8 +104,10 @@ jobs:
       - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure
         run: python scripts/check_sensitive_port_exposure.py
       - name: Validate zero-downtime PostgreSQL SQL migrations
+        env:
+          ARKHE_REQUIRE_SQL_AST: '1'
         run: |
-          python scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4
+          python scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4 --require-ast
           python -m unittest scripts/tests/test_sql_migrations_zero_downtime.py -v
       - name: Validate Compose manifests, shell scripts, and Envoy config
         shell: bash

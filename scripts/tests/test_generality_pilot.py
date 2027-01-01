@@ -86,6 +86,40 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.summarize(self.tasks, self.rows, phase="pilot")
 
+    def test_main_rejects_non_strict_json_inputs(self):
+        import sys
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx, bad_payload in enumerate(
+                (
+                    b'[{"id": "t1", "id": "t2", "axis": "E1"}]',
+                    b'[{"caf\\u00e9": 1, "cafe\\u0301": 2, "id": "t1", "axis": "E1"}]',
+                    b'[{"id": "t1", "axis": "E1", "v": NaN}]',
+                    b'[{"id": "t1", "axis": "E1", "v": 1e309}]',
+                    b'[{"id": "t1", "axis": "\xff"}]',
+                )
+            ):
+                tasks_file = root / f"tasks-{idx}.json"
+                tasks_file.write_bytes(bad_payload)
+                out_file = root / f"out-{idx}.json"
+                with self.subTest(payload=bad_payload):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "generality_pilot.py",
+                            "--tasks",
+                            str(tasks_file),
+                            "--output",
+                            str(out_file),
+                        ],
+                    ):
+                        with self.assertRaises(ValueError):
+                            pilot.main()
+
 
 if __name__ == "__main__":
     unittest.main()

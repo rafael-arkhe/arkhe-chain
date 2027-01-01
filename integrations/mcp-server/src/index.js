@@ -16,6 +16,7 @@ import {
   parseStrictJsonF01,
   signDelegatedRuntimeToken,
   validateMediationRequest,
+  validateProposedWorkPassThrough,
 } from "./containment-contract.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -83,13 +84,9 @@ export function createRuntimeContainmentClient({
         },
         delegationKey,
       );
-      const body = {
-        prompt: mediatedRequest.prompt,
-        capability: mediatedRequest.capability,
-      };
-      if (mediatedRequest.trustAnchor) {
-        body.trust_anchor = mediatedRequest.trustAnchor;
-      }
+      const body = validateProposedWorkPassThrough(
+        mediatedRequest?.proposedWork ?? mediatedRequest?.proposed_work,
+      );
 
       let response;
       try {
@@ -118,11 +115,12 @@ export function createRuntimeContainmentClient({
         );
       }
 
+      let rawResponseText = "";
       let parsed = null;
       let parseError = null;
       try {
         if (typeof response.text === "function") {
-          const rawResponseText = await response.text();
+          rawResponseText = await response.text();
           if (rawResponseText.trim() !== "") {
             parsed = parseStrictJsonF01(rawResponseText, "containment_gate_response");
           }
@@ -142,11 +140,22 @@ export function createRuntimeContainmentClient({
       }
 
       if (!response.ok) {
-        const status = response.status === 401 || response.status === 403 ? 403 : 503;
+        const isClientRejection = response.status >= 400 && response.status < 500;
+        const status = isClientRejection ? response.status : 503;
+        const code =
+          response.status === 401 || response.status === 403
+            ? "CONTAINMENT_GATE_DENIED"
+            : isClientRejection
+              ? "CONTAINMENT_GATE_REJECTED"
+              : "CONTAINMENT_GATE_UNAVAILABLE";
         const reason =
-          parsed?.error ?? parsed?.message ?? parsed?.reason ?? `HTTP ${response.status}`;
+          (typeof parsed?.error?.message === "string" ? parsed.error.message : null) ??
+          (typeof parsed?.error === "string" ? parsed.error : null) ??
+          parsed?.message ??
+          parsed?.reason ??
+          (rawResponseText.trim() || `HTTP ${response.status}`);
         throw new ContainmentMediationError(
-          status === 403 ? "CONTAINMENT_GATE_DENIED" : "CONTAINMENT_GATE_UNAVAILABLE",
+          code,
           `FAIL_CLOSED: ContainmentGate rejeitou a chamada (${reason})`,
           status,
         );
@@ -258,7 +267,7 @@ export function createMcpServer(options = {}) {
   return http.createServer(async (req, res) => {
     requests++;
 
-    if (req.url === "/health") {
+    if (req.url === "/health" || req.url === "/readyz") {
       if (req.method !== "GET") {
         res.writeHead(405, { "content-type": "application/json", allow: "GET" });
         res.end(JSON.stringify({ error: "method_not_allowed" }));
@@ -402,12 +411,38 @@ export function createHealthServer(options = {}) {
   return createMcpServer(options);
 }
 
+export async function probeReadyz(port = Number(process.env.MCP_PORT || 8787), options = {}) {
+  const host = options.host ?? "127.0.0.1";
+  const timeoutMs = options.timeoutMs ?? 2000;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`porta MCP_PORT inválida para --probe-readyz: ${port}`);
+  }
+  const res = await fetchImpl(`http://${host}:${port}/readyz`, {
+    method: "GET",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status !== 200) {
+    throw new Error(`sonda /readyz retornou status inválido: HTTP ${res.status}`);
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.MCP_PORT || 8787);
-  createMcpServer().listen(port, "0.0.0.0", () =>
-    console.log(
-      `arkhe-agi-mcp (authority=${MCP_AUTHORITY_MODE}, mediation=${MCP_MEDIATION_POLICY}) listening on ${port}`,
-    ),
-  );
+  if (process.argv.slice(2).includes("--probe-readyz")) {
+    probeReadyz(port).then(
+      () => process.exit(0),
+      (err) => {
+        console.error(`arkhe-agi-mcp: erro: ${err?.message ?? err}`);
+        process.exit(1);
+      },
+    );
+  } else {
+    createMcpServer().listen(port, "0.0.0.0", () =>
+      console.log(
+        `arkhe-agi-mcp (authority=${MCP_AUTHORITY_MODE}, mediation=${MCP_MEDIATION_POLICY}) listening on ${port}`,
+      ),
+    );
+  }
 }
 

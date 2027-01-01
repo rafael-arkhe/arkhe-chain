@@ -110,6 +110,24 @@ forbidden_paths = ["arkhe-agi-p2p"]
 solidity_contract_ownership = false
 cosmwasm_contract_ownership = false
 
+[repositories.datatables-src]
+repo = "rafael-arkhe/DataTablesSrc"
+license = "MIT"
+role = "Fork upstream alinhado da biblioteca DataTables (JS/TS/CSS) sob licença MIT, integrado à governança, segurança AppSec/XSS e padrões de entrega do ecossistema Arkhe (sem propriedade de contratos Solidity, CosmWasm ou crates Rust canônicos)"
+default_branch = "master"
+min_rev = "a7394b35bf86895c3127e3c2bc7334841cd77f14"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
+
+[repositories.lmcache]
+repo = "rafael-arkhe/LMCache"
+license = "Apache-2.0"
+role = "Motor de gerenciamento de KV-cache multi-tier / Working Memory AGI/ASI (GPU/CPU/disco/rede) integrado à governança, proveniência F0.1, contenção fail-closed e padrões de segurança do ecossistema Arkhe (sem propriedade de contratos Solidity, CosmWasm ou crates Rust canônicos Arkhe)"
+default_branch = "dev"
+min_rev = "70319cd4585d6e40c43e612d6c860c7339c398ae"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
+
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-core"
@@ -397,6 +415,25 @@ description = "Validador fail-closed das 8 etapas e 6 travas obrigatórias de se
 root = "arkhe/protocol"
 ci_workflows = [".github/workflows/arkhe-tests.yml"]
 exceptions = []
+
+[workspaces."rafael-arkhe/DataTablesSrc"]
+has_rust_workspace = false
+ci_workflows = []
+exceptions = []
+
+[workspaces."rafael-arkhe/LMCache"]
+has_rust_workspace = false
+ci_workflows = []
+
+[[workspaces."rafael-arkhe/LMCache".exceptions]]
+path = "rust/core"
+reason = "Extensão PyO3 Rust isolada (lmcache-rust-core) sem workspace Cargo raiz, testada em CI"
+ci_workflow = ".github/workflows/test.yml"
+
+[[workspaces."rafael-arkhe/LMCache".exceptions]]
+path = "rust/raw_block"
+reason = "Extensão PyO3 Rust isolada (lmcache_rust_raw_block_io) sem workspace Cargo raiz, testada em CI"
+ci_workflow = ".github/workflows/test.yml"
 
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."

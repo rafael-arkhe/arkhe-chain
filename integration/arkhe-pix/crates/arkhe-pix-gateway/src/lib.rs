@@ -23,6 +23,9 @@ use arkhe_pix_bcb_native::x509::{
     HttpOcspCrlRevocationChecker, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_POLICY_OID_PREFIX,
 };
 use arkhe_pix_bcb_native::{NativeBcbClient, NativeBcbError};
+#[cfg(unix)]
+pub use arkhe_safety_transport::current_effective_uid;
+pub use arkhe_safety_transport::{HardenedUnixListener, HardenedUnixListenerConfig};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::SigningKey;
@@ -31,8 +34,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -55,6 +56,8 @@ pub enum GatewayServerError {
     InvalidConfig(&'static str),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("hardened Unix transport error: {0}")]
+    Transport(#[from] arkhe_safety_transport::TransportError),
     #[error("system clock before unix epoch")]
     ClockError,
 }
@@ -175,27 +178,95 @@ impl PixGatewayServer {
         Ok(())
     }
 
+    /// Aceita e atende conexões concorrentes sobre um [`HardenedUnixListener`] endurecido
+    /// (`0o700`/`0o600`, anti-symlink, `SO_PEERCRED` e semáforo de concorrência).
+    /// Quando `max_requests` é `Some(n)`, encerra de forma limpa após atender `n` conexões.
     #[cfg(unix)]
-    pub fn serve_unix(
-        &self,
-        listener: UnixListener,
+    pub async fn serve_unix(
+        self: Arc<Self>,
+        listener: HardenedUnixListener,
         max_requests: Option<usize>,
     ) -> Result<(), GatewayServerError> {
+        self.serve_unix_with_shutdown(listener, std::future::pending(), max_requests)
+            .await
+    }
+
+    /// Aceita e atende conexões concorrentes sobre um [`HardenedUnixListener`] até receber
+    /// `shutdown` ou atingir `max_requests`.
+    #[cfg(unix)]
+    pub async fn serve_unix_with_shutdown<F>(
+        self: Arc<Self>,
+        listener: HardenedUnixListener,
+        shutdown: F,
+        max_requests: Option<usize>,
+    ) -> Result<(), GatewayServerError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        if max_requests == Some(0) {
+            return Ok(());
+        }
+
+        let Some(limit) = max_requests else {
+            let server = Arc::clone(&self);
+            listener
+                .serve_with_shutdown(shutdown, move |conn| {
+                    let server = Arc::clone(&server);
+                    async move {
+                        server.handle_hardened_unix_connection(conn).await;
+                    }
+                })
+                .await?;
+            return Ok(());
+        };
+
+        tokio::pin!(shutdown);
         let mut served = 0usize;
-        for incoming in listener.incoming() {
-            let mut stream = incoming?;
-            let _ = stream.set_read_timeout(Some(self.config.io_timeout));
-            let _ = stream.set_write_timeout(Some(self.config.io_timeout));
-            let now = current_unix_secs()?;
-            let _ = self.handle_stream(&mut stream, now);
-            served += 1;
-            if let Some(limit) = max_requests {
-                if served >= limit {
+        let mut tasks = tokio::task::JoinSet::new();
+
+        while served < limit {
+            tokio::select! {
+                _ = &mut shutdown => {
                     break;
                 }
+                accepted = listener.accept() => {
+                    let conn = accepted?;
+                    served += 1;
+                    let server = Arc::clone(&self);
+                    tasks.spawn(async move {
+                        server.handle_hardened_unix_connection(conn).await;
+                    });
+                }
             }
+            while tasks.try_join_next().is_some() {}
         }
+
+        while tasks.join_next().await.is_some() {}
         Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn handle_hardened_unix_connection(
+        self: Arc<Self>,
+        conn: arkhe_safety_transport::HardenedUnixConnection,
+    ) {
+        let read_timeout = conn.read_timeout();
+        let write_timeout = conn.write_timeout();
+        let Ok((mut std_stream, guard)) = conn.into_std() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if std_stream.set_nonblocking(false).is_err() {
+                return;
+            }
+            let _ = std_stream.set_read_timeout(Some(read_timeout));
+            let _ = std_stream.set_write_timeout(Some(write_timeout));
+            if let Ok(now) = current_unix_secs() {
+                let _ = self.handle_stream(&mut std_stream, now);
+            }
+        })
+        .await;
     }
 
     /// Processes a single mutually authenticated HTTP/1.1 request on `stream`.

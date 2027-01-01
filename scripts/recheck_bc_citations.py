@@ -8,11 +8,12 @@ import sys
 from pathlib import Path
 
 from generality_pilot import digest
+from tool_broker import parse_strict_json
 
 
 def recheck(source, executable, output):
     manifest, snapshot, record = (
-        json.loads((source / name).read_text(encoding="utf-8"))
+        parse_strict_json((source / name).read_bytes())
         for name in ("manifest.json", "input-snapshot.json", "record.json")
     )
     if record.get("execution_status") != "COMPLETED_UNGRADED" or record.get("arm") != "B":
@@ -60,7 +61,7 @@ def recheck(source, executable, output):
         timeout=10,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
-    native = json.loads(process.stdout)
+    native = parse_strict_json(process.stdout)
     if native.get("citation_report") is None or native.get("gate") != "ALLOW":
         raise ValueError("native report missing or gate rejected reanalysis")
     report = {

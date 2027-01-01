@@ -6,13 +6,15 @@ license.workspace = true
 description = "Camada compartilhada de transporte Unix autenticado (0o600 + SO_PEERCRED) e carregamento obrigatório de chaves Ed25519 para o plano de segurança único."
 
 [dependencies]
+arkhe-safety-protocol.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+serde.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "net"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "process"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }

@@ -496,9 +496,27 @@ def load_registry(registry_path: Path) -> dict:
             )
 
     repositories_section = data.get("repositories", {})
+    no_solidity_ownership_repos: set[str] = set()
+    no_cosmwasm_ownership_repos: set[str] = set()
     if isinstance(repositories_section, dict):
         for short_name, repo_spec in repositories_section.items():
-            if not isinstance(repo_spec, dict) or "forbidden_paths" not in repo_spec:
+            if not isinstance(repo_spec, dict):
+                continue
+            repo_id = repo_spec.get("repo")
+            for ownership_field, target_set in (
+                ("solidity_contract_ownership", no_solidity_ownership_repos),
+                ("cosmwasm_contract_ownership", no_cosmwasm_ownership_repos),
+            ):
+                if ownership_field in repo_spec:
+                    ownership_val = repo_spec.get(ownership_field)
+                    if not isinstance(ownership_val, bool):
+                        raise ValueError(
+                            f"Campo [repositories.{short_name}].{ownership_field} inválido "
+                            f"(esperado booleano): {ownership_val!r}"
+                        )
+                    if ownership_val is False and isinstance(repo_id, str) and repo_id.strip():
+                        target_set.add(repo_id.strip())
+            if "forbidden_paths" not in repo_spec:
                 continue
             forbidden_paths = repo_spec.get("forbidden_paths")
             if (
@@ -517,6 +535,96 @@ def load_registry(registry_path: Path) -> dict:
                         f"Campo [repositories.{short_name}].forbidden_paths[{idx}]={raw_path!r} "
                         "inválido (apenas caminhos relativos dentro do repositório são permitidos)"
                     )
+
+    for subtree_name, entry in sol_subtrees.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_solidity_ownership_repos:
+            raise ValueError(
+                f"Subárvore Solidity reservada {subtree_name!r} viola "
+                f"solidity_contract_ownership = false para {owner_repo}"
+            )
+    for contract_name, entry in sol_contracts.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_solidity_ownership_repos:
+            raise ValueError(
+                f"Contrato Solidity reservado {contract_name!r} viola "
+                f"solidity_contract_ownership = false para {owner_repo}"
+            )
+    for contract_name, entry in cosmwasm_contracts.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_cosmwasm_ownership_repos:
+            raise ValueError(
+                f"Contrato CosmWasm reservado {contract_name!r} viola "
+                f"cosmwasm_contract_ownership = false para {owner_repo}"
+            )
+
+    workspaces_section = data.get("workspaces")
+    if isinstance(workspaces_section, dict):
+        for ws_repo, ws_spec in workspaces_section.items():
+            if not isinstance(ws_spec, dict) or "has_rust_workspace" not in ws_spec:
+                continue
+            has_rust_ws = ws_spec.get("has_rust_workspace")
+            if not isinstance(has_rust_ws, bool):
+                raise ValueError(
+                    f'Campo [workspaces."{ws_repo}"].has_rust_workspace inválido '
+                    f"(esperado booleano): {has_rust_ws!r}"
+                )
+            if has_rust_ws is False:
+                raw_root = ws_spec.get("root")
+                if raw_root is not None and (not isinstance(raw_root, str) or raw_root.strip()):
+                    raise ValueError(
+                        f'Seção [workspaces."{ws_repo}"] declara has_rust_workspace = false '
+                        f"e não pode definir 'root' ({raw_root!r})"
+                    )
+                raw_exceptions = ws_spec.get("exceptions", [])
+                if not isinstance(raw_exceptions, list):
+                    raise ValueError(
+                        f'Seção [workspaces."{ws_repo}"] declara has_rust_workspace = false '
+                        f"com 'exceptions' inválido (esperado lista): {raw_exceptions!r}"
+                    )
+                seen_exc_paths: set[str] = set()
+                for idx, exc in enumerate(raw_exceptions):
+                    if not isinstance(exc, dict):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions inválida '
+                            f"(esperado tabela): {exc!r}"
+                        )
+                    exc_path = exc.get("path")
+                    exc_wf = exc.get("ci_workflow")
+                    exc_reason = exc.get("reason")
+                    if (
+                        not isinstance(exc_path, str)
+                        or not exc_path.strip()
+                        or exc_path.strip() in {".", ".."}
+                        or Path(exc_path.strip()).is_absolute()
+                        or ".." in Path(exc_path.strip()).parts
+                    ):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"path inválido: {exc_path!r}"
+                        )
+                    norm_path = exc_path.strip().rstrip("/")
+                    if norm_path in seen_exc_paths:
+                        raise ValueError(
+                            f'Exceção duplicada em [workspaces."{ws_repo}"].exceptions: '
+                            f"{norm_path!r}"
+                        )
+                    seen_exc_paths.add(norm_path)
+                    if (
+                        not isinstance(exc_wf, str)
+                        or not exc_wf.strip()
+                        or Path(exc_wf.strip()).is_absolute()
+                        or ".." in Path(exc_wf.strip()).parts
+                    ):
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"ci_workflow inválido: {exc_wf!r}"
+                        )
+                    if not isinstance(exc_reason, str) or not exc_reason.strip():
+                        raise ValueError(
+                            f'Exceção #{idx} em [workspaces."{ws_repo}"].exceptions possui '
+                            f"reason vazio ou inválido: {exc_reason!r}"
+                        )
 
     quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
     if isinstance(quadratic_spec, dict):
@@ -1110,6 +1218,85 @@ def validate_workspaces(
         return [f'Seção [workspaces."{repo_name}"] ausente em architecture-registry.toml']
 
     spec = ws_registry[repo_name]
+    has_rust_workspace = spec.get("has_rust_workspace", True)
+    if not isinstance(has_rust_workspace, bool):
+        return [
+            f'Campo [workspaces."{repo_name}"].has_rust_workspace inválido '
+            f"(esperado booleano): {has_rust_workspace!r}"
+        ]
+
+    if has_rust_workspace is False:
+        raw_root = spec.get("root")
+        if raw_root is not None and (not isinstance(raw_root, str) or raw_root.strip()):
+            errors.append(
+                f'Seção [workspaces."{repo_name}"] declara has_rust_workspace = false '
+                f"e não pode definir 'root' ({raw_root!r})"
+            )
+        raw_exceptions = spec.get("exceptions", [])
+        if not isinstance(raw_exceptions, list):
+            errors.append(
+                f'Seção [workspaces."{repo_name}"] declara has_rust_workspace = false '
+                f"com 'exceptions' inválido (esperado lista): {raw_exceptions!r}"
+            )
+            return errors
+        allowed_crates: dict[str, str] = {}
+        for exc in raw_exceptions:
+            if not isinstance(exc, dict):
+                errors.append(
+                    f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+                )
+                continue
+            exc_path = (
+                exc.get("path", "").strip().rstrip("/")
+                if isinstance(exc.get("path"), str)
+                else ""
+            )
+            exc_wf = (
+                exc.get("ci_workflow", "").strip()
+                if isinstance(exc.get("ci_workflow"), str)
+                else ""
+            )
+            if not exc_path or not exc_wf:
+                errors.append(
+                    f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+                )
+                continue
+            allowed_crates[exc_path] = exc_wf
+
+        discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+        for ws_path in sorted(discovered):
+            errors.append(
+                f"Workspace Cargo não registrado encontrado em {ws_path}/Cargo.toml; "
+                f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
+            )
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+        found_manifest_dirs: set[str] = set()
+        for _, rel_dir, _ in parsed_manifests:
+            found_manifest_dirs.add(rel_dir)
+            if rel_dir in discovered or rel_dir in allowed_crates:
+                continue
+            rel_file = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+            errors.append(
+                f"Manifesto Cargo.toml proibido encontrado em {rel_file}; "
+                f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
+            )
+        for exc_path, wf_rel in sorted(allowed_crates.items()):
+            if exc_path not in found_manifest_dirs:
+                errors.append(
+                    f"Crate isolado registrado {exc_path}/Cargo.toml ausente em {repo_name}"
+                )
+                continue
+            wf_path = repo_root / wf_rel
+            if not wf_path.is_file():
+                errors.append(f"Workflow de CI ausente para crate isolado {exc_path}: {wf_rel}")
+            else:
+                wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+                if exc_path not in wf_text:
+                    errors.append(
+                        f"Workflow {wf_rel} não referencia o crate isolado de exceção {exc_path!r}"
+                    )
+        return errors
+
     expected_root = spec.get("root", ".")
     ci_workflows = spec.get("ci_workflows", [])
     exceptions = spec.get("exceptions", [])
@@ -2284,6 +2471,19 @@ def validate_repository(
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
     registry = load_registry(registry_path)
+    repositories_section = registry.get("repositories", {})
+    if isinstance(repositories_section, dict) and repositories_section:
+        registered_repos = {
+            spec["repo"].strip()
+            for spec in repositories_section.values()
+            if isinstance(spec, dict)
+            and isinstance(spec.get("repo"), str)
+            and spec["repo"].strip()
+        }
+        if repo_name not in registered_repos:
+            errors.append(
+                f"Repositório {repo_name!r} ausente da seção [repositories] em architecture-registry.toml"
+            )
     reserved: dict[str, dict] = registry["reserved_crates"]
     transversal: dict[str, dict] = registry.get("transversal_crates", {})
     domain_crates: dict[str, dict] = registry.get("domain_crates", {})
@@ -2667,6 +2867,8 @@ def validate_repository(
             repo_name,
             registry,
             canonical_repo_root=canonical_repo_root,
+            parsed_manifests=parsed_manifests,
+            skip_top_dirs=skip_top_dirs,
         )
     )
 
@@ -2679,6 +2881,8 @@ def validate_satellite_guard_workflow(
     registry: dict,
     canonical_repo_root: Path | None = None,
     require_exists: bool = False,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
 ) -> list[str]:
     """Valida que o workflow `architecture-registry-guard.yml` de um satélite pina o workflow reutilizável canônico."""
     errors: list[str] = []
@@ -2814,6 +3018,94 @@ def validate_satellite_guard_workflow(
                     f"registry_ref={reg_ref} abaixo do mínimo canônico "
                     f"[registry].min_guard_workflow_rev={min_guard_rev}"
                 )
+
+    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.match(ref)]
+    if (
+        valid_registry_refs
+        and canonical_repo_root is not None
+        and (canonical_repo_root / ".git").exists()
+    ):
+        manifests_for_pins = parsed_manifests
+        if manifests_for_pins is None:
+            manifests_for_pins, _ = scan_cargo_manifests_strict(
+                repo_root, skip_top_dirs=skip_top_dirs
+            )
+        canonical_repo_key = _normalize_git_repo_key(canonical_source)
+        cargo_revs_info: dict[str, tuple[set[str], set[str]]] = {}
+        for rel_path, _section_name, dep_name, git_url, rev in _iter_cargo_git_pins_from_manifests(
+            manifests_for_pins
+        ):
+            if _normalize_git_repo_key(git_url) != canonical_repo_key:
+                continue
+            if not GIT_REV_RE.match(rev):
+                continue
+            paths_set, deps_set = cargo_revs_info.setdefault(rev, (set(), set()))
+            paths_set.add(rel_path)
+            deps_set.add(dep_name)
+
+        if cargo_revs_info:
+            head_proc = subprocess.run(
+                ["git", "-C", str(canonical_repo_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            canonical_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+
+            def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(canonical_repo_root),
+                        "merge-base",
+                        "--is-ancestor",
+                        ancestor,
+                        descendant,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc.returncode == 0
+
+            def _git_commit_exists(rev: str) -> bool:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(canonical_repo_root),
+                        "cat-file",
+                        "-e",
+                        f"{rev}^{{commit}}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc.returncode == 0
+
+            for reg_ref in dict.fromkeys(valid_registry_refs):
+                for cargo_rev, (rel_paths, dep_names) in sorted(cargo_revs_info.items()):
+                    if cargo_rev == reg_ref or _git_is_ancestor(cargo_rev, reg_ref):
+                        continue
+                    is_strictly_older = _git_is_ancestor(reg_ref, cargo_rev)
+                    is_ci_older_checkout = canonical_head == reg_ref and not _git_commit_exists(
+                        cargo_rev
+                    )
+                    if is_strictly_older or is_ci_older_checkout:
+                        manifest_summary = ", ".join(sorted(rel_paths))
+                        crates_summary = ", ".join(sorted(dep_names))
+                        sync_cmd = (
+                            f"sed -i 's/{reg_ref}/{cargo_rev}/g' {SATELLITE_GUARD_WORKFLOW_PATH}"
+                        )
+                        errors.append(
+                            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                            f"registry_ref={reg_ref} anterior ao rev={cargo_rev} de "
+                            f"{canonical_source} em {manifest_summary} "
+                            f"(crates: {crates_summary}); "
+                            f"sincronize uses e registry_ref com: {sync_cmd}"
+                        )
 
     return errors
 

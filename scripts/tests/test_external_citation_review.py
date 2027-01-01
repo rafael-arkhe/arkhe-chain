@@ -1,5 +1,7 @@
+import ast
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -7,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from grade_external_citation_review import grade
+from grade_external_citation_review import grade, parse, validate_submission_metadata
 from prepare_external_citation_review import PUBLIC_FILES, prepare
 
 
@@ -102,6 +104,228 @@ class ExternalReviewTests(unittest.TestCase):
             stream.write("changed")
         with self.assertRaises(ValueError):
             self.grade()
+
+    def test_grader_remains_self_contained_without_tool_broker_import(self):
+        script_path = Path(__file__).parents[1] / "grade_external_citation_review.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        self.assertNotIn("tool_broker", imported_modules)
+
+    def test_strict_json_parse_rejects_f01_overflow_nfc_and_surrogates(self):
+        self.assertEqual(
+            parse('{"a": 1, "b": "caf\\u00e9", "c": [1.25, true, null]}'),
+            {"a": 1, "b": "café", "c": [1.25, True, None]},
+        )
+        self.assertEqual(parse(b'{"ok": true}'), {"ok": True})
+        for bad_payload in (
+            None,
+            123,
+            b'{"a": "\xff"}',
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"a": 1, "a": 2}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"café": 1, "cafe\u0301": 2}',
+            '{"a": "\\ud800"}',
+            '["\\udfff"]',
+            '{"\\ud800": 1}',
+            '{"a": "\ud800"}',
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    parse(bad_payload)
+
+    def test_grade_rejects_nfc_duplicate_key_and_surrogate_in_submission_or_responses(self):
+        self.submission.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.grade()
+
+        manifest = json.loads((self.package / "public/submission.json").read_text())
+        manifest.update(
+            submission_kind="ORGANIZER_SELF_TEST",
+            reviewer_id="fixture",
+            organization="organizer",
+            implementation_sha256=hashlib.sha256(self.implementation.read_bytes()).hexdigest(),
+            no_prior_implementation_access=False,
+            organization_independent_of_original_authors=False,
+        )
+        self.submission.write_text(json.dumps(manifest), encoding="utf-8")
+
+        rows = self.responses.read_text(encoding="utf-8").splitlines()
+        bad_row = rows[0].replace('"PASS_LEXICAL"', '"\\ud800"', 1)
+        if bad_row == rows[0]:
+            bad_row = rows[0].replace('"FAIL_LEXICAL"', '"\\ud800"', 1)
+        self.responses.write_text(bad_row + "\n" + "\n".join(rows[1:]) + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.grade()
+
+    def test_parse_and_grade_reject_strict_json_f01_violations(self):
+        for label, payload in (
+            ("ieee754_overflow", '{"v": 1e309}'),
+            ("nfc_collision", '{"caf\u00e9": 1, "cafe\u0301": 2}'),
+            ("lone_surrogate", '{"s": "\\ud800"}'),
+        ):
+            with self.subTest(target="parse", case=label):
+                with self.assertRaises(ValueError):
+                    parse(payload)
+
+        base_submission = self.submission.read_text(encoding="utf-8")
+        self.assertTrue(base_submission.endswith("}"))
+        for label, extra_fields in (
+            ("ieee754_overflow", ', "v": 1e309'),
+            ("nfc_collision", ', "caf\u00e9": 1, "cafe\u0301": 2'),
+            ("lone_surrogate", ', "s": "\\ud800"'),
+        ):
+            with self.subTest(target="grade", case=label):
+                self.submission.write_text(
+                    base_submission[:-1] + extra_fields + "}", encoding="utf-8"
+                )
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+    def test_validate_submission_metadata_rejects_non_dict_and_cli_fails_closed(self):
+        for payload in ([], "not-an-object", 123, True, None):
+            with self.subTest(target="validate_submission_metadata", payload=payload):
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(payload)
+
+            with self.subTest(target="grade", payload=payload):
+                self.submission.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+        self.submission.write_text("[]", encoding="utf-8")
+        report_path = self.root / "non-dict-report.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-O",
+                str(Path(__file__).parents[1] / "grade_external_citation_review.py"),
+                "--package-dir",
+                str(self.package),
+                "--responses",
+                str(self.responses),
+                "--submission",
+                str(self.submission),
+                "--implementation-file",
+                str(self.implementation),
+                "--output",
+                str(report_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["conformance"], "INVALID_SUBMISSION")
+        self.assertFalse(report["reviewer_code_executed"])
+        self.assertFalse(report["organizational_independence_verified"])
+
+    def test_validate_submission_metadata_rejects_non_str_empty_and_placeholder_identities(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        invalid_values = (
+            None,
+            123,
+            True,
+            ["alice"],
+            {"id": "alice"},
+            "",
+            "   ",
+            "\t\n",
+            "TODO",
+            "TBD",
+            "TBA",
+            "N/A",
+            "NA",
+            "WIP",
+            "WIP: preencher",
+            "placeholder",
+            "unknown",
+            "none",
+            "null",
+            "anonymous",
+            "anon",
+            "redacted",
+            "pending",
+            "pendente",
+            "test",
+            "teste",
+            "---",
+            "???",
+            "...",
+            "aaaa",
+            "[TODO]",
+            "<TBD>",
+        )
+        for field in ("reviewer_id", "organization"):
+            for bad in invalid_values:
+                candidate = dict(base)
+                candidate[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        validate_submission_metadata(candidate)
+
+        for reviewer_id, organization in (
+            ("fixture", "organizer"),
+            ("ana", "bob"),
+            ("ext-01", "Universidade de São Paulo"),
+            ("João Silva", "Instituto Arkhe"),
+        ):
+            candidate = dict(base)
+            candidate["reviewer_id"] = reviewer_id
+            candidate["organization"] = organization
+            with self.subTest(valid=(reviewer_id, organization)):
+                self.assertEqual(validate_submission_metadata(candidate), candidate)
+
+    def test_validate_submission_metadata_rejects_organizer_selftest_claiming_independence(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        base["submission_kind"] = "ORGANIZER_SELF_TEST"
+        contradictory_pairs = (
+            (True, False),
+            (False, True),
+            (True, True),
+        )
+        for no_prior, org_indep in contradictory_pairs:
+            candidate = dict(base)
+            candidate["no_prior_implementation_access"] = no_prior
+            candidate["organization_independent_of_original_authors"] = org_indep
+            with self.subTest(no_prior=no_prior, org_indep=org_indep):
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(candidate)
+                self.submission.write_text(json.dumps(candidate), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+        valid_external = dict(base)
+        valid_external["submission_kind"] = "EXTERNAL_REVIEW"
+        valid_external["no_prior_implementation_access"] = True
+        valid_external["organization_independent_of_original_authors"] = True
+        self.assertEqual(validate_submission_metadata(valid_external), valid_external)
+
+    def test_ci_workflow_enforces_external_citation_review_suite(self):
+        workflow_path = (
+            Path(__file__).resolve().parents[2] / ".github" / "workflows" / "python-monorepo-ci.yml"
+        )
+        content = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "python -O -m pytest --noconftest -q scripts/tests/test_external_citation_review.py",
+            content,
+        )
+        for watched_path in (
+            "scripts/grade_external_citation_review.py",
+            "scripts/prepare_external_citation_review.py",
+            "scripts/tests/test_external_citation_review.py",
+        ):
+            self.assertIn(watched_path, content)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Any
 
 import qiskit
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
 from qiskit import QuantumCircuit
 from qiskit.qasm2 import dumps as qasm2_dumps
 from qiskit.qasm3 import dumps as qasm3_dumps
@@ -36,8 +41,6 @@ from arkhe_quantum_validator.statevector_oracle import (
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     ProvenanceEnvelope,
     StatevectorOracleError,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
 )
 
 STABILIZERS = ["XZZXI", "IXZZX", "XIXZZ", "ZXIXZ"]
@@ -230,11 +233,14 @@ def build_513_execution_envelope(
         "payload": merged_payload,
     }
 
-    digest = compute_oracle_provenance_payload_sha256(envelope)
+    digest = compute_provenance_payload_sha256(envelope)
     envelope["provenance_signature"]["payload_sha256"] = digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    validated = validate_oracle_envelope(envelope)
+    try:
+        validated = validate_quantum_execution_envelope(envelope)
+    except QuantumEnvelopeError as exc:
+        raise StatevectorOracleError(str(exc)) from exc
     return ProvenanceEnvelope(
         envelope=validated,
         openqasm3=openqasm3,
