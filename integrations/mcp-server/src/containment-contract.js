@@ -1153,46 +1153,94 @@ function digest32Bytes(domain, input) {
 /**
  * Constrói um payload canônico `ProposedWorkRequest` aceito por `POST /v1/work`
  * no `arkhe-runtime` a partir da requisição MCP já validada.
+ *
+ * Opera em modo fail-closed: exige `telemetry` real (sem defaults sintéticos),
+ * valida `context_refs`, rejeita `tau_epistemic_label` auto-afirmado (`CONFIRMADO`),
+ * e propaga `tau_epistemic_label`, `adapter_manifest_id` e `agi_protocol_envelope`.
  */
 export function buildProposedWorkPayload(mediatedRequest, nowUnix = Math.floor(Date.now() / 1000)) {
+  if (!isPlainObject(mediatedRequest)) {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: requisição mediada obrigatória para construir ProposedWorkRequest",
+      400,
+    );
+  }
+
   const capability = String(mediatedRequest.capability ?? "").trim();
   const capabilityKey = capability.toLowerCase();
   const intentType = CAPABILITY_TO_INTENT_TYPE[capabilityKey] ?? "Simulate";
-  const trustAnchor = mediatedRequest.trustAnchor ?? "default";
+  const trustAnchor = mediatedRequest.trustAnchor ?? mediatedRequest.trust_anchor ?? "default";
   const prompt = String(mediatedRequest.prompt ?? "");
-  const requestedBy = String(mediatedRequest.tenantId ?? "").trim();
+  const requestedBy = String(mediatedRequest.tenantId ?? mediatedRequest.tenant_id ?? "").trim();
+  const fencingEpoch = mediatedRequest.fencingEpoch ?? mediatedRequest.fencing_epoch;
   const claimedCreatedAt = Math.floor(Number(nowUnix));
+
+  const telemetry = validateTelemetryInput(mediatedRequest.telemetry, capability);
+  const rawContextRefs = mediatedRequest.contextRefs ?? mediatedRequest.context_refs;
+  const contextRefs = validateContextRefs(rawContextRefs);
+
+  const rawTauLabel =
+    mediatedRequest.tauEpistemicLabel !== undefined
+      ? mediatedRequest.tauEpistemicLabel
+      : mediatedRequest.tau_epistemic_label;
+  const tauEpistemicLabel =
+    rawTauLabel !== undefined ? validateTauEpistemicLabel(rawTauLabel) : undefined;
+
+  const rawAdapterManifestId =
+    mediatedRequest.adapterManifestId !== undefined
+      ? mediatedRequest.adapterManifestId
+      : mediatedRequest.adapter_manifest_id;
+  const adapterManifestId =
+    rawAdapterManifestId !== undefined
+      ? validateAdapterManifestId(rawAdapterManifestId)
+      : undefined;
+
+  const rawAgiProtocolEnvelope =
+    mediatedRequest.agiProtocolEnvelope !== undefined
+      ? mediatedRequest.agiProtocolEnvelope
+      : mediatedRequest.agi_protocol_envelope;
+  const agiProtocolEnvelope =
+    rawAgiProtocolEnvelope !== undefined
+      ? validateAgiProtocolEnvelope(rawAgiProtocolEnvelope)
+      : undefined;
 
   const payload = {
     prompt,
     capability,
   };
-  if (mediatedRequest.trustAnchor) {
-    payload.trust_anchor = mediatedRequest.trustAnchor;
+  if (mediatedRequest.trustAnchor ?? mediatedRequest.trust_anchor) {
+    payload.trust_anchor = mediatedRequest.trustAnchor ?? mediatedRequest.trust_anchor;
   }
 
-  return {
+  const workPayload = {
     intent: {
       requested_by: requestedBy,
       intent_type: intentType,
       target: digest32Bytes("AKG:CLIENT:TARGET:v1\0", `${capability}|${trustAnchor}`),
       parameters_digest: digest32Bytes("AKG:CLIENT:PARAMS:v1\0", prompt),
-      context_refs: [],
+      context_refs: contextRefs,
       request_identity: digest32Bytes(
         "AKG:REQUEST:v1\0",
-        `${requestedBy}|${capability}|${prompt}|${mediatedRequest.fencingEpoch}|${claimedCreatedAt}`,
+        `${requestedBy}|${capability}|${prompt}|${fencingEpoch}|${claimedCreatedAt}`,
       ),
       claimed_created_at: claimedCreatedAt,
     },
-    telemetry: {
-      cpu_usage: 25.0,
-      network_latency: 15.0,
-      active_connections: 10.0,
-      memory_usage: 30.0,
-      external_goal: capability,
-    },
+    telemetry,
     payload,
   };
+
+  if (tauEpistemicLabel !== undefined) {
+    workPayload.tau_epistemic_label = tauEpistemicLabel;
+  }
+  if (adapterManifestId !== undefined) {
+    workPayload.adapter_manifest_id = adapterManifestId;
+  }
+  if (agiProtocolEnvelope !== undefined) {
+    workPayload.agi_protocol_envelope = agiProtocolEnvelope;
+  }
+
+  return workPayload;
 }
 
 /**
