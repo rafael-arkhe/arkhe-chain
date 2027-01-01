@@ -1651,7 +1651,8 @@ fn adv_sa_04_control_valid_bitstring_allows_dispatch_and_missing_status_fails_cl
 /// Quando um `principal` estiver em quarentena no `arkhe-warden` (`GrantDenyReason::PrincipalQuarantined`),
 /// tanto [`SqliteWardenJobGate`] quanto [`WardenIpcJobGate`] devem falhar fechado com
 /// [`JobProtocolError::ProviderQuarantined`] em `check_warden_allowance` (bloqueando `CALL_TOKEN`
-/// e `DISPATCH`), e `WardenIpcJobGate::is_token_revoked` deve falhar fechado (nunca `Ok(false)`).
+/// e `DISPATCH`), e `WardenIpcJobGate::is_token_revoked` deve falhar fechado com
+/// [`JobProtocolError::ProviderQuarantined`] (nunca `Ok(false)`).
 #[cfg(unix)]
 #[tokio::test]
 async fn neg_warden_principal_quarantined_blocks_call_token_and_dispatch_fail_closed() {
@@ -1897,10 +1898,10 @@ async fn neg_warden_principal_quarantined_blocks_call_token_and_dispatch_fail_cl
         assert!(
             matches!(
                 revoked_res,
-                Err(JobProtocolError::WardenHalted { .. })
-                    | Err(JobProtocolError::ProviderQuarantined { .. })
+                Err(JobProtocolError::ProviderQuarantined { ref provider_did })
+                    if provider_did == "governance-sidecar:verifier"
             ),
-            "WardenIpcJobGate::is_token_revoked deve falhar fechado (nunca Ok(false)), obtido: {revoked_res:?}"
+            "WardenIpcJobGate::is_token_revoked deve falhar fechado com ProviderQuarantined, obtido: {revoked_res:?}"
         );
 
         let _ = shutdown_tx.send(true);

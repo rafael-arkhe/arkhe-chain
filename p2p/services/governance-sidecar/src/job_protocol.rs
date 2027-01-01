@@ -349,6 +349,35 @@ fn map_warden_error(err: WardenError) -> JobProtocolError {
     }
 }
 
+/// Mapeia de forma exaustiva e fail-closed uma decisão `W1` (`GrantCheckDecision`) do
+/// `arkhe-warden` para o erro canônico do protocolo de jobs (sem wildcard `_`).
+fn map_check_grant_decision(
+    decision: GrantCheckDecision,
+    grant_id: &str,
+    principal: &str,
+) -> Result<(), JobProtocolError> {
+    match decision {
+        GrantCheckDecision::Allow { .. } => Ok(()),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::WardenHalted,
+            detail,
+            ..
+        } => Err(JobProtocolError::WardenHalted { reason: detail }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::GrantRevoked,
+            ..
+        } => Err(JobProtocolError::TokenRevoked {
+            token_id: grant_id.to_owned(),
+        }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        } => Err(JobProtocolError::ProviderQuarantined {
+            provider_did: principal.to_owned(),
+        }),
+    }
+}
+
 impl WardenGate for SqliteWardenJobGate {
     fn check_warden_allowance(
         &self,
@@ -372,26 +401,7 @@ impl WardenGate for SqliteWardenJobGate {
             now_unix: i64::try_from(now_unix).unwrap_or(i64::MAX),
         };
         let decision = store.check_grant(&req).map_err(map_warden_error)?;
-        match decision {
-            GrantCheckDecision::Allow { .. } => Ok(()),
-            GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            } => Err(JobProtocolError::WardenHalted { reason: detail }),
-            GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            } => Err(JobProtocolError::TokenRevoked {
-                token_id: grant_id.to_owned(),
-            }),
-            GrantCheckDecision::Deny {
-                reason: GrantDenyReason::PrincipalQuarantined,
-                ..
-            } => Err(JobProtocolError::ProviderQuarantined {
-                provider_did: principal.to_owned(),
-            }),
-        }
+        map_check_grant_decision(decision, grant_id, principal)
     }
 
     fn persist_token_revocation(
@@ -548,29 +558,12 @@ impl WardenGate for WardenIpcJobGate {
                     .unwrap_or_else(|| format!("erro W1 do arkhe-warden: {}", resp.code)),
             });
         }
-        match resp.decision {
-            Some(GrantCheckDecision::Allow { .. }) => Ok(()),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            }) => Err(JobProtocolError::TokenRevoked {
-                token_id: grant_id.to_owned(),
-            }),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::PrincipalQuarantined,
-                ..
-            }) => Err(JobProtocolError::ProviderQuarantined {
-                provider_did: principal.to_owned(),
-            }),
-            None => Err(JobProtocolError::WardenUnavailable {
+        let decision = resp
+            .decision
+            .ok_or_else(|| JobProtocolError::WardenUnavailable {
                 reason: "resposta W1 do arkhe-warden sem campo decision (fail-closed)".to_string(),
-            }),
-        }
+            })?;
+        map_check_grant_decision(decision, grant_id, principal)
     }
 
     fn persist_token_revocation(
@@ -621,25 +614,15 @@ impl WardenGate for WardenIpcJobGate {
                     .unwrap_or_else(|| format!("erro W1 ao consultar revogação: {}", resp.code)),
             });
         }
-        match resp.decision {
-            Some(GrantCheckDecision::Allow { .. }) => Ok(false),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            }) => Ok(true),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::PrincipalQuarantined,
-                detail,
-                ..
-            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
-            None => Err(JobProtocolError::WardenUnavailable {
+        let decision = resp
+            .decision
+            .ok_or_else(|| JobProtocolError::WardenUnavailable {
                 reason: "resposta W1 sem decision ao verificar revogação".to_string(),
-            }),
+            })?;
+        match map_check_grant_decision(decision, token_id, "governance-sidecar:verifier") {
+            Ok(()) => Ok(false),
+            Err(JobProtocolError::TokenRevoked { .. }) => Ok(true),
+            Err(err) => Err(err),
         }
     }
 
