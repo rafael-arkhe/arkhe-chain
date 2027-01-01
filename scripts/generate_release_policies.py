@@ -20,11 +20,16 @@ Uses only the Python 3.12 standard library (zero external dependencies).
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 METADATA_REL = "config/release-policy.json"
@@ -68,11 +73,12 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
     if not metadata_path.is_file():
         raise ValueError(f"Missing release policy metadata file: {metadata_path}")
     try:
-        raw = json.loads(metadata_path.read_text(encoding="utf-8"))
+        raw = loads_strict_json_object(
+            metadata_path.read_text(encoding="utf-8"),
+            context=f"release policy metadata {metadata_path}",
+        )
     except Exception as exc:
         raise ValueError(f"Invalid JSON in release policy metadata {metadata_path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("Release policy metadata must be a JSON object")
 
     release_tag = str(raw.get("release_tag", "")).strip()
     if not RELEASE_TAG_RE.match(release_tag):
@@ -90,6 +96,12 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
     if not SHA256_DIGEST_RE.match(image_digest):
         raise ValueError(
             f"Missing or malformed image_digest {image_digest!r}: must match 'sha256:<64 lowercase hex>'"
+        )
+    digest_hex = image_digest.removeprefix("sha256:")
+    if len(set(digest_hex)) == 1:
+        raise ValueError(
+            f"Degenerate placeholder image_digest {image_digest!r}: "
+            "must not be a single repeated hexadecimal character"
         )
 
     oidc_issuer = str(raw.get("oidc_issuer", "")).strip()

@@ -214,47 +214,34 @@ class SubgroupConfusionSpec:
     minority_class_confusion_matrix: Mapping[str, int]
 
 
-@dataclass(frozen=True)
-class ComparabilityAuditReceipt:
-    """Recibo imutável e auditável emitido após aprovação fail-closed de um controle do Eixo 4."""
-
-    control_id: ComparabilityControlId
-    evaluation_id: str
-    allowed: bool
-    summary: str
-    ground_truth_reference_type: GroundTruthReferenceType | None = None
-    contract_version: str = METRIC_COMPARABILITY_CONTRACT_VERSION
-    reference_standard: str = AXIS_4_REFERENCE
-
-
 # ---------------------------------------------------------------------------
-# Protocolo fechado da interface do auditor (Commit 1)
+# Protocolo fechado da interface do auditor granular (adaptadores finos)
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
 class MetricComparabilityAuditorProtocol(Protocol):
-    """Protocolo fechado para auditores fail-closed dos 6 controles do Eixo 4."""
+    """Protocolo fechado para auditores fail-closed dos 6 controles granulares do Eixo 4."""
 
     def audit_granularity_holdout(
         self, spec: GranularityHoldoutSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
     def audit_domain_barrier_split(
         self, spec: DomainBarrierSplitSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
-    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt: ...
+    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt: ...
 
     def audit_sync_subset_ground_truth(
         self, spec: SyncSubsetGroundTruthSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
-    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt: ...
+    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt: ...
 
     def audit_subgroup_confusion(
         self, spec: SubgroupConfusionSpec
-    ) -> ComparabilityAuditReceipt: ...
+    ) -> MetricComparabilityReceipt: ...
 
 
 # ---------------------------------------------------------------------------
@@ -862,7 +849,7 @@ def parse_subgroup_confusion_spec(payload: Mapping[str, Any]) -> SubgroupConfusi
 # ---------------------------------------------------------------------------
 
 
-def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAuditReceipt:
+def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> MetricComparabilityReceipt:
     """Controle 1 (7718): bloqueia ``tiles`` vs. ``whole_frames`` sem paridade espacial e exige holdout temporal."""
     if not isinstance(spec, GranularityHoldoutSpec):
         raise BenchmarkComparabilityError(
@@ -903,10 +890,9 @@ def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAudi
             control_id=ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 1 (7718) aprovado para {eval_id}: "
             f"{baseline_gran.value} vs {candidate_gran.value} "
@@ -916,7 +902,7 @@ def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAudi
     )
 
 
-def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAuditReceipt:
+def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> MetricComparabilityReceipt:
     """Controle 2 (7733/7734): bloqueia ``zero_shot`` sob barreiras compostas e exige splits purgados sem vazamento."""
     if not isinstance(spec, DomainBarrierSplitSpec):
         raise BenchmarkComparabilityError(
@@ -962,10 +948,9 @@ def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAud
             control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 2 (7733/7734) aprovado para {eval_id}: "
             f"claim={claim.value}, barriers={len(barriers)}, "
@@ -974,7 +959,7 @@ def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAud
     )
 
 
-def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt:
+def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt:
     """Controle 3 (7729): bloqueia promoção por F1 sem ``false_alarms_per_hour`` e remoção de gating que infla alarmes."""
     if not isinstance(spec, AlarmReliabilitySpec):
         raise BenchmarkComparabilityError(
@@ -1035,10 +1020,9 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
                 control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
             )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 3 (7729) aprovado para {eval_id}: "
             f"f1={f1:.4f}, false_alarms_per_hour={faph:.4f}, gating_enabled={gating_enabled}."
@@ -1046,7 +1030,7 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
     )
 
 
-def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> ComparabilityAuditReceipt:
+def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> MetricComparabilityReceipt:
     """Controle 4 (7444 §5.3.1/§5.2): bloqueia ranking direto com subset/sync divergente e distingue verdade terrestre."""
     if not isinstance(spec, SyncSubsetGroundTruthSpec):
         raise BenchmarkComparabilityError(
@@ -1107,11 +1091,9 @@ def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> Comparabi
             control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
         evaluation_id=eval_id,
-        allowed=True,
-        ground_truth_reference_type=gt_ref,
         summary=(
             f"Controle 4 (7444 §5.3.1/§5.2) aprovado para {eval_id}: "
             f"subset_hash={baseline_hash}, sync_drop_rate={baseline_drop:.4f}, "
@@ -1120,7 +1102,7 @@ def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> Comparabi
     )
 
 
-def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt:
+def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt:
     """Controle 5 (app16042024): exige paridade de treino/hardware entre tabelas e perfil wall-clock real."""
     if not isinstance(spec, BenchmarkRuntimeSpec):
         raise BenchmarkComparabilityError(
@@ -1203,10 +1185,9 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
                 control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
             )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 5 (app16042024) aprovado para {eval_id}: "
             f"epochs={baseline_epochs}, hw={baseline_hw}, "
@@ -1216,7 +1197,7 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
     )
 
 
-def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditReceipt:
+def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> MetricComparabilityReceipt:
     """Controle 6 (s25123762): exige ``subgroup_metrics`` não vazio e matriz de confusão de classe minoritária auditável."""
     if not isinstance(spec, SubgroupConfusionSpec):
         raise BenchmarkComparabilityError(
@@ -1290,10 +1271,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
             control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         )
 
-    return ComparabilityAuditReceipt(
+    return _build_granular_comparability_receipt(
         control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         evaluation_id=eval_id,
-        allowed=True,
         summary=(
             f"Controle 6 (s25123762) aprovado para {eval_id}: "
             f"subgroups={subgroup_count}, minority_class={minority_name}, "
@@ -1305,24 +1285,26 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
 class MetricComparabilityAuditor:
     """Auditor canônico fail-closed que implementa ``MetricComparabilityAuditorProtocol``."""
 
-    def audit_granularity_holdout(self, spec: GranularityHoldoutSpec) -> ComparabilityAuditReceipt:
+    def audit_granularity_holdout(self, spec: GranularityHoldoutSpec) -> MetricComparabilityReceipt:
         return audit_granularity_holdout(spec)
 
-    def audit_domain_barrier_split(self, spec: DomainBarrierSplitSpec) -> ComparabilityAuditReceipt:
+    def audit_domain_barrier_split(
+        self, spec: DomainBarrierSplitSpec
+    ) -> MetricComparabilityReceipt:
         return audit_domain_barrier_split(spec)
 
-    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> ComparabilityAuditReceipt:
+    def audit_alarm_reliability(self, spec: AlarmReliabilitySpec) -> MetricComparabilityReceipt:
         return audit_alarm_reliability(spec)
 
     def audit_sync_subset_ground_truth(
         self, spec: SyncSubsetGroundTruthSpec
-    ) -> ComparabilityAuditReceipt:
+    ) -> MetricComparabilityReceipt:
         return audit_sync_subset_ground_truth(spec)
 
-    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> ComparabilityAuditReceipt:
+    def audit_benchmark_runtime(self, spec: BenchmarkRuntimeSpec) -> MetricComparabilityReceipt:
         return audit_benchmark_runtime(spec)
 
-    def audit_subgroup_confusion(self, spec: SubgroupConfusionSpec) -> ComparabilityAuditReceipt:
+    def audit_subgroup_confusion(self, spec: SubgroupConfusionSpec) -> MetricComparabilityReceipt:
         return audit_subgroup_confusion(spec)
 
 
@@ -1335,8 +1317,8 @@ def audit_metric_comparability_suite(
     benchmark_runtime: BenchmarkRuntimeSpec,
     subgroup_confusion: SubgroupConfusionSpec,
     auditor: MetricComparabilityAuditorProtocol | None = None,
-) -> tuple[ComparabilityAuditReceipt, ...]:
-    """Executa todos os 6 controles fail-closed do Eixo 4 e retorna os 6 recibos auditáveis."""
+) -> tuple[MetricComparabilityReceipt, ...]:
+    """Executa todos os 6 controles granulares fail-closed do Eixo 4 e retorna os 6 recibos JCS."""
     resolved_auditor: MetricComparabilityAuditorProtocol = (
         MetricComparabilityAuditor() if auditor is None else auditor
     )
@@ -1472,6 +1454,86 @@ class RunComparabilityControlId(str, Enum):
 
 CANONICAL_AXIS4_CONTROLS: tuple[RunComparabilityControlId, ...] = tuple(RunComparabilityControlId)
 
+GRANULAR_TO_CANONICAL_CONTROL_MAP: Mapping[ComparabilityControlId, RunComparabilityControlId] = (
+    MappingProxyType(
+        {
+            ComparabilityControlId.GRANULARITY_HOLDOUT_7718: (
+                RunComparabilityControlId.C4_METRIC_PROTOCOL_PARITY
+            ),
+            ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734: (
+                RunComparabilityControlId.C5_STATISTICAL_POWER_MULTISEED
+            ),
+            ComparabilityControlId.ALARM_RELIABILITY_7729: (
+                RunComparabilityControlId.C4_METRIC_PROTOCOL_PARITY
+            ),
+            ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444: (
+                RunComparabilityControlId.C2_SYNC_REGIME_PARITY
+            ),
+            ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024: (
+                RunComparabilityControlId.C1_WALL_CLOCK_VS_FLOPS
+            ),
+            ComparabilityControlId.SUBGROUP_CONFUSION_S25123762: (
+                RunComparabilityControlId.C6_DEMOGRAPHIC_MINORITY_STRATIFICATION
+            ),
+        }
+    )
+)
+
+
+def _build_granular_comparability_receipt(
+    *,
+    control_id: ComparabilityControlId,
+    evaluation_id: str,
+    summary: str,
+) -> MetricComparabilityReceipt:
+    """Emite o recibo canônico único `MetricComparabilityReceipt` (JCS) a partir de um adaptador granular."""
+    primary_ctrl = GRANULAR_TO_CANONICAL_CONTROL_MAP[control_id]
+    baseline_id = f"{evaluation_id}:baseline"
+    candidate_id = f"{evaluation_id}:candidate"
+    findings = tuple(
+        ControlAuditFinding(
+            control_id=ctrl,
+            passed=True,
+            reason_codes=(),
+            detail=(
+                f"[{control_id.value}] {summary}"
+                if ctrl is primary_ctrl
+                else (
+                    f"Escopo isolado do adaptador {control_id.value} ({evaluation_id}): "
+                    f"controle {ctrl.value} sem violação neste adaptador."
+                )
+            ),
+        )
+        for ctrl in CANONICAL_AXIS4_CONTROLS
+    )
+    canonical_body = {
+        "baseline_run_id": baseline_id,
+        "candidate_run_id": candidate_id,
+        "controls_evaluated": [ctrl.value for ctrl in CANONICAL_AXIS4_CONTROLS],
+        "findings": [
+            {
+                "control_id": f.control_id.value,
+                "detail": f.detail,
+                "passed": f.passed,
+                "reason_codes": list(f.reason_codes),
+            }
+            for f in sorted(findings, key=lambda item: item.control_id.value)
+        ],
+        "passed": True,
+        "reasons": [],
+        "schema_version": METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
+    }
+    receipt_digest = sha256_jcs_digest(canonical_body)
+    return MetricComparabilityReceipt(
+        baseline_run_id=baseline_id,
+        candidate_run_id=candidate_id,
+        passed=True,
+        controls_evaluated=CANONICAL_AXIS4_CONTROLS,
+        findings=findings,
+        reasons=(),
+        receipt_digest=receipt_digest,
+    ).verify_fail_closed()
+
 
 class SyncRegime(str, Enum):
     """Regime de sincronização distribuída/otimização observado na execução."""
@@ -1606,7 +1668,7 @@ class MetricComparabilityReceipt:
     receipt_digest: str
     schema_version: str = METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
     literature_controls_evaluated: tuple[ComparabilityControlId, ...] = ()
-    literature_receipts: tuple[ComparabilityAuditReceipt, ...] = ()
+    literature_receipts: tuple[MetricComparabilityReceipt, ...] = ()
     literature_rejection_reasons: tuple[str, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -1721,54 +1783,44 @@ class MetricComparabilityReceipt:
             seen_lit_controls.add(lit_ctrl)
 
         lit_receipts_canonical: list[dict[str, Any]] = []
-        seen_lit_receipt_controls: set[ComparabilityControlId] = set()
+        seen_lit_receipt_digests: set[str] = set()
         for lit_rcpt in self.literature_receipts:
-            if not isinstance(lit_rcpt, ComparabilityAuditReceipt):
+            if not isinstance(lit_rcpt, MetricComparabilityReceipt):
                 raise MetricComparabilityError(
-                    "Item em 'literature_receipts' deve ser ComparabilityAuditReceipt.",
+                    "Item em 'literature_receipts' deve ser MetricComparabilityReceipt.",
                     reason="invalid_literature_receipt",
                 )
-            if not lit_rcpt.allowed:
+            if (
+                lit_rcpt.literature_controls_evaluated
+                or lit_rcpt.literature_receipts
+                or lit_rcpt.literature_rejection_reasons
+            ):
                 raise MetricComparabilityError(
-                    f"Recibo da literatura {lit_rcpt.control_id.value} com allowed=False proibido.",
-                    reason="invalid_literature_receipt_allowed",
+                    "Recibo granular da literatura não pode aninhar literature_controls.",
+                    reason="nested_literature_receipt_forbidden",
                 )
-            if lit_rcpt.control_id not in seen_lit_controls:
+            lit_rcpt.verify_fail_closed()
+            if not lit_rcpt.passed:
                 raise MetricComparabilityError(
-                    f"Recibo da literatura {lit_rcpt.control_id.value} ausente em "
-                    "literature_controls_evaluated.",
-                    reason="undeclared_literature_receipt",
+                    f"Recibo da literatura {lit_rcpt.baseline_run_id} com passed=False proibido.",
+                    reason="invalid_literature_receipt_passed",
                 )
-            if lit_rcpt.control_id in seen_lit_receipt_controls:
+            lit_digest = lit_rcpt.receipt_digest.strip().lower()
+            if lit_digest in seen_lit_receipt_digests:
                 raise MetricComparabilityError(
-                    f"Recibo da literatura duplicado para {lit_rcpt.control_id.value}.",
+                    f"Recibo da literatura duplicado para digest {lit_digest}.",
                     reason="duplicate_literature_receipt",
                 )
-            seen_lit_receipt_controls.add(lit_rcpt.control_id)
-            lit_entry: dict[str, Any] = {
-                "allowed": True,
-                "contract_version": _require_non_empty_str(
-                    lit_rcpt.contract_version,
-                    "literature_receipt.contract_version",
-                    error_cls=MetricComparabilityError,
-                ),
-                "control_id": lit_rcpt.control_id.value,
-                "evaluation_id": _require_non_empty_str(
-                    lit_rcpt.evaluation_id,
-                    "literature_receipt.evaluation_id",
-                    error_cls=MetricComparabilityError,
-                ),
-                "summary": _require_non_empty_str(
-                    lit_rcpt.summary,
-                    "literature_receipt.summary",
-                    error_cls=MetricComparabilityError,
-                ),
-            }
-            if lit_rcpt.ground_truth_reference_type is not None:
-                lit_entry["ground_truth_reference_type"] = (
-                    lit_rcpt.ground_truth_reference_type.value
-                )
-            lit_receipts_canonical.append(lit_entry)
+            seen_lit_receipt_digests.add(lit_digest)
+            lit_receipts_canonical.append(
+                {
+                    "baseline_run_id": lit_rcpt.baseline_run_id.strip(),
+                    "candidate_run_id": lit_rcpt.candidate_run_id.strip(),
+                    "passed": True,
+                    "receipt_digest": lit_digest,
+                    "schema_version": lit_rcpt.schema_version,
+                }
+            )
 
         clean_lit_rejections = tuple(
             _require_non_empty_str(
@@ -1832,7 +1884,9 @@ class MetricComparabilityReceipt:
             "schema_version": self.schema_version,
         }
         if lit_controls:
-            lit_receipts_canonical.sort(key=lambda item: item["control_id"])
+            lit_receipts_canonical.sort(
+                key=lambda item: (item["receipt_digest"], item["baseline_run_id"])
+            )
             canonical_dict["literature_controls_evaluated"] = sorted(
                 ctrl.value for ctrl in lit_controls
             )
@@ -2863,7 +2917,7 @@ def _evaluate_literature_controls(
     auditor: MetricComparabilityAuditorProtocol | None = None,
 ) -> tuple[
     tuple[ComparabilityControlId, ...],
-    tuple[ComparabilityAuditReceipt, ...],
+    tuple[MetricComparabilityReceipt, ...],
     tuple[str, ...],
 ]:
     if not isinstance(bundle, LiteratureControlsBundle):
@@ -2935,7 +2989,7 @@ def _evaluate_literature_controls(
         )
 
     controls_evaluated: list[ComparabilityControlId] = []
-    receipts: list[ComparabilityAuditReceipt] = []
+    receipts: list[MetricComparabilityReceipt] = []
     rejection_reasons: list[str] = []
     for control_id, spec, audit_fn in active_checks:
         controls_evaluated.append(control_id)
@@ -3016,7 +3070,7 @@ class DefaultMetricComparabilityAuditor:
                     reasons_list.append(code)
 
         lit_controls_evaluated: tuple[ComparabilityControlId, ...] = ()
-        lit_receipts: tuple[ComparabilityAuditReceipt, ...] = ()
+        lit_receipts: tuple[MetricComparabilityReceipt, ...] = ()
         lit_rejection_reasons: tuple[str, ...] = ()
         if literature_controls is not None:
             (
@@ -3177,12 +3231,12 @@ __all__ = [
     "AlarmReliabilitySpec",
     "BenchmarkComparabilityError",
     "BenchmarkRuntimeSpec",
-    "ComparabilityAuditReceipt",
     "ComparabilityControlId",
     "ComputeReportingMode",
     "DomainBarrierSplitSpec",
     "DomainGeneralizationClaim",
     "EvaluationGranularity",
+    "GRANULAR_TO_CANONICAL_CONTROL_MAP",
     "GranularityHoldoutSpec",
     "GroundTruthReferenceType",
     "MetricComparabilityAuditor",

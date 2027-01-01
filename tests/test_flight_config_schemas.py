@@ -1313,3 +1313,37 @@ def test_cli_validate_bundle_rejects_duplicate_keys_and_nfd_strings(tmp_path: Pa
         assert "integer" in proc.stderr, (
             f"[{case_name}] esperado erro de tipo integer: {proc.stderr}"
         )
+
+
+def test_rejects_arm_inverted_dir_and_isolated_fc_always_armed_range() -> None:
+    """Rejeita dir != 0 na diretiva aux de ARM e faixa always-armed [1000, 2000] em FC_PROFILE_SCHEMA."""
+    # 1. dir=1 na diretiva aux de ARM deve falhar fail-closed na normalização
+    diff_dir1 = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        "aux 0 0 0 1700 2100 1 0",
+    )
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="dir=1"):
+        normalizer.normalize_diff_all(diff_dir1)
+
+    # 2. Last-write-wins: sobrescrever slot 0 de ARM de dir=0 para dir=1 deve falhar
+    diff_lww_to_dir1 = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\naux 0 0 0 1700 2100 1 0\n"
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(diff_lww_to_dir1)
+
+    # 3. Last-write-wins: sobrescrever slot 0 de dir=1 para dir=0 restaura perfil válido
+    diff_lww_fixed = f"{diff_dir1.rstrip()}\naux 0 0 0 1700 2100 0 0\n"
+    fixed_profile = normalizer.normalize_diff_all(diff_lww_fixed)
+    assert normalizer.validate_profile(fixed_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 4. Faixa ARM cobrindo [1000, 2000] deve falhar no FC_PROFILE_SCHEMA isolado (diff all e manual_json)
+    for start, end in ((900, 2100), (1000, 2000), (900, 2000), (1000, 2100)):
+        diff_always_armed = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "aux 0 0 0 1700 2100 0 0",
+            f"aux 0 0 0 {start} {end} 0 0",
+        )
+        fc_profile = normalizer.normalize_diff_all(diff_always_armed)
+        errors = normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"Faixa always-armed [{start}, {end}] deveria falhar em FC_PROFILE_SCHEMA."
+        assert any("always-armed" in err for err in errors)
+        with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+            normalizer.validate_or_raise(fc_profile, normalizer.FC_PROFILE_SCHEMA)
