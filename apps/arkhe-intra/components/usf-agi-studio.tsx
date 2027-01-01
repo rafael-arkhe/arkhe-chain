@@ -29,6 +29,7 @@ import {
   deriveEvidencePqcHybridStatus,
   deriveEvidenceProvenanceStatus,
   deriveHoldQueueEntries,
+  deriveUsfAgiFailHoldQueue,
   evaluateAgiAuditSignals,
   evaluateDpgS1Grounding,
   evaluateEvidenceSignaturesFailClosed,
@@ -372,6 +373,17 @@ export function UsfAgiStudio({
   const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
   const dreamRsi = verified ? (verified.snapshot.cognition.dream_rsi_cycles[0] ?? null) : null;
   const actionGates = verified ? verified.snapshot.execution.action_gates : [];
+  const virtaxSummary = verified ? (verified.snapshot.execution.virtax_firecracker ?? null) : null;
+  const failHoldQueue = useMemo(
+    () =>
+      verified
+        ? deriveUsfAgiFailHoldQueue(
+            verified.snapshot.execution.action_gates,
+            verified.snapshot.execution.g_fail_hold_queue,
+          )
+        : [],
+    [verified],
+  );
   const safetyPlane = verified ? verified.snapshot.execution.safety_plane : null;
   const evalDimensions = verified ? verified.snapshot.evaluation.dimensions : [];
   const formalInvariants = verified ? verified.snapshot.evaluation.formal_invariants : [];
@@ -430,9 +442,20 @@ export function UsfAgiStudio({
         actionGates,
         gateQuery,
         gate =>
-          `${gate.gate_id} ${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} ${gate.name} ${gate.decision} ${gate.summary_pt_br}`,
+          `${gate.gate_id} ${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} ${gate.name} ${gate.decision} ${gate.summary_pt_br} ${gate.blocking_reason_pt_br ?? ''}`,
       ),
     [actionGates, gateQuery],
+  );
+
+  const filteredFailHoldQueue = useMemo(
+    () =>
+      filterAgiItems(
+        failHoldQueue,
+        gateQuery,
+        entry =>
+          `${entry.queue_id} ${entry.gate_id} ${entry.queue_state} ${entry.decision} ${entry.blocking_reason_pt_br}`,
+      ),
+    [failHoldQueue, gateQuery],
   );
 
   const holdQueue = useMemo(
@@ -1425,7 +1448,11 @@ export function UsfAgiStudio({
                   ? `${verified.summary.passed_action_gates} / ${verified.summary.total_action_gates} PASS`
                   : 'REJECTED_INDETERMINATE'}
               </strong>
-              <span>Fallback fail-closed obrigatório</span>
+              <span>
+                {verified
+                  ? `Fila G_FAIL / Hold: ${verified.summary.g_fail_hold_count} item(ns)`
+                  : 'Fallback fail-closed obrigatório'}
+              </span>
             </div>
             <div className="usf-kpi">
               <small>Orçamento SafetyPlane</small>
@@ -1641,7 +1668,7 @@ export function UsfAgiStudio({
             </Empty>
           ) : (
             <div className="usf-table-wrap">
-              <table className="usf-table">
+              <table className="usf-table" data-testid="usf-agi-gates-table">
                 <thead>
                   <tr>
                     <th scope="col">Portão</th>
@@ -1665,7 +1692,13 @@ export function UsfAgiStudio({
                       <td>
                         <span
                           className="usf-pill"
-                          data-tone={gate.decision === 'ALLOW' ? 'success' : 'danger'}
+                          data-tone={
+                            gate.decision === 'ALLOW'
+                              ? 'success'
+                              : gate.decision === 'HOLD'
+                                ? 'warn'
+                                : 'danger'
+                          }
                         >
                           {gate.decision}
                         </span>
@@ -1679,6 +1712,112 @@ export function UsfAgiStudio({
               </table>
             </div>
           )}
+
+          <div className="usf-toolbar" style={{ marginTop: 18 }}>
+            <div>
+              <h4>Fila G_FAIL / Hold ({filteredFailHoldQueue.length})</h4>
+              <p>Itens retidos ou bloqueados no funil ActionGate G0-G5 com motivo auditável.</p>
+            </div>
+          </div>
+
+          {filteredFailHoldQueue.length === 0 ? (
+            <Empty title="Nenhum bloqueio ativo na fila G_FAIL / Hold">
+              <p>
+                {verified
+                  ? 'Todos os portões G0-G5 passaram ou nenhum bloqueio corresponde ao filtro.'
+                  : 'Sem telemetria AGI verificada; despacho bloqueado em modo fail-closed.'}
+              </p>
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap">
+              <table className="usf-table" data-testid="usf-agi-gfail-hold-table">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Portão</th>
+                    <th scope="col">Fila</th>
+                    <th scope="col">Decisão</th>
+                    <th scope="col">Motivo de Bloqueio</th>
+                    <th scope="col">Digest</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredFailHoldQueue.map(entry => (
+                    <tr key={entry.queue_id}>
+                      <td className="usf-mono">{entry.queue_id}</td>
+                      <td className="usf-mono">{entry.gate_id}</td>
+                      <td>
+                        <span
+                          className="usf-pill"
+                          data-tone={entry.queue_state === 'HOLD' ? 'warn' : 'danger'}
+                        >
+                          {entry.queue_state}
+                        </span>
+                      </td>
+                      <td className="usf-mono">{entry.decision}</td>
+                      <td>{entry.blocking_reason_pt_br}</td>
+                      <td className="usf-mono">
+                        <Digest value={entry.evidence_digest} compact />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="usf-toolbar" style={{ marginTop: 18 }}>
+            <div>
+              <h4>Resumo Virtax / Firecracker (microVM Sandbox)</h4>
+              <p>Isolamento microVM, snapshots, jailer e prontidão de rollback verificável.</p>
+            </div>
+          </div>
+
+          <div className="usf-table-wrap">
+            <table className="usf-table" data-testid="usf-agi-virtax-summary-table">
+              <thead>
+                <tr>
+                  <th scope="col">Runtime</th>
+                  <th scope="col">Estado microVM</th>
+                  <th scope="col">microVMs / Snapshots</th>
+                  <th scope="col">Último Snapshot</th>
+                  <th scope="col">Jailer / Rollback</th>
+                  <th scope="col">Tau</th>
+                </tr>
+              </thead>
+              <tbody>
+                {virtaxSummary ? (
+                  <tr>
+                    <td className="usf-mono">{virtaxSummary.runtime_id}</td>
+                    <td className="usf-mono">{virtaxSummary.microvm_state}</td>
+                    <td className="usf-mono">
+                      {virtaxSummary.active_microvms} ativas · {virtaxSummary.snapshots_count}{' '}
+                      snapshots
+                    </td>
+                    <td className="usf-mono">{virtaxSummary.last_snapshot_id}</td>
+                    <td>
+                      {virtaxSummary.jailer_enforced ? 'Jailer ativo' : 'Jailer ausente'} ·{' '}
+                      {virtaxSummary.rollback_ready ? 'Rollback pronto' : 'Rollback pendente'}
+                    </td>
+                    <td>
+                      <UsfAgiTauPill code={effectiveTau(virtaxSummary.tau)} />
+                    </td>
+                  </tr>
+                ) : (
+                  <tr>
+                    <td className="usf-mono">virtax-firecracker-local</td>
+                    <td className="usf-mono">HOLD</td>
+                    <td className="usf-mono">0 ativas · 0 snapshots</td>
+                    <td className="usf-mono">nenhum-snapshot</td>
+                    <td>Sem telemetria microVM verificada (fail-closed)</td>
+                    <td>
+                      <UsfAgiTauPill code={effectiveTelemetryStatus} />
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
 
           <div className="usf-agi-ops-grid">
             <section
@@ -2620,16 +2759,26 @@ export function UsfAgiStudio({
       <AgiP2pFabricPanel
         isOnline={isOnline}
         freezeGateStatus={repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS}
-        passedActionGates={actionGates
-          .filter(
-            (gate): gate is typeof gate & { readonly gate_id: 'G1' | 'G2' | 'G3' | 'G4' } =>
-              gate.decision === 'ALLOW' &&
-              (gate.gate_id === 'G1' ||
-                gate.gate_id === 'G2' ||
-                gate.gate_id === 'G3' ||
-                gate.gate_id === 'G4'),
+        passedActionGates={
+          actionGates.some(
+            gate => (gate.gate_id === 'G0' || gate.gate_id === 'G5') && gate.decision !== 'ALLOW',
           )
-          .map(gate => gate.gate_id)}
+            ? []
+            : actionGates
+                .filter(
+                  (
+                    gate,
+                  ): gate is (typeof actionGates)[number] & {
+                    readonly gate_id: 'G1' | 'G2' | 'G3' | 'G4';
+                  } =>
+                    gate.decision === 'ALLOW' &&
+                    (gate.gate_id === 'G1' ||
+                      gate.gate_id === 'G2' ||
+                      gate.gate_id === 'G3' ||
+                      gate.gate_id === 'G4'),
+                )
+                .map(gate => gate.gate_id)
+        }
         safetyVetoActive={safetyPlane ? safetyPlane.safety_veto_active : true}
         onRequestContainment={handleP2pContainmentRequest}
       />

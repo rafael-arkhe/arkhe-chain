@@ -397,6 +397,27 @@ export type UsfAgiActionGateEntry = {
   readonly policy_ref: string;
   readonly evidence_digest: string;
   readonly summary_pt_br: string;
+  readonly blocking_reason_pt_br?: string;
+};
+
+export type UsfAgiFailHoldQueueEntry = {
+  readonly queue_id: string;
+  readonly gate_id: UsfAgiActionGateId;
+  readonly queue_state: 'G_FAIL' | 'HOLD';
+  readonly decision: 'REJECTED_INDETERMINATE' | 'SAFETY_VETO' | 'HOLD';
+  readonly blocking_reason_pt_br: string;
+  readonly evidence_digest: string;
+};
+
+export type UsfAgiVirtaxFirecrackerState = {
+  readonly runtime_id: string;
+  readonly microvm_state: 'ISOLATED' | 'SNAPSHOTTED' | 'ROLLBACK_READY' | 'QUARANTINED' | 'HOLD';
+  readonly active_microvms: number;
+  readonly snapshots_count: number;
+  readonly last_snapshot_id: string;
+  readonly rollback_ready: boolean;
+  readonly jailer_enforced: boolean;
+  readonly tau: UsfAgiTauLabel;
 };
 
 export type SplitArtifactKind = 'lean4-wasm' | 'diff' | 'acal-ablation';
@@ -568,6 +589,8 @@ export type UsfAgiTelemetryV2 = {
   };
   readonly execution: {
     readonly action_gates: readonly UsfAgiActionGateEntry[];
+    readonly g_fail_hold_queue?: readonly UsfAgiFailHoldQueueEntry[];
+    readonly virtax_firecracker?: UsfAgiVirtaxFirecrackerState;
     readonly safety_plane: UsfAgiSafetyPlaneState;
     readonly containment_controls: readonly UsfAgiContainmentControlEntry[];
     readonly hold_queue?: readonly HoldQueueEntry[];
@@ -601,6 +624,7 @@ export type UsfAgiTelemetrySummary = {
   readonly total_asm_count: number;
   readonly passed_action_gates: number;
   readonly total_action_gates: number;
+  readonly g_fail_hold_count: number;
   readonly verified_formal_invariants: number;
   readonly total_formal_invariants: number;
   readonly jagged_frontier_alerts: number;
@@ -756,6 +780,14 @@ const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
 const VALID_GATES = USF_AGI_ACTION_GATE_IDS;
 const VALID_F_DIMS = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'] as const;
 const VALID_GATE_DECISIONS = new Set(['ALLOW', 'REJECTED_INDETERMINATE', 'SAFETY_VETO', 'HOLD']);
+const VALID_QUEUE_STATES = new Set(['G_FAIL', 'HOLD']);
+const VALID_MICROVM_STATES = new Set([
+  'ISOLATED',
+  'SNAPSHOTTED',
+  'ROLLBACK_READY',
+  'QUARANTINED',
+  'HOLD',
+]);
 const VALID_WASM_PARITY = new Set(['VERIFIED', 'DIVERGENT', 'HOLD']);
 const VALID_EXPRESSIVITY = new Set<UsfAgiExpressivityClass>(['TC0', 'NC1', 'Hybrid']);
 const VALID_REGISTRY_OPS = new Set<UsfAgiModelRegistryOp>(['pin', 'promote', 'resolve']);
@@ -842,7 +874,13 @@ const COGNITION_KEYS = new Set([
   'acal_evidence',
 ]);
 const EXECUTION_KEYS = new Set(['action_gates', 'safety_plane', 'containment_controls']);
-const EXECUTION_OPTIONAL_KEYS = new Set(['hold_queue', 'virtax_telemetry', 'split_artifacts']);
+const EXECUTION_OPTIONAL_KEYS = new Set([
+  'hold_queue',
+  'virtax_telemetry',
+  'split_artifacts',
+  'g_fail_hold_queue',
+  'virtax_firecracker',
+]);
 const EVALUATION_KEYS = new Set(['dimensions', 'calibration', 'formal_invariants']);
 const EVALUATION_OPTIONAL_KEYS = new Set(['checklist_o06']);
 const GOVERNANCE_KEYS = new Set([
@@ -1880,6 +1918,55 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
         : `action_gates[${i}].evidence_digest inválido.`;
     }
   }
+  if (snap.execution.g_fail_hold_queue !== undefined) {
+    if (!Array.isArray(snap.execution.g_fail_hold_queue)) {
+      return 'execution.g_fail_hold_queue deve ser uma lista.';
+    }
+    for (let i = 0; i < snap.execution.g_fail_hold_queue.length; i += 1) {
+      const entry = snap.execution.g_fail_hold_queue[i];
+      if (
+        !entry ||
+        typeof entry.queue_id !== 'string' ||
+        entry.queue_id.trim().length === 0 ||
+        !(VALID_GATES as readonly string[]).includes(entry.gate_id) ||
+        !VALID_QUEUE_STATES.has(entry.queue_state) ||
+        !VALID_GATE_DECISIONS.has(entry.decision) ||
+        entry.decision === 'ALLOW' ||
+        typeof entry.blocking_reason_pt_br !== 'string' ||
+        entry.blocking_reason_pt_br.trim().length === 0
+      ) {
+        return `execution.g_fail_hold_queue[${i}] inválido.`;
+      }
+      if (!isValidCanonicalSha256Digest(entry.evidence_digest)) {
+        return isPlaceholderSha256Digest(entry.evidence_digest)
+          ? `execution.g_fail_hold_queue[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
+          : `execution.g_fail_hold_queue[${i}].evidence_digest inválido.`;
+      }
+    }
+  }
+  if (snap.execution.virtax_firecracker !== undefined) {
+    const vf = snap.execution.virtax_firecracker;
+    if (
+      !vf ||
+      typeof vf.runtime_id !== 'string' ||
+      vf.runtime_id.trim().length === 0 ||
+      !VALID_MICROVM_STATES.has(vf.microvm_state) ||
+      !Number.isInteger(vf.active_microvms) ||
+      vf.active_microvms < 0 ||
+      !Number.isInteger(vf.snapshots_count) ||
+      vf.snapshots_count < 0 ||
+      typeof vf.last_snapshot_id !== 'string' ||
+      vf.last_snapshot_id.trim().length === 0 ||
+      typeof vf.rollback_ready !== 'boolean' ||
+      typeof vf.jailer_enforced !== 'boolean' ||
+      !VALID_TAU.has(vf.tau)
+    ) {
+      return 'execution.virtax_firecracker inválido.';
+    }
+    if (vf.tau === 'VERIFIED' && !vf.jailer_enforced) {
+      return 'execution.virtax_firecracker declarou VERIFIED sem jailer_enforced=true.';
+    }
+  }
   if (snap.execution.hold_queue !== undefined) {
     if (!Array.isArray(snap.execution.hold_queue)) {
       return 'execution.hold_queue deve ser uma lista de HoldQueueEntry.';
@@ -2255,6 +2342,10 @@ export function evaluateUsfAgiTelemetryJson(
 
   const verifiedAsm = snap.cognition.asm_invariants.filter(i => i.tau === 'VERIFIED').length;
   const passedGates = snap.execution.action_gates.filter(g => g.decision === 'ALLOW').length;
+  const failHoldQueue = deriveUsfAgiFailHoldQueue(
+    snap.execution.action_gates,
+    snap.execution.g_fail_hold_queue,
+  );
   const verifiedInv = snap.evaluation.formal_invariants.filter(
     inv => inv.tau === 'VERIFIED' && inv.sorry_count === 0 && inv.wasm_parity === 'VERIFIED',
   ).length;
@@ -2266,7 +2357,7 @@ export function evaluateUsfAgiTelemetryJson(
     evaluated_at_utc: evaluatedAtUtc,
     age_seconds: ageSeconds,
     max_age_seconds: snap.max_age_seconds,
-    reason_pt_br: `Telemetria AGI v2 verificada (${verifiedAsm}/7 ASM, ${passedGates}/${snap.execution.action_gates.length} ActionGate, ${verifiedInv}/18 INV-ARKHE, idade ${ageSeconds}s/${snap.max_age_seconds}s).`,
+    reason_pt_br: `Telemetria AGI v2 verificada (${verifiedAsm}/7 ASM, ${passedGates}/${snap.execution.action_gates.length} ActionGate, ${failHoldQueue.length} G_FAIL/Hold, ${verifiedInv}/18 INV-ARKHE, idade ${ageSeconds}s/${snap.max_age_seconds}s).`,
     source,
     normative_gates: snap.normative_gates,
     summary: {
@@ -2274,6 +2365,7 @@ export function evaluateUsfAgiTelemetryJson(
       total_asm_count: snap.cognition.asm_invariants.length,
       passed_action_gates: passedGates,
       total_action_gates: snap.execution.action_gates.length,
+      g_fail_hold_count: failHoldQueue.length,
       verified_formal_invariants: verifiedInv,
       total_formal_invariants: snap.evaluation.formal_invariants.length,
       jagged_frontier_alerts: jaggedAlerts,
@@ -2281,6 +2373,31 @@ export function evaluateUsfAgiTelemetryJson(
     },
     snapshot: snap,
   };
+}
+
+export function deriveUsfAgiFailHoldQueue(
+  actionGates: readonly UsfAgiActionGateEntry[],
+  explicitQueue?: readonly UsfAgiFailHoldQueueEntry[],
+): readonly UsfAgiFailHoldQueueEntry[] {
+  if (explicitQueue && explicitQueue.length > 0) {
+    return explicitQueue;
+  }
+  const derived: UsfAgiFailHoldQueueEntry[] = [];
+  for (const gate of actionGates) {
+    if (gate.decision === 'ALLOW') continue;
+    derived.push({
+      queue_id: `QUEUE-${gate.gate_id}`,
+      gate_id: gate.gate_id,
+      queue_state: gate.decision === 'HOLD' ? 'HOLD' : 'G_FAIL',
+      decision: gate.decision,
+      blocking_reason_pt_br:
+        gate.blocking_reason_pt_br && gate.blocking_reason_pt_br.trim().length > 0
+          ? gate.blocking_reason_pt_br
+          : gate.summary_pt_br,
+      evidence_digest: gate.evidence_digest,
+    });
+  }
+  return derived;
 }
 
 export function isUsfAgiTelemetryVerified(
