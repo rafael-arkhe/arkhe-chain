@@ -6,6 +6,29 @@ use std::collections::HashSet;
 
 pub const DEFAULT_STREAM_ID: &str = "wormgraph";
 
+/// Código normativo de falha fechada para divergência de recuperação PITR (`DB-T24` / `DB-ASI-I13`).
+pub const ERR_DB_ASI_RECOVERY_DIVERGENCE: &str = "ERR_DB_ASI_RECOVERY_DIVERGENCE";
+
+/// Erro determinístico fail-closed da restauração Point-in-Time Recovery (PITR).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrError {
+    pub code: &'static str,
+    pub status: RegenerationStatus,
+    pub detail: String,
+}
+
+impl std::fmt::Display for PitrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FAIL_CLOSED: {}: {} ({:?})",
+            self.code, self.detail, self.status
+        )
+    }
+}
+
+impl std::error::Error for PitrError {}
+
 fn akg_mmr_size(leaf_count: u64) -> u64 {
     leaf_count
         .saturating_mul(2)
@@ -487,6 +510,17 @@ pub async fn regenerate_anchored<S: OrderedRecordSource + ?Sized>(
     regenerate(source, checkpoint.binding(), limits).await
 }
 
+/// Executa restauração Point-in-Time Recovery (PITR) determinística para `target_checkpoint`,
+/// recortando o prefixo exato `..target_checkpoint.leaf_count` de `backup_records` e
+/// validando integridade criptográfica MMR em modo estritamente fail-closed.
+pub fn restore_point_in_time(
+    backup_records: &[SequencedRecord],
+    target_checkpoint: &CheckpointBinding,
+) -> Result<Vec<SequencedRecord>, PitrError> {
+    let _ = (backup_records, target_checkpoint);
+    unimplemented!("restore_point_in_time (DB-T24) será implementado no commit seguinte")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +939,84 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn pitr_restores_exact_target_state_and_rejects_single_byte_tampered_backup() {
+        let full_backup = records();
+        let target_len = 4usize;
+        let target_prefix = &full_backup[..target_len];
+        let target_hashes: Vec<Digest32> = target_prefix.iter().map(|r| r.record_hash).collect();
+        let target_snapshot =
+            rebuild(&target_hashes).expect("rebuild do prefixo alvo deve suceder");
+        let target_checkpoint = CheckpointBinding {
+            tenant_id: "tenant-pitr".into(),
+            stream_id: "stream-pitr".into(),
+            leaf_count: target_snapshot.leaf_count,
+            mmr_size: target_snapshot.mmr_size,
+            root: target_snapshot.root,
+            peaks: target_snapshot.peaks,
+            profile_digest: digest(PROFILE_DIGEST_HEX),
+            covered_up_to: target_prefix.last().unwrap().record_hash,
+        };
+
+        // 1. PITR restaura exatamente o estado do ponto alvo, descartando registros posteriores.
+        let restored = restore_point_in_time(&full_backup, &target_checkpoint)
+            .expect("PITR válido deve restaurar o prefixo exato do checkpoint alvo");
+        assert_eq!(restored, target_prefix);
+
+        let assert_pitr_err = |err: PitrError, case: &str| {
+            assert_eq!(
+                err.code, ERR_DB_ASI_RECOVERY_DIVERGENCE,
+                "caso {case}: código de erro inesperado"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED") && msg.contains(ERR_DB_ASI_RECOVERY_DIVERGENCE),
+                "caso {case}: mensagem deve conter FAIL_CLOSED e {ERR_DB_ASI_RECOVERY_DIVERGENCE}, recebido: {msg}"
+            );
+        };
+
+        // 2. Adulteração de 1 byte em folha intermediária do prefixo alvo deve falhar fechado.
+        let mut tampered_mid = full_backup.clone();
+        tampered_mid[1].record_hash.0[0] ^= 0x01;
+        let err = restore_point_in_time(&tampered_mid, &target_checkpoint)
+            .expect_err("backup com 1 byte adulterado no meio do prefixo deve falhar fechado");
+        assert!(matches!(err.status, RegenerationStatus::Mismatch(_)));
+        assert_pitr_err(err, "single_byte_tampered_mid_leaf");
+
+        // 3. Adulteração de 1 byte na última folha do prefixo (covered_up_to) deve falhar fechado.
+        let mut tampered_last = full_backup.clone();
+        tampered_last[target_len - 1].record_hash.0[31] ^= 0x01;
+        let err = restore_point_in_time(&tampered_last, &target_checkpoint)
+            .expect_err("backup com 1 byte adulterado na folha covered_up_to deve falhar fechado");
+        assert!(matches!(
+            err.status,
+            RegenerationStatus::Mismatch(Divergence::CoveredUpTo { .. })
+        ));
+        assert_pitr_err(err, "single_byte_tampered_covered_up_to");
+
+        // 4. Backup truncado (menos folhas que target_checkpoint.leaf_count) deve falhar fechado.
+        let err = restore_point_in_time(&full_backup[..target_len - 1], &target_checkpoint)
+            .expect_err("backup truncado abaixo de leaf_count deve falhar fechado");
+        assert!(matches!(
+            err.status,
+            RegenerationStatus::Incomplete(IncompleteReason::MissingLeaves {
+                expected: 4,
+                actual: 3,
+            })
+        ));
+        assert_pitr_err(err, "truncated_backup");
+
+        // 5. Checkpoint alvo inválido (leaf_count == 0) deve falhar fechado.
+        let mut invalid_checkpoint = target_checkpoint.clone();
+        invalid_checkpoint.leaf_count = 0;
+        let err = restore_point_in_time(&full_backup, &invalid_checkpoint)
+            .expect_err("checkpoint alvo inválido deve falhar fechado");
+        assert_eq!(
+            err.status,
+            RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint)
+        );
+        assert_pitr_err(err, "invalid_target_checkpoint");
     }
 }

@@ -1909,4 +1909,159 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal_path);
     }
+
+    #[test]
+    fn wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift() {
+        use crate::effect_ledger::ERR_DB_ASI_INDEX_TABLE_DRIFT;
+
+        let now = 1_760_000_000i64;
+        let store = WalQuarantineLedgerStore::open_ephemeral()
+            .expect("abertura do WAL efêmero de quarentena deve suceder");
+
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-alpha-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-alpha".into()),
+                now,
+            )
+            .expect("prepare q-alpha-1 deve suceder");
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-beta-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-beta".into()),
+                now,
+            )
+            .expect("prepare q-beta-1 deve suceder");
+        store
+            .prepare_for_instance(
+                sample_order_snapshot("q-comp-1", now, now + 300),
+                vec!["plane:p2p".into()],
+                Some("node-alpha".into()),
+                now,
+            )
+            .expect("prepare q-comp-1 deve suceder");
+        store
+            .transition(
+                "q-comp-1",
+                EffectLedgerState::Compensate,
+                vec![],
+                vec![],
+                None,
+                Some("compensated".into()),
+                now,
+            )
+            .expect("transition q-comp-1 para Compensate deve suceder");
+
+        // Linha de base consistente: apenas q-alpha-1 está ativo para node-alpha.
+        let baseline = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect("consulta consistente deve suceder");
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline[0].order_id, "q-alpha-1");
+
+        let assert_drift = |err: QuarantineLedgerError, case: &str| {
+            assert!(
+                matches!(err, QuarantineLedgerError::SecondaryIndexDrift(_)),
+                "caso {case}: esperado SecondaryIndexDrift, recebido: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED") && msg.contains(ERR_DB_ASI_INDEX_TABLE_DRIFT),
+                "caso {case}: mensagem deve conter FAIL_CLOSED e {ERR_DB_ASI_INDEX_TABLE_DRIFT}, recebido: {msg}"
+            );
+        };
+
+        // Caso 1: order_id fantasma presente no índice secundário mas ausente em entries.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-alpha".into())
+                .or_default()
+                .insert("q-ghost-missing".into());
+        }
+        let err = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect_err("order_id ausente em entries deve falhar fechado");
+        assert_drift(err, "dangling_order_id");
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-alpha")
+                .unwrap()
+                .remove("q-ghost-missing");
+        }
+
+        // Caso 2: envenenamento cross-instance (order_id de node-beta injetado em node-alpha).
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-alpha".into())
+                .or_default()
+                .insert("q-beta-1".into());
+        }
+        let err = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect_err("order_id de outro target_instance_id deve falhar fechado");
+        assert_drift(err, "wrong_target_instance_id");
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-alpha")
+                .unwrap()
+                .remove("q-beta-1");
+        }
+
+        // Caso 3: entrada terminal Compensate reinjetada no índice secundário.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-alpha".into())
+                .or_default()
+                .insert("q-comp-1".into());
+        }
+        let err = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect_err("entrada em Compensate no índice secundário deve falhar fechado");
+        assert_drift(err, "compensated_entry_in_index");
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .get_mut("node-alpha")
+                .unwrap()
+                .remove("q-comp-1");
+        }
+
+        // Caso 4: entrada ativa presente em entries mas suprimida do índice secundário (chave removida).
+        {
+            let mut guard = store.published.write().unwrap();
+            guard.instance_index.remove("node-alpha");
+        }
+        let err = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect_err("entrada ativa ausente do índice secundário deve falhar fechado");
+        assert_drift(err, "active_entry_missing_from_index");
+
+        // Restauração do índice devolve comportamento normal.
+        {
+            let mut guard = store.published.write().unwrap();
+            guard
+                .instance_index
+                .entry("node-alpha".into())
+                .or_default()
+                .insert("q-alpha-1".into());
+        }
+        let restored = store
+            .active_entries_for_instance("node-alpha", now + 10)
+            .expect("consulta após restauração do índice deve suceder");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].order_id, "q-alpha-1");
+    }
 }

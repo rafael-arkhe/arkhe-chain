@@ -520,6 +520,9 @@ impl QuarantineLedgerEntry {
     }
 }
 
+/// Código normativo de falha fechada para divergência entre índice secundário e tabela autoritativa (`DB-T13` / `DB-ASI-I05`).
+pub const ERR_DB_ASI_INDEX_TABLE_DRIFT: &str = "ERR_DB_ASI_INDEX_TABLE_DRIFT";
+
 /// Erros determinísticos fail-closed do armazenamento transacional de quarentena L10.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum QuarantineLedgerError {
@@ -535,6 +538,10 @@ pub enum QuarantineLedgerError {
     CorruptedWal(String),
     #[error("FAIL_CLOSED: lock interno envenenado no QuarantineLedgerStore")]
     LockPoisoned,
+    #[error(
+        "FAIL_CLOSED: ERR_DB_ASI_INDEX_TABLE_DRIFT: divergência entre índice secundário e tabela autoritativa no QuarantineLedgerStore: {0}"
+    )]
+    SecondaryIndexDrift(String),
 }
 
 /// Operação atômica de escrita ou transição no [`QuarantineLedgerStore`] para
