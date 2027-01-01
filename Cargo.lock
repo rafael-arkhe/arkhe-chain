@@ -1950,6 +1950,7 @@ name = "arkhe-pqc-core"
 version = "0.2.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
+ "fips203",
  "fips204",
  "fips205",
  "rand_core 0.6.4",
@@ -5314,6 +5315,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fips203"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8bdb6454f692ca2a2b45cd554c6828c639d7f9c968cf83a678899ec4443a280"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "fips204"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8306,12 +8319,14 @@ dependencies = [
  "arkhe-p2p",
  "arkhe-p2p-core",
  "arkhe-p2p-guard",
+ "arkhe-pqc-core",
  "arkhe-spice",
  "arkhe-tee",
  "arkhe-telemetry",
  "arkhe-zkvm-prover",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "bs58",
  "chrono",
  "ed25519-dalek",
@@ -8346,6 +8361,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "wtransport",
+ "x25519-dalek",
 ]
 
 [[package]]

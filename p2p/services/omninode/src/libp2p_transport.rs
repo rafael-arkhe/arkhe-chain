@@ -55,6 +55,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::pqc_transport::{
+    build_hybrid_tls_crypto_provider, HybridIdentityProof, PqcTransportPolicy,
+    HYBRID_IDENTITY_ML_DSA_CONTEXT,
+};
 use crate::privacy_overlay::{
     bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayProbe,
     OverlayTarget, PolymorphicOverlayDialer, PrivacyMode, PrivacyOverlayPolicy,
@@ -127,6 +131,24 @@ enum OutboundReply {
 struct WebTransportRpcFrame {
     peer_id: String,
     request: OmniNodeRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hybrid_proof: Option<HybridIdentityProof>,
+}
+
+/// Constrói o transcript canônico assinado pela prova híbrida `Ed25519 + ML-DSA-65`
+/// em frames RPC `WebTransport`.
+pub fn build_webtransport_rpc_proof_transcript(
+    peer_id: &PeerId,
+    request: &OmniNodeRequest,
+) -> io::Result<Vec<u8>> {
+    let request_cbor = to_canonical_cbor(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let request_hash = blake3::hash(&request_cbor);
+    Ok(format!(
+        "arkhe-omninode-webtransport-rpc-v1\npeer_id={peer_id}\nrequest_blake3={}",
+        request_hash.to_hex()
+    )
+    .into_bytes())
 }
 
 /// Resultado de uma rotação em runtime do certificado Ed25519 `WebTransport`.
@@ -275,9 +297,10 @@ where
     Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
-#[allow(deprecated)]
-fn webtransport_tls_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+fn webtransport_tls_crypto_provider(
+    pqc_policy: &PqcTransportPolicy,
+) -> rustls::crypto::CryptoProvider {
+    build_hybrid_tls_crypto_provider(pqc_policy)
 }
 
 /// Verificador TLS 1.3 estrito (fail-closed) que fixa o `certhash` SHA-256 Ed25519
@@ -291,7 +314,7 @@ struct PinnedEd25519CerthashVerifier {
 
 impl PinnedEd25519CerthashVerifier {
     fn new(expected: CerthashDigest, policy: TransportAntiDowngradePolicy) -> Self {
-        let provider = webtransport_tls_crypto_provider();
+        let provider = webtransport_tls_crypto_provider(&policy.pqc_policy);
         let supported_schemes = provider
             .signature_verification_algorithms
             .supported_schemes();
@@ -336,7 +359,7 @@ impl ServerCertVerifier for PinnedEd25519CerthashVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        let provider = webtransport_tls_crypto_provider();
+        let provider = webtransport_tls_crypto_provider(&self.policy.pqc_policy);
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
@@ -449,6 +472,105 @@ async fn handle_webtransport_session(
             return;
         }
     };
+
+    let pqc_policy = &server.transport_policy().pqc_policy;
+    if let Some(proof) = frame.hybrid_proof.as_ref() {
+        let ed_pk_raw = match hex::decode(&proof.ed25519_public_key_hex) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let reason = format!(
+                    "chave pública Ed25519 hex inválida na prova híbrida WebTransport: {err}"
+                );
+                route_tracker.record_downgrade_rejection(&reason);
+                let _ = write_bounded_cbor(
+                    &mut send_stream,
+                    &OmniNodeResponse::Error { message: reason },
+                )
+                .await;
+                let _ = send_stream.finish().await;
+                return;
+            }
+        };
+        let ed_pk = match libp2p_identity::ed25519::PublicKey::try_from_bytes(&ed_pk_raw) {
+            Ok(pk) => pk,
+            Err(err) => {
+                let reason =
+                    format!("chave pública Ed25519 inválida na prova híbrida WebTransport: {err}");
+                route_tracker.record_downgrade_rejection(&reason);
+                let _ = write_bounded_cbor(
+                    &mut send_stream,
+                    &OmniNodeResponse::Error { message: reason },
+                )
+                .await;
+                let _ = send_stream.finish().await;
+                return;
+            }
+        };
+        let derived_peer_id = PeerId::from_public_key(&libp2p_identity::PublicKey::from(ed_pk));
+        if derived_peer_id != peer_id {
+            let reason = format!(
+                "prova híbrida WebTransport vinculada a PeerId '{derived_peer_id}' diverge do par declarado '{peer_id}' (fail-closed)"
+            );
+            route_tracker.record_downgrade_rejection(&reason);
+            let _ = write_bounded_cbor(
+                &mut send_stream,
+                &OmniNodeResponse::Error { message: reason },
+            )
+            .await;
+            let _ = send_stream.finish().await;
+            return;
+        }
+        let transcript = match build_webtransport_rpc_proof_transcript(&peer_id, &frame.request) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = write_bounded_cbor(
+                    &mut send_stream,
+                    &OmniNodeResponse::Error {
+                        message: format!(
+                            "falha ao serializar transcript PQC WebTransport (fail-closed): {err}"
+                        ),
+                    },
+                )
+                .await;
+                let _ = send_stream.finish().await;
+                return;
+            }
+        };
+        if let Err(err) = proof.verify(&transcript, HYBRID_IDENTITY_ML_DSA_CONTEXT, None) {
+            let reason = format!(
+                "prova de identidade híbrida PQC inválida em sessão WebTransport (fail-closed): {err}"
+            );
+            route_tracker.record_downgrade_rejection(&reason);
+            tracing::warn!(
+                service = "omninode",
+                peer_id = %peer_id,
+                error = %err,
+                "Prova híbrida Ed25519+ML-DSA-65 rejeitada em sessão WebTransport (fail-closed)"
+            );
+            let _ = write_bounded_cbor(
+                &mut send_stream,
+                &OmniNodeResponse::Error { message: reason },
+            )
+            .await;
+            let _ = send_stream.finish().await;
+            return;
+        }
+    } else if pqc_policy.is_pqc_strict() || pqc_policy.require_hybrid_identity_proof {
+        let reason = "downgrade clássico rejeitado em WebTransport: prova de identidade híbrida PQC obrigatória sob pqc_strict (fail-closed)".to_string();
+        route_tracker.record_downgrade_rejection(&reason);
+        tracing::warn!(
+            service = "omninode",
+            peer_id = %peer_id,
+            "Sessão WebTransport sem prova híbrida PQC rejeitada sob pqc_strict (fail-closed)"
+        );
+        let _ = write_bounded_cbor(
+            &mut send_stream,
+            &OmniNodeResponse::Error { message: reason },
+        )
+        .await;
+        let _ = send_stream.finish().await;
+        return;
+    }
 
     let admission_policy = server.admission_policy();
     if let Err(reason) = admission_policy.check_peer(&peer_id) {
@@ -873,9 +995,10 @@ where
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
         let cert = Ed25519WebTransportCert::generate(cert_validity_secs, &transport_policy)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        let wt_tls_cfg = cert.build_rustls_server_config(&transport_policy.pqc_policy)?;
         let wt_cfg = wtransport::ServerConfig::builder()
             .with_bind_address(bind_wt_addr)
-            .with_identity(cert.to_wtransport_identity()?)
+            .with_custom_tls(wt_tls_cfg)
             .build();
         let endpoint = wtransport::Endpoint::server(wt_cfg)?;
         let actual_wt_addr = endpoint.local_addr()?;
@@ -1067,9 +1190,11 @@ where
                         let new_hash = cert
                             .rotate(cert_validity_secs, &transport_policy)
                             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+                        let new_tls_cfg =
+                            cert.build_rustls_server_config(&transport_policy.pqc_policy)?;
                         let new_cfg = wtransport::ServerConfig::builder()
                             .with_bind_address(actual_wt_addr)
-                            .with_identity(cert.to_wtransport_identity()?)
+                            .with_custom_tls(new_tls_cfg)
                             .build();
                         endpoint.reload_config(new_cfg, false)?;
                         route_tracker.record_certhash_rotation(cert.generation(), &new_hash);
@@ -2026,14 +2151,36 @@ async fn execute_rpc_over_multiaddr(
     result
 }
 
-/// Cliente `WebTransport` (HTTP/3 sobre QUIC + TLS 1.3) autenticado por `certhash` Ed25519
-/// pinado, rejeitando fail-closed qualquer divergência de certificado ou tentativa de plaintext.
+/// Cliente `WebTransport` (HTTP/3 sobre QUIC + TLS 1.3 com KEM híbrido `X25519MLKEM768`)
+/// autenticado por `certhash` Ed25519 pinado, rejeitando fail-closed qualquer divergência
+/// de certificado ou tentativa de plaintext.
 pub async fn send_request_over_webtransport(
     client_peer_id: PeerId,
     server_addr: SocketAddr,
     expected_certhash: CerthashDigest,
     policy: &TransportAntiDowngradePolicy,
     request: &OmniNodeRequest,
+) -> io::Result<OmniNodeResponse> {
+    send_request_over_webtransport_with_pqc_proof(
+        client_peer_id,
+        server_addr,
+        expected_certhash,
+        policy,
+        request,
+        None,
+    )
+    .await
+}
+
+/// Variante de [`send_request_over_webtransport`] que anexa uma [`HybridIdentityProof`]
+/// (`Ed25519 + ML-DSA-65`) sobre o frame RPC, exigida quando o servidor opera em `pqc_strict`.
+pub async fn send_request_over_webtransport_with_pqc_proof(
+    client_peer_id: PeerId,
+    server_addr: SocketAddr,
+    expected_certhash: CerthashDigest,
+    policy: &TransportAntiDowngradePolicy,
+    request: &OmniNodeRequest,
+    hybrid_proof: Option<HybridIdentityProof>,
 ) -> io::Result<OmniNodeResponse> {
     policy
         .validate_route(TransportRoute::DirectWebTransport)
@@ -2043,13 +2190,14 @@ pub async fn send_request_over_webtransport(
         expected_certhash,
         policy.clone(),
     ));
-    let mut tls_config =
-        rustls::ClientConfig::builder_with_provider(Arc::new(webtransport_tls_crypto_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|err| io::Error::other(err.to_string()))?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        webtransport_tls_crypto_provider(&policy.pqc_policy),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|err| io::Error::other(err.to_string()))?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
     tls_config.alpn_protocols = vec![wtransport::tls::WEBTRANSPORT_ALPN.to_vec()];
 
     let client_config = wtransport::ClientConfig::builder()
@@ -2076,6 +2224,7 @@ pub async fn send_request_over_webtransport(
         let frame = WebTransportRpcFrame {
             peer_id: client_peer_id.to_string(),
             request: request.clone(),
+            hybrid_proof,
         };
         write_bounded_cbor(&mut send_stream, &frame).await?;
         send_stream
