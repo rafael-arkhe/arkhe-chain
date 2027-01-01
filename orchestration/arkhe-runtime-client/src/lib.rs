@@ -1003,10 +1003,7 @@ impl ProposedWork {
         Self {
             intent,
             worker_record: Some(worker_record),
-            telemetry: Some(TelemetryInput {
-                external_goal: Some(capability.trim().to_string()),
-                ..TelemetryInput::default()
-            }),
+            telemetry: None,
             telemetry_attestation: None,
             review_decision: None,
             human_review: None,
@@ -2109,7 +2106,7 @@ mod tests {
         assert_eq!(decoded.intent.requested_by, "operator-1");
         assert_eq!(decoded.intent.intent_type, WorkIntentType::Simulate);
         assert!(decoded.worker_record.is_some());
-        assert!(decoded.telemetry.is_some());
+        assert!(decoded.telemetry.is_none());
     }
 
     #[test]
@@ -2960,27 +2957,34 @@ mod tests {
             ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "tui-operator")
                 .unwrap();
 
-        let work_resp = client
-            .submit_work(&ProposedWork::from_prompt(
-                "tui-operator",
-                "verificar status",
-                "simulate",
-                None,
-                1_735_689_600,
-            ))
-            .await
-            .unwrap();
+        let mut simulate_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "verificar status",
+            "simulate",
+            None,
+            1_735_689_600,
+        );
+        simulate_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("simulate".into()),
+            ..TelemetryInput::default()
+        });
+        let work_resp = client.submit_work(&simulate_work).await.unwrap();
         assert_eq!(work_resp.output.as_deref(), Some("ack:simulate"));
 
         // HTTP 302 com credencial delegada HMAC não deve seguir redirect nem vazar Authorization.
+        let mut redirect_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "redirect",
+            "__trigger_redirect_302__",
+            None,
+            1_735_689_601,
+        );
+        redirect_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("__trigger_redirect_302__".into()),
+            ..TelemetryInput::default()
+        });
         let redirect_err = client
-            .submit_work(&ProposedWork::from_prompt(
-                "tui-operator",
-                "redirect",
-                "__trigger_redirect_302__",
-                None,
-                1_735_689_601,
-            ))
+            .submit_work(&redirect_work)
             .await
             .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
         assert!(
@@ -3000,14 +3004,19 @@ mod tests {
         );
 
         // Resposta > 2 MiB deve ser rejeitada antes de alocar ilimitadamente.
+        let mut oversized_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "oversized",
+            "__trigger_oversized__",
+            None,
+            1_735_689_602,
+        );
+        oversized_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("__trigger_oversized__".into()),
+            ..TelemetryInput::default()
+        });
         let oversized_err = client
-            .submit_work(&ProposedWork::from_prompt(
-                "tui-operator",
-                "oversized",
-                "__trigger_oversized__",
-                None,
-                1_735_689_602,
-            ))
+            .submit_work(&oversized_work)
             .await
             .expect_err("resposta > 2 MiB deve ser rejeitada");
         assert!(
