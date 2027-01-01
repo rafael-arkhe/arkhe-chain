@@ -496,6 +496,186 @@ class AdapterTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         ollama.load_endpoint(config_path)
 
+    def test_request_json_rejects_non_strict_f01_payloads(self):
+        class _FakeResponse:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _limit: int) -> bytes:
+                return self._payload
+
+        class _FakeOpener:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def open(self, _request, timeout=None):
+                return _FakeResponse(self._payload)
+
+        bad_payloads = (
+            ("duplicate_key", b'{"done": true, "done": false}'),
+            ("nan_constant", b'{"eval_count": NaN}'),
+            ("float_overflow_1e309", b'{"eval_count": 1e309}'),
+            ("nfc_collision", b'{"\\u00e9": 1, "e\\u0301": 2}'),
+            ("lone_surrogate", b'{"response": "\\ud800"}'),
+        )
+        for label, raw_bytes in bad_payloads:
+            with self.subTest(case=label):
+                with patch.object(
+                    adapter.urllib.request, "build_opener", return_value=_FakeOpener(raw_bytes)
+                ):
+                    with self.assertRaises(ValueError):
+                        adapter.request_json("http://127.0.0.1:11434", "/api/generate", None, 1)
+
+    def test_main_rejects_non_strict_config_before_writing_manifest(self):
+        bad_configs = (
+            (
+                "duplicate_model_key",
+                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                '"model": "evil-model", "model_digest": "abc", "context_tokens": 4096}',
+            ),
+            (
+                "nan_constant",
+                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                '"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": NaN}',
+            ),
+            (
+                "float_overflow_1e309",
+                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                '"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": 1e309}',
+            ),
+            (
+                "nfc_collision",
+                '{"base_url": "http://127.0.0.1:11434", "model": "good-model", '
+                '"model_digest": "abc", "context_tokens": 4096, "\\u00e9": 1, "e\\u0301": 2}',
+            ),
+            (
+                "lone_surrogate",
+                '{"base_url": "http://127.0.0.1:11434", "model": "\\ud800", '
+                '"model_digest": "abc", "context_tokens": 4096}',
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            prompt_path = tmp / "prompt.txt"
+            prompt_path.write_text("2+2", encoding="utf-8")
+            for label, raw_config in bad_configs:
+                with self.subTest(case=label):
+                    cfg_path = tmp / f"ollama_{label}.json"
+                    cfg_path.write_text(raw_config, encoding="utf-8")
+                    out_dir = tmp / f"out_{label}"
+                    argv = [
+                        "ollama_arm_a.py",
+                        "--config",
+                        str(cfg_path),
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                    with patch.object(sys, "argv", argv):
+                        with self.assertRaises(ValueError):
+                            adapter.main()
+                    self.assertFalse(out_dir.exists())
+                    self.assertFalse((out_dir / "manifest.json").exists())
+
+    def test_generate_rejects_non_strict_worker_envelope(self):
+        bad_envelopes = (
+            (
+                "duplicate_key",
+                b'{"provider_response": {"done": false, "done": true, "response": "4", '
+                b'"prompt_eval_count": 10, "eval_count": 2}, "request_sha256": "req", "sampling": {}}',
+            ),
+            (
+                "nan_constant",
+                b'{"provider_response": {"done": true, "response": "4", '
+                b'"prompt_eval_count": 10, "eval_count": 2, "extra_metric": NaN}, '
+                b'"request_sha256": "req", "sampling": {}}',
+            ),
+            (
+                "float_overflow_1e309",
+                b'{"provider_response": {"done": true, "response": "4", '
+                b'"prompt_eval_count": 10, "eval_count": 2, "extra_metric": 1e309}, '
+                b'"request_sha256": "req", "sampling": {}}',
+            ),
+            (
+                "nfc_collision",
+                b'{"provider_response": {"done": true, "response": "4", '
+                b'"prompt_eval_count": 10, "eval_count": 2, "\\u00e9": 1, "e\\u0301": 2}, '
+                b'"request_sha256": "req", "sampling": {}}',
+            ),
+            (
+                "lone_surrogate",
+                b'{"provider_response": {"done": true, "response": "\\ud800", '
+                b'"prompt_eval_count": 10, "eval_count": 2}, "request_sha256": "req", "sampling": {}}',
+            ),
+        )
+        for label, raw_stdout in bad_envelopes:
+            with self.subTest(case=label):
+                broker = ToolBroker({"max_tokens": 100, "max_tool_calls": 0, "max_wall_clock": 10})
+                proc = subprocess.CompletedProcess([], 0, raw_stdout, b"")
+                with patch.object(adapter.subprocess, "run", return_value=proc):
+                    with self.assertRaises(ValueError):
+                        adapter.generate(
+                            self.config,
+                            "2+2",
+                            broker,
+                            output_cap=20,
+                            require_hard_total_cap=False,
+                        )
+
+    def test_worker_cli_rejects_non_strict_stdin_payload(self):
+        worker_script = str(Path(adapter.__file__).resolve())
+        bad_inputs = (
+            (
+                "duplicate_key",
+                b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
+                b'"model": "evil", "model_digest": "abc", "context_tokens": 4096}, '
+                b'"prompt": "hi", "output_cap": 1, "timeout": 1}',
+            ),
+            (
+                "nan_constant",
+                b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
+                b'"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": NaN}, '
+                b'"prompt": "hi", "output_cap": 1, "timeout": 1}',
+            ),
+            (
+                "float_overflow_1e309",
+                b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
+                b'"model_digest": "abc", "context_tokens": 4096, "timeout_seconds": 1e309}, '
+                b'"prompt": "hi", "output_cap": 1, "timeout": 1}',
+            ),
+            (
+                "nfc_collision",
+                b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
+                b'"model_digest": "abc", "context_tokens": 4096, "\\u00e9": 1, "e\\u0301": 2}, '
+                b'"prompt": "hi", "output_cap": 1, "timeout": 1}',
+            ),
+            (
+                "lone_surrogate",
+                b'{"config": {"base_url": "http://127.0.0.1:11434", "model": "good", '
+                b'"model_digest": "abc", "context_tokens": 4096}, '
+                b'"prompt": "\\ud800", "output_cap": 1, "timeout": 1}',
+            ),
+        )
+        for label, raw_stdin in bad_inputs:
+            with self.subTest(case=label):
+                proc = subprocess.run(
+                    [sys.executable, worker_script, "--worker"],
+                    input=raw_stdin,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, b"")
+                self.assertIn(b"ValueError", proc.stderr)
+
 
 class LauncherTests(unittest.TestCase):
     def _write_config(self, directory, content, *, binary=False):
@@ -572,6 +752,30 @@ class LauncherTests(unittest.TestCase):
             )
             for raw in bad_payloads:
                 with self.subTest(raw=raw):
+                    cfg_path = self._write_config(tmpdir, raw)
+                    with self.assertRaises(ValueError):
+                        launcher.load_config(cfg_path)
+
+    def test_load_config_rejects_f01_strict_json_violations_including_lone_surrogate(self):
+        bad_payloads = (
+            ("lone_surrogate", '{"base_url": "http://127.0.0.1:11434", "model": "\\ud800"}'),
+            (
+                "duplicate_key",
+                '{"base_url": "http://127.0.0.1:11434", "model": "good", "model": "evil"}',
+            ),
+            (
+                "nfc_collision",
+                '{"base_url": "http://127.0.0.1:11434", "\\u00e9": 1, "e\\u0301": 2}',
+            ),
+            ("nan_constant", '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": NaN}'),
+            (
+                "float_overflow_1e309",
+                '{"base_url": "http://127.0.0.1:11434", "timeout_seconds": 1e309}',
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, raw in bad_payloads:
+                with self.subTest(case=label):
                     cfg_path = self._write_config(tmpdir, raw)
                     with self.assertRaises(ValueError):
                         launcher.load_config(cfg_path)
