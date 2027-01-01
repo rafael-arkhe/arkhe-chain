@@ -1116,3 +1116,285 @@ fn ledger_read_only_snapshot_rejects_all_mutations_fail_closed() {
         .has_replayed(op_2)
         .expect("op_2 bloqueada não deve constar no snapshot RO"));
 }
+
+#[test]
+fn ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed() {
+    use arkhe_attestation_daemon::ObservedColumnInfo;
+
+    // 1. Contrato puro `verify_schema_contract` rejeita tabela ausente, coluna removida,
+    //    tipo incompatível, relaxamento de NOT NULL, perda de PRIMARY KEY e coluna inesperada.
+    let empty_err = AttestationLedger::verify_schema_contract(
+        "committed_formal_state",
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA,
+        &[],
+    )
+    .expect_err("tabela ausente deve falhar fechado em verify_schema_contract");
+    assert!(
+        matches!(
+            &empty_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                ..
+            }
+        ) && empty_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation FAIL_CLOSED para tabela ausente, obtido: {empty_err:?}"
+    );
+
+    let extra_col_observed: Vec<ObservedColumnInfo> =
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA
+            .iter()
+            .map(|spec| ObservedColumnInfo {
+                name: spec.name.to_string(),
+                declared_type: spec.declared_type.to_string(),
+                not_null: spec.required_not_null,
+                primary_key: spec.required_primary_key,
+            })
+            .chain(std::iter::once(ObservedColumnInfo {
+                name: "unexpected_migration_col".to_string(),
+                declared_type: "TEXT".to_string(),
+                not_null: false,
+                primary_key: false,
+            }))
+            .collect();
+    let extra_err = AttestationLedger::verify_schema_contract(
+        "committed_formal_state",
+        AttestationLedger::COMMITTED_FORMAL_STATE_SCHEMA,
+        &extra_col_observed,
+    )
+    .expect_err("coluna inesperada deve falhar fechado em verify_schema_contract");
+    assert!(
+        matches!(
+            &extra_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("unexpected_migration_col")
+        ) && extra_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para coluna inesperada, obtido: {extra_err:?}"
+    );
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para testes de schema drift");
+
+    // 2. Migração incompatível removendo coluna obrigatória (`state_digest`) em `committed_formal_state`.
+    let missing_col_db = tmp.path().join("drift_missing_col.sqlite");
+    {
+        let raw = Connection::open(&missing_col_db).expect("criar banco com coluna ausente");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state sem state_digest");
+    }
+    let missing_err = match AttestationLedger::open(&missing_col_db) {
+        Ok(_) => panic!("open deve falhar fechado quando state_digest está ausente"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &missing_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("state_digest")
+        ) && missing_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para state_digest ausente, obtido: {missing_err:?}"
+    );
+
+    // 3. Migração incompatível alterando tipo de coluna obrigatória (`safety_e6 TEXT`).
+    let wrong_type_db = tmp.path().join("drift_wrong_type.sqlite");
+    {
+        let raw = Connection::open(&wrong_type_db).expect("criar banco com tipo incompatível");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 TEXT NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state com safety_e6 TEXT");
+    }
+    let wrong_type_err = match AttestationLedger::open(&wrong_type_db) {
+        Ok(_) => panic!("open deve falhar fechado quando safety_e6 possui tipo TEXT"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &wrong_type_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("safety_e6")
+        ) && wrong_type_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para tipo incompatível em safety_e6, obtido: {wrong_type_err:?}"
+    );
+
+    // 4. Migração incompatível relaxando NOT NULL em `scope`.
+    let nullable_db = tmp.path().join("drift_nullable_scope.sqlite");
+    {
+        let raw = Connection::open(&nullable_db).expect("criar banco com scope anulável");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar committed_formal_state com scope sem NOT NULL");
+    }
+    let nullable_err = match AttestationLedger::open(&nullable_db) {
+        Ok(_) => panic!("open deve falhar fechado quando scope perde NOT NULL"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &nullable_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("scope") && detail.contains("NOT NULL")
+        ) && nullable_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation para NOT NULL relaxado em scope, obtido: {nullable_err:?}"
+    );
+
+    // 5. Drift em `replay_journal` (tipo incompatível em `model_attestation_digest` e sem PK em `operation_id`).
+    let replay_drift_db = tmp.path().join("drift_replay_journal.sqlite");
+    {
+        let raw = Connection::open(&replay_drift_db).expect("criar banco com replay_journal drift");
+        raw.execute_batch(
+            "CREATE TABLE replay_journal (
+                 operation_id TEXT NOT NULL,
+                 request_identity TEXT NOT NULL,
+                 intent_digest TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 model_attestation_digest INTEGER
+             );",
+        )
+        .expect("criar replay_journal com drift");
+    }
+    let replay_err = match AttestationLedger::open(&replay_drift_db) {
+        Ok(_) => panic!("open deve falhar fechado para drift em replay_journal"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &replay_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                ..
+            }
+        ) && replay_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em replay_journal, obtido: {replay_err:?}"
+    );
+
+    // 6. Banco com `replay_journal` corrompido (sem `intent_digest` e sem `model_attestation_digest`)
+    //    deve falhar fechado sem aplicar ALTER TABLE silenciosamente.
+    let no_mutate_db = tmp.path().join("drift_no_silent_alter.sqlite");
+    {
+        let raw =
+            Connection::open(&no_mutate_db).expect("criar banco com replay_journal incompleto");
+        raw.execute_batch(
+            "CREATE TABLE replay_journal (
+                 operation_id TEXT PRIMARY KEY,
+                 request_identity TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar replay_journal sem intent_digest");
+    }
+    let no_mutate_err = match AttestationLedger::open(&no_mutate_db) {
+        Ok(_) => panic!("open deve falhar fechado quando intent_digest está ausente"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &no_mutate_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                detail,
+            } if detail.contains("intent_digest")
+        ),
+        "esperado SchemaDriftViolation para intent_digest ausente, obtido: {no_mutate_err:?}"
+    );
+    {
+        let raw = Connection::open(&no_mutate_db).expect("reabrir banco para conferir não mutação");
+        let mut stmt = raw
+            .prepare("PRAGMA table_info(replay_journal);")
+            .expect("preparar PRAGMA table_info");
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("ler colunas")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar nomes de colunas");
+        assert!(
+            !cols.iter().any(|c| c == "model_attestation_digest"),
+            "open fail-closed não pode aplicar ALTER TABLE em replay_journal com schema drift"
+        );
+    }
+
+    // 7. `open_read_only_snapshot` também valida `PRAGMA table_info` fail-closed para tabela ausente e tipo incompatível.
+    let ro_missing_table_db = tmp.path().join("ro_missing_table.sqlite");
+    {
+        let raw = Connection::open(&ro_missing_table_db).expect("criar banco sem replay_journal");
+        raw.execute_batch(
+            "CREATE TABLE committed_formal_state (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 scope TEXT NOT NULL,
+                 safety_e6 INTEGER NOT NULL,
+                 utility_e6 INTEGER NOT NULL,
+                 capability_e6 INTEGER NOT NULL,
+                 violations INTEGER NOT NULL,
+                 state_digest TEXT NOT NULL,
+                 committed_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar apenas committed_formal_state");
+    }
+    let ro_missing_err = match AttestationLedger::open_read_only_snapshot(&ro_missing_table_db) {
+        Ok(_) => panic!("open_read_only_snapshot deve falhar fechado quando replay_journal falta"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &ro_missing_err,
+            LedgerError::SchemaDriftViolation {
+                table: "replay_journal",
+                ..
+            }
+        ) && ro_missing_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em open_read_only_snapshot, obtido: {ro_missing_err:?}"
+    );
+
+    let ro_wrong_type_err = match AttestationLedger::open_read_only_snapshot(&wrong_type_db) {
+        Ok(_) => panic!("open_read_only_snapshot deve falhar fechado para tipo incompatível"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &ro_wrong_type_err,
+            LedgerError::SchemaDriftViolation {
+                table: "committed_formal_state",
+                detail,
+            } if detail.contains("safety_e6")
+        ) && ro_wrong_type_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SchemaDriftViolation em open_read_only_snapshot para safety_e6, obtido: {ro_wrong_type_err:?}"
+    );
+}

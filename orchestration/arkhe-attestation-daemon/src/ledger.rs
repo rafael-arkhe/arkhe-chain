@@ -357,6 +357,7 @@ impl AttestationLedger {
             ));
         }
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        Self::validate_connection_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: true,
@@ -407,25 +408,78 @@ impl AttestationLedger {
              );",
         )?;
         Self::ensure_replay_journal_model_attestation_column(&conn)?;
+        Self::validate_connection_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: false,
         })
     }
 
+    fn read_table_info(
+        conn: &Connection,
+        table: &'static str,
+    ) -> Result<Vec<ObservedColumnInfo>, LedgerError> {
+        let pragma = match table {
+            "committed_formal_state" => "PRAGMA table_info(committed_formal_state);",
+            "replay_journal" => "PRAGMA table_info(replay_journal);",
+            _ => {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: "tabela não reconhecida pelo contrato canônico".to_string(),
+                });
+            }
+        };
+        let mut stmt = conn.prepare(pragma)?;
+        let cols = stmt
+            .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let declared_type: String = row.get(2)?;
+                let not_null: i64 = row.get(3)?;
+                let pk: i64 = row.get(5)?;
+                Ok(ObservedColumnInfo {
+                    name,
+                    declared_type,
+                    not_null: not_null != 0,
+                    primary_key: pk != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(cols)
+    }
+
+    fn validate_connection_schema(conn: &Connection) -> Result<(), LedgerError> {
+        let state_cols = Self::read_table_info(conn, "committed_formal_state")?;
+        Self::verify_schema_contract(
+            "committed_formal_state",
+            Self::COMMITTED_FORMAL_STATE_SCHEMA,
+            &state_cols,
+        )?;
+        let replay_cols = Self::read_table_info(conn, "replay_journal")?;
+        Self::verify_schema_contract("replay_journal", Self::REPLAY_JOURNAL_SCHEMA, &replay_cols)?;
+        Ok(())
+    }
+
     fn ensure_replay_journal_model_attestation_column(
         conn: &Connection,
     ) -> Result<(), LedgerError> {
-        let mut stmt = conn.prepare("PRAGMA table_info(replay_journal);")?;
-        let has_col = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?
+        let observed = Self::read_table_info(conn, "replay_journal")?;
+        let has_col = observed
             .iter()
-            .any(|name| name == "model_attestation_digest");
+            .any(|col| col.name == "model_attestation_digest");
         if !has_col {
-            conn.execute_batch(
-                "ALTER TABLE replay_journal ADD COLUMN model_attestation_digest TEXT;",
-            )?;
+            // Aplica a migração aditiva legada apenas quando a tabela cumpre integralmente
+            // o contrato pré-migração de 5 colunas, evitando mutar bancos com schema drift.
+            if Self::verify_schema_contract(
+                "replay_journal",
+                &Self::REPLAY_JOURNAL_SCHEMA[..5],
+                &observed,
+            )
+            .is_ok()
+            {
+                conn.execute_batch(
+                    "ALTER TABLE replay_journal ADD COLUMN model_attestation_digest TEXT;",
+                )?;
+            }
         }
         Ok(())
     }

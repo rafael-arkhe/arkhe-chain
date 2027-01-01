@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 25 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T09, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 7 cenários (incluindo DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 26 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 6 cenários (incluindo DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -149,10 +149,25 @@
     },
     {
       "protocol_id": "DB-T10",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I10"
+      ],
+      "threat_id": "TM-DB-07",
+      "description": "Validação fail-closed de contrato de schema via PRAGMA table_info e AttestationLedger::verify_schema_contract (LedgerError::SchemaDriftViolation) em init_connection e open_read_only_snapshot rejeitando tabela ausente, coluna removida, tipo incompatível, relaxamento de NOT NULL, perda de PRIMARY KEY ou coluna inesperada sem mutar bancos corrompidos.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T11",
