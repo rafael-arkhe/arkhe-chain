@@ -6,8 +6,8 @@ use arkhe_safety_daemon::{
     clamp::{canonical_33dof_initial_joints, canonical_33dof_limits_from_actuator_map},
     hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
-        load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
-        SafetyPlaneConfig, SafetyPlaneEngine,
+        default_safety_ipc_limits, load_capabilities_from_path, send_health_probe,
+        serve_unix_socket_with_limits, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
     },
     sim_bridge::SimBridgeSession,
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
@@ -124,6 +124,10 @@ struct Args {
     /// Endereço loopback opcional para expor `/metrics` Prometheus em thread OS não-pinada (env `ARKHE_SAFETY_METRICS_BIND`).
     #[arg(long)]
     metrics_bind: Option<String>,
+
+    /// Limite máximo de clientes UDS simultâneos atendidos pelo servidor IPC (env `ARKHE_SAFETY_MAX_IPC_CLIENTS`).
+    #[arg(long)]
+    max_ipc_clients: Option<String>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -197,6 +201,29 @@ fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, Stri
         return Ok(Vec::new());
     };
     load_capabilities_from_path(&path)
+}
+
+fn parse_max_ipc_clients(raw: &str, source: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let parsed = trimmed.parse::<usize>().map_err(|e| {
+        format!("{source} inválido ({raw:?}): esperado inteiro positivo maior que zero ({e})")
+    })?;
+    if parsed == 0 {
+        return Err(format!(
+            "{source} inválido (0): max_concurrent_clients deve ser maior que zero"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn resolve_max_ipc_clients(cli_arg: Option<&str>, env_val: Option<&str>) -> Result<usize, String> {
+    if let Some(raw) = cli_arg {
+        return parse_max_ipc_clients(raw, "--max-ipc-clients");
+    }
+    if let Some(raw) = env_val.filter(|v| !v.trim().is_empty()) {
+        return parse_max_ipc_clients(raw, "ARKHE_SAFETY_MAX_IPC_CLIENTS");
+    }
+    Ok(default_safety_ipc_limits().max_concurrent_clients)
 }
 
 fn main() -> Result<(), String> {
@@ -411,7 +438,16 @@ fn main() -> Result<(), String> {
         }
         let engine = Arc::new(engine_builder);
 
-        let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
+        let env_max_ipc_clients = std::env::var("ARKHE_SAFETY_MAX_IPC_CLIENTS").ok();
+        let max_ipc_clients = resolve_max_ipc_clients(
+            args.max_ipc_clients.as_deref(),
+            env_max_ipc_clients.as_deref(),
+        )?;
+        let mut ipc_limits = default_safety_ipc_limits();
+        ipc_limits.max_concurrent_clients = max_ipc_clients;
+
+        let _server =
+            serve_unix_socket_with_limits(&args.socket, engine.clone(), ipc_limits).await?;
 
         let tick_engine = engine.clone();
         let tick_ms = args.tick_ms.max(1);
@@ -460,4 +496,24 @@ fn main() -> Result<(), String> {
         handle.shutdown();
     }
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_max_ipc_clients_enforces_fail_closed_parsing() {
+        assert_eq!(
+            resolve_max_ipc_clients(None, None).unwrap(),
+            default_safety_ipc_limits().max_concurrent_clients
+        );
+        assert_eq!(resolve_max_ipc_clients(Some("32"), None).unwrap(), 32);
+        assert_eq!(resolve_max_ipc_clients(None, Some("16")).unwrap(), 16);
+        assert_eq!(resolve_max_ipc_clients(Some("12"), Some("64")).unwrap(), 12);
+        assert!(resolve_max_ipc_clients(Some("0"), None).is_err());
+        assert!(resolve_max_ipc_clients(Some("invalido"), None).is_err());
+        assert!(resolve_max_ipc_clients(None, Some("0")).is_err());
+        assert!(resolve_max_ipc_clients(None, Some("-5")).is_err());
+    }
 }

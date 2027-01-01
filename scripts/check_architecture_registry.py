@@ -496,9 +496,27 @@ def load_registry(registry_path: Path) -> dict:
             )
 
     repositories_section = data.get("repositories", {})
+    no_solidity_ownership_repos: set[str] = set()
+    no_cosmwasm_ownership_repos: set[str] = set()
     if isinstance(repositories_section, dict):
         for short_name, repo_spec in repositories_section.items():
-            if not isinstance(repo_spec, dict) or "forbidden_paths" not in repo_spec:
+            if not isinstance(repo_spec, dict):
+                continue
+            repo_id = repo_spec.get("repo")
+            for ownership_field, target_set in (
+                ("solidity_contract_ownership", no_solidity_ownership_repos),
+                ("cosmwasm_contract_ownership", no_cosmwasm_ownership_repos),
+            ):
+                if ownership_field in repo_spec:
+                    ownership_val = repo_spec.get(ownership_field)
+                    if not isinstance(ownership_val, bool):
+                        raise ValueError(
+                            f"Campo [repositories.{short_name}].{ownership_field} inválido "
+                            f"(esperado booleano): {ownership_val!r}"
+                        )
+                    if ownership_val is False and isinstance(repo_id, str) and repo_id.strip():
+                        target_set.add(repo_id.strip())
+            if "forbidden_paths" not in repo_spec:
                 continue
             forbidden_paths = repo_spec.get("forbidden_paths")
             if (
@@ -516,6 +534,53 @@ def load_registry(registry_path: Path) -> dict:
                     raise ValueError(
                         f"Campo [repositories.{short_name}].forbidden_paths[{idx}]={raw_path!r} "
                         "inválido (apenas caminhos relativos dentro do repositório são permitidos)"
+                    )
+
+    for subtree_name, entry in sol_subtrees.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_solidity_ownership_repos:
+            raise ValueError(
+                f"Subárvore Solidity reservada {subtree_name!r} viola "
+                f"solidity_contract_ownership = false para {owner_repo}"
+            )
+    for contract_name, entry in sol_contracts.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_solidity_ownership_repos:
+            raise ValueError(
+                f"Contrato Solidity reservado {contract_name!r} viola "
+                f"solidity_contract_ownership = false para {owner_repo}"
+            )
+    for contract_name, entry in cosmwasm_contracts.items():
+        owner_repo = entry["owner_repo"].strip()
+        if owner_repo in no_cosmwasm_ownership_repos:
+            raise ValueError(
+                f"Contrato CosmWasm reservado {contract_name!r} viola "
+                f"cosmwasm_contract_ownership = false para {owner_repo}"
+            )
+
+    workspaces_section = data.get("workspaces")
+    if isinstance(workspaces_section, dict):
+        for ws_repo, ws_spec in workspaces_section.items():
+            if not isinstance(ws_spec, dict) or "has_rust_workspace" not in ws_spec:
+                continue
+            has_rust_ws = ws_spec.get("has_rust_workspace")
+            if not isinstance(has_rust_ws, bool):
+                raise ValueError(
+                    f'Campo [workspaces."{ws_repo}"].has_rust_workspace inválido '
+                    f"(esperado booleano): {has_rust_ws!r}"
+                )
+            if has_rust_ws is False:
+                raw_root = ws_spec.get("root")
+                if raw_root is not None and (not isinstance(raw_root, str) or raw_root.strip()):
+                    raise ValueError(
+                        f'Seção [workspaces."{ws_repo}"] declara has_rust_workspace = false '
+                        f"e não pode definir 'root' ({raw_root!r})"
+                    )
+                raw_exceptions = ws_spec.get("exceptions", [])
+                if not isinstance(raw_exceptions, list) or raw_exceptions:
+                    raise ValueError(
+                        f'Seção [workspaces."{ws_repo}"] declara has_rust_workspace = false '
+                        "e deve manter 'exceptions = []'"
                     )
 
     quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
@@ -1110,6 +1175,43 @@ def validate_workspaces(
         return [f'Seção [workspaces."{repo_name}"] ausente em architecture-registry.toml']
 
     spec = ws_registry[repo_name]
+    has_rust_workspace = spec.get("has_rust_workspace", True)
+    if not isinstance(has_rust_workspace, bool):
+        return [
+            f'Campo [workspaces."{repo_name}"].has_rust_workspace inválido '
+            f"(esperado booleano): {has_rust_workspace!r}"
+        ]
+
+    if has_rust_workspace is False:
+        raw_root = spec.get("root")
+        if raw_root is not None and (not isinstance(raw_root, str) or raw_root.strip()):
+            errors.append(
+                f'Seção [workspaces."{repo_name}"] declara has_rust_workspace = false '
+                f"e não pode definir 'root' ({raw_root!r})"
+            )
+        raw_exceptions = spec.get("exceptions", [])
+        if not isinstance(raw_exceptions, list) or raw_exceptions:
+            errors.append(
+                f'Seção [workspaces."{repo_name}"] declara has_rust_workspace = false '
+                "e deve manter 'exceptions = []'"
+            )
+        discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+        for ws_path in sorted(discovered):
+            errors.append(
+                f"Workspace Cargo não registrado encontrado em {ws_path}/Cargo.toml; "
+                f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
+            )
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+        for _, rel_dir, _ in parsed_manifests:
+            if rel_dir in discovered:
+                continue
+            rel_file = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+            errors.append(
+                f"Manifesto Cargo.toml proibido encontrado em {rel_file}; "
+                f'repositório {repo_name} declara has_rust_workspace = false em [workspaces."{repo_name}"]'
+            )
+        return errors
+
     expected_root = spec.get("root", ".")
     ci_workflows = spec.get("ci_workflows", [])
     exceptions = spec.get("exceptions", [])
@@ -2284,6 +2386,19 @@ def validate_repository(
     """Executa a validação fail-closed do registro arquitetural para um repositório."""
     errors: list[str] = []
     registry = load_registry(registry_path)
+    repositories_section = registry.get("repositories", {})
+    if isinstance(repositories_section, dict) and repositories_section:
+        registered_repos = {
+            spec["repo"].strip()
+            for spec in repositories_section.values()
+            if isinstance(spec, dict)
+            and isinstance(spec.get("repo"), str)
+            and spec["repo"].strip()
+        }
+        if repo_name not in registered_repos:
+            errors.append(
+                f"Repositório {repo_name!r} ausente da seção [repositories] em architecture-registry.toml"
+            )
     reserved: dict[str, dict] = registry["reserved_crates"]
     transversal: dict[str, dict] = registry.get("transversal_crates", {})
     domain_crates: dict[str, dict] = registry.get("domain_crates", {})

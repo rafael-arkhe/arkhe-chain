@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import re
 import subprocess
 import sys
@@ -3253,6 +3255,161 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                     self.assertEqual(rc_bad, 1, msg=f"Esperado EXIT=1 para {label}")
                     self.assertIn("pino obsoleto ou divergente de arkhe-core", err_bad)
 
+    def test_datatables_src_registry_contract_and_fail_closed_guards(self) -> None:
+        """Valida contrato canônico de rafael-arkhe/DataTablesSrc e bloqueios fail-closed (sem workspace Rust e sem Solidity)."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        min_guard_rev = registry["registry"]["min_guard_workflow_rev"]
+
+        # 1. Contrato canônico em [repositories.datatables-src] e [workspaces."rafael-arkhe/DataTablesSrc"].
+        repo_spec = registry.get("repositories", {}).get("datatables-src")
+        self.assertIsNotNone(repo_spec, "Seção [repositories.datatables-src] ausente no registro")
+        assert isinstance(repo_spec, dict)
+        self.assertEqual(repo_spec["repo"], "rafael-arkhe/DataTablesSrc")
+        self.assertEqual(repo_spec["license"], "MIT")
+        self.assertEqual(repo_spec["default_branch"], "master")
+        self.assertEqual(repo_spec["min_rev"], "a7394b35bf86895c3127e3c2bc7334841cd77f14")
+        self.assertIs(repo_spec["solidity_contract_ownership"], False)
+        self.assertIs(repo_spec["cosmwasm_contract_ownership"], False)
+        self.assertIn("DataTables", repo_spec["role"])
+
+        ws_spec = registry.get("workspaces", {}).get("rafael-arkhe/DataTablesSrc")
+        self.assertIsNotNone(
+            ws_spec, 'Seção [workspaces."rafael-arkhe/DataTablesSrc"] ausente no registro'
+        )
+        assert isinstance(ws_spec, dict)
+        self.assertIs(ws_spec.get("has_rust_workspace"), False)
+        self.assertEqual(ws_spec.get("exceptions", []), [])
+
+        # 2. Repositório JS/TS puro sem Cargo.toml (com .github/workflows/architecture-registry-guard.yml) passa limpo (EXIT=0).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "DataTablesSrc"
+            root.mkdir(parents=True)
+            (root / "package.json").write_text('{"name": "datatables.net"}\n', encoding="utf-8")
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "architecture-registry-guard.yml").write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_guard_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/DataTablesSrc\n"
+                f"      registry_ref: {min_guard_rev}\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = check_architecture_registry.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--repo",
+                        "rafael-arkhe/DataTablesSrc",
+                        "--registry",
+                        str(REGISTRY_PATH),
+                    ]
+                )
+            self.assertEqual(rc, 0, msg=out.getvalue() + err.getvalue())
+
+            # 3. Caso negativo: remover [repositories.datatables-src] deve falhar fechado em validate_repository.
+            reg_raw = REGISTRY_PATH.read_text(encoding="utf-8")
+            removed_repo_reg = Path(tmp) / "missing-datatables-registry.toml"
+            removed_text = re.sub(
+                r"\[repositories\.datatables-src\]\n(?:[^\[]*\n)*",
+                "",
+                reg_raw,
+                count=1,
+            )
+            self.assertNotIn("[repositories.datatables-src]", removed_text)
+            removed_repo_reg.write_text(removed_text, encoding="utf-8")
+            missing_repo_errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/DataTablesSrc", removed_repo_reg
+            )
+            self.assertTrue(
+                any(
+                    "rafael-arkhe/DataTablesSrc" in e and "ausente da seção [repositories]" in e
+                    for e in missing_repo_errors
+                ),
+                msg=missing_repo_errors,
+            )
+
+            # 4a. Caso negativo: violação de solidity_contract_ownership = false via arquivo .sol deve falhar fechado.
+            sol_dir = root / "contracts"
+            sol_dir.mkdir(parents=True)
+            sol_file = sol_dir / "Rogue.sol"
+            sol_file.write_text("pragma solidity 0.8.28;\ncontract Rogue {}\n", encoding="utf-8")
+            sol_errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/DataTablesSrc", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any("Arquivo Solidity (.sol) proibido" in e for e in sol_errors),
+                msg=sol_errors,
+            )
+            sol_file.unlink()
+            sol_dir.rmdir()
+
+            # 4b. Caso negativo: atribuir subárvore Solidity a DataTablesSrc com solidity_contract_ownership = false falha fechado em load_registry.
+            bad_sol_owner_reg = Path(tmp) / "bad-sol-owner-registry.toml"
+            bad_sol_owner_reg.write_text(
+                reg_raw
+                + '\n[reserved_solidity_subtrees.rogue-datatables]\n'
+                + 'owner_repo = "rafael-arkhe/DataTablesSrc"\n'
+                + 'canonical_path = "contracts"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as sol_ctx:
+                check_architecture_registry.load_registry(bad_sol_owner_reg)
+            self.assertIn("solidity_contract_ownership = false", str(sol_ctx.exception))
+
+            # 5a. Caso negativo: adicionar Cargo.toml (crate ou workspace) em repo com has_rust_workspace = false falha fechado.
+            cargo_file = root / "Cargo.toml"
+            cargo_file.write_text(
+                '[package]\nname = "rogue-datatables-crate"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            crate_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/DataTablesSrc", registry
+            )
+            self.assertTrue(
+                any("has_rust_workspace = false" in e and "Cargo.toml" in e for e in crate_errors),
+                msg=crate_errors,
+            )
+            cargo_file.write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            ws_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/DataTablesSrc", registry
+            )
+            self.assertTrue(
+                any("has_rust_workspace = false" in e and "Workspace Cargo" in e for e in ws_errors),
+                msg=ws_errors,
+            )
+            cargo_file.unlink()
+
+            # 5b. Sem relaxamento para repos Rust: repo Rust (padrão has_rust_workspace = true) sem Cargo.toml continua falhando fechado.
+            rust_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/arkhe-os", registry
+            )
+            self.assertTrue(
+                any("Workspace registrado ./Cargo.toml ausente" in e for e in rust_errors),
+                msg=rust_errors,
+            )
+
+            # 5c. Caso negativo: declaração inconsistente has_rust_workspace = false + root = "." falha fechado em load_registry.
+            inconsistent_ws_reg = Path(tmp) / "inconsistent-ws-registry.toml"
+            inconsistent_ws_reg.write_text(
+                reg_raw.replace(
+                    '[workspaces."rafael-arkhe/DataTablesSrc"]\nhas_rust_workspace = false',
+                    '[workspaces."rafael-arkhe/DataTablesSrc"]\nhas_rust_workspace = false\nroot = "."',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ws_ctx:
+                check_architecture_registry.load_registry(inconsistent_ws_reg)
+            self.assertIn("has_rust_workspace = false", str(ws_ctx.exception))
+
 
 def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
@@ -3334,6 +3491,13 @@ def test_cargo_lock_rejects_local_and_git_duplicate_crate() -> None:
     CheckArchitectureRegistryTests(
         "test_cargo_lock_rejects_local_and_git_duplicate_crate"
     ).test_cargo_lock_rejects_local_and_git_duplicate_crate()
+
+
+def test_datatables_src_registry_contract_and_fail_closed_guards() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_datatables_src_registry_contract_and_fail_closed_guards"
+    ).test_datatables_src_registry_contract_and_fail_closed_guards()
 
 
 if __name__ == "__main__":

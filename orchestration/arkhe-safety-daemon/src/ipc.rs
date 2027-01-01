@@ -35,7 +35,8 @@ use arkhe_safety_protocol::{
     GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
-    bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy, UdsServerLimits,
+    bind_restricted_unix_listener, read_peer_credentials, write_strict_line_with_timeout, PeerRole,
+    PeerUidPolicy, UdsServerLimits, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::{metrics::Counter, KeyValue};
@@ -125,9 +126,17 @@ pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
 pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Tempo máximo permitido para concluir a escrita (`write_all` + `flush`) de uma resposta Unix IPC.
+/// Tempo máximo permitido para escrita (incluindo `flush`) de resposta NDJSON em conexões Unix IPC.
 pub const SAFETY_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Limites operacionais UDS padrão do servidor IPC de `arkhe-safety-daemon`.
+pub const fn default_safety_ipc_limits() -> UdsServerLimits {
+    UdsServerLimits {
+        max_concurrent_clients: DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+        idle_read_timeout: SAFETY_IPC_READ_TIMEOUT,
+        max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
+    }
+}
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
 
@@ -2676,20 +2685,11 @@ pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<SafetyPlaneEngine>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    serve_unix_socket_with_limits(
-        socket_path,
-        engine,
-        UdsServerLimits {
-            idle_read_timeout: SAFETY_IPC_READ_TIMEOUT,
-            max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
-            ..UdsServerLimits::default()
-        },
-    )
-    .await
+    serve_unix_socket_with_limits(socket_path, engine, default_safety_ipc_limits()).await
 }
 
-/// Inicializa e serve o socket Unix restrito (`0o600`), autenticando cada peer via
-/// `SO_PEERCRED` e aplicando limites operacionais fail-closed (`UdsServerLimits`).
+/// Serve o socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED` e limites operacionais
+/// fail-closed ([`UdsServerLimits`]) e timeout de escrita ([`SAFETY_IPC_WRITE_TIMEOUT`]).
 pub async fn serve_unix_socket_with_limits(
     socket_path: &Path,
     engine: Arc<SafetyPlaneEngine>,
@@ -2697,8 +2697,6 @@ pub async fn serve_unix_socket_with_limits(
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let semaphore = limits.connection_semaphore().map_err(|e| e.to_string())?;
     let listener = bind_restricted_unix_listener(socket_path).map_err(|e| e.to_string())?;
-    let idle_read_timeout = limits.idle_read_timeout;
-    let max_line_bytes = limits.max_line_bytes;
 
     let handle = tokio::spawn(async move {
         loop {
@@ -2713,7 +2711,7 @@ pub async fn serve_unix_socket_with_limits(
             let eng = engine.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_peer(stream, &eng, idle_read_timeout, max_line_bytes).await;
+                let _ = handle_peer(stream, &eng, limits).await;
             });
         }
     });
@@ -2754,75 +2752,56 @@ fn fail_closed_ipc_response(
     }
 }
 
-async fn write_ipc_line(
-    writer_half: &mut tokio::net::unix::WriteHalf<'_>,
-    out: &[u8],
-) -> Result<(), String> {
-    tokio::time::timeout(SAFETY_IPC_WRITE_TIMEOUT, async {
-        writer_half.write_all(out).await?;
-        writer_half.flush().await
-    })
-    .await
-    .map_err(|_| {
-        format!(
-            "FAIL_CLOSED_IPC_WRITE_TIMEOUT: ipc_write_timeout_exceeded: {}ms",
-            SAFETY_IPC_WRITE_TIMEOUT.as_millis()
-        )
-    })?
-    .map_err(|e| e.to_string())
-}
-
 async fn write_ipc_response(
     writer_half: &mut tokio::net::unix::WriteHalf<'_>,
     response: &SafetyIpcResponse,
 ) -> Result<(), String> {
     let mut out = serde_json::to_vec(response).map_err(|e| e.to_string())?;
     out.push(b'\n');
-    write_ipc_line(writer_half, &out).await
+    write_strict_line_with_timeout(writer_half, &out, SAFETY_IPC_WRITE_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn handle_peer(
     mut stream: UnixStream,
     engine: &SafetyPlaneEngine,
-    idle_read_timeout: Duration,
-    max_line_bytes: usize,
+    limits: UdsServerLimits,
 ) -> Result<(), String> {
     let cred = read_peer_credentials(&stream).map_err(|e| e.to_string())?;
     let uid = cred.uid;
     let pid = cred.pid;
 
+    let max_line_bytes = limits.max_line_bytes;
+    let read_timeout = limits.idle_read_timeout;
+
     let (reader_half, mut writer_half) = stream.split();
     let mut reader = BufReader::new(reader_half.take(max_line_bytes as u64 + 1));
     let mut line = String::new();
-    let read_bytes =
-        match tokio::time::timeout(idle_read_timeout, reader.read_line(&mut line)).await {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => {
-                let response = fail_closed_ipc_response(
-                    engine,
-                    uid,
-                    "FAIL_CLOSED_INVALID_COMMAND",
-                    format!("ipc_read_error: {e}"),
-                );
-                let _ = write_ipc_response(&mut writer_half, &response).await;
-                return Err(e.to_string());
-            }
-            Err(_) => {
-                let response = fail_closed_ipc_response(
-                    engine,
-                    uid,
-                    "FAIL_CLOSED_IPC_READ_TIMEOUT",
-                    format!(
-                        "ipc_read_timeout_exceeded: {}ms",
-                        idle_read_timeout.as_millis()
-                    ),
-                );
-                let _ = write_ipc_response(&mut writer_half, &response).await;
-                return Ok(());
-            }
-        };
-
+    let read_bytes = match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
+        Ok(Ok(0)) => return Ok(()),
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            let response = fail_closed_ipc_response(
+                engine,
+                uid,
+                "FAIL_CLOSED_INVALID_COMMAND",
+                format!("ipc_read_error: {e}"),
+            );
+            let _ = write_ipc_response(&mut writer_half, &response).await;
+            return Err(e.to_string());
+        }
+        Err(_) => {
+            let response = fail_closed_ipc_response(
+                engine,
+                uid,
+                "FAIL_CLOSED_IPC_READ_TIMEOUT",
+                format!("ipc_read_timeout_exceeded: {}ms", read_timeout.as_millis()),
+            );
+            let _ = write_ipc_response(&mut writer_half, &response).await;
+            return Ok(());
+        }
+    };
     if read_bytes > max_line_bytes {
         let response = fail_closed_ipc_response(
             engine,
@@ -2847,7 +2826,9 @@ async fn handle_peer(
         }
         let mut out = serde_json::to_vec(&combined).map_err(|e| e.to_string())?;
         out.push(b'\n');
-        write_ipc_line(&mut writer_half, &out).await?;
+        write_strict_line_with_timeout(&mut writer_half, &out, SAFETY_IPC_WRITE_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
     let response = match parsed {
@@ -3018,13 +2999,19 @@ mod health_tests {
         // Payload de 2 MiB excede o buffer de envio do socket Unix quando o peer não lê.
         let large_payload = vec![b'x'; 2 * 1024 * 1024];
         let started = Instant::now();
-        let err = write_ipc_line(&mut writer_half, &large_payload)
-            .await
-            .expect_err("write_ipc_line deve expirar fail-closed em peer que não lê");
+        let err = write_strict_line_with_timeout(
+            &mut writer_half,
+            &large_payload,
+            SAFETY_IPC_WRITE_TIMEOUT,
+        )
+        .await
+        .expect_err("write_strict_line_with_timeout deve expirar fail-closed em peer que não lê");
         let elapsed = started.elapsed();
-        assert!(
-            err.contains("FAIL_CLOSED_IPC_WRITE_TIMEOUT"),
-            "erro deve indicar FAIL_CLOSED_IPC_WRITE_TIMEOUT, obtido: {err}"
+        assert_eq!(
+            err,
+            arkhe_safety_transport::TransportError::WriteTimeout {
+                timeout_ms: SAFETY_IPC_WRITE_TIMEOUT.as_millis() as u64,
+            }
         );
         assert!(
             elapsed >= SAFETY_IPC_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100)),
