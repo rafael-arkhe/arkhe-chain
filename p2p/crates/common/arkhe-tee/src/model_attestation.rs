@@ -285,7 +285,7 @@ impl SignedModelAdapter {
                 adapter_id: self.adapter_id.clone(),
             });
         }
-        if self.signature_hex.trim().is_empty() {
+        if self.signature_hex.is_empty() {
             return Err(ModelAttestationError::MissingAdapterSignature {
                 adapter_id: self.adapter_id.clone(),
             });
@@ -299,19 +299,12 @@ impl SignedModelAdapter {
             });
         }
 
-        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|err| {
+        let sig_arr = decode_canonical_lower_hex::<64>(&self.signature_hex).map_err(|reason| {
             ModelAttestationError::InvalidAdapterSignature {
                 adapter_id: self.adapter_id.clone(),
-                reason: format!("hexadecimal inválido: {err}"),
+                reason,
             }
         })?;
-        let sig_arr: [u8; 64] =
-            sig_bytes
-                .try_into()
-                .map_err(|_| ModelAttestationError::InvalidAdapterSignature {
-                    adapter_id: self.adapter_id.clone(),
-                    reason: "assinatura Ed25519 deve ter exatamente 64 bytes".into(),
-                })?;
         let signature = Signature::from_bytes(&sig_arr);
 
         let digest = Self::signing_digest(base_model_sha256, trimmed_id, self.adapter_sha256);
@@ -598,25 +591,18 @@ fn decode_verifying_key(
     hex_str: &str,
     adapter_id: &str,
 ) -> Result<VerifyingKey, ModelAttestationError> {
-    let trimmed = hex_str.trim();
-    if trimmed.is_empty() {
+    if hex_str.is_empty() {
         return Err(ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
             reason: "chave pública ausente".into(),
         });
     }
-    let bytes =
-        hex::decode(trimmed).map_err(|err| ModelAttestationError::InvalidAdapterSignerKey {
+    let arr = decode_canonical_lower_hex::<32>(hex_str).map_err(|reason| {
+        ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
-            reason: format!("hexadecimal inválido: {err}"),
-        })?;
-    let arr: [u8; 32] =
-        bytes
-            .try_into()
-            .map_err(|_| ModelAttestationError::InvalidAdapterSignerKey {
-                adapter_id: adapter_id.to_owned(),
-                reason: "chave pública Ed25519 deve ter exatamente 32 bytes".into(),
-            })?;
+            reason,
+        }
+    })?;
     let vk = VerifyingKey::from_bytes(&arr).map_err(|err| {
         ModelAttestationError::InvalidAdapterSignerKey {
             adapter_id: adapter_id.to_owned(),
@@ -630,6 +616,25 @@ fn decode_verifying_key(
         });
     }
     Ok(vk)
+}
+
+fn decode_canonical_lower_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+    let expected_len = N * 2;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "hexadecimal canônico deve ter exatamente {expected_len} caracteres ({N} bytes), obtido {}",
+            raw.len()
+        ));
+    }
+    if !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(
+            "hexadecimal não canônico: apenas [0-9a-f] minúsculo sem whitespace é permitido".into(),
+        );
+    }
+    let bytes = hex::decode(raw).map_err(|err| format!("hexadecimal inválido: {err}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("esperado exatamente {N} bytes"))
 }
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
