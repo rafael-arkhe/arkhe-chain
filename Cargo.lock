@@ -1906,6 +1906,7 @@ name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-core",
  "arkhe-observability",
  "async-nats",
  "axum 0.8.9",

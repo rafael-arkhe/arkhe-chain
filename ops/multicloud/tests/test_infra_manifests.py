@@ -5420,6 +5420,41 @@ class InfraManifestTests(unittest.TestCase):
                     f"Esperado erro ao expor /health em vez de /readyz, obtido: {errs}",
                 )
 
+            with self.subTest("ingress_pqc_tls_contract_passes_on_real_manifest"):
+                self.assertEqual(
+                    val_mod.check_ingress_pqc_tls_contract(ingress_path),
+                    [],
+                    "ingress-tls-waf.yaml deve cumprir TLS 1.3 + X25519MLKEM768 + rotação curta cert-manager",
+                )
+
+            with self.subTest("ingress_missing_x25519mlkem768_fails_closed"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                mutated["metadata"]["annotations"][
+                    "nginx.ingress.kubernetes.io/server-snippet"
+                ] = "ssl_ecdh_curve X25519:prime256v1;\n"
+                mutated_path = tmp / "ingress-no-pqc-kem.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_pqc_tls_contract(mutated_path)
+                self.assertTrue(
+                    any("X25519MLKEM768" in e for e in errs),
+                    f"Esperado erro fail-closed ao remover X25519MLKEM768, obtido: {errs}",
+                )
+
+            with self.subTest("ingress_long_cert_duration_and_no_key_rotation_fails_closed"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                mutated["metadata"]["annotations"]["cert-manager.io/duration"] = "2160h"
+                mutated["metadata"]["annotations"].pop(
+                    "cert-manager.io/private-key-rotation-policy", None
+                )
+                mutated_path = tmp / "ingress-long-cert.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_pqc_tls_contract(mutated_path)
+                self.assertTrue(
+                    any("duration" in e for e in errs)
+                    and any("private-key-rotation-policy" in e for e in errs),
+                    f"Esperado erro fail-closed para certificado longo sem rotação Always, obtido: {errs}",
+                )
+
             with self.subTest("ingress_missing_readyz_fails"):
                 mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
                 for rule in mutated["spec"]["rules"]:
