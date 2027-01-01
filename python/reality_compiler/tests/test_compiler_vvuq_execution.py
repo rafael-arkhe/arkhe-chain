@@ -824,7 +824,7 @@ def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
             engine.execute(
                 valid_spec,
                 [1.0],
-                ExecutionMode.PHYSICAL_ACTUATION,
+                ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
                 authorization=auth,
                 required_scope="actuator:lab",
             )
