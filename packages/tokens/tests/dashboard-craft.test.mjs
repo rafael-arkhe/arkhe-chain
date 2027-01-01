@@ -787,8 +787,10 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
     '--accent-tint-bg:',
     '--status-pending-bg:',
     '--status-pending-fg:',
-    '--craft-chart-secondary: #2dd4bf;',
-    '--craft-chart-secondary: #0f766e;',
+    '--palette-craft-chart-dark-secondary: #2dd4bf;',
+    '--palette-craft-chart-light-secondary: #0f766e;',
+    '--craft-chart-secondary: var(--palette-craft-chart-dark-secondary);',
+    '--craft-chart-secondary: var(--palette-craft-chart-light-secondary);',
   ]) {
     assert.ok(
       tokensCss.includes(requiredToken),
@@ -2480,5 +2482,93 @@ test('SLOP-I32 (REJECTED_UNVERIFIED_CLAIM): bloqueia retorno 3000% em backtest e
     assert.equal(ratchetGood.status, 0);
   } finally {
     rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('contrato Camada 1/Camada 2: nenhum token --craft-* em Camada 2 emite #hex ou rgba() literal e resolve para os valores exatos do DTCG', () => {
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const contract = JSON.parse(
+    readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'),
+  );
+  const literalColorRe = /#[0-9a-f]{3,8}\b|\brgba?\(/i;
+
+  const parseDecls = (body) => {
+    const out = {};
+    for (const match of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+      out[match[1]] = match[2].trim();
+    }
+    return out;
+  };
+
+  // Extrai primitivos Camada 1 (--palette-*) e blocos de Camada 2 (:root, [data-theme="dark"], [data-theme="light"], :root:not([data-theme]))
+  const blockRe = /(:root(?::not\(\[data-theme\]\))?|\[data-theme="(?:dark|light)"\])\s*\{([^{}]+)\}/g;
+  const blocks = [...tokensCss.matchAll(blockRe)].map((m) => ({
+    selector: m[1].trim(),
+    decls: parseDecls(m[2]),
+  }));
+
+  const layer1Primitives = {};
+  for (const block of blocks) {
+    if (block.selector === ':root') {
+      for (const [name, value] of Object.entries(block.decls)) {
+        if (name.startsWith('--palette-')) {
+          layer1Primitives[name] = value;
+        }
+      }
+    }
+  }
+
+  const layer2Selectors = [':root', '[data-theme="dark"]', '[data-theme="light"]', ':root:not([data-theme])'];
+  for (const selector of layer2Selectors) {
+    const matching = blocks.filter((b) => b.selector === selector);
+    assert.ok(matching.length > 0, `tokens.css deve conter bloco ${selector}`);
+    for (const block of matching) {
+      for (const [name, value] of Object.entries(block.decls)) {
+        if (!name.startsWith('--craft-')) continue;
+        assert.doesNotMatch(
+          value,
+          literalColorRe,
+          `Token --craft-* em Camada 2 (${selector} -> ${name}: ${value}) não pode emitir #hex ou rgba() literal`,
+        );
+      }
+    }
+  }
+
+  const resolveVar = (val) => {
+    const refMatch = /^var\((--palette-craft-[a-z0-9-]+)\)$/.exec(val);
+    assert.ok(refMatch, `Token --craft-* de cor deve referenciar var(--palette-craft-*), recebido: ${val}`);
+    const resolved = layer1Primitives[refMatch[1]];
+    assert.ok(resolved, `Primitivo de Camada 1 ausente para ${refMatch[1]}`);
+    return resolved.toLowerCase();
+  };
+
+  const darkBlock = blocks.find((b) => b.selector === '[data-theme="dark"]');
+  const lightBlock = blocks.find((b) => b.selector === '[data-theme="light"]');
+  const mediaLightBlock = blocks.find((b) => b.selector === ':root:not([data-theme])');
+  assert.ok(darkBlock && lightBlock && mediaLightBlock);
+
+  const expectedPairs = [
+    ['--craft-chart-surface', (m) => contract.chart[m].surface.$value],
+    ['--craft-chart-border', (m) => contract.chart[m].border.$value],
+    ['--craft-chart-gridline', (m) => contract.chart[m].gridline.$value],
+    ['--craft-chart-axis', (m) => contract.chart[m].axis.$value],
+    ['--craft-chart-primary', (m) => contract.chart[m].seriesPrimary.$value],
+    ['--craft-chart-secondary', (m) => contract.chart[m].seriesSecondary.$value],
+    ['--craft-chart-success', (m) => contract.chart[m].seriesSuccess.$value],
+    ['--craft-chart-warning', (m) => contract.chart[m].seriesWarning.$value],
+    ['--craft-chart-danger', (m) => contract.chart[m].seriesDanger.$value],
+    ['--craft-skeleton-base', (m) => contract.loading[m].skeletonBase.$value],
+    ['--craft-skeleton-highlight', (m) => contract.loading[m].skeletonHighlight.$value],
+    ['--craft-skeleton-border', (m) => contract.loading[m].skeletonBorder.$value],
+  ];
+
+  for (const [tokenName, getExpected] of expectedPairs) {
+    assert.equal(resolveVar(darkBlock.decls[tokenName]), getExpected('dark').toLowerCase(), `dark ${tokenName}`);
+    assert.equal(resolveVar(lightBlock.decls[tokenName]), getExpected('light').toLowerCase(), `light ${tokenName}`);
+    assert.equal(
+      resolveVar(mediaLightBlock.decls[tokenName]),
+      getExpected('light').toLowerCase(),
+      `:root:not([data-theme]) ${tokenName}`,
+    );
   }
 });
