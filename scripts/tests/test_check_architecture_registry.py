@@ -3547,6 +3547,252 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(inconsistent_ws_reg)
             self.assertIn("has_rust_workspace = false", str(ws_ctx.exception))
 
+    def test_lmcache_registry_contract_and_fail_closed_guards(self) -> None:
+        """Valida contrato canônico de rafael-arkhe/LMCache e bloqueios fail-closed (sem workspace Rust, com exceções PyO3 e sem Solidity/CosmWasm)."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        min_guard_rev = registry["registry"]["min_guard_workflow_rev"]
+
+        # 1. Contrato canônico em [repositories.lmcache] e [workspaces."rafael-arkhe/LMCache"].
+        repo_spec = registry.get("repositories", {}).get("lmcache")
+        self.assertIsNotNone(repo_spec, "Seção [repositories.lmcache] ausente no registro")
+        assert isinstance(repo_spec, dict)
+        self.assertEqual(repo_spec["repo"], "rafael-arkhe/LMCache")
+        self.assertEqual(repo_spec["license"], "Apache-2.0")
+        self.assertEqual(repo_spec["default_branch"], "dev")
+        self.assertEqual(repo_spec["min_rev"], "70319cd4585d6e40c43e612d6c860c7339c398ae")
+        self.assertIs(repo_spec["solidity_contract_ownership"], False)
+        self.assertIs(repo_spec["cosmwasm_contract_ownership"], False)
+        self.assertIn("KV-cache", repo_spec["role"])
+
+        ws_spec = registry.get("workspaces", {}).get("rafael-arkhe/LMCache")
+        self.assertIsNotNone(
+            ws_spec, 'Seção [workspaces."rafael-arkhe/LMCache"] ausente no registro'
+        )
+        assert isinstance(ws_spec, dict)
+        self.assertIs(ws_spec.get("has_rust_workspace"), False)
+        self.assertEqual(ws_spec.get("ci_workflows", []), [])
+        exceptions = ws_spec.get("exceptions", [])
+        self.assertEqual(
+            {exc["path"] for exc in exceptions},
+            {"rust/core", "rust/raw_block"},
+        )
+        self.assertTrue(
+            all(exc.get("ci_workflow") == ".github/workflows/test.yml" for exc in exceptions),
+            msg=exceptions,
+        )
+
+        # 2. Repositório LMCache com extensões PyO3 registradas e architecture-registry-guard.yml passa limpo (EXIT=0).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "LMCache"
+            root.mkdir(parents=True)
+            (root / "pyproject.toml").write_text('[project]\nname = "lmcache"\n', encoding="utf-8")
+            for rel_dir, pkg_name in (
+                ("rust/core", "lmcache-rust-core"),
+                ("rust/raw_block", "lmcache_rust_raw_block_io"),
+            ):
+                crate_dir = root / rel_dir
+                crate_dir.mkdir(parents=True)
+                (crate_dir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg_name}"\nversion = "0.0.1"\nedition = "2021"\n',
+                    encoding="utf-8",
+                )
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "test.yml").write_text(
+                "name: Tests\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  rust:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: cargo test --manifest-path rust/core/Cargo.toml\n"
+                "      - run: cargo test --manifest-path rust/raw_block/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "architecture-registry-guard.yml").write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_guard_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/LMCache\n"
+                f"      registry_ref: {min_guard_rev}\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = check_architecture_registry.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--repo",
+                        "rafael-arkhe/LMCache",
+                        "--registry",
+                        str(REGISTRY_PATH),
+                    ]
+                )
+            self.assertEqual(rc, 0, msg=out.getvalue() + err.getvalue())
+
+            # 3a. Caso negativo: remover [repositories.lmcache] falha fechado em validate_repository.
+            reg_raw = REGISTRY_PATH.read_text(encoding="utf-8")
+            removed_repo_reg = Path(tmp) / "missing-lmcache-repo-registry.toml"
+            removed_repo_text = re.sub(
+                r"\[repositories\.lmcache\]\n(?:[^\[]*\n)*",
+                "",
+                reg_raw,
+                count=1,
+            )
+            self.assertNotIn("[repositories.lmcache]", removed_repo_text)
+            removed_repo_reg.write_text(removed_repo_text, encoding="utf-8")
+            missing_repo_errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/LMCache", removed_repo_reg
+            )
+            self.assertTrue(
+                any(
+                    "rafael-arkhe/LMCache" in e and "ausente da seção [repositories]" in e
+                    for e in missing_repo_errors
+                ),
+                msg=missing_repo_errors,
+            )
+
+            # 3b. Caso negativo: remover [workspaces."rafael-arkhe/LMCache"] falha fechado em validate_workspaces.
+            removed_ws_reg = Path(tmp) / "missing-lmcache-ws-registry.toml"
+            removed_ws_text = re.sub(
+                r'\[workspaces\."rafael-arkhe/LMCache"\][\s\S]*?(?=\n\[workspaces\."(?!rafael-arkhe/LMCache"))',
+                "",
+                reg_raw,
+                count=1,
+            )
+            self.assertNotIn('[workspaces."rafael-arkhe/LMCache"]', removed_ws_text)
+            self.assertNotIn('[[workspaces."rafael-arkhe/LMCache".exceptions]]', removed_ws_text)
+            removed_ws_reg.write_text(removed_ws_text, encoding="utf-8")
+            missing_ws_registry = check_architecture_registry.load_registry(removed_ws_reg)
+            missing_ws_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/LMCache", missing_ws_registry
+            )
+            self.assertTrue(
+                any(
+                    '[workspaces."rafael-arkhe/LMCache"] ausente' in e
+                    for e in missing_ws_errors
+                ),
+                msg=missing_ws_errors,
+            )
+
+            # 4a. Caso negativo: arquivo .sol proibido em LMCache (solidity_contract_ownership = false).
+            sol_dir = root / "contracts"
+            sol_dir.mkdir(parents=True)
+            sol_file = sol_dir / "Rogue.sol"
+            sol_file.write_text("pragma solidity 0.8.28;\ncontract Rogue {}\n", encoding="utf-8")
+            sol_errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/LMCache", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any("Arquivo Solidity (.sol) proibido" in e for e in sol_errors),
+                msg=sol_errors,
+            )
+            sol_file.unlink()
+            sol_dir.rmdir()
+
+            # 4b. Caso negativo: atribuir subárvore Solidity ou contrato CosmWasm a LMCache falha fechado em load_registry.
+            bad_sol_owner_reg = Path(tmp) / "bad-lmcache-sol-owner.toml"
+            bad_sol_owner_reg.write_text(
+                reg_raw
+                + '\n[reserved_solidity_subtrees.rogue-lmcache]\n'
+                + 'owner_repo = "rafael-arkhe/LMCache"\n'
+                + 'canonical_path = "contracts"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as sol_ctx:
+                check_architecture_registry.load_registry(bad_sol_owner_reg)
+            self.assertIn("solidity_contract_ownership = false", str(sol_ctx.exception))
+
+            bad_cw_owner_reg = Path(tmp) / "bad-lmcache-cw-owner.toml"
+            bad_cw_owner_reg.write_text(
+                reg_raw
+                + '\n[reserved_cosmwasm_contracts.rogue-lmcache-cw]\n'
+                + 'owner_repo = "rafael-arkhe/LMCache"\n'
+                + 'canonical_path = "contracts/cw"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cw_ctx:
+                check_architecture_registry.load_registry(bad_cw_owner_reg)
+            self.assertIn("cosmwasm_contract_ownership = false", str(cw_ctx.exception))
+
+            # 5a. Caso negativo: Cargo.toml não registrado ou [workspace] em LMCache falha fechado.
+            rogue_dir = root / "rust/rogue"
+            rogue_dir.mkdir(parents=True)
+            rogue_cargo = rogue_dir / "Cargo.toml"
+            rogue_cargo.write_text(
+                '[package]\nname = "rogue-lmcache-crate"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            crate_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/LMCache", registry
+            )
+            self.assertTrue(
+                any(
+                    "rust/rogue/Cargo.toml" in e and "has_rust_workspace = false" in e
+                    for e in crate_errors
+                ),
+                msg=crate_errors,
+            )
+            rogue_cargo.unlink()
+            rogue_dir.rmdir()
+
+            root_ws_cargo = root / "Cargo.toml"
+            root_ws_cargo.write_text('[workspace]\nmembers = ["rust/core"]\n', encoding="utf-8")
+            ws_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/LMCache", registry
+            )
+            self.assertTrue(
+                any("Workspace Cargo" in e and "has_rust_workspace = false" in e for e in ws_errors),
+                msg=ws_errors,
+            )
+            root_ws_cargo.unlink()
+
+            # 5b. Caso negativo: remover crate isolado registrado falha fechado.
+            core_cargo = root / "rust/core/Cargo.toml"
+            core_cargo_backup = core_cargo.read_text(encoding="utf-8")
+            core_cargo.unlink()
+            missing_crate_errors = check_architecture_registry.validate_workspaces(
+                root, "rafael-arkhe/LMCache", registry
+            )
+            self.assertTrue(
+                any("rust/core/Cargo.toml ausente" in e for e in missing_crate_errors),
+                msg=missing_crate_errors,
+            )
+            core_cargo.write_text(core_cargo_backup, encoding="utf-8")
+
+            # 5c. Caso negativo: has_rust_workspace = false + root = "." ou exceção malformada falha fechado em load_registry.
+            inconsistent_ws_reg = Path(tmp) / "inconsistent-lmcache-ws.toml"
+            inconsistent_ws_reg.write_text(
+                reg_raw.replace(
+                    '[workspaces."rafael-arkhe/LMCache"]\nhas_rust_workspace = false',
+                    '[workspaces."rafael-arkhe/LMCache"]\nhas_rust_workspace = false\nroot = "."',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ws_ctx:
+                check_architecture_registry.load_registry(inconsistent_ws_reg)
+            self.assertIn("has_rust_workspace = false", str(ws_ctx.exception))
+
+            bad_exc_reg = Path(tmp) / "bad-lmcache-exc.toml"
+            bad_exc_reg.write_text(
+                reg_raw.replace(
+                    'path = "rust/core"',
+                    'path = "../escape"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as exc_ctx:
+                check_architecture_registry.load_registry(bad_exc_reg)
+            self.assertIn("path inválido", str(exc_ctx.exception))
+
 
 def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
@@ -3635,6 +3881,13 @@ def test_datatables_src_registry_contract_and_fail_closed_guards() -> None:
     CheckArchitectureRegistryTests(
         "test_datatables_src_registry_contract_and_fail_closed_guards"
     ).test_datatables_src_registry_contract_and_fail_closed_guards()
+
+
+def test_lmcache_registry_contract_and_fail_closed_guards() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_lmcache_registry_contract_and_fail_closed_guards"
+    ).test_lmcache_registry_contract_and_fail_closed_guards()
 
 
 if __name__ == "__main__":
