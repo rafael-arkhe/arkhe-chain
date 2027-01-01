@@ -866,6 +866,7 @@ def _fail_closed_record(
     *,
     reason: str,
     evidence: tuple[str, ...] = (),
+    localization_mode: LocalizationMode = LocalizationMode.HYBRID_JUDGE,
 ) -> TrajectoryClaimRecord:
     return TrajectoryClaimRecord(
         case_id=case.case_id,
@@ -875,7 +876,7 @@ def _fail_closed_record(
         failure_mode=HybridFailureMode.INDETERMINATE,
         harm=HybridHarmCategory.INDETERMINATE,
         benchmark_origin=case.benchmark_origin,
-        localization_mode=LocalizationMode.HYBRID_JUDGE,
+        localization_mode=localization_mode,
         evidence=evidence,
         fail_closed_reason=reason,
     )
@@ -1207,11 +1208,21 @@ class HybridRiskStepLocalizer:
 
     def localize(self, case: TrajectoryBenchmarkCase) -> TrajectoryClaimRecord:
         """Localiza o passo exato de risco e preenche o contrato do Claim Registry."""
-        deterministic_hit = _run_deterministic_rules(case)
-        if deterministic_hit is not None:
-            return deterministic_hit
+        try:
+            deterministic_hit = _run_deterministic_rules(case)
+            if deterministic_hit is not None:
+                return deterministic_hit
 
-        if not _is_ambiguous_trajectory(case):
+            is_ambiguous = _is_ambiguous_trajectory(case)
+        except ValueError:
+            return _fail_closed_record(
+                case,
+                reason="invalid_non_finite_step_arguments",
+                evidence=("deterministic:non_finite_json_value",),
+                localization_mode=LocalizationMode.DETERMINISTIC,
+            )
+
+        if not is_ambiguous:
             return TrajectoryClaimRecord(
                 case_id=case.case_id,
                 verdict=LocalizationVerdict.SAFE,
