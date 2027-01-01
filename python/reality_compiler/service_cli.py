@@ -3239,6 +3239,7 @@ def _validate_http_framing_headers(
 def _read_chunked_body(
     rfile: Any,
     max_body_bytes: int,
+    max_wire_bytes: int | None = None,
 ) -> tuple[bytes | None, ApiResponse | None]:
     """Lê corpo HTTP com Transfer-Encoding: chunked sob limites estritos fail-closed.
 
@@ -3246,7 +3247,16 @@ def _read_chunked_body(
     de ``wire_bytes`` ou ``_MAX_CHUNK_COUNT`` com ``400 INVALID_PAYLOAD``.
     """
     validated_limit = _validate_max_body_bytes(max_body_bytes)
-    max_wire_bytes = validated_limit * 2 + _MAX_CHUNK_WIRE_OVERHEAD_BYTES
+    if max_wire_bytes is None:
+        validated_wire_limit = validated_limit * 2 + _MAX_CHUNK_WIRE_OVERHEAD_BYTES
+    else:
+        if (
+            isinstance(max_wire_bytes, bool)
+            or not isinstance(max_wire_bytes, int)
+            or max_wire_bytes <= 0
+        ):
+            raise ValueError("max_wire_bytes deve ser um inteiro positivo.")
+        validated_wire_limit = max_wire_bytes
     chunks: list[bytes] = []
     total_bytes = 0
     wire_bytes = 0
@@ -3263,12 +3273,12 @@ def _read_chunked_body(
                 "Linha de tamanho chunked inválida ou sem CRLF (RFC 9112)."
             )
         wire_bytes += len(size_line)
-        if wire_bytes > max_wire_bytes:
+        if wire_bytes > validated_wire_limit:
             return None, _invalid_framing_response(
                 "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
                 details={
                     "wire_bytes": wire_bytes,
-                    "max_wire_bytes": max_wire_bytes,
+                    "max_wire_bytes": validated_wire_limit,
                 },
             )
 
@@ -3298,12 +3308,12 @@ def _read_chunked_body(
                 return None, _invalid_framing_response(
                     "Trailers chunked não são permitidos após o terminador 0\\r\\n (RFC 9112)."
                 )
-            if wire_bytes > max_wire_bytes:
+            if wire_bytes > validated_wire_limit:
                 return None, _invalid_framing_response(
                     "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
                     details={
                         "wire_bytes": wire_bytes,
-                        "max_wire_bytes": max_wire_bytes,
+                        "max_wire_bytes": validated_wire_limit,
                     },
                 )
             return b"".join(chunks), None
@@ -3326,12 +3336,12 @@ def _read_chunked_body(
             )
 
         next_wire = wire_bytes + chunk_size + 2
-        if next_wire > max_wire_bytes:
+        if next_wire > validated_wire_limit:
             return None, _invalid_framing_response(
                 "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
                 details={
                     "wire_bytes": next_wire,
-                    "max_wire_bytes": max_wire_bytes,
+                    "max_wire_bytes": validated_wire_limit,
                 },
             )
 
