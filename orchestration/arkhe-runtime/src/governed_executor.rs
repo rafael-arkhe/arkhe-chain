@@ -21,7 +21,7 @@ pub use arkhe_runtime_client::http_egress::{
 
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilityTarget {
     /// Outbound HTTP POST webhook with host-pinned URL, timeout, and optional static
     /// authorization header. Sends `Idempotency-Key: <operation_id_hex>` upstream.

@@ -1395,4 +1395,69 @@ mod tests {
         assert_eq!(got_local, &local);
         assert_eq!(got_trusted.len(), 2);
     }
+
+    #[test]
+    fn workload_identity_loaders_reject_duplicate_json_keys() {
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl EnvGuard {
+            fn capture(vars: &[&'static str]) -> Self {
+                let saved = vars.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+                for &k in vars {
+                    std::env::remove_var(k);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = EnvGuard::capture(&[
+            "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+            "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
+            "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+            "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
+        ]);
+
+        let dup_local_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x33u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        std::env::set_var("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON", &dup_local_json);
+        let local_err = load_local_workload_identity_from_env().expect_err(
+            "binary_sha256 duplicado em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado",
+        );
+        assert!(
+            local_err.contains("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON")
+                && local_err.contains("duplicate JSON object key"),
+            "erro deve citar ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON e duplicate JSON object key, obtido: {local_err}"
+        );
+
+        let dup_trusted_json = format!(
+            r#"[{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}]"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x33u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        std::env::set_var("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON", &dup_trusted_json);
+        let trusted_err = load_trusted_workloads_from_env().expect_err(
+            "binary_sha256 duplicado em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado",
+        );
+        assert!(
+            trusted_err.contains("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON")
+                && trusted_err.contains("duplicate JSON object key"),
+            "erro deve citar ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON e duplicate JSON object key, obtido: {trusted_err}"
+        );
+    }
 }
