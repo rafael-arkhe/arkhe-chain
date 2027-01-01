@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Protocol, TypeVar, runtime_checkable
+from typing import Any, NoReturn, Protocol, TypeVar, runtime_checkable
 
 from reality_compiler.ir_contracts import (
     EpistemicLaunderingError,
@@ -340,25 +340,45 @@ _SUBGROUP_CONFUSION_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _raise_validation_error(
+    error_cls: type[RealityCompilerError],
+    message: str,
+    *,
+    reason: str | None = None,
+) -> NoReturn:
+    if issubclass(error_cls, MetricComparabilityError):
+        raise error_cls(message, reason=reason or "invalid_metric_comparability_payload")
+    raise error_cls(message)
+
+
 def _reject_extra_keys(
     payload: Any,
     allowed_keys: frozenset[str],
     context: str,
+    *,
+    error_cls: type[RealityCompilerError] = BenchmarkComparabilityError,
+    reason: str | None = None,
 ) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
-        raise BenchmarkComparabilityError(
+        _raise_validation_error(
+            error_cls,
             f"FAIL_CLOSED: {context} deve ser um mapeamento (Mapping); "
-            f"recebido {type(payload).__name__}."
+            f"recebido {type(payload).__name__}.",
+            reason=reason or f"invalid_{context}",
         )
     non_str_keys = [key for key in payload if not isinstance(key, str)]
     if non_str_keys:
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: {context} contém chaves não-string: {non_str_keys!r}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: {context} contém chaves não-string: {non_str_keys!r}.",
+            reason=reason or f"invalid_{context}",
         )
     extra_keys = sorted(set(payload.keys()) - allowed_keys)
     if extra_keys:
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: {context} rejeita chaves extras não declaradas: {extra_keys}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: {context} rejeita chaves extras não declaradas: {extra_keys}.",
+            reason=reason or f"unknown_{context}_fields",
         )
     return payload
 
@@ -371,19 +391,33 @@ def _require_mapping_field(payload: Mapping[str, Any], key: str, context: str) -
     return payload[key]
 
 
-def _require_non_empty_str(value: Any, field_name: str) -> str:
+def _require_non_empty_str(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[RealityCompilerError] = BenchmarkComparabilityError,
+) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: campo {field_name!r} deve ser string não vazia; recebido {value!r}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: campo {field_name!r} deve ser string não vazia; recebido {value!r}.",
+            reason=f"invalid_{field_name}",
         )
     return value.strip()
 
 
-def _require_strict_bool(value: Any, field_name: str) -> bool:
+def _require_strict_bool(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[RealityCompilerError] = BenchmarkComparabilityError,
+) -> bool:
     if type(value) is not bool:
-        raise BenchmarkComparabilityError(
+        _raise_validation_error(
+            error_cls,
             f"FAIL_CLOSED: campo {field_name!r} deve ser booleano estrito (bool); "
-            f"recebido {value!r} ({type(value).__name__})."
+            f"recebido {value!r} ({type(value).__name__}).",
+            reason=f"invalid_{field_name}",
         )
     return value
 
@@ -393,15 +427,20 @@ def _require_strict_int(
     field_name: str,
     *,
     min_value: int | None = None,
+    error_cls: type[RealityCompilerError] = BenchmarkComparabilityError,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise BenchmarkComparabilityError(
+        _raise_validation_error(
+            error_cls,
             f"FAIL_CLOSED: campo {field_name!r} deve ser inteiro estrito (não booleano); "
-            f"recebido {value!r} ({type(value).__name__})."
+            f"recebido {value!r} ({type(value).__name__}).",
+            reason=f"invalid_{field_name}",
         )
     if min_value is not None and value < min_value:
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: campo {field_name!r} deve ser >= {min_value}; recebido {value}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: campo {field_name!r} deve ser >= {min_value}; recebido {value}.",
+            reason=f"out_of_range_{field_name}",
         )
     return value
 
@@ -413,29 +452,40 @@ def _require_finite_number(
     min_value: float | None = None,
     max_value: float | None = None,
     strictly_positive: bool = False,
+    error_cls: type[RealityCompilerError] = BenchmarkComparabilityError,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise BenchmarkComparabilityError(
+        _raise_validation_error(
+            error_cls,
             f"FAIL_CLOSED: campo {field_name!r} deve ser número finito (não booleano); "
-            f"recebido {value!r} ({type(value).__name__})."
+            f"recebido {value!r} ({type(value).__name__}).",
+            reason=f"invalid_{field_name}",
         )
     numeric = float(value)
     if not math.isfinite(numeric):
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: campo {field_name!r} rejeita valor não-finito (NaN/Infinity): {value!r}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: campo {field_name!r} rejeita valor não-finito (NaN/Infinity): {value!r}.",
+            reason=f"non_finite_{field_name}",
         )
     if strictly_positive and numeric <= 0.0:
-        raise BenchmarkComparabilityError(
+        _raise_validation_error(
+            error_cls,
             f"FAIL_CLOSED: campo {field_name!r} deve ser estritamente positivo (> 0); "
-            f"recebido {numeric}."
+            f"recebido {numeric}.",
+            reason=f"non_positive_{field_name}",
         )
     if min_value is not None and numeric < min_value:
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: campo {field_name!r} deve ser >= {min_value}; recebido {numeric}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: campo {field_name!r} deve ser >= {min_value}; recebido {numeric}.",
+            reason=f"out_of_range_{field_name}",
         )
     if max_value is not None and numeric > max_value:
-        raise BenchmarkComparabilityError(
-            f"FAIL_CLOSED: campo {field_name!r} deve ser <= {max_value}; recebido {numeric}."
+        _raise_validation_error(
+            error_cls,
+            f"FAIL_CLOSED: campo {field_name!r} deve ser <= {max_value}; recebido {numeric}.",
+            reason=f"out_of_range_{field_name}",
         )
     return numeric
 
@@ -840,13 +890,17 @@ def audit_granularity_holdout(spec: GranularityHoldoutSpec) -> ComparabilityAudi
         raise MetricInflationError(
             f"FAIL_CLOSED: inflação de granularidade bloqueada em {eval_id!r} (7718) — "
             f"comparação/promoção entre {baseline_gran.value!r} e {candidate_gran.value!r} "
-            "exige spatial_parity_verified=True."
+            "exige spatial_parity_verified=True.",
+            reason=REASON_LIT_GRANULARITY_HOLDOUT_7718,
+            control_id=ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         )
 
     if not temporal_holdout:
         raise MetricInflationError(
             f"FAIL_CLOSED: vazamento espacial/temporal bloqueado em {eval_id!r} (7718) — "
-            "avaliação exige same_location_temporal_holdout=True."
+            "avaliação exige same_location_temporal_holdout=True.",
+            reason=REASON_LIT_GRANULARITY_HOLDOUT_7718,
+            control_id=ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         )
 
     return ComparabilityAuditReceipt(
@@ -887,19 +941,25 @@ def audit_domain_barrier_split(spec: DomainBarrierSplitSpec) -> ComparabilityAud
         raise MetricInflationError(
             f"FAIL_CLOSED: alegação 'zero_shot' bloqueada em {eval_id!r} (7733) — "
             f"barreiras compostas de domínio detectadas ({list(barriers)}) impedem "
-            "alegação zero_shot sem decomposição/adaptação explícita."
+            "alegação zero_shot sem decomposição/adaptação explícita.",
+            reason=REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734,
+            control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         )
 
     if not purged_split:
         raise MetricInflationError(
             f"FAIL_CLOSED: split não purgado bloqueado em {eval_id!r} (7734) — "
-            "exigido purged_block_split=True."
+            "exigido purged_block_split=True.",
+            reason=REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734,
+            control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         )
 
     if not id_leakage_checked:
         raise MetricInflationError(
             f"FAIL_CLOSED: verificação de vazamento de identificador ausente em {eval_id!r} (7734) — "
-            "exigido identifier_leakage_checked=True."
+            "exigido identifier_leakage_checked=True.",
+            reason=REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734,
+            control_id=ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         )
 
     return ComparabilityAuditReceipt(
@@ -927,7 +987,9 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
     if spec.false_alarms_per_hour is None:
         raise MetricInflationError(
             f"FAIL_CLOSED: promoção por F1 ({f1:.4f}) bloqueada em {eval_id!r} (7729) — "
-            "métrica operacional obrigatória 'false_alarms_per_hour' ausente."
+            "métrica operacional obrigatória 'false_alarms_per_hour' ausente.",
+            reason=REASON_LIT_ALARM_RELIABILITY_7729,
+            control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
         )
     faph = _require_finite_number(
         spec.false_alarms_per_hour, "false_alarms_per_hour", min_value=0.0
@@ -952,19 +1014,25 @@ def audit_alarm_reliability(spec: AlarmReliabilitySpec) -> ComparabilityAuditRec
     if max_faph is not None and faph > max_faph:
         raise MetricInflationError(
             f"FAIL_CLOSED: taxa de falsos alarmes excede teto operacional em {eval_id!r} (7729) — "
-            f"false_alarms_per_hour={faph:.4f} > max_false_alarms_per_hour={max_faph:.4f}."
+            f"false_alarms_per_hour={faph:.4f} > max_false_alarms_per_hour={max_faph:.4f}.",
+            reason=REASON_LIT_ALARM_RELIABILITY_7729,
+            control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
         )
 
     if not gating_enabled:
         if baseline_faph is None:
             raise MetricInflationError(
                 f"FAIL_CLOSED: remoção de gating bloqueada em {eval_id!r} (7729) — "
-                "exige baseline_false_alarms_per_hour auditável para comprovar ausência de inflação."
+                "exige baseline_false_alarms_per_hour auditável para comprovar ausência de inflação.",
+                reason=REASON_LIT_ALARM_RELIABILITY_7729,
+                control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
             )
         if faph > baseline_faph:
             raise MetricInflationError(
                 f"FAIL_CLOSED: remoção de gating inflou falsos alarmes em {eval_id!r} (7729) — "
-                f"false_alarms_per_hour={faph:.4f} > baseline={baseline_faph:.4f}."
+                f"false_alarms_per_hour={faph:.4f} > baseline={baseline_faph:.4f}.",
+                reason=REASON_LIT_ALARM_RELIABILITY_7729,
+                control_id=ComparabilityControlId.ALARM_RELIABILITY_7729,
             )
 
     return ComparabilityAuditReceipt(
@@ -1018,19 +1086,25 @@ def audit_sync_subset_ground_truth(spec: SyncSubsetGroundTruthSpec) -> Comparabi
             raise BenchmarkComparabilityError(
                 f"FAIL_CLOSED: ranking direto bloqueado em {eval_id!r} (7444 §5.3.1) — "
                 f"evaluated_subset_hash diverge entre configurações "
-                f"({baseline_hash!r} != {candidate_hash!r})."
+                f"({baseline_hash!r} != {candidate_hash!r}).",
+                reason=REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
+                control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
             )
         if not math.isclose(baseline_drop, candidate_drop, rel_tol=0.0, abs_tol=1e-9):
             raise BenchmarkComparabilityError(
                 f"FAIL_CLOSED: ranking direto bloqueado em {eval_id!r} (7444 §5.3.1) — "
                 f"sync_drop_rate diverge entre configurações "
-                f"({baseline_drop:.6f} != {candidate_drop:.6f})."
+                f"({baseline_drop:.6f} != {candidate_drop:.6f}).",
+                reason=REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
+                control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
             )
 
     if claims_independent_gt and gt_ref is GroundTruthReferenceType.SHARED_MAP_ODOMETRY_AGREEMENT:
         raise MetricInflationError(
             f"FAIL_CLOSED: lavagem de verdade terrestre bloqueada em {eval_id!r} (7444 §5.2) — "
-            "SHARED_MAP_ODOMETRY_AGREEMENT não pode ser promovido como INDEPENDENT_GROUND_TRUTH."
+            "SHARED_MAP_ODOMETRY_AGREEMENT não pode ser promovido como INDEPENDENT_GROUND_TRUTH.",
+            reason=REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444,
+            control_id=ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
         )
 
     return ComparabilityAuditReceipt(
@@ -1081,7 +1155,9 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
     if compute_mode is ComputeReportingMode.FLOPS_ONLY:
         raise MetricInflationError(
             f"FAIL_CLOSED: modo 'flops_only' rejeitado em {eval_id!r} (app16042024) — "
-            "exigidos wall_clock_latency_ms, throughput_items_per_sec e peak_memory_mb."
+            "exigidos wall_clock_latency_ms, throughput_items_per_sec e peak_memory_mb.",
+            reason=REASON_LIT_BENCHMARK_RUNTIME_APP16042024,
+            control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
         )
 
     missing_runtime_fields = [
@@ -1096,7 +1172,9 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
     if missing_runtime_fields:
         raise MetricInflationError(
             f"FAIL_CLOSED: perfil de latência real incompleto em {eval_id!r} (app16042024) — "
-            f"campos obrigatórios ausentes: {missing_runtime_fields}."
+            f"campos obrigatórios ausentes: {missing_runtime_fields}.",
+            reason=REASON_LIT_BENCHMARK_RUNTIME_APP16042024,
+            control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
         )
 
     latency_ms = _require_finite_number(
@@ -1120,7 +1198,9 @@ def audit_benchmark_runtime(spec: BenchmarkRuntimeSpec) -> ComparabilityAuditRec
         if mismatches:
             raise BenchmarkComparabilityError(
                 f"FAIL_CLOSED: ranking direto entre tabelas de artigos bloqueado em {eval_id!r} "
-                f"(app16042024) — falta de paridade em: {', '.join(mismatches)}."
+                f"(app16042024) — falta de paridade em: {', '.join(mismatches)}.",
+                reason=REASON_LIT_BENCHMARK_RUNTIME_APP16042024,
+                control_id=ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
             )
 
     return ComparabilityAuditReceipt(
@@ -1152,7 +1232,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
     if not spec.subgroup_metrics:
         raise MetricInflationError(
             f"FAIL_CLOSED: estratificação demográfica ausente em {eval_id!r} (s25123762) — "
-            "'subgroup_metrics' não pode estar vazio."
+            "'subgroup_metrics' não pode estar vazio.",
+            reason=REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+            control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         )
 
     subgroup_count = 0
@@ -1165,7 +1247,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
         if not metrics_map:
             raise MetricInflationError(
                 f"FAIL_CLOSED: subgrupo {clean_group!r} em {eval_id!r} (s25123762) "
-                "não pode ter dicionário de métricas vazio."
+                "não pode ter dicionário de métricas vazio.",
+                reason=REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+                control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
             )
         for metric_name, metric_val in metrics_map.items():
             clean_metric = _require_non_empty_str(
@@ -1185,7 +1269,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
     if missing_cm_keys:
         raise MetricInflationError(
             f"FAIL_CLOSED: matriz de confusão da classe minoritária {minority_name!r} "
-            f"em {eval_id!r} (s25123762) incompleta/não auditável — chaves ausentes: {missing_cm_keys}."
+            f"em {eval_id!r} (s25123762) incompleta/não auditável — chaves ausentes: {missing_cm_keys}.",
+            reason=REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+            control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         )
 
     tp = _require_strict_int(cm_raw["tp"], "minority_class_confusion_matrix['tp']", min_value=0)
@@ -1199,7 +1285,9 @@ def audit_subgroup_confusion(spec: SubgroupConfusionSpec) -> ComparabilityAuditR
         raise MetricInflationError(
             f"FAIL_CLOSED: matriz de confusão da classe minoritária {minority_name!r} "
             f"em {eval_id!r} (s25123762) sem suporte positivo auditável "
-            f"(tp={tp}, fp={fp}, tn={tn}, fn={fn})."
+            f"(tp={tp}, fp={fp}, tn={tn}, fn={fn}).",
+            reason=REASON_LIT_SUBGROUP_CONFUSION_S25123762,
+            control_id=ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
         )
 
     return ComparabilityAuditReceipt(
@@ -1264,7 +1352,6 @@ def audit_metric_comparability_suite(
         resolved_auditor.audit_benchmark_runtime(benchmark_runtime),
         resolved_auditor.audit_subgroup_confusion(subgroup_confusion),
     )
-
 
 
 # ===========================================================================
@@ -1530,8 +1617,12 @@ class MetricComparabilityReceipt:
                 f"{self.schema_version!r}.",
                 reason="invalid_comparability_receipt_schema_version",
             )
-        baseline_id = _require_run_non_empty_str(self.baseline_run_id, "baseline_run_id")
-        candidate_id = _require_run_non_empty_str(self.candidate_run_id, "candidate_run_id")
+        baseline_id = _require_non_empty_str(
+            self.baseline_run_id, "baseline_run_id", error_cls=MetricComparabilityError
+        )
+        candidate_id = _require_non_empty_str(
+            self.candidate_run_id, "candidate_run_id", error_cls=MetricComparabilityError
+        )
         if not isinstance(self.passed, bool):
             raise MetricComparabilityError(
                 f"Campo 'passed' deve ser booleano; recebido {self.passed!r}.",
@@ -1570,11 +1661,17 @@ class MetricComparabilityReceipt:
                     control_id=finding.control_id.value,
                 )
             clean_codes = tuple(
-                _require_run_non_empty_str(code, f"{finding.control_id.value}.reason_code")
+                _require_non_empty_str(
+                    code,
+                    f"{finding.control_id.value}.reason_code",
+                    error_cls=MetricComparabilityError,
+                )
                 for code in finding.reason_codes
             )
-            clean_detail = _require_run_non_empty_str(
-                finding.detail, f"{finding.control_id.value}.detail"
+            clean_detail = _require_non_empty_str(
+                finding.detail,
+                f"{finding.control_id.value}.detail",
+                error_cls=MetricComparabilityError,
             )
             if finding.passed and clean_codes:
                 raise MetricComparabilityError(
@@ -1604,7 +1701,10 @@ class MetricComparabilityReceipt:
                 "Findings do recibo não cobrem os 6 controles canônicos do Eixo 4.",
                 reason="incomplete_axis4_findings",
             )
-        clean_reasons = tuple(_require_run_non_empty_str(r, "reason") for r in self.reasons)
+        clean_reasons = tuple(
+            _require_non_empty_str(r, "reason", error_cls=MetricComparabilityError)
+            for r in self.reasons
+        )
         lit_controls = tuple(self.literature_controls_evaluated)
         seen_lit_controls: set[ComparabilityControlId] = set()
         for lit_ctrl in lit_controls:
@@ -1647,15 +1747,21 @@ class MetricComparabilityReceipt:
             seen_lit_receipt_controls.add(lit_rcpt.control_id)
             lit_entry: dict[str, Any] = {
                 "allowed": True,
-                "contract_version": _require_run_non_empty_str(
-                    lit_rcpt.contract_version, "literature_receipt.contract_version"
+                "contract_version": _require_non_empty_str(
+                    lit_rcpt.contract_version,
+                    "literature_receipt.contract_version",
+                    error_cls=MetricComparabilityError,
                 ),
                 "control_id": lit_rcpt.control_id.value,
-                "evaluation_id": _require_run_non_empty_str(
-                    lit_rcpt.evaluation_id, "literature_receipt.evaluation_id"
+                "evaluation_id": _require_non_empty_str(
+                    lit_rcpt.evaluation_id,
+                    "literature_receipt.evaluation_id",
+                    error_cls=MetricComparabilityError,
                 ),
-                "summary": _require_run_non_empty_str(
-                    lit_rcpt.summary, "literature_receipt.summary"
+                "summary": _require_non_empty_str(
+                    lit_rcpt.summary,
+                    "literature_receipt.summary",
+                    error_cls=MetricComparabilityError,
                 ),
             }
             if lit_rcpt.ground_truth_reference_type is not None:
@@ -1665,7 +1771,9 @@ class MetricComparabilityReceipt:
             lit_receipts_canonical.append(lit_entry)
 
         clean_lit_rejections = tuple(
-            _require_run_non_empty_str(code, "literature_rejection_reason")
+            _require_non_empty_str(
+                code, "literature_rejection_reason", error_cls=MetricComparabilityError
+            )
             for code in self.literature_rejection_reasons
         )
         if not lit_controls and (lit_receipts_canonical or clean_lit_rejections):
@@ -1900,80 +2008,6 @@ _ALLOWED_POLICY_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _require_run_non_empty_str(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise MetricComparabilityError(
-            f"Campo obrigatório '{field_name}' deve ser string não vazia; recebido {value!r}.",
-            reason=f"invalid_{field_name}",
-        )
-    return value.strip()
-
-
-def _require_bool(value: Any, field_name: str) -> bool:
-    if not isinstance(value, bool):
-        raise MetricComparabilityError(
-            f"Campo '{field_name}' deve ser booleano; recebido {value!r}.",
-            reason=f"invalid_{field_name}",
-        )
-    return value
-
-
-def _require_run_strict_int(
-    value: Any,
-    field_name: str,
-    *,
-    min_value: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise MetricComparabilityError(
-            f"Campo inteiro '{field_name}' inválido: {value!r}.",
-            reason=f"invalid_{field_name}",
-        )
-    if min_value is not None and value < min_value:
-        raise MetricComparabilityError(
-            f"Campo inteiro '{field_name}' ({value}) abaixo do mínimo ({min_value}).",
-            reason=f"out_of_range_{field_name}",
-        )
-    return value
-
-
-def _require_finite_float(
-    value: Any,
-    field_name: str,
-    *,
-    min_value: float | None = None,
-    max_value: float | None = None,
-    strictly_positive: bool = False,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise MetricComparabilityError(
-            f"Campo numérico '{field_name}' inválido: {value!r}.",
-            reason=f"invalid_{field_name}",
-        )
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise MetricComparabilityError(
-            f"Campo numérico '{field_name}' deve ser finito; recebido {value!r}.",
-            reason=f"non_finite_{field_name}",
-        )
-    if strictly_positive and fval <= 0.0:
-        raise MetricComparabilityError(
-            f"Campo numérico '{field_name}' deve ser estritamente positivo; recebido {value!r}.",
-            reason=f"non_positive_{field_name}",
-        )
-    if min_value is not None and fval < min_value:
-        raise MetricComparabilityError(
-            f"Campo numérico '{field_name}' ({fval}) abaixo do mínimo ({min_value}).",
-            reason=f"out_of_range_{field_name}",
-        )
-    if max_value is not None and fval > max_value:
-        raise MetricComparabilityError(
-            f"Campo numérico '{field_name}' ({fval}) acima do máximo ({max_value}).",
-            reason=f"out_of_range_{field_name}",
-        )
-    return fval
-
-
 def _require_non_zero_sha256(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise MetricComparabilityError(
@@ -2002,51 +2036,75 @@ def _validate_policy(policy: ComparabilityPolicy) -> ComparabilityPolicy:
             "policy deve ser instância válida de ComparabilityPolicy.",
             reason="invalid_comparability_policy",
         )
-    _require_finite_float(
+    _require_finite_number(
         policy.max_wall_clock_regression_pct,
         "policy.max_wall_clock_regression_pct",
         min_value=0.0,
+        error_cls=MetricComparabilityError,
     )
-    _require_bool(
+    _require_strict_bool(
         policy.allow_disclosed_precision_change,
         "policy.allow_disclosed_precision_change",
+        error_cls=MetricComparabilityError,
     )
-    _require_bool(
+    _require_strict_bool(
         policy.allow_aligned_async_if_target_matched,
         "policy.allow_aligned_async_if_target_matched",
+        error_cls=MetricComparabilityError,
     )
-    _require_run_strict_int(
+    _require_strict_int(
         policy.max_allowed_staleness_steps,
         "policy.max_allowed_staleness_steps",
         min_value=0,
+        error_cls=MetricComparabilityError,
     )
-    _require_finite_float(
+    _require_finite_number(
         policy.max_threshold_delta,
         "policy.max_threshold_delta",
         min_value=0.0,
+        error_cls=MetricComparabilityError,
     )
-    _require_run_strict_int(policy.min_matched_seeds, "policy.min_matched_seeds", min_value=1)
-    _require_run_strict_int(policy.min_eval_samples, "policy.min_eval_samples", min_value=1)
-    _require_bool(
+    _require_strict_int(
+        policy.min_matched_seeds,
+        "policy.min_matched_seeds",
+        min_value=1,
+        error_cls=MetricComparabilityError,
+    )
+    _require_strict_int(
+        policy.min_eval_samples,
+        "policy.min_eval_samples",
+        min_value=1,
+        error_cls=MetricComparabilityError,
+    )
+    _require_strict_bool(
         policy.require_demographic_stratification,
         "policy.require_demographic_stratification",
+        error_cls=MetricComparabilityError,
     )
-    _require_run_strict_int(policy.min_stratum_support, "policy.min_stratum_support", min_value=1)
-    _require_finite_float(
+    _require_strict_int(
+        policy.min_stratum_support,
+        "policy.min_stratum_support",
+        min_value=1,
+        error_cls=MetricComparabilityError,
+    )
+    _require_finite_number(
         policy.max_minority_regression,
         "policy.max_minority_regression",
         min_value=0.0,
+        error_cls=MetricComparabilityError,
     )
     if policy.min_worst_group_score is not None:
-        _require_finite_float(
+        _require_finite_number(
             policy.min_worst_group_score,
             "policy.min_worst_group_score",
+            error_cls=MetricComparabilityError,
         )
     if policy.max_subgroup_disparity_gap is not None:
-        _require_finite_float(
+        _require_finite_number(
             policy.max_subgroup_disparity_gap,
             "policy.max_subgroup_disparity_gap",
             min_value=0.0,
+            error_cls=MetricComparabilityError,
         )
     return policy
 
@@ -2057,7 +2115,7 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             f"{label} deve ser instância válida de RunComparabilityProfile.",
             reason=f"invalid_{label}_profile",
         )
-    _require_run_non_empty_str(profile.run_id, f"{label}.run_id")
+    _require_non_empty_str(profile.run_id, f"{label}.run_id", error_cls=MetricComparabilityError)
 
     compute = profile.compute
     if not isinstance(compute, ComputeTelemetryProfile):
@@ -2066,47 +2124,70 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             reason=f"invalid_{label}_compute",
         )
     if compute.theoretical_flops is not None:
-        _require_finite_float(
+        _require_finite_number(
             compute.theoretical_flops,
             f"{label}.compute.theoretical_flops",
             strictly_positive=True,
+            error_cls=MetricComparabilityError,
         )
     if compute.wall_clock_seconds is not None:
-        _require_finite_float(
+        _require_finite_number(
             compute.wall_clock_seconds,
             f"{label}.compute.wall_clock_seconds",
             strictly_positive=True,
+            error_cls=MetricComparabilityError,
         )
-    _require_run_non_empty_str(compute.hardware_profile, f"{label}.compute.hardware_profile")
-    _require_run_non_empty_str(compute.precision_dtype, f"{label}.compute.precision_dtype")
-    _require_run_strict_int(compute.batch_size, f"{label}.compute.batch_size", min_value=1)
+    _require_non_empty_str(
+        compute.hardware_profile,
+        f"{label}.compute.hardware_profile",
+        error_cls=MetricComparabilityError,
+    )
+    _require_non_empty_str(
+        compute.precision_dtype,
+        f"{label}.compute.precision_dtype",
+        error_cls=MetricComparabilityError,
+    )
+    _require_strict_int(
+        compute.batch_size,
+        f"{label}.compute.batch_size",
+        min_value=1,
+        error_cls=MetricComparabilityError,
+    )
     if compute.sequence_length is not None:
-        _require_run_strict_int(
+        _require_strict_int(
             compute.sequence_length,
             f"{label}.compute.sequence_length",
             min_value=1,
+            error_cls=MetricComparabilityError,
         )
     if not isinstance(compute.sync_regime, SyncRegime):
         raise MetricComparabilityError(
             f"{label}.compute.sync_regime inválido: {compute.sync_regime!r}.",
             reason=f"invalid_{label}_sync_regime",
         )
-    _require_bool(compute.sync_barrier_dropped, f"{label}.compute.sync_barrier_dropped")
-    _require_run_strict_int(
+    _require_strict_bool(
+        compute.sync_barrier_dropped,
+        f"{label}.compute.sync_barrier_dropped",
+        error_cls=MetricComparabilityError,
+    )
+    _require_strict_int(
         compute.sync_interval_steps,
         f"{label}.compute.sync_interval_steps",
         min_value=1,
+        error_cls=MetricComparabilityError,
     )
     if compute.effective_batch_size is not None:
-        _require_run_strict_int(
+        _require_strict_int(
             compute.effective_batch_size,
             f"{label}.compute.effective_batch_size",
             min_value=1,
+            error_cls=MetricComparabilityError,
         )
-    _require_run_strict_int(
+    _require_strict_int(
         compute.max_staleness_steps,
         f"{label}.compute.max_staleness_steps",
         min_value=0,
+        error_cls=MetricComparabilityError,
     )
 
     proto = profile.protocol
@@ -2115,22 +2196,24 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             f"{label}.protocol deve ser instância de EvaluationProtocolProfile.",
             reason=f"invalid_{label}_protocol",
         )
-    _require_run_non_empty_str(proto.metric_name, f"{label}.protocol.metric_name")
+    _require_non_empty_str(
+        proto.metric_name, f"{label}.protocol.metric_name", error_cls=MetricComparabilityError
+    )
     if not isinstance(proto.aggregation_mode, MetricAggregationMode):
         raise MetricComparabilityError(
             f"{label}.protocol.aggregation_mode inválido: {proto.aggregation_mode!r}.",
             reason=f"invalid_{label}_aggregation_mode",
         )
-    _require_run_non_empty_str(proto.dataset_split, f"{label}.protocol.dataset_split")
-    _require_non_zero_sha256(
-        proto.dataset_digest_sha256, f"{label}.protocol.dataset_digest_sha256"
+    _require_non_empty_str(
+        proto.dataset_split, f"{label}.protocol.dataset_split", error_cls=MetricComparabilityError
     )
-    _require_non_zero_sha256(
-        proto.harness_digest_sha256, f"{label}.protocol.harness_digest_sha256"
-    )
+    _require_non_zero_sha256(proto.dataset_digest_sha256, f"{label}.protocol.dataset_digest_sha256")
+    _require_non_zero_sha256(proto.harness_digest_sha256, f"{label}.protocol.harness_digest_sha256")
     if proto.decision_threshold is not None:
-        _require_finite_float(
-            proto.decision_threshold, f"{label}.protocol.decision_threshold"
+        _require_finite_number(
+            proto.decision_threshold,
+            f"{label}.protocol.decision_threshold",
+            error_cls=MetricComparabilityError,
         )
     if isinstance(proto.seeds, (str, bytes)) or not isinstance(proto.seeds, Sequence):
         raise MetricComparabilityError(
@@ -2138,18 +2221,33 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
             reason=f"invalid_{label}_seeds",
         )
     for idx, seed in enumerate(proto.seeds):
-        _require_run_strict_int(seed, f"{label}.protocol.seeds[{idx}]")
-    _require_run_strict_int(
+        _require_strict_int(
+            seed, f"{label}.protocol.seeds[{idx}]", error_cls=MetricComparabilityError
+        )
+    _require_strict_int(
         proto.eval_sample_count,
         f"{label}.protocol.eval_sample_count",
         min_value=0,
+        error_cls=MetricComparabilityError,
     )
-    _require_finite_float(proto.point_estimate, f"{label}.protocol.point_estimate")
+    _require_finite_number(
+        proto.point_estimate,
+        f"{label}.protocol.point_estimate",
+        error_cls=MetricComparabilityError,
+    )
     if proto.ci_lower is not None:
-        _require_finite_float(proto.ci_lower, f"{label}.protocol.ci_lower")
+        _require_finite_number(
+            proto.ci_lower, f"{label}.protocol.ci_lower", error_cls=MetricComparabilityError
+        )
     if proto.ci_upper is not None:
-        _require_finite_float(proto.ci_upper, f"{label}.protocol.ci_upper")
-    _require_bool(proto.higher_is_better, f"{label}.protocol.higher_is_better")
+        _require_finite_number(
+            proto.ci_upper, f"{label}.protocol.ci_upper", error_cls=MetricComparabilityError
+        )
+    _require_strict_bool(
+        proto.higher_is_better,
+        f"{label}.protocol.higher_is_better",
+        error_cls=MetricComparabilityError,
+    )
 
     if isinstance(profile.subgroup_strata, (str, bytes)) or not isinstance(
         profile.subgroup_strata, Sequence
@@ -2165,18 +2263,32 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
                 f"{label}.subgroup_strata[{idx}] deve ser SubgroupStratumMetric.",
                 reason=f"invalid_{label}_stratum",
             )
-        sid = _require_run_non_empty_str(stratum.stratum_id, f"{label}.subgroup_strata[{idx}].stratum_id")
+        sid = _require_non_empty_str(
+            stratum.stratum_id,
+            f"{label}.subgroup_strata[{idx}].stratum_id",
+            error_cls=MetricComparabilityError,
+        )
         if sid in seen_strata:
             raise MetricComparabilityError(
                 f"Estrato duplicado '{sid}' em {label}.subgroup_strata.",
                 reason=f"duplicate_{label}_stratum",
             )
         seen_strata.add(sid)
-        _require_finite_float(stratum.score, f"{label}.subgroup_strata[{idx}].score")
-        _require_run_strict_int(stratum.support, f"{label}.subgroup_strata[{idx}].support", min_value=0)
-        _require_bool(
+        _require_finite_number(
+            stratum.score,
+            f"{label}.subgroup_strata[{idx}].score",
+            error_cls=MetricComparabilityError,
+        )
+        _require_strict_int(
+            stratum.support,
+            f"{label}.subgroup_strata[{idx}].support",
+            min_value=0,
+            error_cls=MetricComparabilityError,
+        )
+        _require_strict_bool(
             stratum.is_minority_or_protected,
             f"{label}.subgroup_strata[{idx}].is_minority_or_protected",
+            error_cls=MetricComparabilityError,
         )
 
 
@@ -2326,10 +2438,7 @@ def _audit_c3_hardware_precision_parity(
                 f"{base_c.precision_dtype!r} vs {cand_c.precision_dtype!r}."
             )
 
-    if (
-        base_c.batch_size != cand_c.batch_size
-        or base_c.sequence_length != cand_c.sequence_length
-    ):
+    if base_c.batch_size != cand_c.batch_size or base_c.sequence_length != cand_c.sequence_length:
         reasons.append(REASON_C3_GEOMETRY_MISMATCH)
         details.append(
             f"Geometria de lote/sequência divergente: batch={base_c.batch_size}/seq={base_c.sequence_length} "
@@ -2400,12 +2509,11 @@ def _audit_c4_metric_protocol_parity(
         reasons.append(REASON_C4_DATASET_OR_SPLIT_MISMATCH)
         details.append("Split ou digest SHA-256 do dataset divergente entre baseline e candidata.")
 
-    if (
-        base_p.harness_digest_sha256.strip().lower()
-        != cand_p.harness_digest_sha256.strip().lower()
-    ):
+    if base_p.harness_digest_sha256.strip().lower() != cand_p.harness_digest_sha256.strip().lower():
         reasons.append(REASON_C4_HARNESS_MISMATCH)
-        details.append("Digest SHA-256 do harness de avaliação divergente entre baseline e candidata.")
+        details.append(
+            "Digest SHA-256 do harness de avaliação divergente entre baseline e candidata."
+        )
 
     if not reasons:
         return ControlAuditFinding(
@@ -2606,26 +2714,16 @@ def _audit_c6_demographic_minority_stratification(
 # ---------------------------------------------------------------------------
 
 
-def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
-    unknown = sorted(set(raw.keys()) - allowed)
-    if unknown:
-        raise MetricComparabilityError(
-            f"Campos desconhecidos em {label}: {', '.join(unknown)}.",
-            reason=f"unknown_{label}_fields",
-        )
-
-
 def _parse_compute_profile(raw: Any, *, label: str) -> ComputeTelemetryProfile:
-    if not isinstance(raw, Mapping):
-        raise MetricComparabilityError(
-            f"Campo '{label}.compute' deve ser um objeto JSON.",
-            reason=f"invalid_{label}_compute",
-        )
-    _reject_unknown_keys(raw, _ALLOWED_COMPUTE_KEYS, f"{label}_compute")
+    _reject_extra_keys(
+        raw, _ALLOWED_COMPUTE_KEYS, f"{label}_compute", error_cls=MetricComparabilityError
+    )
     raw_sync = raw.get("sync_regime", SyncRegime.SYNCHRONOUS.value)
     try:
         sync_regime = (
-            raw_sync if isinstance(raw_sync, SyncRegime) else SyncRegime(str(raw_sync).strip().lower())
+            raw_sync
+            if isinstance(raw_sync, SyncRegime)
+            else SyncRegime(str(raw_sync).strip().lower())
         )
     except ValueError as exc:
         raise MetricComparabilityError(
@@ -2648,12 +2746,9 @@ def _parse_compute_profile(raw: Any, *, label: str) -> ComputeTelemetryProfile:
 
 
 def _parse_protocol_profile(raw: Any, *, label: str) -> EvaluationProtocolProfile:
-    if not isinstance(raw, Mapping):
-        raise MetricComparabilityError(
-            f"Campo '{label}.protocol' deve ser um objeto JSON.",
-            reason=f"invalid_{label}_protocol",
-        )
-    _reject_unknown_keys(raw, _ALLOWED_PROTOCOL_KEYS, f"{label}_protocol")
+    _reject_extra_keys(
+        raw, _ALLOWED_PROTOCOL_KEYS, f"{label}_protocol", error_cls=MetricComparabilityError
+    )
     raw_agg = raw.get("aggregation_mode")
     try:
         agg_mode = (
@@ -2689,12 +2784,9 @@ def _parse_protocol_profile(raw: Any, *, label: str) -> EvaluationProtocolProfil
 
 
 def _parse_run_profile(raw: Any, *, label: str) -> RunComparabilityProfile:
-    if not isinstance(raw, Mapping):
-        raise MetricComparabilityError(
-            f"Campo '{label}' deve ser um objeto JSON de perfil de execução.",
-            reason=f"invalid_{label}_profile",
-        )
-    _reject_unknown_keys(raw, _ALLOWED_RUN_KEYS, f"{label}_profile")
+    _reject_extra_keys(
+        raw, _ALLOWED_RUN_KEYS, f"{label}_profile", error_cls=MetricComparabilityError
+    )
     raw_strata = raw.get("subgroup_strata", ())
     if isinstance(raw_strata, (str, bytes)) or not isinstance(raw_strata, Sequence):
         raise MetricComparabilityError(
@@ -2702,13 +2794,10 @@ def _parse_run_profile(raw: Any, *, label: str) -> RunComparabilityProfile:
             reason=f"invalid_{label}_subgroup_strata",
         )
     strata: list[SubgroupStratumMetric] = []
-    for idx, item in enumerate(raw_strata):
-        if not isinstance(item, Mapping):
-            raise MetricComparabilityError(
-                f"Item {idx} em '{label}.subgroup_strata' deve ser objeto JSON.",
-                reason=f"invalid_{label}_stratum",
-            )
-        _reject_unknown_keys(item, _ALLOWED_STRATUM_KEYS, f"{label}_stratum")
+    for item in raw_strata:
+        _reject_extra_keys(
+            item, _ALLOWED_STRATUM_KEYS, f"{label}_stratum", error_cls=MetricComparabilityError
+        )
         strata.append(
             SubgroupStratumMetric(
                 stratum_id=item.get("stratum_id", ""),
@@ -2728,13 +2817,144 @@ def _parse_run_profile(raw: Any, *, label: str) -> RunComparabilityProfile:
 def _parse_policy(raw: Any) -> ComparabilityPolicy:
     if raw is None:
         return ComparabilityPolicy()
-    if not isinstance(raw, Mapping):
-        raise MetricComparabilityError(
-            "Campo 'policy' deve ser um objeto JSON.",
-            reason="invalid_comparability_policy",
-        )
-    _reject_unknown_keys(raw, _ALLOWED_POLICY_KEYS, "comparability_policy")
+    _reject_extra_keys(
+        raw, _ALLOWED_POLICY_KEYS, "comparability_policy", error_cls=MetricComparabilityError
+    )
     return ComparabilityPolicy(**dict(raw))
+
+
+def _parse_literature_controls(raw: Any) -> LiteratureControlsBundle | None:
+    if raw is None:
+        return None
+    data = _reject_extra_keys(
+        raw,
+        _ALLOWED_LITERATURE_CONTROLS_KEYS,
+        "literature_controls",
+        error_cls=MetricComparabilityError,
+    )
+    if not data:
+        raise MetricComparabilityError(
+            "FAIL_CLOSED: seção 'literature_controls' não pode ser objeto vazio.",
+            reason="empty_literature_controls",
+        )
+    parsers: tuple[tuple[str, Any], ...] = (
+        ("granularity", parse_granularity_holdout_spec),
+        ("domain_split", parse_domain_barrier_split_spec),
+        ("alarm_reliability", parse_alarm_reliability_spec),
+        ("sync_ground_truth", parse_sync_subset_ground_truth_spec),
+        ("benchmark_runtime", parse_benchmark_runtime_spec),
+        ("subgroup_confusion", parse_subgroup_confusion_spec),
+    )
+    parsed: dict[str, Any] = {}
+    for key, parser_fn in parsers:
+        if key in data:
+            try:
+                parsed[key] = parser_fn(data[key])
+            except BenchmarkComparabilityError as exc:
+                raise MetricComparabilityError(
+                    f"Schema inválido em literature_controls.{key}: {exc}",
+                    reason=f"invalid_literature_controls_{key}",
+                ) from exc
+    return LiteratureControlsBundle(**parsed)
+
+
+def _evaluate_literature_controls(
+    bundle: LiteratureControlsBundle,
+    auditor: MetricComparabilityAuditorProtocol | None = None,
+) -> tuple[
+    tuple[ComparabilityControlId, ...],
+    tuple[ComparabilityAuditReceipt, ...],
+    tuple[str, ...],
+]:
+    if not isinstance(bundle, LiteratureControlsBundle):
+        raise MetricComparabilityError(
+            "literature_controls deve ser instância válida de LiteratureControlsBundle.",
+            reason="invalid_literature_controls",
+        )
+    resolved_auditor: MetricComparabilityAuditorProtocol = (
+        MetricComparabilityAuditor() if auditor is None else auditor
+    )
+    if not isinstance(resolved_auditor, MetricComparabilityAuditorProtocol):
+        raise MetricComparabilityError(
+            "literature_auditor fornecido não satisfaz MetricComparabilityAuditorProtocol.",
+            reason="invalid_literature_auditor",
+        )
+    active_checks: list[tuple[ComparabilityControlId, Any, Any]] = []
+    if bundle.granularity is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
+                bundle.granularity,
+                resolved_auditor.audit_granularity_holdout,
+            )
+        )
+    if bundle.domain_split is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
+                bundle.domain_split,
+                resolved_auditor.audit_domain_barrier_split,
+            )
+        )
+    if bundle.alarm_reliability is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.ALARM_RELIABILITY_7729,
+                bundle.alarm_reliability,
+                resolved_auditor.audit_alarm_reliability,
+            )
+        )
+    if bundle.sync_ground_truth is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
+                bundle.sync_ground_truth,
+                resolved_auditor.audit_sync_subset_ground_truth,
+            )
+        )
+    if bundle.benchmark_runtime is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
+                bundle.benchmark_runtime,
+                resolved_auditor.audit_benchmark_runtime,
+            )
+        )
+    if bundle.subgroup_confusion is not None:
+        active_checks.append(
+            (
+                ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
+                bundle.subgroup_confusion,
+                resolved_auditor.audit_subgroup_confusion,
+            )
+        )
+    if not active_checks:
+        raise MetricComparabilityError(
+            "FAIL_CLOSED: LiteratureControlsBundle deve especificar ao menos um controle.",
+            reason="empty_literature_controls",
+        )
+
+    controls_evaluated: list[ComparabilityControlId] = []
+    receipts: list[ComparabilityAuditReceipt] = []
+    rejection_reasons: list[str] = []
+    for control_id, spec, audit_fn in active_checks:
+        controls_evaluated.append(control_id)
+        try:
+            receipt = audit_fn(spec)
+        except MetricInflationError as exc:
+            rejection_reasons.append(exc.reason or LITERATURE_CONTROL_REASON_MAP[control_id])
+        except BenchmarkComparabilityError as exc:
+            if exc.control_id is not None or exc.reason is not None:
+                rejection_reasons.append(exc.reason or LITERATURE_CONTROL_REASON_MAP[control_id])
+            else:
+                raise MetricComparabilityError(
+                    f"Schema inválido em {control_id.value}: {exc}",
+                    reason=f"invalid_{control_id.value.lower()}",
+                    control_id=control_id.value,
+                ) from exc
+        else:
+            receipts.append(receipt)
+    return tuple(controls_evaluated), tuple(receipts), tuple(rejection_reasons)
 
 
 # ---------------------------------------------------------------------------
@@ -2757,10 +2977,17 @@ class DefaultMetricComparabilityAuditor:
         literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt:
         """Executa os 6 controles do Eixo 4 e retorna `MetricComparabilityReceipt` assinado por digest JCS."""
-        del literature_controls, literature_auditor
         eff_policy = _validate_policy(policy if policy is not None else ComparabilityPolicy())
-        _require_bool(aligned_on_target_quality, "aligned_on_target_quality")
-        _require_bool(precision_change_disclosed, "precision_change_disclosed")
+        _require_strict_bool(
+            aligned_on_target_quality,
+            "aligned_on_target_quality",
+            error_cls=MetricComparabilityError,
+        )
+        _require_strict_bool(
+            precision_change_disclosed,
+            "precision_change_disclosed",
+            error_cls=MetricComparabilityError,
+        )
         _validate_run_profile(baseline, label="baseline")
         _validate_run_profile(candidate, label="candidate")
 
@@ -2787,34 +3014,46 @@ class DefaultMetricComparabilityAuditor:
             for code in finding.reason_codes:
                 if code not in reasons_list:
                     reasons_list.append(code)
-        passed = all(finding.passed for finding in findings)
 
-        canonical_body = {
-            "baseline_run_id": baseline.run_id.strip(),
-            "candidate_run_id": candidate.run_id.strip(),
-            "controls_evaluated": [ctrl.value for ctrl in CANONICAL_AXIS4_CONTROLS],
-            "findings": [
-                {
-                    "control_id": f.control_id.value,
-                    "detail": f.detail,
-                    "passed": f.passed,
-                    "reason_codes": list(f.reason_codes),
-                }
-                for f in sorted(findings, key=lambda item: item.control_id.value)
-            ],
-            "passed": passed,
-            "reasons": list(reasons_list),
-            "schema_version": METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
-        }
-        receipt_digest = sha256_jcs_digest(canonical_body)
-        return MetricComparabilityReceipt(
+        lit_controls_evaluated: tuple[ComparabilityControlId, ...] = ()
+        lit_receipts: tuple[ComparabilityAuditReceipt, ...] = ()
+        lit_rejection_reasons: tuple[str, ...] = ()
+        if literature_controls is not None:
+            (
+                lit_controls_evaluated,
+                lit_receipts,
+                lit_rejection_reasons,
+            ) = _evaluate_literature_controls(literature_controls, literature_auditor)
+            for code in lit_rejection_reasons:
+                if code not in reasons_list:
+                    reasons_list.append(code)
+
+        passed = all(finding.passed for finding in findings) and len(lit_rejection_reasons) == 0
+
+        draft_receipt = MetricComparabilityReceipt(
             baseline_run_id=baseline.run_id.strip(),
             candidate_run_id=candidate.run_id.strip(),
             passed=passed,
             controls_evaluated=CANONICAL_AXIS4_CONTROLS,
             findings=findings,
             reasons=tuple(reasons_list),
+            receipt_digest="0" * 64,
+            literature_controls_evaluated=lit_controls_evaluated,
+            literature_receipts=lit_receipts,
+            literature_rejection_reasons=lit_rejection_reasons,
+        )
+        receipt_digest = draft_receipt.compute_receipt_digest()
+        return MetricComparabilityReceipt(
+            baseline_run_id=draft_receipt.baseline_run_id,
+            candidate_run_id=draft_receipt.candidate_run_id,
+            passed=draft_receipt.passed,
+            controls_evaluated=draft_receipt.controls_evaluated,
+            findings=draft_receipt.findings,
+            reasons=draft_receipt.reasons,
             receipt_digest=receipt_digest,
+            literature_controls_evaluated=draft_receipt.literature_controls_evaluated,
+            literature_receipts=draft_receipt.literature_receipts,
+            literature_rejection_reasons=draft_receipt.literature_rejection_reasons,
         ).verify_fail_closed()
 
     def enforce(
@@ -2849,29 +3088,33 @@ class DefaultMetricComparabilityAuditor:
 
     def audit_payload(self, payload: Mapping[str, Any]) -> MetricComparabilityReceipt:
         """Audita um payload JSON estruturado (dicionário já desserializado de forma estrita)."""
-        if not isinstance(payload, Mapping):
-            raise MetricComparabilityError(
-                "Payload de auditoria de comparabilidade deve ser um objeto JSON.",
-                reason="invalid_comparability_payload",
-            )
-        _reject_unknown_keys(payload, _ALLOWED_PAYLOAD_KEYS, "comparability_payload")
+        _reject_extra_keys(
+            payload,
+            _ALLOWED_PAYLOAD_KEYS,
+            "comparability_payload",
+            error_cls=MetricComparabilityError,
+        )
         baseline = _parse_run_profile(payload.get("baseline"), label="baseline")
         candidate = _parse_run_profile(payload.get("candidate"), label="candidate")
         policy = _parse_policy(payload.get("policy"))
-        aligned = _require_bool(
+        aligned = _require_strict_bool(
             payload.get("aligned_on_target_quality", False),
             "aligned_on_target_quality",
+            error_cls=MetricComparabilityError,
         )
-        precision_disclosed = _require_bool(
+        precision_disclosed = _require_strict_bool(
             payload.get("precision_change_disclosed", False),
             "precision_change_disclosed",
+            error_cls=MetricComparabilityError,
         )
+        literature_controls = _parse_literature_controls(payload.get("literature_controls"))
         return self.audit(
             baseline,
             candidate,
             policy=policy,
             aligned_on_target_quality=aligned,
             precision_change_disclosed=precision_disclosed,
+            literature_controls=literature_controls,
         )
 
 
@@ -2925,6 +3168,7 @@ def enforce_metric_comparability(
 def audit_metric_comparability_payload(payload: Mapping[str, Any]) -> MetricComparabilityReceipt:
     """Audita payload JSON estrito (dicionário) nos 6 controles do Eixo 4 e retorna o recibo."""
     return _DEFAULT_AUDITOR.audit_payload(payload)
+
 
 __all__ = [
     "AXIS_4_REFERENCE",
