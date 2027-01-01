@@ -1,63 +1,83 @@
 'use client';
-import { useEffect, useState, useRef } from 'react';
-import { Send, Cpu, Trash2, ArrowUpRight, MessageSquareText, Square, ShieldAlert } from 'lucide-react';
-import { api, formatUiError, isAbortError, shouldSubmitAssistantShortcut } from '@/lib/client';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ASSISTANT_RUNTIMES,
-  type AssistantJcsCitation,
-  type AssistantRuntime,
-  type AssistantStructuredResponseV1,
-} from '@/lib/types';
-import { PageTitle, Notice, TauBadge, Digest, isTau, type Tau } from '@/components/ui';
+  Activity,
+  AlertOctagon,
+  ArrowUpRight,
+  Cpu,
+  GitBranch,
+  Link2,
+  Send,
+  ShieldAlert,
+  Square,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
+import { formatUiError, isAbortError, shouldSubmitAssistantShortcut } from '@/lib/client';
+import {
+  buildCitationEvidencePayload,
+  canDispatchCognitivePrompt,
+  COGNITIVE_RUNTIME_IDS,
+  COGNITIVE_RUNTIMES,
+  consumeCognitiveSseStream,
+  createInitialRuntimeHealthMap,
+  createInitialTurnState,
+  filterWormGraphEdges,
+  formatCompactDigest,
+  reduceCognitiveStreamState,
+  type CognitiveCitationEvidencePayload,
+  type CognitiveCitationEvent,
+  type CognitiveDpgRejectEvent,
+  type CognitiveRuntimeHealth,
+  type CognitiveRuntimeId,
+  type CognitiveRuntimeSelection,
+  type CognitiveToolCallEvent,
+  type CognitiveWormGraphEdgeEvent,
+  type CognitiveWormGraphPolarity,
+} from '@/lib/cognitive-stream';
+import { PageTitle, Notice, TauBadge, isTau, type Tau } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { CopyButton } from '../../components/copy-button';
-const suggestions = ['Ajude a estruturar uma política de uso de IA.', 'Explique a diferença entre integridade e autenticidade.', 'Crie um checklist para revisar uma minuta.', 'Como escrever uma diretriz mais clara?'];
-const RUNTIME_OPTIONS: readonly AssistantRuntime[] = ['bitllm', 'ollama'];
+
+const suggestions = [
+  'Ajude a estruturar uma política de uso de IA.',
+  'Explique a diferença entre integridade e autenticidade.',
+  'Crie um checklist para revisar uma minuta.',
+  'Como escrever uma diretriz mais clara?',
+];
+
+type AssistantResponse = {
+  answer: string;
+  status?: string;
+  requestId?: string;
+  tauStatus?: string;
+  metacognitionStatus?: string;
+  degraded?: boolean;
+};
+
 type AssistantMessage = {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  runtime?: AssistantRuntime;
-  endpoint?: string;
+  runtime?: CognitiveRuntimeId;
   reasoning?: string;
-  citations?: readonly AssistantJcsCitation[];
-  dpgRejectedUngrounded?: boolean;
-  dpgReason?: string;
+  toolCalls?: readonly CognitiveToolCallEvent[];
+  citations?: readonly CognitiveCitationEvent[];
+  dpgReject?: CognitiveDpgRejectEvent | null;
+  wormgraphEdges?: readonly CognitiveWormGraphEdgeEvent[];
   status?: string;
   requestId?: string;
   tauStatus?: Tau;
   metacognitionStatus?: string;
   degraded?: boolean;
 };
+
 function rollbackFailedUserTurn(messages: AssistantMessage[], turnId: string): AssistantMessage[] {
   return messages.filter(message => !(message.role === 'user' && message.id === turnId));
 }
-function isDpgS1RejectedUngrounded(
-  result: Pick<AssistantStructuredResponseV1, 'dpgStatus' | 'dpgStage' | 'status'>,
-): boolean {
-  return result.dpgStatus === 'REJECTED_UNGROUNDED' || result.status === 'REJECTED_UNGROUNDED';
-}
-function normalizeAssistantCitations(
-  citations?: readonly AssistantJcsCitation[],
-): AssistantJcsCitation[] {
-  if (!Array.isArray(citations)) return [];
-  const normalized: AssistantJcsCitation[] = [];
-  for (const item of citations) {
-    if (!item || typeof item !== 'object') continue;
-    const id = typeof item.id === 'string' ? item.id.trim() : '';
-    if (!id) continue;
-    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : undefined;
-    const jcsDigest =
-      typeof item.jcsDigest === 'string' && item.jcsDigest.trim() ? item.jcsDigest.trim() : undefined;
-    const source = typeof item.source === 'string' && item.source.trim() ? item.source.trim() : undefined;
-    normalized.push({ id, label, jcsDigest, source });
-  }
-  return normalized;
-}
-function resolveAssistantTau(result: AssistantStructuredResponseV1): { tauStatus: Tau; degraded: boolean } {
-  if (isDpgS1RejectedUngrounded(result)) {
-    return { tauStatus: 'NÃO ENCONTRADO', degraded: true };
-  }
+
+function resolveAssistantTau(result: AssistantResponse): { tauStatus: Tau; degraded: boolean } {
   const degraded = Boolean(result.degraded) || result.metacognitionStatus === 'unavailable';
   if (!result.answer?.trim()) {
     return { tauStatus: 'NÃO ENCONTRADO', degraded: true };
@@ -70,76 +90,222 @@ function resolveAssistantTau(result: AssistantStructuredResponseV1): { tauStatus
   }
   return { tauStatus: 'HIPÓTESE', degraded };
 }
+
 export default function Assistant() {
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const clearButtonRef = useRef<HTMLButtonElement | null>(null);
+  const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const turnCounter = useRef(0);
-  const [runtime, setRuntime] = useState<AssistantRuntime>('ollama');
+
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [cancelNotice, setCancelNotice] = useState(''), [prompt, setPrompt] = useState('');
-  const activeRuntime = ASSISTANT_RUNTIMES[runtime];
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [cancelNotice, setCancelNotice] = useState('');
+  const [prompt, setPrompt] = useState('');
+
+  // Default fail-closed: exige seleção explícita do runtime local + health check saudável
+  const [selectedRuntime, setSelectedRuntime] = useState<CognitiveRuntimeSelection>(null);
+  const [runtimeHealth, setRuntimeHealth] = useState<Record<CognitiveRuntimeId, CognitiveRuntimeHealth>>(
+    () => createInitialRuntimeHealthMap(),
+  );
+
+  // Inspetor de evidência (agi-evidence-inspector) acionado por citações JCS clicáveis
+  const [activeEvidence, setActiveEvidence] = useState<CognitiveCitationEvidencePayload | null>(null);
+  const [evidenceCopyFeedback, setEvidenceCopyFeedback] = useState<{ kind: 'ok' | 'err'; message: string } | null>(null);
+
+  // Aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)
+  const [causalDrawerTab, setCausalDrawerTab] = useState<'wormgraph' | 'timeline'>('wormgraph');
+  const [wormPolarityFilter, setWormPolarityFilter] = useState<'ALL' | CognitiveWormGraphPolarity>('NEG');
+
   useEffect(() => () => {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
   }, []);
+
+  const dispatchAllowed = canDispatchCognitivePrompt(selectedRuntime, runtimeHealth);
+
+  const allWormEdges = useMemo(
+    () => messages.flatMap(message => message.wormgraphEdges ?? []),
+    [messages],
+  );
+  const filteredWormEdges = useMemo(
+    () => filterWormGraphEdges(allWormEdges, wormPolarityFilter),
+    [allWormEdges, wormPolarityFilter],
+  );
+  const allCitations = useMemo(
+    () => messages.flatMap(message => message.citations ?? []),
+    [messages],
+  );
+
+  async function checkRuntimeHealth(runtime: CognitiveRuntimeId) {
+    setRuntimeHealth(prev => ({
+      ...prev,
+      [runtime]: {
+        ...prev[runtime],
+        status: 'checking',
+        detailPtBr: `Verificando saúde em ${COGNITIVE_RUNTIMES[runtime].healthUrl}…`,
+      },
+    }));
+    try {
+      const response = await fetch(`/api/assistant?health=1&runtime=${encodeURIComponent(runtime)}`, {
+        method: 'GET',
+        cache: 'no-store',
+      });
+      const payload = (await response.json().catch(() => null)) as
+        | { healthy?: boolean; detailPtBr?: string; checkedAtUtc?: string; endpointUrl?: string }
+        | null;
+      const healthy = response.ok && payload?.healthy === true;
+      setRuntimeHealth(prev => ({
+        ...prev,
+        [runtime]: {
+          status: healthy ? 'healthy' : 'unhealthy',
+          checkedAtUtc: payload?.checkedAtUtc ?? new Date().toISOString(),
+          endpointUrl: payload?.endpointUrl ?? COGNITIVE_RUNTIMES[runtime].healthUrl,
+          detailPtBr:
+            payload?.detailPtBr ??
+            (healthy
+              ? `Runtime local ativo em ${COGNITIVE_RUNTIMES[runtime].baseUrl}.`
+              : `Runtime indisponível em ${COGNITIVE_RUNTIMES[runtime].baseUrl} (fail-closed).`),
+        },
+      }));
+    } catch {
+      setRuntimeHealth(prev => ({
+        ...prev,
+        [runtime]: {
+          status: 'unhealthy',
+          checkedAtUtc: new Date().toISOString(),
+          endpointUrl: COGNITIVE_RUNTIMES[runtime].healthUrl,
+          detailPtBr: `Falha ao verificar ${COGNITIVE_RUNTIMES[runtime].baseUrl} (fail-closed).`,
+        },
+      }));
+    }
+  }
+
+  function handleSelectRuntime(runtime: CognitiveRuntimeId) {
+    setSelectedRuntime(runtime);
+    setError('');
+    void checkRuntimeHealth(runtime);
+  }
+
   function cancelRequest() {
     const controller = abortControllerRef.current;
     if (!controller) return;
     controller.abort();
     abortControllerRef.current = null;
   }
+
+  function openEvidenceInspector(citation: CognitiveCitationEvent, requestId?: string) {
+    setEvidenceCopyFeedback(null);
+    setActiveEvidence(buildCitationEvidencePayload(citation, requestId));
+  }
+
   async function send(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const question = prompt.trim();
     if (busy || !question) return;
+    if (!selectedRuntime || !canDispatchCognitivePrompt(selectedRuntime, runtimeHealth)) {
+      setError('Selecione explicitamente um runtime local saudável (BitLLM 127.0.0.1:7778 ou Ollama local) antes de enviar.');
+      return;
+    }
+
     const turnId = `turn-${++turnCounter.current}`;
-    const selectedRuntime = runtime;
+    const assistantMsgId = `${turnId}-assistant`;
+    const activeRuntime = selectedRuntime;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
-    setBusy(true); setError(''); setCancelNotice(''); setPrompt('');
+
+    setBusy(true);
+    setError('');
+    setCancelNotice('');
+    setPrompt('');
     setMessages(old => [...old, { id: turnId, role: 'user', text: question }]);
-    try {
-      const result = await api<AssistantStructuredResponseV1>('assistant', { prompt: question, runtime: selectedRuntime }, 'POST', {}, { signal: controller.signal });
+
+    let turnState = createInitialTurnState(activeRuntime);
+    let assistantInserted = false;
+
+    const syncAssistantMessage = (finalized: boolean) => {
+      const result: AssistantResponse = {
+        answer: turnState.output,
+        status: turnState.dpgReject ? 'REJECTED_UNGROUNDED' : 'UNTRUSTED_PROPOSAL',
+        tauStatus: turnState.dpgReject ? 'NÃO ENCONTRADO' : 'HIPÓTESE',
+        metacognitionStatus: 'unavailable',
+        degraded: Boolean(turnState.dpgReject) || turnState.citations.length === 0,
+      };
       const { tauStatus, degraded } = resolveAssistantTau(result);
-      const dpgRejectedUngrounded = isDpgS1RejectedUngrounded(result);
-      const resolvedRuntime: AssistantRuntime =
-        result.runtime === 'bitllm' || result.runtime === 'ollama' ? result.runtime : selectedRuntime;
-      const reasoning = typeof result.reasoning === 'string' && result.reasoning.trim() ? result.reasoning.trim() : undefined;
-      const citations = normalizeAssistantCitations(result.citations);
-      const dpgReason = typeof result.dpgReason === 'string' && result.dpgReason.trim() ? result.dpgReason.trim() : undefined;
-      const resolvedText = result.answer?.trim()
-        ? result.answer
-        : dpgRejectedUngrounded
-          ? 'Resposta bloqueada pelo portão DPG · S1 por ausência de lastro verificável.'
-          : '';
-      setMessages(old => [...old, {
-        id: `${turnId}-assistant`,
+      const nextMessage: AssistantMessage = {
+        id: assistantMsgId,
         role: 'assistant',
-        text: resolvedText,
-        runtime: resolvedRuntime,
-        endpoint: result.endpoint ?? ASSISTANT_RUNTIMES[resolvedRuntime].endpoint,
-        reasoning,
-        citations,
-        dpgRejectedUngrounded,
-        dpgReason,
-        status: dpgRejectedUngrounded ? 'REJECTED_UNGROUNDED' : (result.status ?? 'UNTRUSTED_PROPOSAL'),
-        requestId: result.requestId,
-        tauStatus,
+        runtime: activeRuntime,
+        text: turnState.output,
+        reasoning: turnState.reasoning,
+        toolCalls: turnState.toolCalls,
+        citations: turnState.citations,
+        dpgReject: turnState.dpgReject,
+        wormgraphEdges: turnState.wormgraphEdges,
+        status: result.status ?? 'UNTRUSTED_PROPOSAL',
+        requestId: result.requestId ?? turnId,
+        tauStatus: finalized ? tauStatus : 'HIPÓTESE',
         metacognitionStatus: result.metacognitionStatus ?? 'unavailable',
         degraded,
-      }]);
+      };
+      setMessages(old => {
+        if (!assistantInserted) {
+          assistantInserted = true;
+          return [...old, nextMessage];
+        }
+        return old.map(item => (item.id === assistantMsgId ? nextMessage : item));
+      });
+    };
+
+    try {
+      const response = await fetch('/api/assistant', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          prompt: question,
+          runtime: activeRuntime,
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const failurePayload = (await response.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          failurePayload?.error || `Falha no fluxo SSE do Composer Cognitivo (HTTP ${response.status}).`,
+        );
+      }
+
+      if (!response.body) {
+        throw new Error('Resposta sem ReadableStream SSE disponível (fail-closed).');
+      }
+
+      await consumeCognitiveSseStream(
+        response.body,
+        streamEvent => {
+          turnState = reduceCognitiveStreamState(turnState, streamEvent);
+          syncAssistantMessage(false);
+        },
+        controller.signal,
+      );
+
+      syncAssistantMessage(true);
     } catch (error) {
       setMessages(old => rollbackFailedUserTurn(old, turnId));
+      setMessages(old => old.filter(m => m.id !== assistantMsgId));
       setPrompt(question);
       if (isAbortError(error)) {
         setError('');
         setCancelNotice('Geração cancelada. Sua pergunta foi preservada para edição.');
         requestAnimationFrame(() => promptInput.current?.focus());
       } else {
-        setError(formatUiError(error, 'Não foi possível obter resposta do assistente. Tente novamente.'));
+        setError(formatUiError(error, 'Não foi possível obter resposta do Composer Cognitivo. Tente novamente.'));
       }
     } finally {
       if (abortControllerRef.current === controller) {
@@ -148,7 +314,9 @@ export default function Assistant() {
       setBusy(false);
     }
   }
+
   function handlePromptKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (!dispatchAllowed) return;
     if (
       !shouldSubmitAssistantShortcut(
         {
@@ -166,40 +334,577 @@ export default function Assistant() {
     event.preventDefault();
     event.currentTarget.form?.requestSubmit();
   }
-  return <><PageTitle eyebrow={activeRuntime.eyebrow} title="Um apoio para pensar melhor"><span className="tag"><Cpu size={15} />{activeRuntime.label}</span><div role="group" aria-label="Selecionar runtime de inferência" data-testid="assistant-runtime-selector" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>{RUNTIME_OPTIONS.map(optionId => {
-    const option = ASSISTANT_RUNTIMES[optionId];
-    const isSelected = runtime === optionId;
-    return <button key={optionId} type="button" className={isSelected ? 'button selected' : 'arkhe-control-btn'} aria-pressed={isSelected} disabled={busy} data-testid={`assistant-runtime-${optionId}`} onClick={() => setRuntime(optionId)}>{option.label}</button>;
-  })}</div>{messages.length ? <button ref={clearButtonRef} type="button" className="button secondary" aria-haspopup="dialog" disabled={busy} onClick={() => setConfirmClearOpen(true)}><Trash2 size={15} />Limpar conversa</button> : null}</PageTitle>
-    <div className="assistant-layout"><section className="panel chat" aria-label="Conversa com o assistente">
-      {!messages.length ? <><div className="chat-intro"><Cpu size={32} /><h2>Por onde vamos começar?</h2><p>Uma ideia, um texto ou uma dúvida. Explore possibilidades com o modelo local ({activeRuntime.label}) e revise cada resposta antes de usá-la.</p></div><div className="prompt-suggestions">{suggestions.map(text => <button key={text} type="button" onClick={() => { setCancelNotice(''); setPrompt(text); promptInput.current?.focus(); }}>{text} <ArrowUpRight size={14} aria-hidden="true" /></button>)}</div></> : null}
-      <div aria-live="polite" aria-busy={busy}>{messages.map(message => {
-        const messageRuntime = message.runtime ? ASSISTANT_RUNTIMES[message.runtime] : ASSISTANT_RUNTIMES.ollama;
-        return <article key={message.id} className={'message ' + message.role}><strong>{message.role === 'user' ? 'Você' : messageRuntime.speakerLabel}{message.role === 'assistant' ? <> <TauBadge tau={message.tauStatus ?? 'HIPÓTESE'} degraded={message.degraded} data-testid="assistant-tau-badge" /></> : null}</strong>{message.role === 'assistant' && message.dpgRejectedUngrounded ? <div role="alert" data-testid="assistant-dpg-s1-banner"><Notice error><ShieldAlert size={15} aria-hidden="true" /><strong>DPG · S1 REJECTED_UNGROUNDED</strong> — Resposta bloqueada por ausência de lastro verificável (fail-closed).{message.dpgReason ? ` Motivo: ${message.dpgReason}` : ''}</Notice></div> : null}{message.role === 'assistant' && !message.dpgRejectedUngrounded && (message.status === 'UNTRUSTED_PROPOSAL' || message.metacognitionStatus === 'unavailable' || !message.status) ? <Notice>Saída não calibrada ({message.status || 'UNTRUSTED_PROPOSAL'}) · metacognição {message.metacognitionStatus === 'unavailable' ? 'indisponível' : message.metacognitionStatus} · revise antes de usar.</Notice> : null}{message.role === 'assistant' && message.reasoning ? <details data-testid="assistant-reasoning" style={{ marginTop: 10, padding: '8px 12px', borderRadius: 8, border: '1px solid var(--arkhe-input-border)', background: 'var(--surface)' }}><summary style={{ cursor: 'pointer', fontWeight: 600 }}>Raciocínio do modelo (reasoning)</summary><p style={{ whiteSpace: 'pre-wrap', marginTop: 8 }}>{message.reasoning}</p></details> : null}<p>{message.text}</p>{message.role === 'assistant' && message.citations && message.citations.length > 0 ? <div role="group" data-testid="assistant-jcs-citations" aria-label="Citações JCS" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 10 }}>{message.citations.map(citation => <span key={citation.id} className="tag" data-testid="assistant-jcs-citation"><span>JCS · {citation.label ?? citation.id}</span>{citation.jcsDigest ? <Digest value={citation.jcsDigest} compact /> : null}</span>)}</div> : null}{message.role === 'assistant' ? <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 12 }}><small>Estado: {message.status ?? 'UNTRUSTED_PROPOSAL'} · runtime {messageRuntime.label}{message.requestId ? ` · protocolo ${message.requestId}` : ''}</small><CopyButton value={message.text} label="Copiar resposta" copiedLabel="Resposta copiada" ariaLabel="Copiar resposta do assistente" copiedAnnouncement="Resposta do assistente copiada para a área de transferência." failedAnnouncement="Não foi possível copiar a resposta do assistente." /></div> : null}</article>;
-      })}{busy ? <div className="thinking" role="status"><span className="spinner" aria-hidden="true" />O modelo ({activeRuntime.label}) está elaborando a resposta…</div> : null}</div>
-      {cancelNotice ? <div role="status" aria-live="polite"><Notice>{cancelNotice}</Notice></div> : null}
-      {error ? <Notice error>{error} Sua pergunta foi preservada para uma nova tentativa.</Notice> : null}
-      <form onSubmit={send}><label className="sr-only" htmlFor="prompt">Sua pergunta</label><textarea ref={promptInput} id="prompt" name="prompt" rows={3} maxLength={8000} value={prompt} onChange={event => setPrompt(event.target.value)} onKeyDown={handlePromptKeyDown} aria-describedby="prompt-shortcut-hint" required disabled={busy} placeholder="Descreva sua ideia ou escreva uma pergunta…" /><div className="composer-actions"><div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}><small>Cada pergunta é independente · resposta JSON estruturada ({activeRuntime.label}) · {prompt.length.toLocaleString('pt-BR')} / 8.000 caracteres</small><span id="prompt-shortcut-hint" style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>Enviar com <kbd style={{ fontFamily: 'inherit', fontSize: 11, fontWeight: 600, padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-control)', background: 'var(--surface)', color: 'var(--text-primary)' }}>Ctrl+Enter</kbd> / <kbd style={{ fontFamily: 'inherit', fontSize: 11, fontWeight: 600, padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-control)', background: 'var(--surface)', color: 'var(--text-primary)' }}>Cmd+Enter</kbd></span></div><div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>{busy ? <button type="button" className="button secondary" onClick={cancelRequest}><Square size={15} aria-hidden="true" />Cancelar resposta</button> : null}<button className="button" style={{ flexShrink: 0 }} disabled={busy || !prompt.trim()}><Send size={16} />{busy ? 'Elaborando…' : 'Enviar pergunta'}</button></div></div></form>
-    </section><aside><section className="panel"><Cpu size={28} className="text-primary" /><h2>Seu modelo. Seu ambiente.</h2><p>As perguntas são processadas em resposta JSON estruturada pelo runtime selecionado ({activeRuntime.label}). O histórico fica apenas nesta página e não é enviado como contexto nas próximas perguntas.</p><Notice>As respostas são propostas. O assistente não assina, aprova, publica nem executa ferramentas. Saídas sem lastro sob o portão DPG · S1 são marcadas como REJECTED_UNGROUNDED.</Notice><p>O primeiro carregamento pode demorar. Se o modelo não estiver disponível, sua pergunta será preservada para tentar novamente.</p></section><section className="trust-note" style={{ marginTop: 20 }}><MessageSquareText size={23} /><h3>Peça algo concreto.</h3><p>Informe o objetivo, o público e o formato esperado. Depois, confira os fatos, as citações JCS e adapte o texto ao seu contexto.</p></section></aside></div>
-    <ConfirmDialog
-      id="assistente-clear-confirm-dialog"
-      open={confirmClearOpen}
-      onOpenChange={setConfirmClearOpen}
-      eyebrow="CONFIRMAÇÃO DE LIMPEZA"
-      title="Limpar conversa atual"
-      description="O histórico local exibido nesta página será removido."
-      details={[{ label: 'Mensagens na página', value: String(messages.length) }]}
-      warning="Esta ação remove todo o histórico local desta página e não pode ser desfeita."
-      confirmLabel="Confirmar limpeza"
-      tone="danger"
-      returnFocusTo={clearButtonRef}
-      fallbackFocusRef={promptInput}
-      onConfirm={() => {
-        setMessages([]);
-        setError('');
-        setCancelNotice('');
-        setConfirmClearOpen(false);
-      }}
-    />
-  </>;
+
+  return (
+    <>
+      <PageTitle eyebrow="COMPOSER COGNITIVO · STREAMING TIPADO" title="Composer Cognitivo Local">
+        <span className="tag" data-testid="composer-runtime-tag">
+          <Cpu size={15} aria-hidden="true" />
+          {selectedRuntime ? COGNITIVE_RUNTIMES[selectedRuntime].shortLabel : 'Runtime não selecionado (fail-closed)'}
+        </span>
+        {messages.length ? <button ref={clearButtonRef} type="button" className="button secondary" aria-haspopup="dialog" disabled={busy} onClick={() => setConfirmClearOpen(true)}><Trash2 size={15} aria-hidden="true" />Limpar conversa</button> : null}
+      </PageTitle>
+
+      <div className="assistant-layout">
+        <section className="panel chat" aria-label="Composer Cognitivo com streaming tipado">
+          {/* Seletor explícito de runtime local (fail-closed por padrão) */}
+          <fieldset
+            data-testid="cognitive-runtime-selector"
+            style={{
+              border: '1px solid var(--arkhe-border-strong, #64748b)',
+              borderRadius: 8,
+              padding: '12px 14px',
+              marginBottom: 16,
+              background: 'var(--surface)',
+            }}
+          >
+            <legend style={{ fontSize: 12, fontWeight: 700, padding: '0 6px' }}>
+              Runtime local obrigatório (fail-closed · somente loopback)
+            </legend>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+              {COGNITIVE_RUNTIME_IDS.map(runtimeId => {
+                const descriptor = COGNITIVE_RUNTIMES[runtimeId];
+                const health = runtimeHealth[runtimeId];
+                const isSelected = selectedRuntime === runtimeId;
+                return (
+                  <div
+                    key={runtimeId}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '6px 10px',
+                      borderRadius: 6,
+                      border: isSelected
+                        ? '2px solid var(--accent, #3755c3)'
+                        : '1px solid var(--arkhe-border-strong, #64748b)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className={isSelected ? 'button' : 'button secondary'}
+                      aria-pressed={isSelected}
+                      data-testid={`runtime-option-${runtimeId}`}
+                      disabled={busy}
+                      onClick={() => handleSelectRuntime(runtimeId)}
+                    >
+                      <Cpu size={14} aria-hidden="true" />
+                      {descriptor.label}
+                    </button>
+                    <span
+                      data-testid={`runtime-health-${runtimeId}`}
+                      style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {health.status === 'healthy'
+                        ? 'Saudável'
+                        : health.status === 'checking'
+                          ? 'Verificando…'
+                          : health.status === 'unhealthy'
+                            ? 'Indisponível'
+                            : 'Não verificado'}
+                    </span>
+                  </div>
+                );
+              })}
+              {selectedRuntime ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  data-testid="runtime-recheck-health-btn"
+                  disabled={busy}
+                  onClick={() => void checkRuntimeHealth(selectedRuntime)}
+                >
+                  <Activity size={14} aria-hidden="true" />
+                  Verificar saúde
+                </button>
+              ) : null}
+            </div>
+            <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--text-secondary)' }} role="status" aria-live="polite">
+              {selectedRuntime
+                ? runtimeHealth[selectedRuntime].detailPtBr
+                : 'Nenhum runtime selecionado. Escolha BitLLM (127.0.0.1:7778) ou Ollama local e aguarde o health check para habilitar o envio.'}
+            </p>
+          </fieldset>
+
+          {!messages.length ? (
+            <>
+              <div className="chat-intro">
+                <Cpu size={32} aria-hidden="true" />
+                <h2>Streaming tipado com verificação epistêmica</h2>
+                <p>
+                  Raciocínio colapsável separado, citações verificáveis RFC 8785 JCS, bloqueio DPG S1 e trilha WormGraph (NEG).
+                </p>
+              </div>
+              <div className="prompt-suggestions">
+                {suggestions.map(text => (
+                  <button
+                    key={text}
+                    type="button"
+                    onClick={() => {
+                      setCancelNotice('');
+                      setPrompt(text);
+                      promptInput.current?.focus();
+                    }}
+                  >
+                    {text} <ArrowUpRight size={14} aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : null}
+
+          <div aria-live="polite" aria-busy={busy}>
+            {messages.map(message => (
+              <article key={message.id} className={'message ' + message.role}>
+                <strong>
+                  {message.role === 'user'
+                    ? 'Você'
+                    : `${message.runtime ? COGNITIVE_RUNTIMES[message.runtime].shortLabel : 'Composer'} · proposta para revisão`}
+                  {message.role === 'assistant' ? (
+                    <>
+                      {' '}
+                      <TauBadge
+                        tau={message.tauStatus ?? 'HIPÓTESE'}
+                        degraded={message.degraded}
+                        data-testid="assistant-tau-badge"
+                      />
+                    </>
+                  ) : null}
+                </strong>
+
+                {/* Banner vermelho fail-closed em DPG · S1 REJECTED_UNGROUNDED */}
+                {message.role === 'assistant' && message.dpgReject ? (
+                  <div
+                    role="alert"
+                    data-testid="dpg-s1-reject-banner"
+                    style={{
+                      marginTop: 10,
+                      marginBottom: 10,
+                      padding: '10px 12px',
+                      borderRadius: 6,
+                      border: '1px solid #760009',
+                      background: '#fff5f5',
+                      color: '#760009',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                      <AlertOctagon size={16} aria-hidden="true" />
+                      <span>DPG · S1 {message.dpgReject.code}</span>
+                    </div>
+                    <p style={{ margin: '6px 0 0', color: '#760009' }}>{message.dpgReject.reason_pt_br}</p>
+                  </div>
+                ) : null}
+
+                {message.role === 'assistant' &&
+                (message.status === 'UNTRUSTED_PROPOSAL' ||
+                  message.metacognitionStatus === 'unavailable' ||
+                  !message.status) ? (
+                  <Notice>
+                    Saída não calibrada ({message.status || 'UNTRUSTED_PROPOSAL'}) · metacognição{' '}
+                    {message.metacognitionStatus === 'unavailable'
+                      ? 'indisponível'
+                      : message.metacognitionStatus}{' '}
+                    · revise antes de usar.
+                  </Notice>
+                ) : null}
+
+                {/* Raciocínio separado em <details> colapsável */}
+                {message.role === 'assistant' && message.reasoning ? (
+                  <details
+                    data-testid="composer-reasoning-details"
+                    style={{
+                      marginTop: 10,
+                      marginBottom: 10,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--arkhe-border-strong, #64748b)',
+                      background: 'var(--surface)',
+                    }}
+                  >
+                    <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                      Raciocínio estruturado (trilha colapsável separada)
+                    </summary>
+                    <p style={{ margin: '8px 0 0', fontSize: 13, whiteSpace: 'pre-wrap' }}>
+                      {message.reasoning}
+                    </p>
+                  </details>
+                ) : null}
+
+                {/* Chamadas de ferramenta (tool_call) */}
+                {message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0 ? (
+                  <ul
+                    data-testid="composer-tool-calls"
+                    style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 6 }}
+                  >
+                    {message.toolCalls.map(tc => (
+                      <li
+                        key={tc.call_id}
+                        style={{
+                          fontSize: 12,
+                          padding: '3px 8px',
+                          borderRadius: 4,
+                          border: '1px solid var(--arkhe-border-strong, #64748b)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <Wrench size={12} aria-hidden="true" />
+                        <span>
+                          {tc.tool_name} · {tc.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                {message.text ? <p>{message.text}</p> : null}
+
+                {/* Selo inline de citações verificáveis (clicáveis para abrir agi-evidence-inspector) */}
+                {message.role === 'assistant' && message.citations && message.citations.length > 0 ? (
+                  <div
+                    data-testid="composer-citations-list"
+                    style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}
+                  >
+                    {message.citations.map(citation => (
+                      <button
+                        key={`${citation.jcs_sha256}-${citation.source_uri}`}
+                        ref={evidenceTriggerRef}
+                        type="button"
+                        className="button secondary"
+                        data-testid="composer-citation-badge"
+                        onClick={() => openEvidenceInspector(citation, message.requestId)}
+                        style={{ fontSize: 12, padding: '4px 10px' }}
+                      >
+                        <Link2 size={13} aria-hidden="true" />
+                        <span>
+                          {citation.label || citation.source_uri} · {citation.signature_status} ·{' '}
+                          <code>{formatCompactDigest(citation.jcs_sha256)}</code>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
+                {message.role === 'assistant' ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      marginTop: 12,
+                    }}
+                  >
+                    <small>
+                      Estado: {message.status ?? 'UNTRUSTED_PROPOSAL'}
+                      {message.requestId ? ` · protocolo ${message.requestId}` : ''}
+                    </small>
+                    <CopyButton
+                      value={message.text}
+                      label="Copiar resposta"
+                      copiedLabel="Resposta copiada"
+                      ariaLabel="Copiar resposta do assistente"
+                      copiedAnnouncement="Resposta do assistente copiada para a área de transferência."
+                      failedAnnouncement="Não foi possível copiar a resposta do assistente."
+                    />
+                  </div>
+                ) : null}
+              </article>
+            ))}
+            {busy ? (
+              <div className="thinking" role="status">
+                <span className="spinner" aria-hidden="true" />
+                Recebendo eventos tipados SSE…
+              </div>
+            ) : null}
+          </div>
+
+          {cancelNotice ? <div role="status" aria-live="polite"><Notice>{cancelNotice}</Notice></div> : null}
+          {error ? <Notice error>{error} Sua pergunta foi preservada para uma nova tentativa.</Notice> : null}
+
+          <form onSubmit={send}>
+            <label className="sr-only" htmlFor="prompt">
+              Sua pergunta
+            </label>
+            <textarea
+              ref={promptInput}
+              id="prompt"
+              name="prompt"
+              rows={3}
+              maxLength={8000}
+              value={prompt}
+              onChange={event => setPrompt(event.target.value)}
+              onKeyDown={handlePromptKeyDown}
+              aria-describedby="prompt-shortcut-hint"
+              required
+              disabled={busy}
+              placeholder="Descreva sua ideia ou escreva uma pergunta…"
+            />
+            <div className="composer-actions">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <small>
+                  Cada pergunta é independente · {prompt.length.toLocaleString('pt-BR')} / 8.000 caracteres
+                </small>
+                <span
+                  id="prompt-shortcut-hint"
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    display: 'inline-flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                >
+                  Enviar com{' '}
+                  <kbd
+                    style={{
+                      fontFamily: 'inherit',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      border: '1px solid var(--border-control)',
+                      background: 'var(--surface)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    Ctrl+Enter
+                  </kbd>{' '}
+                  /{' '}
+                  <kbd
+                    style={{
+                      fontFamily: 'inherit',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      border: '1px solid var(--border-control)',
+                      background: 'var(--surface)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    Cmd+Enter
+                  </kbd>
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                {busy ? <button type="button" className="button secondary" onClick={cancelRequest}><Square size={15} aria-hidden="true" />Cancelar resposta</button> : null}
+                <button
+                  className="button"
+                  style={{ flexShrink: 0 }}
+                  data-testid="composer-submit-btn"
+                  disabled={busy || !dispatchAllowed || !prompt.trim()}
+                >
+                  <Send size={16} aria-hidden="true" />
+                  {busy ? 'Transmitindo…' : 'Enviar pergunta'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <aside>
+          {/* Aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785) */}
+          <section className="panel" data-testid="wormgraph-causal-panel" aria-label="WormGraph (NEG) e Timeline Causal JCS (RFC 8785)">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <GitBranch size={20} aria-hidden="true" />
+              <h2 style={{ margin: 0, fontSize: 16 }}>WormGraph (NEG) + Timeline Causal JCS (RFC 8785)</h2>
+            </div>
+
+            <div role="tablist" aria-label="Abas de auditoria causal" style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+              <button
+                type="button"
+                role="tab"
+                id="tab-wormgraph-neg"
+                aria-selected={causalDrawerTab === 'wormgraph'}
+                aria-controls="panel-wormgraph-neg"
+                className={causalDrawerTab === 'wormgraph' ? 'button' : 'button secondary'}
+                onClick={() => setCausalDrawerTab('wormgraph')}
+              >
+                WormGraph ({allWormEdges.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-timeline-jcs"
+                aria-selected={causalDrawerTab === 'timeline'}
+                aria-controls="panel-timeline-jcs"
+                className={causalDrawerTab === 'timeline' ? 'button' : 'button secondary'}
+                onClick={() => setCausalDrawerTab('timeline')}
+              >
+                Timeline JCS ({allCitations.length})
+              </button>
+            </div>
+
+            {causalDrawerTab === 'wormgraph' ? (
+              <div id="panel-wormgraph-neg" role="tabpanel" aria-labelledby="tab-wormgraph-neg">
+                <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                  {(['NEG', 'POS', 'ALL'] as const).map(pol => (
+                    <button
+                      key={pol}
+                      type="button"
+                      className={wormPolarityFilter === pol ? 'button' : 'button secondary'}
+                      aria-pressed={wormPolarityFilter === pol}
+                      data-testid={`wormgraph-filter-${pol}`}
+                      onClick={() => setWormPolarityFilter(pol)}
+                      style={{ fontSize: 12, padding: '4px 8px' }}
+                    >
+                      {pol === 'ALL' ? 'Todos' : pol}
+                    </button>
+                  ))}
+                </div>
+                {filteredWormEdges.length === 0 ? (
+                  <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                    Nenhuma aresta WormGraph ({wormPolarityFilter}) registrada nesta sessão.
+                  </p>
+                ) : (
+                  <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: 8 }}>
+                    {filteredWormEdges.map(edge => (
+                      <li
+                        key={`${edge.node_id}-${edge.parent_jcs_sha256}`}
+                        data-testid={`wormgraph-edge-${edge.polarity}`}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 6,
+                          border: edge.polarity === 'NEG' ? '1px solid #760009' : '1px solid var(--arkhe-border-strong, #64748b)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                          <span>{edge.node_id}</span>
+                          <span>{edge.polarity}</span>
+                        </div>
+                        <div style={{ fontFamily: 'monospace', marginTop: 4 }}>
+                          pai: {formatCompactDigest(edge.parent_jcs_sha256)}
+                        </div>
+                        {edge.label_pt_br ? <p style={{ margin: '4px 0 0' }}>{edge.label_pt_br}</p> : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ) : (
+              <div id="panel-timeline-jcs" role="tabpanel" aria-labelledby="tab-timeline-jcs">
+                {allCitations.length === 0 ? (
+                  <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                    Nenhuma evidência RFC 8785 JCS registrada nesta sessão.
+                  </p>
+                ) : (
+                  <ol style={{ paddingLeft: 18, margin: 0, display: 'grid', gap: 8 }}>
+                    {allCitations.map(citation => (
+                      <li key={`${citation.jcs_sha256}-${citation.source_uri}`} style={{ fontSize: 12 }}>
+                        <div>
+                          <strong>{citation.source_uri}</strong> · {citation.signature_status}
+                        </div>
+                        <div style={{ fontFamily: 'monospace' }}>{formatCompactDigest(citation.jcs_sha256)}</div>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="trust-note" style={{ marginTop: 20 }}>
+            <ShieldAlert size={23} aria-hidden="true" />
+            <h3>Loopback local e fail-closed</h3>
+            <p>
+              Somente runtimes locais (127.0.0.1:7778 BitLLM ou Ollama local) com health check ativo podem transmitir eventos tipados.
+            </p>
+          </section>
+        </aside>
+      </div>
+
+      {/* Modal agi-evidence-inspector para citações JCS clicáveis */}
+      <SlideOverDialog
+        id="agi-evidence-inspector"
+        open={activeEvidence !== null}
+        onOpenChange={open => {
+          if (!open) setActiveEvidence(null);
+        }}
+        eyebrow="RFC 8785 JCS · CITAÇÃO VERIFICÁVEL"
+        title="Inspetor de Evidência AGI"
+        description="Inspeção determinística da citação JCS emitida no fluxo CognitiveStreamEventV1."
+        returnFocusTo={evidenceTriggerRef}
+      >
+        {activeEvidence ? (
+          <div style={{ display: 'grid', gap: 12 }}>
+            <dl>
+              <div>
+                <dt>Origem (source_uri)</dt>
+                <dd style={{ fontFamily: 'monospace' }}>{activeEvidence.source_uri}</dd>
+              </div>
+              <div>
+                <dt>Digest SHA-256 (JCS)</dt>
+                <dd style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{activeEvidence.jcs_sha256}</dd>
+              </div>
+              <div>
+                <dt>Status de assinatura</dt>
+                <dd>{activeEvidence.signature_status}</dd>
+              </div>
+              <div>
+                <dt>Runtime</dt>
+                <dd>{activeEvidence.runtime}</dd>
+              </div>
+            </dl>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <CopyButton
+                value={activeEvidence.canonical_json}
+                label="Copiar recibo JCS"
+                copiedLabel="Recibo JCS copiado"
+                ariaLabel="Copiar recibo JCS da citação"
+                copiedAnnouncement="Recibo JCS copiado para a área de transferência."
+                failedAnnouncement="Não foi possível copiar o recibo JCS."
+                onCopySuccess={() =>
+                  setEvidenceCopyFeedback({ kind: 'ok', message: 'Recibo JCS copiado para a área de transferência.' })
+                }
+                onCopyError={() =>
+                  setEvidenceCopyFeedback({ kind: 'err', message: 'Não foi possível copiar o recibo JCS.' })
+                }
+              />
+            </div>
+            {evidenceCopyFeedback ? (
+              <Notice error={evidenceCopyFeedback.kind === 'err'}>{evidenceCopyFeedback.message}</Notice>
+            ) : null}
+            <pre
+              style={{
+                padding: 10,
+                borderRadius: 6,
+                background: 'var(--surface)',
+                border: '1px solid var(--arkhe-border-strong, #64748b)',
+                fontSize: 12,
+                overflowX: 'auto',
+              }}
+            >
+              {activeEvidence.canonical_json}
+            </pre>
+          </div>
+        ) : null}
+      </SlideOverDialog>
+
+      <ConfirmDialog
+        id="assistente-clear-confirm-dialog"
+        open={confirmClearOpen}
+        onOpenChange={setConfirmClearOpen}
+        eyebrow="CONFIRMAÇÃO DE LIMPEZA"
+        title="Limpar conversa atual"
+        description="O histórico local exibido nesta página será removido."
+        details={[{ label: 'Mensagens na página', value: String(messages.length) }]}
+        warning="Esta ação remove todo o histórico local desta página e não pode ser desfeita."
+        confirmLabel="Confirmar limpeza"
+        tone="danger"
+        returnFocusTo={clearButtonRef}
+        fallbackFocusRef={promptInput}
+        onConfirm={() => {
+          setMessages([]);
+          setError('');
+          setCancelNotice('');
+          setConfirmClearOpen(false);
+        }}
+      />
+    </>
+  );
 }

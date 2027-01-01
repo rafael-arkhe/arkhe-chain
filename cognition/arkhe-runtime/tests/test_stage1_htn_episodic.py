@@ -1932,6 +1932,29 @@ def test_triage_context_metadata_rejects_trailing_newline_in_trusted_fields() ->
         )
         assert triage.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
 
+    # Todos os 6 campos estruturados confiáveis com trailing newline simultaneamente.
+    newline_all_meta = {
+        "source": "onchain_receipt_anchored",
+        "trust_level": "L1_ANCHORED",
+        "action": "MAINTAIN_STEADY_STATE\n",
+        "goal": "VIABILITY\n",
+        "anchor_state": "NOMINAL_ACTIVE\n",
+        "outcome": "APPROVED\n",
+        "gate_rejection_reason": "SAFETY_MARGIN_OK\n",
+        "resource_ids": ["res:telemetry/node-1\n"],
+    }
+    all_result = triage_context_metadata(receipt_hash, newline_all_meta, freshness=1)
+    assert all_result.allowed is False
+    assert all_result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+    assert set(all_result.blocked_fields) == {
+        "action",
+        "goal",
+        "anchor_state",
+        "outcome",
+        "gate_rejection_reason",
+        "resource_ids",
+    }
+
 
 if __name__ == "__main__":
     unittest.main()

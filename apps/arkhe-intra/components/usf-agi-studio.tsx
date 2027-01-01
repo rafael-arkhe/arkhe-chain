@@ -105,6 +105,8 @@ export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
   readonly isOnline?: boolean;
+  readonly requestedView?: UsfAgiViewId | null;
+  readonly requestedModal?: UsfAgiModalId | null;
   readonly activeFoundryView?: UsfViewId;
   readonly onSelectFoundryView?: (viewId: UsfViewId) => void;
 }
@@ -171,11 +173,25 @@ export function UsfAgiStudio({
   agiTelemetry,
   repositorySnapshot,
   isOnline = true,
+  requestedView = null,
+  requestedModal = null,
   activeFoundryView,
   onSelectFoundryView,
 }: UsfAgiStudioProps) {
-  const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
-  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
+  const [activeView, setActiveView] = useState<UsfAgiViewId>(requestedView ?? 'cognition');
+  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(requestedModal);
+
+  useEffect(() => {
+    if (requestedView) {
+      setActiveView(requestedView);
+    }
+  }, [requestedView]);
+
+  useEffect(() => {
+    if (requestedModal) {
+      setActiveModal(requestedModal);
+    }
+  }, [requestedModal]);
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
   const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);
