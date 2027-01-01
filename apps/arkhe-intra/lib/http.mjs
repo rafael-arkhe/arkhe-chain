@@ -25,7 +25,7 @@ import { queryAudit, exportAudit } from './audit.mjs';
 import { existsSync } from 'node:fs';
 import { appendEvent, events, readiness } from './store.mjs';
 import { askBitLlm, askOllama } from './ollama.mjs';
-import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
+import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot, submitUsfExecution } from './development.mjs';
 import { parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
@@ -218,6 +218,31 @@ function buildUsfErrorPayload(status, code, message, extra = {}) {
     ...extra,
     ...USF_NORMATIVE_FIELDS,
   };
+}
+
+function recordUsfSubmissionRejected({ request, status, reason, user = null }) {
+  const auditEvent = {
+    event: 'usf_submission_rejected',
+    route: 'usf',
+    method: 'POST',
+    status,
+    code: 'TARGET_AUTH_REJECTED',
+    tau: 'INVALID',
+    dispatched: false,
+    reason,
+    actorId: user?.id ?? null,
+    actorRole: user?.role ?? null,
+    clientIp: extractClientIp(request),
+    ...USF_NORMATIVE_FIELDS,
+    timestamp: new Date().toISOString(),
+  };
+  try {
+    appendEvent(user?.id || 'anonymous', 'usf_submission_rejected', 'usf:submission', auditEvent);
+  } catch {
+    // Em ambientes sem banco inicializado, mantém a trilha estruturada em stdout sem vazar segredos.
+  }
+  process.stdout.write(`${JSON.stringify({ level: 'warn', ...auditEvent })}\n`);
+  return auditEvent;
 }
 
 function recordUsfAccessDenied({ request, status, code, reason, user = null }) {
@@ -533,6 +558,45 @@ async function dispatch(request, segments = []) {
         status: 200,
         headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' },
       });
+    }
+    if (path === 'usf' && method === 'POST') {
+      const payload = await body(request);
+      try {
+        return json(submitUsfExecution(user, payload), 202);
+      } catch (err) {
+        const status = err?.status === 422 ? 422 : 403;
+        const reason =
+          typeof err?.reason === 'string' && err.reason.trim()
+            ? err.reason
+            : 'invalid_backend_tau_signature';
+        const message =
+          typeof err?.message === 'string' && err.message.trim()
+            ? err.message
+            : 'Assinatura criptográfica backend de τ rejeitada em modo fail-closed (TARGET_AUTH_REJECTED).';
+        recordUsfSubmissionRejected({
+          request,
+          status,
+          reason,
+          user,
+        });
+        return json(
+          buildUsfErrorPayload(status, 'TARGET_AUTH_REJECTED', message, {
+            schema_version: 'usf.execution-submission.v1',
+            tau: 'INVALID',
+            dispatched: false,
+            dispatchCountDelta: 0,
+            reason,
+          }),
+          status,
+        );
+      }
+    }
+    if (path === 'usf') {
+      return json(
+        buildUsfErrorPayload(405, 'USF_METHOD_NOT_ALLOWED', 'Método não permitido em /api/usf. Use POST.'),
+        405,
+        { Allow: 'POST' },
+      );
     }
     if (path === 'usf/snapshot' && method === 'GET') {
       try {
