@@ -224,11 +224,20 @@ impl SafeReclaimWatermark {
     /// barreira `safe_reclaim_seq = min(checkpoint_seq, replication_ack_seq)` (`DB-ASI-I03`,
     /// `DB-ASI-I15` / `TM-DB-13`).
     pub fn validate_wal_truncation(
-        _requested_seq: u64,
-        _checkpoint_seq: u64,
-        _replication_ack_seq: u64,
+        requested_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
     ) -> Result<u64, WatermarkError> {
-        unimplemented!("validate_wal_truncation ainda não implementado (Commit 1 interface)")
+        let safe_reclaim_seq = checkpoint_seq.min(replication_ack_seq);
+        if requested_seq > safe_reclaim_seq {
+            return Err(WatermarkError::UnsafeReclaimSeq {
+                requested_seq,
+                checkpoint_seq,
+                replication_ack_seq,
+                safe_reclaim_seq,
+            });
+        }
+        Ok(safe_reclaim_seq)
     }
 }
 

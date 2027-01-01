@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use arkhe_core::Digest32;
 use arkhe_kernel::AttestedAgiState;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -142,6 +142,7 @@ pub enum LedgerError {
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
 pub struct AttestationLedger {
     conn: Mutex<Connection>,
+    read_only: bool,
 }
 
 impl AttestationLedger {
@@ -160,8 +161,26 @@ impl AttestationLedger {
     /// Abre um snapshot estritamente somente-leitura de um banco SQLite existente em `path`
     /// (`OpenFlags::SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`), bloqueando qualquer
     /// operação de mutação em modo fail-closed (`DB-ASI-I04`, `DB-ASI-I09` / `TM-DB-09`).
-    pub fn open_read_only_snapshot(_path: &Path) -> Result<Self, LedgerError> {
-        unimplemented!("open_read_only_snapshot ainda não implementado (Commit 1 interface)")
+    pub fn open_read_only_snapshot(path: &Path) -> Result<Self, LedgerError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
+        if query_only != 1 {
+            return Err(LedgerError::ReadOnlySnapshotViolation(
+                "open_read_only_snapshot",
+            ));
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+            read_only: true,
+        })
+    }
+
+    fn ensure_writable(&self, operation: &'static str) -> Result<(), LedgerError> {
+        if self.read_only {
+            return Err(LedgerError::ReadOnlySnapshotViolation(operation));
+        }
+        Ok(())
     }
 
     fn init_connection(conn: Connection) -> Result<Self, LedgerError> {
@@ -191,6 +210,7 @@ impl AttestationLedger {
         Self::ensure_replay_journal_model_attestation_column(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_only: false,
         })
     }
 
@@ -227,6 +247,7 @@ impl AttestationLedger {
 
     /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o WAL antes do encerramento.
     pub fn wal_checkpoint_truncate(&self) -> Result<(), LedgerError> {
+        self.ensure_writable("wal_checkpoint_truncate")?;
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
@@ -247,6 +268,7 @@ impl AttestationLedger {
         scope: &str,
         genesis: PersistedFormalState,
     ) -> Result<bool, LedgerError> {
+        self.ensure_writable("seed_genesis_if_empty")?;
         let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", genesis.state.safety_e6)?;
         let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", genesis.state.utility_e6)?;
         let capability_e6 = Self::u64_to_sqlite_i64("capability_e6", genesis.state.capability_e6)?;
@@ -422,6 +444,7 @@ impl AttestationLedger {
         expires_at: i64,
         next_state: PersistedFormalState,
     ) -> Result<(), LedgerError> {
+        self.ensure_writable("commit_attestation_atomically")?;
         self.commit_attestation_with_model_digest_atomically(
             scope,
             operation_id,
@@ -449,6 +472,7 @@ impl AttestationLedger {
         next_state: PersistedFormalState,
         model_attestation_digest: Option<Digest32>,
     ) -> Result<(), LedgerError> {
+        self.ensure_writable("commit_attestation_with_model_digest_atomically")?;
         let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", next_state.state.safety_e6)?;
         let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", next_state.state.utility_e6)?;
         let capability_e6 =
