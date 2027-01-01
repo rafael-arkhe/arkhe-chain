@@ -349,6 +349,35 @@ fn map_warden_error(err: WardenError) -> JobProtocolError {
     }
 }
 
+/// Mapeia de forma exaustiva e fail-closed uma decisão `W1` (`GrantCheckDecision`) do
+/// `arkhe-warden` para o erro canônico do protocolo de jobs (sem wildcard `_`).
+fn map_check_grant_decision(
+    decision: GrantCheckDecision,
+    grant_id: &str,
+    principal: &str,
+) -> Result<(), JobProtocolError> {
+    match decision {
+        GrantCheckDecision::Allow { .. } => Ok(()),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::WardenHalted,
+            detail,
+            ..
+        } => Err(JobProtocolError::WardenHalted { reason: detail }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::GrantRevoked,
+            ..
+        } => Err(JobProtocolError::TokenRevoked {
+            token_id: grant_id.to_owned(),
+        }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        } => Err(JobProtocolError::ProviderQuarantined {
+            provider_did: principal.to_owned(),
+        }),
+    }
+}
+
 impl WardenGate for SqliteWardenJobGate {
     fn check_warden_allowance(
         &self,

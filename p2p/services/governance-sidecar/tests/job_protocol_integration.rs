@@ -1646,3 +1646,206 @@ fn adv_sa_04_control_valid_bitstring_allows_dispatch_and_missing_status_fails_cl
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **Teste negativo consumidor (`ADV-SA-06` / `P4-R3`):**
+/// Quando o `arkhe-warden` retorna `GrantDenyReason::PrincipalQuarantined`, tanto
+/// `SqliteWardenJobGate` quanto `WardenIpcJobGate` devem bloquear fail-closed a emissão de
+/// `call_token`, o `DISPATCH` e a verificação de revogação com
+/// `JobProtocolError::ProviderQuarantined`.
+#[tokio::test]
+async fn neg_warden_principal_quarantined_blocks_call_token_and_dispatch_fail_closed() {
+    use arkhe_core::WardenGate;
+    use arkhe_warden::{CogSubversionAttempt, CogSubversionKind};
+
+    // 1. SqliteWardenJobGate: requester_did quarentenado bloqueia issue_call_token fail-closed.
+    {
+        let (dir, _db_path, store, mut engine, _provider_key) =
+            build_sqlite_harness("neg-quarantined-requester", InitialWardenMode::Open);
+        let desc = sample_descriptor(
+            "job-quarantined-req-001",
+            "did:arkhe:provider-01",
+            "/ip4/10.20.0.10/tcp/4001",
+        );
+        engine.discover(desc.clone()).unwrap();
+        engine.negotiate(&desc.job_id).unwrap();
+        engine.check_address(&desc.job_id, BASE_NOW).unwrap();
+
+        let attempt = CogSubversionAttempt {
+            emitter_principal: desc.requester_did.clone(),
+            kind: CogSubversionKind::ResetSpoofing,
+            target_grant_id: None,
+            detail: "subversão COG detectada no solicitante (ADV-SA-06)".to_owned(),
+        };
+        store
+            .lock()
+            .unwrap()
+            .quarantine_cog_subversion_and_engage_freeze_gate(
+                &attempt,
+                "governance-sidecar:test",
+                BASE_NOW as i64,
+            )
+            .unwrap();
+
+        let err = engine
+            .issue_call_token(&desc.job_id, "nonce-quarantined-req", BASE_NOW + 1)
+            .expect_err("requester quarentenado no Warden deve bloquear issue_call_token");
+        assert!(
+            matches!(
+                err,
+                JobProtocolError::ProviderQuarantined { ref provider_did }
+                    if provider_did == &desc.requester_did
+            ),
+            "esperado ProviderQuarantined para requester quarentenado, obtido: {err:?}"
+        );
+        assert_eq!(
+            engine.job(&desc.job_id).unwrap().state,
+            JobState::CheckAddress
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. SqliteWardenJobGate: provider_did quarentenado após emissão bloqueia dispatch fail-closed.
+    {
+        let (dir, _db_path, store, mut engine, _provider_key) =
+            build_sqlite_harness("neg-quarantined-provider", InitialWardenMode::Open);
+        let desc = sample_descriptor(
+            "job-quarantined-prov-001",
+            "did:arkhe:provider-01",
+            "/ip4/10.20.0.10/tcp/4001",
+        );
+        engine.discover(desc.clone()).unwrap();
+        engine.negotiate(&desc.job_id).unwrap();
+        engine.check_address(&desc.job_id, BASE_NOW).unwrap();
+        let token = engine
+            .issue_call_token(&desc.job_id, "nonce-quarantined-prov", BASE_NOW + 1)
+            .unwrap();
+
+        let attempt = CogSubversionAttempt {
+            emitter_principal: desc.provider_did.clone(),
+            kind: CogSubversionKind::ResetSpoofing,
+            target_grant_id: Some(token.token_id.clone()),
+            detail: "subversão COG detectada no provedor (ADV-SA-06)".to_owned(),
+        };
+        store
+            .lock()
+            .unwrap()
+            .quarantine_cog_subversion_and_engage_freeze_gate(
+                &attempt,
+                "governance-sidecar:test",
+                (BASE_NOW + 1) as i64,
+            )
+            .unwrap();
+
+        let err = engine
+            .dispatch(&desc.job_id, &token, BASE_NOW + 2)
+            .expect_err("provedor quarentenado no Warden deve bloquear dispatch");
+        assert!(
+            matches!(
+                err,
+                JobProtocolError::ProviderQuarantined { ref provider_did }
+                    if provider_did == &desc.provider_did
+            ),
+            "esperado ProviderQuarantined para provedor quarentenado, obtido: {err:?}"
+        );
+        assert_eq!(engine.job(&desc.job_id).unwrap().state, JobState::CallToken);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. WardenIpcJobGate sobre socket Unix real: PrincipalQuarantined bloqueia dispatch e
+    //    is_token_revoked fail-closed sem wildcard.
+    {
+        let dir = unique_test_dir("neg-quarantined-ipc");
+        let db_path = dir.join("warden-quarantined.sqlite");
+        let sock_path = dir.join("warden-quarantined.sock");
+
+        // Pré-popula quarentena do provedor e do verificador antes de subir o daemon IPC.
+        {
+            let mut store =
+                SqliteWardenStore::open_with_mode(&db_path, InitialWardenMode::Open).unwrap();
+            store
+                .quarantine_cog_subversion_and_engage_freeze_gate(
+                    &CogSubversionAttempt {
+                        emitter_principal: "did:arkhe:provider-01".to_owned(),
+                        kind: CogSubversionKind::ResetSpoofing,
+                        target_grant_id: None,
+                        detail: "provedor quarentenado via IPC (ADV-SA-06)".to_owned(),
+                    },
+                    "governance-sidecar:ipc-test",
+                    BASE_NOW as i64,
+                )
+                .unwrap();
+            store
+                .quarantine_cog_subversion_and_engage_freeze_gate(
+                    &CogSubversionAttempt {
+                        emitter_principal: "governance-sidecar:verifier".to_owned(),
+                        kind: CogSubversionKind::ResetSpoofing,
+                        target_grant_id: None,
+                        detail: "verificador quarentenado via IPC (ADV-SA-06)".to_owned(),
+                    },
+                    "governance-sidecar:ipc-test",
+                    (BASE_NOW + 1) as i64,
+                )
+                .unwrap();
+        }
+
+        let uid = current_effective_uid().unwrap();
+        let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+        let warden_engine = Arc::new(
+            WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open).unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_sock = sock_path.clone();
+        let server_engine = Arc::clone(&warden_engine);
+        let server_handle = tokio::spawn(async move {
+            serve_unix_socket(&server_sock, server_engine, shutdown_rx)
+                .await
+                .unwrap();
+        });
+
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let warden_ipc = WardenIpcJobGate::new(&sock_path, Duration::from_secs(2));
+        let (allowance_err, revoked_err) = tokio::task::spawn_blocking(move || {
+            let a = warden_ipc.check_warden_allowance(
+                "grant-ipc-quarantined-001",
+                "did:arkhe:provider-01",
+                "arkhe.job.dispatch",
+                "scope-ipc-001",
+                BASE_NOW + 2,
+            );
+            let r = warden_ipc.is_token_revoked("tok-ipc-quarantined-001");
+            (a, r)
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(
+                allowance_err,
+                Err(JobProtocolError::ProviderQuarantined { ref provider_did })
+                    if provider_did == "did:arkhe:provider-01"
+            ),
+            "WardenIpcJobGate::check_warden_allowance deve retornar ProviderQuarantined, obtido: {allowance_err:?}"
+        );
+        assert!(
+            matches!(
+                revoked_err,
+                Err(JobProtocolError::ProviderQuarantined { ref provider_did })
+                    if provider_did == "governance-sidecar:verifier"
+            ),
+            "WardenIpcJobGate::is_token_revoked deve falhar fechado com ProviderQuarantined, obtido: {revoked_err:?}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
