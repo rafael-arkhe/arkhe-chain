@@ -13,12 +13,13 @@ use crate::protocol::{
     CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
     CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
     CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS,
-    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, read_strict_json_line_with_timeout,
-    TransportError, UdsServerLimits, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+    write_strict_line_with_timeout, TransportError, UdsServerLimits,
+    DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -26,7 +27,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
@@ -761,7 +762,9 @@ pub const fn default_warden_uds_limits() -> UdsServerLimits {
 /// Mapeia erros fail-closed de [`arkhe_safety_transport::TransportError`] para [`WardenError`].
 pub fn map_transport_error(err: TransportError) -> WardenError {
     match err {
-        TransportError::ReadTimeout { .. } => WardenError::Timeout,
+        TransportError::ReadTimeout { .. } | TransportError::WriteTimeout { .. } => {
+            WardenError::Timeout
+        }
         TransportError::LineTooLargeOrUnterminated { .. }
         | TransportError::InvalidJsonLine(_)
         | TransportError::InvalidLimits(_) => WardenError::Protocol(err.to_string()),
@@ -773,17 +776,12 @@ pub fn map_transport_error(err: TransportError) -> WardenError {
 pub async fn write_warden_response_with_timeout<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &WardenResponse,
-    _timeout: Duration,
+    timeout: Duration,
 ) -> Result<(), WardenError> {
     let encoded = encode_warden_line(response)?;
-    writer
-        .write_all(&encoded)
+    write_strict_line_with_timeout(writer, &encoded, timeout)
         .await
-        .map_err(|e| WardenError::Transport(e.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| WardenError::Transport(e.to_string()))
+        .map_err(map_transport_error)
 }
 
 async fn handle_connection(
@@ -791,6 +789,10 @@ async fn handle_connection(
     engine: Arc<WardenEngine>,
     limits: UdsServerLimits,
 ) {
+    let write_timeout = limits
+        .idle_read_timeout
+        .min(DEFAULT_WARDEN_IPC_WRITE_TIMEOUT);
+
     let creds = match read_peer_credentials(&stream) {
         Ok(c) => WardenPeerCredentials {
             uid: c.uid,
@@ -809,10 +811,7 @@ async fn handle_connection(
                 outcome_report: None,
                 error: Some(err.to_string()),
             };
-            if let Ok(encoded) = encode_warden_line(&resp) {
-                let _ = stream.write_all(&encoded).await;
-                let _ = stream.flush().await;
-            }
+            let _ = write_warden_response_with_timeout(&mut stream, &resp, write_timeout).await;
             return;
         }
     };
@@ -821,10 +820,7 @@ async fn handle_connection(
         Ok(role) => role,
         Err(err) => {
             let resp = WardenEngine::error_response(Some(creds), err);
-            if let Ok(encoded) = encode_warden_line(&resp) {
-                let _ = stream.write_all(&encoded).await;
-                let _ = stream.flush().await;
-            }
+            let _ = write_warden_response_with_timeout(&mut stream, &resp, write_timeout).await;
             return;
         }
     };
@@ -845,10 +841,7 @@ async fn handle_connection(
         Err(err) => WardenEngine::error_response(Some(creds), map_transport_error(err)),
     };
 
-    if let Ok(encoded) = encode_warden_line(&response) {
-        let _ = writer.write_all(&encoded).await;
-        let _ = writer.flush().await;
-    }
+    let _ = write_warden_response_with_timeout(&mut writer, &response, write_timeout).await;
 }
 
 /// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`,

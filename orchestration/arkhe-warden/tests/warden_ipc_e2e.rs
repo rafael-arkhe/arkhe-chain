@@ -1198,7 +1198,9 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
 
 #[test]
 fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap() {
-    assert!(MAX_IN_MEMORY_SEEN_ORDER_IDS > 0);
+    const {
+        assert!(MAX_IN_MEMORY_SEEN_ORDER_IDS > 0);
+    }
 
     let sk = SigningKey::from_bytes(&[0x77u8; 32]);
     let mut issuers = BTreeMap::new();

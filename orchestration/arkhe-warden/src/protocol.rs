@@ -12,7 +12,7 @@ use arkhe_safety_transport::DEFAULT_UDS_WRITE_TIMEOUT;
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 use thiserror::Error;
@@ -385,7 +385,7 @@ pub struct Ed25519WardenOrderValidator {
     max_order_age_secs: u64,
     max_clock_skew_secs: u64,
     max_seen_order_ids: usize,
-    seen_order_ids: Mutex<HashSet<String>>,
+    seen_order_ids: Mutex<HashMap<String, u64>>,
 }
 
 impl Ed25519WardenOrderValidator {
@@ -400,7 +400,7 @@ impl Ed25519WardenOrderValidator {
             max_order_age_secs,
             max_clock_skew_secs,
             max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
-            seen_order_ids: Mutex::new(HashSet::new()),
+            seen_order_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -423,7 +423,7 @@ impl Ed25519WardenOrderValidator {
             max_order_age_secs,
             max_clock_skew_secs,
             max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
-            seen_order_ids: Mutex::new(HashSet::new()),
+            seen_order_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -512,16 +512,26 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
             });
         }
 
-        // 3. Anti-replay de order_id (fail-closed em envenenamento de lock).
+        // 3. Anti-replay de order_id com expurgo por TTL expirado e teto máximo fail-closed
+        //    (fail-closed em envenenamento de lock).
         let mut seen = self
             .seen_order_ids
             .lock()
             .map_err(|_| WardenError::LockPoisoned)?;
-        if !seen.insert(payload.order_id.clone()) {
+        seen.retain(|_, expires_at| *expires_at >= now_secs);
+        if seen.contains_key(&payload.order_id) {
             return Err(WardenError::ReplayedOrder {
                 order_id: payload.order_id.clone(),
             });
         }
+        if self.max_seen_order_ids == 0 || seen.len() >= self.max_seen_order_ids {
+            return Err(WardenError::SeenOrderCapacityExceeded {
+                active_entries: seen.len(),
+                max_entries: self.max_seen_order_ids,
+            });
+        }
+        let expires_at = payload.issued_at.saturating_add(effective_max_age);
+        seen.insert(payload.order_id.clone(), expires_at);
 
         let digest = *blake3::hash(&signing_bytes).as_bytes();
         Ok(ValidatedWardenOrder {
