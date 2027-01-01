@@ -3787,3 +3787,99 @@ fn test_nostr_constraint_outcomes_tag_rejects_duplicate_and_nfc_keys() {
     );
     assert_eq!(valid_decision.action, GateAction::Continue);
 }
+
+#[tokio::test]
+async fn p4_r5_governance_sidecar_emits_literal_p2_canonical_error_codes() {
+    use governance_sidecar::{
+        dispatch_request, EpQuorumError, GovernanceError, LeaseError, LedgerError,
+        P2CanonicalError, P2CanonicalErrorCode, P2_CANONICAL_ERROR_CODES,
+        P2_CODE_BYPASS_ATTEMPT_DENIED, P2_CODE_ECON_ISOLATION_VIOLATION,
+        P2_CODE_LEDGER_PERSISTENCE_FAILURE, P2_CODE_REVOKED_AT_USE, P2_CODE_TARGET_AUTH_REJECTED,
+    };
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    assert_eq!(
+        P2_CANONICAL_ERROR_CODES,
+        [
+            "BYPASS_ATTEMPT_DENIED",
+            "TARGET_AUTH_REJECTED",
+            "REVOKED_AT_USE",
+            "ECON_ISOLATION_VIOLATION",
+            "LEDGER_PERSISTENCE_FAILURE",
+        ]
+    );
+
+    // 1. BYPASS_ATTEMPT_DENIED
+    let bypass_err = GovernanceError::Lease(LeaseError::ProtectedUpdateRequiresHumanQuorum);
+    assert_eq!(
+        bypass_err.p2_canonical_code(),
+        P2CanonicalErrorCode::BypassAttemptDenied
+    );
+    assert_eq!(bypass_err.p2_code_str(), P2_CODE_BYPASS_ATTEMPT_DENIED);
+    let bypass_ipc = IpcResponse::from_governance_error(&bypass_err);
+    assert_eq!(
+        bypass_ipc.p2_canonical_code(),
+        Some(P2CanonicalErrorCode::BypassAttemptDenied)
+    );
+
+    // 2. TARGET_AUTH_REJECTED
+    let target_auth_err = GovernanceError::Lease(LeaseError::UntrustedSidecarKey);
+    assert_eq!(
+        target_auth_err.p2_canonical_code(),
+        P2CanonicalErrorCode::TargetAuthRejected
+    );
+    assert_eq!(target_auth_err.p2_code_str(), P2_CODE_TARGET_AUTH_REJECTED);
+
+    // 3. REVOKED_AT_USE
+    let revoked_err = GovernanceError::EpQuorum(EpQuorumError::GrantExpired {
+        expires_at_unix: 100,
+        now_unix: 200,
+    });
+    assert_eq!(
+        revoked_err.p2_canonical_code(),
+        P2CanonicalErrorCode::RevokedAtUse
+    );
+    assert_eq!(revoked_err.p2_code_str(), P2_CODE_REVOKED_AT_USE);
+
+    // 4. ECON_ISOLATION_VIOLATION
+    let econ_err =
+        GovernanceError::EconIsolationViolation("vote_weight=1 proibido (ECON -.-> V4)".into());
+    assert_eq!(
+        econ_err.p2_canonical_code(),
+        P2CanonicalErrorCode::EconIsolationViolation
+    );
+    assert_eq!(econ_err.p2_code_str(), P2_CODE_ECON_ISOLATION_VIOLATION);
+
+    // 5. LEDGER_PERSISTENCE_FAILURE
+    let ledger_err = GovernanceError::Ledger(LedgerError::Storage(
+        "falha de escrita durável no ledger SQLite WAL".into(),
+    ));
+    assert_eq!(
+        ledger_err.p2_canonical_code(),
+        P2CanonicalErrorCode::LedgerPersistenceFailure
+    );
+    assert_eq!(ledger_err.p2_code_str(), P2_CODE_LEDGER_PERSISTENCE_FAILURE);
+
+    // 6. Caminho IPC real fail-closed: consulta a weight gate inexistente emite [BYPASS_ATTEMPT_DENIED].
+    let (engine, _, _, _, _) = build_test_engine();
+    let shared_engine = Arc::new(RwLock::new(engine));
+    let ipc_resp = dispatch_request(
+        &shared_engine,
+        IpcRequest::GetWeightGateState {
+            gate_id: "inexistente-p4-r5".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        ipc_resp.p2_canonical_code(),
+        Some(P2CanonicalErrorCode::BypassAttemptDenied),
+        "erro IPC fail-closed deve carregar código literal P2: {ipc_resp:?}"
+    );
+    match ipc_resp {
+        IpcResponse::Error { message } => {
+            assert!(message.contains(P2_CODE_BYPASS_ATTEMPT_DENIED));
+        }
+        other => panic!("esperado IpcResponse::Error, obtido: {other:?}"),
+    }
+}

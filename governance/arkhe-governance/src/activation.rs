@@ -157,6 +157,21 @@ pub enum ActivationError {
     Storage(String),
 }
 
+impl crate::P2CanonicalError for ActivationError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::Storage(_) => crate::P2CanonicalErrorCode::LedgerPersistenceFailure,
+            Self::AlreadyConsumed { .. }
+            | Self::ConcurrencyConflict { .. }
+            | Self::StaleVersion { .. } => crate::P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::Authorization(err) => err.p2_canonical_code(),
+            Self::Schema(_) | Self::UnsupportedTarget(_) | Self::CandidateDigestMismatch { .. } => {
+                crate::P2CanonicalErrorCode::TargetAuthRejected
+            }
+        }
+    }
+}
+
 /// What a store reports when a commit does not happen. A conflict and a storage
 /// failure are different answers and must not be collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +179,17 @@ pub enum CommitError {
     AlreadyConsumed,
     Conflict { actual: Option<String> },
     Storage(String),
+}
+
+impl crate::P2CanonicalError for CommitError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::Storage(_) => crate::P2CanonicalErrorCode::LedgerPersistenceFailure,
+            Self::AlreadyConsumed | Self::Conflict { .. } => {
+                crate::P2CanonicalErrorCode::BypassAttemptDenied
+            }
+        }
+    }
 }
 
 /// The durable boundary. One implementor, one transaction.
