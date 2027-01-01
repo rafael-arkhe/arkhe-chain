@@ -24,7 +24,7 @@ import { readDocument, readAudit, createDocument, updateDocument, challenge, tra
 import { queryAudit, exportAudit } from './audit.mjs';
 import { existsSync } from 'node:fs';
 import { appendEvent, events, readiness } from './store.mjs';
-import { askOllama } from './ollama.mjs';
+import { askBitLlm, askOllama } from './ollama.mjs';
 import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
 import { parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
@@ -675,7 +675,14 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'assistant' && method === 'POST') {
       const payload = await body(request);
+      const runtime = payload.runtime ?? 'ollama';
+      if (runtime !== 'ollama' && runtime !== 'bitllm') {
+        throw new Fault(400, 'Runtime de inferência inválido. Selecione BitLLM ou Ollama.');
+      }
       try {
+        if (runtime === 'bitllm') {
+          return json(await askBitLlm(payload.prompt, { signal: request.signal }));
+        }
         return json(await askOllama(payload.prompt, { signal: request.signal }));
       } catch (error) {
         if (error?.message === 'provider_aborted' || request.signal?.aborted) {
