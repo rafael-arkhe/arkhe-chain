@@ -654,6 +654,7 @@ dependencies = [
  "arkhe-probes",
  "arkhe-runtime",
  "arkhe-runtime-client",
+ "arkhe-safety-transport",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
