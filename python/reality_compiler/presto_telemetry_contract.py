@@ -2134,7 +2134,7 @@ _PRESTO_MAPPING_CLAIM_STATUSES: frozenset[str] = frozenset(
     {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
 )
 # Invariante de contrato: chave de janela deve casar a string inteira sem quebra de linha (\A[1-9]\d*d\Z).
-_WINDOW_KEY_PATTERN = re.compile(r"^[1-9]\d*d$")
+_WINDOW_KEY_PATTERN = re.compile(r"\A[1-9]\d*d\Z")
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
     {"data_origin", "metric_ids"}
@@ -2663,7 +2663,7 @@ def validate_sdlc_presto_phase_mapping(
         if (
             not isinstance(wins_obs, list)
             or not wins_obs
-            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.match(w) for w in wins_obs)
+            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.fullmatch(w) for w in wins_obs)
         ):
             raise PrestoSchemaValidationError(
                 f"{b_ctx}.windows_observed deve ser lista não vazia de janelas no formato '<N>d'."
@@ -2985,7 +2985,7 @@ def _validate_and_translate_arkhe_presto_mapping(
         if (
             not isinstance(wins_obs, list)
             or not wins_obs
-            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.match(w) for w in wins_obs)
+            or not all(isinstance(w, str) and _WINDOW_KEY_PATTERN.fullmatch(w) for w in wins_obs)
         ):
             raise PrestoSchemaValidationError(
                 f"{b_ctx}.windows_observed deve ser lista não vazia de janelas no formato '<N>d'."
