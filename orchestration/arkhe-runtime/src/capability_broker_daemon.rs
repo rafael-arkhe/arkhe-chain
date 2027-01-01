@@ -637,7 +637,7 @@ pub fn enforce_l1_uid_separation(agent_uid: u32) -> Result<u32, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerAdminRequest {
     Status,
     Engage { reason: String },
@@ -1712,12 +1712,48 @@ impl AsyncDispatchJournal for BrokerJournal {
     }
 }
 
+/// Limites operacionais fail-closed para os listeners UDS do capability broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerUdsLimits {
+    /// Número máximo de conexões UDS simultâneas por listener (semáforo pré-spawn).
+    pub max_concurrent_connections: usize,
+    /// Tempo limite de leitura e escrita por conexão UDS.
+    pub io_timeout: Duration,
+}
+
+impl Default for BrokerUdsLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_connections: arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+            io_timeout: arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT,
+        }
+    }
+}
+
+impl BrokerUdsLimits {
+    /// Valida fail-closed os limites de concorrência e timeout dos listeners UDS.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent_connections == 0 {
+            return Err("FAIL_CLOSED: max_concurrent_connections deve ser maior que zero".into());
+        }
+        if self.io_timeout.is_zero() {
+            return Err("FAIL_CLOSED: io_timeout deve ser maior que zero".into());
+        }
+        Ok(())
+    }
+}
+
 /// Shared daemon state holding the fail-closed `AsyncCapabilityBroker` backed by
 /// either `SqliteDispatchJournal::open_halted` or `PgDispatchJournal` (halted).
 pub struct BrokerDaemonState<R: PolicyResolver, X: AsyncCapabilityExecutor> {
     pub broker: AsyncCapabilityBroker<R, BrokerJournal, X>,
     pub backend_description: String,
     pub allowed_admin_uids: Vec<u32>,
+    /// Allowlist explícita de UIDs autorizados via `SO_PEERCRED` no socket `dispatch`
+    /// (falha fechado se vazia).
+    pub allowed_dispatch_uids: Vec<u32>,
+    /// Limites de concorrência e timeout aplicados aos listeners UDS do broker.
+    pub uds_limits: BrokerUdsLimits,
 }
 
 impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
@@ -1764,6 +1800,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1816,6 +1854,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1838,6 +1878,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1858,7 +1900,67 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
+    }
+
+    /// Configura a allowlist explícita de UIDs autorizados via `SO_PEERCRED` no socket `dispatch`
+    /// (falha fechado se vazia).
+    pub fn with_allowed_dispatch_uids(
+        mut self,
+        allowed_dispatch_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        if allowed_dispatch_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_dispatch_uids não pode estar vazio".into());
+        }
+        self.allowed_dispatch_uids = allowed_dispatch_uids;
+        Ok(self)
+    }
+
+    /// Configura os limites de concorrência e timeout dos listeners UDS (falha fechado se inválidos).
+    pub fn with_uds_limits(mut self, uds_limits: BrokerUdsLimits) -> Result<Self, String> {
+        uds_limits.validate()?;
+        self.uds_limits = uds_limits;
+        Ok(self)
+    }
+
+    /// Constrói a configuração endurecida (`0o600`, `SO_PEERCRED`, semáforo e timeout) do socket admin.
+    pub fn admin_listener_config(
+        &self,
+    ) -> Result<arkhe_safety_transport::HardenedUnixListenerConfig, String> {
+        self.uds_limits.validate()?;
+        if self.allowed_admin_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_admin_uids não pode estar vazio".into());
+        }
+        let cfg = arkhe_safety_transport::HardenedUnixListenerConfig {
+            socket_mode: arkhe_safety_transport::DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids: self.allowed_admin_uids.clone(),
+            max_concurrent_connections: self.uds_limits.max_concurrent_connections,
+            read_timeout: self.uds_limits.io_timeout,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener admin: {e}"))?;
+        Ok(cfg)
+    }
+
+    /// Constrói a configuração endurecida (`0o600`, `SO_PEERCRED`, semáforo e timeout) do socket dispatch.
+    pub fn dispatch_listener_config(
+        &self,
+    ) -> Result<arkhe_safety_transport::HardenedUnixListenerConfig, String> {
+        self.uds_limits.validate()?;
+        if self.allowed_dispatch_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_dispatch_uids não pode estar vazio".into());
+        }
+        let cfg = arkhe_safety_transport::HardenedUnixListenerConfig {
+            socket_mode: arkhe_safety_transport::DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids: self.allowed_dispatch_uids.clone(),
+            max_concurrent_connections: self.uds_limits.max_concurrent_connections,
+            read_timeout: self.uds_limits.io_timeout,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener dispatch: {e}"))?;
+        Ok(cfg)
     }
 
     /// Encerra de forma cooperativa o backend de journal (ex.: dreno e
