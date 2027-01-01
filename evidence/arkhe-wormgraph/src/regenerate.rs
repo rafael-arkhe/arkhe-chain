@@ -1379,4 +1379,201 @@ mod tests {
         let _ = std::fs::remove_file(&backup_path);
         let _ = std::fs::remove_file(&manifest_path);
     }
+
+    fn pitr_temp_paths(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let unique_id = format!(
+            "arkhe-wormgraph-pitr-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("relógio do sistema após UNIX_EPOCH")
+                .as_nanos()
+        );
+        (
+            std::env::temp_dir().join(format!("{unique_id}.backup.json")),
+            std::env::temp_dir().join(format!("{unique_id}.manifest.json")),
+        )
+    }
+
+    fn write_raw_pitr_backup_and_valid_manifest(
+        backup_path: &Path,
+        manifest_path: &Path,
+        raw_backup: &[u8],
+        cp: &CheckpointBinding,
+    ) {
+        let (sha256_hex, blake3_hex) = compute_backup_digests(raw_backup);
+        let manifest = PitrBackupManifest {
+            schema_version: PITR_BACKUP_MANIFEST_SCHEMA_VERSION.to_owned(),
+            payload_bytes: raw_backup.len() as u64,
+            sha256_hex,
+            blake3_hex,
+            checkpoint_root_hex: cp.root.to_hex(),
+            leaf_count: cp.leaf_count,
+        };
+        std::fs::write(backup_path, raw_backup).expect("gravação do payload bruto de backup PITR");
+        std::fs::write(
+            manifest_path,
+            serde_json::to_vec(&manifest).expect("serialização do manifesto PITR"),
+        )
+        .expect("gravação do manifesto PITR");
+    }
+
+    #[test]
+    fn pitr_load_rejects_unknown_fields_in_checkpoint_and_records() {
+        let all_records = records();
+        let full_checkpoint = checkpoint();
+        let base_envelope = SerializedPitrBackup {
+            schema_version: PITR_BACKUP_SCHEMA_VERSION.to_owned(),
+            checkpoint: full_checkpoint.clone(),
+            records: all_records,
+        };
+
+        // 1. Campo desconhecido em `checkpoint` (`CheckpointBinding`).
+        let mut checkpoint_extra =
+            serde_json::to_value(&base_envelope).expect("serialização de envelope PITR");
+        checkpoint_extra["checkpoint"]
+            .as_object_mut()
+            .expect("checkpoint deve ser objeto JSON")
+            .insert(
+                "unexpected_checkpoint_field".to_owned(),
+                serde_json::json!(true),
+            );
+        let raw_cp_extra =
+            serde_json::to_vec(&checkpoint_extra).expect("serialização do JSON adulterado");
+        let (cp_backup_path, cp_manifest_path) = pitr_temp_paths("unknown-checkpoint");
+        write_raw_pitr_backup_and_valid_manifest(
+            &cp_backup_path,
+            &cp_manifest_path,
+            &raw_cp_extra,
+            &full_checkpoint,
+        );
+        let cp_res = load_and_verify_pitr_backup(&cp_backup_path, &cp_manifest_path);
+        let _ = std::fs::remove_file(&cp_backup_path);
+        let _ = std::fs::remove_file(&cp_manifest_path);
+        let cp_err = cp_res
+            .expect_err("campo desconhecido em CheckpointBinding deve ser rejeitado fail-closed");
+        assert!(
+            matches!(
+                cp_err,
+                PitrError::InvalidFormat(ref msg) if msg.contains("unexpected_checkpoint_field")
+            ),
+            "esperado InvalidFormat acusando campo desconhecido em checkpoint, obtido: {cp_err:?}"
+        );
+
+        // 2. Campo desconhecido em `records[*]` (`SequencedRecord`).
+        let mut record_extra =
+            serde_json::to_value(&base_envelope).expect("serialização de envelope PITR");
+        record_extra["records"][0]
+            .as_object_mut()
+            .expect("records[0] deve ser objeto JSON")
+            .insert("unexpected_record_field".to_owned(), serde_json::json!(42));
+        let raw_rec_extra =
+            serde_json::to_vec(&record_extra).expect("serialização do JSON adulterado");
+        let (rec_backup_path, rec_manifest_path) = pitr_temp_paths("unknown-record");
+        write_raw_pitr_backup_and_valid_manifest(
+            &rec_backup_path,
+            &rec_manifest_path,
+            &raw_rec_extra,
+            &full_checkpoint,
+        );
+        let rec_res = load_and_verify_pitr_backup(&rec_backup_path, &rec_manifest_path);
+        let _ = std::fs::remove_file(&rec_backup_path);
+        let _ = std::fs::remove_file(&rec_manifest_path);
+        let rec_err = rec_res
+            .expect_err("campo desconhecido em SequencedRecord deve ser rejeitado fail-closed");
+        assert!(
+            matches!(
+                rec_err,
+                PitrError::InvalidFormat(ref msg) if msg.contains("unexpected_record_field")
+            ),
+            "esperado InvalidFormat acusando campo desconhecido em records[*], obtido: {rec_err:?}"
+        );
+    }
+
+    #[test]
+    fn pitr_load_rejects_duplicate_json_keys_in_manifest_and_backup_under_f01() {
+        let all_records = records();
+        let full_checkpoint = checkpoint();
+        let (backup_path, manifest_path) = pitr_temp_paths("duplicate-keys");
+
+        write_pitr_backup_with_manifest(
+            &backup_path,
+            &manifest_path,
+            &full_checkpoint,
+            &all_records,
+        )
+        .expect("gravação inicial de backup PITR deve suceder");
+
+        // 1. Chave duplicada no manifesto PITR deve falhar sob parser estrito F0.1.
+        let valid_manifest_str =
+            std::fs::read_to_string(&manifest_path).expect("leitura do manifesto PITR");
+        assert!(valid_manifest_str.contains("\"schema_version\":"));
+        let dup_manifest_str = valid_manifest_str.replacen(
+            "\"schema_version\":",
+            "\"schema_version\":\"dup\",\"schema_version\":",
+            1,
+        );
+        std::fs::write(&manifest_path, dup_manifest_str.as_bytes())
+            .expect("gravação do manifesto com chave duplicada");
+        let manifest_err = load_and_verify_pitr_backup(&backup_path, &manifest_path)
+            .expect_err("chave duplicada no manifesto PITR deve ser rejeitada sob F0.1");
+        assert!(
+            matches!(
+                manifest_err,
+                PitrError::InvalidFormat(ref msg)
+                    if msg.contains("chave JSON duplicada") && msg.contains("F0.1")
+            ),
+            "esperado InvalidFormat com rejeição F0.1 para chave duplicada no manifesto, obtido: {manifest_err:?}"
+        );
+
+        // 2. Chave duplicada aninhada no payload de backup PITR (em `checkpoint` e em `records[0]`)
+        //    com digests de manifesto coerentes deve falhar sob parser estrito F0.1.
+        let valid_backup_str =
+            std::fs::read_to_string(&backup_path).expect("leitura do backup PITR");
+        assert!(valid_backup_str.contains("\"tenant_id\":"));
+        let dup_checkpoint_backup =
+            valid_backup_str.replacen("\"tenant_id\":", "\"tenant_id\":\"dup\",\"tenant_id\":", 1);
+        write_raw_pitr_backup_and_valid_manifest(
+            &backup_path,
+            &manifest_path,
+            dup_checkpoint_backup.as_bytes(),
+            &full_checkpoint,
+        );
+        let backup_cp_err = load_and_verify_pitr_backup(&backup_path, &manifest_path)
+            .expect_err("chave duplicada em checkpoint no backup PITR deve ser rejeitada sob F0.1");
+        assert!(
+            matches!(
+                backup_cp_err,
+                PitrError::InvalidFormat(ref msg)
+                    if msg.contains("chave JSON duplicada") && msg.contains("F0.1")
+            ),
+            "esperado InvalidFormat com rejeição F0.1 para chave duplicada em checkpoint, obtido: {backup_cp_err:?}"
+        );
+
+        assert!(valid_backup_str.contains("\"append_sequence\":"));
+        let dup_record_backup = valid_backup_str.replacen(
+            "\"append_sequence\":",
+            "\"append_sequence\":999,\"append_sequence\":",
+            1,
+        );
+        write_raw_pitr_backup_and_valid_manifest(
+            &backup_path,
+            &manifest_path,
+            dup_record_backup.as_bytes(),
+            &full_checkpoint,
+        );
+        let backup_rec_res = load_and_verify_pitr_backup(&backup_path, &manifest_path);
+        let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::remove_file(&manifest_path);
+        let backup_rec_err = backup_rec_res
+            .expect_err("chave duplicada em records[*] no backup PITR deve ser rejeitada sob F0.1");
+        assert!(
+            matches!(
+                backup_rec_err,
+                PitrError::InvalidFormat(ref msg)
+                    if msg.contains("chave JSON duplicada") && msg.contains("F0.1")
+            ),
+            "esperado InvalidFormat com rejeição F0.1 para chave duplicada em records[*], obtido: {backup_rec_err:?}"
+        );
+    }
 }
