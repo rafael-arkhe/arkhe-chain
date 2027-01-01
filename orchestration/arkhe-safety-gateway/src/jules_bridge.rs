@@ -159,6 +159,8 @@ pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    _allowed_peer_uids: Vec<u32>,
+    _max_concurrent_connections: usize,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {

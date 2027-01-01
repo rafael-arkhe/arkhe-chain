@@ -19,8 +19,10 @@ arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-runtime = { path = "../arkhe-runtime", default-features = false }
 arkhe-runtime-client.workspace = true
+arkhe-safety-transport.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
 arkhe-warden.workspace = true
 arkhe-supervisor = { path = "../arkhe-supervisor" }
 async-trait.workspace = true

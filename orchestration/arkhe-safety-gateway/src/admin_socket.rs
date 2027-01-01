@@ -56,7 +56,7 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GatewayAdminCommand {
     Status,
     TriggerEStop { reason: String },
@@ -204,6 +204,8 @@ pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
+    _allowed_peer_uids: Vec<u32>,
+    _max_concurrent_connections: usize,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     read_timeout: std::time::Duration,
     drain_timeout: std::time::Duration,

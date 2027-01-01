@@ -292,6 +292,8 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let gateway_handle = serve_jules_bridge(
         &gateway_sock,
         bridge,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         DEFAULT_BRIDGE_DRAIN_TIMEOUT,
     )
@@ -302,6 +304,8 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep.clone(),
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         DEFAULT_ADMIN_READ_TIMEOUT,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
@@ -454,6 +458,8 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let gateway_handle = serve_jules_bridge(
         &gateway_sock,
         bridge,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx.clone(),
         DEFAULT_BRIDGE_DRAIN_TIMEOUT,
     )
@@ -463,6 +469,8 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         DEFAULT_ADMIN_READ_TIMEOUT,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
@@ -1300,6 +1308,8 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         Duration::from_millis(120),
         Duration::from_secs(2),
@@ -2384,6 +2394,8 @@ async fn admin_socket_and_daemon_client_reject_oversized_ipc_lines_fail_closed()
     let admin_handle = serve_admin_socket(
         &admin_sock,
         admin_ep,
+        vec![uid],
+        arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
         shutdown_rx,
         admin_read_timeout,
         DEFAULT_ADMIN_DRAIN_TIMEOUT,
