@@ -1047,17 +1047,48 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             .published
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        let Some(order_ids) = guard.instance_index.get(&normalized) else {
-            return Ok(Vec::new());
-        };
-        let mut active = Vec::with_capacity(order_ids.len());
-        for order_id in order_ids {
-            if let Some(entry) = guard.entries.get(order_id) {
+        let indexed_ids = guard.instance_index.get(&normalized);
+        let mut active = Vec::with_capacity(indexed_ids.map_or(0, BTreeSet::len));
+
+        if let Some(order_ids) = indexed_ids {
+            for order_id in order_ids {
+                let entry = guard.entries.get(order_id).ok_or_else(|| {
+                    QuarantineLedgerError::SecondaryIndexDrift(format!(
+                        "order_id '{order_id}' presente em instance_index para '{normalized}', mas ausente em entries"
+                    ))
+                })?;
+                if entry.target_instance_id.as_deref() != Some(normalized.as_str()) {
+                    return Err(QuarantineLedgerError::SecondaryIndexDrift(format!(
+                        "order_id '{order_id}' indexado em '{normalized}', mas target_instance_id autoritativo é {:?}",
+                        entry.target_instance_id
+                    )));
+                }
+                if entry.state == EffectLedgerState::Compensate {
+                    return Err(QuarantineLedgerError::SecondaryIndexDrift(format!(
+                        "order_id '{order_id}' indexado em '{normalized}' encontra-se em estado terminal Compensate"
+                    )));
+                }
                 if entry.is_quarantine_active(now_unix) {
                     active.push(entry.clone());
                 }
             }
         }
+
+        for entry in guard.entries.values() {
+            if entry.target_instance_id.as_deref() == Some(normalized.as_str())
+                && entry.is_quarantine_active(now_unix)
+            {
+                let is_indexed =
+                    indexed_ids.is_some_and(|order_ids| order_ids.contains(&entry.order_id));
+                if !is_indexed {
+                    return Err(QuarantineLedgerError::SecondaryIndexDrift(format!(
+                        "order_id '{}' ativo em entries para '{}' está ausente de instance_index",
+                        entry.order_id, normalized
+                    )));
+                }
+            }
+        }
+
         Ok(active)
     }
 }

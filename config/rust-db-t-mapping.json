@@ -202,10 +202,25 @@
     },
     {
       "protocol_id": "DB-T13",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para detecção de envenenamento de índice secundário via checagem autoritativa)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I05",
+        "DB-ASI-I10"
+      ],
+      "threat_id": "TM-DB-10",
+      "description": "Checagem autoritativa cruzada entre instance_index e entries em WalQuarantineLedgerStore detectando envenenamento de índice secundário e falhando fechado com ERR_DB_ASI_INDEX_TABLE_DRIFT.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "orchestration/arkhe-runtime/src/federation_wal.rs",
+        "test_functions": [
+          "federation_wal::tests::wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T14",
@@ -408,10 +423,24 @@
     },
     {
       "protocol_id": "DB-T24",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I13"
+      ],
+      "threat_id": "TM-DB-18",
+      "description": "Restauração Point-in-Time Recovery (PITR) em arkhe-wormgraph::regenerate restaurando prefixo exato do checkpoint alvo e rejeitando backup com 1 byte adulterado com ERR_DB_ASI_RECOVERY_DIVERGENCE.",
+      "cargo_test": {
+        "package": "arkhe-wormgraph",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "evidence/arkhe-wormgraph/src/regenerate.rs",
+        "test_functions": [
+          "regenerate::tests::pitr_restores_exact_target_state_and_rejects_single_byte_tampered_backup"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T25",

@@ -517,8 +517,49 @@ pub fn restore_point_in_time(
     backup_records: &[SequencedRecord],
     target_checkpoint: &CheckpointBinding,
 ) -> Result<Vec<SequencedRecord>, PitrError> {
-    let _ = (backup_records, target_checkpoint);
-    unimplemented!("restore_point_in_time (DB-T24) será implementado no commit seguinte")
+    if let Err(reason) = target_checkpoint.validate() {
+        return Err(PitrError {
+            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
+            status: RegenerationStatus::Refused(reason),
+            detail: "checkpoint alvo inválido para restauração PITR".into(),
+        });
+    }
+
+    let target_len = usize::try_from(target_checkpoint.leaf_count).map_err(|_| PitrError {
+        code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
+        status: RegenerationStatus::Refused(RefusalReason::LimitExceeded),
+        detail: format!(
+            "leaf_count {} excede limite local para restauração PITR",
+            target_checkpoint.leaf_count
+        ),
+    })?;
+
+    if backup_records.len() < target_len {
+        return Err(PitrError {
+            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
+            status: RegenerationStatus::Incomplete(IncompleteReason::MissingLeaves {
+                expected: target_checkpoint.leaf_count,
+                actual: backup_records.len() as u64,
+            }),
+            detail: format!(
+                "backup incompleto para PITR: esperado {} registros, recebido {}",
+                target_checkpoint.leaf_count,
+                backup_records.len()
+            ),
+        });
+    }
+
+    let prefix = &backup_records[..target_len];
+    let report = verify_checkpoint(target_checkpoint, prefix);
+    if report.status != RegenerationStatus::Verified {
+        return Err(PitrError {
+            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
+            status: report.status,
+            detail: "backup adulterado ou divergente do checkpoint alvo no PITR".into(),
+        });
+    }
+
+    Ok(prefix.to_vec())
 }
 
 #[cfg(test)]
