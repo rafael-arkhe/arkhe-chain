@@ -24,9 +24,12 @@ _PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
 if _PYTHON_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_ROOT)
 
+from reality_compiler.canonical_ids import loads_strict_json_object  # noqa: E402
 from reality_compiler.emw_thz_contracts import (  # noqa: E402
+    ALLOWED_MF2_DIELECTRIC_SPACERS,
     DIM_FREQUENCY,
     EMW_THZ_PCM_AIST_PROFILE_ID,
+    PCM_AIST_STOICHIOMETRY,
     PHYSICAL_MEASUREMENT_SYMBOL_TYPE,
     REMON_2026_DOI,
     REMON_2026_MMPA_NUMERICAL_ENVELOPE,
@@ -37,6 +40,7 @@ from reality_compiler.emw_thz_contracts import (  # noqa: E402
     EmwThzPcmAistMapperProtocol,
     EmwThzPcmAistValidator,
     EmwThzPcmAistValidatorProtocol,
+    Mf2DielectricSpacer,
     PcmAistPhaseState,
     SpectralEnvelope,
     VvuqEnvelopeVerdict,
@@ -146,6 +150,89 @@ def _make_experimental_vna_artifact(
 # ---------------------------------------------------------------------------
 # Guardrail 1: Teste consumidor obrigatório
 # ---------------------------------------------------------------------------
+
+
+def test_aist_stoichiometry_and_mf2_dielectric_enum() -> None:
+    """Garante estequiometria Ag5In5Sb60Te30 e enum fechado MF2 (MgF2/CaF2/SrF2/BaF2) fail-closed."""
+    validator = EmwThzPcmAistValidator()
+
+    # 1. Estequiometria canônica e enum fechado dos quatro fluoretos físicos
+    assert PCM_AIST_STOICHIOMETRY == "Ag5In5Sb60Te30"
+    assert [member.value for member in Mf2DielectricSpacer] == ["MgF2", "CaF2", "SrF2", "BaF2"]
+    assert ALLOWED_MF2_DIELECTRIC_SPACERS == frozenset({"MgF2", "CaF2", "SrF2", "BaF2"})
+
+    # 2. A string divergente Ag3In4Sb76Te17 não pode existir no módulo de contrato
+    module_source = (Path(__file__).resolve().parents[1] / "emw_thz_contracts.py").read_text(
+        encoding="utf-8"
+    )
+    assert "Ag3In4Sb76Te17" not in module_source
+    assert "Ag5In5Sb60Te30" in module_source
+
+    # 3. Aceita os quatro fluoretos físicos e propaga estequiometria/dielétrico para o EpistemicNode
+    for spacer in Mf2DielectricSpacer:
+        artifact = EmwThzPcmAistArtifact(
+            artifact_id=f"cst-remon2026-mmpa-{spacer.value.lower()}",
+            mode=EmwOperatingMode.MMPA,
+            pcm_phase=PcmAistPhaseState.AMORPHOUS,
+            backend=EmwAcquisitionBackend.CST_FEM,
+            origin=DataOrigin.SIMULATION,
+            epistemic_category=EpistemicCategory.PREDICTION,
+            maturity=EpistemicMaturity.TESTED,
+            envelope=REMON_2026_MMPA_NUMERICAL_ENVELOPE,
+            source_id="cst-studio-fem-remon-2026",
+            pcm_stoichiometry=PCM_AIST_STOICHIOMETRY,
+            dielectric_material=spacer,
+            reference_doi=REMON_2026_DOI,
+        )
+        node = validator.to_physical_measurement_node(artifact)
+        node_meta = loads_strict_json_object(node.metadata_jcs, context="node.metadata_jcs")
+        assert node_meta["pcm_stoichiometry"] == "Ag5In5Sb60Te30"
+        assert node_meta["dielectric_material"] == spacer.value
+
+    # 4. Rejeita fail-closed o literal genérico 'MF2' no enum, no artefato e em metadata_jcs
+    with pytest.raises(ValueError):
+        Mf2DielectricSpacer("MF2")
+
+    with pytest.raises(ValueError, match="dielectric_material"):
+        EmwThzPcmAistArtifact(
+            artifact_id="cst-bad-mf2-generic",
+            mode=EmwOperatingMode.MMPA,
+            pcm_phase=PcmAistPhaseState.AMORPHOUS,
+            backend=EmwAcquisitionBackend.CST_FEM,
+            origin=DataOrigin.SIMULATION,
+            epistemic_category=EpistemicCategory.PREDICTION,
+            maturity=EpistemicMaturity.TESTED,
+            envelope=REMON_2026_MMPA_NUMERICAL_ENVELOPE,
+            source_id="cst-studio-fem-remon-2026",
+            dielectric_material="MF2",  # type: ignore[arg-type]
+        )
+
+    bad_meta_mf2 = _make_cst_mmpa_artifact(
+        metadata_jcs=canonicalize_jcs({"dielectric_material": "MF2"}),
+    )
+    with pytest.raises(OntologyValidationError, match="dielectric_material"):
+        validator.validate_artifact(bad_meta_mf2)
+
+    # 5. Rejeita fail-closed estequiometria divergente Ag3In4Sb76Te17 no artefato e em metadata_jcs
+    with pytest.raises(ValueError, match="pcm_stoichiometry"):
+        EmwThzPcmAistArtifact(
+            artifact_id="cst-bad-stoich",
+            mode=EmwOperatingMode.MMPA,
+            pcm_phase=PcmAistPhaseState.AMORPHOUS,
+            backend=EmwAcquisitionBackend.CST_FEM,
+            origin=DataOrigin.SIMULATION,
+            epistemic_category=EpistemicCategory.PREDICTION,
+            maturity=EpistemicMaturity.TESTED,
+            envelope=REMON_2026_MMPA_NUMERICAL_ENVELOPE,
+            source_id="cst-studio-fem-remon-2026",
+            pcm_stoichiometry="Ag3In4Sb76Te17",
+        )
+
+    bad_meta_stoich = _make_cst_mmpa_artifact(
+        metadata_jcs=canonicalize_jcs({"pcm_stoichiometry": "Ag3In4Sb76Te17"}),
+    )
+    with pytest.raises(OntologyValidationError, match="pcm_stoichiometry"):
+        validator.validate_artifact(bad_meta_stoich)
 
 
 def test_reality_ir_blocks_cst_simulation_promotion_to_empirical_evidence() -> None:

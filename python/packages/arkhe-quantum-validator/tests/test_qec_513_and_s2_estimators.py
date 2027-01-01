@@ -9,7 +9,7 @@ Valida:
   em orçamento reduzido ``--n4 256``, regime ideal ``p_depol=0.0`` e regime ruidoso
   ``p_depol=0.0065`` com ``calibration_timestamp`` RFC 3339).
 - Conformidade estrita contra ``schemas/quantum-execution-envelope.schema.json`` via
-  ``jsonschema``, ``validate_oracle_envelope`` e ``arkhe_rf.quantum_envelope`` + testes
+  ``jsonschema`` e ``arkhe_rf.quantum_envelope.validate_quantum_execution_envelope`` + testes
   negativos fail-closed.
 """
 
@@ -27,7 +27,10 @@ from typing import Any
 import jsonschema
 import numpy as np
 import pytest
-from arkhe_rf.quantum_envelope import validate_quantum_execution_envelope
+from arkhe_rf.quantum_envelope import (
+    QuantumEnvelopeError,
+    validate_quantum_execution_envelope,
+)
 from qiskit import QuantumCircuit
 from qiskit_aer import AerSimulator
 
@@ -50,7 +53,6 @@ from arkhe_quantum_validator import (
     purity_from_shadows_fast,
     reduced_density,
     run_emulator_s2_validation,
-    validate_oracle_envelope,
     verify_513_stabilizers,
 )
 from arkhe_quantum_validator import emulator_s2_validation as emu
@@ -79,9 +81,8 @@ def _load_schema_validator() -> jsonschema.Draft202012Validator:
 def _assert_valid_envelope(envelope: dict[str, Any]) -> None:
     schema_validator = _load_schema_validator()
     schema_validator.validate(envelope)
-    validate_oracle_envelope(envelope)
     validate_quantum_execution_envelope(envelope)
-    assert envelope["schema_version"] == "1.0.0"
+    assert envelope["schema_version"] == "1.1.0"
     assert envelope["authority_eligible"] is False
 
 
@@ -338,8 +339,8 @@ def test_fail_closed_negative_guards_for_qec_513_and_s2_envelopes() -> None:
     ).to_dict()
     tampered = copy.deepcopy(valid_env)
     tampered["unexpected_field"] = "forged"
-    with pytest.raises(StatevectorOracleError, match="additionalProperties"):
-        validate_oracle_envelope(tampered)
+    with pytest.raises(QuantumEnvelopeError, match="additionalProperties"):
+        validate_quantum_execution_envelope(tampered)
     with pytest.raises(jsonschema.ValidationError):
         _load_schema_validator().validate(tampered)
 

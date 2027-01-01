@@ -865,6 +865,7 @@ def _validate_dockerfile_prod_hardening(rel: str, text: str) -> None:
     if errors:
         raise RuntimeError("\n".join(errors))
 
+
 def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
     compose_files = (
         "docker-compose.yml",
@@ -928,12 +929,21 @@ def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
     )
 
 
-def _smoke_mcp_server(root: Path) -> ReleaseSmokeStatus:
+MCP_MANIFEST_SYNC_GUARD_TEST = "test_mcp_server_artifacts_synced_with_release_manifest"
+
+
+def _smoke_mcp_server(root: Path, *, generating_manifest: bool = False) -> ReleaseSmokeStatus:
     node = shutil.which("node")
     if node is None:
         raise RuntimeError("node é obrigatório para smoke test do MCP Server.")
+    cmd = [node, "--test"]
+    if generating_manifest:
+        # Durante `--generate`, o manifesto ainda está sendo recalculado; evita deadlock circular
+        # mantendo todos os testes funcionais fail-closed do MCP Server ativos.
+        cmd.append(f"--test-skip-pattern=^{MCP_MANIFEST_SYNC_GUARD_TEST}$")
+    cmd.append(str(root / "integrations/mcp-server/tests/health.test.mjs"))
     proc = subprocess.run(
-        [node, "--test", str(root / "integrations/mcp-server/tests/health.test.mjs")],
+        cmd,
         cwd=root,
         capture_output=True,
         text=True,
@@ -1005,7 +1015,10 @@ SMOKE_RUNNERS = {
 
 
 def run_all_smoke_tests(
-    *, root: Path = DEFAULT_ROOT, families: tuple[str, ...] | None = None
+    *,
+    root: Path = DEFAULT_ROOT,
+    families: tuple[str, ...] | None = None,
+    generating_manifest: bool = False,
 ) -> dict[str, Any]:
     """Executa os smoke tests automatizados para todas as famílias solicitadas."""
     selected = families or REQUIRED_RELEASE_INTERFACE_FAMILIES
@@ -1016,7 +1029,10 @@ def run_all_smoke_tests(
         if runner is None:
             raise ValueError(f"Família de interface desconhecida: {family}")
         try:
-            outcome = runner(root)
+            if family == "mcp_server" and generating_manifest:
+                outcome = _smoke_mcp_server(root, generating_manifest=True)
+            else:
+                outcome = runner(root)
             results[family] = outcome.to_dict()
         except Exception as exc:  # noqa: BLE001
             overall_ok = False
@@ -1040,7 +1056,7 @@ def build_release_manifest(
     """Constrói o manifesto único de release com checksums SHA-256 reais e status de smoke."""
     version = _read_workspace_version(root)
     if smoke_results is None:
-        smoke_report = run_all_smoke_tests(root=root)
+        smoke_report = run_all_smoke_tests(root=root, generating_manifest=True)
         if smoke_report["status"] != "PASS":
             raise RuntimeError(
                 f"FAIL_CLOSED: smoke tests falharam ao gerar manifesto: {json.dumps(smoke_report, indent=2)}"

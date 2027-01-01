@@ -100,6 +100,7 @@ from .quantum_envelope import (
     StatevectorSamplerAdapter,
     build_quantum_execution_envelope,
     compute_circuit_ir_hash,
+    compute_payload_canonical_sha256,
     compute_provenance_payload_sha256,
     parse_quantum_envelope_json,
     validate_quantum_execution_envelope,
@@ -122,11 +123,9 @@ try:  # Qiskit é opcional (extra "quantum").
     from .qpe_estimator import run_qpe, run_qpe_with_plasma_noise
     from .quantum_pipeline import (
         QISKIT_AVAILABLE,
-        QuantumExecutionEnvelope,
         QuantumKernel,
         QuantumSVMPipeline,
         VQClassifier,
-        assert_non_authority_envelope,
         compare_quantum_classical,
     )
 
@@ -193,6 +192,7 @@ __all__ = [
     "compute_canonical_sha256",
     "compute_circuit_ir_hash",
     "compute_file_sha256",
+    "compute_payload_canonical_sha256",
     "compute_provenance_payload_sha256",
     "compute_spectrum",
     "config",
@@ -221,11 +221,9 @@ if TORCH_OK:  # pragma: no cover
     ]
 if QISKIT_OK:  # pragma: no cover
     __all__ += [
-        "QuantumExecutionEnvelope",
         "QuantumKernel",
         "QuantumSVMPipeline",
         "VQClassifier",
-        "assert_non_authority_envelope",
         "compare_quantum_classical",
         "run_qpe",
         "run_qpe_with_plasma_noise",

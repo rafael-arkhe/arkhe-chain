@@ -415,17 +415,12 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     assert!(!active_ks.engaged);
     assert_eq!(active_ks.epoch, 1);
 
-    // 3. Wire live HTTP /v1/work router with signed policy + PgDispatchJournal + executor.
-    struct CountingExecutor(Arc<AtomicUsize>);
-    #[async_trait::async_trait]
-    impl AsyncCapabilityExecutor for CountingExecutor {
-        async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
-        }
-    }
-
-    let exec_calls = Arc::new(AtomicUsize::new(0));
+    // 3. Wire live HTTP /v1/work router with signed policy + AsyncDaemon queue.
+    let dispatch_queue = Arc::new(
+        arkhe_runtime::control_plane::PgBrokerDispatchEnqueue::connect(&url, &tenant)
+            .await
+            .unwrap(),
+    );
     let token = "0123456789abcdef0123456789abcdef".to_string();
     let app = build_router(Arc::new(LiveState {
         runtime: Runtime {
@@ -438,9 +433,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         delegation_key: None,
         allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
-        dispatch: Some(Arc::new(LiveDispatchPipeline::legacy_sync(
-            Arc::new(journal),
-            Arc::new(CountingExecutor(exec_calls.clone())),
+        dispatch: Some(Arc::new(LiveDispatchPipeline::async_daemon(
+            tenant.clone(),
+            dispatch_queue,
         ))),
         cognition_bridge: None,
         formal_verifier: None,
@@ -458,6 +453,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
@@ -556,7 +552,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         }
     });
 
-    // Submit protected Publish intent via /v1/work -> 200 OK with authorization & execution receipt.
+    // Submit protected Publish intent via /v1/work -> 200 OK with authorization & async enqueue.
     let resp = app
         .clone()
         .oneshot(
@@ -574,13 +570,10 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     let resp_bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
     assert!(resp_json["record_hash"].as_str().is_some());
-    let first_receipt = resp_json["execution_receipt_digest"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resp_json["dispatch_mode"], "async");
+    let first_operation_id = resp_json["operation_id"].as_str().unwrap().to_string();
 
-    // Replay identical WorkIntent -> returns persisted receipt without calling executor again.
+    // Replay identical WorkIntent -> returns same enqueued operation_id idempotently.
     let resp2 = app
         .clone()
         .oneshot(
@@ -599,11 +592,11 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         .await
         .unwrap();
     let resp2_json: Value = serde_json::from_slice(&resp2_bytes).unwrap();
+    assert_eq!(resp2_json["dispatch_mode"], "async");
     assert_eq!(
-        resp2_json["execution_receipt_digest"].as_str().unwrap(),
-        first_receipt
+        resp2_json["operation_id"].as_str().unwrap(),
+        first_operation_id
     );
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
     // Unlisted protected intent (SignContract) -> HTTP 403.
     let mut unlisted_intent = publish_intent.clone();
@@ -1079,6 +1072,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     // 6. Todas as nove rotas devem responder 401 (nunca 404) sem credencial.
@@ -1429,6 +1423,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
     let disabled_resp = app_disabled
         .oneshot(
@@ -1555,6 +1550,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
             eval_sk.verifying_key().to_bytes(),
         )]),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     }));
 
     let cohort_id = format!("live-cohort-{}", uuid::Uuid::new_v4());

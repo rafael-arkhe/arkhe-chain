@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_l2_manifest_audit as l2a  # noqa: E402
+import tool_broker  # noqa: E402
 
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
 PRECOMMIT_PATH = ROOT / ".pre-commit-config.yaml"
@@ -436,6 +437,124 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
                     msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
                 )
 
+    def test_audit_file_rejects_ieee754_float_overflow(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        payloads = (
+            (
+                "overflow-pos-1e309.json",
+                base_json.replace('"claimed_accuracy": 1.0', '"claimed_accuracy": 1e309', 1),
+            ),
+            (
+                "overflow-neg-1e309.json",
+                base_json.replace('"measured_accuracy": 0.0', '"measured_accuracy": -1e309', 1),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in payloads:
+                with self.assertRaises(
+                    ValueError, msg=f"{name} deveria falhar em _loads_strict_json"
+                ):
+                    l2a._loads_strict_json(raw_payload)
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria rejeitar overflow IEEE-754")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+    def test_audit_file_rejects_utf16_lone_surrogates(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        surrogate_value_json = base_json.replace(
+            '"model_id": "arkhe-l2-model-v1"',
+            '"model_id": "arkhe-\\ud800-model"',
+            1,
+        )
+        surrogate_key_json = '{"bad\\ud800key": 1, "schema_version": "arkhe.l2.model-manifest.v1"}'
+
+        with self.assertRaises(ValueError):
+            l2a._loads_strict_json('{"model_id": "raw-\ud800-surrogate"}')
+
+        # Par substituto UTF-16 válido (U+1F600) continua aceito
+        valid_pair = l2a._loads_strict_json('{"emoji": "\\ud83d\\ude00"}')
+        self.assertEqual(valid_pair, {"emoji": "\U0001f600"})
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in (
+                ("surrogate-value.json", surrogate_value_json),
+                ("surrogate-key.json", surrogate_key_json),
+            ):
+                with self.assertRaises(
+                    ValueError, msg=f"{name} deveria falhar em _loads_strict_json"
+                ):
+                    l2a._loads_strict_json(raw_payload)
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria rejeitar lone surrogate UTF-16")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+    def test_audit_dict_rejects_weights_sha256_with_trailing_newline(self) -> None:
+        valid_sha = "a" * 64
+        trailing_nl_sha = f"{valid_sha}\n"
+
+        self.assertEqual(l2a.SHA256_HEX_RE.pattern, r"\A[0-9a-f]{64}\Z")
+        self.assertIsNotNone(l2a.SHA256_HEX_RE.fullmatch(valid_sha))
+        self.assertIsNone(l2a.SHA256_HEX_RE.fullmatch(trailing_nl_sha))
+
+        ok_doc = _make_manifest()
+        ok_doc["weights_sha256"] = valid_sha
+        rep_ok = l2a.audit_l2_manifest_dict(ok_doc, source="sha-ok.json")
+        self.assertTrue(rep_ok.passed, msg=rep_ok.violations)
+
+        bad_doc = _make_manifest()
+        bad_doc["weights_sha256"] = trailing_nl_sha
+        rep_bad = l2a.audit_l2_manifest_dict(bad_doc, source="sha-trailing-nl.json")
+        self.assertFalse(rep_bad.passed, msg="weights_sha256 com \\n final deveria ser rejeitado")
+        self.assertTrue(
+            any(v.code == l2a.ERR_SCHEMA_VIOLATION for v in rep_bad.violations),
+            msg=rep_bad.violations,
+        )
+
+    def test_module_has_no_asserts_and_runs_fail_closed_under_python_o(self) -> None:
+        script_path = ROOT / "scripts" / "check_l2_manifest_audit.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+        assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(
+            assert_lines,
+            [],
+            msg=f"check_l2_manifest_audit.py não deve depender de `assert` (removidos sob python -O): linhas {assert_lines}",
+        )
+
+        ok_proc = subprocess.run(
+            [sys.executable, "-O", str(script_path), "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+        self.assertTrue(json.loads(ok_proc.stdout)["passed"])
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_manifest = Path(td) / "bad-python-o.json"
+            bad_doc = _make_manifest()
+            bad_doc["weights_sha256"] = ("b" * 64) + "\n"
+            bad_manifest.write_text(json.dumps(bad_doc), encoding="utf-8")
+            fail_proc = subprocess.run(
+                [sys.executable, "-O", str(script_path), "--manifest", str(bad_manifest)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn(l2a.ERR_SCHEMA_VIOLATION, fail_proc.stderr)
+
     def test_audit_dict_rejects_unknown_nested_keys_per_schema(self) -> None:
         extra_perm = _make_manifest()
         extra_perm["permutation_composition"]["unexpected_flag"] = True
@@ -594,6 +713,145 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
             any(v.code == l2a.ERR_NEGATIVE_BENCHMARK_INVALID for v in rep.violations),
             msg=rep.violations,
         )
+
+    def test_audit_file_and_schema_reject_ieee754_overflow_and_lone_surrogates(self) -> None:
+        """Falha se o parser JSON aceitar 1e309, -1e309, \\ud800 ou duplicar parser parcial."""
+        self.assertFalse(
+            hasattr(l2a, "_reject_duplicate_json_keys"),
+            msg="check_l2_manifest_audit.py não deve duplicar parser parcial `_reject_duplicate_json_keys`.",
+        )
+        self.assertFalse(
+            hasattr(l2a, "_reject_non_finite_json_constant"),
+            msg="check_l2_manifest_audit.py não deve duplicar parser parcial `_reject_non_finite_json_constant`.",
+        )
+        self.assertIs(
+            getattr(l2a, "parse_strict_json", None),
+            tool_broker.parse_strict_json,
+            msg="check_l2_manifest_audit.py deve delegar ao SSOT `tool_broker.parse_strict_json`.",
+        )
+
+        base_json = json.dumps(_make_manifest())
+        payloads = (
+            (
+                "overflow-pos-claimed.json",
+                base_json.replace('"claimed_accuracy": 1.0', '"claimed_accuracy": 1e309', 1),
+            ),
+            (
+                "overflow-neg-min-pass.json",
+                base_json.replace('"min_pass_accuracy": 0.95', '"min_pass_accuracy": -1e309', 1),
+            ),
+            (
+                "surrogate-value.json",
+                base_json.replace(
+                    '"model_id": "arkhe-l2-model-v1"',
+                    '"model_id": "arkhe-\\ud800-model"',
+                    1,
+                ),
+            ),
+            (
+                "surrogate-key.json",
+                '{"\\ud800": 1, "schema_version": "arkhe.l2.model-manifest.v1"}',
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in payloads:
+                with self.subTest(payload=name):
+                    manifest_path = Path(td) / name
+                    manifest_path.write_text(raw_payload, encoding="utf-8")
+                    rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                    self.assertFalse(rep.passed, msg=f"{name} deveria falhar em modo fail-closed")
+                    self.assertTrue(
+                        any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                        msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                    )
+
+            for label, schema_payload in (
+                (
+                    "schema-overflow",
+                    '{"type": "object", "maxProperties": 1e309, "properties": {}, "required": []}',
+                ),
+                ("schema-surrogate", '{"title": "\\ud800", "properties": {}, "required": []}'),
+            ):
+                with self.subTest(schema=label):
+                    schema_root = Path(td) / label
+                    schema_file = schema_root / l2a.L2_MANIFEST_SCHEMA_REL
+                    schema_file.parent.mkdir(parents=True, exist_ok=True)
+                    schema_file.write_text(schema_payload, encoding="utf-8")
+                    schema_violations = l2a.validate_schema_contract(schema_root)
+                    self.assertTrue(
+                        any(v.code == l2a.ERR_SCHEMA_INVALID for v in schema_violations),
+                        msg=f"{label} deveria emitir {l2a.ERR_SCHEMA_INVALID}, obtido {schema_violations}",
+                    )
+
+    def test_rejects_weights_sha256_with_trailing_newline(self) -> None:
+        """Falha se `SHA256_HEX_RE` aceitar `\\n` final via `$` ou `.match`."""
+        valid_sha = "a" * 64
+        trailing_nl_sha = f"{valid_sha}\n"
+
+        self.assertIsNotNone(l2a.SHA256_HEX_RE.fullmatch(valid_sha))
+        self.assertIsNone(
+            l2a.SHA256_HEX_RE.fullmatch(trailing_nl_sha),
+            msg="SHA256_HEX_RE.fullmatch deve rejeitar `\\n` final.",
+        )
+        self.assertIsNone(
+            l2a.SHA256_HEX_RE.match(trailing_nl_sha),
+            msg="SHA256_HEX_RE deve ancorar com `\\Z` para rejeitar `\\n` final.",
+        )
+
+        valid_doc = _make_manifest()
+        valid_doc["weights_sha256"] = valid_sha
+        rep_ok = l2a.audit_l2_manifest_dict(valid_doc, source="valid-sha.json")
+        self.assertTrue(rep_ok.passed, msg=rep_ok.violations)
+
+        bad_doc = _make_manifest()
+        bad_doc["weights_sha256"] = trailing_nl_sha
+        rep_bad = l2a.audit_l2_manifest_dict(bad_doc, source="trailing-nl-sha.json")
+        self.assertFalse(rep_bad.passed, msg="weights_sha256 com `\\n` final deve ser rejeitado.")
+        self.assertTrue(
+            any(v.code == l2a.ERR_SCHEMA_VIOLATION for v in rep_bad.violations),
+            msg=rep_bad.violations,
+        )
+
+    def test_no_assert_statements_in_audit_module_and_cli_works_under_python_O(self) -> None:
+        """Falha se `check_l2_manifest_audit.py` mantiver `assert` removível por `python -O`."""
+        audit_path = ROOT / "scripts" / "check_l2_manifest_audit.py"
+        tree = ast.parse(audit_path.read_text(encoding="utf-8"), filename=str(audit_path))
+        assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(
+            assert_lines,
+            [],
+            msg=f"scripts/check_l2_manifest_audit.py não deve usar `assert` (linhas: {assert_lines}).",
+        )
+
+        ok_proc = subprocess.run(
+            [sys.executable, "-O", str(audit_path), "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+        ok_payload = json.loads(ok_proc.stdout)
+        self.assertTrue(ok_payload["passed"])
+        self.assertEqual(ok_payload["builtin_s5_self_check"], "PASS")
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_manifest = Path(td) / "overflow-under-O.json"
+            bad_manifest.write_text(
+                json.dumps(_make_manifest()).replace(
+                    '"claimed_accuracy": 1.0', '"claimed_accuracy": 1e309', 1
+                ),
+                encoding="utf-8",
+            )
+            fail_proc = subprocess.run(
+                [sys.executable, "-O", str(audit_path), "--manifest", str(bad_manifest)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_proc.returncode, 1, msg=fail_proc.stdout)
+            self.assertIn(l2a.ERR_INVALID_JSON, fail_proc.stderr)
 
 
 class L2ManifestAuditCiConsumerContractTests(unittest.TestCase):

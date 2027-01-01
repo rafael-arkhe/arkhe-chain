@@ -6,6 +6,7 @@ license.workspace = true
 description = "Gateway federado de E-stop e relayer de heartbeat on-chain sobre arkhe-safety-daemon, arkhe-jules-safety-sidecar e arkhe."
 
 [dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
@@ -33,7 +34,6 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tracing.workspace = true
 
 [dev-dependencies]
-arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }

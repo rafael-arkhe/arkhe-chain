@@ -3,7 +3,7 @@
   "info": {
     "title": "Arkhe Runtime Core HTTP API",
     "version": "1.0.0",
-    "description": "Contrato OpenAPI 3.1 das 20 rotas core do arkhe-runtime (saúde, submissão governada de trabalho, evidências e objetos canônicos imutáveis com ETag/Cache-Control/304, retenção, calibração, adaptador de borda e orquestração cognitiva)."
+    "description": "Contrato OpenAPI 3.1 das 19 rotas core do arkhe-runtime (saúde, submissão governada de trabalho, evidências e objetos canônicos imutáveis com ETag/Cache-Control/304, retenção, calibração, adaptador de borda e orquestração cognitiva)."
   },
   "security": [
     {
@@ -551,46 +551,6 @@
         }
       }
     },
-    "/v1/work/simple": {
-      "post": {
-        "operationId": "submitSimpleWork",
-        "summary": "Adaptador de borda que traduz prompt/capacidade em ProposedWork canônico sem contornar verificação formal",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SimpleWorkRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Resultado da execução governada com campos normalizados de borda",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkSubmissionResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequestError"
-          },
-          "401": {
-            "$ref": "#/components/responses/UnauthorizedError"
-          },
-          "403": {
-            "$ref": "#/components/responses/ForbiddenError"
-          },
-          "503": {
-            "$ref": "#/components/responses/ServiceUnavailableError"
-          }
-        }
-      }
-    },
     "/v1/cognition/handoff": {
       "post": {
         "operationId": "submitCognitionHandoff",
@@ -976,44 +936,6 @@
           },
           "authenticated_nonce_hex": {
             "type": ["string", "null"]
-          }
-        }
-      },
-      "SimpleWorkRequest": {
-        "type": "object",
-        "required": ["prompt", "capability"],
-        "properties": {
-          "prompt": {
-            "type": "string"
-          },
-          "capability": {
-            "type": "string"
-          },
-          "trust_anchor": {
-            "type": ["string", "null"]
-          },
-          "telemetry": {
-            "type": ["object", "null"]
-          },
-          "telemetry_attestation": {
-            "type": ["object", "null"]
-          },
-          "worker_record": {
-            "type": ["object", "null"]
-          },
-          "review_decision": {
-            "type": ["object", "null"]
-          },
-          "human_review": {
-            "type": ["object", "null"]
-          },
-          "phi_c": {
-            "type": ["number", "null"],
-            "description": "Sinal opcional de coerência constitucional Φ_C na banda Gap-1 (0.577350 < Φ_C <= 0.999900) para avaliação estrita de INV-ARKHE-17."
-          },
-          "declared_effect": {
-            "type": ["string", "null"],
-            "description": "Efeito constitucional não-predatório opcional declarado na Camada 0 (ex.: prepare_release) para avaliação estrita de INV-ARKHE-17."
           }
         }
       },

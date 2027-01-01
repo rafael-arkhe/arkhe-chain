@@ -2,11 +2,129 @@
 //! `arkhe-solana-swap-gateway`, `arkhe-ap2-role`) ao pipeline governado do `arkhe-runtime`
 //! por meio da crate compartilhada `arkhe-runtime-client`.
 
+use std::fs;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_runtime_client::{
-    ArkheRuntimeClient, ProposedWork, RuntimeClientError, WorkExecutionResponse,
+    validate_adapter_manifest_id, AgiProtocolDispatchEnvelope, AgiProtocolVerifier,
+    ArkheRuntimeClient, ProposedWork, RuntimeClientError, StatefulAgiProtocolVerifier,
+    TauEpistemicLabel, TelemetryInput, WorkExecutionResponse,
 };
+
+/// Submissão tipada e fail-closed de uma ação protegida ao pipeline canônico `POST /v1/work`
+/// (`ProposedWork::try_from_protected_prompt`).
+///
+/// Exige explicitamente rótulo epistêmico `τ` não auto-autorizante, identificador lexical P9
+/// (`adapter_manifest_id`) e envelope canônico `AgiProtocolDispatchEnvelope` (`P8 -> P7-HLC -> P6`),
+/// proibindo a fabricação sintética de telemetria quando `telemetry` for `None`.
+#[derive(Debug, Clone)]
+pub struct ProtectedActionSubmission {
+    pub capability: String,
+    pub action_summary: String,
+    pub trust_anchor: Option<String>,
+    pub tau_epistemic_label: TauEpistemicLabel,
+    pub adapter_manifest_id: String,
+    pub agi_protocol_envelope: AgiProtocolDispatchEnvelope,
+    pub telemetry: Option<TelemetryInput>,
+}
+
+impl ProtectedActionSubmission {
+    /// Carrega e valida os campos obrigatórios de uma ação protegida a partir de flags CLI
+    /// com fallback para `ARKHE_TAU_LABEL`/`ARKHE_TAU_EPISTEMIC_LABEL`, `ARKHE_ADAPTER_MANIFEST_ID`
+    /// e `ARKHE_AGI_PROTOCOL_ENVELOPE_FILE`/`ARKHE_AGI_PROTOCOL_ENVELOPE_PATH`. Falha fechado se
+    /// qualquer campo obrigatório estiver ausente ou inválido, sem fabricar telemetria sintética.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cli_or_env(
+        capability: impl Into<String>,
+        action_summary: impl Into<String>,
+        trust_anchor: Option<String>,
+        tau_label: Option<String>,
+        adapter_manifest_id: Option<String>,
+        agi_protocol_envelope_file: Option<PathBuf>,
+        telemetry_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let tau_raw = tau_label
+            .or_else(|| std::env::var("ARKHE_TAU_LABEL").ok())
+            .or_else(|| std::env::var("ARKHE_TAU_EPISTEMIC_LABEL").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                "FAIL_CLOSED: --tau-label/--tau-epistemic-label ou ARKHE_TAU_LABEL/ARKHE_TAU_EPISTEMIC_LABEL é obrigatório para submissões protegidas"
+                    .to_string()
+            })?;
+        let tau_epistemic_label = tau_raw
+            .parse::<TauEpistemicLabel>()
+            .map_err(|err| format!("FAIL_CLOSED: {err}"))?;
+
+        let manifest_id = adapter_manifest_id
+            .or_else(|| std::env::var("ARKHE_ADAPTER_MANIFEST_ID").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                "FAIL_CLOSED: --adapter-manifest-id ou ARKHE_ADAPTER_MANIFEST_ID é obrigatório para submissões protegidas"
+                    .to_string()
+            })?;
+        validate_adapter_manifest_id(&manifest_id)
+            .map_err(|err| format!("FAIL_CLOSED: --adapter-manifest-id inválido: {err}"))?;
+
+        let envelope_path = agi_protocol_envelope_file
+            .or_else(|| {
+                std::env::var("ARKHE_AGI_PROTOCOL_ENVELOPE_FILE")
+                    .ok()
+                    .or_else(|| std::env::var("ARKHE_AGI_PROTOCOL_ENVELOPE_PATH").ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                "FAIL_CLOSED: --agi-protocol-envelope-file/--agi-protocol-envelope ou ARKHE_AGI_PROTOCOL_ENVELOPE_FILE/ARKHE_AGI_PROTOCOL_ENVELOPE_PATH é obrigatório para submissões protegidas"
+                    .to_string()
+            })?;
+        let envelope_raw = fs::read_to_string(&envelope_path).map_err(|err| {
+            format!(
+                "FAIL_CLOSED: falha ao ler AgiProtocolDispatchEnvelope em `{}`: {err}",
+                envelope_path.display()
+            )
+        })?;
+        let agi_protocol_envelope: AgiProtocolDispatchEnvelope =
+            serde_json::from_str(&envelope_raw).map_err(|err| {
+                format!(
+                    "FAIL_CLOSED: JSON inválido para AgiProtocolDispatchEnvelope em `{}`: {err}",
+                    envelope_path.display()
+                )
+            })?;
+
+        let telemetry = match telemetry_path {
+            Some(path) => {
+                let raw = fs::read_to_string(&path).map_err(|err| {
+                    format!(
+                        "FAIL_CLOSED: falha ao ler TelemetryInput em `{}`: {err}",
+                        path.display()
+                    )
+                })?;
+                let parsed: TelemetryInput = serde_json::from_str(&raw).map_err(|err| {
+                    format!(
+                        "FAIL_CLOSED: JSON inválido para TelemetryInput em `{}`: {err}",
+                        path.display()
+                    )
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            capability: capability.into(),
+            action_summary: action_summary.into(),
+            trust_anchor,
+            tau_epistemic_label,
+            adapter_manifest_id: manifest_id,
+            agi_protocol_envelope,
+            telemetry,
+        })
+    }
+}
 
 /// Configuração opcional para encaminhamento de ações protegidas ao `arkhe-runtime`.
 #[derive(Debug, Clone)]
@@ -84,24 +202,33 @@ impl CanonicalPipelineClient {
         &self.client
     }
 
-    /// Submete uma ação protegida tipada ao endpoint canônico `/v1/work`.
+    /// Submete uma ação protegida tipada ao endpoint canônico `/v1/work` usando
+    /// `ProposedWork::try_from_protected_prompt` e validando a cadeia `AgiProtocolDispatchEnvelope`
+    /// (`P8 -> P7-HLC -> P6`) contra o relógio atual em modo fail-closed antes do envio HTTP,
+    /// preservando `telemetry` sem fabricação sintética.
     pub async fn submit_protected_action(
         &self,
-        capability: &str,
-        action_summary: &str,
-        trust_anchor: Option<&str>,
+        submission: &ProtectedActionSubmission,
     ) -> Result<WorkExecutionResponse, RuntimeClientError> {
-        let now = SystemTime::now()
+        let now_duration = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let work = ProposedWork::from_prompt(
+            .unwrap_or_default();
+        let observed_physical_ms = now_duration.as_millis() as u64;
+        StatefulAgiProtocolVerifier::new()
+            .verify_chain(&submission.agi_protocol_envelope, observed_physical_ms)?;
+
+        let now = now_duration.as_secs() as i64;
+        let work = ProposedWork::try_from_protected_prompt(
             self.actor.clone(),
-            action_summary,
-            capability,
-            trust_anchor,
+            &submission.action_summary,
+            &submission.capability,
+            submission.trust_anchor.as_deref(),
             now,
-        );
+            submission.tau_epistemic_label,
+            submission.adapter_manifest_id.clone(),
+            submission.agi_protocol_envelope.clone(),
+            submission.telemetry.clone(),
+        )?;
         self.client.submit_work(&work).await
     }
 }

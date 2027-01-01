@@ -355,3 +355,214 @@ def test_fleet_quarantine_lazy_reexport_and_action_gate_client_isolation() -> No
             __import__("arkhe_runtime"),
             "__nonexistent_lazy_symbol_for_pep562_check__",
         )
+
+
+def test_presto_claim_boundary_works_without_numpy() -> None:
+    """Trava anti-overclaim PRESTO (`PrestoClaimAndStatVerdict` + `DriftEnvelope`) opera 100% stdlib-only sem `numpy`."""
+    import os
+    import subprocess
+    import sys
+
+    for label, extra_blocks in (
+        (
+            "sem numpy, com reality_compiler canônico",
+            "sys.modules['numpy'] = None; ",
+        ),
+        (
+            "sem numpy e sem reality_compiler (fallback fail-closed stdlib-only)",
+            (
+                "sys.modules['numpy'] = None; "
+                "sys.modules['reality_compiler'] = None; "
+                "sys.modules['reality_compiler.presto_telemetry_contract'] = None; "
+            ),
+        ),
+    ):
+        probe = (
+            "import sys; "
+            f"{extra_blocks}"
+            "from arkhe_runtime.mlops_tracking import ("
+            "  DriftEnvelope, DriftVerdictStatus, EvalRunRecord, "
+            "  PrestoClaimAndStatVerdict, evaluate_drift_envelope, "
+            "  evaluate_presto_claim_boundary, "
+            "  PRESTO_REASON_EPISTEMIC_OVERCLAIM, PRESTO_REASON_MISSING_STAT_RECEIPT"
+            "); "
+            "verdict = evaluate_presto_claim_boundary("
+            "  model_or_report_id='probe-no-numpy', "
+            "  dataset_kind='travis_torrent', "
+            "  claimed_scope='PRODUCTION_UPTIME_CAUSAL'"
+            "); "
+            "assert isinstance(verdict, PrestoClaimAndStatVerdict); "
+            "assert verdict.passed is False; "
+            "assert PRESTO_REASON_EPISTEMIC_OVERCLAIM in verdict.reasons; "
+            "env = DriftEnvelope(require_presto_claim_boundary=True); "
+            "rec_bad = EvalRunRecord("
+            "  run_id='run-no-numpy-overclaim', "
+            "  experiment_name='presto-stdlib', "
+            "  commit_sha='a' * 40, "
+            "  model_id='arkhe-sdlc-v1', "
+            "  model_version='v1.0.0', "
+            "  dataset_manifest_blake3='9' * 64, "
+            "  weights_sha256='7' * 64, "
+            "  params={'mode': 'stdlib'}, "
+            "  metrics={'latency_p99_ms': 40.0, 'embedding_drift_psi': 0.05}, "
+            "  recorded_at=1760300000, "
+            "  presto_dataset_kind='synthetic_gaussian_copula', "
+            "  presto_claimed_scope='PRODUCTION_UPTIME_CAUSAL', "
+            "  presto_stat_validation_receipt_digest='c' * 64"
+            "); "
+            "v_bad = evaluate_drift_envelope(rec_bad, env, checked_at=1760300010); "
+            "assert v_bad.passed is False; "
+            "assert v_bad.status is DriftVerdictStatus.REJECTED_PRESTO_CLAIM_BOUNDARY; "
+            "assert PRESTO_REASON_EPISTEMIC_OVERCLAIM in v_bad.reasons; "
+            "rec_missing = EvalRunRecord("
+            "  run_id='run-no-numpy-missing-stat', "
+            "  experiment_name='presto-stdlib', "
+            "  commit_sha='a' * 40, "
+            "  model_id='arkhe-sdlc-v1', "
+            "  model_version='v1.0.0', "
+            "  dataset_manifest_blake3='9' * 64, "
+            "  weights_sha256='7' * 64, "
+            "  params={'mode': 'stdlib'}, "
+            "  metrics={'latency_p99_ms': 40.0, 'embedding_drift_psi': 0.05}, "
+            "  recorded_at=1760300000, "
+            "  presto_dataset_kind='perfherder', "
+            "  presto_claimed_scope='BENCHMARK_DIAGNOSTIC'"
+            "); "
+            "v_missing = evaluate_drift_envelope(rec_missing, env, checked_at=1760300010); "
+            "assert v_missing.passed is False; "
+            "assert PRESTO_REASON_MISSING_STAT_RECEIPT in v_missing.reasons; "
+            "rec_ok = EvalRunRecord("
+            "  run_id='run-no-numpy-ok', "
+            "  experiment_name='presto-stdlib', "
+            "  commit_sha='a' * 40, "
+            "  model_id='arkhe-sdlc-v1', "
+            "  model_version='v1.0.0', "
+            "  dataset_manifest_blake3='9' * 64, "
+            "  weights_sha256='7' * 64, "
+            "  params={'mode': 'stdlib'}, "
+            "  metrics={'latency_p99_ms': 40.0, 'embedding_drift_psi': 0.05}, "
+            "  recorded_at=1760300000, "
+            "  presto_dataset_kind='perfherder', "
+            "  presto_claimed_scope='BENCHMARK_DIAGNOSTIC', "
+            "  presto_stat_validation_receipt_digest='c' * 64"
+            "); "
+            "v_ok = evaluate_drift_envelope(rec_ok, env, checked_at=1760300010); "
+            "assert v_ok.passed is True; "
+            "assert v_ok.status is DriftVerdictStatus.PASS"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Falha na trava PRESTO sem numpy ({label}): {proc.stderr or proc.stdout}"
+        )
+
+
+def test_pdm_epistemic_boundary_single_ssot_without_numpy() -> None:
+    """Consumidor PdM em `mlops_tracking` delega ao SSOT único `pdm_epistemic_contract` sem `numpy` e sob `-O`."""
+    import os
+    import subprocess
+    import sys
+
+    probe_ssot = "\n".join(
+        [
+            "import sys",
+            "sys.modules['numpy'] = None",
+            "import reality_compiler.presto_telemetry_contract as presto_mod",
+            "import reality_compiler.pdm_epistemic_contract as pdm_mod",
+            "from arkhe_runtime.mlops_tracking import (",
+            "    PDM_REASON_EPISTEMIC_OVERCLAIM,",
+            "    PdmEpistemicBoundaryVerdict,",
+            "    evaluate_pdm_epistemic_boundary,",
+            ")",
+            "if hasattr(presto_mod, 'enforce_pdm_epistemic_boundary'):",
+            "    raise SystemExit('split-brain: presto_telemetry_contract ainda expoe enforce_pdm_epistemic_boundary')",
+            "if not hasattr(pdm_mod, 'enforce_pdm_epistemic_boundary'):",
+            "    raise SystemExit('SSOT pdm_epistemic_contract ausente')",
+            "v_overclaim = evaluate_pdm_epistemic_boundary(",
+            "    model_or_report_id='cmapss-overclaim-probe',",
+            "    dataset_context='generic_benchmark_cmapss',",
+            "    task_output='rul_estimation',",
+            "    claimed_scope='CRITICAL_DOMAIN_DEPLOYMENT',",
+            "    metrics={'accuracy': 0.96, 'rmse': 9.1},",
+            ")",
+            "if not isinstance(v_overclaim, PdmEpistemicBoundaryVerdict):",
+            "    raise SystemExit('veredito nao implementa PdmEpistemicBoundaryVerdict')",
+            "if v_overclaim.passed is not False or PDM_REASON_EPISTEMIC_OVERCLAIM not in v_overclaim.reasons:",
+            "    raise SystemExit(f'overclaim nao bloqueado: {v_overclaim!r}')",
+            "v_short = evaluate_pdm_epistemic_boundary(",
+            "    model_or_report_id='maritime-short-window-probe',",
+            "    dataset_context='critical_domain_maritime',",
+            "    task_output='rul_estimation',",
+            "    claimed_scope='CRITICAL_DOMAIN_DEPLOYMENT',",
+            "    metrics={'mttr_hours': 2.0, 'mtbf': 500.0, 'oee': 0.9, 'operational_efficiency_delta': 0.11, 'false_alarm_rate': 0.02},",
+            "    longitudinal_field_days=120,",
+            "    observed_failure_cycles=3,",
+            "    asset_cohort_size=2,",
+            "    xai_disclosure={'method': 'SHAP', 'auditable_artifact_uri': 'sha256:abc', 'human_operator_reviewed': True, 'feature_attribution_summary': ('vib_rms',)},",
+            ")",
+            "if v_short.passed is not False or PDM_REASON_EPISTEMIC_OVERCLAIM not in v_short.reasons:",
+            "    raise SystemExit(f'janela < 180d nao bloqueada em dominio critico: {v_short!r}')",
+            "v_ok = evaluate_pdm_epistemic_boundary(",
+            "    model_or_report_id='maritime-valid-probe',",
+            "    dataset_context='critical_domain_maritime',",
+            "    task_output='rul_estimation',",
+            "    claimed_scope='CRITICAL_DOMAIN_DEPLOYMENT',",
+            "    metrics={'mttr_hours': 2.0, 'mtbf': 500.0, 'oee': 0.9, 'operational_efficiency_delta': 0.11, 'false_alarm_rate': 0.02},",
+            "    longitudinal_field_days=180,",
+            "    observed_failure_cycles=3,",
+            "    asset_cohort_size=2,",
+            "    xai_disclosure={'method': 'SHAP', 'auditable_artifact_uri': 'sha256:abc', 'human_operator_reviewed': True, 'feature_attribution_summary': ('vib_rms',)},",
+            ")",
+            "if v_ok.passed is not True or v_ok.contract_version != pdm_mod.PDM_CONTRACT_VERSION:",
+            "    raise SystemExit(f'promocao valida rejeitada: {v_ok!r}')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe_ssot],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Falha no consumidor PdM SSOT sem numpy (-O): {proc.stderr or proc.stdout}"
+    )
+
+    probe_unavailable = "\n".join(
+        [
+            "import sys",
+            "sys.modules['numpy'] = None",
+            "sys.modules['reality_compiler'] = None",
+            "sys.modules['reality_compiler.pdm_epistemic_contract'] = None",
+            "from arkhe_runtime.mlops_tracking import (",
+            "    PDM_REASON_CONTRACT_UNAVAILABLE,",
+            "    evaluate_pdm_epistemic_boundary,",
+            ")",
+            "v = evaluate_pdm_epistemic_boundary(",
+            "    model_or_report_id='pdm-no-ssot-probe',",
+            "    dataset_context='longitudinal_field',",
+            "    task_output='failure_prediction',",
+            "    claimed_scope='OPERATIONAL_FIELD_READY',",
+            "    metrics={'mttr_hours': 2.0, 'operational_efficiency_delta': 0.1},",
+            "    longitudinal_field_days=120,",
+            "    observed_failure_cycles=2,",
+            ")",
+            "if v.passed is not False or PDM_REASON_CONTRACT_UNAVAILABLE not in v.reasons:",
+            "    raise SystemExit(f'falha em modo fail-closed sem SSOT: {v!r}')",
+        ]
+    )
+    proc_unavail = subprocess.run(
+        [sys.executable, "-O", "-c", probe_unavailable],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        check=False,
+    )
+    assert proc_unavail.returncode == 0, (
+        f"Falha no fallback fail-closed PdM sem SSOT (-O): {proc_unavail.stderr or proc_unavail.stdout}"
+    )

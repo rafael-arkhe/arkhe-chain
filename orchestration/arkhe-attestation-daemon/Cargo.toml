@@ -14,9 +14,11 @@ arkhe-health = { workspace = true, features = ["ipc"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-mmr.workspace = true
 arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
+arkhe-safety-transport.workspace = true
 arkhe-supervisor = { workspace = true, features = ["unix-ipc"] }
 arkhe-tee = { workspace = true, features = ["model-attestation"] }
 arkhe-telemetry = { workspace = true }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 clap.workspace = true
 ed25519-dalek.workspace = true

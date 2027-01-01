@@ -149,6 +149,67 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool_broker.strict_loopback_http_url(bad_url)
 
+    def test_strict_https_or_loopback_url_contract(self):
+        import tool_broker
+
+        for good_url in (
+            "https://kms.example/sign",
+            "https://kms.example:8443/v1/sign",
+            "https://tsa.example/rfc3161",
+            "https://127.0.0.1:8443/sign",
+            "https://[::1]:8443/sign",
+            "http://127.0.0.1:8080/sign",
+            "http://localhost:8080/sign",
+            "http://[::1]:8080/sign",
+            "http://localhost",
+        ):
+            with self.subTest(good_url=good_url):
+                self.assertEqual(
+                    tool_broker.strict_https_or_loopback_url(good_url, "endpoint"),
+                    good_url,
+                )
+
+        for bad_url in (
+            None,
+            123,
+            "",
+            "   ",
+            " https://kms.example/sign",
+            "https://kms.example/sign ",
+            "https://kms.example/sign\r\nX-Injected: 1",
+            "https://kms.example/sign\n",
+            "https://kms.example/sign\t",
+            "https://kms.example/sign\x00",
+            "https://kms.example/sign\u200b",
+            "https://kms.example/cafe\u0301",
+            "https://kms.example/a b",
+            "https://",
+            "https:///sign",
+            "https://:443/sign",
+            "ftp://kms.example/sign",
+            "file:///etc/passwd",
+            "https://kms.example:",
+            "https://kms.example:0/sign",
+            "https://kms.example:65536/sign",
+            "https://kms.example:abc/sign",
+            "https://user:pass@kms.example/sign",
+            "https://@kms.example/sign",
+            "http://127.0.0.1@evil.example/sign",
+            "http://user@127.0.0.1:8080/sign",
+            "http://:@localhost:8080/sign",
+            "http://kms.example/sign",
+            "http://127.0.0.1.evil.example/sign",
+            "http://localhost.evil.example/sign",
+            "http://[::1].evil.example/sign",
+            "http://127.0.0.2:8080/sign",
+            "http://0.0.0.0:8080/sign",
+            "http://127.0.0.1\\@evil.example/sign",
+            "http://[::1/sign",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    tool_broker.strict_https_or_loopback_url(bad_url, "endpoint")
+
     def test_settle_tokens_rejects_boolean_grants_and_preserves_reservation(self):
         broker = ToolBroker(self.limits)
         grant_zero = broker.reserve_tokens(5)

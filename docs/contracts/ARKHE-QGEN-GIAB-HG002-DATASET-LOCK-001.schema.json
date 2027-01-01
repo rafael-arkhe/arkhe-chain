@@ -1,0 +1,1786 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:schema:arkhe-qgen-giab-hg002-dataset-lock-001:v0.1",
+  "title": "QgenHg002DatasetLockManifest",
+  "description": "Schema fechado (JSON Schema Draft 2020-12, fail-closed) para o manifesto qgen_hg002_dataset_lock.json do contrato ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1 (QGEN-SRQ-001).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_name",
+    "contract_id",
+    "srq_id",
+    "veredito",
+    "epistemic_levels",
+    "final_state_flags",
+    "scope",
+    "compatibility",
+    "containers",
+    "artifacts",
+    "fastq_entry_schema_fields",
+    "fastq_integrity_states",
+    "fastq_entries_example"
+  ],
+  "properties": {
+    "manifest_name": {
+      "const": "qgen_hg002_dataset_lock.json",
+      "description": "Nome canônico do manifesto de trava de dataset GIAB HG002."
+    },
+    "contract_id": {
+      "const": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1",
+      "description": "Identificador normativo do contrato de trava de dataset."
+    },
+    "srq_id": {
+      "const": "QGEN-SRQ-001",
+      "description": "Identificador da questão de pesquisa científica associada."
+    },
+    "veredito": {
+      "const": "SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED",
+      "description": "Veredito normativo literal de rascunho especificado sem lock criptográfico ou autorização de execução."
+    },
+    "epistemic_levels": {
+      "type": "array",
+      "description": "Separação epistêmica obrigatória em 4 níveis canônicos sem promoção implícita (QGEN-DL-I03).",
+      "minItems": 4,
+      "maxItems": 4,
+      "uniqueItems": true,
+      "prefixItems": [
+        {
+          "const": "IDENTIDADE_SELECIONADA"
+        },
+        {
+          "const": "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL"
+        },
+        {
+          "const": "INTEGRIDADE_VERIFICADA_LOCALMENTE"
+        },
+        {
+          "const": "LOCK_CRIPTOGRAFICO"
+        }
+      ],
+      "items": false
+    },
+    "final_state_flags": {
+      "type": "object",
+      "description": "Travas de estado final obrigatórias (38 flags literais imutáveis em SPECIFIED_DRAFT).",
+      "additionalProperties": false,
+      "required": [
+        "DOCUMENT",
+        "DOCUMENT_STATUS",
+        "DOCUMENT_AUTHORIZATION",
+        "SAMPLE",
+        "READ_DATASET",
+        "EXPECTED_READ_PAIRS",
+        "EXPECTED_FASTQ_FILES",
+        "FASTQ_INVENTORY",
+        "FASTQ_SIZES",
+        "FASTQ_SHA256",
+        "REFERENCE",
+        "REFERENCE_ACCESSION",
+        "REFERENCE_PROFILE",
+        "REFERENCE_SHA256",
+        "TRUTH_SET",
+        "TRUTH_SET_ROLE",
+        "TRUTH_VCF_SHA256",
+        "TRUTH_TBI_SHA256",
+        "TRUTH_BED_SHA256",
+        "DEEPVARIANT_OCI_DIGEST",
+        "GATK_OCI_DIGEST",
+        "BWA_MEM2_OCI_DIGEST",
+        "SAMTOOLS_OCI_DIGEST",
+        "BCFTOOLS_OCI_DIGEST",
+        "HTSLIB_OCI_DIGEST",
+        "MODEL_SHA256",
+        "DATASET_ACQUISITION",
+        "DATASET_INTEGRITY",
+        "ASSEMBLY_COMPATIBILITY",
+        "FORMAT_COMPATIBILITY",
+        "DATASET_LOCK",
+        "IMPLEMENTATION",
+        "EXECUTION",
+        "CPU_GPU_ALLOCATION",
+        "TESTS",
+        "RESULTS",
+        "HOMOLOGATION",
+        "FREEZE"
+      ],
+      "properties": {
+        "DOCUMENT": {
+          "const": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1"
+        },
+        "DOCUMENT_STATUS": {
+          "const": "SPECIFIED_DRAFT"
+        },
+        "DOCUMENT_AUTHORIZATION": {
+          "const": "AUTHORIZED"
+        },
+        "SAMPLE": {
+          "const": "HG002_NA24385"
+        },
+        "READ_DATASET": {
+          "const": "ILLUMINA_WGS_2X250"
+        },
+        "EXPECTED_READ_PAIRS": {
+          "const": "34"
+        },
+        "EXPECTED_FASTQ_FILES": {
+          "const": "68"
+        },
+        "FASTQ_INVENTORY": {
+          "const": "MULTI_CHANNEL_COUNT_REPRODUCED"
+        },
+        "FASTQ_SIZES": {
+          "const": "NOT_OBSERVED"
+        },
+        "FASTQ_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "REFERENCE": {
+          "const": "GRCH38"
+        },
+        "REFERENCE_ACCESSION": {
+          "const": "GCA_000001405.15"
+        },
+        "REFERENCE_PROFILE": {
+          "const": "NO_ALT_ANALYSIS_SET"
+        },
+        "REFERENCE_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "TRUTH_SET": {
+          "const": "GIAB_V4.2.1"
+        },
+        "TRUTH_SET_ROLE": {
+          "const": "LEGACY_COMPATIBILITY_TRACK"
+        },
+        "TRUTH_VCF_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "TRUTH_TBI_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "TRUTH_BED_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "DEEPVARIANT_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "GATK_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "BWA_MEM2_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "SAMTOOLS_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "BCFTOOLS_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "HTSLIB_OCI_DIGEST": {
+          "const": "REGISTRY_API_VERIFIED"
+        },
+        "MODEL_SHA256": {
+          "const": "NOT_COMPUTED"
+        },
+        "DATASET_ACQUISITION": {
+          "const": "NOT_AUTHORIZED"
+        },
+        "DATASET_INTEGRITY": {
+          "const": "NOT_VERIFIED"
+        },
+        "ASSEMBLY_COMPATIBILITY": {
+          "const": "NOT_VERIFIED"
+        },
+        "FORMAT_COMPATIBILITY": {
+          "const": "NOT_TESTED"
+        },
+        "DATASET_LOCK": {
+          "const": "NOT_ESTABLISHED"
+        },
+        "IMPLEMENTATION": {
+          "const": "NOT_AUTHORIZED"
+        },
+        "EXECUTION": {
+          "const": "NOT_AUTHORIZED"
+        },
+        "CPU_GPU_ALLOCATION": {
+          "const": "NONE"
+        },
+        "TESTS": {
+          "const": "NOT_RUN"
+        },
+        "RESULTS": {
+          "const": "NONE"
+        },
+        "HOMOLOGATION": {
+          "const": "NOT_ESTABLISHED"
+        },
+        "FREEZE": {
+          "const": "NOT_AUTHORIZED"
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "description": "Escopo normativo do dataset HG002, referência GRCh38 sem contigs ALT, truth set GIAB_V4.2.1 e isolamento da trilha GIAB_V5.0Q.",
+      "additionalProperties": false,
+      "required": [
+        "sample",
+        "read_dataset",
+        "read_index_reference",
+        "reads_directory",
+        "lanes",
+        "chunks",
+        "expected_read_pairs",
+        "expected_fastq_files",
+        "documentary_index_verification",
+        "reference",
+        "truth_set",
+        "isolated_alternate_track"
+      ],
+      "properties": {
+        "sample": {
+          "const": "HG002_NA24385"
+        },
+        "read_dataset": {
+          "const": "ILLUMINA_WGS_2X250"
+        },
+        "read_index_reference": {
+          "const": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002"
+        },
+        "reads_directory": {
+          "const": "NIST_Illumina_2x250bps/reads/"
+        },
+        "lanes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "prefixItems": [
+            {
+              "const": "L001"
+            },
+            {
+              "const": "L002"
+            }
+          ],
+          "items": false
+        },
+        "chunks": {
+          "const": "001..017"
+        },
+        "expected_read_pairs": {
+          "const": 34
+        },
+        "expected_fastq_files": {
+          "const": 68
+        },
+        "documentary_index_verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "verification_date_utc",
+            "epistemic_level",
+            "reads_directory_url",
+            "reads_directory_flat_files",
+            "reads_directory_fastq_files",
+            "reads_directory_auxiliary_files",
+            "data_indexes_url",
+            "trio_index",
+            "hg002_index",
+            "independent_dual_parse_match",
+            "trio_hg002_subset_exact_match",
+            "reads_vs_index_symmetric_diff_count"
+          ],
+          "properties": {
+            "verification_date_utc": {
+              "const": "2026-12-31"
+            },
+            "epistemic_level": {
+              "const": "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL"
+            },
+            "reads_directory_url": {
+              "const": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_Illumina_2x250bps/reads/"
+            },
+            "reads_directory_flat_files": {
+              "const": 70
+            },
+            "reads_directory_fastq_files": {
+              "const": 68
+            },
+            "reads_directory_auxiliary_files": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "prefixItems": [
+                {
+                  "const": "004to016corrected.md5sum"
+                },
+                {
+                  "const": "md5_orig"
+                }
+              ],
+              "items": false
+            },
+            "data_indexes_url": {
+              "const": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_indexes/AshkenazimTrio/"
+            },
+            "trio_index": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_name",
+                "size_bytes",
+                "sha256",
+                "last_modified_gmt",
+                "total_pairs",
+                "hg002_pairs",
+                "hg003_pairs",
+                "hg004_pairs"
+              ],
+              "properties": {
+                "file_name": {
+                  "const": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated"
+                },
+                "size_bytes": {
+                  "const": 32571
+                },
+                "sha256": {
+                  "const": "217cc110c3e1fe5170c8af4c69523fffc75c6745603a717776cba290fe71aee2",
+                  "description": "SHA-256 do snapshot documental do sequence.index do trio na allowlist estrita (Nível 2)."
+                },
+                "last_modified_gmt": {
+                  "const": "Thu, 06 Apr 2023 19:08:29 GMT"
+                },
+                "total_pairs": {
+                  "const": 87
+                },
+                "hg002_pairs": {
+                  "const": 34
+                },
+                "hg003_pairs": {
+                  "const": 18
+                },
+                "hg004_pairs": {
+                  "const": 35
+                }
+              }
+            },
+            "hg002_index": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_name",
+                "size_bytes",
+                "sha256",
+                "last_modified_gmt",
+                "read_pairs",
+                "fastq_files",
+                "published_valid_md5_count"
+              ],
+              "properties": {
+                "file_name": {
+                  "const": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002"
+                },
+                "size_bytes": {
+                  "const": 12643
+                },
+                "sha256": {
+                  "const": "347040966e16a6c29b07336a8caefd43584fe24c1cee39459bbc9302769d1585",
+                  "description": "SHA-256 do snapshot documental do sequence.index dedicado HG002 na allowlist estrita (Nível 2)."
+                },
+                "last_modified_gmt": {
+                  "const": "Thu, 06 Apr 2023 19:10:19 GMT"
+                },
+                "read_pairs": {
+                  "const": 34
+                },
+                "fastq_files": {
+                  "const": 68
+                },
+                "published_valid_md5_count": {
+                  "const": 68
+                }
+              }
+            },
+            "independent_dual_parse_match": {
+              "const": true
+            },
+            "trio_hg002_subset_exact_match": {
+              "const": true
+            },
+            "reads_vs_index_symmetric_diff_count": {
+              "const": 0
+            }
+          }
+        },
+        "reference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "assembly",
+            "accession",
+            "profile",
+            "file_name",
+            "alt_contigs",
+            "hs38d1_decoys",
+            "hla_decoy_sequences",
+            "prohibited_substitutions",
+            "local_sha256"
+          ],
+          "properties": {
+            "assembly": {
+              "const": "GRCH38"
+            },
+            "accession": {
+              "const": "GCA_000001405.15"
+            },
+            "profile": {
+              "const": "NO_ALT_ANALYSIS_SET"
+            },
+            "file_name": {
+              "const": "GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz"
+            },
+            "alt_contigs": {
+              "const": "EXCLUDED"
+            },
+            "hs38d1_decoys": {
+              "const": "EXCLUDED"
+            },
+            "hla_decoy_sequences": {
+              "const": "NOT_INCLUDED"
+            },
+            "prohibited_substitutions": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "contains": {
+                "const": "GRCh38_full_analysis_set_plus_decoy_hla.fa"
+              }
+            },
+            "local_sha256": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        },
+        "truth_set": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "role",
+            "status",
+            "truth_vcf_source_md5_reported",
+            "truth_vcf_source_md5_evidence_level",
+            "truth_vcf_sha256",
+            "truth_tbi_sha256",
+            "truth_bed_sha256"
+          ],
+          "properties": {
+            "version": {
+              "const": "GIAB_V4.2.1"
+            },
+            "role": {
+              "const": "LEGACY_COMPATIBILITY_TRACK"
+            },
+            "status": {
+              "const": "DEPRECATED_FOR_HG002"
+            },
+            "truth_vcf_source_md5_reported": {
+              "const": "dc750b3807d4af1f7ffec852e9c2f771"
+            },
+            "truth_vcf_source_md5_evidence_level": {
+              "const": "SECONDARY_REFERENCE_CROSS_CHECK_ONLY"
+            },
+            "truth_vcf_sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "truth_tbi_sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "truth_bed_sha256": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        },
+        "isolated_alternate_track": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "truth_set",
+            "assembly",
+            "cross_track_mixing_allowed"
+          ],
+          "properties": {
+            "truth_set": {
+              "const": "GIAB_V5.0Q"
+            },
+            "assembly": {
+              "const": "T2T_HG002_V1.1"
+            },
+            "cross_track_mixing_allowed": {
+              "const": false
+            }
+          }
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "description": "Matriz documental de compatibilidade e separação rígida entre PIPELINE_A (DeepVariant) e PIPELINE_B (GATK).",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "pipelines"
+      ],
+      "properties": {
+        "status": {
+          "const": "DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED"
+        },
+        "pipelines": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "PIPELINE_A",
+            "PIPELINE_B"
+          ],
+          "properties": {
+            "PIPELINE_A": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "caller",
+                "aligner",
+                "utilities",
+                "evaluator",
+                "som_py"
+              ],
+              "properties": {
+                "caller": {
+                  "const": "DeepVariant 1.10.0"
+                },
+                "aligner": {
+                  "const": "BWA-MEM2 2.3"
+                },
+                "utilities": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "prefixItems": [
+                    {
+                      "const": "SAMtools 1.25"
+                    },
+                    {
+                      "const": "HTSlib 1.25"
+                    }
+                  ],
+                  "items": false
+                },
+                "evaluator": {
+                  "const": "hap.py 0.3.15"
+                },
+                "som_py": {
+                  "const": "OUT_OF_SCOPE"
+                }
+              }
+            },
+            "PIPELINE_B": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "caller",
+                "aligner",
+                "utilities",
+                "evaluator",
+                "som_py"
+              ],
+              "properties": {
+                "caller": {
+                  "const": "GATK 4.7.0.0"
+                },
+                "aligner": {
+                  "const": "BWA-MEM2 2.3"
+                },
+                "utilities": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "uniqueItems": true,
+                  "prefixItems": [
+                    {
+                      "const": "SAMtools 1.25"
+                    },
+                    {
+                      "const": "BCFtools 1.25"
+                    },
+                    {
+                      "const": "HTSlib 1.25"
+                    }
+                  ],
+                  "items": false
+                },
+                "evaluator": {
+                  "const": "hap.py 0.3.15"
+                },
+                "som_py": {
+                  "const": "OUT_OF_SCOPE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "containers": {
+      "type": "object",
+      "description": "Estado documental e de verificação local dos containers OCI das ferramentas candidatas.",
+      "additionalProperties": false,
+      "required": [
+        "deepvariant",
+        "gatk",
+        "bwa_mem2",
+        "samtools",
+        "bcftools",
+        "htslib",
+        "happy"
+      ],
+      "properties": {
+        "deepvariant": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "image",
+            "platform",
+            "oci_manifest_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "docker_hub_api_full_size_bytes",
+            "docker_hub_api_last_updated",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification",
+            "model_sha256"
+          ],
+          "properties": {
+            "version": {
+              "const": "1.10.0"
+            },
+            "image": {
+              "const": "google/deepvariant:1.10.0"
+            },
+            "platform": {
+              "const": "linux/amd64"
+            },
+            "oci_manifest_digest": {
+              "const": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
+              "description": "Digest OCI verificado via API direta do Docker Hub na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "DOCKER_HUB"
+            },
+            "digest_evidence": {
+              "const": "DOCKER_HUB_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_DOCKER_HUB_API"
+            },
+            "docker_hub_api_full_size_bytes": {
+              "const": 2105718981
+            },
+            "docker_hub_api_last_updated": {
+              "const": "2026-03-02T18:07:12.956633Z"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 3056
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            },
+            "model_sha256": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        },
+        "gatk": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "image",
+            "platform",
+            "components",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "docker_hub_api_full_size_bytes",
+            "docker_hub_api_last_updated",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
+          ],
+          "properties": {
+            "version": {
+              "const": "4.7.0.0"
+            },
+            "image": {
+              "const": "broadinstitute/gatk:4.7.0.0"
+            },
+            "platform": {
+              "const": "linux/amd64"
+            },
+            "components": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "prefixItems": [
+                {
+                  "const": "HTSJDK 5.0.0"
+                },
+                {
+                  "const": "Picard 3.5.0"
+                }
+              ],
+              "items": false
+            },
+            "oci_digest": {
+              "const": "sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
+              "description": "Digest OCI verificado via API direta do Docker Hub na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "DOCKER_HUB"
+            },
+            "digest_evidence": {
+              "const": "DOCKER_HUB_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_DOCKER_HUB_API"
+            },
+            "docker_hub_api_full_size_bytes": {
+              "const": 2490266320
+            },
+            "docker_hub_api_last_updated": {
+              "const": "2026-08-18T03:53:09.193585Z"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 2618
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            }
+          }
+        },
+        "bwa_mem2": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "release_tag",
+            "release_name",
+            "release_published_utc",
+            "release_url",
+            "release_asset",
+            "release_asset_size_bytes",
+            "oci_image",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification",
+            "executable_sha256"
+          ],
+          "properties": {
+            "version": {
+              "const": "2.3"
+            },
+            "release_tag": {
+              "const": "v2.3"
+            },
+            "release_name": {
+              "const": "Bwa-mem2-v2.3"
+            },
+            "release_published_utc": {
+              "const": "2025-06-30T08:18:36Z"
+            },
+            "release_url": {
+              "const": "https://github.com/bwa-mem2/bwa-mem2/releases/tag/v2.3"
+            },
+            "release_asset": {
+              "const": "bwa-mem2-2.3_x64-linux.tar.bz2"
+            },
+            "release_asset_size_bytes": {
+              "const": 3707862
+            },
+            "oci_image": {
+              "const": "quay.io/biocontainers/bwa-mem2:2.3--he70b90d_0"
+            },
+            "oci_digest": {
+              "const": "sha256:374f4b910b4b04d32772fccd4cab1cdcd0758356856a960cfa8b1edebfd38c9f",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 14778650
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Wed, 02 Jul 2025 22:15:36 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            },
+            "executable_sha256": {
+              "const": "NOT_COMPUTED"
+            }
+          }
+        },
+        "samtools": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "candidate_image",
+            "candidate_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
+          ],
+          "properties": {
+            "version": {
+              "const": "1.25"
+            },
+            "candidate_image": {
+              "const": "quay.io/biocontainers/samtools:1.25--h9dcdb79_0"
+            },
+            "candidate_digest": {
+              "const": "sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 50790766
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 27 Oct 2026 20:43:22 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            }
+          }
+        },
+        "bcftools": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "oci_image",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
+          ],
+          "properties": {
+            "version": {
+              "const": "1.25"
+            },
+            "oci_image": {
+              "const": "quay.io/biocontainers/bcftools:1.25--h118bc1c_1"
+            },
+            "oci_digest": {
+              "const": "sha256:8c35865074cbcbeb59217e9cf1f7819ccc12301811bf0c086d57b364f3fa175b",
+              "description": "Digest OCI (linux/amd64) verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 89101012
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Wed, 28 Oct 2026 02:03:02 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            }
+          }
+        },
+        "htslib": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "oci_image",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
+          ],
+          "properties": {
+            "version": {
+              "const": "1.25"
+            },
+            "oci_image": {
+              "const": "quay.io/biocontainers/htslib:1.25--ha79157c_0"
+            },
+            "oci_digest": {
+              "const": "sha256:23684fce065fca67fbfd8bba5c0cb8a8efa21cdb2035d6d13c1097bd94be55f7",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 50109908
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 27 Oct 2026 13:15:44 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 752
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            }
+          }
+        },
+        "happy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "som_py",
+            "oci_image",
+            "oci_digest",
+            "registry_source",
+            "digest_evidence",
+            "direct_registry_verification",
+            "quay_api_v1_size_bytes",
+            "quay_api_v1_is_manifest_list",
+            "quay_api_v1_last_modified",
+            "oci_manifest_media_type",
+            "oci_manifest_content_length",
+            "local_pull",
+            "local_digest_verification"
+          ],
+          "properties": {
+            "version": {
+              "const": "0.3.15"
+            },
+            "som_py": {
+              "const": "OUT_OF_SCOPE"
+            },
+            "oci_image": {
+              "const": "quay.io/biocontainers/hap.py:0.3.15--py27hcb73b3d_0"
+            },
+            "oci_digest": {
+              "const": "sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0",
+              "description": "Digest OCI verificado via API direta do registro Quay na allowlist estrita (Nível 2; sem pull local)."
+            },
+            "registry_source": {
+              "const": "QUAY_IO"
+            },
+            "digest_evidence": {
+              "const": "QUAY_REGISTRY_API_DIRECT"
+            },
+            "direct_registry_verification": {
+              "const": "VERIFIED_VIA_QUAY_API"
+            },
+            "quay_api_v1_size_bytes": {
+              "const": 233568516
+            },
+            "quay_api_v1_is_manifest_list": {
+              "const": false
+            },
+            "quay_api_v1_last_modified": {
+              "const": "Tue, 23 May 2023 12:52:25 -0000"
+            },
+            "oci_manifest_media_type": {
+              "const": "application/vnd.docker.distribution.manifest.v2+json"
+            },
+            "oci_manifest_content_length": {
+              "const": 947
+            },
+            "local_pull": {
+              "const": "NOT_PERFORMED"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            }
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "description": "Matriz normativa de artefatos DL-001..DL-013 sem hashes locais fabricados.",
+      "additionalProperties": false,
+      "required": [
+        "DL-001",
+        "DL-002",
+        "DL-003",
+        "DL-004",
+        "DL-005",
+        "DL-006",
+        "DL-007",
+        "DL-008",
+        "DL-009",
+        "DL-010",
+        "DL-011",
+        "DL-012",
+        "DL-013"
+      ],
+      "properties": {
+        "DL-001": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "read_index"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-002": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "fastq_L001_001_to_017"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-003": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "fastq_L002_001_to_017"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-004": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "reference_grch38_no_alt_fasta"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-005": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "reference_fai"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-006": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "reference_dict"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-007": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "bwa_mem2_indexes"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-008": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "truth_vcf_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-009": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "truth_tbi_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-010": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "truth_bed_giab_v4_2_1"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-011": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "local_digest_verification",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "candidate_tool_oci_images"
+            },
+            "local_digest_verification": {
+              "const": "NOT_PERFORMED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-012": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "role": {
+              "const": "deepvariant_wgs_model_weights"
+            },
+            "sha256": {
+              "const": "NOT_COMPUTED"
+            },
+            "status": {
+              "const": "NOT_ACQUIRED"
+            }
+          }
+        },
+        "DL-013": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "lock_status"
+          ],
+          "properties": {
+            "role": {
+              "const": "sbom_and_dataset_lock_manifest"
+            },
+            "lock_status": {
+              "const": "NOT_ESTABLISHED"
+            }
+          }
+        }
+      }
+    },
+    "fastq_entry_schema_fields": {
+      "type": "array",
+      "description": "Lista ordenada dos 13 campos obrigatórios por entrada FASTQ.",
+      "minItems": 13,
+      "maxItems": 13,
+      "uniqueItems": true,
+      "prefixItems": [
+        {
+          "const": "file_id"
+        },
+        {
+          "const": "sample_id"
+        },
+        {
+          "const": "lane"
+        },
+        {
+          "const": "chunk"
+        },
+        {
+          "const": "read_direction"
+        },
+        {
+          "const": "source_url"
+        },
+        {
+          "const": "file_name"
+        },
+        {
+          "const": "file_size_bytes"
+        },
+        {
+          "const": "source_md5"
+        },
+        {
+          "const": "computed_md5"
+        },
+        {
+          "const": "computed_sha256"
+        },
+        {
+          "const": "acquisition_timestamp_utc"
+        },
+        {
+          "const": "integrity_status"
+        }
+      ],
+      "items": false
+    },
+    "fastq_integrity_states": {
+      "type": "array",
+      "description": "Lista ordenada dos 7 estados exatos da máquina de integridade por entrada FASTQ.",
+      "minItems": 7,
+      "maxItems": 7,
+      "uniqueItems": true,
+      "prefixItems": [
+        {
+          "const": "NOT_ACQUIRED"
+        },
+        {
+          "const": "ACQUIRED"
+        },
+        {
+          "const": "SOURCE_MD5_MATCH"
+        },
+        {
+          "const": "SOURCE_MD5_MISMATCH"
+        },
+        {
+          "const": "SHA256_COMPUTED"
+        },
+        {
+          "const": "SHA256_VERIFIED"
+        },
+        {
+          "const": "QUARANTINED"
+        }
+      ],
+      "items": false
+    },
+    "fastq_entries_example": {
+      "type": "array",
+      "description": "Entradas ilustrativas de 13 campos FASTQ travadas no estado SPECIFIED_DRAFT (NOT_ACQUIRED / NOT_OBSERVED / NOT_COMPUTED).",
+      "minItems": 1,
+      "maxItems": 68,
+      "items": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/fastq_entry"
+          },
+          {
+            "properties": {
+              "file_size_bytes": {
+                "const": "NOT_OBSERVED"
+              },
+              "computed_md5": {
+                "const": "NOT_COMPUTED"
+              },
+              "computed_sha256": {
+                "const": "NOT_COMPUTED"
+              },
+              "acquisition_timestamp_utc": {
+                "const": "NOT_ACQUIRED"
+              },
+              "integrity_status": {
+                "const": "NOT_ACQUIRED"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "epistemic_level": {
+      "type": "string",
+      "description": "Um dos 4 níveis epistêmicos obrigatórios do contrato QGEN-SRQ-001 (QGEN-DL-I03).",
+      "enum": [
+        "IDENTIDADE_SELECIONADA",
+        "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL",
+        "INTEGRIDADE_VERIFICADA_LOCALMENTE",
+        "LOCK_CRIPTOGRAFICO"
+      ]
+    },
+    "fastq_integrity_state": {
+      "type": "string",
+      "description": "Um dos 7 estados exatos da máquina de integridade por entrada FASTQ.",
+      "enum": [
+        "NOT_ACQUIRED",
+        "ACQUIRED",
+        "SOURCE_MD5_MATCH",
+        "SOURCE_MD5_MISMATCH",
+        "SHA256_COMPUTED",
+        "SHA256_VERIFIED",
+        "QUARANTINED"
+      ]
+    },
+    "fastq_entry": {
+      "type": "object",
+      "description": "Entrada canônica de 13 campos FASTQ para o dataset ILLUMINA_WGS_2X250 da amostra HG002_NA24385 com invariantes fail-closed por estado de integridade.",
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "sample_id",
+        "lane",
+        "chunk",
+        "read_direction",
+        "source_url",
+        "file_name",
+        "file_size_bytes",
+        "source_md5",
+        "computed_md5",
+        "computed_sha256",
+        "acquisition_timestamp_utc",
+        "integrity_status"
+      ],
+      "properties": {
+        "file_id": {
+          "type": "string",
+          "pattern": "^HG002_L00[12]_(00[1-9]|01[0-7])_R[12]$",
+          "description": "Identificador lógico determinístico e único da entrada FASTQ."
+        },
+        "sample_id": {
+          "const": "HG002_NA24385",
+          "description": "Identificador literal da amostra GIAB HG002."
+        },
+        "lane": {
+          "type": "string",
+          "enum": [
+            "L001",
+            "L002"
+          ],
+          "description": "Lane Illumina permitida (L001 ou L002)."
+        },
+        "chunk": {
+          "type": "string",
+          "pattern": "^(00[1-9]|01[0-7])$",
+          "description": "Número do chunk de 3 dígitos de 001 até 017."
+        },
+        "read_direction": {
+          "type": "string",
+          "enum": [
+            "R1",
+            "R2"
+          ],
+          "description": "Direção da leitura paired-end (R1 ou R2)."
+        },
+        "source_url": {
+          "type": "string",
+          "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|(https?|ftp)://[^\\s]+NIST_Illumina_2x250bps/reads/[^\\s]+)$",
+          "description": "URL oficial sob NIST_Illumina_2x250bps/reads/ ou marcador PENDING_FROM_SEQUENCE_INDEX."
+        },
+        "file_name": {
+          "type": "string",
+          "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|[A-Za-z0-9._-]+\\.(fastq|fq)(\\.gz)?)$",
+          "description": "Nome exato do arquivo FASTQ oficial ou marcador PENDING_FROM_SEQUENCE_INDEX."
+        },
+        "file_size_bytes": {
+          "description": "Tamanho observado localmente em bytes (inteiro >= 1) ou NOT_OBSERVED.",
+          "oneOf": [
+            {
+              "const": "NOT_OBSERVED"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
+        },
+        "source_md5": {
+          "description": "MD5 de 32 hexadecimais do índice upstream ou NOT_OBSERVED.",
+          "oneOf": [
+            {
+              "const": "NOT_OBSERVED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          ]
+        },
+        "computed_md5": {
+          "description": "MD5 computado localmente (32 hexadecimais) ou NOT_COMPUTED.",
+          "oneOf": [
+            {
+              "const": "NOT_COMPUTED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          ]
+        },
+        "computed_sha256": {
+          "description": "SHA-256 computado localmente (64 hexadecimais) ou NOT_COMPUTED (QGEN-DL-I01).",
+          "oneOf": [
+            {
+              "const": "NOT_COMPUTED"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          ]
+        },
+        "acquisition_timestamp_utc": {
+          "description": "Timestamp ISO-8601 UTC da aquisição local ou NOT_ACQUIRED.",
+          "oneOf": [
+            {
+              "const": "NOT_ACQUIRED"
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+            }
+          ]
+        },
+        "integrity_status": {
+          "$ref": "#/$defs/fastq_integrity_state"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "const": "NOT_ACQUIRED"
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "file_size_bytes": {
+                "const": "NOT_OBSERVED"
+              },
+              "computed_md5": {
+                "const": "NOT_COMPUTED"
+              },
+              "computed_sha256": {
+                "const": "NOT_COMPUTED"
+              },
+              "acquisition_timestamp_utc": {
+                "const": "NOT_ACQUIRED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "ACQUIRED",
+                  "SOURCE_MD5_MATCH",
+                  "SOURCE_MD5_MISMATCH",
+                  "SHA256_COMPUTED",
+                  "SHA256_VERIFIED"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "file_size_bytes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "acquisition_timestamp_utc": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "SOURCE_MD5_MATCH",
+                  "SOURCE_MD5_MISMATCH"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "source_md5": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              },
+              "computed_md5": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "integrity_status": {
+                "enum": [
+                  "SHA256_COMPUTED",
+                  "SHA256_VERIFIED"
+                ]
+              }
+            },
+            "required": [
+              "integrity_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "computed_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

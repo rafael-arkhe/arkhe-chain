@@ -23,6 +23,7 @@ from verify_federation_contract import loads_strict_json_object
 _LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 
 ACTION = "run_chain_gate"
+MAX_JSON_BYTES = 4 * 1024 * 1024
 GRANT_FIELDS = {
     "version",
     "task_id",
@@ -71,14 +72,23 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
+def _loads_strict_json_object(raw_bytes, *, context="JSON"):
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError("JSON input must be bytes")
+    if len(raw_bytes) > MAX_JSON_BYTES:
+        raise ValueError("JSON resource limit")
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise ValueError("invalid UTF-8 JSON") from error
+    return loads_strict_json_object(raw_text, context=context)
+
+
 def read_json(path):
     path = Path(path)
-    if path.stat().st_size > 4 * 1024 * 1024:
+    if path.stat().st_size > MAX_JSON_BYTES:
         raise ValueError("JSON resource limit")
-    return loads_strict_json_object(
-        path.read_bytes().decode("utf-8", errors="strict"),
-        context=str(path),
-    )
+    return _loads_strict_json_object(path.read_bytes(), context=str(path))
 
 
 def sign(body, key):
@@ -86,6 +96,8 @@ def sign(body, key):
 
 
 def _decode_strict_hex(value, expected_bytes):
+    if type(expected_bytes) is not int or expected_bytes < 0:
+        raise ValueError("invalid expected hex length")
     if (
         not isinstance(value, str)
         or len(value) != expected_bytes * 2
@@ -303,10 +315,7 @@ def ledger_call(binary, operation, payload, directory=None):
         raise ValueError(
             "ledger rejected evidence: " + result.stderr.decode(errors="replace")[-1000:]
         )
-    return loads_strict_json_object(
-        result.stdout.decode("utf-8", errors="strict"),
-        context=f"ledger {operation} stdout",
-    )
+    return _loads_strict_json_object(result.stdout, context=f"ledger {operation} stdout")
 
 
 def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
@@ -314,10 +323,7 @@ def verify_bundle(bundle, trust_path, pinned_trust_digest, binary):
     trust_bytes = Path(trust_path).read_bytes()
     if digest(trust_bytes) != pinned_trust_digest:
         raise ValueError("trust root substitution")
-    trust = loads_strict_json_object(
-        trust_bytes.decode("utf-8", errors="strict"),
-        context="trust root",
-    )
+    trust = _loads_strict_json_object(trust_bytes, context="trust root")
     envelope = read_json(bundle / "grant.json")
     plan = read_json(bundle / "plan.json")
     signed_receipt = read_json(bundle / "receipt.json")
@@ -533,9 +539,8 @@ def run_demo(repo, output, binary, max_seconds):
                 "offline process verification failed: "
                 + verification.stderr.decode(errors="replace")[-1000:]
             )
-        verified = loads_strict_json_object(
-            verification.stdout.decode("utf-8", errors="strict"),
-            context="offline verification stdout",
+        verified = _loads_strict_json_object(
+            verification.stdout, context="offline verification stdout"
         )
         write_json(output / "verification.json", verified)
         completed = True

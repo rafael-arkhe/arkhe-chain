@@ -397,6 +397,24 @@ def decode_strict_hex_bytes(
     return bytes.fromhex(body)
 
 
+def parse_strict_hex_bytes(value: str, *, expected_bytes: int) -> bytes:
+    """Valida e decodifica hexadecimal minúsculo estrito de tamanho fixo em `bytes`.
+
+    Rejeita fail-closed (`F01JcsCanonicalizationError`, subclasse de `ValueError`)
+    entradas não-string, `\\n`, whitespace interno/externo, maiúsculas, prefixos
+    (`0x`/`sha256:`), caracteres não-hexadecimais ou comprimento diferente de
+    `expected_bytes * 2`.
+    """
+    return decode_strict_hex_bytes(
+        value,
+        expected_bytes=expected_bytes,
+        lowercase_only=True,
+        allow_empty=False,
+        allow_0x_prefix=False,
+        allow_sha256_prefix=False,
+    )
+
+
 def require_strict_non_neg_int(
     value: Any,
     field_name: str = "value",
@@ -583,6 +601,7 @@ __all__ = [
     "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
+    "parse_strict_hex_bytes",
     "require_finite_float",
     "require_finite_non_neg_float",
     "require_strict_non_neg_int",

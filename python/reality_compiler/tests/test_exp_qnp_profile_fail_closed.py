@@ -20,7 +20,10 @@ if _PYTHON_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_ROOT)
 
 from reality_compiler.ir_contracts import (  # noqa: E402
+    EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+    EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
     EXPERIMENTAL_NANOPHOTONICS_PROFILE_ID,
+    EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS,
     EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS,
     EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS,
     DataOrigin,
@@ -33,6 +36,7 @@ from reality_compiler.ir_contracts import (  # noqa: E402
     ExperimentalEvidenceTier,
     ExperimentalNanophotonicsProfile,
     ExperimentalNanophotonicsProfileProtocol,
+    ExperimentalRegimeLocks,
     ObservationGateway,
     ObservationIntegrityError,
     OntologyRegistry,
@@ -817,3 +821,307 @@ def test_exp_qnp_fabricated_device_classical_vs_quantum_and_tamper_guards() -> N
     profile.register_ontology(registry)
     with pytest.raises(EpistemicLaunderingError):
         profile.validate_node(forged_node, registry)
+
+
+# ---------------------------------------------------------------------------
+# 7. Travas sincronizadas do contrato v0.1 (Frentes 7, 8 e 28 / fronteira MT50apLf6HA)
+# ---------------------------------------------------------------------------
+
+
+def test_exp_qnp_rejects_post_selected_regime_with_deterministic_scalable_generation() -> None:
+    """Falha fechado se post_selected_regime=True coexistir com deterministic_scalable_generation=True."""
+    gateway = ObservationGateway()
+    profile = ExperimentalNanophotonicsProfile()
+    assert profile.regime_invariants == EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS
+
+    payload = {
+        "device_id": "telecom-time-bin-bench-f7",
+        "wafer_run_id": "BENCH-F7-2026",
+        "observable": "f_swap_max",
+        "value": 0.90,
+        "uncertainty": 0.02,
+        "unit": "1",
+    }
+    obs = gateway.ingest(
+        source_id="telecom-fiber-bench-07",
+        payload=payload,
+        observed_at_utc="2026-12-31T10:00:00Z",
+    )
+
+    # 1. Via parâmetros explícitos em parse_node
+    with pytest.raises(EpistemicLaunderingError, match="post_selected_regime"):
+        profile.parse_node(
+            node_id="f7-postselected-deterministic-kwargs",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=obs,
+            post_selected_regime=True,
+            deterministic_scalable_generation=True,
+        )
+
+    # 2. Via metadata (inclusive alias postselected_state)
+    with pytest.raises(EpistemicLaunderingError, match="post_selected_regime"):
+        profile.parse_node(
+            node_id="f7-postselected-deterministic-meta",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=obs,
+            metadata={
+                "postselected_state": True,
+                "deterministic_scalable_generation": True,
+            },
+        )
+
+    # 3. Caminho positivo: post_selected_regime=True com deterministic_scalable_generation=False é aceito
+    valid_node = profile.parse_node(
+        node_id="f7-postselected-valid",
+        tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+        category=EpistemicCategory.OBSERVATION,
+        maturity=EpistemicMaturity.TESTED,
+        extension=RealityExtension.QUANTUM,
+        symbol_type="NanophotonicQuantumDeviceMeasurement",
+        payload=payload,
+        origin=DataOrigin.EXPERIMENT,
+        observation_record=obs,
+        post_selected_regime=True,
+        deterministic_scalable_generation=False,
+    )
+    meta = json.loads(valid_node.metadata_jcs)
+    assert meta["post_selected_regime"] is True
+    assert meta["deterministic_scalable_generation"] is False
+
+
+def test_exp_qnp_rejects_optical_bench_only_with_quantum_gate_fidelity_measured() -> None:
+    """Falha fechado se optical_bench_only=True coexistir com quantum_gate_fidelity_measured=True."""
+    gateway = ObservationGateway()
+    profile = ExperimentalNanophotonicsProfile()
+
+    payload = {
+        "device_id": "uv-lcos-slm-411nm",
+        "wafer_run_id": "BENCH-F8-2026",
+        "observable": "array_33x33_fidelity",
+        "value": 0.999,
+        "uncertainty": 0.001,
+        "unit": "1",
+    }
+    obs = gateway.ingest(
+        source_id="cmos-mach-zehnder-bench-08",
+        payload=payload,
+        observed_at_utc="2026-12-31T10:15:00Z",
+    )
+
+    # 1. Via parâmetros explícitos em parse_node
+    with pytest.raises(EpistemicLaunderingError, match="optical_bench_only"):
+        profile.parse_node(
+            node_id="f8-bench-only-qgate-kwargs",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=obs,
+            optical_bench_only=True,
+            quantum_gate_fidelity_measured=True,
+        )
+
+    # 2. Via metadata (alias ion_atom_gate_fidelity_measured)
+    with pytest.raises(EpistemicLaunderingError, match="optical_bench_only"):
+        profile.parse_node(
+            node_id="f8-bench-only-qgate-meta",
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.QUANTUM,
+            symbol_type="NanophotonicQuantumDeviceMeasurement",
+            payload=payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=obs,
+            metadata={
+                "optical_bench_only": True,
+                "ion_atom_gate_fidelity_measured": True,
+            },
+        )
+
+    # 3. Nó forjado validado via validate_node também falha fechado
+    registry = OntologyRegistry(load_defaults=True)
+    profile.register_ontology(registry)
+    forged = EpistemicNode(
+        node_id="f8-forged-qgate",
+        category=EpistemicCategory.OBSERVATION,
+        maturity=EpistemicMaturity.TESTED,
+        extension=RealityExtension.QUANTUM,
+        symbol_type="NanophotonicQuantumDeviceMeasurement",
+        payload_jcs=json.dumps(payload),
+        origin=DataOrigin.EXPERIMENT,
+        is_synthetic=False,
+        observation_digest_sha256=obs.raw_digest_sha256,
+        metadata_jcs=json.dumps(
+            {
+                "evidence_tier": "fabricated_device_quantum",
+                "optical_bench_only": True,
+                "quantum_gate_fidelity_measured": True,
+            }
+        ),
+    )
+    with pytest.raises(EpistemicLaunderingError, match="optical_bench_only"):
+        profile.validate_node(forged, registry)
+
+
+def test_exp_qnp_rejects_ideal_ray_tracing_promoted_as_bench_and_enforces_mt50aplf6ha_boundary() -> (
+    None
+):
+    """Falha fechado se ray-tracing ideal (Frente 28) for promovido como bancada ou violar fronteira MT50apLf6HA (H03)."""
+    gateway = ObservationGateway()
+    profile = ExperimentalNanophotonicsProfile()
+
+    bench_payload = {
+        "substrate_lot_id": "PRISM-DICHROIC-BENCH-F28",
+        "metric_name": "opr_total_bench_pct",
+        "value": 62.0,
+        "uncertainty": 1.5,
+        "unit": "%",
+    }
+    bench_obs = gateway.ingest(
+        source_id="prism-dichroic-bench-28",
+        payload=bench_payload,
+        observed_at_utc="2026-12-31T10:30:00Z",
+    )
+
+    # 1. ray_tracing_ideal=True promovido em camada de medição/bancada falha fechado
+    with pytest.raises(EpistemicLaunderingError, match="ray_tracing_ideal"):
+        profile.parse_node(
+            node_id="f28-ray-tracing-as-bench-flag",
+            tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.PHYSICAL,
+            symbol_type="NanophotonicTestSubstrateMeasurement",
+            payload=bench_payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=bench_obs,
+            ray_tracing_ideal=True,
+        )
+
+    # 2. Token 'ray-tracing ideal' / ZEMAX oculto no payload ou metadata de bancada falha fechado
+    with pytest.raises(EpistemicLaunderingError, match="ray_tracing_ideal"):
+        profile.parse_node(
+            node_id="f28-ray-tracing-as-bench-token",
+            tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.PHYSICAL,
+            symbol_type="NanophotonicTestSubstrateMeasurement",
+            payload=bench_payload,
+            origin=DataOrigin.SENSOR,
+            observation_record=bench_obs,
+            metadata={"method": "ray-tracing ideal ZEMAX > 90%"},
+        )
+
+    # 3. Simulação ZEMAX legítima em NUMERICAL_SIMULATION_FEM é aceita, mas não pode promover para bancada
+    zemax_node = profile.parse_node(
+        node_id="f28-zemax-sim-valid",
+        tier=ExperimentalEvidenceTier.NUMERICAL_SIMULATION_FEM,
+        category=EpistemicCategory.PREDICTION,
+        maturity=EpistemicMaturity.IMPLEMENTED,
+        extension=RealityExtension.PHYSICAL,
+        symbol_type="NanophotonicFemSimulation",
+        payload={
+            "solver": "ZEMAX",
+            "mesh_ref": "prism-dichroic-ideal-v1",
+            "metric_name": "opr_total_pct",
+            "simulated_value": 92.5,
+            "unit": "%",
+        },
+        origin=DataOrigin.SIMULATION,
+        ray_tracing_ideal=True,
+        hardware_rd_loop_id=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+        hardware_rd_domain=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+        h03_pv_module_qualified=False,
+    )
+    with pytest.raises(EpistemicLaunderingError):
+        profile.promote_node(
+            zemax_node,
+            EpistemicCategory.OBSERVATION,
+            target_tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+        )
+
+    # 4. Fronteira MT50apLf6HA (H03): hardware_rd_domain='H03' sem hardware_rd_loop_id='MT50apLf6HA' falha
+    with pytest.raises(EpistemicLaunderingError, match="MT50apLf6HA"):
+        profile.parse_node(
+            node_id="f28-h03-missing-loop-id",
+            tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.PHYSICAL,
+            symbol_type="NanophotonicTestSubstrateMeasurement",
+            payload=bench_payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=bench_obs,
+            optical_bench_only=True,
+            hardware_rd_domain=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+        )
+
+    # 5. Qualificação de módulo FV H03 sob DSqVlhPf-uU falha fechado
+    with pytest.raises(EpistemicLaunderingError, match="MT50apLf6HA"):
+        profile.parse_node(
+            node_id="f28-h03-pv-qualified-forbidden",
+            tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+            category=EpistemicCategory.OBSERVATION,
+            maturity=EpistemicMaturity.TESTED,
+            extension=RealityExtension.PHYSICAL,
+            symbol_type="NanophotonicTestSubstrateMeasurement",
+            payload=bench_payload,
+            origin=DataOrigin.EXPERIMENT,
+            observation_record=bench_obs,
+            optical_bench_only=True,
+            hardware_rd_loop_id=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+            hardware_rd_domain=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+            h03_pv_module_qualified=True,
+        )
+
+    # 6. Promoção de bancada sob fronteira MT50apLf6HA para EVIDENCE falha fechado
+    with pytest.raises(EpistemicLaunderingError, match="MT50apLf6HA"):
+        profile.validate_regime_locks(
+            ExperimentalRegimeLocks(
+                optical_bench_only=True,
+                hardware_rd_loop_id=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+                hardware_rd_domain=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+            ),
+            tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_CLASSICAL,
+            category=EpistemicCategory.EVIDENCE,
+            origin=DataOrigin.EXPERIMENT,
+        )
+
+    # 7. Bancada óptica legítima da Frente 28 com fronteira MT50apLf6HA/H03 e h03_pv_module_qualified=False passa
+    valid_bench_node = profile.parse_node(
+        node_id="f28-bench-valid",
+        tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+        category=EpistemicCategory.OBSERVATION,
+        maturity=EpistemicMaturity.TESTED,
+        extension=RealityExtension.PHYSICAL,
+        symbol_type="NanophotonicTestSubstrateMeasurement",
+        payload=bench_payload,
+        origin=DataOrigin.EXPERIMENT,
+        observation_record=bench_obs,
+        optical_bench_only=True,
+        hardware_rd_loop_id=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_LOOP_ID,
+        hardware_rd_domain=EXPERIMENTAL_NANOPHOTONICS_HARDWARE_RD_DOMAIN_H03,
+        h03_pv_module_qualified=False,
+    )
+    meta = json.loads(valid_bench_node.metadata_jcs)
+    assert meta["optical_bench_only"] is True
+    assert meta["hardware_rd_loop_id"] == "MT50apLf6HA"
+    assert meta["hardware_rd_domain"] == "H03"
+    assert meta["h03_pv_module_qualified"] is False

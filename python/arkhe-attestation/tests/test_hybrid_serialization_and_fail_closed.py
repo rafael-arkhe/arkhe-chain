@@ -1,12 +1,11 @@
-import asyncio
 from dataclasses import replace
 
 import pytest
 from arkhe_attestation import (
+    BUNDLE_VERSION,
     Attestation,
     GateDecision,
     SignedAttestation,
-    SignedAttestationGate,
     _native,
     build_wormgraph_node,
     canonical_agent_identity,
@@ -174,51 +173,32 @@ def test_evaluate_hybrid_catches_verification_exceptions_fail_closed(monkeypatch
     assert "falha simulada no kernel" in dec.reason
 
 
-def _whitespace_hex_variants(valid_hex: str) -> list[str]:
-    mid = len(valid_hex) // 2
-    return [
-        f" {valid_hex}",
-        f"{valid_hex} ",
-        f"{valid_hex[:mid]} {valid_hex[mid:]}",
-        f"{valid_hex[:mid]}\t{valid_hex[mid:]}",
-        f"{valid_hex[:mid]}\n{valid_hex[mid:]}",
-        f"{valid_hex}\n",
-        f"{valid_hex[:mid]}\r{valid_hex[mid:]}",
-        f"{valid_hex[:mid]}\r\n{valid_hex[mid:]}",
-        f"0x{valid_hex}",
-        valid_hex[:-1],
-    ]
-
-
-def _build_signed_prod_ovb() -> tuple[dict, bytes]:
-    ed_pk, ed_sk = generate_ed25519_keypair()
-    content = "claim-hex-whitespace"
-    node = build_wormgraph_node(
-        state_id=blake3_hex(content.encode("utf-8")),
-        intent_id="intent-0",
-        verdict="Allow",
-        transition_id="tx-0",
-        reject_reason=None,
-        parent_ids=[],
-        timestamp=1,
-        content=content,
-    )
-    mmr_root = compute_ovb_mmr_root([node["node_id"]])
-    ovb = {
-        "bundle_version": 1,
-        "mmr_root": mmr_root,
-        "agent_identity": canonical_agent_identity([node]),
-        "wormgraph_nodes": [node],
-        "signatures": [],
-        "trust_root_id": "rekor:prod:" + blake3_hex(mmr_root.encode("utf-8")),
-    }
-    ovb["signatures"] = [
-        sign_ovb_bundle(ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
-    ]
-    return ovb, ed_pk
-
-
-def test_contract_from_dict_rejects_hex_whitespace_and_allows_uppercase():
+@pytest.mark.parametrize(
+    ("location", "field_name"),
+    [
+        ("envelope", "public_key"),
+        ("envelope", "signature"),
+        ("attestation", "ed25519_public_key"),
+        ("attestation", "ed25519_signature"),
+        ("attestation", "mldsa65_public_key"),
+        ("attestation", "mldsa65_signature"),
+    ],
+)
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value} ", id="trailing-space"),
+        pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
+        pytest.param(lambda value: f"\t{value}", id="tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: f"{value[:4]}\r{value[4:]}", id="carriage-return"),
+        pytest.param(lambda value: f"0x{value}", id="0x-prefix"),
+        pytest.param(lambda value: value[:-1], id="odd-length"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_signed_attestation_from_dict_rejects_non_strict_hex(location, field_name, mutator):
     base = _sample_base_attestation()
     ed_pk, ed_sk = generate_ed25519_keypair()
     pq_pk, pq_sk = generate_mldsa65_keypair()
@@ -226,94 +206,69 @@ def test_contract_from_dict_rejects_hex_whitespace_and_allows_uppercase():
     envelope = SignedAttestation.sign_mldsa65(hybrid, pq_sk, pq_pk)
     env_dict = envelope.to_dict()
 
-    # Hex maiúsculo e misto sem whitespace continuam aceitos por compatibilidade transitória
-    upper_dict = {
-        **env_dict,
-        "public_key": env_dict["public_key"].upper(),
-        "signature": env_dict["signature"].upper(),
-        "attestation": {
-            **env_dict["attestation"],
-            "ed25519_public_key": env_dict["attestation"]["ed25519_public_key"].upper(),
-            "ed25519_signature": env_dict["attestation"]["ed25519_signature"].upper(),
-            "mldsa65_public_key": env_dict["attestation"]["mldsa65_public_key"].upper(),
-            "mldsa65_signature": env_dict["attestation"]["mldsa65_signature"].upper(),
-        },
+    target = env_dict if location == "envelope" else env_dict["attestation"]
+    original = target[field_name]
+    mutated = mutator(original)
+    if mutated == original:
+        mutated = "AA" + original[2:]
+    target[field_name] = mutated
+
+    with pytest.raises(ValueError, match=field_name):
+        SignedAttestation.from_dict(env_dict)
+
+
+@pytest.mark.parametrize("field_name", ["public_key", "signature"])
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value} ", id="trailing-space"),
+        pytest.param(lambda value: f"{value[:4]}\t{value[4:]}", id="internal-tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: f"{value[:4]}\r{value[4:]}", id="carriage-return"),
+        pytest.param(lambda value: f"0x{value}", id="0x-prefix"),
+        pytest.param(lambda value: value[:-1], id="odd-length"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_verify_ovb_bundle_rejects_non_strict_hex_signatures(field_name, mutator):
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    content = "strict-hex-ovb"
+    node = build_wormgraph_node(
+        state_id=blake3_hex(content.encode("utf-8")),
+        intent_id="intent-1",
+        verdict="Allow",
+        transition_id="t-1",
+        reject_reason=None,
+        parent_ids=[],
+        timestamp=1,
+        content=content,
+    )
+    nodes = [node]
+    ovb = {
+        "bundle_version": BUNDLE_VERSION,
+        "agent_identity": canonical_agent_identity(nodes),
+        "mmr_root": compute_ovb_mmr_root([node["node_id"]]),
+        "trust_root_id": "rekor:prod:anchor-strict-hex",
+        "wormgraph_nodes": nodes,
     }
-    assert SignedAttestation.from_dict(upper_dict) == envelope
+    sig_entry = sign_ovb_bundle(ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    assert verify_ovb_bundle(
+        {**ovb, "signatures": [sig_entry]},
+        creator_key_id="creator",
+        trusted_keys=[ed_pk],
+    )["ok"]
 
-    # Whitespace ASCII (espaço, \t, \n, \r), prefixo 0x e comprimento ímpar são rejeitados
-    for field in ("public_key", "signature"):
-        for malformed in _whitespace_hex_variants(env_dict[field]):
-            bad_env = {**env_dict, field: malformed}
-            with pytest.raises(ValueError, match="hex"):
-                SignedAttestation.from_dict(bad_env)
+    original = sig_entry[field_name]
+    mutated = mutator(original)
+    if mutated == original:
+        mutated = "AA" + original[2:]
+    bad_sig_entry = {**sig_entry, field_name: mutated}
 
-    for hybrid_field in (
-        "ed25519_public_key",
-        "ed25519_signature",
-        "mldsa65_public_key",
-        "mldsa65_signature",
-    ):
-        for malformed in _whitespace_hex_variants(env_dict["attestation"][hybrid_field]):
-            bad_env = {
-                **env_dict,
-                "attestation": {**env_dict["attestation"], hybrid_field: malformed},
-            }
-            with pytest.raises(ValueError, match="hex"):
-                SignedAttestation.from_dict(bad_env)
-
-
-def test_gate_verify_receipt_rejects_hex_whitespace_and_allows_uppercase():
-    gate = SignedAttestationGate()
-    params = {
-        "tool": "read_state",
-        "intent_type": "Read",
-        "arguments_json": '{"key":"alpha"}',
-        "request_id": "req-hex-01",
-    }
-    receipt = asyncio.run(gate.authorize(**params))
-    assert gate.verify_receipt(**params, receipt=receipt) is True
-
-    # Hex maiúsculo válido sem whitespace continua aceito
-    upper_receipt = {
-        **receipt,
-        "signature_hex": receipt["signature_hex"].upper(),
-        "public_key_hex": receipt["public_key_hex"].upper(),
-    }
-    assert gate.verify_receipt(**params, receipt=upper_receipt) is True
-
-    # Whitespace ASCII, prefixo 0x e comprimento ímpar são rejeitados fail-closed
-    for field in ("signature_hex", "public_key_hex"):
-        for malformed in _whitespace_hex_variants(receipt[field]):
-            bad_receipt = {**receipt, field: malformed}
-            assert gate.verify_receipt(**params, receipt=bad_receipt) is False
-
-
-def test_bundle_verify_ovb_rejects_hex_whitespace_and_allows_uppercase():
-    ovb, ed_pk = _build_signed_prod_ovb()
-    assert verify_ovb_bundle(ovb, creator_key_id="creator", trusted_keys=[ed_pk])["ok"] is True
-
-    sig_entry = ovb["signatures"][0]
-    upper_ovb = {
-        **ovb,
-        "signatures": [
-            {
-                **sig_entry,
-                "public_key": sig_entry["public_key"].upper(),
-                "signature": sig_entry["signature"].upper(),
-            }
-        ],
-    }
-    upper_report = verify_ovb_bundle(upper_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
-    assert upper_report["ok"] is True
-    assert upper_report["signature_ok"] is True
-
-    for field in ("public_key", "signature"):
-        for malformed in _whitespace_hex_variants(sig_entry[field]):
-            bad_ovb = {
-                **ovb,
-                "signatures": [{**sig_entry, field: malformed}],
-            }
-            report = verify_ovb_bundle(bad_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
-            assert report["ok"] is False
-            assert report["signature_ok"] is False
+    report = verify_ovb_bundle(
+        {**ovb, "signatures": [bad_sig_entry]},
+        creator_key_id="creator",
+        trusted_keys=[ed_pk],
+    )
+    assert report["ok"] is False
+    assert report["signature_ok"] is False

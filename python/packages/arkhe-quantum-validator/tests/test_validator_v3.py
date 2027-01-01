@@ -10,13 +10,14 @@ from pathlib import Path
 import jsonschema
 import pytest
 import qiskit
+from arkhe_rf.quantum_envelope import (
+    compute_payload_canonical_sha256,
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
 from qiskit.quantum_info import Statevector
 
-from arkhe_quantum_validator.statevector_oracle import (
-    StatevectorOracleError,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
-)
+from arkhe_quantum_validator.statevector_oracle import StatevectorOracleError
 from arkhe_quantum_validator.validator_v3 import QuantumResilienceValidatorV3
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -41,6 +42,7 @@ def _rust_parity_provenance_sha256(envelope: dict) -> str:
         "circuit_ir_format": envelope["circuit_ir_format"],
         "execution_regime": envelope["execution_regime"],
         "noise_model_applied": envelope["noise_model_applied"],
+        "payload_canonical_sha256": compute_payload_canonical_sha256(envelope["payload"]),
         "provider": envelope["provider"],
         "schema_version": envelope["schema_version"],
         "sdk_version": envelope["sdk_version"],
@@ -234,12 +236,12 @@ def test_validator_emits_schema_valid_envelope_and_supports_noisy_regime() -> No
     env_ideal = ideal["quantum_execution_envelope"]
     assert ideal["execution_envelope"] == env_ideal
     schema_validator.validate(env_ideal)
-    validate_oracle_envelope(env_ideal)
+    validate_quantum_execution_envelope(env_ideal)
     expected_ideal_digest = _rust_parity_provenance_sha256(env_ideal)
     assert env_ideal["provenance_signature"]["payload_sha256"] == expected_ideal_digest
     assert env_ideal["provenance_signature"]["signature_hex"] == expected_ideal_digest
     assert env_ideal["provenance_signature"]["signer_id"] == "arkhe-quantum-validator-v3"
-    assert compute_oracle_provenance_payload_sha256(env_ideal) == expected_ideal_digest
+    assert compute_provenance_payload_sha256(env_ideal) == expected_ideal_digest
     assert env_ideal["execution_regime"] == "local_aer_ideal"
     assert env_ideal["provider"] == "qiskit_aer_simulator"
     assert env_ideal["backend_name"] == "aer_simulator"
@@ -273,7 +275,7 @@ def test_validator_emits_schema_valid_envelope_and_supports_noisy_regime() -> No
     env_noisy = noisy["quantum_execution_envelope"]
     assert noisy["execution_envelope"] == env_noisy
     schema_validator.validate(env_noisy)
-    validate_oracle_envelope(env_noisy)
+    validate_quantum_execution_envelope(env_noisy)
     expected_noisy_digest = _rust_parity_provenance_sha256(env_noisy)
     assert env_noisy["provenance_signature"]["payload_sha256"] == expected_noisy_digest
     assert env_noisy["provenance_signature"]["signature_hex"] == expected_noisy_digest
@@ -364,9 +366,9 @@ def test_validator_emits_schema_valid_ideal_envelope() -> None:
         envelope = result["execution_envelope"]
         assert result["quantum_execution_envelope"] == envelope
         schema_validator.validate(envelope)
-        validate_oracle_envelope(envelope)
+        validate_quantum_execution_envelope(envelope)
 
-        assert envelope["schema_version"] == "1.0.0"
+        assert envelope["schema_version"] == "1.1.0"
         assert envelope["execution_regime"] == "local_aer_ideal"
         assert envelope["provider"] == "qiskit_aer_simulator"
         assert envelope["backend_name"] == "aer_simulator"
@@ -381,7 +383,7 @@ def test_validator_emits_schema_valid_ideal_envelope() -> None:
         assert envelope["authority_eligible"] is False
 
         sig = envelope["provenance_signature"]
-        expected_digest = compute_oracle_provenance_payload_sha256(envelope)
+        expected_digest = compute_provenance_payload_sha256(envelope)
         assert sig["algorithm"] == "sha256-envelope-digest-v1"
         assert sig["payload_sha256"] == expected_digest
         assert sig["signature_hex"] == expected_digest

@@ -12,6 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from tool_broker import parse_strict_json
+
 
 def run(executable, native, output):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -25,12 +27,17 @@ def run(executable, native, output):
     output.mkdir(parents=True, exist_ok=False)
 
     def save(name, value):
-        (output / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        (output / name).write_text(
+            json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
     worker, log = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
 
     def public(key):
-        return list(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+        raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        if len(raw) != 32 or raw == bytes(32):
+            raise ValueError("Ed25519 public key must be 32 non-zero bytes")
+        return list(raw)
 
     now = int(time.time())
     trust = {
@@ -82,14 +89,14 @@ def run(executable, native, output):
         )
         if sealed.returncode:
             raise RuntimeError(sealed.stderr.decode(errors="replace"))
-        save("receipt.json", json.loads(sealed.stdout))
+        save("receipt.json", parse_strict_json(sealed.stdout))
     verified = command(
         "verify", "--bundle", output / "portable-wer.json", "--trust", output / "trust.json"
     )
     if verified.returncode:
         raise RuntimeError(verified.stderr.decode(errors="replace"))
-    save("verification.json", json.loads(verified.stdout))
-    tampered = json.loads((output / "portable-wer.json").read_text())
+    save("verification.json", parse_strict_json(verified.stdout))
+    tampered = parse_strict_json((output / "portable-wer.json").read_bytes())
     tampered["signed_wer"]["worker"]["output_digest"][0] ^= 1
     save("tampered-wer.json", tampered)
     rejected = command(
@@ -128,4 +135,10 @@ if __name__ == "__main__":
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(run(args.exe, args.native, args.output_dir.resolve()), indent=2))
+    print(
+        json.dumps(
+            run(args.exe, args.native, args.output_dir.resolve()),
+            indent=2,
+            allow_nan=False,
+        )
+    )

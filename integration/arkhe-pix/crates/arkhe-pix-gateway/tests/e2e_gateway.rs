@@ -1,5 +1,5 @@
 use arkhe_pix_bcb::certificates::{
-    CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
+    CertificateError, CertificateRegistry, Environment, Purpose, TrustBrokerKey, TrustBrokerKeySet,
 };
 use arkhe_pix_bcb::{
     BcbClient, BcbError, CobCalendario, CobRequest, CobStatus, CobValor, GatewayClientAuth,
@@ -931,12 +931,29 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
     let app_client = BcbClient::new("gateway://pix", gw_client);
     let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
     assert_eq!(attestations.len(), 1);
-    let app_registry = CertificateRegistry::new(attestations, &broker_keys, now).unwrap();
+    let attested_at = attestations[0].payload.attested_at;
+    let verify_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .max(attested_at);
+    assert!(verify_now >= attested_at);
+    assert_eq!(
+        CertificateRegistry::new(attestations.clone(), &broker_keys, attested_at - 1).err(),
+        Some(CertificateError::AttestationExpired)
+    );
+    let app_registry = CertificateRegistry::new(attestations, &broker_keys, verify_now).unwrap();
 
     // 1. POST /v1/sign returns HTTP 200 with a cryptographically valid ECDSA P-256 signature.
     let payload = b"spi-message-to-sign-via-remote-sidecar";
     let signed = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap();
     assert_eq!(signed.certificate_sha256, hex::encode(certpia_fp));
     assert_eq!(signed.algorithm, "ES256");
@@ -951,7 +968,13 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
 
     // 2. Sidecar HTTP 503 fails closed and maps to HTTP 502 from gateway.
     let err_503 = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap_err();
     assert!(
         matches!(err_503, BcbError::GatewayHttpStatus { status: 502, .. }),
@@ -960,7 +983,13 @@ fn gateway_sign_endpoint_signs_certpia_via_remote_sidecar_and_maps_failures_to_5
 
     // 3. Sidecar timeout fails closed and maps to HTTP 502 from gateway.
     let err_timeout = app_client
-        .prepare_message_signing(&app_registry, &certpia_fp, Environment::Pix, now, payload)
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
         .unwrap_err();
     assert!(
         matches!(err_timeout, BcbError::GatewayHttpStatus { status: 502, .. }),
@@ -1620,6 +1649,221 @@ fn gateway_rejects_duplicate_headers_trailing_bytes_duplicate_json_keys_and_nonc
     );
 
     gw_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_listener_enforces_0600_rejects_symlink_and_checks_peercred() {
+    use arkhe_pix_bcb::GatewayAttestationsRequest;
+    use arkhe_pix_gateway::{
+        bind_hardened_unix_listener, current_effective_uid, GatewayServerConfig,
+    };
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let nonce_suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base_dir = std::env::temp_dir().join(format!(
+        "arkhe-pix-gw-uds-{}-{nonce_suffix}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    // 1. Diretório pai com permissão 0o755 deve falhar fechado antes de criar socket.
+    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock_path = base_dir.join("gateway.sock");
+    assert!(
+        bind_hardened_unix_listener(&sock_path).is_err(),
+        "diretório pai 0o755 deve ser rejeitado fail-closed"
+    );
+
+    // Ajusta diretório pai para 0o700.
+    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 2. Symlink no caminho do socket deve ser rejeitado sem remover o symlink nem o alvo.
+    let target_file = base_dir.join("target-keep.txt");
+    std::fs::write(&target_file, b"keep-me").unwrap();
+    symlink(&target_file, &sock_path).unwrap();
+    assert!(
+        bind_hardened_unix_listener(&sock_path).is_err(),
+        "symlink no caminho do socket deve ser rejeitado"
+    );
+    assert!(
+        std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink não deve ser removido"
+    );
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"keep-me");
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // 3. Arquivo regular no caminho do socket deve ser rejeitado sem remoção.
+    std::fs::write(&sock_path, b"regular-file").unwrap();
+    assert!(
+        bind_hardened_unix_listener(&sock_path).is_err(),
+        "arquivo regular no caminho do socket deve ser rejeitado"
+    );
+    assert_eq!(std::fs::read(&sock_path).unwrap(), b"regular-file");
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // 4. Socket stale (is_socket) pode ser substituído e o novo socket deve ter modo estrito 0o600.
+    {
+        let _stale = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let listener = bind_hardened_unix_listener(&sock_path).unwrap();
+    let bound_mode = std::fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        bound_mode, 0o600,
+        "socket Unix deve ser restrito estritamente a 0o600 (obtido 0o{bound_mode:03o})"
+    );
+
+    // 5. Configuração do servidor PixGatewayServer para validar SO_PEERCRED e HttparseStrictCodec.
+    let node_sk = EdSigningKey::from_bytes(&[0x61; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[0x62; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "uds-node",
+        node_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "uds-gw",
+        gw_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let native_client = Arc::new(NativeBcbClient::new("https://psp.internal"));
+    let native_registry = Arc::new(NativeCertificateRegistry::default());
+
+    let make_gateway = || {
+        PixGatewayServer::new(
+            GatewayServerConfig {
+                gateway_key_id: "uds-gw".into(),
+                gateway_signing_key: gw_sk.clone(),
+                broker_key_id: "uds-gw".into(),
+                broker_signing_key: gw_sk.clone(),
+                client_keys: client_keys.clone(),
+                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+                max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+                io_timeout: Duration::from_secs(2),
+                attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+                max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
+            },
+            Arc::clone(&native_client),
+            Arc::clone(&native_registry),
+        )
+        .unwrap()
+    };
+
+    // 5a. Lista explícita vazia de UIDs deve falhar fechado imediatamente.
+    let empty_err = make_gateway().serve_unix(listener.try_clone().unwrap(), Some(1), Some(&[]));
+    assert!(
+        empty_err.is_err(),
+        "allowed_peer_uids vazio deve falhar fechado"
+    );
+
+    // 5b. Peer com UID fora da allowlist SO_PEERCRED deve ser rejeitado e fechado antes de ler payload.
+    let euid = current_effective_uid();
+    let disallowed_uid = euid.wrapping_add(1);
+    let gw_reject = make_gateway();
+    let listener_reject = listener.try_clone().unwrap();
+    let reject_thread = thread::spawn(move || {
+        gw_reject
+            .serve_unix(listener_reject, Some(1), Some(&[disallowed_uid]))
+            .unwrap();
+    });
+
+    {
+        let mut raw_client = UnixStream::connect(&sock_path).unwrap();
+        raw_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Mesmo enviando payload, o servidor fecha imediatamente após SO_PEERCRED sem responder HTTP.
+        let _ = raw_client.write_all(b"POST /v1/attestations HTTP/1.1\r\nHost: x\r\n\r\n");
+        let mut resp = Vec::new();
+        let read_res = raw_client.read_to_end(&mut resp);
+        assert!(
+            resp.is_empty(),
+            "peer não autorizado via SO_PEERCRED não deve receber resposta HTTP (recebido: {:?}, err: {:?})",
+            String::from_utf8_lossy(&resp),
+            read_res
+        );
+    }
+    reject_thread.join().unwrap();
+
+    // 5c. Peer autorizado (padrão = UID/GID efetivo) consegue fazer requisição assinada válida
+    //     e requisições HTTP malformadas continuam rejeitadas pelo HttparseStrictCodec.
+    let gw_allow = make_gateway();
+    let allow_thread = thread::spawn(move || {
+        gw_allow.serve_unix(listener, Some(2), None).unwrap();
+    });
+
+    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::UnixSocket(sock_path.clone()),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("uds-node", node_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+
+    let attestations = gw_client
+        .get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+        .unwrap();
+    assert!(attestations.attestations.is_empty());
+
+    // Segunda conexão: cabeçalho duplicado deve ser rejeitado com HTTP 400 via HttparseStrictCodec.
+    {
+        let mut raw_client = UnixStream::connect(&sock_path).unwrap();
+        raw_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .write_all(
+                b"POST /v1/attestations HTTP/1.1\r\n\
+                  Host: pix-gateway.internal\r\n\
+                  Content-Length: 21\r\n\
+                  Content-Length: 21\r\n\
+                  \r\n\
+                  {\"environment\":\"Pix\"}",
+            )
+            .unwrap();
+        raw_client.flush().unwrap();
+        let mut resp = Vec::new();
+        raw_client.read_to_end(&mut resp).unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "HttparseStrictCodec deve rejeitar cabeçalho duplicado em UDS, obtido: {resp_str}"
+        );
+    }
+
+    allow_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 struct DuplexStream {

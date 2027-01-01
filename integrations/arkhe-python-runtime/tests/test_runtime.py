@@ -301,3 +301,77 @@ def test_arkhe_verify_rejects_observational_telemetry_as_proof(proof):
             "public_key_hex": gate.public_key.hex(),
         },
     )
+
+
+@pytest.mark.parametrize("field_name", ["signature_hex", "public_key_hex"])
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
+        pytest.param(lambda value: f"\t{value}", id="tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_signed_gate_verify_receipt_rejects_non_strict_hex(field_name, mutator):
+    gate = SignedAttestationGate()
+
+    async def run():
+        receipt = await gate.authorize(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-strict-hex",
+        )
+        assert gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-strict-hex",
+            receipt=receipt,
+        )
+
+        original = receipt[field_name]
+        mutated = mutator(original)
+        if mutated == original:
+            mutated = "AA" + original[2:]
+
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-strict-hex",
+            receipt={**receipt, field_name: mutated},
+        )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(lambda value: f" {value}", id="leading-space"),
+        pytest.param(lambda value: f"{value[:4]} {value[4:]}", id="internal-space"),
+        pytest.param(lambda value: f"\t{value}", id="tab"),
+        pytest.param(lambda value: f"{value}\n", id="newline"),
+        pytest.param(lambda value: value.upper(), id="uppercase"),
+    ],
+)
+def test_mmr_verifier_rejects_non_strict_hex_hashes(proof, mutator):
+    verifier = MmrVerifier()
+    leaf = bytes(proof["leaf"])
+    root = bytes(proof["root"])
+    canonical_hashes = [bytes(h).hex() for h in proof["proof"]["hashes"]]
+    canonical_proof = {**proof["proof"], "hashes": canonical_hashes}
+
+    assert verifier.verify(leaf, canonical_proof, root)
+
+    original = canonical_hashes[0]
+    mutated = mutator(original)
+    if mutated == original:
+        mutated = "AA" + original[2:]
+
+    mutated_proof = {**canonical_proof, "hashes": [mutated, *canonical_hashes[1:]]}
+    with pytest.raises(VerificationError):
+        verifier.verify(leaf, mutated_proof, root)

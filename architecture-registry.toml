@@ -110,6 +110,15 @@ forbidden_paths = ["arkhe-agi-p2p"]
 solidity_contract_ownership = false
 cosmwasm_contract_ownership = false
 
+[repositories.datatables-src]
+repo = "rafael-arkhe/DataTablesSrc"
+license = "MIT"
+role = "Fork upstream alinhado da biblioteca DataTables (JS/TS/CSS) sob licença MIT, integrado à governança, segurança AppSec/XSS e padrões de entrega do ecossistema Arkhe (sem propriedade de contratos Solidity, CosmWasm ou crates Rust canônicos)"
+default_branch = "master"
+min_rev = "a7394b35bf86895c3127e3c2bc7334841cd77f14"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
+
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-core"
@@ -396,6 +405,11 @@ description = "Validador fail-closed das 8 etapas e 6 travas obrigatórias de se
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
 ci_workflows = [".github/workflows/arkhe-tests.yml"]
+exceptions = []
+
+[workspaces."rafael-arkhe/DataTablesSrc"]
+has_rust_workspace = false
+ci_workflows = []
 exceptions = []
 
 [workspaces."rafael-arkhe/arkhe-os"]
