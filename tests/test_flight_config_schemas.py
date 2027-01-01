@@ -1489,3 +1489,95 @@ def test_parity_vectors_closed_rule_catalog_and_schema_reject_unknown_rules() ->
         "Schema fechado deve rejeitar regra desconhecida em `canonical_rule_ids`."
     )
     assert parity_verifier.validate_parity_vectors_document(mutated_catalog, schema_doc)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_payload"),
+    [
+        ("duplicate_key", '{"a": 1, "a": 2}'),
+        ("duplicate_nfc_key", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+        ("non_finite_nan", '{"a": NaN}'),
+        ("non_finite_infinity", '{"a": Infinity}'),
+        ("non_finite_neg_infinity", '{"a": -Infinity}'),
+        ("non_object_root", "[1, 2, 3]"),
+    ],
+)
+def test_verify_fpv_gate_parity_load_json_rejects_non_strict_json_fail_closed(
+    tmp_path: Path,
+    case_id: str,
+    raw_payload: str,
+) -> None:
+    """Garante que `_load_json` rejeita fail-closed chaves duplicadas e literais não finitos (AACA/F0.1)."""
+    malformed_path = tmp_path / f"{case_id}.json"
+    malformed_path.write_text(raw_payload, encoding="utf-8")
+
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier._load_json(malformed_path)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_stdout"),
+    [
+        ("duplicate_key", '{"passed": true, "passed": false, "failed_rule_ids": []}'),
+        ("duplicate_nested_key", '{"passed": true, "meta": {"a": 1, "a": 2}}'),
+        ("non_finite_nan", '{"passed": true, "score": NaN, "failed_rule_ids": []}'),
+        ("non_finite_infinity", '{"passed": true, "score": Infinity, "failed_rule_ids": []}'),
+        ("non_finite_neg_infinity", '{"passed": true, "score": -Infinity, "failed_rule_ids": []}'),
+    ],
+)
+def test_verify_fpv_gate_parity_stdout_parser_rejects_non_strict_json_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    raw_stdout: str,
+) -> None:
+    """Garante que o parser do stdout de `arkhe-fpv-gate` rejeita fail-closed chaves duplicadas e NaN/Infinity."""
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier._parse_gate_stdout_json(raw_stdout, context=case_id)
+
+    fake_binary = tmp_path / "arkhe-fpv-gate"
+    fake_binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    minimal_vectors_valid = {
+        "base_valid_diff_all": VALID_BETAFLIGHT_DIFF_ALL,
+        "diff_all_vectors": [{"id": "valid_vec", "expected": "valid"}],
+        "radio_profile_vectors": [],
+    }
+    monkeypatch.setattr(
+        parity_verifier,
+        "_invoke_arkhe_fpv_gate",
+        lambda _bin, _diff, _radio: subprocess.CompletedProcess(
+            args=[str(fake_binary)],
+            returncode=0,
+            stdout=raw_stdout,
+            stderr="",
+        ),
+    )
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier.run_differential_binary_audit(minimal_vectors_valid, fake_binary)
+
+    minimal_vectors_rule = {
+        "base_valid_diff_all": VALID_BETAFLIGHT_DIFF_ALL,
+        "diff_all_vectors": [],
+        "radio_profile_vectors": [
+            {
+                "id": "radio_mismatch",
+                "elrs_tx_version": "3.4.3",
+                "elrs_rx_version": "2.5.1",
+                "expected": "schema_error",
+                "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MISMATCH",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        parity_verifier,
+        "_invoke_arkhe_fpv_gate",
+        lambda _bin, _diff, _radio: subprocess.CompletedProcess(
+            args=[str(fake_binary)],
+            returncode=2,
+            stdout=raw_stdout,
+            stderr="",
+        ),
+    )
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier.run_differential_binary_audit(minimal_vectors_rule, fake_binary)
