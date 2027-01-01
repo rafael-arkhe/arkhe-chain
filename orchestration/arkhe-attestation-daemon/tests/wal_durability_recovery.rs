@@ -1398,3 +1398,335 @@ fn ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed() {
         "esperado SchemaDriftViolation em open_read_only_snapshot para safety_e6, obtido: {ro_wrong_type_err:?}"
     );
 }
+
+#[test]
+fn ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T05");
+    let db_path = tmp.path().join("mvcc_dirty_read_isolation.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("default", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"MVCC:OP", b"committed-1");
+    let committed_1 = make_state(955_000, 905_000, 810_000, 0, 1_770_000_100);
+    ledger
+        .commit_attestation_atomically(
+            "default",
+            op_1,
+            make_digest(b"MVCC:REQ", b"req-1"),
+            make_digest(b"MVCC:INTENT", b"intent-1"),
+            1_770_000_100,
+            1_770_000_400,
+            committed_1,
+        )
+        .expect("commit inicial confirmado");
+
+    let ro_snapshot = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir snapshot somente-leitura concorrente");
+
+    let uncommitted_op = make_digest(b"MVCC:OP", b"uncommitted-dirty");
+    let uncommitted_req = make_digest(b"MVCC:REQ", b"uncommitted-req");
+    let uncommitted_intent = make_digest(b"MVCC:INTENT", b"uncommitted-intent");
+    let uncommitted_digest = make_digest(b"MVCC:DIRTY-DIGEST", b"uncommitted-state");
+
+    let writer_inserted = Arc::new(Barrier::new(2));
+    let reader_verified_inflight = Arc::new(Barrier::new(2));
+    let writer_rolled_back = Arc::new(Barrier::new(2));
+
+    let writer_db_path = db_path.clone();
+    let b_inserted = Arc::clone(&writer_inserted);
+    let b_verified = Arc::clone(&reader_verified_inflight);
+    let b_rolled_back = Arc::clone(&writer_rolled_back);
+
+    let writer_handle = thread::spawn(move || {
+        let conn = Connection::open(&writer_db_path).expect("abrir conexão escritora concorrente");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("iniciar transação de escrita sem commit");
+        conn.execute(
+            "INSERT INTO replay_journal
+                (operation_id, request_identity, intent_digest, issued_at, expires_at, model_attestation_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            rusqlite::params![
+                uncommitted_op.to_hex(),
+                uncommitted_req.to_hex(),
+                uncommitted_intent.to_hex(),
+                1_770_000_200i64,
+                1_770_000_500i64,
+            ],
+        )
+        .expect("inserir entrada não confirmada no replay_journal");
+        conn.execute(
+            "INSERT INTO committed_formal_state
+                (scope, safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at)
+             VALUES ('default', 999999, 999999, 999999, 0, ?1, 1770000200)",
+            rusqlite::params![uncommitted_digest.to_hex()],
+        )
+        .expect("inserir estado formal não confirmado");
+
+        // Sinaliza que os dados não confirmados estão em voo na transação paralela.
+        b_inserted.wait();
+        // Aguarda leitores concorrentes comprovarem ausência de dirty read.
+        b_verified.wait();
+
+        conn.execute_batch("ROLLBACK;")
+            .expect("abortar transação não confirmada");
+        b_rolled_back.wait();
+    });
+
+    // 1. Enquanto a transação escritora está aberta sem commit, nenhum leitor observa dirty reads.
+    writer_inserted.wait();
+
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("leitura MVCC em snapshot RO durante escrita em voo"),
+        Some(committed_1),
+        "snapshot RO não pode observar estado formal não confirmado (dirty read)"
+    );
+    assert!(
+        !ro_snapshot
+            .has_replayed(uncommitted_op)
+            .expect("consulta has_replayed no snapshot RO durante escrita em voo"),
+        "snapshot RO não pode observar operation_id de transação não confirmada"
+    );
+    assert_eq!(
+        ro_snapshot
+            .replay_journal_entry(uncommitted_op)
+            .expect("consulta replay_journal_entry no snapshot RO"),
+        None
+    );
+    assert_eq!(
+        ledger
+            .latest_formal_state("default")
+            .expect("leitura MVCC no ledger principal durante escrita em voo"),
+        Some(committed_1),
+        "ledger principal não pode observar estado formal não confirmado (dirty read)"
+    );
+    assert!(
+        !ledger
+            .has_replayed(uncommitted_op)
+            .expect("consulta has_replayed no ledger principal durante escrita em voo"),
+        "ledger principal não pode observar operation_id de transação não confirmada"
+    );
+
+    reader_verified_inflight.wait();
+
+    // 2. Após ROLLBACK da transação concorrente, nenhum dado abortado vaza.
+    writer_rolled_back.wait();
+    writer_handle
+        .join()
+        .expect("thread escritora deve encerrar sem pânico");
+
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("leitura pós-rollback no snapshot RO"),
+        Some(committed_1),
+        "estado após ROLLBACK deve permanecer idêntico ao último commit confirmado"
+    );
+    assert!(!ro_snapshot
+        .has_replayed(uncommitted_op)
+        .expect("operation_id abortada não pode existir após ROLLBACK"));
+
+    // 3. Novo commit legítimo passa a ser visível após confirmação atômica.
+    let op_2 = make_digest(b"MVCC:OP", b"committed-2");
+    let committed_2 = make_state(962_000, 914_000, 825_000, 0, 1_770_000_300);
+    ledger
+        .commit_attestation_atomically(
+            "default",
+            op_2,
+            make_digest(b"MVCC:REQ", b"req-2"),
+            make_digest(b"MVCC:INTENT", b"intent-2"),
+            1_770_000_300,
+            1_770_000_600,
+            committed_2,
+        )
+        .expect("commit legítimo após rollback deve suceder");
+    assert_eq!(
+        ro_snapshot
+            .latest_formal_state("default")
+            .expect("snapshot RO deve observar novo estado após commit"),
+        Some(committed_2)
+    );
+    assert!(ro_snapshot
+        .has_replayed(op_2)
+        .expect("op_2 confirmada deve ser visível no snapshot RO"));
+}
+
+#[test]
+fn ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T07");
+    let db_path = tmp.path().join("wal_snapshot_phantom_reads.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("scope-range", genesis)
+        .expect("semear estado gênese"));
+
+    let op_1 = make_digest(b"PHANTOM:OP", b"op-1");
+    let op_2 = make_digest(b"PHANTOM:OP", b"op-2");
+    let state_1 = make_state(951_000, 901_000, 802_000, 0, 1_770_000_100);
+    let state_2 = make_state(952_000, 902_000, 804_000, 0, 1_770_000_200);
+    for (tag, op_id, st) in [
+        (b"1".as_slice(), op_1, state_1),
+        (b"2".as_slice(), op_2, state_2),
+    ] {
+        ledger
+            .commit_attestation_atomically(
+                "scope-range",
+                op_id,
+                make_digest(b"PHANTOM:REQ", tag),
+                make_digest(b"PHANTOM:INTENT", tag),
+                st.committed_at,
+                st.committed_at + 300,
+                st,
+            )
+            .expect("commit inicial no intervalo");
+    }
+
+    let query_state_range = |conn: &Connection| -> Vec<(i64, i64, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, safety_e6, committed_at
+                 FROM committed_formal_state
+                 WHERE scope = 'scope-range'
+                   AND committed_at BETWEEN 1770000000 AND 1770000999
+                 ORDER BY id ASC",
+            )
+            .expect("preparar consulta de intervalo em committed_formal_state");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("executar consulta de intervalo em committed_formal_state")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar linhas de committed_formal_state")
+    };
+
+    let query_journal_range = |conn: &Connection| -> Vec<(String, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, issued_at
+                 FROM replay_journal
+                 WHERE issued_at BETWEEN 1770000000 AND 1770000999
+                 ORDER BY operation_id ASC",
+            )
+            .expect("preparar consulta de intervalo em replay_journal");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("executar consulta de intervalo em replay_journal")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("coletar linhas de replay_journal")
+    };
+
+    // 1. Abre conexão somente-leitura e fixa snapshot WAL antes das inserções concorrentes.
+    let reader = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("abrir conexão leitora em modo snapshot WAL");
+    reader
+        .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
+        .expect("iniciar transação de snapshot WAL somente-leitura");
+
+    let first_state_rows = query_state_range(&reader);
+    let first_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        first_state_rows.len(),
+        3,
+        "snapshot inicial deve conter gênese + 2 commits no intervalo"
+    );
+    assert_eq!(
+        first_journal_rows.len(),
+        2,
+        "snapshot inicial deve conter 2 entradas no replay_journal no intervalo"
+    );
+
+    // 2. Thread escritora concorrente confirma 2 novas linhas dentro do mesmo intervalo consultado.
+    let op_phantom_1 = make_digest(b"PHANTOM:OP", b"phantom-1");
+    let op_phantom_2 = make_digest(b"PHANTOM:OP", b"phantom-2");
+    let phantom_state_1 = make_state(956_000, 906_000, 812_000, 0, 1_770_000_350);
+    let phantom_state_2 = make_state(960_000, 910_000, 820_000, 0, 1_770_000_450);
+
+    let writer_committed = Arc::new(Barrier::new(2));
+    let writer_db_path = db_path.clone();
+    let b_committed = Arc::clone(&writer_committed);
+
+    let writer_handle = thread::spawn(move || {
+        let concurrent_ledger =
+            AttestationLedger::open(&writer_db_path).expect("abrir ledger na thread escritora");
+        for (tag, op_id, st) in [
+            (b"p1".as_slice(), op_phantom_1, phantom_state_1),
+            (b"p2".as_slice(), op_phantom_2, phantom_state_2),
+        ] {
+            concurrent_ledger
+                .commit_attestation_atomically(
+                    "scope-range",
+                    op_id,
+                    make_digest(b"PHANTOM:REQ", tag),
+                    make_digest(b"PHANTOM:INTENT", tag),
+                    st.committed_at,
+                    st.committed_at + 300,
+                    st,
+                )
+                .expect("commit concorrente dentro do intervalo consultado");
+        }
+        b_committed.wait();
+    });
+
+    writer_committed.wait();
+    writer_handle
+        .join()
+        .expect("thread escritora concorrente deve encerrar sem pânico");
+
+    // 3. Consultas repetidas no mesmo snapshot WAL devem retornar conjunto idêntico (zero phantom reads).
+    let second_state_rows = query_state_range(&reader);
+    let second_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        second_state_rows, first_state_rows,
+        "consulta repetida no mesmo snapshot WAL não pode observar linhas fantasma em committed_formal_state"
+    );
+    assert_eq!(
+        second_journal_rows, first_journal_rows,
+        "consulta repetida no mesmo snapshot WAL não pode observar linhas fantasma em replay_journal"
+    );
+
+    // 4. Ao encerrar o snapshot antigo, novo snapshot observa as linhas confirmadas concorrentemente.
+    reader
+        .execute_batch("COMMIT;")
+        .expect("encerrar transação de snapshot WAL");
+
+    let post_snapshot_state_rows = query_state_range(&reader);
+    let post_snapshot_journal_rows = query_journal_range(&reader);
+    assert_eq!(
+        post_snapshot_state_rows.len(),
+        first_state_rows.len() + 2,
+        "novo snapshot após fechamento do anterior deve observar os 2 novos estados confirmados"
+    );
+    assert_eq!(
+        post_snapshot_journal_rows.len(),
+        first_journal_rows.len() + 2,
+        "novo snapshot após fechamento do anterior deve observar as 2 novas entradas do replay_journal"
+    );
+
+    let ro_after = AttestationLedger::open_read_only_snapshot(&db_path)
+        .expect("abrir snapshot RO após commits concorrentes");
+    assert_eq!(
+        ro_after
+            .latest_formal_state("scope-range")
+            .expect("consultar estado mais recente pós-snapshot"),
+        Some(phantom_state_2)
+    );
+    assert!(ro_after
+        .has_replayed(op_phantom_1)
+        .expect("op_phantom_1 deve estar visível no novo snapshot RO"));
+    assert!(ro_after
+        .has_replayed(op_phantom_2)
+        .expect("op_phantom_2 deve estar visível no novo snapshot RO"));
+}
