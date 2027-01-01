@@ -1860,5 +1860,53 @@ def test_evm_action_gate_adapter_trajectory_session_mode_tracks_per_plan_and_rej
     assert session_a.last_receipt_hash == res_a1.receipt_hash
 
 
+def test_triage_context_metadata_rejects_trailing_newline_in_trusted_fields() -> None:
+    """Rejeita bypass de trailing newline (`\\n`) nos 6 campos confiáveis da triagem Default-Deny C3."""
+    from arkhe_runtime.episodic_memory import triage_context_metadata
+
+    receipt_hash = keccak256_hex(b"c3-trailing-newline-bypass-check")
+    clean_meta = {
+        "source": "onchain_receipt_anchored",
+        "trust_level": "L1_ANCHORED",
+        "action": "MAINTAIN_STEADY_STATE",
+        "goal": "VIABILITY",
+        "anchor_state": "NOMINAL_ACTIVE",
+        "outcome": "APPROVED",
+        "gate_rejection_reason": "SAFETY_MARGIN_OK",
+        "resource_ids": ["res:telemetry/node-1"],
+    }
+    clean_result = triage_context_metadata(receipt_hash, clean_meta, freshness=1)
+    assert clean_result.allowed is True
+    assert clean_result.blocked_fields == ()
+
+    newline_meta = {
+        "source": "onchain_receipt_anchored",
+        "trust_level": "L1_ANCHORED",
+        "action": "MAINTAIN_STEADY_STATE\n",
+        "goal": "VIABILITY\n",
+        "anchor_state": "NOMINAL_ACTIVE\n",
+        "outcome": "APPROVED\n",
+        "gate_rejection_reason": "SAFETY_MARGIN_OK\n",
+        "resource_ids": ["res:telemetry/node-1\n"],
+    }
+    result = triage_context_metadata(receipt_hash, newline_meta, freshness=1)
+    assert result.allowed is False
+    assert result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+    assert set(result.blocked_fields) == {
+        "action",
+        "goal",
+        "anchor_state",
+        "outcome",
+        "gate_rejection_reason",
+        "resource_ids",
+    }
+
+    hex_reason_newline = dict(clean_meta, gate_rejection_reason=f"0x{'a' * 64}\n")
+    hex_result = triage_context_metadata(receipt_hash, hex_reason_newline, freshness=1)
+    assert hex_result.allowed is False
+    assert hex_result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+    assert hex_result.blocked_fields == ("gate_rejection_reason",)
+
+
 if __name__ == "__main__":
     unittest.main()

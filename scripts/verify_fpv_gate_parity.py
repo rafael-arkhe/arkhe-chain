@@ -23,6 +23,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMAS_DIR = REPO_ROOT / "schemas" / "flight-config"
 PARITY_VECTORS_PATH = SCHEMAS_DIR / "fpv-gate-parity-vectors.v1.json"
@@ -39,12 +45,22 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ParityVerificationError(f"FAIL_CLOSED: arquivo obrigatório ausente: {path}")
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        raw_text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParityVerificationError(f"FAIL_CLOSED: UTF-8 inválido em {path}: {exc}") from exc
+    try:
+        return loads_strict_json_object(raw_text, context=str(path))
+    except (ValueError, json.JSONDecodeError) as exc:
         raise ParityVerificationError(f"FAIL_CLOSED: JSON inválido em {path}: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise ParityVerificationError(f"FAIL_CLOSED: raiz JSON deve ser objeto em {path}.")
-    return doc
+
+
+def _parse_gate_stdout_json(raw_stdout: str, context: str) -> dict[str, Any]:
+    try:
+        return loads_strict_json_object(raw_stdout, context=context)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ParityVerificationError(
+            f"FAIL_CLOSED: saída JSON estrita inválida de `arkhe-fpv-gate` ({context}): {exc}"
+        ) from exc
 
 
 def validate_parity_vectors_document(
@@ -227,7 +243,7 @@ def run_differential_binary_audit(
 
         base_radio_path = tmp_dir / "base_radio.json"
         base_radio_path.write_text(
-            json.dumps(_default_valid_elrs_profile(), indent=2),
+            json.dumps(_default_valid_elrs_profile(), indent=2, allow_nan=False),
             encoding="utf-8",
         )
 
@@ -254,7 +270,7 @@ def run_differential_binary_audit(
                         f"obtido rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
                     )
                     continue
-                payload = json.loads(proc.stdout)
+                payload = _parse_gate_stdout_json(proc.stdout, context=f"diff_all[{vec_id}]")
                 if not payload.get("passed") or payload.get("failed_rule_ids"):
                     errors.append(
                         f"differential:diff_all[{vec_id}]: arkhe-fpv-gate reprovou vetor válido: "
@@ -278,7 +294,7 @@ def run_differential_binary_audit(
                         f"obtido rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
                     )
                     continue
-                payload = json.loads(proc.stdout)
+                payload = _parse_gate_stdout_json(proc.stdout, context=f"diff_all[{vec_id}]")
                 failed_rules = payload.get("failed_rule_ids", [])
                 if payload.get("passed") is not False or expected_rule not in failed_rules:
                     errors.append(
@@ -298,7 +314,9 @@ def run_differential_binary_audit(
             radio_payload["rx_version"] = vec["elrs_rx_version"]
 
             radio_path = tmp_dir / f"{vec_id}.json"
-            radio_path.write_text(json.dumps(radio_payload, indent=2), encoding="utf-8")
+            radio_path.write_text(
+                json.dumps(radio_payload, indent=2, allow_nan=False), encoding="utf-8"
+            )
 
             proc = _invoke_arkhe_fpv_gate(arkhe_fpv_gate_bin, base_diff_path, radio_path)
             expected = vec["expected"]
@@ -311,7 +329,7 @@ def run_differential_binary_audit(
                         f"obtido rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
                     )
                     continue
-                payload = json.loads(proc.stdout)
+                payload = _parse_gate_stdout_json(proc.stdout, context=f"radio[{vec_id}]")
                 if not payload.get("passed") or payload.get("failed_rule_ids"):
                     errors.append(
                         f"differential:radio[{vec_id}]: arkhe-fpv-gate reprovou rádio válido: "
@@ -324,7 +342,7 @@ def run_differential_binary_audit(
                         f"obtido rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
                     )
                     continue
-                payload = json.loads(proc.stdout)
+                payload = _parse_gate_stdout_json(proc.stdout, context=f"radio[{vec_id}]")
                 failed_rules = payload.get("failed_rule_ids", [])
                 if payload.get("passed") is not False or expected_rule not in failed_rules:
                     errors.append(
@@ -456,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             indent=2,
             sort_keys=True,
+            allow_nan=False,
         )
     )
     return 0

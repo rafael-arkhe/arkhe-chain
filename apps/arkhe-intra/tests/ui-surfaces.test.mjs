@@ -102,6 +102,19 @@ import {
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
 import {
+  assertLocalLoopbackUrl,
+  buildCitationEvidencePayload,
+  canDispatchCognitivePrompt,
+  COGNITIVE_RUNTIMES,
+  consumeCognitiveSseStream,
+  createInitialRuntimeHealthMap,
+  createInitialTurnState,
+  filterWormGraphEdges,
+  isLocalLoopbackUrl,
+  parseCognitiveStreamEvent,
+  reduceCognitiveStreamState,
+} from '../lib/cognitive-stream.ts';
+import {
   canonicalizeUsfJcs,
   computeUsfAcMatrixJcsSha256,
   evaluateUsfAcMatrixTelemetryJson,
@@ -3875,8 +3888,8 @@ test('test_assistant_supports_client_cancel_via_abort_controller', async () => {
   );
   assert.match(
     assistantPage,
-    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    'send() deve criar AbortController, armazenar em abortControllerRef e repassar { signal: controller.signal } para api()',
+    /const\s+controller\s*=\s*new\s+AbortController\(\)[\s\S]*?abortControllerRef\.current\s*=\s*controller[\s\S]*?fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    'send() deve criar AbortController, armazenar em abortControllerRef e repassar signal: controller.signal para fetch/SSE',
   );
   const catchMatch = assistantPage.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
   assert.ok(catchMatch, 'send() deve possuir bloco catch seguido de finally');
@@ -3974,8 +3987,8 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   );
   assert.match(
     assistenteSrc,
-    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
-    '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
+    /fetch\(\s*'\/api\/assistant'[\s\S]*?signal:\s*controller\.signal[\s\S]*?consumeCognitiveSseStream\(/,
+    '/assistente deve encaminhar signal: controller.signal na chamada streaming fetch(\'/api/assistant\', ...) e consumeCognitiveSseStream',
   );
   assert.match(
     assistenteSrc,
@@ -6792,8 +6805,10 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   const agi = await import('../lib/usf-agi-contract.ts');
 
   function makeValidAgiSnapshot(overrides = {}) {
+    const currentHash = makeTestSha256Digest('usf-agi:model:current');
+    const candidateHash = makeTestSha256Digest('usf-agi:model:candidate');
     const base = {
-      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V2,
       measured_at_utc: '2026-12-28T03:00:00Z',
       max_age_seconds: 900,
       status: 'VERIFIED',
@@ -6804,7 +6819,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           name: `Invariante ASM ${id}`,
           status: 'PASS',
           tau: 'VERIFIED',
-          working_memory_slots: 7,
+          working_memory_slots: 12,
           multi_seed_runs: 5,
           ablation_delta: 0.14,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
@@ -6826,9 +6841,9 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         ],
         causal_models: [
           {
-            model_id: 'cwm-do-07',
+            model_id: 'cwm-do-01',
             counterfactual_query: 'do(veto=true) -> risco seletivo',
-            structural_consistency: 0.96,
+            structural_consistency: 0.95,
             ood_regime_shift: false,
             tau: 'VERIFIED',
           },
@@ -6836,10 +6851,10 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         acal_evidence: [
           {
             evidence_id: 'ACAL-MULTI-01',
-            ablation_contract: 'GWT+HOT multi-seed',
+            ablation_contract: 'GWT+HOT vs ablação de acoplamento',
             seeds_count: 10,
-            p_value: 0.0012,
-            effect_size: 1.42,
+            p_value: 0.001,
+            effect_size: 1.4,
             tau: 'VERIFIED',
             jcs_receipt_digest: makeTestSha256Digest('usf-agi:acal:01'),
           },
@@ -6851,7 +6866,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           name: `${agi.USF_AGI_ACTION_GATE_STAGES[gateId]} · ActionGate ${gateId}`,
           decision: 'ALLOW',
           fail_closed: true,
-          latency_ms: 10 + idx,
+          latency_ms: 12,
           policy_ref: `USF-FND-003/${gateId}`,
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
           summary_pt_br: `Portão ${gateId} (${agi.USF_AGI_ACTION_GATE_STAGES[gateId]}) operando em modo fail-closed.`,
@@ -6919,11 +6934,11 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((code, idx) => ({
           code,
           title: `Dimensão ${code}`,
-          human_baseline_pct: 82.0,
           score_pct: 85.0,
+          human_baseline_pct: 82.0,
           jagged_frontier_flag: false,
           ece: 0.03,
-          brier: 0.07,
+          brier_score: 0.07,
           tau: 'VERIFIED',
           evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
         })),
@@ -6933,11 +6948,6 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
           selective_risk: 0.02,
           abstention_hold_rate_pct: 10.0,
           tau: 'VERIFIED',
-        },
-        o06_checklist: {
-          passed_count: 48,
-          total_count: 48,
-          evidence_digest: makeTestSha256Digest('usf-agi:o06:48'),
         },
         formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
           inv_id: invId,
@@ -6954,10 +6964,9 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
             model_id: 'arkhe-agi-v7-hybrid',
             operation: 'pin',
             expressivity: 'Hybrid',
-            pinned_digest: makeTestSha256Digest('usf-agi:pinned:arkhe-agi-v7-hybrid'),
-            status: 'BLOCKED_FREEZE_GATE',
+            pinned_digest: currentHash,
+            status: 'BLOCKED',
             negative_benchmark_passed: true,
-            guardian_quorum: '3/3 Guardian AIs',
             authority_token_seam: 'S7',
             l10_quarantine: false,
             agievm_replay_digest: makeTestSha256Digest('usf-agi:model-registry:arkhe-agi-v7-hybrid'),
@@ -6968,33 +6977,78 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
         ],
         guardians: [
           {
-            guardian_id: 'GUARD-L7-01',
+            guardian_id: 'warden-alpha-01',
             tier: 'L7',
-            authority_token_id: 'AT-S7-001',
+            authority_token_id: 'tok-l8-seam-s7-001',
             seam: 'S7',
             quarantine_status: 'ACTIVE',
           },
         ],
         agievm_replays: [
           {
-            replay_id: 'RPL-ARB-01',
-            ichatmodel_ref: 'IChatModel::chat(bytes32,bytes)',
-            wormgraph_root: makeTestSha256Digest('usf-agi:worm:01'),
+            replay_id: 'AGIEVM-RPL-101',
+            ichatmodel_ref: '0x3165ad0000000000000000000000000000000001',
+            wormgraph_root: makeTestSha256Digest('usf-agi:worm:101'),
             deterministic_match: true,
             chain_id: 421614,
-            receipt_digest: makeTestSha256Digest('usf-agi:replay:01'),
+            receipt_digest: makeTestSha256Digest('usf-agi:rcpt:101'),
           },
         ],
         juno_anchors: [
           {
-            anchor_id: 'JUNO-ANC-01',
-            receipt_anchor_tx: '0x1234abcd',
+            anchor_id: 'JUNO-ANC-301',
+            receipt_anchor_tx: '0x9f8e7d6c5b4a3210',
             bn254_proof_verified: true,
             tee_workload_id: 'wavs-sgx-workload-01',
             ttl_remaining_seconds: 600,
             tau: 'VERIFIED',
           },
         ],
+        guardian_triumvirate: {
+          alpha: {
+            seat: 'alpha',
+            label: 'α',
+            guardian_id: 'warden-alpha-01',
+            vote: 'APPROVE',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:alpha'),
+          },
+          beta: {
+            seat: 'beta',
+            label: 'β',
+            guardian_id: 'warden-beta-02',
+            vote: 'APPROVE',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:beta'),
+          },
+          gamma: {
+            seat: 'gamma',
+            label: 'γ',
+            guardian_id: 'warden-gamma-03',
+            vote: 'HOLD',
+            self_report_rejected: true,
+            evidence_digest: makeTestSha256Digest('usf-agi:warden:gamma'),
+          },
+          divergence_detected: true,
+          fail_closed_action: 'HOLD',
+        },
+        l8_authority: {
+          token_id: 'tok-l8-seam-s7-001',
+          graduated_response_stage: 2,
+          envelope_ttl_sec: 3600,
+        },
+        l10_federation: {
+          quorum_required: 4,
+          quorum_total: 7,
+          approving_nodes: ['node-sp-01', 'node-rj-02', 'node-df-03', 'node-mg-04'],
+          quarantined_nodes: ['node-ext-06'],
+        },
+        model_promotion_guard: {
+          current_hash: currentHash,
+          candidate_hash: candidateHash,
+          o06_passed_48_of_48: true,
+          freeze_gate_authorized: false,
+        },
       },
       ...overrides,
     };
@@ -7018,19 +7072,19 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   assert.equal(verified.summary?.total_action_gates, 6);
   assert.equal(verified.summary?.verified_formal_invariants, 18);
 
-  // Contrato estrito G0..G5: snapshot legado truncado (G1..G4) deve falhar fechado (INVALID)
-  const truncatedG1G4 = makeValidAgiSnapshot({
+  // Contrato estrito G1..G4 / G0..G5: snapshot com lista truncada de portões deve falhar fechado (INVALID)
+  const truncatedGates = makeValidAgiSnapshot({
     execution: {
       ...validSnap.execution,
-      action_gates: validSnap.execution.action_gates.slice(1, 5),
+      action_gates: validSnap.execution.action_gates.slice(0, 3),
     },
   });
   const truncatedRes = agi.evaluateUsfAgiTelemetryJson(
-    agi.canonicalizeUsfAgiJcs(truncatedG1G4),
+    agi.canonicalizeUsfAgiJcs(truncatedGates),
     '2026-12-28T03:05:00Z',
   );
   assert.equal(truncatedRes.status, 'INVALID');
-  assert.match(truncatedRes.reason_pt_br, /6 portões \(G0\.\.G5\)/);
+  assert.match(truncatedRes.reason_pt_br, /4 portões \(G1\.\.G4\) ou 6 portões \(G0\.\.G5\)/);
 
   // Virtax/Firecracker com network_blocked=false deve ser rejeitado fail-closed
   const unsafeVirtax = makeValidAgiSnapshot({
@@ -7177,7 +7231,7 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
+        idx === 1 ? { ...dim, brier_score: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, tau: 'VERIFIED' } : dim,
       ),
     },
   });
@@ -7191,14 +7245,14 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     evaluation: {
       ...validSnap.evaluation,
       dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
-        idx === 0 ? { ...dim, brier: 1.2, tau: 'HOLD' } : dim,
+        idx === 0 ? { ...dim, brier_score: 1.2, tau: 'HOLD' } : dim,
       ),
     },
   });
   assert.equal(
     agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
     'INVALID',
-    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+    'brier_score fora de [0, 1] deve falhar fechado (INVALID)',
   );
 
   const badJaggedVerified = makeValidAgiSnapshot({
@@ -7421,9 +7475,9 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       makeValidAgiSnapshot({
         cognition: {
           ...validSnap.cognition,
-          dream_rsi_cycles: validSnap.cognition.dream_rsi_cycles.map((cycle, idx) =>
-            idx === 0 ? { ...cycle, receipt_digest: placeholder } : cycle,
-          ),
+          dream_rsi_cycles: [
+            { ...validSnap.cognition.dream_rsi_cycles[0], receipt_digest: placeholder },
+          ],
         },
       }),
       makeValidAgiSnapshot({
@@ -7509,6 +7563,8 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   });
   assert.equal(containmentValid.allowed, true);
 
+  const { current_hash: guardCurrentHash, candidate_hash: guardCandidateHash } =
+    validSnap.governance.model_promotion_guard;
   const promotionBlocked = agi.validateAgiModelPromotion({
     modelId: 'arkhe-agi-v7-hybrid',
     operation: 'promote',
@@ -7516,27 +7572,14 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'NOT_AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:arkhe-agi-v7-hybrid'),
-    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
-    o06PassedCount: 48,
+    currentHash: guardCurrentHash,
+    candidateHash: guardCandidateHash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: false,
+    step2Confirmed: true,
   });
   assert.equal(promotionBlocked.allowed, false);
   assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
-  assert.equal(promotionBlocked.blockedByO06Gate, false);
-  assert.equal(promotionBlocked.hashDiff.status, 'CHANGED');
-
-  const promotionBlockedO06 = agi.validateAgiModelPromotion({
-    modelId: 'arkhe-agi-v7-hybrid',
-    operation: 'promote',
-    expressivity: 'Hybrid',
-    pendingGatesCount: 0,
-    freezeGateStatus: 'AUTHORIZED',
-    evidenceDigest: makeTestSha256Digest('usf-agi:promotion:o06-incomplete'),
-    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
-    o06PassedCount: 47,
-  });
-  assert.equal(promotionBlockedO06.allowed, false);
-  assert.equal(promotionBlockedO06.verdict, 'BLOCKED_FAIL_CLOSED');
-  assert.equal(promotionBlockedO06.blockedByO06Gate, true);
 
   for (const placeholder of agiTrivialPlaceholders) {
     const promotionPlaceholder = agi.validateAgiModelPromotion({
@@ -7546,12 +7589,14 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
       pendingGatesCount: 0,
       freezeGateStatus: 'AUTHORIZED',
       evidenceDigest: placeholder,
-      currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
-      o06PassedCount: 48,
+      currentHash: guardCurrentHash,
+      candidateHash: guardCandidateHash,
+      o06Passed48Of48: true,
+      freezeGateAuthorized: true,
+      step2Confirmed: true,
     });
     assert.equal(promotionPlaceholder.allowed, false);
     assert.equal(promotionPlaceholder.verdict, 'VALIDATION_ERROR');
-    assert.equal(promotionPlaceholder.hashDiff.status, 'INVALID_CANDIDATE');
     assert.ok(
       promotionPlaceholder.errors.some(err => /placeholder trivial/i.test(err)),
       `validateAgiModelPromotion deve rejeitar digest placeholder trivial (${placeholder}) com erro explícito em pt-BR`,
@@ -7565,13 +7610,14 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     pendingGatesCount: 0,
     freezeGateStatus: 'AUTHORIZED',
     evidenceDigest: makeTestSha256Digest('usf-agi:promotion:authorized'),
-    currentPinnedDigest: validSnap.governance.model_registry[0].pinned_digest,
-    o06PassedCount: 48,
+    currentHash: guardCurrentHash,
+    candidateHash: guardCandidateHash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: true,
+    step2Confirmed: true,
   });
   assert.equal(promotionValid.allowed, true);
   assert.equal(promotionValid.verdict, 'ALLOWED');
-  assert.equal(promotionValid.blockedByO06Gate, false);
-  assert.equal(promotionValid.hashDiff.status, 'CHANGED');
 
   const agiContractSrc = readFileSync(join(root, 'lib/usf-agi-contract.ts'), 'utf8');
   assert.equal(
@@ -7623,10 +7669,8 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'SlideOverDialog',
     'ConfirmDialog',
     'agi-model-promotion-confirm-dialog',
-    'agi-promo-o06-status',
-    'agi-promo-hash-diff',
-    'computeUsfAgiModelHashDiff',
-    'USF_AGI_O06_REQUIRED_COUNT',
+    'usf-agi-l7-l10-panel',
+    'btn-open-agi-containment-from-l10',
     'SearchFilterField',
     'Empty',
     'agi-dispatch-action',
@@ -9036,6 +9080,201 @@ test('offline verifier #download handler fails closed with pt-BR status feedback
     restoreGlobal('window', prevWindow);
     restoreGlobal('URL', prevURL);
     restoreGlobal('Blob', prevBlob);
+  }
+});
+
+test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/Ollama fail-closed, DPG S1 REJECTED_UNGROUNDED, citações JCS e WormGraph (NEG)', async () => {
+  // 1. Loopback estrito e default fail-closed do seletor de runtime
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
+  assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
+  assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
+
+  const initialHealth = createInitialRuntimeHealthMap();
+  assert.equal(canDispatchCognitivePrompt(null, initialHealth), false, 'default null deve ser fail-closed');
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', initialHealth),
+    false,
+    'runtime selecionado sem health check healthy deve permanecer bloqueado',
+  );
+  assert.equal(
+    canDispatchCognitivePrompt('bitllm-local-7778', {
+      ...initialHealth,
+      'bitllm-local-7778': { ...initialHealth['bitllm-local-7778'], status: 'healthy' },
+    }),
+    true,
+    'runtime explicitamente selecionado com health check healthy habilita despacho',
+  );
+  assert.equal(COGNITIVE_RUNTIMES['bitllm-local-7778'].baseUrl, 'http://127.0.0.1:7778');
+
+  // 2. Parser fail-closed para CognitiveStreamEventV1
+  const badRuntime = parseCognitiveStreamEvent({ runtime: 'cloud-gpt', type: 'output_delta', delta: 'x' });
+  assert.equal(badRuntime.ok, false);
+  const badCitation = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'citation',
+    jcs_sha256: 'not-a-sha256',
+    source_uri: 'arkhe://doc/1',
+    signature_status: 'VERIFIED',
+  });
+  assert.equal(badCitation.ok, false);
+  const badDpg = parseCognitiveStreamEvent({
+    runtime: 'bitllm-local-7778',
+    type: 'dpg_reject',
+    code: 'OTHER',
+    reason_pt_br: 'motivo',
+  });
+  assert.equal(badDpg.ok, false);
+
+  // 3. Consumo executável de ReadableStream SSE com todos os eventos discriminados
+  const digest = makeTestSha256Digest('citation-jcs-1');
+  const parentDigest = makeTestSha256Digest('wormgraph-parent-1');
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'reasoning_delta', delta: 'Verificando lastro JCS...' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Proposta auditável emitida.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'tool_call', call_id: 'tc-1', tool_name: 'verify_jcs', arguments_jcs: '{}', status: 'executed' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: digest, source_uri: 'arkhe://receipts/r-01', signature_status: 'VERIFIED', label: 'Recibo R-01' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'dpg_reject', code: 'REJECTED_UNGROUNDED', reason_pt_br: 'Afirmação sem evidência verificável na política DPG S1.' })}\n\n`,
+    `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'wormgraph_edge', node_id: 'wg-neg-01', parent_jcs_sha256: parentDigest, polarity: 'NEG', label_pt_br: 'Aresta negativa DPG S1' })}\n\n`,
+    'data: [DONE]\n\n',
+  ];
+  const sseStream = new ReadableStream({
+    start(controller) {
+      for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+
+  let state = createInitialTurnState('bitllm-local-7778');
+  const consumed = await consumeCognitiveSseStream(sseStream, ev => {
+    state = reduceCognitiveStreamState(state, ev);
+  });
+  assert.equal(consumed.eventsProcessed, 6);
+  assert.equal(state.reasoning, 'Verificando lastro JCS...');
+  assert.equal(state.output, 'Proposta auditável emitida.');
+  assert.equal(state.toolCalls.length, 1);
+  assert.equal(state.citations.length, 1);
+  assert.equal(state.dpgReject?.code, 'REJECTED_UNGROUNDED');
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'NEG').length, 1);
+  assert.equal(filterWormGraphEdges(state.wormgraphEdges, 'POS').length, 0);
+
+  const evidencePayload = buildCitationEvidencePayload(state.citations[0], 'req-01');
+  assert.equal(evidencePayload.rfc, 'RFC-8785-JCS');
+  assert.ok(evidencePayload.canonical_json.includes(digest));
+
+  // 4. Contrato consumidor em app/assistente/page.tsx (falha se deletado)
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.equal(
+    assistenteSrc.includes('INTELIGÊNCIA / OLLAMA LOCAL'),
+    false,
+    'app/assistente/page.tsx deve remover o rótulo hardcoded OLLAMA LOCAL',
+  );
+  assert.equal(
+    assistenteSrc.includes("api<AssistantResponse>('assistant'"),
+    false,
+    'app/assistente/page.tsx deve remover o POST síncrono único api<AssistantResponse>',
+  );
+  assert.ok(assistenteSrc.includes('cognitive-runtime-selector'), '/assistente deve renderizar seletor de runtime BitLLM/Ollama');
+  assert.ok(assistenteSrc.includes('canDispatchCognitivePrompt'), '/assistente deve bloquear envio em modo fail-closed até health check');
+  assert.ok(assistenteSrc.includes('composer-reasoning-details'), '/assistente deve renderizar reasoning_delta em <details> colapsável');
+  assert.ok(assistenteSrc.includes('composer-citation-badge'), '/assistente deve renderizar selos clicáveis de citações JCS');
+  assert.ok(assistenteSrc.includes('id="agi-evidence-inspector"'), '/assistente deve abrir modal agi-evidence-inspector ao clicar em citação');
+  assert.ok(assistenteSrc.includes('dpg-s1-reject-banner') && assistenteSrc.includes('DPG · S1'), '/assistente deve renderizar banner vermelho fail-closed DPG · S1 REJECTED_UNGROUNDED');
+  assert.ok(
+    assistenteSrc.includes('WormGraph (NEG) + Timeline Causal JCS (RFC 8785)'),
+    '/assistente deve expor aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)',
+  );
+});
+
+test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
+  const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+
+  // 1. Contrato de interface AssistantStructuredResponseV1 e ASSISTANT_RUNTIMES em lib/types.ts
+  assert.match(
+    typesSrc,
+    /export\s+type\s+AssistantStructuredResponseV1\s*=\s*\{[\s\S]*?\breasoning\?:\s*string\s*\|\s*null;[\s\S]*?\bcitations\?:\s*readonly\s+AssistantJcsCitation\[\];[\s\S]*?\bdpgStatus\?:/,
+    'lib/types.ts deve exportar a interface AssistantStructuredResponseV1 com reasoning, citations e dpgStatus',
+  );
+  assert.ok(
+    typesSrc.includes('BitLLM 127.0.0.1:7778') && typesSrc.includes("endpoint: 'http://127.0.0.1:7778'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime BitLLM 127.0.0.1:7778',
+  );
+  assert.ok(
+    typesSrc.includes("label: 'Ollama'"),
+    'lib/types.ts deve declarar metadados canônicos do runtime Ollama',
+  );
+
+  // 2. Roteamento de runtime em lib/http.mjs e comportamento executável de askBitLlm()
+  assert.ok(
+    httpSrc.includes("if (runtime === 'bitllm')") && httpSrc.includes('askBitLlm('),
+    'lib/http.mjs deve rotear runtime bitllm para askBitLlm() preservando validação fail-closed',
+  );
+
+  const { askBitLlm } = await import('../lib/ollama.mjs');
+  const originalFetch = globalThis.fetch;
+  const prevBitLlmUrl = process.env.ARKHE_BITLLM_URL;
+  try {
+    // 2a. Resposta estruturada BitLLM com reasoning + citações JCS
+    let capturedUrl = '';
+    let capturedBody = null;
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          answer: 'Resposta fundamentada via BitLLM.',
+          reasoning: 'Etapa 1: verificar evidências JCS.',
+          citations: [{ id: 'cit-1', label: 'Norma 01', jcsDigest: makeTestSha256Digest('cit-1') }],
+          dpgStatus: 'ACCEPTED',
+          dpgStage: 'S1',
+          status: 'UNTRUSTED_PROPOSAL',
+          tauStatus: 'HIPÓTESE',
+          requestId: 'req-bitllm-ok',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+    const okRes = await askBitLlm('Validar política');
+    assert.equal(capturedUrl, 'http://127.0.0.1:7778/v1/assistant');
+    assert.equal(capturedBody.schemaVersion, 'assistant.structured.v1');
+    assert.equal(okRes.runtime, 'bitllm');
+    assert.equal(okRes.reasoning, 'Etapa 1: verificar evidências JCS.');
+    assert.equal(okRes.citations.length, 1);
+    assert.equal(okRes.dpgStatus, 'ACCEPTED');
+
+    // 2b. Resposta BitLLM bloqueada por DPG · S1 REJECTED_UNGROUNDED -> fail-closed
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          answer: '',
+          dpgStatus: 'REJECTED_UNGROUNDED',
+          dpgStage: 'S1',
+          dpgReason: 'Nenhuma citação JCS verificável encontrada.',
+          tauStatus: 'VERIFICADO',
+          requestId: 'req-dpg-s1-reject',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    const rejectedRes = await askBitLlm('Pergunta sem lastro');
+    assert.equal(rejectedRes.dpgStatus, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.status, 'REJECTED_UNGROUNDED');
+    assert.equal(rejectedRes.tauStatus, 'NÃO ENCONTRADO');
+    assert.equal(rejectedRes.degraded, true);
+    assert.equal(rejectedRes.dpgReason, 'Nenhuma citação JCS verificável encontrada.');
+
+    // 2c. Bloqueio SSRF fail-closed quando ARKHE_BITLLM_URL aponta fora de loopback
+    process.env.ARKHE_BITLLM_URL = 'https://evil.example.com:7778';
+    await assert.rejects(
+      () => askBitLlm('Teste loopback'),
+      (err) => err?.status === 500 && /loopback local/i.test(err?.message || ''),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevBitLlmUrl === undefined) delete process.env.ARKHE_BITLLM_URL;
+    else process.env.ARKHE_BITLLM_URL = prevBitLlmUrl;
   }
 });
 

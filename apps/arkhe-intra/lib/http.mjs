@@ -24,7 +24,7 @@ import { readDocument, readAudit, createDocument, updateDocument, challenge, tra
 import { queryAudit, exportAudit } from './audit.mjs';
 import { existsSync } from 'node:fs';
 import { appendEvent, events, readiness } from './store.mjs';
-import { askOllama } from './ollama.mjs';
+import { askBitLlm, askOllama } from './ollama.mjs';
 import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
 import { parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
@@ -673,9 +673,132 @@ async function dispatch(request, segments = []) {
         });
       }
     }
+    if (path === 'assistant' && method === 'GET') {
+      const reqUrl = new URL(request.url);
+      if (reqUrl.searchParams.get('health') === '1') {
+        const runtime = reqUrl.searchParams.get('runtime');
+        if (runtime !== 'bitllm-local-7778' && runtime !== 'ollama-local') {
+          throw new Fault(400, 'Runtime inválido. Selecione bitllm-local-7778 ou ollama-local.');
+        }
+        const endpointUrl =
+          runtime === 'bitllm-local-7778'
+            ? 'http://127.0.0.1:7778/health'
+            : 'http://127.0.0.1:11434/api/tags';
+        const checkedAtUtc = new Date().toISOString();
+        const probeController = new AbortController();
+        const probeTimer = setTimeout(() => probeController.abort(), 1500);
+        try {
+          const probeRes = await fetch(endpointUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: probeController.signal,
+          });
+          clearTimeout(probeTimer);
+          return json({
+            runtime,
+            healthy: probeRes.ok,
+            endpointUrl,
+            checkedAtUtc,
+            detailPtBr: probeRes.ok
+              ? `Runtime local saudável em ${endpointUrl}.`
+              : `Health check recusado (HTTP ${probeRes.status}) em ${endpointUrl}.`,
+          });
+        } catch {
+          clearTimeout(probeTimer);
+          return json({
+            runtime,
+            healthy: false,
+            endpointUrl,
+            checkedAtUtc,
+            detailPtBr: `Runtime local indisponível em ${endpointUrl} (fail-closed).`,
+          });
+        }
+      }
+      throw new Fault(404, 'Rota não encontrada.');
+    }
     if (path === 'assistant' && method === 'POST') {
       const payload = await body(request);
+      const wantsSse =
+        request.headers.get('accept')?.includes('text/event-stream') || payload.stream === true;
+      if (wantsSse) {
+        const runtime = payload.runtime;
+        if (runtime !== 'bitllm-local-7778' && runtime !== 'ollama-local') {
+          throw new Fault(400, 'Seleção explícita de runtime local obrigatória (bitllm-local-7778 ou ollama-local).');
+        }
+        const encoder = new TextEncoder();
+        const formatSse = (event) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+        if (runtime === 'bitllm-local-7778') {
+          const upstream = await fetch('http://127.0.0.1:7778/v1/cognitive/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+            body: JSON.stringify({ prompt: payload.prompt, runtime }),
+            signal: request.signal,
+          });
+          if (!upstream.ok || !upstream.body) {
+            throw new Fault(502, `BitLLM local (127.0.0.1:7778) indisponível (HTTP ${upstream.status}).`);
+          }
+          return new Response(upstream.body, {
+            status: 200,
+            headers: {
+              ...SECURITY_HEADERS,
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-store',
+            },
+          });
+        }
+        const stream = new ReadableStream({
+          async start(controller) {
+            try {
+              const result = await askOllama(payload.prompt, { signal: request.signal });
+              const nowUtc = new Date().toISOString();
+              controller.enqueue(
+                formatSse({
+                  schema: 'arkhe.cognitive_stream.v1',
+                  runtime: 'ollama-local',
+                  type: 'reasoning_delta',
+                  delta: 'Inferência local executada sob disciplina epistêmica ACAL (UNTRUSTED_PROPOSAL).',
+                  seq: 1,
+                  timestamp_utc: nowUtc,
+                }),
+              );
+              controller.enqueue(
+                formatSse({
+                  schema: 'arkhe.cognitive_stream.v1',
+                  runtime: 'ollama-local',
+                  type: 'output_delta',
+                  delta: result.answer,
+                  seq: 2,
+                  timestamp_utc: nowUtc,
+                }),
+              );
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            } catch (error) {
+              if (error?.message === 'provider_aborted' || request.signal?.aborted) {
+                controller.close();
+                return;
+              }
+              controller.error(error);
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      const runtime = payload.runtime ?? 'ollama';
+      if (runtime !== 'ollama' && runtime !== 'bitllm') {
+        throw new Fault(400, 'Runtime de inferência inválido. Selecione BitLLM ou Ollama.');
+      }
       try {
+        if (runtime === 'bitllm') {
+          return json(await askBitLlm(payload.prompt, { signal: request.signal }));
+        }
         return json(await askOllama(payload.prompt, { signal: request.signal }));
       } catch (error) {
         if (error?.message === 'provider_aborted' || request.signal?.aborted) {

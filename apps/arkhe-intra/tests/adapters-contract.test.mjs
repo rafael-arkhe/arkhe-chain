@@ -348,250 +348,78 @@ test('HttpCustodyClient fails closed with 503 when tsa_sealed is false or servic
   );
 });
 
-test('usf.telemetry.agi-studio.v1 unified contract rejects legacy drift and enforces O-06 (48/48) + hash diff', async () => {
+test('usf.telemetry.agi-studio.v2 shared JSON fixture parity (arkhe-ui <-> arkhe-intra) and O-06/step-2 fail-closed guard', async () => {
   const agi = await import('../lib/usf-agi-contract.ts');
-  const sha = (seed) => `sha256:${createHash('sha256').update(seed).digest('hex')}`;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const fixtureRaw = readFileSync(join(here, 'fixtures/usf-agi-studio.v2.fixture.json'), 'utf8');
+  const fixtureNowUtc = '2026-12-28T03:05:00Z';
 
-  const base = {
-    schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
-    measured_at_utc: '2026-12-28T03:00:00Z',
-    max_age_seconds: 900,
-    status: 'VERIFIED',
-    normative_gates: agi.defaultUsfAgiNormativeGates(),
-    cognition: {
-      asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id) => ({
-        id,
-        name: `ASM ${id}`,
-        status: 'PASS',
-        tau: 'VERIFIED',
-        working_memory_slots: 7,
-        multi_seed_runs: 5,
-        ablation_delta: 0.14,
-        evidence_digest: sha(`asm:${id}`),
-        summary_pt_br: `Invariante ${id} verificado.`,
-      })),
-      dream_rsi_cycles: [
-        {
-          cycle_id: 'dream-rsi-042',
-          consolidated_episodes: 18,
-          forgetting_delta: 0.004,
-          rag_traceable: true,
-          causal_counterfactual_consistency: 0.94,
-          phi_claim_blocked: true,
-          self_report_blocked: true,
-          tau: 'VERIFIED',
-          receipt_digest: sha('dream:042'),
-          summary_pt_br: 'Consolidação Dream-RSI verificada.',
-        },
-      ],
-      causal_models: [
-        {
-          model_id: 'cwm-do-07',
-          counterfactual_query: 'do(veto=true)',
-          structural_consistency: 0.96,
-          ood_regime_shift: false,
-          tau: 'VERIFIED',
-        },
-      ],
-      acal_evidence: [
-        {
-          evidence_id: 'ACAL-MULTI-01',
-          ablation_contract: 'GWT+HOT multi-seed',
-          seeds_count: 10,
-          p_value: 0.0012,
-          effect_size: 1.42,
-          tau: 'VERIFIED',
-          jcs_receipt_digest: sha('acal:01'),
-        },
-      ],
-    },
-    execution: {
-      action_gates: ['G0', 'G1', 'G2', 'G3', 'G4', 'G5'].map((gate_id, idx) => ({
-        gate_id,
-        name: `ActionGate ${gate_id}`,
-        decision: 'ALLOW',
-        fail_closed: true,
-        latency_ms: 8 + idx,
-        policy_ref: `USF-FND-003/${gate_id}`,
-        evidence_digest: sha(`gate:${gate_id}`),
-        summary_pt_br: `Portão ${gate_id} fail-closed.`,
-      })),
-      safety_plane: {
-        safety_veto_active: false,
-        non_overridable: true,
-        lgpd_consent_scope: 'lgpd:operacional:auditado',
-        pii_guard_status: 'ENFORCED',
-        budget_used_cents: 250,
-        budget_limit_cents: 1000,
-        fallback_verdict: 'REJECTED_INDETERMINATE',
-        containment_gate_state: 'ENFORCED',
-        interrupt_authority_state: 'ARMED',
-        rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
-      },
-      containment_controls: [
-        {
-          control_id: 'CTL-INT-01',
-          target: 'InterruptAuthority',
-          state: 'ARMED',
-          epoch: 14,
-          kill_switch_ready: true,
-          evidence_digest: sha('ctl:int'),
-        },
-      ],
-    },
-    evaluation: {
-      dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((code) => ({
-        code,
-        title: `Dimensão ${code}`,
-        score_pct: 91.0,
-        human_baseline_pct: 88.0,
-        jagged_frontier_flag: false,
-        ece: 0.02,
-        brier: 0.06,
-        tau: 'VERIFIED',
-        evidence_digest: sha(`dim:${code}`),
-      })),
-      calibration: {
-        ece: 0.02,
-        brier_score: 0.06,
-        selective_risk: 0.015,
-        abstention_hold_rate_pct: 10.0,
-        tau: 'VERIFIED',
-      },
-      o06_checklist: {
-        passed_count: 48,
-        total_count: 48,
-        evidence_digest: sha('o06:48'),
-      },
-      formal_invariants: [
-        {
-          inv_id: 'INV-ARKHE-01',
-          lean_module: 'LeanLlmAgi.SafetyGate',
-          sorry_count: 0,
-          wasm_parity: 'VERIFIED',
-          tau: 'VERIFIED',
-          proof_digest: sha('inv:01'),
-        },
-      ],
-    },
-    governance: {
-      model_registry: [
-        {
-          model_id: 'arkhe-hybrid-v3',
-          operation: 'pin',
-          expressivity: 'Hybrid',
-          pinned_digest: sha('model:hybrid-v3'),
-          status: 'PINNED',
-          negative_benchmark_passed: true,
-          guardian_quorum: '3/3 Guardian AIs',
-          authority_token_seam: 'S7',
-          l10_quarantine: false,
-          agievm_replay_digest: sha('replay:hybrid-v3'),
-          juno_receipt_anchor: 'juno:anchor:0x1234abcd',
-          bn254_proof_verified: true,
-          tee_workload_id: 'wavs-sgx-workload-01',
-        },
-      ],
-      guardians: [
-        {
-          guardian_id: 'GUARD-L7-01',
-          tier: 'L7',
-          authority_token_id: 'AT-S7-001',
-          seam: 'S7',
-          quarantine_status: 'ACTIVE',
-        },
-      ],
-      agievm_replays: [
-        {
-          replay_id: 'RPL-ARB-01',
-          ichatmodel_ref: 'IChatModel::chat(bytes32,bytes)',
-          wormgraph_root: sha('worm:01'),
-          deterministic_match: true,
-          chain_id: 421614,
-          receipt_digest: sha('replay:01'),
-        },
-      ],
-      juno_anchors: [
-        {
-          anchor_id: 'JUNO-ANC-01',
-          receipt_anchor_tx: '0x1234abcd',
-          bn254_proof_verified: true,
-          tee_workload_id: 'wavs-sgx-workload-01',
-          ttl_remaining_seconds: 600,
-          tau: 'VERIFIED',
-        },
-      ],
-    },
-  };
+  const evalV2 = agi.evaluateUsfAgiTelemetryJson(fixtureRaw, fixtureNowUtc, 'fixture:v2');
+  assert.equal(evalV2.status, 'VERIFIED', evalV2.reason_pt_br);
+  assert.equal(evalV2.snapshot?.schema_version, agi.SCHEMA_USF_AGI_TELEMETRY_V2);
+  assert.equal(evalV2.snapshot?.governance.guardian_triumvirate.alpha.guardian_id, 'warden-alpha-01');
+  assert.equal(evalV2.snapshot?.governance.guardian_triumvirate.divergence_detected, true);
+  assert.equal(evalV2.snapshot?.governance.l8_authority.graduated_response_stage, 2);
+  assert.equal(evalV2.snapshot?.governance.l10_federation.quorum_required, 4);
+  assert.equal(evalV2.snapshot?.governance.l10_federation.quorum_total, 7);
+  assert.equal(evalV2.snapshot?.governance.model_promotion_guard.o06_passed_48_of_48, true);
+  assert.equal(evalV2.snapshot?.governance.model_promotion_guard.freeze_gate_authorized, false);
 
-  const signed = { ...base, jcs_sha256: agi.computeUsfAgiJcsSha256(base) };
-  const evaluated = agi.evaluateUsfAgiTelemetryJson(
-    agi.canonicalizeUsfAgiJcs(signed),
-    '2026-12-28T03:05:00Z',
-    'inline',
+  // Legacy divergent v1 schema must fail closed as INVALID
+  const legacyV1Raw = fixtureRaw.replace(
+    '"schema_version": "usf.telemetry.agi-studio.v2"',
+    '"schema_version": "usf.telemetry.agi-studio.v1"',
   );
-  assert.equal(evaluated.status, 'VERIFIED');
-  assert.equal(evaluated.snapshot?.evaluation.o06_checklist.passed_count, 48);
+  const evalLegacy = agi.evaluateUsfAgiTelemetryJson(legacyV1Raw, fixtureNowUtc, 'fixture:v1');
+  assert.equal(evalLegacy.status, 'INVALID');
+  assert.equal(evalLegacy.snapshot, null);
 
-  // Reject legacy drifted root key 'containment'
-  const { execution: _exec, ...withoutExecution } = signed;
-  const legacyPayload = { ...withoutExecution, containment: signed.execution };
-  const legacyEval = agi.evaluateUsfAgiTelemetryJson(
-    JSON.stringify(legacyPayload),
-    '2026-12-28T03:05:00Z',
-    'inline',
-  );
-  assert.equal(legacyEval.status, 'INVALID');
-
-  // O-06 (48/48) gate + hash diff
-  const candidateDigest = sha('model:hybrid-v4');
-  const blockedByO06 = agi.validateAgiModelPromotion({
-    modelId: 'arkhe-hybrid-v3',
+  const { current_hash, candidate_hash } = evalV2.snapshot.governance.model_promotion_guard;
+  // Blocking agi-model-promotion without O-06 48/48 or without Step 2 confirmation
+  const noO06 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-nc1-candidate-v4',
     operation: 'promote',
-    expressivity: 'Hybrid',
+    expressivity: 'NC1',
     pendingGatesCount: 0,
     freezeGateStatus: 'AUTHORIZED',
-    evidenceDigest: candidateDigest,
-    currentPinnedDigest: signed.governance.model_registry[0].pinned_digest,
-    o06PassedCount: 47,
+    evidenceDigest: candidate_hash,
+    currentHash: current_hash,
+    candidateHash: candidate_hash,
+    o06Passed48Of48: false,
+    freezeGateAuthorized: true,
+    step2Confirmed: true,
   });
-  assert.equal(blockedByO06.allowed, false);
-  assert.equal(blockedByO06.blockedByO06Gate, true);
-  assert.equal(blockedByO06.hashDiff.status, 'CHANGED');
+  assert.equal(noO06.allowed, false);
+  assert.equal(noO06.verdict, 'BLOCKED_FAIL_CLOSED');
 
-  const unchangedDiff = agi.computeUsfAgiModelHashDiff(
-    signed.governance.model_registry[0].pinned_digest,
-    signed.governance.model_registry[0].pinned_digest,
-  );
-  assert.equal(unchangedDiff.status, 'UNCHANGED');
-
-  const newPinDiff = agi.computeUsfAgiModelHashDiff(null, candidateDigest);
-  assert.equal(newPinDiff.status, 'NEW_PIN');
-
-  const placeholderDiff = agi.computeUsfAgiModelHashDiff(
-    signed.governance.model_registry[0].pinned_digest,
-    `sha256:${'0'.repeat(64)}`,
-  );
-  assert.equal(placeholderDiff.status, 'INVALID_CANDIDATE');
-
-  const allowedPromotion = agi.validateAgiModelPromotion({
-    modelId: 'arkhe-hybrid-v3',
+  const noStep2 = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-nc1-candidate-v4',
     operation: 'promote',
-    expressivity: 'Hybrid',
+    expressivity: 'NC1',
     pendingGatesCount: 0,
     freezeGateStatus: 'AUTHORIZED',
-    evidenceDigest: candidateDigest,
-    currentPinnedDigest: signed.governance.model_registry[0].pinned_digest,
-    o06PassedCount: 48,
-    o06TotalCount: 48,
+    evidenceDigest: candidate_hash,
+    currentHash: current_hash,
+    candidateHash: candidate_hash,
+    o06Passed48Of48: true,
+    freezeGateAuthorized: true,
+    step2Confirmed: false,
   });
-  assert.equal(allowedPromotion.allowed, true);
-  assert.equal(allowedPromotion.blockedByO06Gate, false);
-  assert.equal(allowedPromotion.hashDiff.status, 'CHANGED');
+  assert.equal(noStep2.allowed, false);
+  assert.equal(noO06.blockedByO06Gate, true);
+  assert.equal(noO06.hashDiff.status, 'CHANGED');
+  assert.equal(noStep2.blockedByO06Gate, false);
+  assert.equal(noStep2.hashDiff.status, 'CHANGED');
+
+  assert.equal(agi.computeUsfAgiModelHashDiff(current_hash, current_hash).status, 'UNCHANGED');
+  assert.equal(agi.computeUsfAgiModelHashDiff(null, candidate_hash).status, 'NEW_PIN');
+  assert.equal(
+    agi.computeUsfAgiModelHashDiff(current_hash, `sha256:${'0'.repeat(64)}`).status,
+    'INVALID_CANDIDATE',
+  );
 
   // Consumer check: Modal 4 (agi-model-promotion) must enforce 2-step ConfirmDialog + O-06 + hash diff
-  const intraRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const agiStudioSrc = readFileSync(join(intraRoot, 'components/usf-agi-studio.tsx'), 'utf8');
+  const agiStudioSrc = readFileSync(join(here, '../components/usf-agi-studio.tsx'), 'utf8');
   assert.ok(
     agiStudioSrc.includes('id="agi-model-promotion-confirm-dialog"'),
     'usf-agi-studio.tsx deve montar ConfirmDialog 2 etapas para agi-model-promotion',
@@ -605,8 +433,11 @@ test('usf.telemetry.agi-studio.v1 unified contract rejects legacy drift and enfo
     'usf-agi-studio.tsx deve exibir diff de hash SHA-256 em Modal 4',
   );
   assert.ok(
-    agiStudioSrc.includes('onConfirm={executeConfirmPromotion}'),
-    'ConfirmDialog de Modal 4 deve delegar validação final a executeConfirmPromotion',
+    agiStudioSrc.includes('computeUsfAgiModelHashDiff'),
+    'usf-agi-studio.tsx deve consumir computeUsfAgiModelHashDiff no Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('onConfirm={handleConfirmPromotionStep2}'),
+    'ConfirmDialog de Modal 4 deve delegar validação final a handleConfirmPromotionStep2',
   );
 });
-

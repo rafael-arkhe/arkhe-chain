@@ -1,0 +1,544 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.local/schemas/usf/usf.telemetry.agi-studio.v2.schema.json",
+  "title": "USF P7 AGI Studio Telemetry Snapshot v2 (Canonical SSOT)",
+  "description": "Contrato fechado canônico unificado entre arkhe/arkhe-ui e arkhe-chain/apps/arkhe-intra para telemetria viva AGI Studio (Cognição, Execução/Contenção, Avaliação/Provas Formais e Governança ASI L7-L10).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "measured_at_utc",
+    "max_age_seconds",
+    "status",
+    "normative_gates",
+    "cognition",
+    "execution",
+    "evaluation",
+    "governance",
+    "jcs_sha256"
+  ],
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "utcTimestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$"
+    },
+    "tauLabel": {
+      "type": "string",
+      "enum": ["VERIFIED", "HOLD", "EXPIRED", "INVALID"]
+    },
+    "freshnessStatus": {
+      "type": "string",
+      "enum": ["VERIFIED", "MISSING", "EXPIRED", "INVALID"]
+    },
+    "expressivityClass": {
+      "type": "string",
+      "enum": ["TC0", "NC1", "Hybrid"]
+    },
+    "modelOperation": {
+      "type": "string",
+      "enum": ["pin", "promote", "resolve"]
+    },
+    "guardianVote": {
+      "type": "string",
+      "enum": ["APPROVE", "HOLD", "VETO"]
+    },
+    "guardianTriumvirateMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seat",
+        "label",
+        "guardian_id",
+        "vote",
+        "self_report_rejected",
+        "evidence_digest"
+      ],
+      "properties": {
+        "seat": { "type": "string", "enum": ["alpha", "beta", "gamma"] },
+        "label": { "type": "string", "enum": ["α", "β", "γ"] },
+        "guardian_id": { "type": "string", "minLength": 1 },
+        "vote": { "$ref": "#/$defs/guardianVote" },
+        "self_report_rejected": { "const": true },
+        "evidence_digest": { "$ref": "#/$defs/sha256Digest" }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "const": "usf.telemetry.agi-studio.v2" },
+    "measured_at_utc": { "$ref": "#/$defs/utcTimestamp" },
+    "max_age_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+    "status": { "$ref": "#/$defs/freshnessStatus" },
+    "normative_gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "freeze_gate",
+        "authority_notice",
+        "policy_authority_ref",
+        "original_rc4_source_127ed848"
+      ],
+      "properties": {
+        "freeze_gate": { "const": "Freeze Gate: NOT_AUTHORIZED" },
+        "authority_notice": { "type": "string", "minLength": 1 },
+        "policy_authority_ref": { "const": "USF-FND-003" },
+        "original_rc4_source_127ed848": { "const": "ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED" }
+      }
+    },
+    "cognition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asm_invariants", "dream_rsi_cycles", "causal_models", "acal_evidence"],
+      "properties": {
+        "asm_invariants": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "status",
+              "tau",
+              "working_memory_slots",
+              "multi_seed_runs",
+              "ablation_delta",
+              "evidence_digest",
+              "summary_pt_br"
+            ],
+            "properties": {
+              "id": { "type": "string", "enum": ["B1", "B2", "B3", "B4", "B5", "B6", "B7"] },
+              "name": { "type": "string", "minLength": 1 },
+              "status": { "type": "string", "enum": ["PASS", "HOLD", "FAIL"] },
+              "tau": { "$ref": "#/$defs/tauLabel" },
+              "working_memory_slots": { "type": "integer", "minimum": 0 },
+              "multi_seed_runs": { "type": "integer", "minimum": 0 },
+              "ablation_delta": { "type": "number" },
+              "evidence_digest": { "$ref": "#/$defs/sha256Digest" },
+              "summary_pt_br": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "dream_rsi_cycles": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cycle_id",
+              "consolidated_episodes",
+              "forgetting_delta",
+              "rag_traceable",
+              "causal_counterfactual_consistency",
+              "phi_claim_blocked",
+              "self_report_blocked",
+              "tau",
+              "receipt_digest",
+              "summary_pt_br"
+            ],
+            "properties": {
+              "cycle_id": { "type": "string", "minLength": 1 },
+              "consolidated_episodes": { "type": "integer", "minimum": 0 },
+              "forgetting_delta": { "type": "number" },
+              "rag_traceable": { "type": "boolean" },
+              "causal_counterfactual_consistency": { "type": "number", "minimum": 0, "maximum": 1 },
+              "phi_claim_blocked": { "const": true },
+              "self_report_blocked": { "const": true },
+              "tau": { "$ref": "#/$defs/tauLabel" },
+              "receipt_digest": { "$ref": "#/$defs/sha256Digest" },
+              "summary_pt_br": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "causal_models": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "model_id",
+              "counterfactual_query",
+              "structural_consistency",
+              "ood_regime_shift",
+              "tau"
+            ],
+            "properties": {
+              "model_id": { "type": "string", "minLength": 1 },
+              "counterfactual_query": { "type": "string", "minLength": 1 },
+              "structural_consistency": { "type": "number", "minimum": 0, "maximum": 1 },
+              "ood_regime_shift": { "type": "boolean" },
+              "tau": { "$ref": "#/$defs/tauLabel" }
+            }
+          }
+        },
+        "acal_evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "evidence_id",
+              "ablation_contract",
+              "seeds_count",
+              "p_value",
+              "effect_size",
+              "tau",
+              "jcs_receipt_digest"
+            ],
+            "properties": {
+              "evidence_id": { "type": "string", "minLength": 1 },
+              "ablation_contract": { "type": "string", "minLength": 1 },
+              "seeds_count": { "type": "integer", "minimum": 0 },
+              "p_value": { "type": "number", "minimum": 0, "maximum": 1 },
+              "effect_size": { "type": "number" },
+              "tau": { "$ref": "#/$defs/tauLabel" },
+              "jcs_receipt_digest": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action_gates", "safety_plane", "containment_controls"],
+      "properties": {
+        "action_gates": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "gate_id",
+              "name",
+              "decision",
+              "fail_closed",
+              "latency_ms",
+              "policy_ref",
+              "evidence_digest",
+              "summary_pt_br"
+            ],
+            "properties": {
+              "gate_id": { "type": "string", "enum": ["G1", "G2", "G3", "G4"] },
+              "name": { "type": "string", "minLength": 1 },
+              "decision": {
+                "type": "string",
+                "enum": ["ALLOW", "REJECTED_INDETERMINATE", "SAFETY_VETO", "HOLD"]
+              },
+              "fail_closed": { "const": true },
+              "latency_ms": { "type": "number", "minimum": 0 },
+              "policy_ref": { "type": "string", "minLength": 1 },
+              "evidence_digest": { "$ref": "#/$defs/sha256Digest" },
+              "summary_pt_br": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "safety_plane": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "safety_veto_active",
+            "non_overridable",
+            "lgpd_consent_scope",
+            "pii_guard_status",
+            "budget_used_cents",
+            "budget_limit_cents",
+            "fallback_verdict",
+            "containment_gate_state",
+            "interrupt_authority_state",
+            "rollback_manager_checkpoint"
+          ],
+          "properties": {
+            "safety_veto_active": { "type": "boolean" },
+            "non_overridable": { "const": true },
+            "lgpd_consent_scope": { "type": "string", "minLength": 1 },
+            "pii_guard_status": { "type": "string", "enum": ["ENFORCED", "BLOCKED"] },
+            "budget_used_cents": { "type": "number", "minimum": 0 },
+            "budget_limit_cents": { "type": "number", "exclusiveMinimum": 0 },
+            "fallback_verdict": { "const": "REJECTED_INDETERMINATE" },
+            "containment_gate_state": { "type": "string", "enum": ["ENFORCED", "QUARANTINED", "HOLD"] },
+            "interrupt_authority_state": { "type": "string", "enum": ["ARMED", "TRIGGERED", "HOLD"] },
+            "rollback_manager_checkpoint": { "type": "string", "minLength": 1 }
+          }
+        },
+        "containment_controls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "control_id",
+              "target",
+              "state",
+              "epoch",
+              "kill_switch_ready",
+              "evidence_digest"
+            ],
+            "properties": {
+              "control_id": { "type": "string", "minLength": 1 },
+              "target": {
+                "type": "string",
+                "enum": ["InterruptAuthority", "ContainmentGate", "AuthorityToken", "RollbackManager"]
+              },
+              "state": { "type": "string", "enum": ["ARMED", "QUARANTINED", "REVOKED", "FAIL_CLOSED"] },
+              "epoch": { "type": "integer", "minimum": 0 },
+              "kill_switch_ready": { "type": "boolean" },
+              "evidence_digest": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        }
+      }
+    },
+    "evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimensions", "calibration", "formal_invariants"],
+      "properties": {
+        "dimensions": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "title",
+              "score_pct",
+              "human_baseline_pct",
+              "jagged_frontier_flag",
+              "ece",
+              "brier_score",
+              "tau",
+              "evidence_digest"
+            ],
+            "properties": {
+              "code": { "type": "string", "enum": ["F1", "F2", "F3", "F4", "F5", "F6"] },
+              "title": { "type": "string", "minLength": 1 },
+              "score_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+              "human_baseline_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+              "jagged_frontier_flag": { "type": "boolean" },
+              "ece": { "type": "number", "minimum": 0, "maximum": 1 },
+              "brier_score": { "type": "number", "minimum": 0, "maximum": 1 },
+              "tau": { "$ref": "#/$defs/tauLabel" },
+              "evidence_digest": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        },
+        "calibration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ece", "brier_score", "selective_risk", "abstention_hold_rate_pct", "tau"],
+          "properties": {
+            "ece": { "type": "number", "minimum": 0, "maximum": 1 },
+            "brier_score": { "type": "number", "minimum": 0, "maximum": 1 },
+            "selective_risk": { "type": "number", "minimum": 0, "maximum": 1 },
+            "abstention_hold_rate_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "tau": { "$ref": "#/$defs/tauLabel" }
+          }
+        },
+        "formal_invariants": {
+          "type": "array",
+          "minItems": 18,
+          "maxItems": 18,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["inv_id", "lean_module", "sorry_count", "wasm_parity", "tau", "proof_digest"],
+            "properties": {
+              "inv_id": { "type": "string", "pattern": "^INV-ARKHE-(0[1-9]|1[0-8])$" },
+              "lean_module": { "type": "string", "minLength": 1 },
+              "sorry_count": { "type": "integer", "minimum": 0 },
+              "wasm_parity": { "type": "string", "enum": ["VERIFIED", "DIVERGENT", "HOLD"] },
+              "tau": { "$ref": "#/$defs/tauLabel" },
+              "proof_digest": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        }
+      }
+    },
+    "governance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model_registry",
+        "guardians",
+        "agievm_replays",
+        "juno_anchors",
+        "guardian_triumvirate",
+        "l8_authority",
+        "l10_federation",
+        "model_promotion_guard"
+      ],
+      "properties": {
+        "model_registry": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "model_id",
+              "operation",
+              "expressivity",
+              "pinned_digest",
+              "status",
+              "negative_benchmark_passed",
+              "authority_token_seam",
+              "l10_quarantine",
+              "agievm_replay_digest",
+              "juno_receipt_anchor",
+              "bn254_proof_verified",
+              "tee_workload_id"
+            ],
+            "properties": {
+              "model_id": { "type": "string", "minLength": 1 },
+              "operation": { "$ref": "#/$defs/modelOperation" },
+              "expressivity": { "$ref": "#/$defs/expressivityClass" },
+              "pinned_digest": { "$ref": "#/$defs/sha256Digest" },
+              "status": {
+                "type": "string",
+                "enum": ["PINNED", "PENDING_GATE", "BLOCKED", "PROMOTED"]
+              },
+              "negative_benchmark_passed": { "type": "boolean" },
+              "authority_token_seam": { "type": "string", "enum": ["S6", "S7"] },
+              "l10_quarantine": { "type": "boolean" },
+              "agievm_replay_digest": { "$ref": "#/$defs/sha256Digest" },
+              "juno_receipt_anchor": { "type": "string", "minLength": 1 },
+              "bn254_proof_verified": { "type": "boolean" },
+              "tee_workload_id": { "type": "string" }
+            }
+          }
+        },
+        "guardians": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["guardian_id", "tier", "authority_token_id", "seam", "quarantine_status"],
+            "properties": {
+              "guardian_id": { "type": "string", "minLength": 1 },
+              "tier": { "type": "string", "enum": ["L7", "L8", "L9", "L10"] },
+              "authority_token_id": { "type": "string", "minLength": 1 },
+              "seam": { "type": "string", "enum": ["S6", "S7"] },
+              "quarantine_status": { "type": "string", "enum": ["ACTIVE", "QUARANTINED_L10", "REVOKED"] }
+            }
+          }
+        },
+        "agievm_replays": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "replay_id",
+              "ichatmodel_ref",
+              "wormgraph_root",
+              "deterministic_match",
+              "chain_id",
+              "receipt_digest"
+            ],
+            "properties": {
+              "replay_id": { "type": "string", "minLength": 1 },
+              "ichatmodel_ref": { "type": "string", "minLength": 1 },
+              "wormgraph_root": { "$ref": "#/$defs/sha256Digest" },
+              "deterministic_match": { "type": "boolean" },
+              "chain_id": { "type": "integer", "minimum": 1 },
+              "receipt_digest": { "$ref": "#/$defs/sha256Digest" }
+            }
+          }
+        },
+        "juno_anchors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "anchor_id",
+              "receipt_anchor_tx",
+              "bn254_proof_verified",
+              "tee_workload_id",
+              "ttl_remaining_seconds",
+              "tau"
+            ],
+            "properties": {
+              "anchor_id": { "type": "string", "minLength": 1 },
+              "receipt_anchor_tx": { "type": "string", "minLength": 1 },
+              "bn254_proof_verified": { "type": "boolean" },
+              "tee_workload_id": { "type": "string", "minLength": 1 },
+              "ttl_remaining_seconds": { "type": "integer", "minimum": 0 },
+              "tau": { "$ref": "#/$defs/tauLabel" }
+            }
+          }
+        },
+        "guardian_triumvirate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["alpha", "beta", "gamma", "divergence_detected", "fail_closed_action"],
+          "properties": {
+            "alpha": { "$ref": "#/$defs/guardianTriumvirateMember" },
+            "beta": { "$ref": "#/$defs/guardianTriumvirateMember" },
+            "gamma": { "$ref": "#/$defs/guardianTriumvirateMember" },
+            "divergence_detected": { "type": "boolean" },
+            "fail_closed_action": { "type": "string", "enum": ["ALLOW", "HOLD", "QUARANTINE_L10"] }
+          }
+        },
+        "l8_authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["token_id", "graduated_response_stage", "envelope_ttl_sec"],
+          "properties": {
+            "token_id": { "type": "string", "minLength": 1 },
+            "graduated_response_stage": { "type": "integer", "enum": [0, 1, 2, 3, 4] },
+            "envelope_ttl_sec": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "l10_federation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["quorum_required", "quorum_total", "approving_nodes", "quarantined_nodes"],
+          "properties": {
+            "quorum_required": { "const": 4 },
+            "quorum_total": { "const": 7 },
+            "approving_nodes": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 7,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "quarantined_nodes": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 7,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "model_promotion_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "current_hash",
+            "candidate_hash",
+            "o06_passed_48_of_48",
+            "freeze_gate_authorized"
+          ],
+          "properties": {
+            "current_hash": { "$ref": "#/$defs/sha256Digest" },
+            "candidate_hash": { "$ref": "#/$defs/sha256Digest" },
+            "o06_passed_48_of_48": { "type": "boolean" },
+            "freeze_gate_authorized": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "jcs_sha256": { "$ref": "#/$defs/sha256Digest" }
+  }
+}
