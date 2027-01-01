@@ -25,8 +25,16 @@ use crate::types::{Digest32, ReportData64};
 #[cfg(feature = "tdx")]
 use crate::{error::TeeError, error::TeeResult, quote_meta::TdxQuoteMetadata};
 
-/// Prefixo de separação de domínio para o resumo canônico de [`ModelAttestation`].
-pub const MODEL_ATTESTATION_DOMAIN: &[u8] = b"ARKHE-MODEL-ATTESTATION-V1";
+/// Prefixo de separação de domínio legado (v1) para o resumo de [`ModelAttestation`]
+/// (serialização anterior baseada em strings hexadecimais).
+pub const MODEL_ATTESTATION_DOMAIN_V1: &[u8] = b"ARKHE-MODEL-ATTESTATION-V1";
+
+/// Prefixo de separação de domínio vigente (v2) para o resumo canônico de [`ModelAttestation`],
+/// que hasheia diretamente os bytes brutos da chave pública (32 bytes) e da assinatura (64 bytes).
+pub const MODEL_ATTESTATION_DOMAIN_V2: &[u8] = b"ARKHE-MODEL-ATTESTATION-V2";
+
+/// Prefixo de separação de domínio canônico vigente para o resumo de [`ModelAttestation`].
+pub const MODEL_ATTESTATION_DOMAIN: &[u8] = MODEL_ATTESTATION_DOMAIN_V2;
 
 /// Prefixo de separação de domínio para a assinatura Ed25519 de cada [`SignedModelAdapter`].
 pub const MODEL_ADAPTER_SIG_DOMAIN: &[u8] = b"ARKHE-MODEL-ADAPTER-SIG-V1\0";
