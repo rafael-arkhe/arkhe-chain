@@ -51,6 +51,9 @@ pub const DEFAULT_ORDER_MAX_AGE_SECS: u64 = 60;
 /// Tolerância máxima padrão de clock skew para timestamps (em segundos).
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
 
+/// Teto padrão de `order_id`s retidos em memória no cache anti-replay de [`Ed25519WardenOrderValidator`].
+pub const DEFAULT_MAX_SEEN_ORDER_IDS: usize = 65_536;
+
 /// Endereço coringa que representa o latch global do Warden.
 pub const WARDEN_GLOBAL_ADDRESS: &str = "*";
 
@@ -376,6 +379,7 @@ pub struct Ed25519WardenOrderValidator {
     issuer_roles: BTreeMap<String, AuthorityRole>,
     max_order_age_secs: u64,
     max_clock_skew_secs: u64,
+    max_seen_order_ids: usize,
     seen_order_ids: Mutex<HashSet<String>>,
 }
 
@@ -390,6 +394,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles: BTreeMap::new(),
             max_order_age_secs,
             max_clock_skew_secs,
+            max_seen_order_ids: DEFAULT_MAX_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashSet::new()),
         }
     }
@@ -412,6 +417,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles,
             max_order_age_secs,
             max_clock_skew_secs,
+            max_seen_order_ids: DEFAULT_MAX_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashSet::new()),
         }
     }
@@ -424,6 +430,22 @@ impl Ed25519WardenOrderValidator {
             DEFAULT_ORDER_MAX_AGE_SECS,
             DEFAULT_MAX_CLOCK_SKEW_SECS,
         )
+    }
+
+    /// Configura explicitamente o teto máximo de entradas ativas no cache anti-replay `seen_order_ids`.
+    pub fn with_max_seen_order_ids(mut self, max_seen_order_ids: usize) -> Self {
+        self.max_seen_order_ids = max_seen_order_ids;
+        self
+    }
+
+    /// Retorna o teto máximo configurado para `seen_order_ids`.
+    pub fn max_seen_order_ids(&self) -> usize {
+        self.max_seen_order_ids
+    }
+
+    /// Retorna o número atual de entradas retidas em `seen_order_ids` (0 em caso de lock envenenado).
+    pub fn seen_order_ids_len(&self) -> usize {
+        self.seen_order_ids.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Retorna o papel de autoridade vinculado criptograficamente a `issuer`, se configurado.
@@ -676,6 +698,19 @@ impl WardenPeerPolicy {
 
     pub fn allowed_pids(&self) -> Option<&[i32]> {
         self.allowed_pids.as_deref()
+    }
+
+    /// Retorna a união de todos os UIDs autorizados (`client_uids`, `operator_uids` e
+    /// `reset_authority_uids`) para pré-filtragem no `HardenedUnixListener`, mantendo a
+    /// classificação tripartida de papéis em [`Self::authorize`] (`R-I40`).
+    pub fn all_allowed_uids(&self) -> Vec<u32> {
+        let mut uids = Vec::with_capacity(
+            self.client_uids.len() + self.operator_uids.len() + self.reset_authority_uids.len(),
+        );
+        uids.extend_from_slice(&self.client_uids);
+        uids.extend_from_slice(&self.operator_uids);
+        uids.extend_from_slice(&self.reset_authority_uids);
+        uids
     }
 
     /// Classifica o peer autenticado pelo kernel via `SO_PEERCRED` nos três conjuntos disjuntos

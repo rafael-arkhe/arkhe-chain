@@ -18,7 +18,7 @@ use crate::protocol::{
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, read_strict_json_line_with_timeout,
-    TransportError, UdsServerLimits, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+    HardenedConnectionGuard, TransportError, UdsServerLimits, DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
@@ -766,6 +766,58 @@ pub fn map_transport_error(err: TransportError) -> WardenError {
         | TransportError::InvalidJsonLine(_)
         | TransportError::InvalidLimits(_) => WardenError::Protocol(err.to_string()),
         other => WardenError::Transport(other.to_string()),
+    }
+}
+
+/// Processa uma única requisição/resposta IPC sobre pares `(reader, writer)` sob um
+/// [`HardenedConnectionGuard`] já autenticado pelo kernel (`SO_PEERCRED`) e vinculado ao semáforo.
+pub async fn handle_connection_io<R, W>(
+    read_half: R,
+    mut writer: W,
+    guard: HardenedConnectionGuard,
+    engine: Arc<WardenEngine>,
+    max_line_bytes: usize,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let raw_creds = guard.peer_credentials();
+    let creds = WardenPeerCredentials {
+        uid: raw_creds.uid,
+        gid: raw_creds.gid,
+        pid: raw_creds.pid,
+    };
+
+    let peer_role = match engine.peer_policy.authorize(creds) {
+        Ok(role) => role,
+        Err(err) => {
+            let resp = WardenEngine::error_response(Some(creds), err);
+            if let Ok(encoded) = encode_warden_line(&resp) {
+                let _ = writer.write_all(&encoded).await;
+                let _ = writer.flush().await;
+            }
+            return;
+        }
+    };
+
+    let mut reader = BufReader::new(read_half);
+    let mut line_buf = String::new();
+    let response = match read_strict_json_line_with_timeout::<_, WardenCommand>(
+        &mut reader,
+        &mut line_buf,
+        max_line_bytes,
+        guard.read_timeout(),
+    )
+    .await
+    {
+        Ok(Some(cmd)) => engine.handle_command(creds, peer_role, cmd).await,
+        Ok(None) => return,
+        Err(err) => WardenEngine::error_response(Some(creds), map_transport_error(err)),
+    };
+
+    if let Ok(encoded) = encode_warden_line(&response) {
+        let _ = writer.write_all(&encoded).await;
+        let _ = writer.flush().await;
     }
 }
 
