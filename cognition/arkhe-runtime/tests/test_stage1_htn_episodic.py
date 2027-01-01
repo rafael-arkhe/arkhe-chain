@@ -1861,25 +1861,79 @@ def test_evm_action_gate_adapter_trajectory_session_mode_tracks_per_plan_and_rej
 
 
 def test_triage_context_metadata_rejects_trailing_newline_in_trusted_fields() -> None:
-    """Rejeita bypass de trailing newline (`\\n`) nos 6 campos confiáveis da triagem Default-Deny C3."""
-    from arkhe_runtime.episodic_memory import triage_context_metadata
+    """Teste consumidor fail-closed: triage_context_metadata rejeita trailing newline em todos os campos confiáveis."""
+    from arkhe_runtime.episodic_memory import (
+        _TRUSTED_REASON_RE,
+        _TRUSTED_SYMBOL_RE,
+        triage_context_metadata,
+    )
 
-    receipt_hash = keccak256_hex(b"c3-trailing-newline-bypass-check")
-    clean_meta = {
-        "source": "onchain_receipt_anchored",
-        "trust_level": "L1_ANCHORED",
-        "action": "MAINTAIN_STEADY_STATE",
-        "goal": "VIABILITY",
+    receipt_hash = keccak256_hex(b"trailing-newline-triage-regression")
+    valid_hex_reason = "0x" + ("a" * 64)
+    baseline_meta = {
+        "source": "gov2_verified_runtime",
+        "trust_level": "L1_LOCAL_VERIFIED",
+        "freshness": 42,
+        "policy_epoch": 1,
+        "safety_plane_epoch": 1,
+        "action": "OPTIMIZE_CONGESTION",
+        "goal": "COMPETENCE",
         "anchor_state": "NOMINAL_ACTIVE",
         "outcome": "APPROVED",
-        "gate_rejection_reason": "SAFETY_MARGIN_OK",
-        "resource_ids": ["res:telemetry/node-1"],
+        "gate_rejection_reason": valid_hex_reason,
+        "resource_ids": ["resource/alpha-1", "resource/beta-2"],
     }
-    clean_result = triage_context_metadata(receipt_hash, clean_meta, freshness=1)
-    assert clean_result.allowed is True
-    assert clean_result.blocked_fields == ()
 
-    newline_meta = {
+    clean_res = triage_context_metadata(
+        receipt_hash,
+        baseline_meta,
+        freshness=42,
+        default_policy_epoch=1,
+        default_safety_plane_epoch=1,
+    )
+    assert clean_res.allowed is True
+    assert clean_res.blocked_fields == ()
+
+    # Validadores regex diretos devem rejeitar trailing newline (`\n` e `\r\n`).
+    assert _TRUSTED_SYMBOL_RE.fullmatch("OPTIMIZE_CONGESTION") is not None
+    assert _TRUSTED_SYMBOL_RE.fullmatch("OPTIMIZE_CONGESTION\n") is None
+    assert _TRUSTED_SYMBOL_RE.match("OPTIMIZE_CONGESTION\n") is None
+    assert _TRUSTED_REASON_RE.fullmatch(valid_hex_reason) is not None
+    assert _TRUSTED_REASON_RE.fullmatch(f"{valid_hex_reason}\n") is None
+    assert _TRUSTED_REASON_RE.match(f"{valid_hex_reason}\n") is None
+    assert _TRUSTED_REASON_RE.match("REASON_CODE_OK\n") is None
+
+    # Cada campo estruturado confiável com `\n` ou `\r\n` no final deve falhar fechado.
+    trailing_cases: tuple[tuple[str, object], ...] = (
+        ("action", "OPTIMIZE_CONGESTION\n"),
+        ("action", "OPTIMIZE_CONGESTION\r\n"),
+        ("goal", "COMPETENCE\n"),
+        ("anchor_state", "NOMINAL_ACTIVE\n"),
+        ("outcome", "APPROVED\n"),
+        ("gate_rejection_reason", f"{valid_hex_reason}\n"),
+        ("gate_rejection_reason", "GATE_VETO_REASON\n"),
+        ("resource_ids", ["resource/alpha-1", "resource/beta-2\n"]),
+    )
+    for field_name, poisoned_value in trailing_cases:
+        poisoned_meta = dict(baseline_meta)
+        poisoned_meta[field_name] = poisoned_value
+        triage = triage_context_metadata(
+            receipt_hash,
+            poisoned_meta,
+            freshness=42,
+            default_policy_epoch=1,
+            default_safety_plane_epoch=1,
+        )
+        assert triage.allowed is False, (
+            f"Campo {field_name!r} com trailing newline ({poisoned_value!r}) deveria ser bloqueado"
+        )
+        assert field_name in triage.blocked_fields, (
+            f"Campo {field_name!r} deveria constar em blocked_fields={triage.blocked_fields!r}"
+        )
+        assert triage.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+
+    # Todos os 6 campos estruturados confiáveis com trailing newline simultaneamente.
+    newline_all_meta = {
         "source": "onchain_receipt_anchored",
         "trust_level": "L1_ANCHORED",
         "action": "MAINTAIN_STEADY_STATE\n",
@@ -1889,10 +1943,10 @@ def test_triage_context_metadata_rejects_trailing_newline_in_trusted_fields() ->
         "gate_rejection_reason": "SAFETY_MARGIN_OK\n",
         "resource_ids": ["res:telemetry/node-1\n"],
     }
-    result = triage_context_metadata(receipt_hash, newline_meta, freshness=1)
-    assert result.allowed is False
-    assert result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
-    assert set(result.blocked_fields) == {
+    all_result = triage_context_metadata(receipt_hash, newline_all_meta, freshness=1)
+    assert all_result.allowed is False
+    assert all_result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
+    assert set(all_result.blocked_fields) == {
         "action",
         "goal",
         "anchor_state",
@@ -1900,12 +1954,6 @@ def test_triage_context_metadata_rejects_trailing_newline_in_trusted_fields() ->
         "gate_rejection_reason",
         "resource_ids",
     }
-
-    hex_reason_newline = dict(clean_meta, gate_rejection_reason=f"0x{'a' * 64}\n")
-    hex_result = triage_context_metadata(receipt_hash, hex_reason_newline, freshness=1)
-    assert hex_result.allowed is False
-    assert hex_result.reason == "FAIL_CLOSED:C3_DEFAULT_DENY_SCHEMA_VIOLATION"
-    assert hex_result.blocked_fields == ("gate_rejection_reason",)
 
 
 if __name__ == "__main__":
