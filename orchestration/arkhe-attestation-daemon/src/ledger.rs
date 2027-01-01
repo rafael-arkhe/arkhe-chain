@@ -114,6 +114,24 @@ impl SqliteDurabilityPolicy {
     }
 }
 
+/// Especificação canônica de uma coluna esperada no contrato de schema do razão (`DB-T10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedColumnSpec {
+    pub name: &'static str,
+    pub declared_type: &'static str,
+    pub required_not_null: bool,
+    pub required_primary_key: bool,
+}
+
+/// Metadados observados via `PRAGMA table_info` para uma coluna SQLite (`DB-T10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedColumnInfo {
+    pub name: String,
+    pub declared_type: String,
+    pub not_null: bool,
+    pub primary_key: bool,
+}
+
 /// Erros determinísticos do razão durável de estado formal e replay.
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -139,6 +157,10 @@ pub enum LedgerError {
         "FAIL_CLOSED: operação de mutação '{0}' bloqueada em snapshot somente-leitura (DB-T19)"
     )]
     ReadOnlySnapshotViolation(&'static str),
+    #[error(
+        "FAIL_CLOSED: violação de contrato de schema (schema drift / DB-T10) na tabela '{table}': {detail}"
+    )]
+    SchemaDriftViolation { table: &'static str, detail: String },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -148,6 +170,165 @@ pub struct AttestationLedger {
 }
 
 impl AttestationLedger {
+    /// Contrato canônico de colunas da tabela `committed_formal_state` (`DB-T10`).
+    pub const COMMITTED_FORMAL_STATE_SCHEMA: &'static [ExpectedColumnSpec] = &[
+        ExpectedColumnSpec {
+            name: "id",
+            declared_type: "INTEGER",
+            required_not_null: false,
+            required_primary_key: true,
+        },
+        ExpectedColumnSpec {
+            name: "scope",
+            declared_type: "TEXT",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "safety_e6",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "utility_e6",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "capability_e6",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "violations",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "state_digest",
+            declared_type: "TEXT",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "committed_at",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+    ];
+
+    /// Contrato canônico de colunas da tabela `replay_journal` (`DB-T10`).
+    pub const REPLAY_JOURNAL_SCHEMA: &'static [ExpectedColumnSpec] = &[
+        ExpectedColumnSpec {
+            name: "operation_id",
+            declared_type: "TEXT",
+            required_not_null: false,
+            required_primary_key: true,
+        },
+        ExpectedColumnSpec {
+            name: "request_identity",
+            declared_type: "TEXT",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "intent_digest",
+            declared_type: "TEXT",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "issued_at",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "expires_at",
+            declared_type: "INTEGER",
+            required_not_null: true,
+            required_primary_key: false,
+        },
+        ExpectedColumnSpec {
+            name: "model_attestation_digest",
+            declared_type: "TEXT",
+            required_not_null: false,
+            required_primary_key: false,
+        },
+    ];
+
+    /// Valida de forma fail-closed (`DB-T10` / `DB-ASI-I07` / `DB-ASI-I10` / `TM-DB-07`) se as
+    /// colunas observadas via `PRAGMA table_info` cumprem integralmente o contrato canônico de
+    /// `table`, rejeitando tabela ausente, coluna obrigatória removida, tipo incompatível,
+    /// relaxamento de `NOT NULL`, ausência de `PRIMARY KEY` ou coluna inesperada.
+    pub fn verify_schema_contract(
+        table: &'static str,
+        expected: &[ExpectedColumnSpec],
+        observed: &[ObservedColumnInfo],
+    ) -> Result<(), LedgerError> {
+        if observed.is_empty() {
+            return Err(LedgerError::SchemaDriftViolation {
+                table,
+                detail: "tabela ausente ou sem colunas no banco SQLite".to_string(),
+            });
+        }
+
+        for spec in expected {
+            let Some(obs) = observed.iter().find(|col| col.name == spec.name) else {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: format!("coluna obrigatória '{}' ausente", spec.name),
+                });
+            };
+            if !obs.declared_type.eq_ignore_ascii_case(spec.declared_type) {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: format!(
+                        "coluna '{}' com tipo incompatível (esperado='{}', efetivo='{}')",
+                        spec.name, spec.declared_type, obs.declared_type
+                    ),
+                });
+            }
+            if spec.required_not_null && !obs.not_null {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: format!(
+                        "coluna '{}' relaxou restrição NOT NULL obrigatória",
+                        spec.name
+                    ),
+                });
+            }
+            if spec.required_primary_key && !obs.primary_key {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: format!(
+                        "coluna '{}' perdeu restrição PRIMARY KEY obrigatória",
+                        spec.name
+                    ),
+                });
+            }
+        }
+
+        for obs in observed {
+            if !expected.iter().any(|spec| spec.name == obs.name) {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: format!(
+                        "coluna inesperada '{}' fora do contrato canônico (tipo='{}')",
+                        obs.name, obs.declared_type
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Abre (ou cria) o banco SQLite durável em `path` com `WAL` e `synchronous = FULL`.
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         let conn = Connection::open(path)?;
@@ -176,6 +357,7 @@ impl AttestationLedger {
             ));
         }
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        Self::validate_connection_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: true,
@@ -226,25 +408,78 @@ impl AttestationLedger {
              );",
         )?;
         Self::ensure_replay_journal_model_attestation_column(&conn)?;
+        Self::validate_connection_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_only: false,
         })
     }
 
+    fn read_table_info(
+        conn: &Connection,
+        table: &'static str,
+    ) -> Result<Vec<ObservedColumnInfo>, LedgerError> {
+        let pragma = match table {
+            "committed_formal_state" => "PRAGMA table_info(committed_formal_state);",
+            "replay_journal" => "PRAGMA table_info(replay_journal);",
+            _ => {
+                return Err(LedgerError::SchemaDriftViolation {
+                    table,
+                    detail: "tabela não reconhecida pelo contrato canônico".to_string(),
+                });
+            }
+        };
+        let mut stmt = conn.prepare(pragma)?;
+        let cols = stmt
+            .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let declared_type: String = row.get(2)?;
+                let not_null: i64 = row.get(3)?;
+                let pk: i64 = row.get(5)?;
+                Ok(ObservedColumnInfo {
+                    name,
+                    declared_type,
+                    not_null: not_null != 0,
+                    primary_key: pk != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(cols)
+    }
+
+    fn validate_connection_schema(conn: &Connection) -> Result<(), LedgerError> {
+        let state_cols = Self::read_table_info(conn, "committed_formal_state")?;
+        Self::verify_schema_contract(
+            "committed_formal_state",
+            Self::COMMITTED_FORMAL_STATE_SCHEMA,
+            &state_cols,
+        )?;
+        let replay_cols = Self::read_table_info(conn, "replay_journal")?;
+        Self::verify_schema_contract("replay_journal", Self::REPLAY_JOURNAL_SCHEMA, &replay_cols)?;
+        Ok(())
+    }
+
     fn ensure_replay_journal_model_attestation_column(
         conn: &Connection,
     ) -> Result<(), LedgerError> {
-        let mut stmt = conn.prepare("PRAGMA table_info(replay_journal);")?;
-        let has_col = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?
+        let observed = Self::read_table_info(conn, "replay_journal")?;
+        let has_col = observed
             .iter()
-            .any(|name| name == "model_attestation_digest");
+            .any(|col| col.name == "model_attestation_digest");
         if !has_col {
-            conn.execute_batch(
-                "ALTER TABLE replay_journal ADD COLUMN model_attestation_digest TEXT;",
-            )?;
+            // Aplica a migração aditiva legada apenas quando a tabela cumpre integralmente
+            // o contrato pré-migração de 5 colunas, evitando mutar bancos com schema drift.
+            if Self::verify_schema_contract(
+                "replay_journal",
+                &Self::REPLAY_JOURNAL_SCHEMA[..5],
+                &observed,
+            )
+            .is_ok()
+            {
+                conn.execute_batch(
+                    "ALTER TABLE replay_journal ADD COLUMN model_attestation_digest TEXT;",
+                )?;
+            }
         }
         Ok(())
     }
