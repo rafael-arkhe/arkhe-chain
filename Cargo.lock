@@ -595,6 +595,7 @@ dependencies = [
  "arkhe-supervisor",
  "arkhe-tee",
  "arkhe-telemetry",
+ "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
  "clap",
