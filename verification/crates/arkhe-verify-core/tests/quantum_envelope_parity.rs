@@ -7,7 +7,8 @@
 //! `compute_provenance_payload_sha256`, além de casos negativos fail-closed.
 
 use arkhe_verify_core::quantum_envelope::{
-    compute_provenance_payload_sha256, parse_and_validate_quantum_envelope,
+    compute_observational_payload_sha256, compute_provenance_payload_sha256,
+    parse_and_validate_quantum_envelope, require_bound_observational_payload,
     require_independent_verification_for_authority, IndependentVerificationReceipt,
     QuantumEnvelopeError, QuantumExecutionRegime, QUANTUM_ENVELOPE_SCHEMA_VERSION,
 };
@@ -651,4 +652,169 @@ fn enforces_independent_verification_barrier_on_real_python_envelope() {
     let accepted = require_independent_verification_for_authority(&envelope, Some(&receipt))
         .expect("recibo independente vinculado ao digest Python deve ser aceito");
     assert_eq!(accepted.verifier_id, receipt.verifier_id);
+}
+
+#[test]
+fn test_rejects_observational_payload_mismatch() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("raiz do repositório arkhe-chain");
+    let historical_dir = repo_root.join("python/packages/arkhe-quantum-validator/historical");
+
+    let archived_files = [
+        "circuit_513_encoding.envelope.json",
+        "grover_6_011001.envelope.json",
+        "grover_6_011001_nisq_noisy_archive.envelope.json",
+    ];
+    for name in archived_files {
+        let raw = std::fs::read(historical_dir.join(name))
+            .unwrap_or_else(|e| panic!("leitura do envelope histórico {name}: {e}"));
+        let parsed = parse_and_validate_quantum_envelope(&raw)
+            .unwrap_or_else(|e| panic!("envelope histórico {name} deve validar em Rust: {e}"));
+        let bound = require_bound_observational_payload(&parsed).unwrap_or_else(|e| {
+            panic!("envelope histórico {name} deve conter observational_payload_sha256: {e}")
+        });
+        assert_eq!(bound, compute_observational_payload_sha256(&parsed.payload));
+    }
+
+    // Mutação observacional em circuit_513_encoding.envelope.json mantendo payload_sha256 legado
+    // intacto deve ser rejeitada fail-closed por observational_payload_sha256 divergente.
+    let raw_513 =
+        std::fs::read_to_string(historical_dir.join("circuit_513_encoding.envelope.json"))
+            .expect("leitura circuit_513_encoding.envelope.json");
+    let mut mutated: serde_json::Value = serde_json::from_str(&raw_513).expect("JSON válido");
+    {
+        let payload = mutated["payload"].as_object_mut().expect("objeto payload");
+        payload.insert("fidelity".to_string(), serde_json::json!(0.999999));
+        payload.insert(
+            "fake_claim".to_string(),
+            serde_json::Value::String("unverified_advantage".to_string()),
+        );
+    }
+    let err = parse_and_validate_quantum_envelope(mutated.to_string().as_bytes())
+        .expect_err("mutação em payload com observational_payload_sha256 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::ObservationalPayloadSha256Mismatch { .. }
+    ));
+
+    // Mesmo após resselar observational_payload_sha256, adulterar payload.circuit_source em
+    // envelope com historical_archive=true deve falhar fechado por divergência de circuit_hash.
+    let mut tampered_circuit: serde_json::Value =
+        serde_json::from_str(&raw_513).expect("JSON válido");
+    let orig_src = tampered_circuit["payload"]["circuit_source"]
+        .as_str()
+        .expect("circuit_source")
+        .to_string();
+    tampered_circuit["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "circuit_source".to_string(),
+            serde_json::Value::String(format!("{orig_src}\nx q[0];\n")),
+        );
+    let new_obs = compute_observational_payload_sha256(
+        tampered_circuit["payload"].as_object().expect("payload"),
+    );
+    tampered_circuit["provenance_signature"]
+        .as_object_mut()
+        .expect("provenance_signature")
+        .insert(
+            "observational_payload_sha256".to_string(),
+            serde_json::Value::String(new_obs),
+        );
+    let err = parse_and_validate_quantum_envelope(tampered_circuit.to_string().as_bytes())
+        .expect_err("circuit_source adulterado em historical_archive=true deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidHistoricalArchive(_)
+    ));
+
+    // Envelope legado v1.0.0 sem observational_payload_sha256 passa no modo retrocompatível,
+    // mas falha fechado em require_bound_observational_payload.
+    let legacy = parse_and_validate_quantum_envelope(PYTHON_GOLDEN_VECTORS[0].raw_json.as_bytes())
+        .expect("golden vector legado v1.0.0 permanece retrocompatível");
+    let err = require_bound_observational_payload(&legacy)
+        .expect_err("modo estrito deve rejeitar envelope sem observational_payload_sha256");
+    assert_eq!(err, QuantumEnvelopeError::MissingObservationalPayloadSha256);
+}
+
+#[test]
+fn test_rejects_plasma_noise_mismatch() {
+    // Envelope local_aer_ideal com plasma_noise=true e density_perturb=0.25 deve ser rejeitado
+    // em paridade estrita com Python.
+    let mut ideal_with_plasma: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    {
+        let payload = ideal_with_plasma["payload"]
+            .as_object_mut()
+            .expect("objeto payload");
+        payload.insert("plasma_noise".to_string(), serde_json::Value::Bool(true));
+        payload.insert("density_perturb".to_string(), serde_json::json!(0.25));
+    }
+    let err = parse_and_validate_quantum_envelope(ideal_with_plasma.to_string().as_bytes())
+        .expect_err("local_aer_ideal com plasma_noise=true deve falhar fechado em Rust");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(_)
+    ));
+
+    // Apenas density_perturb > 0 fora de local_aer_noisy também deve falhar fechado.
+    let mut ideal_with_dp: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    ideal_with_dp["payload"]
+        .as_object_mut()
+        .expect("objeto payload")
+        .insert("density_perturb".to_string(), serde_json::json!(0.25));
+    let err = parse_and_validate_quantum_envelope(ideal_with_dp.to_string().as_bytes())
+        .expect_err("local_aer_ideal com density_perturb > 0 deve falhar fechado em Rust");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(_)
+    ));
+
+    // density_perturb negativo deve falhar fechado mesmo em local_aer_noisy.
+    let mut noisy_neg_dp: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[1].raw_json).expect("JSON válido");
+    noisy_neg_dp["payload"]
+        .as_object_mut()
+        .expect("objeto payload")
+        .insert("density_perturb".to_string(), serde_json::json!(-0.05));
+    let err = parse_and_validate_quantum_envelope(noisy_neg_dp.to_string().as_bytes())
+        .expect_err("density_perturb negativo deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(_)
+    ));
+
+    // Em local_aer_noisy com noise_model_applied=true, plasma_noise=true e density_perturb=0.25
+    // são válidos.
+    let mut noisy_valid_plasma: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[1].raw_json).expect("JSON válido");
+    {
+        let payload = noisy_valid_plasma["payload"]
+            .as_object_mut()
+            .expect("objeto payload");
+        payload.insert("plasma_noise".to_string(), serde_json::Value::Bool(true));
+        payload.insert("density_perturb".to_string(), serde_json::json!(0.25));
+    }
+    let obs_digest = compute_observational_payload_sha256(
+        noisy_valid_plasma["payload"].as_object().expect("payload"),
+    );
+    noisy_valid_plasma["provenance_signature"]
+        .as_object_mut()
+        .expect("provenance_signature")
+        .insert(
+            "observational_payload_sha256".to_string(),
+            serde_json::Value::String(obs_digest),
+        );
+    let parsed = parse_and_validate_quantum_envelope(noisy_valid_plasma.to_string().as_bytes())
+        .expect("local_aer_noisy com plasma_noise e density_perturb válidos deve passar");
+    assert_eq!(
+        parsed.execution_regime,
+        QuantumExecutionRegime::LocalAerNoisy
+    );
+    assert!(parsed.noise_model_applied);
 }
