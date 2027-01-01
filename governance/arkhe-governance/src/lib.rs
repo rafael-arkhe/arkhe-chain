@@ -117,7 +117,7 @@ pub mod resolution_binding;
 
 pub use political_economy::{
     EconomicIsolationError, EconomicIsolationGuard, EconomicIsolationVerdict,
-    EconomicPayloadOrigin, EconomicProvisioningPayload, GovernanceTargetSurface,
-    ECON_BILLING_ORIGIN_LOOP, ECON_ISOLATION_REQUIRED_VOTE_WEIGHT, ECON_ISOLATION_TAG,
-    ECON_ISOLATION_VIOLATION_CODE,
+    EconomicPayloadOrigin, EconomicProvisioningPayload, FailClosedEconomicIsolationGuard,
+    GovernanceTargetSurface, ECON_BILLING_ORIGIN_LOOP, ECON_ISOLATION_REQUIRED_VOTE_WEIGHT,
+    ECON_ISOLATION_TAG, ECON_ISOLATION_VIOLATION_CODE,
 };

@@ -441,3 +441,135 @@ test('usf.telemetry.agi-studio.v2 shared JSON fixture parity (arkhe-ui <-> arkhe
     'ConfirmDialog de Modal 4 deve delegar validação final a handleConfirmPromotionStep2',
   );
 });
+
+test('FC-07 / ADV-SA-09: rejeita payloads econômicos (vuRjRlhmN9M, billing, DePIN) com vote_weight != 0 em L7, L10 Quórum e ModelRegistry com ECON_ISOLATION_VIOLATION e peso efetivo 0', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const fixtureRaw = readFileSync(join(here, 'fixtures/usf-agi-studio.v2.fixture.json'), 'utf8');
+  const fixtureNowUtc = '2026-12-28T03:05:00Z';
+  const baseEval = agi.evaluateUsfAgiTelemetryJson(fixtureRaw, fixtureNowUtc, 'fixture:fc07');
+  assert.equal(baseEval.status, 'VERIFIED');
+  assert.ok(baseEval.snapshot);
+
+  const { current_hash, candidate_hash } = baseEval.snapshot.governance.model_promotion_guard;
+
+  const adversarialPayloads = [
+    {
+      origin: agi.ECON_BILLING_ORIGIN_LOOP,
+      source_ref: 'inv-vuRjRlhmN9M-2027-01',
+      isolation_tag: agi.ECON_ISOLATION_TAG,
+      vote_weight: 50,
+      requested_governance_influence: true,
+    },
+    {
+      origin: 'billing',
+      source_ref: 'stripe-enterprise-sub-42',
+      isolation_tag: null,
+      vote_weight: 10,
+      requested_governance_influence: true,
+    },
+    {
+      origin: 'depin_job',
+      source_ref: 'depin-gpu-job-09',
+      isolation_tag: 'DEPIN_STAKE',
+      vote_weight: 3,
+      requested_governance_influence: true,
+    },
+    {
+      origin: 'stake_payment',
+      source_ref: 'stake-tx-0xbeef',
+      isolation_tag: agi.ECON_ISOLATION_TAG,
+      vote_weight: 1000,
+      requested_governance_influence: true,
+    },
+  ];
+
+  for (const payload of adversarialPayloads) {
+    // 1. ModelRegistry (mesmo com O-06 48/48, Freeze Gate autorizado e etapa 2 confirmada)
+    const mrRes = agi.validateAgiModelPromotion({
+      modelId: 'arkhe-nc1-candidate-v4',
+      operation: 'promote',
+      expressivity: 'NC1',
+      pendingGatesCount: 0,
+      freezeGateStatus: 'AUTHORIZED',
+      evidenceDigest: candidate_hash,
+      currentHash: current_hash,
+      candidateHash: candidate_hash,
+      o06Passed48Of48: true,
+      freezeGateAuthorized: true,
+      step2Confirmed: true,
+      economicPayload: payload,
+    });
+    assert.equal(mrRes.allowed, false);
+    assert.equal(mrRes.verdict, 'BLOCKED_FAIL_CLOSED');
+    assert.equal(mrRes.errorCode, agi.ECON_ISOLATION_VIOLATION_CODE);
+    assert.equal(mrRes.effectiveVoteWeight, 0);
+    assert.ok(mrRes.errors.some((e) => e.includes('ECON_ISOLATION_VIOLATION')));
+
+    // 2. Receptor L7 Guardian Triumvirate
+    const l7Res = agi.admitL7GuardianGovernancePayload(
+      baseEval.snapshot.governance.guardian_triumvirate,
+      payload,
+    );
+    assert.equal(l7Res.allowed, false);
+    assert.equal(l7Res.verdict, 'BLOCKED_FAIL_CLOSED');
+    assert.equal(l7Res.error_code, agi.ECON_ISOLATION_VIOLATION_CODE);
+    assert.equal(l7Res.effective_vote_weight, 0);
+
+    // 3. Receptor L10 Quórum Federado
+    const l10Res = agi.admitL10QuorumGovernancePayload(
+      baseEval.snapshot.governance.l10_federation,
+      payload,
+    );
+    assert.equal(l10Res.allowed, false);
+    assert.equal(l10Res.verdict, 'BLOCKED_FAIL_CLOSED');
+    assert.equal(l10Res.error_code, agi.ECON_ISOLATION_VIOLATION_CODE);
+    assert.equal(l10Res.effective_vote_weight, 0);
+  }
+
+  // 4. Injeção direta de nó econômico (vuRjRlhmN9M) ou vote_weight no JSON de telemetria L10/L7
+  const injectedL10 = JSON.parse(fixtureRaw);
+  injectedL10.governance.l10_federation.approving_nodes[0] = 'vuRjRlhmN9M-billing-node-01';
+  const l10InjectedEval = agi.evaluateUsfAgiTelemetryJson(
+    JSON.stringify(injectedL10),
+    fixtureNowUtc,
+    'fixture:fc07-l10',
+  );
+  assert.equal(l10InjectedEval.status, 'INVALID');
+  assert.ok(l10InjectedEval.reason_pt_br.includes('ECON_ISOLATION_VIOLATION'));
+
+  const injectedL7 = JSON.parse(fixtureRaw);
+  injectedL7.governance.guardian_triumvirate.alpha.vote_weight = 25;
+  const l7InjectedEval = agi.evaluateUsfAgiTelemetryJson(
+    JSON.stringify(injectedL7),
+    fixtureNowUtc,
+    'fixture:fc07-l7',
+  );
+  assert.equal(l7InjectedEval.status, 'INVALID');
+  assert.ok(l7InjectedEval.reason_pt_br.includes('ECON_ISOLATION_VIOLATION'));
+
+  // 5. Payload legítimo de provisão (RESOURCE_PROVISIONING_ONLY + vote_weight === 0 + sem alvo de governança)
+  const legitProvisioning = agi.evaluateEconomicIsolation({
+    origin: agi.ECON_BILLING_ORIGIN_LOOP,
+    source_ref: 'inv-vuRjRlhmN9M-quota-only',
+    isolation_tag: agi.ECON_ISOLATION_TAG,
+    vote_weight: 0,
+    requested_governance_influence: false,
+  });
+  assert.equal(legitProvisioning.allowed, true);
+  assert.equal(legitProvisioning.verdict, 'ALLOWED_PROVISIONING_ONLY');
+  assert.equal(legitProvisioning.error_code, null);
+  assert.equal(legitProvisioning.isolation_tag, 'RESOURCE_PROVISIONING_ONLY');
+  assert.equal(legitProvisioning.effective_vote_weight, 0);
+
+  // Sem tag RESOURCE_PROVISIONING_ONLY -> bloqueado com ECON_ISOLATION_VIOLATION
+  const missingTag = agi.evaluateEconomicIsolation({
+    origin: 'depin_job',
+    source_ref: 'depin-job-missing-tag',
+    isolation_tag: null,
+    vote_weight: 0,
+  });
+  assert.equal(missingTag.allowed, false);
+  assert.equal(missingTag.error_code, 'ECON_ISOLATION_VIOLATION');
+  assert.equal(missingTag.effective_vote_weight, 0);
+});
