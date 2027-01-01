@@ -12,11 +12,11 @@ import {
   MCP_MEDIATION_POLICY,
   RUNTIME_SCOPE_WORK_SUBMIT,
   assertContainmentDecision,
-  buildProposedWorkPayload,
   normalizeContainmentTimeoutMs,
   parseStrictJsonF01,
   signDelegatedRuntimeToken,
   validateMediationRequest,
+  validateProposedWorkPassThrough,
 } from "./containment-contract.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -84,7 +84,9 @@ export function createRuntimeContainmentClient({
         },
         delegationKey,
       );
-      const body = buildProposedWorkPayload(mediatedRequest);
+      const body = validateProposedWorkPassThrough(
+        mediatedRequest?.proposedWork ?? mediatedRequest?.proposed_work,
+      );
 
       let response;
       try {
@@ -113,11 +115,12 @@ export function createRuntimeContainmentClient({
         );
       }
 
+      let rawResponseText = "";
       let parsed = null;
       let parseError = null;
       try {
         if (typeof response.text === "function") {
-          const rawResponseText = await response.text();
+          rawResponseText = await response.text();
           if (rawResponseText.trim() !== "") {
             parsed = parseStrictJsonF01(rawResponseText, "containment_gate_response");
           }
@@ -137,11 +140,22 @@ export function createRuntimeContainmentClient({
       }
 
       if (!response.ok) {
-        const status = response.status === 401 || response.status === 403 ? 403 : 503;
+        const isClientRejection = response.status >= 400 && response.status < 500;
+        const status = isClientRejection ? response.status : 503;
+        const code =
+          response.status === 401 || response.status === 403
+            ? "CONTAINMENT_GATE_DENIED"
+            : isClientRejection
+              ? "CONTAINMENT_GATE_REJECTED"
+              : "CONTAINMENT_GATE_UNAVAILABLE";
         const reason =
-          parsed?.error ?? parsed?.message ?? parsed?.reason ?? `HTTP ${response.status}`;
+          (typeof parsed?.error?.message === "string" ? parsed.error.message : null) ??
+          (typeof parsed?.error === "string" ? parsed.error : null) ??
+          parsed?.message ??
+          parsed?.reason ??
+          (rawResponseText.trim() || `HTTP ${response.status}`);
         throw new ContainmentMediationError(
-          status === 403 ? "CONTAINMENT_GATE_DENIED" : "CONTAINMENT_GATE_UNAVAILABLE",
+          code,
           `FAIL_CLOSED: ContainmentGate rejeitou a chamada (${reason})`,
           status,
         );

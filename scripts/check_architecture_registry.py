@@ -2782,6 +2782,8 @@ def validate_repository(
             repo_name,
             registry,
             canonical_repo_root=canonical_repo_root,
+            parsed_manifests=parsed_manifests,
+            skip_top_dirs=skip_top_dirs,
         )
     )
 
@@ -2794,6 +2796,8 @@ def validate_satellite_guard_workflow(
     registry: dict,
     canonical_repo_root: Path | None = None,
     require_exists: bool = False,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
 ) -> list[str]:
     """Valida que o workflow `architecture-registry-guard.yml` de um satélite pina o workflow reutilizável canônico."""
     errors: list[str] = []
@@ -2929,6 +2933,94 @@ def validate_satellite_guard_workflow(
                     f"registry_ref={reg_ref} abaixo do mínimo canônico "
                     f"[registry].min_guard_workflow_rev={min_guard_rev}"
                 )
+
+    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.match(ref)]
+    if (
+        valid_registry_refs
+        and canonical_repo_root is not None
+        and (canonical_repo_root / ".git").exists()
+    ):
+        manifests_for_pins = parsed_manifests
+        if manifests_for_pins is None:
+            manifests_for_pins, _ = scan_cargo_manifests_strict(
+                repo_root, skip_top_dirs=skip_top_dirs
+            )
+        canonical_repo_key = _normalize_git_repo_key(canonical_source)
+        cargo_revs_info: dict[str, tuple[set[str], set[str]]] = {}
+        for rel_path, _section_name, dep_name, git_url, rev in _iter_cargo_git_pins_from_manifests(
+            manifests_for_pins
+        ):
+            if _normalize_git_repo_key(git_url) != canonical_repo_key:
+                continue
+            if not GIT_REV_RE.match(rev):
+                continue
+            paths_set, deps_set = cargo_revs_info.setdefault(rev, (set(), set()))
+            paths_set.add(rel_path)
+            deps_set.add(dep_name)
+
+        if cargo_revs_info:
+            head_proc = subprocess.run(
+                ["git", "-C", str(canonical_repo_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            canonical_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+
+            def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(canonical_repo_root),
+                        "merge-base",
+                        "--is-ancestor",
+                        ancestor,
+                        descendant,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc.returncode == 0
+
+            def _git_commit_exists(rev: str) -> bool:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(canonical_repo_root),
+                        "cat-file",
+                        "-e",
+                        f"{rev}^{{commit}}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return proc.returncode == 0
+
+            for reg_ref in dict.fromkeys(valid_registry_refs):
+                for cargo_rev, (rel_paths, dep_names) in sorted(cargo_revs_info.items()):
+                    if cargo_rev == reg_ref or _git_is_ancestor(cargo_rev, reg_ref):
+                        continue
+                    is_strictly_older = _git_is_ancestor(reg_ref, cargo_rev)
+                    is_ci_older_checkout = canonical_head == reg_ref and not _git_commit_exists(
+                        cargo_rev
+                    )
+                    if is_strictly_older or is_ci_older_checkout:
+                        manifest_summary = ", ".join(sorted(rel_paths))
+                        crates_summary = ", ".join(sorted(dep_names))
+                        sync_cmd = (
+                            f"sed -i 's/{reg_ref}/{cargo_rev}/g' {SATELLITE_GUARD_WORKFLOW_PATH}"
+                        )
+                        errors.append(
+                            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                            f"registry_ref={reg_ref} anterior ao rev={cargo_rev} de "
+                            f"{canonical_source} em {manifest_summary} "
+                            f"(crates: {crates_summary}); "
+                            f"sincronize uses e registry_ref com: {sync_cmd}"
+                        )
 
     return errors
 
