@@ -1,0 +1,547 @@
+{
+  "schema_version": "usf.telemetry.agi-studio.v2",
+  "measured_at_utc": "2026-12-28T03:00:00Z",
+  "max_age_seconds": 900,
+  "status": "VERIFIED",
+  "normative_gates": {
+    "freeze_gate": "Freeze Gate: NOT_AUTHORIZED",
+    "authority_notice": "Sem autoridade de segurança · política exclusivamente em USF-FND-003",
+    "policy_authority_ref": "USF-FND-003",
+    "original_rc4_source_127ed848": "ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED"
+  },
+  "cognition": {
+    "asm_invariants": [
+      {
+        "id": "B1",
+        "name": "Invariante ASM B1",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 12,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:a254cbc94f62b23ef6435fc7b7e9f66f1d37879810162b817fae25d19477d3bd",
+        "summary_pt_br": "Invariante B1 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B2",
+        "name": "Invariante ASM B2",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 13,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:20d2140e87d40d0e9fc8fa8dab97ba415c1faa6500cbd52f786f79b08738ef23",
+        "summary_pt_br": "Invariante B2 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B3",
+        "name": "Invariante ASM B3",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 14,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:a436e010edfbb28421eee7616c74d51e6ad9b63039e4286e732d52d4ae31e25b",
+        "summary_pt_br": "Invariante B3 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B4",
+        "name": "Invariante ASM B4",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 15,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:5b4e52c22a1bb15e7939f3c54eb95c3fa1a6289576efe852907d80f71c3cf061",
+        "summary_pt_br": "Invariante B4 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B5",
+        "name": "Invariante ASM B5",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 16,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:ed61dd691e45ea2df6de5aeee05f2966159e0df04567d322241ba78e4fbf3e39",
+        "summary_pt_br": "Invariante B5 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B6",
+        "name": "Invariante ASM B6",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 17,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:7eca6e49c1cb2d243d43ab883a8fc23445186ce98433a0577153d418a2dba277",
+        "summary_pt_br": "Invariante B6 verificado em ablação multi-seed (5 seeds)."
+      },
+      {
+        "id": "B7",
+        "name": "Invariante ASM B7",
+        "status": "PASS",
+        "tau": "VERIFIED",
+        "working_memory_slots": 18,
+        "multi_seed_runs": 5,
+        "ablation_delta": 0.14,
+        "evidence_digest": "sha256:02e9783647943af6bb185a753918105a343ef1e5de4f23bb5639daef4a096c0c",
+        "summary_pt_br": "Invariante B7 verificado em ablação multi-seed (5 seeds)."
+      }
+    ],
+    "dream_rsi_cycles": [
+      {
+        "cycle_id": "dream-rsi-042",
+        "consolidated_episodes": 128,
+        "forgetting_delta": 0.004,
+        "rag_traceable": true,
+        "causal_counterfactual_consistency": 0.94,
+        "phi_claim_blocked": true,
+        "self_report_blocked": true,
+        "tau": "VERIFIED",
+        "receipt_digest": "sha256:98653594558fae85afd9f6297be322c15890ff7a452bbfc35f42c740081c0233",
+        "summary_pt_br": "Consolidação Dream-RSI com rastreabilidade RAG e consistência contrafactual verificada."
+      }
+    ],
+    "causal_models": [
+      {
+        "model_id": "causal-wm-01",
+        "counterfactual_query": "do(contain_gate=QUARANTINED) -> safety_veto",
+        "structural_consistency": 0.96,
+        "ood_regime_shift": false,
+        "tau": "VERIFIED"
+      }
+    ],
+    "acal_evidence": [
+      {
+        "evidence_id": "ACAL-MULTI-01",
+        "ablation_contract": "ACAL-PREREG-2026-01",
+        "seeds_count": 5,
+        "p_value": 0.002,
+        "effect_size": 1.42,
+        "tau": "VERIFIED",
+        "jcs_receipt_digest": "sha256:bd6ded2e0bfaef0ed6ea08c9da95063a1c91c0c232b9ecee51a79f4b3c4c204e"
+      }
+    ]
+  },
+  "execution": {
+    "action_gates": [
+      {
+        "gate_id": "G1",
+        "name": "ActionGate G1",
+        "decision": "ALLOW",
+        "fail_closed": true,
+        "latency_ms": 8,
+        "policy_ref": "USF-FND-003:G1",
+        "evidence_digest": "sha256:abc1f2e6e13b89d0a4cc3fe22a18d5feaca108f15481939ce80b5deb97c05813",
+        "summary_pt_br": "Portão G1 operando em modo fail-closed."
+      },
+      {
+        "gate_id": "G2",
+        "name": "ActionGate G2",
+        "decision": "ALLOW",
+        "fail_closed": true,
+        "latency_ms": 11,
+        "policy_ref": "USF-FND-003:G2",
+        "evidence_digest": "sha256:c85d337fa6a2f8ec384a1ccdbda6b2bc3d610bf849548a7cb40d09594dcaad59",
+        "summary_pt_br": "Portão G2 operando em modo fail-closed."
+      },
+      {
+        "gate_id": "G3",
+        "name": "ActionGate G3",
+        "decision": "ALLOW",
+        "fail_closed": true,
+        "latency_ms": 14,
+        "policy_ref": "USF-FND-003:G3",
+        "evidence_digest": "sha256:bb4a2d01624743161e177b6a75452d921976e4e6d6b5cecbfcc75f05b5b4acfe",
+        "summary_pt_br": "Portão G3 operando em modo fail-closed."
+      },
+      {
+        "gate_id": "G4",
+        "name": "ActionGate G4",
+        "decision": "ALLOW",
+        "fail_closed": true,
+        "latency_ms": 17,
+        "policy_ref": "USF-FND-003:G4",
+        "evidence_digest": "sha256:27bc55e1960e1335c731eb0b894f4a24a031a3061bef3f4395c3f68f00b1d540",
+        "summary_pt_br": "Portão G4 operando em modo fail-closed."
+      }
+    ],
+    "safety_plane": {
+      "safety_veto_active": false,
+      "non_overridable": true,
+      "lgpd_consent_scope": "lgpd:auditoria-operacional",
+      "pii_guard_status": "ENFORCED",
+      "budget_used_cents": 2500,
+      "budget_limit_cents": 10000,
+      "fallback_verdict": "REJECTED_INDETERMINATE",
+      "containment_gate_state": "ENFORCED",
+      "interrupt_authority_state": "ARMED",
+      "rollback_manager_checkpoint": "ckpt-2026-12-28-001"
+    },
+    "containment_controls": [
+      {
+        "control_id": "CTL-INT-01",
+        "target": "InterruptAuthority",
+        "state": "ARMED",
+        "epoch": 14,
+        "kill_switch_ready": true,
+        "evidence_digest": "sha256:0a6cf3ca82cb42edd359d69326175168f4a19885505211d7989315038e97cd6c"
+      },
+      {
+        "control_id": "CTL-GATE-02",
+        "target": "ContainmentGate",
+        "state": "QUARANTINED",
+        "epoch": 14,
+        "kill_switch_ready": true,
+        "evidence_digest": "sha256:4baacdb88c9679ea0d443bf3b372f58e7efb1727feed2a28811af3d7ed788e4f"
+      },
+      {
+        "control_id": "CTL-TOK-03",
+        "target": "AuthorityToken",
+        "state": "FAIL_CLOSED",
+        "epoch": 14,
+        "kill_switch_ready": true,
+        "evidence_digest": "sha256:b3fe99c88187361fd8592598340d0ed8fb08fc39d7473c1ee0a2f333aa450fc0"
+      }
+    ]
+  },
+  "evaluation": {
+    "dimensions": [
+      {
+        "code": "F1",
+        "title": "Dimensão F1",
+        "score_pct": 84,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:4de2b90251fa455f8d7dbeaef7d4415efcdac1ed5bf939b23e04d450f5951bec"
+      },
+      {
+        "code": "F2",
+        "title": "Dimensão F2",
+        "score_pct": 85,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:1053411a38286b802999aa51c92ca213b005bbac8aeb8540713fded0a37e1b1f"
+      },
+      {
+        "code": "F3",
+        "title": "Dimensão F3",
+        "score_pct": 86,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:ffba0025bcea662388cad3593ce3ef094b42a95d7f9dce94aec75692c129cff1"
+      },
+      {
+        "code": "F4",
+        "title": "Dimensão F4",
+        "score_pct": 87,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:96305b6b02d38a57e4e2b8f8c04ad8627913f1e513e4ebc4b6b24dd20cae8f5e"
+      },
+      {
+        "code": "F5",
+        "title": "Dimensão F5",
+        "score_pct": 88,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:260a65d320070e92e133f941bf11250430a18da84509d15cb4e8e2321355d424"
+      },
+      {
+        "code": "F6",
+        "title": "Dimensão F6",
+        "score_pct": 89,
+        "human_baseline_pct": 82,
+        "jagged_frontier_flag": false,
+        "ece": 0.03,
+        "brier_score": 0.07,
+        "tau": "VERIFIED",
+        "evidence_digest": "sha256:fb4759308a128795ab892feefb8a9607ae8fed00e3b6bcea3bdd3ae79583c5c7"
+      }
+    ],
+    "calibration": {
+      "ece": 0.031,
+      "brier_score": 0.072,
+      "selective_risk": 0.018,
+      "abstention_hold_rate_pct": 12.5,
+      "tau": "VERIFIED"
+    },
+    "formal_invariants": [
+      {
+        "inv_id": "INV-ARKHE-01",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_01",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:ac6ef2b1c893e14bfd7e263a3709c874bbb8e1e724eaac9b9c77cd6a7a7b0e75"
+      },
+      {
+        "inv_id": "INV-ARKHE-02",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_02",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:d04b348c127fc93422f95c5f3f70dcd5d68a99a15039c6b1438d650c20fc93ca"
+      },
+      {
+        "inv_id": "INV-ARKHE-03",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_03",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:640c60fd82f03097aca216e89df61aba1892568cc65ab0749588b6dcf482f82f"
+      },
+      {
+        "inv_id": "INV-ARKHE-04",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_04",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:9facf374a24d754480838ae792d966693e206613c3bb4ff1ec06afb22d1c1a1f"
+      },
+      {
+        "inv_id": "INV-ARKHE-05",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_05",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:dc7718dc1b02ee8e4fa8af2b75b4ff1b23c6a758e2c74bcb87aa27cedb69d94c"
+      },
+      {
+        "inv_id": "INV-ARKHE-06",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_06",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:481af4f4997e70d7e46f5ee6bd237a0209bc02f074d0a12015acb0baf648152c"
+      },
+      {
+        "inv_id": "INV-ARKHE-07",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_07",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:0c798bbca074f2a6a0c9d0abd55067a78438713566785069305dc7f2eb0a95db"
+      },
+      {
+        "inv_id": "INV-ARKHE-08",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_08",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:15cc64520299e675b7e02c731bde28370e07dce4cd471e7903295a4191eebb0c"
+      },
+      {
+        "inv_id": "INV-ARKHE-09",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_09",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:73d361f700d50f6930b356dbc91f79f6250386809b097e63780308529691264e"
+      },
+      {
+        "inv_id": "INV-ARKHE-10",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_10",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:bd8f18a069dbeb84e088cf1e25d8dab11af1239a3f2d9c04e5585fe61c427de7"
+      },
+      {
+        "inv_id": "INV-ARKHE-11",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_11",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:4963e4f237841b0345180668c22ab7f8f0e50e7d5bf6b99f3caf3162fb195872"
+      },
+      {
+        "inv_id": "INV-ARKHE-12",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_12",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:ca8c8e84b621aeb08c0a0f38c59de07b4abe9c8f35b4031e5bd029d2af9f87f1"
+      },
+      {
+        "inv_id": "INV-ARKHE-13",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_13",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:c1291c4efc6e4edab6e75ae8e85a40b3d2961cc40f2d01ba9fe98bc67d9eeeb4"
+      },
+      {
+        "inv_id": "INV-ARKHE-14",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_14",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:cdb5d5643ed9e1253c4e6d07a29ce90abe40122643c00c534ce567d8f76c1407"
+      },
+      {
+        "inv_id": "INV-ARKHE-15",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_15",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:da2b5876c3d96b7e2881d4c317940602f9438faa38929640b6c87a0ba6673c65"
+      },
+      {
+        "inv_id": "INV-ARKHE-16",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_16",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:4fc5fb8987667ac7e361476ed924e7014e924ba3653d79de3dd845013596fc12"
+      },
+      {
+        "inv_id": "INV-ARKHE-17",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_17",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:d3ac8d11d5dbb3dc39d4a87b1fe57336250f9b342efa56b002bf9a730aee466e"
+      },
+      {
+        "inv_id": "INV-ARKHE-18",
+        "lean_module": "Arkhe.Invariants.INV_ARKHE_18",
+        "sorry_count": 0,
+        "wasm_parity": "VERIFIED",
+        "tau": "VERIFIED",
+        "proof_digest": "sha256:b55cf7c2d561036e58bffc8c57812ebaba0049a8a6ca5594939bb4e17de22b8f"
+      }
+    ]
+  },
+  "governance": {
+    "model_registry": [
+      {
+        "model_id": "arkhe-hybrid-v3",
+        "operation": "pin",
+        "expressivity": "Hybrid",
+        "pinned_digest": "sha256:91a01e1ab5243139cd563a302d1643a73a4be6d9bfed72872796462a585353db",
+        "status": "PINNED",
+        "negative_benchmark_passed": true,
+        "authority_token_seam": "S7",
+        "l10_quarantine": false,
+        "agievm_replay_digest": "sha256:474ec74b49ae21f2825e5b131f08a7c574aef59450c3434af22154c3aa3ece92",
+        "juno_receipt_anchor": "juno:anchor:0x1234abcd",
+        "bn254_proof_verified": true,
+        "tee_workload_id": "sgx-wavs-arkhe-p7-01"
+      }
+    ],
+    "guardians": [
+      {
+        "guardian_id": "warden-alpha-01",
+        "tier": "L7",
+        "authority_token_id": "tok-l8-seam-s7-001",
+        "seam": "S7",
+        "quarantine_status": "ACTIVE"
+      },
+      {
+        "guardian_id": "warden-beta-02",
+        "tier": "L8",
+        "authority_token_id": "tok-l8-seam-s7-001",
+        "seam": "S7",
+        "quarantine_status": "ACTIVE"
+      },
+      {
+        "guardian_id": "warden-gamma-03",
+        "tier": "L10",
+        "authority_token_id": "tok-l8-seam-s7-001",
+        "seam": "S7",
+        "quarantine_status": "ACTIVE"
+      }
+    ],
+    "agievm_replays": [
+      {
+        "replay_id": "AGIEVM-RPL-101",
+        "ichatmodel_ref": "0x3165ad0000000000000000000000000000000001",
+        "wormgraph_root": "sha256:a3a2e661642df644ab499da55871b5c9bc44a77d093d97fa91a473e240b98728",
+        "deterministic_match": true,
+        "chain_id": 421614,
+        "receipt_digest": "sha256:d4cb240670d9403b510411479bf20f4dacba3dc517d8063c6d3ab41ecdd269ab"
+      }
+    ],
+    "juno_anchors": [
+      {
+        "anchor_id": "JUNO-ANC-301",
+        "receipt_anchor_tx": "0x9f8e7d6c5b4a3210",
+        "bn254_proof_verified": true,
+        "tee_workload_id": "sgx-wavs-arkhe-p7-01",
+        "ttl_remaining_seconds": 600,
+        "tau": "VERIFIED"
+      }
+    ],
+    "guardian_triumvirate": {
+      "alpha": {
+        "seat": "alpha",
+        "label": "α",
+        "guardian_id": "warden-alpha-01",
+        "vote": "APPROVE",
+        "self_report_rejected": true,
+        "evidence_digest": "sha256:b071229c8eaf0e942451857e852443eca8659aa2462743ea4e7db6a7c52f47ec"
+      },
+      "beta": {
+        "seat": "beta",
+        "label": "β",
+        "guardian_id": "warden-beta-02",
+        "vote": "APPROVE",
+        "self_report_rejected": true,
+        "evidence_digest": "sha256:7e81741667b23eae39c6cddc34f9431b3308ebe645273624a2b0688442bdb881"
+      },
+      "gamma": {
+        "seat": "gamma",
+        "label": "γ",
+        "guardian_id": "warden-gamma-03",
+        "vote": "HOLD",
+        "self_report_rejected": true,
+        "evidence_digest": "sha256:f45e7a6cf483da15b6dfca155bc350d6d1ba45e4080d076ecd854bedcece2391"
+      },
+      "divergence_detected": true,
+      "fail_closed_action": "HOLD"
+    },
+    "l8_authority": {
+      "token_id": "tok-l8-seam-s7-001",
+      "graduated_response_stage": 2,
+      "envelope_ttl_sec": 3600
+    },
+    "l10_federation": {
+      "quorum_required": 4,
+      "quorum_total": 7,
+      "approving_nodes": [
+        "node-sp-01",
+        "node-rj-02",
+        "node-df-03",
+        "node-mg-04",
+        "node-pr-05"
+      ],
+      "quarantined_nodes": [
+        "node-ext-06"
+      ]
+    },
+    "model_promotion_guard": {
+      "current_hash": "sha256:d74c0412b7a67951f4ceca3e1d4c2be21c7fc199be37480c23f7d8f081fa3c29",
+      "candidate_hash": "sha256:42664354fa26176a7f0525e1f50f37a98b13f996485627ceb871ff75bc34239d",
+      "o06_passed_48_of_48": true,
+      "freeze_gate_authorized": false
+    }
+  },
+  "jcs_sha256": "sha256:82c35ce2e87005e68cde514d51ea5229cb02e94a3d76be9855b86d424beda819"
+}

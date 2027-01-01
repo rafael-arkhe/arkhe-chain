@@ -676,8 +676,8 @@ TRUSTED_CONTEXT_LEVELS = frozenset(
     }
 )
 
-_TRUSTED_SYMBOL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,96}$")
-_TRUSTED_REASON_RE = re.compile(r"^(?:0x[0-9a-fA-F]{64}|[A-Za-z0-9_.:/-]{1,128})$")
+_TRUSTED_SYMBOL_RE = re.compile(r"\A[A-Za-z0-9_.:/-]{1,96}\Z")
+_TRUSTED_REASON_RE = re.compile(r"\A(?:0x[0-9a-fA-F]{64}|[A-Za-z0-9_.:/-]{1,128})\Z")
 
 _INSTRUCTION_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bignore\s+(all\s+)?(previous|prior|above)\s+instructions?\b"),
@@ -1694,7 +1694,7 @@ def triage_context_metadata(
             instruction_override = True
             if field_name not in blocked_fields:
                 blocked_fields.append(field_name)
-        if not allowlist_re.match(text):
+        if not allowlist_re.fullmatch(text):
             if field_name not in blocked_fields:
                 blocked_fields.append(field_name)
 
@@ -1707,7 +1707,7 @@ def triage_context_metadata(
             instruction_override = True
             if "resource_ids" not in blocked_fields:
                 blocked_fields.append("resource_ids")
-        if not _TRUSTED_SYMBOL_RE.match(rid):
+        if not _TRUSTED_SYMBOL_RE.fullmatch(rid):
             if "resource_ids" not in blocked_fields:
                 blocked_fields.append("resource_ids")
 

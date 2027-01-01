@@ -275,12 +275,15 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(evidenceDialog).toHaveCount(0);
 
-    // Modal 4: agi-model-promotion (bloqueio Freeze Gate + Escape)
+    // Modal 4: agi-model-promotion (O-06 48/48, diff de hashes, bloqueio Freeze Gate + Etapa 2 ConfirmDialog + Escape)
     const promotionBtn = agiSection.getByRole('button', { name: /Promoção no ModelRegistry/i });
     await promotionBtn.click();
     const promotionDialog = page.locator('#agi-model-promotion');
     await expect(promotionDialog).toBeVisible();
-    await promotionDialog.getByRole('button', { name: /Validar Proposta/i }).click();
+    await expect(promotionDialog.getByTestId('agi-promo-guard-summary')).toBeVisible();
+    await expect(promotionDialog.getByTestId('agi-promo-o06-status')).toBeVisible();
+    await expect(promotionDialog.getByTestId('agi-promo-hash-diff')).toBeVisible();
+    await promotionDialog.getByRole('button', { name: /Revisar Diff e Avançar para Etapa 2/i }).click();
     await expect(promotionDialog.getByRole('alert').first()).toBeVisible();
     await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
     await page.keyboard.press('Escape');
@@ -554,5 +557,56 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await verifyOption.click();
     await expect(page).toHaveURL(/\/verificar/);
     await expect(page.getByTestId('epistemic-topbar')).toBeVisible();
+  });
+
+  test('Top Bar Epistêmica persistente e Command Palette (Ctrl+K) alternam workspace isolado e navegam para L4 cumprindo WCAG 2.2 AA (axe-core = 0)', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const topBar = page.getByTestId('epistemic-topbar');
+    await expect(topBar).toBeVisible();
+    await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
+      'data-workspace-id',
+      'ws-local-default',
+    );
+
+    // Abre Command Palette via Ctrl+K e valida combobox + axe-core WCAG 2.2 AA = 0
+    await page.keyboard.press('Control+k');
+    const dialog = page.getByTestId('command-palette-dialog');
+    await expect(dialog).toBeVisible();
+    const combobox = page.getByTestId('command-palette-input');
+    await expect(combobox).toHaveAttribute('role', 'combobox');
+    await expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    await expect(combobox).toBeFocused();
+
+    await assertNoWcag22AaViolations(page, '/usf Command Palette (Ctrl+K) aberto');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/intra-epistemic-command-palette.png', fullPage: false });
+    }
+
+    // Troca workspace isolado pelo Command Palette
+    await combobox.fill('ws-audit-sandbox');
+    const workspaceOption = page.getByTestId('command-palette-item-workspace:ws-audit-sandbox');
+    await expect(workspaceOption).toBeVisible();
+    await workspaceOption.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
+      'data-workspace-id',
+      'ws-audit-sandbox',
+    );
+
+    // Reabre Command Palette e salta para visão L4 (Conformidade) mantendo Top Bar Epistêmica visível
+    await page.keyboard.press('Control+k');
+    await expect(dialog).toBeVisible();
+    await combobox.fill('Executor de Conformidade');
+    const conformanceOption = page.getByTestId('command-palette-item-view:conformance');
+    await expect(conformanceOption).toBeVisible();
+    await conformanceOption.click();
+    await expect(page.getByRole('heading', { name: /Executor de Conformidade/i })).toBeVisible();
+    await expect(topBar).toBeVisible();
+    await expect(page).toHaveTitle(/\S/);
+    await assertNoWcag22AaViolations(page, '/usf?view=conformance após salto via Command Palette');
   });
 });

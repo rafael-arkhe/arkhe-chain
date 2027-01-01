@@ -1130,7 +1130,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
           : null;
     const candidatePath = configuredAgiPath
       ? resolve(effectiveRoot, configuredAgiPath)
-      : resolve(effectiveRoot, 'schemas/usf/agi_telemetry.v1.json');
+      : resolve(effectiveRoot, 'schemas/usf/agi_telemetry.v2.json');
     const source = configuredAgiPath ? 'env_file' : 'repo_artifact';
     if (!fs.existsSync(candidatePath)) {
       return evaluateUsfAgiTelemetryJson(null, evalNow, configuredAgiPath ? 'env_file' : 'none');
