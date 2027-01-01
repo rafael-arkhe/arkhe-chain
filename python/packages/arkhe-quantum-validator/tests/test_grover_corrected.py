@@ -12,6 +12,7 @@ import jsonschema
 import pytest
 import qiskit
 from arkhe_rf.quantum_envelope import (
+    compute_payload_canonical_sha256,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -41,6 +42,7 @@ def _rust_parity_provenance_sha256(envelope: dict) -> str:
         "circuit_ir_format": envelope["circuit_ir_format"],
         "execution_regime": envelope["execution_regime"],
         "noise_model_applied": envelope["noise_model_applied"],
+        "payload_canonical_sha256": compute_payload_canonical_sha256(envelope["payload"]),
         "provider": envelope["provider"],
         "schema_version": envelope["schema_version"],
         "sdk_version": envelope["sdk_version"],

@@ -310,6 +310,51 @@ class ReleasePolicyGeneratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grp.load_release_policy_metadata(p4)
 
+    def test_fails_closed_on_strict_json_f01_violations(self) -> None:
+        """Falha fechado para violações JSON estritas AACA/F0.1 em load_release_policy_metadata."""
+        base = json.loads((ROOT / grp.METADATA_REL).read_text(encoding="utf-8"))
+        base_body = json.dumps(base)[1:-1]
+        invalid_payloads = {
+            "duplicate_key": f'{{{base_body}, "image_digest": "{base["image_digest"]}"}}',
+            "nfc_collision": f'{{{base_body}, "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+            "nan_constant": f'{{{base_body}, "score": NaN}}',
+            "infinity_constant": f'{{{base_body}, "score": Infinity}}',
+            "neg_infinity_constant": f'{{{base_body}, "score": -Infinity}}',
+            "isolated_surrogate": f'{{{base_body}, "note": "\\ud800"}}',
+            "non_object_root": "[]",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for label, raw_json in invalid_payloads.items():
+                with self.subTest(case=label):
+                    meta_path = td_path / f"{label}.json"
+                    meta_path.write_text(raw_json, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        grp.load_release_policy_metadata(meta_path)
+
+    def test_fails_closed_on_single_repeated_hex_char_digest(self) -> None:
+        """Falha fechado quando image_digest é composto por caractere hexadecimal único repetido."""
+        base = json.loads((ROOT / grp.METADATA_REL).read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for hex_char in ("0", "a", "f"):
+                with self.subTest(hex_char=hex_char):
+                    bad = dict(base)
+                    bad["image_digest"] = f"sha256:{hex_char * 64}"
+                    meta_path = td_path / f"repeated_{hex_char}.json"
+                    meta_path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        grp.load_release_policy_metadata(meta_path)
+                    self.assertIn("repeated hexadecimal character", str(ctx.exception))
+
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        exit_code = grp.main(
+                            ["--check", "--root", str(ROOT), "--metadata", str(meta_path)]
+                        )
+                    self.assertEqual(exit_code, 1)
+                    self.assertIn("repeated hexadecimal character", stderr.getvalue())
+
     def test_detects_drift_and_repairs_with_write(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_root = Path(td)

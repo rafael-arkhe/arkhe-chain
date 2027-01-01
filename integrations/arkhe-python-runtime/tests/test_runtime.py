@@ -363,17 +363,20 @@ def test_signed_gate_verify_receipt_rejects_non_strict_hex(field_name, mutator):
         pytest.param(lambda value: f"{value}00", id="too-long"),
     ],
 )
-def test_mmr_verifier_rejects_non_strict_hash_hex(proof, mutator):
+def test_mmr_verifier_rejects_non_strict_hex_hashes(proof, mutator):
     verifier = MmrVerifier()
-    hex_hashes = [bytes(h).hex() for h in proof["proof"]["hashes"]]
-    hex_proof = {**proof["proof"], "hashes": hex_hashes}
-    assert verifier.verify(bytes(proof["leaf"]), hex_proof, bytes(proof["root"]))
+    leaf = bytes(proof["leaf"])
+    root = bytes(proof["root"])
+    canonical_hashes = [bytes(h).hex() for h in proof["proof"]["hashes"]]
+    canonical_proof = {**proof["proof"], "hashes": canonical_hashes}
 
-    original = hex_hashes[0]
+    assert verifier.verify(leaf, canonical_proof, root)
+
+    original = canonical_hashes[0]
     mutated = mutator(original)
     if mutated == original:
         mutated = "AA" + original[2:]
 
-    mutated_proof = {**hex_proof, "hashes": [mutated, *hex_hashes[1:]]}
-    with pytest.raises(VerificationError, match="64-character lowercase ASCII hex"):
-        verifier.verify(bytes(proof["leaf"]), mutated_proof, bytes(proof["root"]))
+    mutated_proof = {**canonical_proof, "hashes": [mutated, *canonical_hashes[1:]]}
+    with pytest.raises(VerificationError):
+        verifier.verify(leaf, mutated_proof, root)

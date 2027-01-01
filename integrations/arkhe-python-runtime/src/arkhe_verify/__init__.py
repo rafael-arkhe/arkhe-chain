@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Mapping
 from typing import Any
 
+from arkhe_attestation.contract import decode_strict_hex
 from arkhe_attestation.gate import AuthorizationRejected, SignedAttestationGate
 from arkhe_native import AKG_MMR_V2_PROFILE_ID, verify_mmr_v2_inclusion
 
@@ -92,16 +92,20 @@ def reject_observational_telemetry_payload(payload: Mapping[str, Any]) -> None:
             )
 
 
-_STRICT_HASH_HEX_RE: re.Pattern[str] = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
-
-
 def _normalize_hash_hex(item: object) -> str:
+    """Normaliza um hash de prova MMR de 32 bytes para hexadecimal ASCII minúsculo estrito.
+
+    Quando ``item`` é ``str``, exige hexadecimal ASCII minúsculo canônico de 64 caracteres
+    (sem espaços, tabulações, quebras de linha ou letras maiúsculas), levantando
+    ``VerificationError`` em modo fail-closed caso contrário.
+    """
     if isinstance(item, str):
-        if _STRICT_HASH_HEX_RE.fullmatch(item) is None:
+        try:
+            raw = decode_strict_hex(item, field_name="mmr_hash", expected_bytes=32)
+        except ValueError as exc:
             raise VerificationError(
-                "each MMR proof hash must be a 64-character lowercase ASCII hex string"
-            )
-        raw = bytes.fromhex(item)
+                "each MMR proof hash must be a canonical 64-char lowercase hex string"
+            ) from exc
     elif isinstance(item, (bytes, bytearray)):
         raw = bytes(item)
     elif isinstance(item, list):
