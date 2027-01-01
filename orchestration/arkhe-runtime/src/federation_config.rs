@@ -366,9 +366,10 @@ fn read_json_or_file_env(json_var: &str, file_var: &str) -> Result<String, Strin
 }
 
 fn parse_local_workload_identity_json(raw: &str) -> Result<WorkloadIdentityBinding, String> {
-    let parsed: WorkloadIdentityBindingJson = serde_json::from_str(raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
-    })?;
+    let parsed: WorkloadIdentityBindingJson = arkhe_verify_core::from_json_str_strict(raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
+        })?;
     parsed.into_validated_binding("FederationConfig.local_workload_identity")
 }
 
@@ -381,9 +382,10 @@ fn load_local_workload_identity_from_env() -> Result<WorkloadIdentityBinding, St
 }
 
 fn parse_trusted_workloads_json(raw: &str) -> Result<Vec<WorkloadIdentityBinding>, String> {
-    let parsed: Vec<WorkloadIdentityBindingJson> = serde_json::from_str(raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
-    })?;
+    let parsed: Vec<WorkloadIdentityBindingJson> = arkhe_verify_core::from_json_str_strict(raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
+        })?;
     if parsed.is_empty() {
         return Err(
             "FAIL_CLOSED: ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve conter ao menos um workload confiável".into(),
@@ -1411,16 +1413,18 @@ mod tests {
         let dup_local = format!(
             r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{digest_a}","binary_sha256":"{digest_b}","trusted_base_manifest_digest":"{digest_b}","compiler_version":"rustc-1.100.1"}}"#
         );
-        let err_local = parse_local_workload_identity_json(&dup_local)
-            .expect_err("chave duplicada em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado");
+        let err_local = parse_local_workload_identity_json(&dup_local).expect_err(
+            "chave duplicada em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado",
+        );
         assert!(
             err_local.contains("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON"),
             "erro deve citar ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {err_local}"
         );
 
         let dup_trusted = format!("[{dup_local}]");
-        let err_trusted = parse_trusted_workloads_json(&dup_trusted)
-            .expect_err("chave duplicada em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado");
+        let err_trusted = parse_trusted_workloads_json(&dup_trusted).expect_err(
+            "chave duplicada em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado",
+        );
         assert!(
             err_trusted.contains("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON"),
             "erro deve citar ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {err_trusted}"

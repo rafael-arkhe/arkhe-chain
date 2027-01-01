@@ -843,11 +843,12 @@ impl WalQuarantineLedgerStore {
             if raw.trim().is_empty() {
                 continue;
             }
-            let record: QuarantineWalRecord = serde_json::from_str(&raw).map_err(|e| {
-                QuarantineLedgerError::CorruptedWal(format!(
-                    "JSON inválido na linha {line_no} do WAL: {e}"
-                ))
-            })?;
+            let record: QuarantineWalRecord = arkhe_verify_core::from_json_str_strict(&raw)
+                .map_err(|e| {
+                    QuarantineLedgerError::CorruptedWal(format!(
+                        "JSON inválido na linha {line_no} do WAL: {e}"
+                    ))
+                })?;
             match record {
                 QuarantineWalRecord::Prepare { entry } => {
                     if entry.state != EffectLedgerState::Prepare || entry.fence != 1 {
@@ -1258,11 +1259,12 @@ impl WalSeamS7AuthorityStore {
             if raw.trim().is_empty() {
                 continue;
             }
-            let record: SeamS7AuthorityWalRecord = serde_json::from_str(&raw).map_err(|e| {
-                SeamS7AuthorityStoreError::CorruptedWal(format!(
-                    "JSON inválido na linha {line_no} do WAL Seam S7: {e}"
-                ))
-            })?;
+            let record: SeamS7AuthorityWalRecord = arkhe_verify_core::from_json_str_strict(&raw)
+                .map_err(|e| {
+                    SeamS7AuthorityStoreError::CorruptedWal(format!(
+                        "JSON inválido na linha {line_no} do WAL Seam S7: {e}"
+                    ))
+                })?;
             match record {
                 SeamS7AuthorityWalRecord::Pending { authority } => {
                     if authority.token_id.trim().is_empty() {

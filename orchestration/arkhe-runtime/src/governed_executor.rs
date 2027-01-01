@@ -62,7 +62,7 @@ impl AllowlistedCapabilitiesConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read capabilities config {}: {e}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let cfg: Self = arkhe_verify_core::from_json_str_strict(&raw)
             .map_err(|e| format!("invalid capabilities config {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
