@@ -32,6 +32,9 @@ pub const SOLANA_MMR_PROFILE_DIGEST_HEX: &str =
 /// Tamanho máximo aceito por [`read_json`] para leitura limitada de artefatos JSON (4 MiB).
 pub const MAX_READ_JSON_BYTES: usize = 4 * 1024 * 1024;
 
+/// Profundidade máxima de aninhamento JSON aceita por [`read_json`] sob AACA-F0.1 (`32`).
+pub const MAX_READ_JSON_DEPTH: usize = arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH;
+
 pub const GATE0_FLOW_SEED: [u8; 32] = [0x01; 32];
 pub const GATE0_STORAGE_SEED: [u8; 32] = [0x02; 32];
 pub const GATE0_ANCHOR_SEED: [u8; 32] = [0x03; 32];
@@ -1080,105 +1083,11 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Faz parsing estrito (F0.1 / RFC 7515 §4) de bytes JSON em [`Value`], rejeitando
-/// chaves duplicadas em qualquer profundidade e números de ponto flutuante não-finitos
-/// antes da desserialização final.
-fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> anyhow::Result<Value> {
-    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::fmt;
-
-    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
-
-    struct NoDuplicateKeysValue(Value);
-
-    impl<'de> Deserialize<'de> for NoDuplicateKeysValue {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct StrictValueVisitor;
-
-            impl<'de> Visitor<'de> for StrictValueVisitor {
-                type Value = NoDuplicateKeysValue;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("um valor JSON válido sem chaves de objeto duplicadas")
-                }
-
-                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Bool(v)))
-                }
-
-                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
-                }
-
-                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Number(v.into())))
-                }
-
-                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                    serde_json::Number::from_f64(v)
-                        .map(|n| NoDuplicateKeysValue(Value::Number(n)))
-                        .ok_or_else(|| E::custom("número de ponto flutuante não-finito"))
-                }
-
-                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::String(v.to_owned())))
-                }
-
-                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::String(v)))
-                }
-
-                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Null))
-                }
-
-                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDuplicateKeysValue(Value::Null))
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut items = Vec::new();
-                    while let Some(item) = seq.next_element::<NoDuplicateKeysValue>()? {
-                        items.push(item.0);
-                    }
-                    Ok(NoDuplicateKeysValue(Value::Array(items)))
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = Map::new();
-                    while let Some((key, value)) =
-                        map.next_entry::<String, NoDuplicateKeysValue>()?
-                    {
-                        if out.contains_key(&key) {
-                            return Err(de::Error::custom(format!(
-                                "{DUPLICATE_KEY_SENTINEL}chave JSON duplicada {key:?}"
-                            )));
-                        }
-                        out.insert(key, value.0);
-                    }
-                    Ok(NoDuplicateKeysValue(Value::Object(out)))
-                }
-            }
-
-            deserializer.deserialize_any(StrictValueVisitor)
-        }
-    }
-
-    serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
-        .map(|wrapped| wrapped.0)
-        .map_err(|err| {
-            let msg = err.to_string();
-            if err.is_data() {
-                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
-                    return anyhow::anyhow!(
-                        "FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {stripped}"
-                    );
-                }
-            }
-            anyhow::anyhow!("FAIL_CLOSED: JSON inválido (F0.1): {msg}")
-        })
-}
-
+/// Lê e desserializa um artefato JSON sob o perfil estrito AACA-F0.1 (*fail-closed*).
+///
+/// Impõe limite de leitura de [`MAX_READ_JSON_BYTES`] bytes e delega a análise
+/// JSON ao perfil F0.1 (`max_depth = 32`, rejeição de chaves duplicadas incluindo
+/// colisões Unicode NFC e rejeição de tokens remanescentes `TrailingData`).
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T> {
     use std::io::Read;
 
@@ -1193,7 +1102,8 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T>
             MAX_READ_JSON_BYTES
         );
     }
-    let value = parse_json_value_no_duplicate_keys(&bytes)?;
+    let value = arkhe_strict_json::parse_json_value_no_duplicate_keys(&bytes, MAX_READ_JSON_DEPTH)
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: {err}"))?;
     Ok(serde_json::from_value(value)?)
 }
 
@@ -3128,6 +3038,75 @@ mod tests {
     }
 
     #[test]
+    fn read_json_rejects_unicode_nfc_key_collision() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-nfc-collision-{}-{stamp}.json",
+            std::process::id()
+        ));
+        fs::write(&path, br#"{"caf\u00e9": 1, "cafe\u0301": 2}"#)
+            .expect("gravar JSON com colisão Unicode NFC");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar colisão de chaves Unicode NFC sob F0.1");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("colisão NFC"),
+            "erro deve indicar rejeição fail-closed por colisão NFC, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_depth_exceeding_default_max() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-depth-33-{}-{stamp}.json",
+            std::process::id()
+        ));
+        // Profundidade 33 (> DEFAULT_MAX_JSON_DEPTH = 32).
+        let payload = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+        fs::write(&path, payload.as_bytes()).expect("gravar JSON com profundidade 33");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar profundidade 33 acima do limite F0.1 (32)");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("profundidade") && msg.contains("32"),
+            "erro deve indicar rejeição fail-closed por profundidade > 32, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_trailing_tokens() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-flow-trailing-{}-{stamp}.json",
+            std::process::id()
+        ));
+        fs::write(&path, br#"{"a": 1}{"b": 2}"#).expect("gravar JSON com tokens remanescentes");
+
+        let err = read_json::<Value>(&path)
+            .expect_err("read_json deve rejeitar tokens remanescentes (TrailingData) sob F0.1");
+        let _ = fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("FAIL_CLOSED:") && msg.contains("tokens remanescentes"),
+            "erro deve indicar rejeição fail-closed por tokens remanescentes, obteve: {msg}"
+        );
+    }
+
+    #[test]
     fn read_json_rejects_oversized_file() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3149,5 +3128,167 @@ mod tests {
             msg.contains("FAIL_CLOSED") && msg.contains("excede o limite"),
             "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
         );
+    }
+
+    #[test]
+    fn read_json_rejects_unicode_escape_and_nfc_key_collisions() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let pid = std::process::id();
+
+        let escaped_path =
+            std::env::temp_dir().join(format!("arkhe-flow-dup-escape-{pid}-{stamp}.json"));
+        fs::write(&escaped_path, br#"{"a":1,"\u0061":2}"#)
+            .expect("gravar JSON com escape Unicode duplicado");
+        let escaped_err = read_json::<Value>(&escaped_path)
+            .expect_err("read_json deve rejeitar chave duplicada via escape Unicode");
+        let _ = fs::remove_file(&escaped_path);
+        assert!(
+            escaped_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada por escape Unicode, obteve: {escaped_err}"
+        );
+
+        // U+00E9 ("é" pré-composto) vs U+0065 U+0301 ("e" + acento agudo combinante) colidem em NFC.
+        let nfc_path = std::env::temp_dir().join(format!("arkhe-flow-dup-nfc-{pid}-{stamp}.json"));
+        fs::write(
+            &nfc_path,
+            "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}".as_bytes(),
+        )
+        .expect("gravar JSON com colisão Unicode NFC");
+        let nfc_err = read_json::<Value>(&nfc_path)
+            .expect_err("read_json deve rejeitar chaves com colisão Unicode NFC");
+        let _ = fs::remove_file(&nfc_path);
+        let msg = nfc_err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("colisão NFC"),
+            "erro esperado de colisão NFC fail-closed, obteve: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_enforces_max_depth_32_boundary() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let pid = std::process::id();
+
+        // Escalar na raiz com max_depth = 0 é aceito.
+        let scalar = arkhe_strict_json::parse_json_value_no_duplicate_keys(br#""arkhe""#, 0)
+            .expect("escalar na raiz deve ser aceito com max_depth=0");
+        assert_eq!(scalar, Value::String("arkhe".to_string()));
+
+        // Exatamente 32 níveis de objetos aninhados deve ser aceito.
+        let ok_obj = format!(
+            "{}1{}",
+            "{\"k\":".repeat(MAX_READ_JSON_DEPTH),
+            "}".repeat(MAX_READ_JSON_DEPTH)
+        );
+        let ok_obj_path =
+            std::env::temp_dir().join(format!("arkhe-flow-depth-ok-obj-{pid}-{stamp}.json"));
+        fs::write(&ok_obj_path, ok_obj.as_bytes()).expect("gravar JSON com profundidade 32");
+        let ok_val = read_json::<Value>(&ok_obj_path);
+        let _ = fs::remove_file(&ok_obj_path);
+        assert!(
+            ok_val.is_ok(),
+            "profundidade exatamente {MAX_READ_JSON_DEPTH} deve ser aceita, obteve: {ok_val:?}"
+        );
+
+        // 33 níveis de objetos aninhados deve falhar de forma fail-closed.
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"k\":".repeat(MAX_READ_JSON_DEPTH + 1),
+            "}".repeat(MAX_READ_JSON_DEPTH + 1)
+        );
+        let deep_obj_path =
+            std::env::temp_dir().join(format!("arkhe-flow-depth-err-obj-{pid}-{stamp}.json"));
+        fs::write(&deep_obj_path, deep_obj.as_bytes()).expect("gravar JSON com profundidade 33");
+        let deep_obj_err = read_json::<Value>(&deep_obj_path)
+            .expect_err("profundidade 33 em objetos deve ser rejeitada");
+        let _ = fs::remove_file(&deep_obj_path);
+        let obj_msg = deep_obj_err.to_string();
+        assert!(
+            obj_msg.contains("FAIL_CLOSED") && obj_msg.contains("profundidade"),
+            "erro esperado de profundidade excedida em objeto, obteve: {obj_msg}"
+        );
+
+        // 32 níveis de arrays aninhados deve ser aceito; 33 níveis deve ser rejeitado.
+        let ok_arr = format!(
+            "{}1{}",
+            "[".repeat(MAX_READ_JSON_DEPTH),
+            "]".repeat(MAX_READ_JSON_DEPTH)
+        );
+        assert!(
+            arkhe_strict_json::parse_json_value_no_duplicate_keys(
+                ok_arr.as_bytes(),
+                MAX_READ_JSON_DEPTH,
+            )
+            .is_ok(),
+            "array com profundidade {MAX_READ_JSON_DEPTH} deve ser aceito"
+        );
+
+        let deep_arr = format!(
+            "{}1{}",
+            "[".repeat(MAX_READ_JSON_DEPTH + 1),
+            "]".repeat(MAX_READ_JSON_DEPTH + 1)
+        );
+        let deep_arr_path =
+            std::env::temp_dir().join(format!("arkhe-flow-depth-err-arr-{pid}-{stamp}.json"));
+        fs::write(&deep_arr_path, deep_arr.as_bytes())
+            .expect("gravar array JSON com profundidade 33");
+        let deep_arr_err = read_json::<Value>(&deep_arr_path)
+            .expect_err("profundidade 33 em arrays deve ser rejeitada");
+        let _ = fs::remove_file(&deep_arr_path);
+        let arr_msg = deep_arr_err.to_string();
+        assert!(
+            arr_msg.contains("FAIL_CLOSED") && arr_msg.contains("profundidade"),
+            "erro esperado de profundidade excedida em array, obteve: {arr_msg}"
+        );
+    }
+
+    #[test]
+    fn read_json_rejects_trailing_tokens_and_allows_trailing_whitespace() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let pid = std::process::id();
+
+        let concat_path =
+            std::env::temp_dir().join(format!("arkhe-flow-trailing-obj-{pid}-{stamp}.json"));
+        fs::write(&concat_path, br#"{"a":1}{"b":2}"#)
+            .expect("gravar JSON com objetos concatenados");
+        let concat_err = read_json::<Value>(&concat_path)
+            .expect_err("read_json deve rejeitar tokens JSON concatenados");
+        let _ = fs::remove_file(&concat_path);
+        let concat_msg = concat_err.to_string();
+        assert!(
+            concat_msg.contains("FAIL_CLOSED") && concat_msg.contains("tokens remanescentes"),
+            "erro esperado de tokens remanescentes, obteve: {concat_msg}"
+        );
+
+        let scalar_trailing_path =
+            std::env::temp_dir().join(format!("arkhe-flow-trailing-scalar-{pid}-{stamp}.json"));
+        fs::write(&scalar_trailing_path, b"1 2")
+            .expect("gravar JSON com tokens remanescentes após escalar");
+        let scalar_err = read_json::<Value>(&scalar_trailing_path)
+            .expect_err("read_json deve rejeitar tokens remanescentes após escalar");
+        let _ = fs::remove_file(&scalar_trailing_path);
+        let scalar_msg = scalar_err.to_string();
+        assert!(
+            scalar_msg.contains("FAIL_CLOSED") && scalar_msg.contains("tokens remanescentes"),
+            "erro esperado de tokens remanescentes após escalar, obteve: {scalar_msg}"
+        );
+
+        let ws_path =
+            std::env::temp_dir().join(format!("arkhe-flow-trailing-ws-{pid}-{stamp}.json"));
+        fs::write(&ws_path, b"{\"ok\":true}   \r\n\t ")
+            .expect("gravar JSON com espaços em branco finais");
+        let ws_val = read_json::<Value>(&ws_path)
+            .expect("read_json deve aceitar espaços em branco finais válidos");
+        let _ = fs::remove_file(&ws_path);
+        assert_eq!(ws_val["ok"], Value::Bool(true));
     }
 }

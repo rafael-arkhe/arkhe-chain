@@ -16,6 +16,7 @@ from tool_broker import (
     BudgetExceeded,
     ToolBroker,
     natural,
+    parse_strict_json,
     strict_loopback_http_url,
     strict_printable_str,
 )
@@ -53,7 +54,7 @@ def request_json(base, route, payload, timeout):
         raw = response.read(2_000_001)
     if len(raw) > 2_000_000:
         raise ValueError("provider response too large")
-    return json.loads(raw)
+    return parse_strict_json(raw)
 
 
 def pinned_model(tags, config):
@@ -192,7 +193,7 @@ def generate(
         broker.reject_budget("timeout")
     if process.returncode:
         raise RuntimeError("provider request failed; token usage unresolved")
-    envelope = json.loads(process.stdout)
+    envelope = parse_strict_json(process.stdout)
     result = envelope["provider_response"]
     if messages is not None and isinstance(result.get("message"), dict):
         answer_text = result["message"].get("content")
@@ -291,7 +292,7 @@ def main():
         "--device-placement", choices=("provider-default", "cpu"), default="provider-default"
     )
     args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8"))
+    config = parse_strict_json(args.config.read_bytes())
     prompt = args.prompt_file.read_text(encoding="utf-8")
     limits = {
         "max_tokens": args.max_tokens,
@@ -317,7 +318,7 @@ def main():
         },
     }
     (args.output_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
     record = {
         "phase": "adapter_smoke",
@@ -375,7 +376,7 @@ if __name__ == "__main__":
         raw = sys.stdin.buffer.read(131073)
         if len(raw) > 131072:
             raise SystemExit("worker input too large")
-        data = json.loads(raw)
+        data = parse_strict_json(raw)
         print(json.dumps(provider_worker(**data), allow_nan=False))
     else:
         main()

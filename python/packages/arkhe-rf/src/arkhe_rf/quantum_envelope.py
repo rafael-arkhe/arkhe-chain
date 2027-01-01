@@ -124,6 +124,15 @@ def _is_valid_rfc3339(ts: Any) -> bool:
     return isinstance(ts, str) and bool(_RFC3339_RE.fullmatch(ts))
 
 
+def _check_forbidden_historical_patterns(text: str) -> None:
+    """Rejeita fail-closed referências históricas proibidas no conteúdo serializado."""
+    for label, pattern in FORBIDDEN_HISTORICAL_PATTERNS:
+        if pattern.search(text):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: referência proibida ({label}) detectada no envelope histórico."
+            )
+
+
 def _default_utc_timestamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -422,6 +431,7 @@ def validate_quantum_execution_envelope(
                 raise QuantumEnvelopeError(
                     "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
                 )
+            _check_forbidden_historical_patterns(_canonicalize_json_value(envelope))
 
     expected_digest = compute_provenance_payload_sha256(envelope)
     if sig["payload_sha256"] != expected_digest:
@@ -500,11 +510,7 @@ def validate_historical_quantum_envelope(
     else:
         raise QuantumEnvelopeError("FAIL_CLOSED: envelope histórico deve ser str ou bytes JSON.")
 
-    for label, pattern in FORBIDDEN_HISTORICAL_PATTERNS:
-        if pattern.search(raw_text):
-            raise QuantumEnvelopeError(
-                f"FAIL_CLOSED: referência proibida ({label}) detectada no envelope histórico."
-            )
+    _check_forbidden_historical_patterns(raw_text)
 
     envelope = parse_quantum_envelope_json(raw_text, schema_path=schema_path)
     payload = envelope["payload"]
