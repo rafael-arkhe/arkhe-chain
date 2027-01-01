@@ -26,7 +26,8 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 pub use crate::evidential_ipc::{
-    send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_limits_and_shutdown,
+    default_evidential_ipc_server_limits, send_evidential_ipc_command_pinned,
+    serve_evidential_unix_socket_with_limits_and_shutdown,
     serve_evidential_unix_socket_with_shutdown,
 };
 use crate::evidential_persistence::{

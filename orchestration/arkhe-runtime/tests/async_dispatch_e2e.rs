@@ -863,6 +863,27 @@ async fn work_route_propagates_and_verifies_agi_protocol_dispatch_envelope_e2e()
     assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
     assert!(queue.list_jobs().is_empty());
 
+    // 2b. Envelope válido mas com canonical_agent_id != ator autenticado -> 403 UNVERIFIED_IDENTITY_SCOPE.
+    let wrong_actor = build_scoped_dispatch_envelope(
+        "impostor-agent",
+        "auth-dec-rt-wrong-actor",
+        "prod-api",
+        "publish",
+        "tenant-prod",
+        now_ms,
+        1,
+        5,
+    );
+    let (status, resp) = post_work(json!({
+        "intent": protected_intent,
+        "payload": { "amount_cents": 4200 },
+        "agi_protocol_envelope": wrong_actor,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(resp["code"], json!("UNVERIFIED_IDENTITY_SCOPE"));
+    assert!(queue.list_jobs().is_empty());
+
     // 3. Envelope válido (P8 VERIFIED_IN_SCOPE + P7 HLC(now_ms, 2) + P6 generation_epoch=5):
     //    deve passar pela fronteira de verificação AGI em POST /v1/work (sem 403)
     //    e registrar a fronteira causal + geração no verificador com estado.

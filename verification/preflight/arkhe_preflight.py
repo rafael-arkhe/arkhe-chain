@@ -35,7 +35,6 @@ import hashlib
 import importlib.util
 import json
 import math
-import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -188,12 +187,34 @@ CONTENT_FIELDS = {
 }
 KNOWN_SCHEMAS = set(CONTENT_FIELDS.keys())
 
-HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_STRICT_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
 
 
-def _is_hex64(v: object) -> bool:
-    """Valida de forma estrita que `v` é uma string hexadecimal canônica de exatamente 64 caracteres minúsculos (`\\A[0-9a-f]{64}\\Z`)."""
-    return isinstance(v, str) and len(v) == 64 and HEX64_RE.fullmatch(v) is not None
+def _parse_strict_hex_bytes_standalone(value: str, *, expected_bytes: int) -> bytes:
+    """Implementação local idêntica usada apenas quando executado standalone sem `arkhe_runtime`."""
+    if (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes <= 0
+    ):
+        raise ValueError(f"FAIL_CLOSED: expected_bytes inválido: {expected_bytes!r}")
+    expected_len = expected_bytes * 2
+    if (
+        not isinstance(value, str)
+        or len(value) != expected_len
+        or not all(ch in _STRICT_HEX_LOWER_CHARS for ch in value)
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: hexadecimal minúsculo estrito de {expected_len} caracteres esperado"
+        )
+    return bytes.fromhex(value)
+
+
+def parse_strict_hex_bytes(value: str, *, expected_bytes: int) -> bytes:
+    """Valida e decodifica hexadecimal minúsculo estrito via `f01_jcs_core` (ou fallback standalone)."""
+    if _F01_JCS_CORE is not None:
+        return _F01_JCS_CORE.parse_strict_hex_bytes(value, expected_bytes=expected_bytes)
+    return _parse_strict_hex_bytes_standalone(value, expected_bytes=expected_bytes)
 
 
 def _h_ascii(s: str) -> str:
@@ -262,8 +283,11 @@ def canonical_sha256(obj) -> str:
 
 
 def pair_id_canonical(sha_a: str, sha_b: str) -> str:
-    if not _is_hex64(sha_a) or not _is_hex64(sha_b):
-        raise ValueError("sha256_a/b devem ser hex64")
+    try:
+        parse_strict_hex_bytes(sha_a, expected_bytes=32)
+        parse_strict_hex_bytes(sha_b, expected_bytes=32)
+    except ValueError as exc:
+        raise ValueError("sha256_a/b devem ser hex64") from exc
     x, y = (sha_a, sha_b) if sha_a <= sha_b else (sha_b, sha_a)
     return _h_ascii(x + y)
 
@@ -369,8 +393,10 @@ if PYDANTIC_AVAILABLE:
         @field_validator("hash")
         @classmethod
         def hash_hex64(cls, v):
-            if not _is_hex64(v):
-                raise ValueError("peak hash hex64")
+            try:
+                parse_strict_hex_bytes(v, expected_bytes=32)
+            except ValueError as exc:
+                raise ValueError("peak hash hex64") from exc
             return v
 
     class PathStep(BaseModel):
@@ -388,8 +414,10 @@ if PYDANTIC_AVAILABLE:
         @field_validator("sibling_hash")
         @classmethod
         def sibling_hex64(cls, v):
-            if not _is_hex64(v):
-                raise ValueError("sibling_hash hex64")
+            try:
+                parse_strict_hex_bytes(v, expected_bytes=32)
+            except ValueError as exc:
+                raise ValueError("sibling_hash hex64") from exc
             return v
 
     class ValidationItem(BaseModel):
@@ -422,8 +450,10 @@ if PYDANTIC_AVAILABLE:
         @field_validator("pair_id", "sha256_a", "sha256_b")
         @classmethod
         def hex64(cls, v):
-            if not _is_hex64(v):
-                raise ValueError("deve ser 64 hex minúsculas")
+            try:
+                parse_strict_hex_bytes(v, expected_bytes=32)
+            except ValueError as exc:
+                raise ValueError("deve ser 64 hex minúsculas") from exc
             return v
 
     class TargetModel(BaseModel):
@@ -442,8 +472,10 @@ if PYDANTIC_AVAILABLE:
         @field_validator("sha256")
         @classmethod
         def sha_hex64(cls, v):
-            if not _is_hex64(v):
-                raise ValueError("sha256 hex64")
+            try:
+                parse_strict_hex_bytes(v, expected_bytes=32)
+            except ValueError as exc:
+                raise ValueError("sha256 hex64") from exc
             return v
 
     class AnchorModel(BaseModel):
@@ -463,8 +495,10 @@ if PYDANTIC_AVAILABLE:
         @field_validator("mmr_root")
         @classmethod
         def root_hex64(cls, v):
-            if not _is_hex64(v):
-                raise ValueError("mmr_root hex64")
+            try:
+                parse_strict_hex_bytes(v, expected_bytes=32)
+            except ValueError as exc:
+                raise ValueError("mmr_root hex64") from exc
             return v
 
         @field_validator("leaf_count")
@@ -777,7 +811,9 @@ def check_report_hash(result, ledger):
     if not claimed:
         result.add(Check("I2", "content_hash", FAIL, "ausente", "hard"))
         return
-    if not _is_hex64(claimed):
+    try:
+        parse_strict_hex_bytes(claimed, expected_bytes=32)
+    except ValueError:
         result.add(Check("I2", "content_hash formato", FAIL, "não hex64", "hard"))
         return
     try:
@@ -837,15 +873,19 @@ MEMO_PREFIX = "ARKHE:v1:"
 
 def compute_anchor_commitment(content_hash: str, mmr_root: str) -> bytes:
     """Calcula o commitment SHA-256 de ancoragem (`ARKHE:v1`) exigindo `content_hash` e `mmr_root` em hex64 canônico (fail-closed com `ValueError`)."""
-    if not _is_hex64(content_hash):
+    try:
+        content_bytes = parse_strict_hex_bytes(content_hash, expected_bytes=32)
+    except ValueError as exc:
         raise ValueError(
             "FAIL_CLOSED: content_hash deve ser hex64 minúsculo canônico de 64 caracteres"
-        )
-    if not _is_hex64(mmr_root):
-        raise ValueError("FAIL_CLOSED: mmr_root deve ser hex64 minúsculo canônico de 64 caracteres")
-    return hashlib.sha256(
-        COMMITMENT_DOMAIN + bytes.fromhex(content_hash) + bytes.fromhex(mmr_root)
-    ).digest()
+        ) from exc
+    try:
+        mmr_root_bytes = parse_strict_hex_bytes(mmr_root, expected_bytes=32)
+    except ValueError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: mmr_root deve ser hex64 minúsculo canônico de 64 caracteres"
+        ) from exc
+    return hashlib.sha256(COMMITMENT_DOMAIN + content_bytes + mmr_root_bytes).digest()
 
 
 def expected_memo(content_hash, mmr_root):
@@ -1001,7 +1041,9 @@ def check_mmr(result, ledger):
         result.add(Check("I8b", "MMR proof", NOT_CHECKED, "sem anchor", "external"))
         return
     a = ledger.anchor
-    if not _is_hex64(a.mmr_root):
+    try:
+        parse_strict_hex_bytes(a.mmr_root, expected_bytes=32)
+    except ValueError:
         result.add(Check("I8a", "MMR root", FAIL, "não hex64", "hard"))
         return
     result.add(Check("I8a", "MMR root formato", PASS, a.mmr_root[:16] + "…", "hard"))
@@ -1562,7 +1604,11 @@ def check_script_hash(result, ledger):
 
 def check_derived_hashes(result, ledger):
     a = ledger.anchor
-    if not a or not result.content_hash or not _is_hex64(a.mmr_root):
+    if not a or not result.content_hash:
+        return
+    try:
+        parse_strict_hex_bytes(a.mmr_root, expected_bytes=32)
+    except ValueError:
         return
 
     if a.anchor_commitment:

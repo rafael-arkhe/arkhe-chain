@@ -2,32 +2,13 @@ use arkhe_core::Digest32;
 pub use arkhe_mmr::PROFILE_DIGEST_HEX;
 use arkhe_mmr::{InclusionProof, Mmr};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fmt;
+use std::path::Path;
 
 pub const DEFAULT_STREAM_ID: &str = "wormgraph";
-
-/// Código normativo de falha fechada para divergência de recuperação PITR (`DB-T24` / `DB-ASI-I13`).
-pub const ERR_DB_ASI_RECOVERY_DIVERGENCE: &str = "ERR_DB_ASI_RECOVERY_DIVERGENCE";
-
-/// Erro determinístico fail-closed da restauração Point-in-Time Recovery (PITR).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PitrError {
-    pub code: &'static str,
-    pub status: RegenerationStatus,
-    pub detail: String,
-}
-
-impl std::fmt::Display for PitrError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "FAIL_CLOSED: {}: {} ({:?})",
-            self.code, self.detail, self.status
-        )
-    }
-}
-
-impl std::error::Error for PitrError {}
 
 fn akg_mmr_size(leaf_count: u64) -> u64 {
     leaf_count
@@ -79,7 +60,7 @@ pub fn advance_peaks(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointBinding {
     pub tenant_id: String,
     pub stream_id: String,
@@ -91,7 +72,7 @@ pub struct CheckpointBinding {
     pub covered_up_to: Digest32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequencedRecord {
     pub append_sequence: u64,
     pub record_hash: Digest32,
@@ -510,56 +491,320 @@ pub async fn regenerate_anchored<S: OrderedRecordSource + ?Sized>(
     regenerate(source, checkpoint.binding(), limits).await
 }
 
-/// Executa restauração Point-in-Time Recovery (PITR) determinística para `target_checkpoint`,
-/// recortando o prefixo exato `..target_checkpoint.leaf_count` de `backup_records` e
-/// validando integridade criptográfica MMR em modo estritamente fail-closed.
+/// Código canônico de violação fail-closed de divergência na recuperação PITR (`DB-ASI-I13` / `TM-DB-18`).
+pub const ERR_DB_ASI_RECOVERY_DIVERGENCE: &str = "ERR_DB_ASI_RECOVERY_DIVERGENCE";
+
+/// Versão de schema canônica do payload serializado de backup PITR em disco.
+pub const PITR_BACKUP_SCHEMA_VERSION: &str = "arkhe.wormgraph.pitr-backup.v1";
+
+/// Versão de schema canônica do manifesto criptográfico de backup PITR (`SHA-256` + `BLAKE3`).
+pub const PITR_BACKUP_MANIFEST_SCHEMA_VERSION: &str = "arkhe.wormgraph.pitr-backup-manifest.v1";
+
+/// Erros determinísticos fail-closed da restauração Point-in-Time (`DB-T24`) e do envelope
+/// de backup serializado em disco com manifesto `SHA-256`/`BLAKE3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PitrError {
+    /// Alvo `append_sequence` fora dos limites do histórico verificado no backup.
+    TargetSequenceOutOfRange {
+        target_sequence: u64,
+        available_max_sequence: Option<u64>,
+    },
+    /// Divergência de integridade MMR/checkpoint detectada durante verificação ou PITR.
+    RecoveryDivergence(RegenerationStatus),
+    /// Erro de I/O ao gravar ou ler backup/manifesto em disco.
+    Io(String),
+    /// Formato, schema ou metadado inválido no arquivo de backup ou no manifesto.
+    InvalidFormat(String),
+    /// Divergência de digest `SHA-256` ou `BLAKE3` nos bytes serializados do backup em disco.
+    BackupDigestMismatch {
+        algorithm: &'static str,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl fmt::Display for PitrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TargetSequenceOutOfRange {
+                target_sequence,
+                available_max_sequence,
+            } => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_RECOVERY_DIVERGENCE}: sequência alvo PITR {target_sequence} fora da faixa disponível ({available_max_sequence:?})"
+            ),
+            Self::RecoveryDivergence(status) => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_RECOVERY_DIVERGENCE}: divergência de integridade na restauração PITR: {status:?}"
+            ),
+            Self::Io(msg) => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_RECOVERY_DIVERGENCE}: erro de I/O no backup PITR: {msg}"
+            ),
+            Self::InvalidFormat(msg) => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_RECOVERY_DIVERGENCE}: formato inválido no backup/manifesto PITR: {msg}"
+            ),
+            Self::BackupDigestMismatch {
+                algorithm,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_RECOVERY_DIVERGENCE}: digest {algorithm} divergente no backup PITR (esperado={expected}, obtido={actual})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PitrError {}
+
+/// Resultado verificado de uma restauração Point-in-Time (`restore_point_in_time`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrRestoreResult {
+    pub target_sequence: u64,
+    pub restored_records: Vec<SequencedRecord>,
+    pub snapshot: MmrSnapshot,
+    pub covered_up_to: Digest32,
+}
+
+/// Envelope serializado em disco contendo o checkpoint autoritativo e os registros sequenciados
+/// de um snapshot de backup do `WormGraph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedPitrBackup {
+    pub schema_version: String,
+    pub checkpoint: CheckpointBinding,
+    pub records: Vec<SequencedRecord>,
+}
+
+/// Manifesto criptográfico (`SHA-256` e `BLAKE3`) dos bytes exatos serializados em disco
+/// para o arquivo de backup PITR (`TM-DB-18` / `DB-ASI-I13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PitrBackupManifest {
+    pub schema_version: String,
+    pub payload_bytes: u64,
+    pub sha256_hex: String,
+    pub blake3_hex: String,
+    pub checkpoint_root_hex: String,
+    pub leaf_count: u64,
+}
+
+fn compute_backup_digests(raw_bytes: &[u8]) -> (String, String) {
+    let sha256_hex = hex::encode(Sha256::digest(raw_bytes));
+    let blake3_hex = blake3::hash(raw_bytes).to_hex().to_string();
+    (sha256_hex, blake3_hex)
+}
+
+fn write_bytes_fsync(path: &Path, bytes: &[u8]) -> Result<(), PitrError> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| PitrError::Io(format!("falha ao criar '{}': {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| PitrError::Io(format!("falha ao gravar '{}': {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| PitrError::Io(format!("falha ao sincronizar '{}': {e}", path.display())))?;
+    Ok(())
+}
+
+/// Executa restauração Point-in-Time (`DB-T24`) para `target_append_sequence` após verificar
+/// integralmente o backup contra `backup_checkpoint` e, opcionalmente, contra
+/// `expected_target_checkpoint`.
 pub fn restore_point_in_time(
+    backup_checkpoint: &CheckpointBinding,
     backup_records: &[SequencedRecord],
-    target_checkpoint: &CheckpointBinding,
-) -> Result<Vec<SequencedRecord>, PitrError> {
-    if let Err(reason) = target_checkpoint.validate() {
-        return Err(PitrError {
-            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
-            status: RegenerationStatus::Refused(reason),
-            detail: "checkpoint alvo inválido para restauração PITR".into(),
+    target_append_sequence: u64,
+    expected_target_checkpoint: Option<&CheckpointBinding>,
+) -> Result<PitrRestoreResult, PitrError> {
+    let full_report = verify_checkpoint(backup_checkpoint, backup_records);
+    if full_report.status != RegenerationStatus::Verified {
+        return Err(PitrError::RecoveryDivergence(full_report.status));
+    }
+
+    let first_seq = backup_records
+        .first()
+        .expect("backup verificado contém ao menos 1 registro")
+        .append_sequence;
+    let max_seq = backup_records
+        .last()
+        .expect("backup verificado contém ao menos 1 registro")
+        .append_sequence;
+
+    if target_append_sequence == 0
+        || target_append_sequence < first_seq
+        || target_append_sequence > max_seq
+    {
+        return Err(PitrError::TargetSequenceOutOfRange {
+            target_sequence: target_append_sequence,
+            available_max_sequence: Some(max_seq),
         });
     }
 
-    let target_len = usize::try_from(target_checkpoint.leaf_count).map_err(|_| PitrError {
-        code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
-        status: RegenerationStatus::Refused(RefusalReason::LimitExceeded),
-        detail: format!(
-            "leaf_count {} excede limite local para restauração PITR",
-            target_checkpoint.leaf_count
-        ),
+    let restored_records: Vec<SequencedRecord> = backup_records
+        .iter()
+        .copied()
+        .take_while(|record| record.append_sequence <= target_append_sequence)
+        .collect();
+    if restored_records.is_empty() {
+        return Err(PitrError::TargetSequenceOutOfRange {
+            target_sequence: target_append_sequence,
+            available_max_sequence: Some(max_seq),
+        });
+    }
+
+    if let Some(target_cp) = expected_target_checkpoint {
+        let target_report = verify_checkpoint(target_cp, &restored_records);
+        if target_report.status != RegenerationStatus::Verified {
+            return Err(PitrError::RecoveryDivergence(target_report.status));
+        }
+    }
+
+    let record_hashes: Vec<Digest32> = restored_records.iter().map(|r| r.record_hash).collect();
+    let snapshot = rebuild(&record_hashes).map_err(PitrError::RecoveryDivergence)?;
+    let covered_up_to = restored_records
+        .last()
+        .expect("prefixo restaurado não vazio")
+        .record_hash;
+
+    Ok(PitrRestoreResult {
+        target_sequence: target_append_sequence,
+        restored_records,
+        snapshot,
+        covered_up_to,
+    })
+}
+
+/// Serializa o backup verificado em `backup_path` e grava seu manifesto `SHA-256`/`BLAKE3`
+/// em `manifest_path` com `sync_all`.
+pub fn write_pitr_backup_with_manifest(
+    backup_path: &Path,
+    manifest_path: &Path,
+    checkpoint: &CheckpointBinding,
+    records: &[SequencedRecord],
+) -> Result<PitrBackupManifest, PitrError> {
+    let report = verify_checkpoint(checkpoint, records);
+    if report.status != RegenerationStatus::Verified {
+        return Err(PitrError::RecoveryDivergence(report.status));
+    }
+
+    let envelope = SerializedPitrBackup {
+        schema_version: PITR_BACKUP_SCHEMA_VERSION.to_owned(),
+        checkpoint: checkpoint.clone(),
+        records: records.to_vec(),
+    };
+    let payload_bytes = serde_json::to_vec(&envelope)
+        .map_err(|e| PitrError::InvalidFormat(format!("falha ao serializar backup PITR: {e}")))?;
+    let (sha256_hex, blake3_hex) = compute_backup_digests(&payload_bytes);
+
+    let manifest = PitrBackupManifest {
+        schema_version: PITR_BACKUP_MANIFEST_SCHEMA_VERSION.to_owned(),
+        payload_bytes: payload_bytes.len() as u64,
+        sha256_hex,
+        blake3_hex,
+        checkpoint_root_hex: checkpoint.root.to_hex(),
+        leaf_count: checkpoint.leaf_count,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
+        PitrError::InvalidFormat(format!("falha ao serializar manifesto PITR: {e}"))
     })?;
 
-    if backup_records.len() < target_len {
-        return Err(PitrError {
-            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
-            status: RegenerationStatus::Incomplete(IncompleteReason::MissingLeaves {
-                expected: target_checkpoint.leaf_count,
-                actual: backup_records.len() as u64,
-            }),
-            detail: format!(
-                "backup incompleto para PITR: esperado {} registros, recebido {}",
-                target_checkpoint.leaf_count,
-                backup_records.len()
-            ),
-        });
+    write_bytes_fsync(backup_path, &payload_bytes)?;
+    write_bytes_fsync(manifest_path, &manifest_bytes)?;
+    Ok(manifest)
+}
+
+/// Carrega o manifesto e os bytes brutos do backup em disco, validando `SHA-256` e `BLAKE3`
+/// antes da desserialização (`deny_unknown_fields`).
+pub fn load_and_verify_pitr_backup(
+    backup_path: &Path,
+    manifest_path: &Path,
+) -> Result<SerializedPitrBackup, PitrError> {
+    let manifest_bytes = std::fs::read(manifest_path).map_err(|e| {
+        PitrError::Io(format!(
+            "falha ao ler manifesto '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: PitrBackupManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        PitrError::InvalidFormat(format!("manifesto PITR inválido ou malformado: {e}"))
+    })?;
+    if manifest.schema_version != PITR_BACKUP_MANIFEST_SCHEMA_VERSION {
+        return Err(PitrError::InvalidFormat(format!(
+            "schema_version do manifesto PITR divergente: esperado '{}', obtido '{}'",
+            PITR_BACKUP_MANIFEST_SCHEMA_VERSION, manifest.schema_version
+        )));
     }
 
-    let prefix = &backup_records[..target_len];
-    let report = verify_checkpoint(target_checkpoint, prefix);
-    if report.status != RegenerationStatus::Verified {
-        return Err(PitrError {
-            code: ERR_DB_ASI_RECOVERY_DIVERGENCE,
-            status: report.status,
-            detail: "backup adulterado ou divergente do checkpoint alvo no PITR".into(),
+    let raw_backup = std::fs::read(backup_path).map_err(|e| {
+        PitrError::Io(format!(
+            "falha ao ler arquivo de backup '{}': {e}",
+            backup_path.display()
+        ))
+    })?;
+    let (actual_sha256, actual_blake3) = compute_backup_digests(&raw_backup);
+    if actual_sha256 != manifest.sha256_hex {
+        return Err(PitrError::BackupDigestMismatch {
+            algorithm: "SHA-256",
+            expected: manifest.sha256_hex,
+            actual: actual_sha256,
         });
     }
+    if actual_blake3 != manifest.blake3_hex {
+        return Err(PitrError::BackupDigestMismatch {
+            algorithm: "BLAKE3",
+            expected: manifest.blake3_hex,
+            actual: actual_blake3,
+        });
+    }
+    if raw_backup.len() as u64 != manifest.payload_bytes {
+        return Err(PitrError::InvalidFormat(format!(
+            "tamanho do backup PITR divergente: esperado {}, obtido {}",
+            manifest.payload_bytes,
+            raw_backup.len()
+        )));
+    }
 
-    Ok(prefix.to_vec())
+    let backup: SerializedPitrBackup = serde_json::from_slice(&raw_backup).map_err(|e| {
+        PitrError::InvalidFormat(format!(
+            "payload de backup PITR inválido ou malformado: {e}"
+        ))
+    })?;
+    if backup.schema_version != PITR_BACKUP_SCHEMA_VERSION {
+        return Err(PitrError::InvalidFormat(format!(
+            "schema_version do backup PITR divergente: esperado '{}', obtido '{}'",
+            PITR_BACKUP_SCHEMA_VERSION, backup.schema_version
+        )));
+    }
+    if backup.checkpoint.root.to_hex() != manifest.checkpoint_root_hex
+        || backup.checkpoint.leaf_count != manifest.leaf_count
+    {
+        return Err(PitrError::InvalidFormat(format!(
+            "metadados do checkpoint no backup (root={}, leaf_count={}) divergem do manifesto (root={}, leaf_count={})",
+            backup.checkpoint.root.to_hex(),
+            backup.checkpoint.leaf_count,
+            manifest.checkpoint_root_hex,
+            manifest.leaf_count
+        )));
+    }
+    Ok(backup)
+}
+
+/// Carrega e valida o backup serializado em disco com manifesto `SHA-256`/`BLAKE3` e executa
+/// a restauração Point-in-Time (`DB-T24`) para `target_append_sequence`.
+pub fn restore_point_in_time_from_backup_file(
+    backup_path: &Path,
+    manifest_path: &Path,
+    target_append_sequence: u64,
+    expected_target_checkpoint: Option<&CheckpointBinding>,
+) -> Result<PitrRestoreResult, PitrError> {
+    let backup = load_and_verify_pitr_backup(backup_path, manifest_path)?;
+    restore_point_in_time(
+        &backup.checkpoint,
+        &backup.records,
+        target_append_sequence,
+        expected_target_checkpoint,
+    )
 }
 
 #[cfg(test)]
@@ -983,81 +1228,155 @@ mod tests {
     }
 
     #[test]
-    fn pitr_restores_exact_target_state_and_rejects_single_byte_tampered_backup() {
-        let full_backup = records();
-        let target_len = 4usize;
-        let target_prefix = &full_backup[..target_len];
-        let target_hashes: Vec<Digest32> = target_prefix.iter().map(|r| r.record_hash).collect();
-        let target_snapshot =
-            rebuild(&target_hashes).expect("rebuild do prefixo alvo deve suceder");
+    fn pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup() {
+        let all_records = records();
+        let full_checkpoint = checkpoint();
+
+        let target_seq = 4u64;
+        let expected_hashes: Vec<Digest32> =
+            all_records[..4].iter().map(|r| r.record_hash).collect();
+        let expected_snapshot =
+            rebuild(&expected_hashes).expect("rebuild do ponto alvo deve suceder");
         let target_checkpoint = CheckpointBinding {
-            tenant_id: "tenant-pitr".into(),
-            stream_id: "stream-pitr".into(),
-            leaf_count: target_snapshot.leaf_count,
-            mmr_size: target_snapshot.mmr_size,
-            root: target_snapshot.root,
-            peaks: target_snapshot.peaks,
-            profile_digest: digest(PROFILE_DIGEST_HEX),
-            covered_up_to: target_prefix.last().unwrap().record_hash,
+            tenant_id: full_checkpoint.tenant_id.clone(),
+            stream_id: full_checkpoint.stream_id.clone(),
+            leaf_count: expected_snapshot.leaf_count,
+            mmr_size: expected_snapshot.mmr_size,
+            root: expected_snapshot.root,
+            peaks: expected_snapshot.peaks.clone(),
+            profile_digest: full_checkpoint.profile_digest,
+            covered_up_to: leaf(4),
         };
 
-        // 1. PITR restaura exatamente o estado do ponto alvo, descartando registros posteriores.
-        let restored = restore_point_in_time(&full_backup, &target_checkpoint)
-            .expect("PITR válido deve restaurar o prefixo exato do checkpoint alvo");
-        assert_eq!(restored, target_prefix);
+        let unique_id = format!(
+            "arkhe-wormgraph-pitr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("relógio do sistema após UNIX_EPOCH")
+                .as_nanos()
+        );
+        let backup_path = std::env::temp_dir().join(format!("{unique_id}.backup.json"));
+        let manifest_path = std::env::temp_dir().join(format!("{unique_id}.manifest.json"));
 
-        let assert_pitr_err = |err: PitrError, case: &str| {
-            assert_eq!(
-                err.code, ERR_DB_ASI_RECOVERY_DIVERGENCE,
-                "caso {case}: código de erro inesperado"
-            );
-            let msg = err.to_string();
-            assert!(
-                msg.contains("FAIL_CLOSED") && msg.contains(ERR_DB_ASI_RECOVERY_DIVERGENCE),
-                "caso {case}: mensagem deve conter FAIL_CLOSED e {ERR_DB_ASI_RECOVERY_DIVERGENCE}, recebido: {msg}"
-            );
-        };
+        // 1. Grava backup serializado em disco com manifesto SHA-256 + BLAKE3.
+        let manifest = write_pitr_backup_with_manifest(
+            &backup_path,
+            &manifest_path,
+            &full_checkpoint,
+            &all_records,
+        )
+        .expect("gravação de backup PITR com manifesto deve suceder");
+        assert_eq!(manifest.schema_version, PITR_BACKUP_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.leaf_count, full_checkpoint.leaf_count);
+        assert_eq!(manifest.checkpoint_root_hex, full_checkpoint.root.to_hex());
+        assert_eq!(manifest.sha256_hex.len(), 64);
+        assert_eq!(manifest.blake3_hex.len(), 64);
 
-        // 2. Adulteração de 1 byte em folha intermediária do prefixo alvo deve falhar fechado.
-        let mut tampered_mid = full_backup.clone();
-        tampered_mid[1].record_hash.0[0] ^= 0x01;
-        let err = restore_point_in_time(&tampered_mid, &target_checkpoint)
-            .expect_err("backup com 1 byte adulterado no meio do prefixo deve falhar fechado");
-        assert!(matches!(err.status, RegenerationStatus::Mismatch(_)));
-        assert_pitr_err(err, "single_byte_tampered_mid_leaf");
+        // 2. Restauração PITR íntegra a partir do arquivo serializado restaura exatamente seq 1..=4.
+        let restored = restore_point_in_time_from_backup_file(
+            &backup_path,
+            &manifest_path,
+            target_seq,
+            Some(&target_checkpoint),
+        )
+        .expect("restauração PITR íntegra deve suceder");
+        assert_eq!(restored.target_sequence, target_seq);
+        assert_eq!(restored.restored_records, all_records[..4]);
+        assert_eq!(restored.snapshot, expected_snapshot);
+        assert_eq!(restored.covered_up_to, leaf(4));
 
-        // 3. Adulteração de 1 byte na última folha do prefixo (covered_up_to) deve falhar fechado.
-        let mut tampered_last = full_backup.clone();
-        tampered_last[target_len - 1].record_hash.0[31] ^= 0x01;
-        let err = restore_point_in_time(&tampered_last, &target_checkpoint)
-            .expect_err("backup com 1 byte adulterado na folha covered_up_to deve falhar fechado");
+        // 3. Sequência alvo fora da faixa disponível deve ser rejeitada fail-closed.
         assert!(matches!(
-            err.status,
-            RegenerationStatus::Mismatch(Divergence::CoveredUpTo { .. })
-        ));
-        assert_pitr_err(err, "single_byte_tampered_covered_up_to");
-
-        // 4. Backup truncado (menos folhas que target_checkpoint.leaf_count) deve falhar fechado.
-        let err = restore_point_in_time(&full_backup[..target_len - 1], &target_checkpoint)
-            .expect_err("backup truncado abaixo de leaf_count deve falhar fechado");
-        assert!(matches!(
-            err.status,
-            RegenerationStatus::Incomplete(IncompleteReason::MissingLeaves {
-                expected: 4,
-                actual: 3,
+            restore_point_in_time(&full_checkpoint, &all_records, 0, None),
+            Err(PitrError::TargetSequenceOutOfRange {
+                target_sequence: 0,
+                available_max_sequence: Some(7),
             })
         ));
-        assert_pitr_err(err, "truncated_backup");
+        assert!(matches!(
+            restore_point_in_time(&full_checkpoint, &all_records, 99, None),
+            Err(PitrError::TargetSequenceOutOfRange {
+                target_sequence: 99,
+                available_max_sequence: Some(7),
+            })
+        ));
 
-        // 5. Checkpoint alvo inválido (leaf_count == 0) deve falhar fechado.
-        let mut invalid_checkpoint = target_checkpoint.clone();
-        invalid_checkpoint.leaf_count = 0;
-        let err = restore_point_in_time(&full_backup, &invalid_checkpoint)
-            .expect_err("checkpoint alvo inválido deve falhar fechado");
-        assert_eq!(
-            err.status,
-            RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint)
+        // 4. Adulteração de folha MMR em memória (mesmo após o ponto alvo) deve ser rejeitada fail-closed.
+        let mut tampered_records = all_records.clone();
+        tampered_records[5].record_hash.0[0] ^= 0x01;
+        let mem_err = restore_point_in_time(&full_checkpoint, &tampered_records, target_seq, None)
+            .expect_err("folha MMR adulterada em memória deve falhar fechado na restauração PITR");
+        assert!(
+            matches!(
+                mem_err,
+                PitrError::RecoveryDivergence(RegenerationStatus::Mismatch(
+                    Divergence::Root { .. }
+                ))
+            ),
+            "esperado RecoveryDivergence(Mismatch(Root)), obtido: {mem_err:?}"
         );
-        assert_pitr_err(err, "invalid_target_checkpoint");
+        assert!(mem_err.to_string().contains(ERR_DB_ASI_RECOVERY_DIVERGENCE));
+
+        // 5. Corrupção de exatamente 1 byte sobre os bytes serializados do arquivo de backup em disco.
+        let original_bytes = std::fs::read(&backup_path).expect("leitura do backup serializado");
+        let mut corrupted_bytes = original_bytes.clone();
+        let flip_idx = corrupted_bytes.len() / 2;
+        corrupted_bytes[flip_idx] ^= 0x01;
+        std::fs::write(&backup_path, &corrupted_bytes)
+            .expect("gravação do backup com 1 byte corrompido");
+
+        let disk_err = restore_point_in_time_from_backup_file(
+            &backup_path,
+            &manifest_path,
+            target_seq,
+            Some(&target_checkpoint),
+        )
+        .expect_err("corrupção de 1 byte no backup serializado em disco deve falhar fechado");
+        assert!(
+            matches!(
+                disk_err,
+                PitrError::BackupDigestMismatch {
+                    algorithm: "SHA-256",
+                    ..
+                }
+            ),
+            "esperado BackupDigestMismatch(SHA-256), obtido: {disk_err:?}"
+        );
+        assert!(disk_err
+            .to_string()
+            .contains(ERR_DB_ASI_RECOVERY_DIVERGENCE));
+
+        // 6. Mesmo atualizando apenas SHA-256 no manifesto sem atualizar BLAKE3, deve falhar fechado em BLAKE3.
+        let mut partial_manifest = manifest.clone();
+        partial_manifest.sha256_hex = hex::encode(Sha256::digest(&corrupted_bytes));
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&partial_manifest).expect("serialização do manifesto parcial"),
+        )
+        .expect("gravação do manifesto parcial");
+        let blake3_err = restore_point_in_time_from_backup_file(
+            &backup_path,
+            &manifest_path,
+            target_seq,
+            Some(&target_checkpoint),
+        )
+        .expect_err("divergência isolada de BLAKE3 no manifesto deve falhar fechado");
+        assert!(
+            matches!(
+                blake3_err,
+                PitrError::BackupDigestMismatch {
+                    algorithm: "BLAKE3",
+                    ..
+                }
+            ),
+            "esperado BackupDigestMismatch(BLAKE3), obtido: {blake3_err:?}"
+        );
+        assert!(blake3_err
+            .to_string()
+            .contains(ERR_DB_ASI_RECOVERY_DIVERGENCE));
+
+        let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::remove_file(&manifest_path);
     }
 }

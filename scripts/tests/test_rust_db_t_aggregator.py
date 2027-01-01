@@ -211,7 +211,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         ]
         self.assertEqual(mapped_ids, EXPECTED_MAPPED_PROTOCOLS)
         self.assertEqual(len(not_run_ids), 7)
-        for unmapped_id in ("DB-T08", "DB-T16"):
+        for unmapped_id in ("DB-T08", "DB-T25"):
             self.assertIn(unmapped_id, not_run_ids)
 
         stdout = io.StringIO()
@@ -349,6 +349,30 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "arkhe-runtime",
                 "--lib",
                 "federation_wal::tests::wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(by_id["DB-T24"]["test_kind"], "lib")
+        self.assertEqual(by_id["DB-T24"]["invariant_ids"], ["DB-ASI-I13"])
+        self.assertEqual(by_id["DB-T24"]["threat_id"], "TM-DB-18")
+        self.assertEqual(by_id["DB-T24"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T24"]["tests"]],
+            [
+                "regenerate::tests::pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup"
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T24"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-wormgraph",
+                "--lib",
+                "regenerate::tests::pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup",
                 "--",
                 "--exact",
             ],
@@ -547,30 +571,6 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "arkhe-wormgraph",
                 "--lib",
                 "anchor::tests::signed_checkpoint_accepts_exact_binding",
-                "--",
-                "--exact",
-            ],
-        )
-        self.assertEqual(by_id["DB-T24"]["test_kind"], "lib")
-        self.assertEqual(by_id["DB-T24"]["invariant_ids"], ["DB-ASI-I13"])
-        self.assertEqual(by_id["DB-T24"]["threat_id"], "TM-DB-18")
-        self.assertEqual(by_id["DB-T24"]["external_dependencies"], [])
-        self.assertEqual(
-            [t["name"] for t in by_id["DB-T24"]["tests"]],
-            [
-                "regenerate::tests::pitr_restores_exact_target_state_and_rejects_single_byte_tampered_backup"
-            ],
-        )
-        self.assertEqual(
-            by_id["DB-T24"]["tests"][0]["command"],
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "-p",
-                "arkhe-wormgraph",
-                "--lib",
-                "regenerate::tests::pitr_restores_exact_target_state_and_rejects_single_byte_tampered_backup",
                 "--",
                 "--exact",
             ],
@@ -819,6 +819,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T12",),
             ),
             (
+                "orchestration/arkhe-runtime/src/federation_wal.rs",
+                "wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift",
+                ("DB-T13",),
+            ),
+            (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
                 ("DB-T14",),
@@ -882,6 +887,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "evidence/arkhe-wormgraph/src/anchor.rs",
                 "signed_checkpoint_rejects_tampered_root",
                 ("DB-T23",),
+            ),
+            (
+                "evidence/arkhe-wormgraph/src/regenerate.rs",
+                "pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup",
+                ("DB-T24",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -1324,10 +1334,6 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (frozenset({"DB-ASI-I06", "DB-ASI-I07"}), "TM-DB-06"),
         )
         self.assertEqual(
-            expectations["DB-T13"],
-            (frozenset({"DB-ASI-I05", "DB-ASI-I10"}), "TM-DB-10"),
-        )
-        self.assertEqual(
             expectations["DB-T14"],
             (frozenset({"DB-ASI-I14", "DB-ASI-I10"}), "TM-DB-10"),
         )
@@ -1354,10 +1360,6 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             expectations["DB-T23"],
             (frozenset({"DB-ASI-I13", "DB-ASI-I15"}), "TM-DB-18"),
-        )
-        self.assertEqual(
-            expectations["DB-T24"],
-            (frozenset({"DB-ASI-I13"}), "TM-DB-18"),
         )
         self.assertEqual(
             expectations["DB-T28"],
@@ -1428,8 +1430,6 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T09", "threat_id", "TM-DB-01"),
                 ("DB-T11", "invariant_ids", ["DB-ASI-I06"]),
                 ("DB-T11", "threat_id", "TM-DB-01"),
-                ("DB-T13", "invariant_ids", ["DB-ASI-I05"]),
-                ("DB-T13", "threat_id", "TM-DB-01"),
                 ("DB-T14", "invariant_ids", ["DB-ASI-I14"]),
                 ("DB-T14", "threat_id", "TM-DB-11"),
                 ("DB-T17", "invariant_ids", ["DB-ASI-I01"]),
@@ -1442,8 +1442,6 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T22", "invariant_ids", ["DB-ASI-I03"]),
                 ("DB-T22", "threat_id", "TM-DB-01"),
                 ("DB-T23", "invariant_ids", ["DB-ASI-I13"]),
-                ("DB-T24", "invariant_ids", ["DB-ASI-I15"]),
-                ("DB-T24", "threat_id", "TM-DB-01"),
                 ("DB-T28", "invariant_ids", ["DB-ASI-I11"]),
                 ("DB-T28", "threat_id", "TM-DB-01"),
                 ("DB-T29", "threat_id", "TM-DB-01"),

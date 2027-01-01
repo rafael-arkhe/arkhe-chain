@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_kernel::solana_swap_sqlite::SqliteSolanaSwapStore;
 use arkhe_runtime::canonical_submission::{
-    CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig,
+    CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig, ProtectedActionEnvelopeInputs,
 };
 use arkhe_runtime::solana_swap_gateway::{
     openapi_spec, router, spawn_reconciliation_worker, validate_solana_swap_policy,
@@ -108,6 +108,18 @@ enum Commands {
         /// Identificador do ator solicitante.
         #[arg(long, default_value = "arkhe-solana-swap-gateway")]
         actor: String,
+        /// Rótulo epistêmico `τ` não auto-autorizante (ou ARKHE_TAU_EPISTEMIC_LABEL).
+        #[arg(long)]
+        tau_epistemic_label: Option<String>,
+        /// Identificador lexical P9 do manifesto do adaptador (ou ARKHE_ADAPTER_MANIFEST_ID).
+        #[arg(long)]
+        adapter_manifest_id: Option<String>,
+        /// Caminho para arquivo JSON com `AgiProtocolDispatchEnvelope` (`P9->P8->P7-HLC->P6`) (ou ARKHE_AGI_PROTOCOL_ENVELOPE_PATH).
+        #[arg(long)]
+        agi_protocol_envelope: Option<PathBuf>,
+        /// Caminho opcional para arquivo JSON de `TelemetryInput` (omitido por padrão, sem telemetria sintética).
+        #[arg(long)]
+        telemetry_json: Option<PathBuf>,
     },
     /// Verify an exported SolanaSwapOfflineBundle completely offline against pinned public keys.
     VerifyBundle {
@@ -532,6 +544,7 @@ async fn run_serve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_submit_work(
     runtime_url: Option<String>,
     runtime_token: Option<String>,
@@ -539,13 +552,31 @@ async fn run_submit_work(
     summary: String,
     trust_anchor: Option<String>,
     actor: String,
+    tau_epistemic_label: Option<String>,
+    adapter_manifest_id: Option<String>,
+    agi_protocol_envelope: Option<PathBuf>,
+    telemetry_json: Option<PathBuf>,
 ) -> Result<(), String> {
     let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
         .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let protected_inputs = ProtectedActionEnvelopeInputs::from_cli_or_env(
+        tau_epistemic_label,
+        adapter_manifest_id,
+        agi_protocol_envelope,
+        telemetry_json,
+    )?;
     let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
         .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
     let resp = client
-        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .submit_protected_action(
+            &capability,
+            &summary,
+            trust_anchor.as_deref(),
+            protected_inputs.tau_epistemic_label,
+            &protected_inputs.adapter_manifest_id,
+            protected_inputs.agi_protocol_envelope,
+            protected_inputs.telemetry,
+        )
         .await
         .map_err(|e| format!("falha ao submeter swap ao pipeline canônico: {e}"))?;
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
@@ -593,6 +624,10 @@ async fn main() {
             summary,
             trust_anchor,
             actor,
+            tau_epistemic_label,
+            adapter_manifest_id,
+            agi_protocol_envelope,
+            telemetry_json,
         } => {
             run_submit_work(
                 runtime_url,
@@ -601,6 +636,10 @@ async fn main() {
                 summary,
                 trust_anchor,
                 actor,
+                tau_epistemic_label,
+                adapter_manifest_id,
+                agi_protocol_envelope,
+                telemetry_json,
             )
             .await
         }
