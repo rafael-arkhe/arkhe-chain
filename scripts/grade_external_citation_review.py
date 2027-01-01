@@ -4,8 +4,47 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import unicodedata
 from pathlib import Path
+
+_PLACEHOLDER_EXACT = frozenset(
+    {
+        "todo",
+        "tbd",
+        "tba",
+        "wip",
+        "n/a",
+        "na",
+        "ok",
+        "lgtm",
+        "none",
+        "null",
+        "nil",
+        "unknown",
+        "anonymous",
+        "anon",
+        "redacted",
+        "desconhecido",
+        "desconhecida",
+        "indefinido",
+        "indefinida",
+        "placeholder",
+        "nenhuma",
+        "nenhum",
+        "a definir",
+        "pendente",
+        "pending",
+        "teste",
+        "test",
+        "...",
+        "---",
+    }
+)
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:todo|tbd|tba|placeholder|wip|preencher|a\s+definir)\b",
+    re.IGNORECASE,
+)
 
 
 def sha_file(path):
@@ -133,14 +172,48 @@ def result_rows(path):
     return rows
 
 
+def _is_placeholder_identifier(value):
+    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
+    if not stripped:
+        return True
+    unwrapped = re.sub(r"^[\[\(<]+|[\]\)>]+$", "", stripped).strip()
+    for candidate in (stripped, unwrapped):
+        if not candidate or candidate in _PLACEHOLDER_EXACT:
+            return True
+        if _PLACEHOLDER_PREFIX_RE.search(candidate):
+            return True
+    compact = re.sub(r"\s+", "", stripped)
+    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
+        return True
+    if not any(ch.isalnum() for ch in compact):
+        return True
+    return False
+
+
 def validate_submission_metadata(claimed):
-    if claimed.get("submission_kind") not in ("EXTERNAL_REVIEW", "ORGANIZER_SELF_TEST"):
+    if not isinstance(claimed, dict):
+        raise ValueError("submission metadata must be a JSON object")
+    submission_kind = claimed.get("submission_kind")
+    if type(submission_kind) is not str or submission_kind not in (
+        "EXTERNAL_REVIEW",
+        "ORGANIZER_SELF_TEST",
+    ):
         raise ValueError("submission kind required")
     for key in ("no_prior_implementation_access", "organization_independent_of_original_authors"):
         if type(claimed.get(key)) is not bool:
             raise ValueError("explicit source-access/independence declarations required")
-    if not claimed.get("reviewer_id") or not claimed.get("organization"):
-        raise ValueError("reviewer identity and organization declaration required")
+    if submission_kind == "ORGANIZER_SELF_TEST" and (
+        claimed["no_prior_implementation_access"]
+        or claimed["organization_independent_of_original_authors"]
+    ):
+        raise ValueError(
+            "ORGANIZER_SELF_TEST cannot claim no prior implementation access or "
+            "organizational independence"
+        )
+    for key in ("reviewer_id", "organization"):
+        value = claimed.get(key)
+        if type(value) is not str or not value.strip() or _is_placeholder_identifier(value):
+            raise ValueError("reviewer identity and organization declaration required")
     return claimed
 
 
