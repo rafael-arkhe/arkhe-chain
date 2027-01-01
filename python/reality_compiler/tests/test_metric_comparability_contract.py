@@ -7,12 +7,13 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
+import reality_compiler.metric_comparability_contract as mcc_module
 from reality_compiler.ir_contracts import EpistemicLaunderingError, RealityCompilerError
 from reality_compiler.metric_comparability_contract import (
     AXIS4_CONTROL_COUNT,
-    AXIS_4_REFERENCE,
     CANONICAL_AXIS4_CONTROLS,
-    METRIC_COMPARABILITY_CONTRACT_VERSION,
+    GRANULAR_TO_CANONICAL_CONTROL_MAP,
+    METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
     REASON_C1_FLOPS_ONLY,
     REASON_C1_WALL_CLOCK_REGRESSION,
     REASON_C2_EFFECTIVE_BATCH_MISMATCH,
@@ -39,7 +40,6 @@ from reality_compiler.metric_comparability_contract import (
     AlarmReliabilitySpec,
     BenchmarkComparabilityError,
     BenchmarkRuntimeSpec,
-    ComparabilityAuditReceipt,
     ComparabilityControlId,
     ComparabilityPolicy,
     ComputeReportingMode,
@@ -55,6 +55,7 @@ from reality_compiler.metric_comparability_contract import (
     MetricComparabilityAuditor,
     MetricComparabilityAuditorProtocol,
     MetricComparabilityError,
+    MetricComparabilityReceipt,
     MetricComparabilityReceiptProtocol,
     MetricIncomparabilityOverclaimError,
     MetricInflationError,
@@ -353,7 +354,8 @@ def test_metric_comparability_blocks_all_six_inflation_vectors() -> None:
             )
         )
 
-    # Caminho feliz completo: os 6 controles aprovados com recibos imutáveis
+    # Caminho feliz completo: os 6 adaptadores granulares emitem o recibo SSOT MetricComparabilityReceipt (JCS)
+    assert not hasattr(mcc_module, "ComparabilityAuditReceipt")
     receipts = audit_metric_comparability_suite(
         granularity=_valid_granularity_spec(),
         domain_split=_valid_domain_split_spec(),
@@ -364,17 +366,32 @@ def test_metric_comparability_blocks_all_six_inflation_vectors() -> None:
         auditor=auditor,
     )
     assert len(receipts) == 6
-    assert all(isinstance(r, ComparabilityAuditReceipt) and r.allowed is True for r in receipts)
-    assert [r.control_id for r in receipts] == [
+    expected_control_ids = (
         ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
         ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
         ComparabilityControlId.ALARM_RELIABILITY_7729,
         ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
         ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
         ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
-    ]
-    assert all(r.contract_version == METRIC_COMPARABILITY_CONTRACT_VERSION for r in receipts)
-    assert all(r.reference_standard == AXIS_4_REFERENCE for r in receipts)
+    )
+    for receipt, expected_ctrl in zip(receipts, expected_control_ids, strict=True):
+        assert isinstance(receipt, MetricComparabilityReceipt)
+        assert isinstance(receipt, MetricComparabilityReceiptProtocol)
+        assert receipt.passed is True
+        assert receipt.reasons == ()
+        assert receipt.schema_version == METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+        assert receipt.controls_evaluated == CANONICAL_AXIS4_CONTROLS
+        assert len(receipt.receipt_digest) == 64
+        assert receipt.receipt_digest == receipt.compute_receipt_digest()
+        assert receipt.verify_fail_closed() is receipt
+        mapped_ctrl = GRANULAR_TO_CANONICAL_CONTROL_MAP[expected_ctrl]
+        finding_by_ctrl = {f.control_id: f for f in receipt.findings}
+        assert f"[{expected_ctrl.value}]" in finding_by_ctrl[mapped_ctrl].detail
+
+    # Adulteração de digest em recibo emitido por adaptador granular falha fechado
+    tampered_granular = replace(receipts[0], receipt_digest="0" * 64)
+    with pytest.raises(MetricComparabilityError):
+        tampered_granular.verify_fail_closed()
 
 
 def test_no_production_asserts_in_metric_comparability_contract() -> None:
@@ -394,11 +411,16 @@ def test_sync_ground_truth_distinguishes_shared_map_from_independent_ground_trut
             claims_independent_ground_truth=False,
         )
     )
-    assert shared_receipt.allowed is True
-    assert (
-        shared_receipt.ground_truth_reference_type
-        is GroundTruthReferenceType.SHARED_MAP_ODOMETRY_AGREEMENT
+    assert isinstance(shared_receipt, MetricComparabilityReceipt)
+    assert shared_receipt.passed is True
+    assert shared_receipt.schema_version == METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+    shared_c2 = next(
+        f
+        for f in shared_receipt.findings
+        if f.control_id
+        is GRANULAR_TO_CANONICAL_CONTROL_MAP[ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444]
     )
+    assert GroundTruthReferenceType.SHARED_MAP_ODOMETRY_AGREEMENT.value in shared_c2.detail
 
     independent_receipt = auditor.audit_sync_subset_ground_truth(
         _valid_sync_gt_spec(
@@ -406,11 +428,16 @@ def test_sync_ground_truth_distinguishes_shared_map_from_independent_ground_trut
             claims_independent_ground_truth=True,
         )
     )
-    assert independent_receipt.allowed is True
-    assert (
-        independent_receipt.ground_truth_reference_type
-        is GroundTruthReferenceType.INDEPENDENT_GROUND_TRUTH
+    assert isinstance(independent_receipt, MetricComparabilityReceipt)
+    assert independent_receipt.passed is True
+    independent_c2 = next(
+        f
+        for f in independent_receipt.findings
+        if f.control_id
+        is GRANULAR_TO_CANONICAL_CONTROL_MAP[ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444]
     )
+    assert GroundTruthReferenceType.INDEPENDENT_GROUND_TRUTH.value in independent_c2.detail
+    assert shared_receipt.receipt_digest != independent_receipt.receipt_digest
 
 
 @pytest.mark.parametrize(
@@ -610,6 +637,7 @@ def test_strict_parsers_reject_extra_keys_and_dataclasses_are_frozen() -> None:
 # ---------------------------------------------------------------------------
 # Testes consumidores Run-vs-Run & Recibo SHA-256 JCS (Eixo 4 — C1..C6)
 # ---------------------------------------------------------------------------
+
 
 def _hex64(ch: str) -> str:
     return ch * 64
@@ -928,7 +956,9 @@ def test_c6_blocks_missing_stratification_minority_regression_and_disparity_gap(
     # 2) Estratos divergentes
     assert (
         REASON_C6_UNMATCHED_STRATA
-        in audit_metric_comparability(base, replace(cand, subgroup_strata=cand.subgroup_strata[:2])).reasons
+        in audit_metric_comparability(
+            base, replace(cand, subgroup_strata=cand.subgroup_strata[:2])
+        ).reasons
     )
 
     # 3) Suporte insuficiente em estrato minoritário
@@ -939,7 +969,9 @@ def test_c6_blocks_missing_stratification_minority_regression_and_disparity_gap(
     )
     assert (
         REASON_C6_INSUFFICIENT_SUPPORT
-        in audit_metric_comparability(base, replace(cand, subgroup_strata=low_support_strata)).reasons
+        in audit_metric_comparability(
+            base, replace(cand, subgroup_strata=low_support_strata)
+        ).reasons
     )
 
     # 4) Ganho agregado mascarando regressão em classe minoritária + piso + disparidade

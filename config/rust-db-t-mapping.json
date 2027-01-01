@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 28 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 4 cenários (DB-T06, DB-T08, DB-T16 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 28 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 4 cenários (incluindo DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -105,7 +105,7 @@
         "DB-ASI-I05"
       ],
       "threat_id": "TM-DB-05",
-      "description": "Isolamento MVCC em modo WAL no AttestationLedger bloqueia dirty reads de transação concorrente não confirmada, expondo exclusivamente o último estado confirmado em LP_commit_seq.",
+      "description": "Isolamento MVCC concorrente no AttestationLedger em modo WAL garantindo que leitores em snapshot somente-leitura e no ledger principal observem exclusivamente estado confirmado sem dirty reads de transações em voo ou abortadas (ROLLBACK).",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
         "test_kind": "integration",
@@ -134,7 +134,7 @@
         "DB-ASI-I08"
       ],
       "threat_id": "TM-DB-04",
-      "description": "Snapshot WAL ativo no AttestationLedger bloqueia phantom reads em consultas repetidas de intervalo mesmo sob inserção concorrente confirmada no mesmo intervalo.",
+      "description": "Isolamento de snapshot WAL concorrente no AttestationLedger bloqueando phantom reads em consultas repetidas de intervalo sobre committed_formal_state e replay_journal enquanto thread paralela confirma novas inserções no mesmo intervalo.",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
         "test_kind": "integration",
@@ -186,7 +186,7 @@
         "DB-ASI-I10"
       ],
       "threat_id": "TM-DB-07",
-      "description": "Verificação fail-closed do contrato de schema (PRAGMA table_info) em AttestationLedger::verify_schema_contract rejeita ausência de coluna obrigatória ou tipo incompatível em committed_formal_state e replay_journal com LedgerError::SchemaDriftViolation (ERR_DB_ASI_ACID_VIOLATION).",
+      "description": "Validação fail-closed de contrato de schema via PRAGMA table_info e AttestationLedger::verify_schema_contract (LedgerError::SchemaDriftViolation) em init_connection e open_read_only_snapshot rejeitando tabela ausente, coluna removida, tipo incompatível, relaxamento de NOT NULL, perda de PRIMARY KEY ou coluna inesperada sem mutar bancos corrompidos.",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
         "test_kind": "integration",

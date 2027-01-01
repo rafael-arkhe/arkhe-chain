@@ -11,6 +11,8 @@ use arkhe_pix_bcb_native::x509::{
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
 };
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
+#[cfg(unix)]
+use arkhe_pix_gateway::bind_hardened_unix_listener;
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
     DEFAULT_MAX_SEEN_NONCES, DEFAULT_SERVER_IO_TIMEOUT,
@@ -18,8 +20,6 @@ use arkhe_pix_gateway::{
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::net::{SocketAddr, TcpListener};
-#[cfg(unix)]
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -217,6 +217,11 @@ struct Args {
     #[cfg(unix)]
     #[arg(long)]
     listen_unix: Option<PathBuf>,
+
+    /// UIDs de peers autorizados via SO_PEERCRED para `--listen-unix` (repetível; padrão = UID/GID efetivo).
+    #[cfg(unix)]
+    #[arg(long)]
+    allowed_peer_uid: Vec<u32>,
 
     /// HTTP timeout in seconds for PSP and revocation calls.
     #[arg(long, default_value_t = 10)]
@@ -758,9 +763,8 @@ fn main() -> Result<()> {
 
     #[cfg(unix)]
     if let Some(path) = args.listen_unix {
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path)
-            .with_context(|| format!("bind Unix socket {}", path.display()))?;
+        let listener = bind_hardened_unix_listener(&path)
+            .with_context(|| format!("bind hardened Unix socket {}", path.display()))?;
         eprintln!(
             "arkhe-pix-gateway listening on unix://{} (certpic={}, certpia={})",
             path.display(),
@@ -769,7 +773,9 @@ fn main() -> Result<()> {
                 .map(hex::encode)
                 .unwrap_or_else(|| "disabled".to_owned()),
         );
-        server.serve_unix(listener, None)?;
+        let allowed_peer_uids =
+            (!args.allowed_peer_uid.is_empty()).then_some(args.allowed_peer_uid.as_slice());
+        server.serve_unix(listener, None, allowed_peer_uids)?;
         return Ok(());
     }
 

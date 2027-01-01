@@ -214,7 +214,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         ]
         self.assertEqual(mapped_ids, EXPECTED_MAPPED_PROTOCOLS)
         self.assertEqual(len(not_run_ids), 4)
-        for unmapped_id in ("DB-T06", "DB-T08", "DB-T16", "DB-T25"):
+        for unmapped_id in ("DB-T08", "DB-T25"):
             self.assertIn(unmapped_id, not_run_ids)
 
         stdout = io.StringIO()
@@ -261,26 +261,23 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
             ],
         )
+        self.assertEqual(by_id["DB-T05"]["manifest_status"], "MAPPED")
         self.assertEqual(by_id["DB-T05"]["test_kind"], "integration")
         self.assertEqual(by_id["DB-T05"]["invariant_ids"], ["DB-ASI-I04", "DB-ASI-I05"])
         self.assertEqual(by_id["DB-T05"]["threat_id"], "TM-DB-05")
+        self.assertEqual(by_id["DB-T05"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T05"]["tests"]],
             ["ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads"],
         )
+        self.assertEqual(by_id["DB-T07"]["manifest_status"], "MAPPED")
         self.assertEqual(by_id["DB-T07"]["test_kind"], "integration")
         self.assertEqual(by_id["DB-T07"]["invariant_ids"], ["DB-ASI-I04", "DB-ASI-I08"])
         self.assertEqual(by_id["DB-T07"]["threat_id"], "TM-DB-04")
+        self.assertEqual(by_id["DB-T07"]["external_dependencies"], [])
         self.assertEqual(
             [t["name"] for t in by_id["DB-T07"]["tests"]],
             ["ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries"],
-        )
-        self.assertEqual(by_id["DB-T10"]["test_kind"], "integration")
-        self.assertEqual(by_id["DB-T10"]["invariant_ids"], ["DB-ASI-I07", "DB-ASI-I10"])
-        self.assertEqual(by_id["DB-T10"]["threat_id"], "TM-DB-07")
-        self.assertEqual(
-            [t["name"] for t in by_id["DB-T10"]["tests"]],
-            ["ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed"],
         )
         self.assertEqual(by_id["DB-T09"]["test_kind"], "lib")
         self.assertEqual(by_id["DB-T09"]["invariant_ids"], ["DB-ASI-I06", "DB-ASI-I07"])
@@ -320,6 +317,15 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "--",
                 "--exact",
             ],
+        )
+        self.assertEqual(by_id["DB-T10"]["manifest_status"], "MAPPED")
+        self.assertEqual(by_id["DB-T10"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T10"]["invariant_ids"], ["DB-ASI-I07", "DB-ASI-I10"])
+        self.assertEqual(by_id["DB-T10"]["threat_id"], "TM-DB-07")
+        self.assertEqual(by_id["DB-T10"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T10"]["tests"]],
+            ["ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed"],
         )
         self.assertEqual(by_id["DB-T11"]["manifest_status"], "MAPPED")
         self.assertEqual(by_id["DB-T11"]["test_kind"], "integration")
@@ -822,6 +828,16 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T04",),
             ),
             (
+                "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+                "ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads",
+                ("DB-T05",),
+            ),
+            (
+                "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+                "ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries",
+                ("DB-T07",),
+            ),
+            (
                 "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
                 "jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
                 ("DB-T09",),
@@ -830,6 +846,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
                 "rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions",
                 ("DB-T09",),
+            ),
+            (
+                "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+                "ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed",
+                ("DB-T10",),
             ),
             (
                 "apps/arkhe-custody/tests/postgres_rls_isolation.rs",
@@ -1353,8 +1374,20 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (frozenset({"DB-ASI-I01", "DB-ASI-I03"}), "TM-DB-01"),
         )
         self.assertEqual(
+            expectations["DB-T05"],
+            (frozenset({"DB-ASI-I04", "DB-ASI-I05"}), "TM-DB-05"),
+        )
+        self.assertEqual(
+            expectations["DB-T07"],
+            (frozenset({"DB-ASI-I04", "DB-ASI-I08"}), "TM-DB-04"),
+        )
+        self.assertEqual(
             expectations["DB-T09"],
             (frozenset({"DB-ASI-I06", "DB-ASI-I07"}), "TM-DB-06"),
+        )
+        self.assertEqual(
+            expectations["DB-T10"],
+            (frozenset({"DB-ASI-I07", "DB-ASI-I10"}), "TM-DB-07"),
         )
         self.assertEqual(
             expectations["DB-T14"],
@@ -1449,8 +1482,14 @@ class RustDbTAggregatorTests(unittest.TestCase):
             # Caso 2b: desalinhamento semântico nos protocolos recém-mapeados (DB-T04, DB-T09, DB-T11, DB-T14, DB-T17, DB-T18, DB-T20, DB-T23, DB-T28, DB-T29, DB-T31)
             for proto_id, field, bad_value in (
                 ("DB-T04", "invariant_ids", ["DB-ASI-I01"]),
+                ("DB-T05", "invariant_ids", ["DB-ASI-I04"]),
+                ("DB-T05", "threat_id", "TM-DB-01"),
+                ("DB-T07", "invariant_ids", ["DB-ASI-I04"]),
+                ("DB-T07", "threat_id", "TM-DB-01"),
                 ("DB-T09", "invariant_ids", ["DB-ASI-I06"]),
                 ("DB-T09", "threat_id", "TM-DB-01"),
+                ("DB-T10", "invariant_ids", ["DB-ASI-I07"]),
+                ("DB-T10", "threat_id", "TM-DB-01"),
                 ("DB-T11", "invariant_ids", ["DB-ASI-I06"]),
                 ("DB-T11", "threat_id", "TM-DB-01"),
                 ("DB-T14", "invariant_ids", ["DB-ASI-I14"]),

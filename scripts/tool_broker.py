@@ -64,6 +64,31 @@ def strict_loopback_http_url(value, name="base_url"):
     return url.rstrip("/")
 
 
+def strict_https_or_loopback_url(url, label="url"):
+    cleaned = strict_printable_str(url, label, max_len=2048)
+    if any(c.isspace() for c in cleaned):
+        raise ValueError(f"{label} must use https:// or loopback http://")
+    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(f"{label} has an invalid port") from error
+    hostname = parsed.hostname
+    if (
+        parsed.scheme not in ("https", "http")
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "\\" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or (port is not None and not (1 <= port <= 65535))
+        or (parsed.scheme == "http" and hostname not in ("127.0.0.1", "localhost", "::1"))
+    ):
+        raise ValueError(f"{label} must use https:// or loopback http://")
+    return cleaned
+
+
 def parse_strict_json(raw: str | bytes):
     """Parse JSON under strict AACA/F0.1 discipline (UTF-8, finite, unique NFC keys, no surrogates)."""
     if isinstance(raw, bytes):
