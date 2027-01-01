@@ -1,16 +1,17 @@
 use arkhe_safety_transport::{TransportError, UdsServerLimits, DEFAULT_UDS_WRITE_TIMEOUT};
 use arkhe_warden::{
-    current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
-    write_warden_response_with_timeout, AuthorityRole, CheckGrantRequest,
+    current_effective_uid, decode_warden_line, encode_warden_line, serve_unix_socket,
+    verify_process_isolation, write_warden_response_with_timeout, AuthorityRole, CheckGrantRequest,
     Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
     KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SignedWardenOrder, SqliteWardenStore,
-    UnixSocketWardenClient, WardenClient, WardenCommand, WardenEngine, WardenError,
-    WardenOrderKind, WardenOrderPayload, WardenOrderValidator, WardenPeerCredentials,
-    WardenPeerPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
-    CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_SEEN_ORDER_IDS, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
-    MAX_IN_MEMORY_SEEN_ORDER_IDS, MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
+    TrustedWardenAuthorityKey, UnixSocketWardenClient, WardenClient, WardenCommand, WardenEngine,
+    WardenError, WardenOrderKind, WardenOrderPayload, WardenOrderValidator, WardenPeerCredentials,
+    WardenPeerPolicy, WardenPqcPolicy, WardenResponse, WardenService, ZombieBoundConfig,
+    ZombieBoundMonitor, CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK,
+    CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN,
+    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_SEEN_ORDER_IDS,
+    DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_IN_MEMORY_SEEN_ORDER_IDS, MAX_WARDEN_IPC_LINE_BYTES,
+    WARDEN_GLOBAL_ADDRESS,
 };
 use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
@@ -1368,4 +1369,300 @@ fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap()
             max_entries: 0,
         }
     );
+}
+
+#[tokio::test]
+async fn test_warden_ipc_pqc_strict_hybrid_ml_dsa_65_and_durable_replay_across_restart() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-ipc-pqc-strict.sqlite");
+    let sock_path = dir.path().join("warden-ipc-pqc-strict.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let hybrid_ed_sk = SigningKey::from_bytes(&[0x41u8; 32]);
+    let (hybrid_ml_pk, hybrid_ml_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+    let (pure_ml_pk, pure_ml_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x43u8; 32]);
+
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "safety-officer-hybrid".to_string(),
+        TrustedWardenAuthorityKey::hybrid(
+            hybrid_ed_sk.verifying_key(),
+            hybrid_ml_pk.to_bytes().to_vec(),
+            Some(AuthorityRole::SafetyOfficer),
+        ),
+    );
+    trusted_authorities.insert(
+        "custodian-quorum-pqc".to_string(),
+        TrustedWardenAuthorityKey::ml_dsa_65_only(
+            pure_ml_pk.to_bytes().to_vec(),
+            Some(AuthorityRole::CustodianQuorum),
+        ),
+    );
+
+    // 1. Sobe instância #1 do daemon sobre socket Unix real (HardenedUnixListener) sob PqcStrict.
+    let policy1 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine1 = Arc::new(
+        WardenEngine::open_halted(&db_path, policy1)
+            .unwrap()
+            .with_trusted_hybrid_authorities(
+                trusted_authorities.clone(),
+                WardenPqcPolicy::PqcStrict,
+            ),
+    );
+    let (tx1, rx1) = watch::channel(false);
+    let sock1 = sock_path.clone();
+    let server1 = tokio::spawn(async move { serve_unix_socket(&sock1, engine1, rx1).await });
+    wait_for_socket(&sock_path).await;
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+    assert!(client.status().await.unwrap().halted);
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 2. Downgrade clássico ED25519 sobre socket Unix real DEVE falhar fechado sob PqcStrict.
+    let ed_downgrade_order = ResetLatchOrder {
+        order_id: "ord-ipc-pqc-downgrade-ed25519".into(),
+        issuer: "safety-officer-hybrid".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "tentativa_downgrade_ed25519_ipc".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&hybrid_ed_sk)
+    .unwrap();
+    let downgrade_err = client
+        .reset_with_signed_order(&ed_downgrade_order)
+        .await
+        .expect_err("downgrade ED25519 deve falhar fechado sob PqcStrict");
+    assert!(
+        matches!(downgrade_err, WardenError::InvalidOrderSignature { .. }),
+        "esperado InvalidOrderSignature em downgrade ED25519, obtido: {downgrade_err:?}"
+    );
+    assert!(
+        client.status().await.unwrap().halted,
+        "latch de halt deve permanecer ativo após rejeição de downgrade ED25519"
+    );
+
+    // 3. Ordem híbrida (Ed25519 + ML-DSA-65) cabe em MAX_WARDEN_IPC_LINE_BYTES e limpa o latch via IPC.
+    let hybrid_order = ResetLatchOrder {
+        order_id: "ord-ipc-pqc-hybrid-001".into(),
+        issuer: "safety-officer-hybrid".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset_hibrido_pqc_sobre_socket_unix".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign_hybrid(&hybrid_ed_sk, &hybrid_ml_sk)
+    .unwrap();
+    let hybrid_wire = encode_warden_line(&WardenCommand::Reset {
+        signed_order: hybrid_order.clone(),
+    })
+    .expect("envelope JSON híbrido deve caber em MAX_WARDEN_IPC_LINE_BYTES");
+    assert!(
+        hybrid_wire.len() <= MAX_WARDEN_IPC_LINE_BYTES,
+        "envelope híbrido ({}) excedeu MAX_WARDEN_IPC_LINE_BYTES ({MAX_WARDEN_IPC_LINE_BYTES})",
+        hybrid_wire.len()
+    );
+
+    let state_after_hybrid = client
+        .reset_with_signed_order(&hybrid_order)
+        .await
+        .expect("ordem híbrida válida deve limpar latch via UnixSocketWardenClient");
+    assert!(!state_after_hybrid.halted);
+    assert_eq!(
+        state_after_hybrid.last_reset_authority_role,
+        Some(AuthorityRole::SafetyOfficer)
+    );
+
+    // 4. Reativa halt e valida ordem pura ML-DSA-65 sobre o socket Unix real.
+    assert!(
+        client
+            .engage_halt("rehalt_para_ml_dsa_65")
+            .await
+            .unwrap()
+            .halted
+    );
+
+    let ml_dsa_order = ResetLatchOrder {
+        order_id: "ord-ipc-pqc-mldsa65-002".into(),
+        issuer: "custodian-quorum-pqc".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::CustodianQuorum,
+        reason: "reset_ml_dsa_65_puro_sobre_socket_unix".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign_ml_dsa_65(&pure_ml_sk)
+    .unwrap();
+    let ml_dsa_wire = encode_warden_line(&WardenCommand::Reset {
+        signed_order: ml_dsa_order.clone(),
+    })
+    .expect("envelope JSON ML-DSA-65 deve caber em MAX_WARDEN_IPC_LINE_BYTES");
+    assert!(
+        ml_dsa_wire.len() <= MAX_WARDEN_IPC_LINE_BYTES,
+        "envelope ML-DSA-65 ({}) excedeu MAX_WARDEN_IPC_LINE_BYTES ({MAX_WARDEN_IPC_LINE_BYTES})",
+        ml_dsa_wire.len()
+    );
+
+    let state_after_ml_dsa = client
+        .reset_with_signed_order(&ml_dsa_order)
+        .await
+        .expect("ordem ML-DSA-65 pura válida deve limpar latch via UnixSocketWardenClient");
+    assert!(!state_after_ml_dsa.halted);
+    assert_eq!(
+        state_after_ml_dsa.last_reset_authority_role,
+        Some(AuthorityRole::CustodianQuorum)
+    );
+
+    // 5. Reativa halt, encerra instância #1 e confirma persistência em consumed_warden_orders.
+    assert!(
+        client
+            .engage_halt("rehalt_antes_do_restart_pqc")
+            .await
+            .unwrap()
+            .halted
+    );
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    {
+        let store_check = SqliteWardenStore::open_halted(&db_path).unwrap();
+        assert!(store_check
+            .is_order_consumed("ord-ipc-pqc-hybrid-001")
+            .unwrap());
+        assert!(store_check
+            .is_order_consumed("ord-ipc-pqc-mldsa65-002")
+            .unwrap());
+    }
+
+    // 6. Reinicia instância #2 sobre o mesmo SQLite WAL (cache em RAM zerado) e verifica anti-replay durável.
+    let policy2 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine2 = Arc::new(
+        WardenEngine::open_halted(&db_path, policy2)
+            .unwrap()
+            .with_trusted_hybrid_authorities(trusted_authorities, WardenPqcPolicy::PqcStrict),
+    );
+    let (tx2, rx2) = watch::channel(false);
+    let sock2 = sock_path.clone();
+    let server2 = tokio::spawn(async move { serve_unix_socket(&sock2, engine2, rx2).await });
+    wait_for_socket(&sock_path).await;
+
+    let replay_hybrid_err = client
+        .reset_with_signed_order(&hybrid_order)
+        .await
+        .expect_err("replay de ordem híbrida após reinício deve falhar fechado");
+    assert!(
+        matches!(
+            replay_hybrid_err,
+            WardenError::ReplayedOrder { ref order_id }
+                if order_id.contains("ord-ipc-pqc-hybrid-001")
+        ),
+        "esperado WardenError::ReplayedOrder para ordem híbrida após restart, obtido: {replay_hybrid_err:?}"
+    );
+
+    let replay_ml_err = client
+        .reset_with_signed_order(&ml_dsa_order)
+        .await
+        .expect_err("replay de ordem ML-DSA-65 após reinício deve falhar fechado");
+    assert!(
+        matches!(
+            replay_ml_err,
+            WardenError::ReplayedOrder { ref order_id }
+                if order_id.contains("ord-ipc-pqc-mldsa65-002")
+        ),
+        "esperado WardenError::ReplayedOrder para ordem ML-DSA-65 após restart, obtido: {replay_ml_err:?}"
+    );
+    assert!(
+        client.status().await.unwrap().halted,
+        "latch de halt deve permanecer ativo após rejeição de replays PQC pós-restart"
+    );
+
+    let _ = tx2.send(true);
+    server2.await.unwrap().unwrap();
+}
+
+#[test]
+fn test_warden_startup_rejects_ed25519_only_under_default_pqc_strict_and_invalid_policy() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let uid = current_effective_uid().unwrap();
+    let dir = tempdir().unwrap();
+
+    let legacy_sk = SigningKey::from_bytes(&[0x88u8; 32]);
+    let legacy_hex = hex::encode(legacy_sk.verifying_key().to_bytes());
+    let legacy_spec = format!("legacy-officer:SAFETY_OFFICER:{legacy_hex}");
+
+    // Caso 1: autoridade Ed25519 isolada sem --pqc-policy falha fechado sob padrão pqc_strict.
+    let sock1 = dir.path().join("warden-pqc-strict-fail.sock");
+    let db1 = dir.path().join("warden-pqc-strict-fail.sqlite");
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock1.to_str().unwrap(),
+            "--db-path",
+            db1.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--trusted-authority",
+            &legacy_spec,
+        ])
+        .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES")
+        .output()
+        .expect("executar binário arkhe-warden com Ed25519 isolado sob pqc_strict");
+    assert!(
+        !out1.status.success(),
+        "arkhe-warden deve falhar fechado quando autoridade Ed25519 isolada é passada sob padrão pqc_strict"
+    );
+    let log1 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        log1.contains("pqc_strict"),
+        "erro de startup deve citar pqc_strict: {log1}"
+    );
+    assert!(!sock1.exists());
+
+    // Caso 2: --pqc-policy inválido falha fechado.
+    let sock2 = dir.path().join("warden-pqc-invalid.sock");
+    let db2 = dir.path().join("warden-pqc-invalid.sqlite");
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--db-path",
+            db2.to_str().unwrap(),
+            "--allowed-client-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--pqc-policy",
+            "permissive",
+        ])
+        .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .output()
+        .expect("executar binário arkhe-warden com --pqc-policy inválido");
+    assert!(
+        !out2.status.success(),
+        "arkhe-warden deve falhar fechado com --pqc-policy inválido"
+    );
+    let log2 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        log2.contains("política PQC inválida"),
+        "erro de startup deve citar política PQC inválida: {log2}"
+    );
+    assert!(!sock2.exists());
 }
