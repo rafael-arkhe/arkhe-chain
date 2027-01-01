@@ -406,8 +406,8 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         }
     });
 
-    // 3a. Without --allow-loopback, CLI verify-settlement fails closed under anti-SSRF policy without contacting server.
-    let ssrf_out = Command::new(cli_bin())
+    // 3a. Without --allow-loopback, verify-settlement fails closed against loopback by anti-SSRF policy.
+    let settle_blocked = Command::new(cli_bin())
         .args([
             "verify-settlement",
             "--e2eid",
@@ -436,16 +436,16 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
         .output()
         .unwrap();
     assert!(
-        !ssrf_out.status.success(),
+        !settle_blocked.status.success(),
         "verify-settlement without --allow-loopback must fail closed on localhost"
     );
     assert!(
-        String::from_utf8_lossy(&ssrf_out.stderr).contains("anti-SSRF"),
-        "expected anti-SSRF error, got: {}",
-        String::from_utf8_lossy(&ssrf_out.stderr)
+        String::from_utf8_lossy(&settle_blocked.stderr).contains("anti-SSRF"),
+        "expected anti-SSRF rejection, got: {}",
+        String::from_utf8_lossy(&settle_blocked.stderr)
     );
 
-    // 3b. CLI verify-settlement with OAuth2 + mTLS and explicit --allow-loopback for local test server.
+    // 3b. CLI verify-settlement with OAuth2 + mTLS (explicit --allow-loopback for local test).
     let settle_out = Command::new(cli_bin())
         .args([
             "verify-settlement",

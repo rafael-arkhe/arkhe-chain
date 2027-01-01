@@ -188,11 +188,12 @@ CONTENT_FIELDS = {
 }
 KNOWN_SCHEMAS = set(CONTENT_FIELDS.keys())
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
-def _is_hex64(v):
-    return isinstance(v, str) and HEX64_RE.match(v) is not None
+def _is_hex64(v: object) -> bool:
+    """Valida de forma estrita que `v` é uma string hexadecimal canônica de exatamente 64 caracteres minúsculos (`\\A[0-9a-f]{64}\\Z`)."""
+    return isinstance(v, str) and len(v) == 64 and HEX64_RE.fullmatch(v) is not None
 
 
 def _h_ascii(s: str) -> str:
@@ -834,7 +835,14 @@ MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 MEMO_PREFIX = "ARKHE:v1:"
 
 
-def compute_anchor_commitment(content_hash, mmr_root):
+def compute_anchor_commitment(content_hash: str, mmr_root: str) -> bytes:
+    """Calcula o commitment SHA-256 de ancoragem (`ARKHE:v1`) exigindo `content_hash` e `mmr_root` em hex64 canônico (fail-closed com `ValueError`)."""
+    if not _is_hex64(content_hash):
+        raise ValueError(
+            "FAIL_CLOSED: content_hash deve ser hex64 minúsculo canônico de 64 caracteres"
+        )
+    if not _is_hex64(mmr_root):
+        raise ValueError("FAIL_CLOSED: mmr_root deve ser hex64 minúsculo canônico de 64 caracteres")
     return hashlib.sha256(
         COMMITMENT_DOMAIN + bytes.fromhex(content_hash) + bytes.fromhex(mmr_root)
     ).digest()

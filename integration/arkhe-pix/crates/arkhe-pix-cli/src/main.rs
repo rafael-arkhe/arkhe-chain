@@ -82,7 +82,7 @@ struct PspChannelArgs {
     /// Strict end-to-end HTTP/mTLS timeout in seconds.
     #[arg(long, default_value_t = 15)]
     timeout_secs: u64,
-    /// Permite destinos de loopback (localhost/127.0.0.1/::1) apenas para testes/homologação local (padrão fail-closed: false).
+    /// Permit loopback PSP endpoints (`localhost`, `127.0.0.0/8`, `::1`) for local integration tests (fail-closed default: false).
     #[arg(long, default_value_t = false)]
     allow_loopback: bool,
 }

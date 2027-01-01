@@ -43,6 +43,7 @@ pub const DEFAULT_MIN_GROUP_SUPPORT_BPS: u16 = 5_000;
 
 /// Atestado criptográfico canônico de deliberação plural (`P-04`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluralDeliberationAttestation {
     pub schema_version: String,
     pub proposal_id: [u8; 32],
@@ -83,6 +84,7 @@ impl PluralDeliberationAttestation {
 
 /// Atestado `P-04` envelopado com assinatura Ed25519 verificável contra [`TrustStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedPluralDeliberationAttestation {
     pub attestation: PluralDeliberationAttestation,
     pub key_id: String,
@@ -110,6 +112,7 @@ impl SignedPluralDeliberationAttestation {
 /// Requisitos fail-closed exigidos por um [`crate::PolicyResolver`] para aprovar
 /// contratos de licenciamento de Data Coalitions (`P-06`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluralDeliberationRequirement {
     pub min_bridging_score_bps: u16,
     pub min_group_count: u16,
