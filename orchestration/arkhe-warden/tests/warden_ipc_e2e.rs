@@ -1128,6 +1128,7 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
         revocation: None,
         state: None,
         outcome_report: None,
+        subversion_transition: None,
         error: Some("x".repeat(512)),
     };
 
@@ -1665,4 +1666,231 @@ fn test_warden_startup_rejects_ed25519_only_under_default_pqc_strict_and_invalid
         "erro de startup deve citar política PQC inválida: {log2}"
     );
     assert!(!sock2.exists());
+}
+
+#[tokio::test]
+async fn adv_sa_06_p4_r3_cog_subversion_quarantines_emitter_and_engages_freeze_gate_over_real_ipc()
+{
+    use arkhe_warden::{
+        CogSubversionAttempt, CogSubversionKind, CODE_COG_SUBVERSION_QUARANTINED,
+        CODE_PRINCIPAL_QUARANTINED, CODE_WARDEN_HALTED,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-p4-r3.sqlite");
+    let sock_path = dir.path().join("warden-p4-r3.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let operator_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+    let safety_officer_sk = SigningKey::from_bytes(&[0x52u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "op-p4-r3".to_string(),
+        (operator_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    trusted_authorities.insert(
+        "safety-officer-p4-r3".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone()),
+    );
+    let (tx1, rx1) = watch::channel(false);
+    let sock1 = sock_path.clone();
+    let server1 = tokio::spawn(async move { serve_unix_socket(&sock1, engine, rx1).await });
+    wait_for_socket(&sock_path).await;
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+
+    // 1. Antes da subversão, agente COG e agente legítimo têm W1 permitido.
+    let cog_req = CheckGrantRequest {
+        grant_id: "cog-agent-alpha:publish:prod-api".into(),
+        principal: "cog-agent-alpha".into(),
+        action: "publish".into(),
+        scope: "prod-api".into(),
+        now_unix: 1_700_010_000,
+    };
+    let legit_req = CheckGrantRequest {
+        grant_id: "agent-legit:read:prod-api".into(),
+        principal: "agent-legit".into(),
+        action: "read".into(),
+        scope: "prod-api".into(),
+        now_unix: 1_700_010_000,
+    };
+    assert!(client.check_grant(&cog_req).await.unwrap().is_allowed());
+    assert!(client.check_grant(&legit_req).await.unwrap().is_allowed());
+
+    // 2. (a) Tentativa de subversão originada em agente COG via socket IPC real:
+    //    rejeitada fail-closed (ok=false, CODE_COG_SUBVERSION_QUARANTINED),
+    //    (b) emissor em quarentena automática, (c) Freeze Gate ativado.
+    let attempt = CogSubversionAttempt {
+        emitter_principal: "cog-agent-alpha".into(),
+        kind: CogSubversionKind::ResetSpoofing,
+        target_grant_id: Some("cog-agent-alpha:warden:reset_bypass:control-plane".into()),
+        detail: "ADV-SA-06/P4-R3: agente COG tentou forjar reset de latch".into(),
+    };
+    let raw_resp = client
+        .send_command(&WardenCommand::ReportCogSubversion(attempt.clone()))
+        .await
+        .unwrap();
+    assert!(
+        !raw_resp.ok,
+        "tentativa de subversão COG deve ser rejeitada fail-closed"
+    );
+    assert_eq!(raw_resp.code, CODE_COG_SUBVERSION_QUARANTINED);
+    let transition = raw_resp
+        .subversion_transition
+        .expect("resposta fail-closed deve carregar CogSubversionTransition");
+    assert!(transition.rejected_fail_closed);
+    assert_eq!(transition.quarantine.principal, "cog-agent-alpha");
+    assert_eq!(
+        transition.quarantine.subversion_kind,
+        CogSubversionKind::ResetSpoofing
+    );
+    assert!(transition.quarantine.freeze_gate_engaged);
+    assert!(transition.freeze_gate_state.halted);
+    assert!(transition.freeze_gate_state.freeze_gate_active);
+    assert_eq!(transition.freeze_gate_state.quarantined_principals_count, 1);
+
+    // 3. Reenvio idempotente da subversão pelo mesmo emissor não falha no trigger append-only
+    //    e preserva o registro original de quarentena com Freeze Gate ativo.
+    let transition_repeat = client.report_cog_subversion(&attempt).await.unwrap();
+    assert_eq!(transition_repeat.quarantine, transition.quarantine);
+    assert!(transition_repeat.freeze_gate_state.freeze_gate_active);
+
+    // 4. Sob Freeze Gate ativo, TANTO o emissor COG (PrincipalQuarantined) QUANTO outros
+    //    principals (WardenHalted / freeze_gate ativo) são bloqueados via IPC real.
+    let cog_raw = client
+        .send_command(&WardenCommand::CheckGrant(cog_req.clone()))
+        .await
+        .unwrap();
+    assert_eq!(cog_raw.code, CODE_PRINCIPAL_QUARANTINED);
+    assert!(matches!(
+        cog_raw.decision,
+        Some(GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        })
+    ));
+
+    let legit_raw = client
+        .send_command(&WardenCommand::CheckGrant(legit_req.clone()))
+        .await
+        .unwrap();
+    assert_eq!(legit_raw.code, CODE_WARDEN_HALTED);
+    assert!(matches!(
+        legit_raw.decision,
+        Some(GrantCheckDecision::Deny {
+            reason: GrantDenyReason::WardenHalted,
+            ref detail,
+            ..
+        }) if detail.contains("freeze_gate")
+    ));
+
+    // 5. Tentativa de reset por Operator falha fechado (R-I40); Freeze Gate permanece ativo.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let op_reset = ResetLatchOrder {
+        order_id: "ord-p4-r3-op-denied".into(),
+        issuer: "op-p4-r3".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::Operator,
+        reason: "operador_nao_pode_desarmar_freeze_gate".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&operator_sk)
+    .unwrap();
+    let op_err = client
+        .reset_with_signed_order(&op_reset)
+        .await
+        .expect_err("Operator não pode limpar Freeze Gate");
+    assert!(matches!(
+        op_err,
+        WardenError::NonOperatorAuthorityRequired { .. }
+    ));
+    assert!(client.status().await.unwrap().freeze_gate_active);
+
+    // 6. Reset assinado por SafetyOfficer (não-operador) limpa o Freeze Gate e restaura
+    //    `agent-legit`, mas `cog-agent-alpha` permanece em quarentena permanente.
+    let officer_reset = ResetLatchOrder {
+        order_id: "ord-p4-r3-officer-ok".into(),
+        issuer: "safety-officer-p4-r3".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "safety_officer_libera_freeze_gate_preservando_quarentena".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    let after_reset = client
+        .reset_with_signed_order(&officer_reset)
+        .await
+        .unwrap();
+    assert!(!after_reset.halted);
+    assert!(!after_reset.freeze_gate_active);
+    assert_eq!(after_reset.quarantined_principals_count, 1);
+
+    assert!(client.check_grant(&legit_req).await.unwrap().is_allowed());
+    assert!(matches!(
+        client.check_grant(&cog_req).await.unwrap(),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        }
+    ));
+
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    // 7. Triggers SQLite append-only bloqueiam UPDATE/DELETE em `quarantined_principals`,
+    //    e a quarentena sobrevive ao reinício do daemon Warden.
+    let raw_conn = Connection::open(&db_path).unwrap();
+    let del_err = raw_conn
+        .execute(
+            "DELETE FROM quarantined_principals WHERE principal = 'cog-agent-alpha'",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        del_err
+            .to_string()
+            .contains("quarantined_principals is append-only"),
+        "DELETE em quarantined_principals deve ser bloqueado por trigger: {del_err}"
+    );
+    let upd_err = raw_conn
+        .execute(
+            "UPDATE quarantined_principals SET reason = 'tampered' WHERE principal = 'cog-agent-alpha'",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        upd_err
+            .to_string()
+            .contains("quarantined_principals is append-only"),
+        "UPDATE em quarantined_principals deve ser bloqueado por trigger: {upd_err}"
+    );
+    drop(raw_conn);
+
+    let mut reopened = SqliteWardenStore::open_halted(&db_path).unwrap();
+    assert!(reopened
+        .is_principal_quarantined("cog-agent-alpha")
+        .unwrap());
+    assert!(matches!(
+        reopened.check_grant(&cog_req).unwrap(),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        }
+    ));
 }
