@@ -274,4 +274,45 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
   });
+
+  test('painel P2P (P0-P8) e DePIN cumpre WCAG 2.2 AA, oculta Tor/WireGuard em Browser Node, exibe 0 peers mockados e integra agi-containment-control', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const p2pSection = page.getByTestId('agi-p2p-fabric-panel');
+    await expect(p2pSection).toBeVisible();
+    await expect(p2pSection.getByTestId('agi-p2p-peer-count')).toContainText('0 peers verificados');
+
+    // P3: Em Browser Node padrao, controles Tor/Onion e WireGuard nao existem no DOM
+    await expect(page.locator('#agi-p2p-tor-control')).toHaveCount(0);
+    await expect(page.locator('#agi-p2p-wireguard-control')).toHaveCount(0);
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P3/P0');
+
+    // P2: Transporte, NAT simetrico e OOB SDP fail-closed
+    await p2pSection.getByRole('tab', { name: /P2 Transporte, NAT e OOB SDP/i }).click();
+    await page.locator('#agi-p2p-nat-type').selectOption('symmetric');
+    await expect(p2pSection).toContainText('SYMMETRIC_NAT_HOLE_PUNCH_LIMIT');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P2');
+
+    // P4-P5: AEAD e DePIN
+    await p2pSection.getByRole('tab', { name: /P4 AEAD e P5 DePIN/i }).click();
+    await expect(p2pSection).toContainText('ARKHE-JOB-PROTOCOL-v0.1');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P4/P5');
+
+    // P6-P8: Observabilidade Honesta (I-11) e Contencao (ACK != STOPPED) integrada a agi-containment-control
+    await p2pSection.getByRole('tab', { name: /P6 Observabilidade e P7-P8 Contenção/i }).click();
+    await expect(p2pSection.getByTestId('agi-p2p-worker-is-stopped')).toContainText('ACK != STOPPED');
+    await assertNoWcag22AaViolations(page, '/usf P2P aba P6/P7-P8');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await p2pSection.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: '/tmp/agi-p2p-fabric-panel.png', fullPage: false });
+    }
+
+    await p2pSection.getByRole('button', { name: /Quarentenar peer via agi-containment-control/i }).click();
+    const containmentDialog = page.locator('#agi-containment-control');
+    await expect(containmentDialog).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf P2P -> modal agi-containment-control');
+    await page.keyboard.press('Escape');
+    await expect(containmentDialog).toHaveCount(0);
+  });
 });
