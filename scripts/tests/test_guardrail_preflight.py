@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "scripts"))
@@ -406,6 +408,55 @@ class GuardrailPreflightCiParityTests(unittest.TestCase):
             0,
             msg=f"Configuração válida rejeitada inesperadamente: stdout={ok_out!r} stderr={ok_err!r}",
         )
+
+    def test_cognition_boundaries_step_is_registered_and_fail_closed(self) -> None:
+        steps = dict(gp.PREFLIGHT_STEPS)
+        self.assertIn(
+            "cognition-boundaries",
+            steps,
+            msg=(
+                "guardrail_preflight.PREFLIGHT_STEPS deve registrar o passo "
+                "'cognition-boundaries' (scripts/check_boundaries.py)."
+            ),
+        )
+        self.assertEqual(
+            steps["cognition-boundaries"],
+            [sys.executable, "scripts/check_boundaries.py"],
+            msg="Passo 'cognition-boundaries' deve invocar scripts/check_boundaries.py com sys.executable.",
+        )
+
+        invoked_cmds: list[list[str]] = []
+
+        def _fake_run(
+            cmd: list[str], *, cwd: Path, check: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            invoked_cmds.append(list(cmd))
+            rc = 1 if "scripts/check_boundaries.py" in cmd else 0
+            return subprocess.CompletedProcess(args=cmd, returncode=rc)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(gp, "validate_cargo_tomls", return_value=0),
+            mock.patch.object(gp, "validate_ci_guardrail_parity", return_value=0),
+            mock.patch.object(gp, "validate_harness_manifest", return_value=0),
+            mock.patch.object(gp.subprocess, "run", side_effect=_fake_run),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = gp.main(["--root", str(ROOT)])
+
+        self.assertEqual(
+            rc,
+            1,
+            msg="guardrail_preflight.py deve falhar em modo fail-closed quando cognition-boundaries retornar erro.",
+        )
+        self.assertIn(
+            [sys.executable, "scripts/check_boundaries.py"],
+            invoked_cmds,
+            msg="guardrail_preflight.main deve executar scripts/check_boundaries.py.",
+        )
+        self.assertIn("cognition-boundaries", stderr.getvalue())
 
 
 if __name__ == "__main__":

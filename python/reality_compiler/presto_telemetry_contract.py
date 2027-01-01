@@ -39,7 +39,6 @@ REALITY_COMPILER_INVARIANTS: tuple[str, ...] = ("RC-I01", "RC-I15")
 EXPECTED_SDLC_PHASE_COUNT = 8
 EXPECTED_PRESTO_METRIC_COUNT = 164
 DORA_REPORT_SCHEMA_VERSION = "dora-report.v1"
-PRESTO_MAPPING_SCHEMA_VERSION = "presto-sdlc-mapping.v1"
 
 
 # ---------------------------------------------------------------------------

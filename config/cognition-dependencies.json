@@ -169,6 +169,11 @@
     "source": null,
     "version": "0.1.0"
   },
+  "arkhe-strict-json": {
+    "manifest": "kernel/arkhe-strict-json/Cargo.toml",
+    "source": null,
+    "version": "0.1.0"
+  },
   "arkhe-tee": {
     "manifest": "p2p/crates/common/arkhe-tee/Cargo.toml",
     "source": null,
