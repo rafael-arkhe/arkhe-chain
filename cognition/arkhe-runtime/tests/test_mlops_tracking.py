@@ -4605,7 +4605,9 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert verdict_ok.passed is True
     assert verdict_ok.status is DriftVerdictStatus.PASS
-    assert tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+    assert (
+        tracker.read_records()[0].comparability_audit_receipt_digest == valid_receipt.receipt_digest
+    )
 
     # 2. FLOPs-only (sem wall_clock_seconds) -> bloqueado fail-closed pelo DriftEnvelope
     flops_only_cand = replace(
@@ -4859,3 +4861,134 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
         ]
     )
     assert rc_ok == record_mlops_eval.EXIT_OK
+
+
+def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recibos JCS emitidos pelos adaptadores granulares do Eixo 4 são consumidos diretamente por DriftEnvelope."""
+    python_root = str(REPO_ROOT / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+
+    from arkhe_runtime.mlops_tracking import (
+        MetricComparabilityVerdict,
+        evaluate_drift_envelope,
+    )
+    from reality_compiler.metric_comparability_contract import (
+        METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION,
+        AlarmReliabilitySpec,
+        DomainBarrierSplitSpec,
+        DomainGeneralizationClaim,
+        EvaluationGranularity,
+        GranularityHoldoutSpec,
+        MetricComparabilityReceipt,
+        audit_alarm_reliability,
+        audit_domain_barrier_split,
+        audit_granularity_holdout,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    manifest = _sample_model_manifest()
+
+    granular_receipts = (
+        audit_granularity_holdout(
+            GranularityHoldoutSpec(
+                evaluation_id="drift-gran-7718",
+                baseline_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                candidate_granularity=EvaluationGranularity.WHOLE_FRAMES,
+                spatial_parity_verified=True,
+                same_location_temporal_holdout=True,
+                baseline_score=0.82,
+                candidate_score=0.87,
+            )
+        ),
+        audit_domain_barrier_split(
+            DomainBarrierSplitSpec(
+                evaluation_id="drift-domain-7733",
+                generalization_claim=DomainGeneralizationClaim.COMPOSITE_DOMAIN_TRANSFER,
+                domain_barriers=("sensor_vendor_shift", "weather_shift"),
+                composite_domain_barrier=True,
+                purged_block_split=True,
+                identifier_leakage_checked=True,
+                purge_gap_samples=32,
+            )
+        ),
+        audit_alarm_reliability(
+            AlarmReliabilitySpec(
+                evaluation_id="drift-alarm-7729",
+                f1_score=0.92,
+                false_alarms_per_hour=0.20,
+                gating_enabled=True,
+                baseline_false_alarms_per_hour=0.35,
+                max_false_alarms_per_hour=0.50,
+            )
+        ),
+    )
+
+    for idx, receipt in enumerate(granular_receipts):
+        assert isinstance(receipt, MetricComparabilityReceipt)
+        assert isinstance(receipt, MetricComparabilityVerdict)
+        assert receipt.schema_version == METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+        assert receipt.passed is True
+
+        envelope = DriftEnvelope(
+            max_latency_p99_ms=100.0,
+            max_embedding_drift_psi=0.20,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+        )
+        record = EvalRunRecord.from_model_manifest(
+            run_id=f"eval-granular-adapter-{idx}",
+            experiment_name="axis4-granular-adapters",
+            commit_sha=COMMIT_SHA,
+            manifest=manifest,
+            params={"adapter_index": str(idx)},
+            metrics={
+                "latency_p99_ms": 42.0,
+                "embedding_drift_psi": 0.04,
+                "comparability_audit_passed": 1.0,
+            },
+            recorded_at=RECORDED_AT + idx,
+            comparability_audit_receipt_digest=receipt.receipt_digest,
+            artifact_digests={"comparability_audit_receipt_sha256": receipt.receipt_digest},
+        )
+        verdict = evaluate_drift_envelope(
+            record,
+            envelope,
+            checked_at=RECORDED_AT + 100 + idx,
+            comparability_verdict=receipt,
+        )
+        assert verdict.passed is True
+        assert verdict.status is DriftVerdictStatus.PASS
+
+    # Adulteração de digest no envelope contra recibo granular -> rejeição fail-closed
+    first_receipt = granular_receipts[0]
+    mismatched_envelope = DriftEnvelope(
+        max_latency_p99_ms=100.0,
+        max_embedding_drift_psi=0.20,
+        comparability_audit_receipt_digest=_hex64("d"),
+    )
+    record_ok = EvalRunRecord.from_model_manifest(
+        run_id="eval-granular-adapter-mismatch",
+        experiment_name="axis4-granular-adapters",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"adapter_index": "mismatch"},
+        metrics={
+            "latency_p99_ms": 42.0,
+            "embedding_drift_psi": 0.04,
+            "comparability_audit_passed": 1.0,
+        },
+        recorded_at=RECORDED_AT + 50,
+        comparability_audit_receipt_digest=first_receipt.receipt_digest,
+    )
+    verdict_mismatch = evaluate_drift_envelope(
+        record_ok,
+        mismatched_envelope,
+        checked_at=RECORDED_AT + 150,
+        comparability_verdict=first_receipt,
+    )
+    assert verdict_mismatch.passed is False
+    assert verdict_mismatch.status is DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION
+    assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons

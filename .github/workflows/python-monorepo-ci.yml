@@ -305,20 +305,8 @@ jobs:
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
-      - name: Run Reality Compiler stdlib-only test suite
-        run: PYTHONPATH=python pytest -v python/reality_compiler/tests
-
-      - name: Run PRESTO anti-leakage and circular ablation consumer suite
-        run: PYTHONPATH=python pytest -v python/reality_compiler/tests/test_presto_anti_leakage_consumer.py
-
-      - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
-
-      - name: Run PdM Industry 4.0 epistemic contract consumer suite (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_pdm_epistemic_contract.py
-
-      - name: Run Axis 4 metric comparability contract consumer suite (stdlib-only, -O)
-        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_metric_comparability_contract.py
+      - name: Run Reality Compiler stdlib-only test suite (python -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests
 
       - name: Run EMW Fronts 1-7 fail-closed VVUQ and multiscale auditor suites (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_emw_*.py
