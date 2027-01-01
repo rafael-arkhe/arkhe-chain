@@ -516,4 +516,95 @@ describe('CockpitTabComponent', () => {
     expect(deckBCard.textContent).not.toContain('44.1kHz');
     expect(deckBCard.textContent).not.toContain(scenarios[0].ledger.target_b.artist);
   });
+
+  it('binds read-only arkhe-agi-top-bar and arkhe-agi-evidence-inspector to Angular Signals without exposing mutating AGI modals', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    store.c2paBackendAvailable.set(true);
+
+    const verifiedReport: PreflightVerificationReport = {
+      ...sampleReport,
+      checks: [
+        {
+          id: 'I1',
+          name: 'Integridade SHA-256',
+          result: 'PASS',
+          detail: 'Digest verificado',
+          severity: 'hard',
+        },
+      ],
+    };
+
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', verifiedReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioAComputedSha', 'sha256-target-a');
+    fixture.componentRef.setInput('audioBComputedSha', 'sha256-target-b');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const topBar = el.querySelector('[data-testid="preflight-agi-top-bar"]') as HTMLElement | null;
+    const inspector = el.querySelector(
+      '[data-testid="preflight-agi-evidence-inspector"]',
+    ) as HTMLElement | null;
+
+    expect(topBar).toBeTruthy();
+    expect(inspector).toBeTruthy();
+
+    // Only the 2 read-only Custom Elements are registered/rendered; mutating modals remain React 19 exclusive
+    expect(el.querySelector('arkhe-agi-dispatch-action')).toBeNull();
+    expect(el.querySelector('arkhe-agi-containment-control')).toBeNull();
+    expect(el.querySelector('arkhe-agi-model-promotion')).toBeNull();
+    expect(customElements.get('arkhe-agi-dispatch-action')).toBeUndefined();
+    expect(customElements.get('arkhe-agi-containment-control')).toBeUndefined();
+    expect(customElements.get('arkhe-agi-model-promotion')).toBeUndefined();
+
+    // Verify VERIFIED Signal binding on arkhe-agi-top-bar
+    expect(topBar?.getAttribute('tau')).toBe('VERIFIED');
+    expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
+    expect(topBar?.getAttribute('runtime-status')).toContain('preflight:v23 · release · c2pa:local');
+    expect(topBar?.shadowRoot?.querySelector('section')?.getAttribute('data-mode')).toBe('readonly');
+    expect(topBar?.shadowRoot?.querySelector('section')?.textContent).toContain(
+      'tau: VERIFIED (CONFIRMADO)',
+    );
+
+    // Verify read-only evidence binding on arkhe-agi-evidence-inspector
+    expect(inspector?.getAttribute('tau')).toBe('VERIFIED');
+    expect(inspector?.getAttribute('evidence-id')).toBe(`preflight:${scenarios[0].id}:release`);
+    expect(inspector?.getAttribute('digest')).toBe('sha256-target-a');
+    expect(inspector?.shadowRoot?.querySelector('[data-field="receipt-json"]')?.textContent).toContain(
+      '"overallStatus": "PASS"',
+    );
+
+    // Fail-closed reactive transition via Angular Signals when verification fails
+    fixture.componentRef.setInput('verificationReport', {
+      ...verifiedReport,
+      overallStatus: 'FAIL',
+      isReleaseGrade: false,
+      hardFailures: ['I2'],
+    });
+    fixture.componentRef.setInput('failCount', 1);
+    store.c2paBackendAvailable.set(false);
+    fixture.detectChanges();
+
+    expect(topBar?.getAttribute('tau')).toBe('HOLD');
+    expect(topBar?.getAttribute('runtime-status')).toContain('c2pa:offline');
+    expect(topBar?.shadowRoot?.querySelector('section')?.getAttribute('data-tau-state')).toBe('HOLD');
+    expect(inspector?.getAttribute('tau')).toBe('HOLD');
+    expect(inspector?.shadowRoot?.querySelector('[data-field="receipt-json"]')?.textContent).toContain(
+      '"overallStatus": "FAIL"',
+    );
+
+    // Fail-closed reactive transition when zero checks are present (NAO_DEMONSTRADO -> INVALID)
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.detectChanges();
+    expect(topBar?.getAttribute('tau')).toBe('INVALID');
+    expect(inspector?.getAttribute('tau')).toBe('INVALID');
+  });
 });

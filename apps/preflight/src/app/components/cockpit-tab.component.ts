@@ -1,4 +1,12 @@
-import {ChangeDetectionStrategy, Component, computed, inject, input, output} from '@angular/core';
+import {
+  CUSTOM_ELEMENTS_SCHEMA,
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  inject,
+  input,
+  output,
+} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheFileUploadComponent,
@@ -6,6 +14,7 @@ import {
   ArkheStatusRegionComponent,
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
+import {type ArkheAgiTauState, registerArkheElements} from '@arkhe/ui/elements';
 import {ArkheLedger, EpistemicTauSnapshot, PreflightVerificationReport} from '../models/arkhe.types';
 import {
   AudioDeckView,
@@ -25,6 +34,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
 @Component({
   selector: 'app-cockpit-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  schemas: [CUSTOM_ELEMENTS_SCHEMA],
   imports: [
     MatIconModule,
     ArkheFileUploadComponent,
@@ -201,6 +211,16 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         }
       </arkhe-status-region>
 
+      <!-- Read-Only AGI Epistemic Top Bar (Angular Signals -> Custom Element) -->
+      <arkhe-agi-top-bar
+        data-testid="preflight-agi-top-bar"
+        [attr.tau]="agiTopBarTau()"
+        freeze-gate="NOT_AUTHORIZED"
+        authority-boundary="Sem autoridade de segurança"
+        [attr.runtime-status]="agiRuntimeStatus()"
+        [attr.spec-version]="'Arkhe Preflight v' + appVersion()"
+        label="Barra Epistêmica AGI do Preflight (somente leitura)"></arkhe-agi-top-bar>
+
       <!-- Epistemic Tau Status Region (WCAG 2.2 SC 4.1.3 / 1.4.3 / 1.4.11) -->
       <arkhe-status-region
         data-testid="preflight-epistemic-tau-region"
@@ -243,6 +263,19 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
           </div>
         </section>
       </arkhe-status-region>
+
+      <!-- Read-Only AGI Evidence Inspector (Angular Signals -> Custom Element) -->
+      @let agiEvidence = agiEvidenceSnapshot();
+      <arkhe-agi-evidence-inspector
+        data-testid="preflight-agi-evidence-inspector"
+        [attr.evidence-id]="agiEvidence.evidenceId"
+        [attr.title]="agiEvidence.title"
+        [attr.kind]="agiEvidence.kind"
+        [attr.tau]="agiEvidence.tau"
+        [attr.digest]="agiEvidence.digest"
+        [attr.jcs-sha256]="agiEvidence.jcsSha256"
+        [attr.signature-suite]="agiEvidence.signatureSuite"
+        [attr.receipt-json]="agiEvidence.receiptJson"></arkhe-agi-evidence-inspector>
 
       <!-- Status Banner -->
       <arkhe-status-region
@@ -616,6 +649,10 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
 export class CockpitTabComponent {
   readonly c2paStore = inject(C2paInspectionStore);
 
+  constructor() {
+    registerArkheElements();
+  }
+
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
   readonly epistemicTau = input<EpistemicTauSnapshot | null>(null);
   readonly scenarios = input.required<readonly SampleScenario[]>();
@@ -652,6 +689,52 @@ export class CockpitTabComponent {
     if (provided) return provided;
     const rep = this.verificationReport();
     return rep?.epistemicTau ?? deriveEpistemicTauSnapshot({report: rep});
+  });
+
+  readonly agiTopBarTau = computed<ArkheAgiTauState>(() => {
+    const state = this.resolvedEpistemicTau().state;
+    if (state === 'VERIFICADO') return 'VERIFIED';
+    if (state === 'NAO_DEMONSTRADO') return 'INVALID';
+    return 'HOLD';
+  });
+
+  readonly agiRuntimeStatus = computed<string>(() => {
+    const mode = this.verificationReport()?.mode ?? 'pending';
+    const c2paStatus = this.c2paStore.c2paBackendAvailable() ? 'c2pa:local' : 'c2pa:offline';
+    return `preflight:v${this.appVersion()} · ${mode} · ${c2paStatus}`;
+  });
+
+  readonly agiEvidenceSnapshot = computed(() => {
+    const rep = this.verificationReport();
+    const ledger = this.currentLedger();
+    const tau = this.resolvedEpistemicTau();
+    const agiTau = this.agiTopBarTau();
+    const mode = rep?.mode ?? 'pending';
+    const evidenceId = `preflight:${this.selectedScenarioId()}:${mode}`;
+    const digest = this.audioAComputedSha() || ledger.target_a.sha256;
+    const jcsSha256 = ledger.anchor?.mmr_root || ledger.target_a.sha256;
+    const receiptJson = JSON.stringify({
+      evidenceId,
+      failCount: this.failCount(),
+      mode,
+      overallStatus: rep?.overallStatus ?? 'PENDING',
+      passCount: this.passCount(),
+      scenarioId: this.selectedScenarioId(),
+      sha256A: digest,
+      sha256B: this.audioBComputedSha() || ledger.target_b.sha256,
+      tauState: tau.state,
+      totalChecks: this.totalChecksCount(),
+    });
+    return {
+      evidenceId,
+      title: `Evidência Preflight (${ledger.target_a.title})`,
+      kind: 'preflight.receipt.jcs.v1',
+      tau: agiTau,
+      digest,
+      jcsSha256,
+      signatureSuite: 'Ed25519 + ML-DSA-65 / C2PA',
+      receiptJson,
+    };
   });
 
   readonly trackATitle = computed(() => {
