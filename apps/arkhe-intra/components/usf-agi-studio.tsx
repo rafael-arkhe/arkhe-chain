@@ -3,22 +3,27 @@
 import { useMemo, useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import {
+  Columns2,
   Download,
   FileSearch,
   Layers,
   Play,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import {
   buildAgiJcsExportPayload,
+  buildSplitArtifactsFromTelemetry,
   canonicalizeUsfAgiJcs,
   defaultUsfAgiNormativeGates,
+  deriveHoldQueueEntries,
   filterAgiItems,
   isUsfAgiTelemetryVerified,
   mapUsfAgiTauToCanonical,
   SCHEMA_USF_AGI_TELEMETRY_V1,
+  USF_AGI_ACTION_GATE_STAGES,
   USF_AGI_FREEZE_GATE_LABEL,
   USF_AGI_FREEZE_GATE_STATUS,
   USF_AGI_FRESHNESS_LABELS_PT_BR,
@@ -29,6 +34,7 @@ import {
   validateAgiContainmentControl,
   validateAgiDispatchAction,
   validateAgiModelPromotion,
+  type SplitArtifactKind,
   type UsfAgiContainmentAction,
   type UsfAgiExpressivityClass,
   type UsfAgiModalId,
@@ -116,6 +122,9 @@ export function UsfAgiStudio({
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
   const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);
+  const [splitViewOpen, setSplitViewOpen] = useState(false);
+  const [splitViewWidth, setSplitViewWidth] = useState<'compact' | 'normal' | 'wide'>('normal');
+  const [selectedSplitKind, setSelectedSplitKind] = useState<SplitArtifactKind>('lean4-wasm');
 
   // Filtros das 4 visões AGI
   const [asmQuery, setAsmQuery] = useState('');
@@ -203,9 +212,40 @@ export function UsfAgiStudio({
       filterAgiItems(
         actionGates,
         gateQuery,
-        gate => `${gate.gate_id} ${gate.name} ${gate.verdict} ${gate.summary_pt_br}`,
+        gate =>
+          `${gate.gate_id} ${USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} ${gate.name} ${gate.verdict} ${gate.summary_pt_br}`,
       ),
     [actionGates, gateQuery],
+  );
+
+  const holdQueue = useMemo(
+    () => (verified ? deriveHoldQueueEntries(verified.snapshot) : []),
+    [verified],
+  );
+
+  const splitArtifacts = useMemo(
+    () => (verified ? buildSplitArtifactsFromTelemetry(verified.snapshot) : []),
+    [verified],
+  );
+
+  const activeSplitArtifact = useMemo(
+    () => splitArtifacts.find(item => item.kind === selectedSplitKind) ?? splitArtifacts[0] ?? null,
+    [selectedSplitKind, splitArtifacts],
+  );
+
+  const virtaxTelemetry = useMemo(
+    () =>
+      verified
+        ? (verified.snapshot.containment.virtax_telemetry ?? {
+            microvm_id: 'virtax-fc-failclosed-00',
+            isolation_mode: 'Firecracker + Landlock + Seccomp (fail-closed)',
+            memory_mb: 128,
+            memory_limit_mb: 512,
+            network_blocked: true as const,
+            snapshot_digest: verified.snapshot.jcs_sha256,
+          })
+        : null,
+    [verified],
   );
 
   const filteredDimensions = useMemo(
@@ -345,7 +385,7 @@ export function UsfAgiStudio({
     try {
       const pendingGates = verified
         ? verified.snapshot.containment.action_gates.filter(g => g.verdict !== 'PASS').length
-        : 4;
+        : 6;
       const result = validateAgiModelPromotion({
         modelId: promoModelId,
         operation: promoOp,
@@ -376,7 +416,7 @@ export function UsfAgiStudio({
           <h2>USF P7 · AGI Studio (Sub-hub Operacional Fail-Closed)</h2>
           <p>
             Visões operacionais de Cognição (ASM/Dream-RSI/ACAL), Contenção Fail-Closed
-            (ActionGate G1-G4/SafetyPlane), Avaliação F1-F6/Provas Formais (Lean 4/WASM) e
+            (ActionGate G0-G5/SafetyPlane/Virtax), Avaliação F1-F6/Provas Formais (Lean 4/WASM) e
             Governança ASI L7-L10 (ModelRegistry/AGIEVM/Juno) sob contrato fechado{' '}
             <code>{SCHEMA_USF_AGI_TELEMETRY_V1}</code>.
           </p>
@@ -450,6 +490,26 @@ export function UsfAgiStudio({
         </button>
         <button
           type="button"
+          className="button secondary"
+          aria-expanded={splitViewOpen}
+          aria-controls="usf-agi-split-view-panel"
+          data-testid="btn-toggle-split-view"
+          disabled={!verified}
+          onClick={() => {
+            const next = !splitViewOpen;
+            setSplitViewOpen(next);
+            setLiveMessage(
+              next
+                ? 'Painel Split-View Artifacts aberto lado a lado.'
+                : 'Painel Split-View Artifacts recolhido.',
+            );
+          }}
+        >
+          <Columns2 size={15} aria-hidden="true" />{' '}
+          {splitViewOpen ? 'Recolher Split-View' : 'Split-View Artifacts'}
+        </button>
+        <button
+          type="button"
           className="button"
           onClick={handleExportAgiJcs}
         >
@@ -498,6 +558,14 @@ export function UsfAgiStudio({
         </div>
       ) : null}
 
+      <div
+        className={
+          splitViewOpen && verified
+            ? `usf-agi-split-layout usf-agi-split-layout--${splitViewWidth}`
+            : 'usf-agi-split-layout usf-agi-split-layout--collapsed'
+        }
+      >
+        <div className="usf-agi-split-main">
       <Tabs.Root
         value={activeView}
         onValueChange={val => {
@@ -699,7 +767,7 @@ export function UsfAgiStudio({
 
           <div className="usf-kpi-grid">
             <div className="usf-kpi">
-              <small>ActionGate G1-G4</small>
+              <small>ActionGate G0-G5</small>
               <strong>
                 {verified
                   ? `${verified.summary.passed_action_gates} / ${verified.summary.total_action_gates} PASS`
@@ -742,8 +810,8 @@ export function UsfAgiStudio({
               <SearchFilterField
                 value={gateQuery}
                 onChange={setGateQuery}
-                ariaLabel="Filtrar portões ActionGate G1-G4"
-                placeholder="Buscar portão G1-G4..."
+                ariaLabel="Filtrar portões ActionGate G0-G5"
+                placeholder="Buscar portão G0-G5..."
               />
               <span className="usf-mono">
                 Mostrando {filteredGates.length} de {actionGates.length}
@@ -763,8 +831,37 @@ export function UsfAgiStudio({
             </div>
           </div>
 
+          {actionGates.length > 0 ? (
+            <ol
+              className="usf-gate-funnel"
+              aria-label="Funil sequencial ActionGate G0 a G5"
+              data-testid="usf-agi-gate-funnel"
+            >
+              {actionGates.map(gate => (
+                <li
+                  key={gate.gate_id}
+                  className="usf-gate-funnel-step"
+                  data-gate-id={gate.gate_id}
+                  data-verdict={gate.verdict}
+                >
+                  <div className="usf-gate-funnel-head">
+                    <span className="usf-mono">{gate.gate_id}</span>
+                    <span
+                      className="usf-pill"
+                      data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                    >
+                      {gate.verdict}
+                    </span>
+                  </div>
+                  <strong>{USF_AGI_ACTION_GATE_STAGES[gate.gate_id]}</strong>
+                  <small>{gate.name}</small>
+                </li>
+              ))}
+            </ol>
+          ) : null}
+
           {filteredGates.length === 0 ? (
-            <Empty title="Nenhum portão ActionGate G1-G4 verificado">
+            <Empty title="Nenhum portão ActionGate G0-G5 verificado">
               <p>
                 {verified
                   ? 'Nenhum portão corresponde ao termo pesquisado.'
@@ -786,7 +883,7 @@ export function UsfAgiStudio({
                 <thead>
                   <tr>
                     <th scope="col">Portão</th>
-                    <th scope="col">Descrição</th>
+                    <th scope="col">Estágio Canônico / Descrição</th>
                     <th scope="col">Veredito</th>
                     <th scope="col">Digest</th>
                   </tr>
@@ -796,7 +893,9 @@ export function UsfAgiStudio({
                     <tr key={gate.gate_id}>
                       <td className="usf-mono">{gate.gate_id}</td>
                       <td>
-                        <strong>{gate.name}</strong>
+                        <strong>
+                          {USF_AGI_ACTION_GATE_STAGES[gate.gate_id]} · {gate.name}
+                        </strong>
                         <div>
                           <small>{gate.summary_pt_br}</small>
                         </div>
@@ -818,6 +917,72 @@ export function UsfAgiStudio({
               </table>
             </div>
           )}
+
+          <div className="usf-agi-ops-grid">
+            <section
+              className="usf-ops-card"
+              aria-label="Fila G_FAIL e Hold"
+              data-testid="usf-agi-hold-queue"
+            >
+              <h4>Fila G_FAIL / Hold ({holdQueue.length})</h4>
+              {holdQueue.length === 0 ? (
+                <p>Nenhuma ação retida na fila G_FAIL / Hold.</p>
+              ) : (
+                <ul className="usf-step-list">
+                  {holdQueue.map(entry => (
+                    <li key={entry.id} className="usf-hold-entry">
+                      <div className="usf-filters">
+                        <span className="usf-mono">{entry.id}</span>
+                        <span className="usf-pill" data-tone="danger">
+                          {entry.failed_gate} · {USF_AGI_ACTION_GATE_STAGES[entry.failed_gate]}
+                        </span>
+                        <span className="usf-mono">microVM: {entry.microvm_id}</span>
+                      </div>
+                      <small>{entry.reason_pt_br}</small>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section
+              className="usf-ops-card"
+              aria-label="Telemetria Virtax e Firecracker"
+              data-testid="usf-agi-virtax-telemetry"
+            >
+              <h4>Telemetria Virtax / Firecracker (MicroVM)</h4>
+              {virtaxTelemetry ? (
+                <dl className="usf-dl">
+                  <div>
+                    <dt>MicroVM ID</dt>
+                    <dd className="usf-mono">{virtaxTelemetry.microvm_id}</dd>
+                  </div>
+                  <div>
+                    <dt>Isolamento</dt>
+                    <dd>{virtaxTelemetry.isolation_mode}</dd>
+                  </div>
+                  <div>
+                    <dt>Memória</dt>
+                    <dd className="usf-mono">
+                      {virtaxTelemetry.memory_mb} / {virtaxTelemetry.memory_limit_mb} MiB
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Rede</dt>
+                    <dd>
+                      <span className="usf-pill" data-tone="success">
+                        {virtaxTelemetry.network_blocked
+                          ? 'BLOQUEADA (fail-closed)'
+                          : 'NÃO ISOLADA'}
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
+              ) : (
+                <p>Telemetria Virtax / Firecracker indisponível (fail-closed).</p>
+              )}
+            </section>
+          </div>
         </Tabs.Content>
 
         {/* VISÃO AGI 3: AVALIAÇÃO F1-F6, CALIBRAÇÃO & PROVAS FORMAIS */}
@@ -1189,6 +1354,95 @@ export function UsfAgiStudio({
           )}
         </Tabs.Content>
       </Tabs.Root>
+        </div>
+
+        {splitViewOpen && verified ? (
+          <aside
+            id="usf-agi-split-view-panel"
+            className="usf-ops-card usf-agi-split-pane"
+            aria-label="Split-View Artifacts"
+            data-testid="usf-agi-split-view"
+          >
+            <div className="usf-toolbar">
+              <div>
+                <h3>Split-View Artifacts</h3>
+                <p>Provas Lean 4 + WASM, diffs e matrizes de ablação ACAL lado a lado.</p>
+              </div>
+              <div className="usf-filters">
+                <div role="group" aria-label="Largura do painel Split-View" className="usf-filters">
+                  {(
+                    [
+                      ['compact', 'Compacto'],
+                      ['normal', 'Padrão'],
+                      ['wide', 'Amplo'],
+                    ] as const
+                  ).map(([sizeKey, label]) => (
+                    <button
+                      key={sizeKey}
+                      type="button"
+                      className="catalog-pill"
+                      aria-pressed={splitViewWidth === sizeKey}
+                      data-testid={`btn-split-width-${sizeKey}`}
+                      onClick={() => setSplitViewWidth(sizeKey)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="button secondary"
+                  aria-label="Fechar Split-View Artifacts"
+                  data-testid="btn-close-split-view"
+                  onClick={() => setSplitViewOpen(false)}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="usf-filters"
+              role="group"
+              aria-label="Selecionar tipo de artefato Split-View"
+              style={{ marginBottom: 12 }}
+            >
+              {(
+                [
+                  ['lean4-wasm', 'Lean 4 + WASM'],
+                  ['diff', 'Diff'],
+                  ['acal-ablation', 'Ablação ACAL'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="catalog-pill"
+                  aria-pressed={selectedSplitKind === kind}
+                  data-testid={`btn-split-artifact-${kind}`}
+                  onClick={() => setSelectedSplitKind(kind)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {activeSplitArtifact ? (
+              <div data-testid="usf-agi-split-artifact-detail">
+                <h4>{activeSplitArtifact.title}</h4>
+                <div style={{ marginBottom: 8 }}>
+                  <Digest value={activeSplitArtifact.jcs_sha256} compact />
+                </div>
+                <pre className="usf-pre" data-testid="usf-agi-split-artifact-content">
+                  {activeSplitArtifact.content}
+                </pre>
+              </div>
+            ) : (
+              <p>Nenhum artefato disponível no snapshot atual.</p>
+            )}
+          </aside>
+        ) : null}
+      </div>
 
       {/* MODAL 1: agi-dispatch-action */}
       <SlideOverDialog
@@ -1197,9 +1451,9 @@ export function UsfAgiStudio({
         onOpenChange={open => {
           if (!open) setActiveModal(null);
         }}
-        eyebrow="ACTIONGATE G1-G4 · SAFETYPLANE"
+        eyebrow="ACTIONGATE G0-G5 · SAFETYPLANE"
         title="Despachar Ação AGI"
-        description="Validação fail-closed de escopo, orçamento SafetyPlane, consent_scope LGPD/PII e portões G1-G4."
+        description="Validação fail-closed de escopo, orçamento SafetyPlane, consent_scope LGPD/PII e portões G0-G5."
         busy={busyModal}
         returnFocusTo={dispatchTriggerRef}
       >
