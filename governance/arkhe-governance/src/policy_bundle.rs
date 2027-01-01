@@ -1954,6 +1954,117 @@ mod tests {
         assert_eq!(parsed_store.snapshot_ttl_seconds(), 300);
         assert_eq!(parsed_store.snapshot_fetched_at(), Some(NOW - 20));
     }
+
+    #[test]
+    fn signed_policy_bundle_rejects_unknown_fields() {
+        let valid_bundle = bundle(CURRENT_VERSION);
+        let mut bundle_val = serde_json::to_value(&valid_bundle).unwrap();
+        bundle_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_bundle_field".into(), serde_json::json!(true));
+        let err = serde_json::from_value::<SignedPolicyBundle>(bundle_val)
+            .expect_err("SignedPolicyBundle deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para SignedPolicyBundle: {err}"
+        );
+
+        let mut payload_val = serde_json::to_value(&valid_bundle.payload).unwrap();
+        payload_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_payload_field".into(), serde_json::json!("x"));
+        let err = serde_json::from_value::<PolicyPayload>(payload_val)
+            .expect_err("PolicyPayload deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para PolicyPayload: {err}"
+        );
+
+        let binding = PolicyBinding {
+            policy_id: "p1".into(),
+            version: 1,
+            policy_digest: valid_bundle.payload_digest(),
+        };
+        let mut binding_val = serde_json::to_value(&binding).unwrap();
+        binding_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), serde_json::json!(1));
+        let err = serde_json::from_value::<PolicyBinding>(binding_val)
+            .expect_err("PolicyBinding deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para PolicyBinding: {err}"
+        );
+
+        let req = crate::plural_deliberation::PluralDeliberationRequirement::default();
+        let mut req_val = serde_json::to_value(&req).unwrap();
+        req_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_req".into(), serde_json::json!(true));
+        let err =
+            serde_json::from_value::<crate::plural_deliberation::PluralDeliberationRequirement>(
+                req_val,
+            )
+            .expect_err("PluralDeliberationRequirement deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para PluralDeliberationRequirement: {err}"
+        );
+
+        let mut att = crate::plural_deliberation::PluralDeliberationAttestation {
+            schema_version: crate::plural_deliberation::PLURAL_DELIBERATION_SCHEMA_VERSION.into(),
+            proposal_id: [1u8; 32],
+            policy_digest: [2u8; 32],
+            execution_digest: [3u8; 32],
+            bridging_score_bps: 7_500,
+            group_count: 3,
+            min_group_support_bps: 6_000,
+            participant_count: 42,
+            dissent_count: 5,
+            dissent_log_hash: [4u8; 32],
+            issued_at: 1_000,
+            expires_at: 2_000,
+            attestation_digest: [0u8; 32],
+        };
+        att.attestation_digest = att.compute_digest();
+        let mut att_val = serde_json::to_value(&att).unwrap();
+        att_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_att".into(), serde_json::json!(1));
+        let err =
+            serde_json::from_value::<crate::plural_deliberation::PluralDeliberationAttestation>(
+                att_val,
+            )
+            .expect_err("PluralDeliberationAttestation deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para PluralDeliberationAttestation: {err}"
+        );
+
+        let signed_att = crate::plural_deliberation::SignedPluralDeliberationAttestation::sign(
+            att,
+            "p04-key",
+            &SigningKey::from_bytes(&[9u8; 32]),
+        );
+        let mut signed_att_val = serde_json::to_value(&signed_att).unwrap();
+        signed_att_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_signed_att".into(), serde_json::json!(1));
+        let err = serde_json::from_value::<
+            crate::plural_deliberation::SignedPluralDeliberationAttestation,
+        >(signed_att_val)
+        .expect_err("SignedPluralDeliberationAttestation deve rejeitar campo desconhecido (F0.1)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado para SignedPluralDeliberationAttestation: {err}"
+        );
+    }
 }
 
 #[cfg(kani)]

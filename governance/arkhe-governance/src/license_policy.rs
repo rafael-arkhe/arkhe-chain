@@ -334,4 +334,21 @@ mod tests {
             "erro inesperado: {err}"
         );
     }
+
+    #[test]
+    fn load_trust_store_rejects_duplicate_key_id() {
+        let key_a = SigningKey::from_bytes(&[41u8; 32]);
+        let key_b = SigningKey::from_bytes(&[42u8; 32]);
+        let hex_a = hex::encode(key_a.verifying_key().to_bytes());
+        let hex_b = hex::encode(key_b.verifying_key().to_bytes());
+        let raw = format!(r#"{{"gov-root-v1":"{hex_a}","gov-root-v1":"{hex_b}"}}"#);
+
+        let err = load_trust_store_from_json(&raw)
+            .expect_err("load_trust_store_from_json deve rejeitar key_id duplicado (F0.1)");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("duplicate JSON object key"),
+            "esperava erro de chave JSON duplicada, obtido: {msg}"
+        );
+    }
 }

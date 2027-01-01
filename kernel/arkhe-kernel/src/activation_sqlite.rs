@@ -975,4 +975,97 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_active_bundle_rejects_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-kernel-activation-dup-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("activation.sqlite3");
+        let store = SqliteActivationStore::open(&db_path, 5_000).unwrap();
+        let bundle = SignedPolicyBundle {
+            payload: PolicyPayload {
+                policy_id: "pol-f01".into(),
+                statements: serde_json::json!({"allow": ["DraftDocument"]}),
+            },
+            version: 1,
+            min_version: 1,
+            issuer: "arkhe-governance".into(),
+            key_id: "gov-root-v1".into(),
+            issued_at: 1_000,
+            expires_at: 2_000,
+            signature: Some([0x11u8; 64]),
+        };
+        let canonical_json = serde_json::to_string(&bundle).unwrap();
+        let dup_json = canonical_json.replacen(
+            r#""allow":["DraftDocument"]"#,
+            r#""allow":["Execute"],"allow":["DraftDocument"]"#,
+            1,
+        );
+        assert_ne!(canonical_json, dup_json);
+
+        let proposal_id = "0123456789abcdef0123456789abcdef";
+        let cand_digest = "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ctx_digest = "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bundle_digest = format!("blake3:{}", bundle.digest().to_hex());
+        let event_digest =
+            "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_active
+                    (policy_id, version, candidate_digest, context_digest, proposal_id, activated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params!["pol-f01", 1i64, cand_digest, ctx_digest, proposal_id, 1_500i64],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_outbox
+                    (policy_id, version, proposal_id, previous_candidate_digest,
+                     candidate_digest, context_digest, activated_at, event_digest, projected)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 0)",
+                params![
+                    "pol-f01",
+                    1i64,
+                    proposal_id,
+                    cand_digest,
+                    ctx_digest,
+                    1_500i64,
+                    event_digest
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO activation_bundles
+                    (proposal_id, policy_id, bundle_json, candidate_bytes, bundle_digest, candidate_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    proposal_id,
+                    "pol-f01",
+                    dup_json,
+                    b"{}".as_slice(),
+                    bundle_digest,
+                    cand_digest
+                ],
+            )
+            .unwrap();
+
+        let err = store
+            .load_active_bundle("pol-f01")
+            .expect_err("load_active_bundle deve rejeitar chaves JSON duplicadas (F0.1)");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição por chave JSON duplicada no bundle persistido, obtido: {err}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
