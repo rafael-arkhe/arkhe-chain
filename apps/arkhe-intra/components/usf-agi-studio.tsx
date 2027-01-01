@@ -24,6 +24,8 @@ import {
   canExecuteAgiAuthorityMutation,
   canonicalizeUsfAgiJcs,
   defaultUsfAgiNormativeGates,
+  deriveEvidencePqcHybridStatus,
+  deriveEvidenceProvenanceStatus,
   evaluateAgiAuditSignals,
   evaluateDpgS1Grounding,
   filterAgiItems,
@@ -32,6 +34,7 @@ import {
   mapUsfAgiTauToCanonical,
   SCHEMA_USF_AGI_TELEMETRY_V1,
   USF_AGI_BROWSER_NODE_LABEL,
+  USF_AGI_CHECKLIST_O06_TOTAL_ITEMS,
   USF_AGI_CLAIM_SEPARATION_LABEL,
   USF_AGI_COMPOSER_RUNTIMES,
   USF_AGI_FREEZE_GATE_LABEL,
@@ -46,11 +49,13 @@ import {
   validateAgiContainmentControl,
   validateAgiDispatchAction,
   validateAgiModelPromotion,
+  type EvidenceItem,
   type UsfAgiCitation,
   type UsfAgiCommandItem,
   type UsfAgiComposerMode,
   type UsfAgiComposerRuntimeId,
   type UsfAgiContainmentAction,
+  type UsfAgiCryptoStatus,
   type UsfAgiDpgS1Event,
   type UsfAgiEpistemicTau,
   type UsfAgiExpressivityClass,
@@ -82,6 +87,10 @@ import {
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+import {
+  AgiP2pFabricPanel,
+  type AgiP2pContainmentRequest,
+} from '@/components/agi-p2p-fabric-panel';
 
 export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
@@ -101,13 +110,18 @@ export type CopyFeedbackState = {
   readonly message: string;
 };
 
-type InspectedEvidence = {
-  readonly id: string;
-  readonly kind: string;
-  readonly tau: UsfAgiTauLabel | 'MISSING';
-  readonly digest: string;
-  readonly payloadJson: string;
-};
+function formatCryptoStatusPtBr(status: UsfAgiCryptoStatus): string {
+  if (status === 'VERIFIED') return 'VERIFICADO';
+  if (status === 'MISSING') return 'AUSENTE (FAIL-CLOSED)';
+  if (status === 'REVOKED') return 'REVOGADO';
+  return 'INVÁLIDO';
+}
+
+function getCryptoStatusTone(status: UsfAgiCryptoStatus): 'success' | 'warn' | 'danger' {
+  if (status === 'VERIFIED') return 'success';
+  if (status === 'MISSING') return 'warn';
+  return 'danger';
+}
 
 const DEFAULT_EVIDENCE_COPY_FEEDBACK: CopyFeedbackState = {
   kind: 'idle',
@@ -212,7 +226,7 @@ export function UsfAgiStudio({
   );
 
   // Estado do modal 3: agi-evidence-inspector
-  const [inspectedEvidence, setInspectedEvidence] = useState<InspectedEvidence | null>(null);
+  const [inspectedEvidence, setInspectedEvidence] = useState<EvidenceItem | null>(null);
   const [evidenceCopyFeedback, setEvidenceCopyFeedback] = useState<CopyFeedbackState>(
     DEFAULT_EVIDENCE_COPY_FEEDBACK,
   );
@@ -323,6 +337,7 @@ export function UsfAgiStudio({
   const safetyPlane = verified ? verified.snapshot.containment.safety_plane : null;
   const evalDimensions = verified ? verified.snapshot.evaluation.dimensions : [];
   const formalInvariants = verified ? verified.snapshot.evaluation.formal_invariants : [];
+  const checklistO06 = verified ? (verified.snapshot.evaluation.checklist_o06 ?? null) : null;
   const modelEntries = verified ? verified.snapshot.governance.model_registry : [];
 
   const filteredAsm = useMemo(() => {
@@ -397,7 +412,7 @@ export function UsfAgiStudio({
     [activeView, agiTelemetry, agiConnectivityTau.degradedToHold, agiConnectivityTau.reasonCode],
   );
 
-  const activeEvidenceRecord: InspectedEvidence = useMemo(() => {
+  const activeEvidenceRecord: EvidenceItem = useMemo(() => {
     if (inspectedEvidence) return inspectedEvidence;
     const jcsJson = canonicalizeUsfAgiJcs(activeExportPayload);
     return {
@@ -409,7 +424,7 @@ export function UsfAgiStudio({
     };
   }, [inspectedEvidence, activeExportPayload, effectiveTelemetryStatus]);
 
-  function openEvidenceInspector(target: InspectedEvidence | null) {
+  function openEvidenceInspector(target: EvidenceItem | null) {
     setInspectedEvidence(target);
     setEvidenceCopyFeedback(DEFAULT_EVIDENCE_COPY_FEEDBACK);
     setActiveModal('agi-evidence-inspector');
@@ -557,6 +572,18 @@ export function UsfAgiStudio({
     } finally {
       setBusyModal(false);
     }
+  }
+
+  function handleP2pContainmentRequest(request: AgiP2pContainmentRequest) {
+    setContainmentAction(request.action);
+    setContainmentTarget(request.targetId);
+    setContainmentReason(request.reason);
+    setContainmentConfirm(false);
+    setContainmentResult(null);
+    setActiveModal('agi-containment-control');
+    setLiveMessage(
+      `Controle de contenção agi-containment-control aberto para ${request.targetId}.`,
+    );
   }
 
   function handleSubmitPromotion(event: React.FormEvent<HTMLFormElement>) {
@@ -1176,6 +1203,7 @@ export function UsfAgiStudio({
                               tau: effectiveTau(item.tau),
                               digest: item.evidence_digest,
                               payloadJson: canonicalizeUsfAgiJcs(item),
+                              attestation: item.attestation,
                             })
                           }
                         >
@@ -1472,6 +1500,41 @@ export function UsfAgiStudio({
               </strong>
               <span>Paridade formal Lean 4 e kernel WASM</span>
             </div>
+            <div className="usf-kpi" data-testid="agi-checklist-o06-card">
+              <small>Checklist AGI O-06 (48/48 · agi_checklist_o06.py)</small>
+              <strong data-testid="agi-checklist-o06-score">
+                {checklistO06
+                  ? `${checklistO06.verified_items} / ${checklistO06.total_items}`
+                  : `0 / ${USF_AGI_CHECKLIST_O06_TOTAL_ITEMS} · INDISPONÍVEL`}
+              </strong>
+              <span data-testid="agi-checklist-o06-freeze-gate">
+                {checklistO06
+                  ? `${checklistO06.freeze_gate} · lacunas: ${checklistO06.open_gap_items}`
+                  : 'FREEZE_NOT_AUTHORIZED (fail-closed)'}
+              </span>
+              {checklistO06 ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  data-testid="btn-inspect-evidence-O06-48"
+                  onClick={() =>
+                    openEvidenceInspector({
+                      id: 'O-06-CHECKLIST-48',
+                      kind: 'Checklist AGI O-06 (usf.agi-checklist-48-o06.v1)',
+                      tau:
+                        checklistO06.verified_items === checklistO06.total_items &&
+                        checklistO06.all_domains_present
+                          ? effectiveTau('VERIFIED')
+                          : 'HOLD',
+                      digest: checklistO06.report_jcs_digest,
+                      payloadJson: canonicalizeUsfAgiJcs(checklistO06),
+                    })
+                  }
+                >
+                  Inspecionar O-06
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {/* AUDITORIA O-06 (48/48), 12 SINAIS AGITB, XU-TGR E O-05 */}
@@ -1738,6 +1801,7 @@ export function UsfAgiStudio({
                               tau: effectiveTau(inv.tau),
                               digest: inv.proof_digest,
                               payloadJson: canonicalizeUsfAgiJcs(inv),
+                              attestation: inv.attestation,
                             })
                           }
                         >
@@ -1905,6 +1969,16 @@ export function UsfAgiStudio({
           )}
         </Tabs.Content>
       </Tabs.Root>
+
+      <AgiP2pFabricPanel
+        isOnline={isOnline}
+        freezeGateStatus={repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS}
+        passedActionGates={actionGates
+          .filter(gate => gate.verdict === 'PASS')
+          .map(gate => gate.gate_id)}
+        safetyVetoActive={safetyPlane ? safetyPlane.safety_veto_active : true}
+        onRequestContainment={handleP2pContainmentRequest}
+      />
 
       {/* MODAL 1: agi-dispatch-action */}
       <SlideOverDialog
@@ -2155,12 +2229,61 @@ export function UsfAgiStudio({
               <dt>Digest SHA-256 (JCS)</dt>
               <dd className="usf-mono">{activeEvidenceRecord.digest}</dd>
             </div>
-            <div>
-              <dt>Assinatura & Ancoragem</dt>
-              <dd className="usf-mono">
-                {USF_AGI_SIGNATURE_PROFILE} · C2PA / Rekor (somente leitura)
-              </dd>
-            </div>
+            {(() => {
+              const pqcStatus = deriveEvidencePqcHybridStatus(activeEvidenceRecord.attestation);
+              const pqc = activeEvidenceRecord.attestation?.pqc_hybrid;
+              const provStatus = deriveEvidenceProvenanceStatus(activeEvidenceRecord.attestation);
+              const prov = activeEvidenceRecord.attestation?.provenance;
+              return (
+                <>
+                  <div>
+                    <dt>Assinatura Híbrida PQC (Ed25519 + ML-DSA-65)</dt>
+                    <dd className="usf-mono" data-testid="agi-evidence-pqc-hybrid">
+                      <span
+                        className="usf-pill"
+                        data-tone={getCryptoStatusTone(pqcStatus)}
+                        data-crypto-status={pqcStatus}
+                      >
+                        {formatCryptoStatusPtBr(pqcStatus)}
+                      </span>{' '}
+                      <span>
+                        Ed25519: {formatCryptoStatusPtBr(pqc?.ed25519_status ?? 'MISSING')}
+                        {pqc?.ed25519_key_id ? ` (${pqc.ed25519_key_id})` : ''} · ML-DSA-65:{' '}
+                        {formatCryptoStatusPtBr(pqc?.ml_dsa_65_status ?? 'MISSING')}
+                        {pqc?.ml_dsa_65_key_id ? ` (${pqc.ml_dsa_65_key_id})` : ''}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Proveniência C2PA</dt>
+                    <dd className="usf-mono" data-testid="agi-evidence-c2pa">
+                      <span
+                        className="usf-pill"
+                        data-tone={getCryptoStatusTone(provStatus.c2pa)}
+                        data-crypto-status={provStatus.c2pa}
+                      >
+                        {formatCryptoStatusPtBr(provStatus.c2pa)}
+                      </span>
+                      {prov?.c2pa_manifest_id ? ` · ${prov.c2pa_manifest_id}` : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Âncora Rekor</dt>
+                    <dd className="usf-mono" data-testid="agi-evidence-rekor">
+                      <span
+                        className="usf-pill"
+                        data-tone={getCryptoStatusTone(provStatus.rekor)}
+                        data-crypto-status={provStatus.rekor}
+                      >
+                        {formatCryptoStatusPtBr(provStatus.rekor)}
+                      </span>
+                      {prov?.rekor_log_index !== undefined ? ` · logIndex #${prov.rekor_log_index}` : ''}
+                      {prov?.rekor_log_id ? ` · ${prov.rekor_log_id}` : ''}
+                    </dd>
+                  </div>
+                </>
+              );
+            })()}
           </dl>
           <div className="usf-filters">
             <CopyButton
