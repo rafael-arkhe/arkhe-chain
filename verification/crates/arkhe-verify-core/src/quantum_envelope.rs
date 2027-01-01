@@ -108,6 +108,8 @@ pub enum ProvenanceSignatureAlgorithm {
 pub struct ProvenanceSignature {
     pub algorithm: ProvenanceSignatureAlgorithm,
     pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observational_payload_sha256: Option<String>,
     pub signature_hex: String,
     pub signer_id: String,
     pub signed_at: String,
@@ -303,6 +305,51 @@ pub fn compute_provenance_payload_sha256(envelope: &QuantumExecutionEnvelope) ->
     hex::encode(digest)
 }
 
+fn write_canonical_json_value(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut sorted: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            sorted.sort_by_key(|(a, _)| *a);
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String(k.clone()).to_string());
+                out.push(':');
+                write_canonical_json_value(v, out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_value(item, out);
+            }
+            out.push(']');
+        }
+        primitive => {
+            out.push_str(&primitive.to_string());
+        }
+    }
+}
+
+/// Calcula o digest SHA-256 canônico (JSON com chaves ordenadas em todos os níveis,
+/// sem espaços e UTF-8 sem escape ASCII) do objeto `payload` observacional.
+/// Deve coincidir byte-a-byte com `arkhe_rf.quantum_envelope.compute_observational_payload_sha256`.
+#[must_use]
+pub fn compute_observational_payload_sha256(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let mut canonical = String::new();
+    write_canonical_json_value(&serde_json::Value::Object(payload.clone()), &mut canonical);
+    let digest = Sha256::digest(canonical.as_bytes());
+    hex::encode(digest)
+}
+
 /// Valida um envelope já desserializado segundo todos os invariantes fail-closed.
 pub fn validate_quantum_execution_envelope(
     envelope: &QuantumExecutionEnvelope,
@@ -415,7 +462,100 @@ pub fn validate_quantum_execution_envelope(
         ));
     }
 
+    if let Some(actual_obs_sha256) = &sig.observational_payload_sha256 {
+        if !is_valid_non_placeholder_sha256(actual_obs_sha256) {
+            return Err(QuantumEnvelopeError::InvalidProvenanceSignature(
+                "observational_payload_sha256 inválido ou placeholder".to_string(),
+            ));
+        }
+        let expected_obs_sha256 = compute_observational_payload_sha256(&envelope.payload);
+        if actual_obs_sha256 != &expected_obs_sha256 {
+            return Err(QuantumEnvelopeError::ObservationalPayloadSha256Mismatch {
+                expected: expected_obs_sha256,
+                actual: actual_obs_sha256.clone(),
+            });
+        }
+    }
+
+    let mut has_plasma_noise = false;
+    if let Some(plasma_val) = envelope.payload.get("plasma_noise") {
+        match plasma_val {
+            serde_json::Value::Bool(flag) => has_plasma_noise = *flag,
+            other => {
+                return Err(QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(format!(
+                    "payload.plasma_noise deve ser booleano, obtido {other}"
+                )));
+            }
+        }
+    }
+
+    let mut has_positive_density_perturb = false;
+    if let Some(dp_val) = envelope.payload.get("density_perturb") {
+        let Some(dp_f64) = dp_val.as_f64().filter(|v| v.is_finite()) else {
+            return Err(QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(format!(
+                "payload.density_perturb deve ser numérico finito, obtido {dp_val}"
+            )));
+        };
+        if dp_f64 < 0.0 {
+            return Err(QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(format!(
+                "payload.density_perturb deve ser >= 0.0, obtido {dp_f64}"
+            )));
+        }
+        has_positive_density_perturb = dp_f64 > 0.0;
+    }
+
+    if (has_plasma_noise || has_positive_density_perturb)
+        && (envelope.execution_regime != QuantumExecutionRegime::LocalAerNoisy
+            || !envelope.noise_model_applied)
+    {
+        return Err(QuantumEnvelopeError::InvalidPlasmaNoiseMetadata(
+            "metadados de perturbação de plasma (plasma_noise/density_perturb > 0) exigem execution_regime='local_aer_noisy' e noise_model_applied=true"
+                .to_string(),
+        ));
+    }
+
+    if let Some(hist_val) = envelope.payload.get("historical_archive") {
+        let is_historical = match hist_val {
+            serde_json::Value::Bool(flag) => *flag,
+            other => {
+                return Err(QuantumEnvelopeError::InvalidHistoricalArchive(format!(
+                    "payload.historical_archive deve ser booleano, obtido {other}"
+                )));
+            }
+        };
+        if is_historical {
+            let circuit_source = match envelope.payload.get("circuit_source") {
+                Some(serde_json::Value::String(src)) if !src.trim().is_empty() => src,
+                _ => {
+                    return Err(QuantumEnvelopeError::InvalidHistoricalArchive(
+                        "envelope histórico deve incluir payload.circuit_source não vazio"
+                            .to_string(),
+                    ));
+                }
+            };
+            let expected_circuit_hash = hex::encode(Sha256::digest(circuit_source.as_bytes()));
+            if envelope.circuit_hash != expected_circuit_hash {
+                return Err(QuantumEnvelopeError::InvalidHistoricalArchive(format!(
+                    "divergência entre circuit_hash ({}) e SHA-256 de payload.circuit_source ({expected_circuit_hash})",
+                    envelope.circuit_hash
+                )));
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Exige modo estrito com `provenance_signature.observational_payload_sha256` presente e íntegro.
+pub fn require_bound_observational_payload(
+    envelope: &QuantumExecutionEnvelope,
+) -> Result<&str, QuantumEnvelopeError> {
+    validate_quantum_execution_envelope(envelope)?;
+    envelope
+        .provenance_signature
+        .observational_payload_sha256
+        .as_deref()
+        .ok_or(QuantumEnvelopeError::MissingObservationalPayloadSha256)
 }
 
 /// Adaptador de entrada estrito para bytes JSON de envelopes quânticos.
@@ -514,6 +654,7 @@ mod tests {
             provenance_signature: ProvenanceSignature {
                 algorithm: ProvenanceSignatureAlgorithm::Sha256EnvelopeDigestV1,
                 payload_sha256: String::new(),
+                observational_payload_sha256: None,
                 signature_hex: String::new(),
                 signer_id: "arkhe-verify-core-test".to_string(),
                 signed_at: "2026-12-29T00:00:00Z".to_string(),
@@ -521,7 +662,9 @@ mod tests {
             payload: serde_json::Map::new(),
         };
         let digest = compute_provenance_payload_sha256(&env);
+        let obs_digest = compute_observational_payload_sha256(&env.payload);
         env.provenance_signature.payload_sha256 = digest.clone();
+        env.provenance_signature.observational_payload_sha256 = Some(obs_digest);
         env.provenance_signature.signature_hex = digest;
         env
     }

@@ -99,6 +99,9 @@ _REQUIRED_SIG_KEYS = frozenset(
     }
 )
 
+_OPTIONAL_SIG_KEYS = frozenset({"observational_payload_sha256"})
+_ALLOWED_SIG_KEYS = _REQUIRED_SIG_KEYS | _OPTIONAL_SIG_KEYS
+
 SCHEMA_PATH = Path(__file__).resolve().parents[4] / "schemas" / "quantum-execution-envelope.schema.json"
 
 
@@ -183,10 +186,30 @@ def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def compute_observational_payload_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 canônico do objeto `payload` observacional (paridade byte-a-byte com Rust)."""
+    if not isinstance(payload, Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
+    try:
+        canonical = json.dumps(
+            dict(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: payload não serializável em JSON canônico: {exc}"
+        ) from exc
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def validate_quantum_execution_envelope(
     envelope: Mapping[str, Any],
     *,
     schema_path: Path | None = None,
+    require_observational_payload_sha256: bool = False,
 ) -> dict[str, Any]:
     """Valida um envelope de execução quântica em modo estritamente fail-closed."""
     if not isinstance(envelope, Mapping):
@@ -267,7 +290,9 @@ def validate_quantum_execution_envelope(
     if not isinstance(sig, Mapping):
         raise QuantumEnvelopeError("FAIL_CLOSED: provenance_signature deve ser um objeto.")
     sig_keys = set(sig.keys())
-    if sig_keys != _REQUIRED_SIG_KEYS:
+    missing_sig = _REQUIRED_SIG_KEYS - sig_keys
+    extra_sig = sig_keys - _ALLOWED_SIG_KEYS
+    if missing_sig or extra_sig:
         raise QuantumEnvelopeError(
             f"FAIL_CLOSED: chaves inválidas em provenance_signature: {sorted(sig_keys)}"
         )
@@ -298,6 +323,23 @@ def validate_quantum_execution_envelope(
         raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
 
     payload_obj = envelope["payload"]
+    if "observational_payload_sha256" in sig:
+        obs_sha256 = sig["observational_payload_sha256"]
+        if not _is_non_placeholder_sha256(obs_sha256):
+            raise QuantumEnvelopeError(
+                "FAIL_CLOSED: provenance_signature.observational_payload_sha256 inválido ou placeholder."
+            )
+        expected_obs_digest = compute_observational_payload_sha256(payload_obj)
+        if obs_sha256 != expected_obs_digest:
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: observational_payload_sha256 divergente "
+                f"(esperado {expected_obs_digest}, obtido {obs_sha256})"
+            )
+    elif require_observational_payload_sha256:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: provenance_signature.observational_payload_sha256 ausente (obrigatório em modo estrito)."
+        )
+
     has_plasma_noise = False
     if "plasma_noise" in payload_obj:
         plasma_flag = payload_obj["plasma_noise"]
@@ -332,6 +374,24 @@ def validate_quantum_execution_envelope(
             "exigem execution_regime='local_aer_noisy' e noise_model_applied=True."
         )
 
+    if "historical_archive" in payload_obj:
+        hist_flag = payload_obj["historical_archive"]
+        if not isinstance(hist_flag, bool):
+            raise QuantumEnvelopeError(
+                f"FAIL_CLOSED: payload.historical_archive deve ser booleano, obtido {hist_flag!r}"
+            )
+        if hist_flag is True:
+            circuit_source = payload_obj.get("circuit_source")
+            if not isinstance(circuit_source, str) or not circuit_source.strip():
+                raise QuantumEnvelopeError(
+                    "FAIL_CLOSED: envelope histórico deve incluir payload.circuit_source não vazio."
+                )
+            expected_circuit_hash = compute_circuit_ir_hash(circuit_source)
+            if envelope["circuit_hash"] != expected_circuit_hash:
+                raise QuantumEnvelopeError(
+                    "FAIL_CLOSED: divergência entre circuit_hash e SHA-256 de payload.circuit_source."
+                )
+
     resolved_schema = schema_path if schema_path is not None else SCHEMA_PATH
     if resolved_schema.is_file():
         try:
@@ -353,6 +413,7 @@ def parse_quantum_envelope_json(
     raw_json: str | bytes,
     *,
     schema_path: Path | None = None,
+    require_observational_payload_sha256: bool = False,
 ) -> dict[str, Any]:
     """Faz parsing estrito de JSON rejeitando chaves duplicadas e valida o envelope."""
 
@@ -371,7 +432,11 @@ def parse_quantum_envelope_json(
     except Exception as exc:
         raise QuantumEnvelopeError(f"FAIL_CLOSED: JSON inválido: {exc}") from exc
 
-    return validate_quantum_execution_envelope(parsed, schema_path=schema_path)
+    return validate_quantum_execution_envelope(
+        parsed,
+        schema_path=schema_path,
+        require_observational_payload_sha256=require_observational_payload_sha256,
+    )
 
 
 def validate_historical_quantum_envelope(
@@ -479,6 +544,7 @@ def build_quantum_execution_envelope(
         "provenance_signature": {
             "algorithm": "sha256-envelope-digest-v1",
             "payload_sha256": "",
+            "observational_payload_sha256": "",
             "signature_hex": "",
             "signer_id": signer_id,
             "signed_at": resolved_signed_at,
@@ -487,10 +553,12 @@ def build_quantum_execution_envelope(
     }
 
     digest = compute_provenance_payload_sha256(envelope)
+    obs_digest = compute_observational_payload_sha256(merged_payload)
     envelope["provenance_signature"]["payload_sha256"] = digest
+    envelope["provenance_signature"]["observational_payload_sha256"] = obs_digest
     envelope["provenance_signature"]["signature_hex"] = digest
 
-    return validate_quantum_execution_envelope(envelope)
+    return validate_quantum_execution_envelope(envelope, require_observational_payload_sha256=True)
 
 
 class StatevectorSamplerAdapter:
@@ -800,6 +868,7 @@ __all__ = [
     "VALID_PROVIDERS",
     "build_quantum_execution_envelope",
     "compute_circuit_ir_hash",
+    "compute_observational_payload_sha256",
     "compute_provenance_payload_sha256",
     "detect_qiskit_sdk_version",
     "export_circuit_openqasm3",

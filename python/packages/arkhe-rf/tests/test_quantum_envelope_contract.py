@@ -470,6 +470,7 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
         QuantumEnvelopeError,
         build_quantum_execution_envelope,
         compute_circuit_ir_hash,
+        compute_observational_payload_sha256,
         validate_historical_quantum_envelope,
     )
 
@@ -496,11 +497,20 @@ def test_historical_envelope_validator_rejects_tampered_hash_or_missing_archive_
 
     tampered = copy.deepcopy(env)
     tampered["payload"]["circuit_source"] = circuit_src + "x q[0];\n"
+    with pytest.raises(QuantumEnvelopeError, match="observational_payload_sha256 divergente"):
+        validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
+
+    tampered["provenance_signature"]["observational_payload_sha256"] = (
+        compute_observational_payload_sha256(tampered["payload"])
+    )
     with pytest.raises(QuantumEnvelopeError, match="divergência entre circuit_hash"):
         validate_historical_quantum_envelope(json.dumps(tampered), schema_path=SCHEMA_PATH)
 
     missing_flag = copy.deepcopy(env)
     missing_flag["payload"]["historical_archive"] = False
+    missing_flag["provenance_signature"]["observational_payload_sha256"] = (
+        compute_observational_payload_sha256(missing_flag["payload"])
+    )
     with pytest.raises(QuantumEnvelopeError, match="historical_archive"):
         validate_historical_quantum_envelope(json.dumps(missing_flag), schema_path=SCHEMA_PATH)
 
