@@ -23,6 +23,9 @@ use arkhe_pix_bcb_native::x509::{
     HttpOcspCrlRevocationChecker, IcpBrasilPolicy, TrustAnchorStore, ICP_BRASIL_POLICY_OID_PREFIX,
 };
 use arkhe_pix_bcb_native::{NativeBcbClient, NativeBcbError};
+#[cfg(unix)]
+pub use arkhe_safety_transport::current_effective_uid;
+pub use arkhe_safety_transport::{HardenedUnixListener, HardenedUnixListenerConfig};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::SigningKey;
@@ -30,13 +33,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::net::Shutdown;
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -59,6 +56,8 @@ pub enum GatewayServerError {
     InvalidConfig(&'static str),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("hardened Unix transport error: {0}")]
+    Transport(#[from] arkhe_safety_transport::TransportError),
     #[error("system clock before unix epoch")]
     ClockError,
 }
@@ -179,58 +178,95 @@ impl PixGatewayServer {
         Ok(())
     }
 
-    /// Aceita e processa conexões no socket Unix `listener`, restringindo peers via `SO_PEERCRED`
-    /// à lista `allowed_peer_uids` (quando `None`, restringe ao UID/GID efetivo do processo).
+    /// Aceita e atende conexões concorrentes sobre um [`HardenedUnixListener`] endurecido
+    /// (`0o700`/`0o600`, anti-symlink, `SO_PEERCRED` e semáforo de concorrência).
+    /// Quando `max_requests` é `Some(n)`, encerra de forma limpa após atender `n` conexões.
     #[cfg(unix)]
-    pub fn serve_unix(
-        &self,
-        listener: UnixListener,
+    pub async fn serve_unix(
+        self: Arc<Self>,
+        listener: HardenedUnixListener,
         max_requests: Option<usize>,
-        allowed_peer_uids: Option<&[u32]>,
     ) -> Result<(), GatewayServerError> {
-        if let Some(uids) = allowed_peer_uids {
-            if uids.is_empty() {
-                return Err(GatewayServerError::InvalidConfig(
-                    "allowed_peer_uids must not be empty",
-                ));
-            }
-        }
+        self.serve_unix_with_shutdown(listener, std::future::pending(), max_requests)
+            .await
+    }
+
+    /// Aceita e atende conexões concorrentes sobre um [`HardenedUnixListener`] até receber
+    /// `shutdown` ou atingir `max_requests`.
+    #[cfg(unix)]
+    pub async fn serve_unix_with_shutdown<F>(
+        self: Arc<Self>,
+        listener: HardenedUnixListener,
+        shutdown: F,
+        max_requests: Option<usize>,
+    ) -> Result<(), GatewayServerError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         if max_requests == Some(0) {
             return Ok(());
         }
-        let mut served = 0usize;
-        for incoming in listener.incoming() {
-            let mut stream = incoming?;
-            let peer_allowed = match read_unix_peer_credentials(&stream) {
-                Ok((uid, gid)) => match allowed_peer_uids {
-                    Some(uids) => uids.contains(&uid),
-                    None => uid == current_effective_uid() && gid == current_effective_gid(),
-                },
-                Err(_) => false,
-            };
-            if !peer_allowed {
-                let _ = stream.shutdown(Shutdown::Both);
-                drop(stream);
-                served += 1;
-                if let Some(limit) = max_requests {
-                    if served >= limit {
-                        break;
+
+        let Some(limit) = max_requests else {
+            let server = Arc::clone(&self);
+            listener
+                .serve_with_shutdown(shutdown, move |conn| {
+                    let server = Arc::clone(&server);
+                    async move {
+                        server.handle_hardened_unix_connection(conn).await;
                     }
-                }
-                continue;
-            }
-            let _ = stream.set_read_timeout(Some(self.config.io_timeout));
-            let _ = stream.set_write_timeout(Some(self.config.io_timeout));
-            let now = current_unix_secs()?;
-            let _ = self.handle_stream(&mut stream, now);
-            served += 1;
-            if let Some(limit) = max_requests {
-                if served >= limit {
+                })
+                .await?;
+            return Ok(());
+        };
+
+        tokio::pin!(shutdown);
+        let mut served = 0usize;
+        let mut tasks = tokio::task::JoinSet::new();
+
+        while served < limit {
+            tokio::select! {
+                _ = &mut shutdown => {
                     break;
                 }
+                accepted = listener.accept() => {
+                    let conn = accepted?;
+                    served += 1;
+                    let server = Arc::clone(&self);
+                    tasks.spawn(async move {
+                        server.handle_hardened_unix_connection(conn).await;
+                    });
+                }
             }
+            while tasks.try_join_next().is_some() {}
         }
+
+        while tasks.join_next().await.is_some() {}
         Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn handle_hardened_unix_connection(
+        self: Arc<Self>,
+        conn: arkhe_safety_transport::HardenedUnixConnection,
+    ) {
+        let read_timeout = conn.read_timeout();
+        let write_timeout = conn.write_timeout();
+        let Ok((mut std_stream, guard)) = conn.into_std() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if std_stream.set_nonblocking(false).is_err() {
+                return;
+            }
+            let _ = std_stream.set_read_timeout(Some(read_timeout));
+            let _ = std_stream.set_write_timeout(Some(write_timeout));
+            if let Ok(now) = current_unix_secs() {
+                let _ = self.handle_stream(&mut std_stream, now);
+            }
+        })
+        .await;
     }
 
     /// Processes a single mutually authenticated HTTP/1.1 request on `stream`.
@@ -745,167 +781,4 @@ pub fn parse_strict_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Str
     let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(body)
         .map_err(|err| err.to_string())?;
     serde_json::from_value(value).map_err(|err| err.to_string())
-}
-
-/// Retorna o UID efetivo do processo atual em plataformas Unix.
-#[cfg(unix)]
-pub fn current_effective_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
-#[cfg(unix)]
-fn current_effective_gid() -> u32 {
-    rustix::process::getegid().as_raw()
-}
-
-#[cfg(unix)]
-fn read_unix_peer_credentials(stream: &UnixStream) -> Result<(u32, u32), std::io::Error> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let cred = rustix::net::sockopt::socket_peercred(stream)
-            .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
-        Ok((cred.uid.as_raw(), cred.gid.as_raw()))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = stream;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "SO_PEERCRED nao suportado nesta plataforma Unix",
-        ))
-    }
-}
-
-/// Vincula um [`UnixListener`] endurecido em `path`:
-/// - valida que o diretório pai existe, não é symlink, pertence ao UID efetivo e possui modo `0o700`;
-/// - inspeciona `symlink_metadata(path)` antes de remover, rejeitando symlinks e arquivos regulares
-///   e removendo apenas sockets Unix (`is_socket()`);
-/// - cria o socket sob `umask(0o177)` (sem janela aberta), aplica `0o600` e confirma via
-///   `symlink_metadata` pós-bind que o caminho é um socket com permissão estrita `0o600`.
-#[cfg(unix)]
-pub fn bind_hardened_unix_listener(path: &Path) -> Result<UnixListener, GatewayServerError> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-
-    static UMASK_LOCK: Mutex<()> = Mutex::new(());
-
-    struct UmaskGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        previous: rustix::fs::Mode,
-    }
-
-    impl Drop for UmaskGuard {
-        fn drop(&mut self) {
-            rustix::process::umask(self.previous);
-        }
-    }
-
-    let raw_parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "caminho de socket Unix sem diretório pai válido: {}",
-                path.display()
-            ),
-        )
-    })?;
-    let parent = if raw_parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        raw_parent
-    };
-
-    let parent_meta = std::fs::symlink_metadata(parent)?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(GatewayServerError::Io(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "diretório pai do socket Unix deve ser um diretório real (não symlink): {}",
-                parent.display()
-            ),
-        )));
-    }
-    let parent_mode = parent_meta.permissions().mode() & 0o777;
-    if parent_mode != 0o700 {
-        return Err(GatewayServerError::Io(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "diretório pai do socket Unix {} deve possuir permissão 0o700 (obtido 0o{parent_mode:03o})",
-                parent.display()
-            ),
-        )));
-    }
-    let euid = current_effective_uid();
-    if parent_meta.uid() != euid {
-        return Err(GatewayServerError::Io(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "diretório pai do socket Unix {} pertence ao UID {} (esperado UID efetivo {euid})",
-                parent.display(),
-                parent_meta.uid()
-            ),
-        )));
-    }
-
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(GatewayServerError::Io(std::io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!(
-                        "recusado remover symlink no caminho do socket Unix: {}",
-                        path.display()
-                    ),
-                )));
-            }
-            if !meta.file_type().is_socket() {
-                return Err(GatewayServerError::Io(std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!(
-                        "recusado remover caminho não-socket existente: {}",
-                        path.display()
-                    ),
-                )));
-            }
-            std::fs::remove_file(path)?;
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(GatewayServerError::Io(err)),
-    }
-
-    let listener = {
-        let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
-        let _guard = UmaskGuard {
-            _lock: lock,
-            previous,
-        };
-        UnixListener::bind(path)?
-    };
-
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        let _ = std::fs::remove_file(path);
-        return Err(GatewayServerError::Io(err));
-    }
-
-    let bound_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) => {
-            let _ = std::fs::remove_file(path);
-            return Err(GatewayServerError::Io(err));
-        }
-    };
-    let bound_mode = bound_meta.permissions().mode() & 0o777;
-    if !bound_meta.file_type().is_socket() || bound_mode != 0o600 {
-        let _ = std::fs::remove_file(path);
-        return Err(GatewayServerError::Io(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "socket Unix {} não atende permissão estrita 0o600 (obtido 0o{bound_mode:03o})",
-                path.display()
-            ),
-        )));
-    }
-
-    Ok(listener)
 }

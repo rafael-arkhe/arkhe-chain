@@ -1651,221 +1651,6 @@ fn gateway_rejects_duplicate_headers_trailing_bytes_duplicate_json_keys_and_nonc
     gw_thread.join().unwrap();
 }
 
-#[cfg(unix)]
-#[test]
-fn unix_listener_enforces_0600_rejects_symlink_and_checks_peercred() {
-    use arkhe_pix_bcb::GatewayAttestationsRequest;
-    use arkhe_pix_gateway::{
-        bind_hardened_unix_listener, current_effective_uid, GatewayServerConfig,
-    };
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    let nonce_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base_dir = std::env::temp_dir().join(format!(
-        "arkhe-pix-gw-uds-{}-{nonce_suffix}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&base_dir).unwrap();
-
-    // 1. Diretório pai com permissão 0o755 deve falhar fechado antes de criar socket.
-    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sock_path = base_dir.join("gateway.sock");
-    assert!(
-        bind_hardened_unix_listener(&sock_path).is_err(),
-        "diretório pai 0o755 deve ser rejeitado fail-closed"
-    );
-
-    // Ajusta diretório pai para 0o700.
-    std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    // 2. Symlink no caminho do socket deve ser rejeitado sem remover o symlink nem o alvo.
-    let target_file = base_dir.join("target-keep.txt");
-    std::fs::write(&target_file, b"keep-me").unwrap();
-    symlink(&target_file, &sock_path).unwrap();
-    assert!(
-        bind_hardened_unix_listener(&sock_path).is_err(),
-        "symlink no caminho do socket deve ser rejeitado"
-    );
-    assert!(
-        std::fs::symlink_metadata(&sock_path)
-            .unwrap()
-            .file_type()
-            .is_symlink(),
-        "symlink não deve ser removido"
-    );
-    assert_eq!(std::fs::read(&target_file).unwrap(), b"keep-me");
-    std::fs::remove_file(&sock_path).unwrap();
-
-    // 3. Arquivo regular no caminho do socket deve ser rejeitado sem remoção.
-    std::fs::write(&sock_path, b"regular-file").unwrap();
-    assert!(
-        bind_hardened_unix_listener(&sock_path).is_err(),
-        "arquivo regular no caminho do socket deve ser rejeitado"
-    );
-    assert_eq!(std::fs::read(&sock_path).unwrap(), b"regular-file");
-    std::fs::remove_file(&sock_path).unwrap();
-
-    // 4. Socket stale (is_socket) pode ser substituído e o novo socket deve ter modo estrito 0o600.
-    {
-        let _stale = UnixListener::bind(&sock_path).unwrap();
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o666)).unwrap();
-    }
-    let listener = bind_hardened_unix_listener(&sock_path).unwrap();
-    let bound_mode = std::fs::symlink_metadata(&sock_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        bound_mode, 0o600,
-        "socket Unix deve ser restrito estritamente a 0o600 (obtido 0o{bound_mode:03o})"
-    );
-
-    // 5. Configuração do servidor PixGatewayServer para validar SO_PEERCRED e HttparseStrictCodec.
-    let node_sk = EdSigningKey::from_bytes(&[0x61; 32]);
-    let gw_sk = EdSigningKey::from_bytes(&[0x62; 32]);
-    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
-        "uds-node",
-        node_sk.verifying_key(),
-        0,
-        u64::MAX,
-    )
-    .unwrap()])
-    .unwrap();
-    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
-        "uds-gw",
-        gw_sk.verifying_key(),
-        0,
-        u64::MAX,
-    )
-    .unwrap()])
-    .unwrap();
-
-    let native_client = Arc::new(NativeBcbClient::new("https://psp.internal"));
-    let native_registry = Arc::new(NativeCertificateRegistry::default());
-
-    let make_gateway = || {
-        PixGatewayServer::new(
-            GatewayServerConfig {
-                gateway_key_id: "uds-gw".into(),
-                gateway_signing_key: gw_sk.clone(),
-                broker_key_id: "uds-gw".into(),
-                broker_signing_key: gw_sk.clone(),
-                client_keys: client_keys.clone(),
-                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-                max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
-                io_timeout: Duration::from_secs(2),
-                attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
-                max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
-            },
-            Arc::clone(&native_client),
-            Arc::clone(&native_registry),
-        )
-        .unwrap()
-    };
-
-    // 5a. Lista explícita vazia de UIDs deve falhar fechado imediatamente.
-    let empty_err = make_gateway().serve_unix(listener.try_clone().unwrap(), Some(1), Some(&[]));
-    assert!(
-        empty_err.is_err(),
-        "allowed_peer_uids vazio deve falhar fechado"
-    );
-
-    // 5b. Peer com UID fora da allowlist SO_PEERCRED deve ser rejeitado e fechado antes de ler payload.
-    let euid = current_effective_uid();
-    let disallowed_uid = euid.wrapping_add(1);
-    let gw_reject = make_gateway();
-    let listener_reject = listener.try_clone().unwrap();
-    let reject_thread = thread::spawn(move || {
-        gw_reject
-            .serve_unix(listener_reject, Some(1), Some(&[disallowed_uid]))
-            .unwrap();
-    });
-
-    {
-        let mut raw_client = UnixStream::connect(&sock_path).unwrap();
-        raw_client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        raw_client
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        // Mesmo enviando payload, o servidor fecha imediatamente após SO_PEERCRED sem responder HTTP.
-        let _ = raw_client.write_all(b"POST /v1/attestations HTTP/1.1\r\nHost: x\r\n\r\n");
-        let mut resp = Vec::new();
-        let read_res = raw_client.read_to_end(&mut resp);
-        assert!(
-            resp.is_empty(),
-            "peer não autorizado via SO_PEERCRED não deve receber resposta HTTP (recebido: {:?}, err: {:?})",
-            String::from_utf8_lossy(&resp),
-            read_res
-        );
-    }
-    reject_thread.join().unwrap();
-
-    // 5c. Peer autorizado (padrão = UID/GID efetivo) consegue fazer requisição assinada válida
-    //     e requisições HTTP malformadas continuam rejeitadas pelo HttparseStrictCodec.
-    let gw_allow = make_gateway();
-    let allow_thread = thread::spawn(move || {
-        gw_allow.serve_unix(listener, Some(2), None).unwrap();
-    });
-
-    let gw_client = GatewayHttpClient::new(GatewayClientConfig {
-        endpoint: GatewayEndpoint::UnixSocket(sock_path.clone()),
-        host_header: "pix-gateway.internal".into(),
-        connect_timeout: Duration::from_secs(2),
-        io_timeout: Duration::from_secs(2),
-        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
-        client_auth: GatewayClientAuth::new("uds-node", node_sk).unwrap(),
-        gateway_keys,
-    })
-    .unwrap();
-
-    let attestations = gw_client
-        .get_attestations(&GatewayAttestationsRequest {
-            environment: Environment::Pix,
-        })
-        .unwrap();
-    assert!(attestations.attestations.is_empty());
-
-    // Segunda conexão: cabeçalho duplicado deve ser rejeitado com HTTP 400 via HttparseStrictCodec.
-    {
-        let mut raw_client = UnixStream::connect(&sock_path).unwrap();
-        raw_client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        raw_client
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        raw_client
-            .write_all(
-                b"POST /v1/attestations HTTP/1.1\r\n\
-                  Host: pix-gateway.internal\r\n\
-                  Content-Length: 21\r\n\
-                  Content-Length: 21\r\n\
-                  \r\n\
-                  {\"environment\":\"Pix\"}",
-            )
-            .unwrap();
-        raw_client.flush().unwrap();
-        let mut resp = Vec::new();
-        raw_client.read_to_end(&mut resp).unwrap();
-        let resp_str = String::from_utf8(resp).unwrap();
-        assert!(
-            resp_str.starts_with("HTTP/1.1 400 Bad Request\r\n"),
-            "HttparseStrictCodec deve rejeitar cabeçalho duplicado em UDS, obtido: {resp_str}"
-        );
-    }
-
-    allow_thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&base_dir);
-}
-
 struct DuplexStream {
     input: std::io::Cursor<Vec<u8>>,
     output: Vec<u8>,
@@ -2028,4 +1813,511 @@ fn gateway_handle_stream_rejects_malformed_request_line_and_evicts_expired_nonce
         status, 200,
         "nonce after replay-window eviction must succeed: {resp_body}"
     );
+}
+
+#[cfg(unix)]
+fn build_minimal_uds_gateway_and_keys(
+    io_timeout: Duration,
+) -> (Arc<PixGatewayServer>, EdSigningKey, TrustBrokerKeySet) {
+    let node_sk = EdSigningKey::from_bytes(&[0x61; 32]);
+    let gw_sk = EdSigningKey::from_bytes(&[0x62; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "uds-node",
+        node_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "uds-gw",
+        gw_sk.verifying_key(),
+        0,
+        u64::MAX,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let server = Arc::new(
+        PixGatewayServer::new(
+            PixGatewayConfig {
+                gateway_key_id: "uds-gw".into(),
+                gateway_signing_key: gw_sk.clone(),
+                broker_key_id: "uds-gw".into(),
+                broker_signing_key: gw_sk,
+                client_keys,
+                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+                max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+                io_timeout,
+                attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+                max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
+            },
+            Arc::new(NativeBcbClient::new("https://psp.internal")),
+            Arc::new(NativeCertificateRegistry::default()),
+        )
+        .unwrap(),
+    );
+
+    (server, node_sk, gateway_keys)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_enforces_0600_rejects_symlink_and_checks_peercred() {
+    use arkhe_pix_bcb::GatewayAttestationsRequest;
+    use arkhe_pix_gateway::{
+        current_effective_uid, HardenedUnixListener, HardenedUnixListenerConfig,
+    };
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let base = std::env::temp_dir().join(format!(
+        "arkhe-pix-gw-uds-sec-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 1. Permissões 0o700 no diretório pai dedicado e 0o600 no arquivo de socket.
+    let sock_dir = base.join("run");
+    let sock_path = sock_dir.join("gateway.sock");
+    let my_uid = current_effective_uid();
+    let listener = HardenedUnixListener::bind(
+        &sock_path,
+        HardenedUnixListenerConfig {
+            allowed_peer_uids: vec![my_uid],
+            max_concurrent_connections: 8,
+            read_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ..HardenedUnixListenerConfig::default()
+        },
+    )
+    .expect("vincular HardenedUnixListener em diretório dedicado");
+
+    let dir_mode = std::fs::symlink_metadata(&sock_dir)
+        .expect("ler metadados do diretório do socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode, 0o700,
+        "diretório pai do socket deve impor permissão estrita 0o700"
+    );
+
+    let sock_mode = std::fs::symlink_metadata(&sock_path)
+        .expect("ler metadados do socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        sock_mode, 0o600,
+        "socket Unix do gateway deve impor permissão estrita 0o600"
+    );
+
+    // 2. Cliente autorizado via SO_PEERCRED é atendido normalmente por serve_unix e
+    //    cabeçalho duplicado continua rejeitado com HTTP 400 via HttparseStrictCodec.
+    let (server, node_sk, gateway_keys) =
+        build_minimal_uds_gateway_and_keys(Duration::from_secs(2));
+    let server_task = tokio::spawn(async move { server.serve_unix(listener, Some(2)).await });
+
+    let sock_for_client = sock_path.clone();
+    let node_sk_clone = node_sk.clone();
+    let gw_keys_clone = gateway_keys.clone();
+    let auth_resp = tokio::task::spawn_blocking(move || {
+        let client = GatewayHttpClient::new(GatewayClientConfig {
+            endpoint: GatewayEndpoint::UnixSocket(sock_for_client),
+            host_header: "pix-gateway.internal".into(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            client_auth: GatewayClientAuth::new("uds-node", node_sk_clone).unwrap(),
+            gateway_keys: gw_keys_clone,
+        })
+        .unwrap();
+        client.get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+    })
+    .await
+    .unwrap()
+    .expect("peer com UID autorizado deve receber resposta assinada");
+    assert!(auth_resp.attestations.is_empty());
+
+    let sock_for_bad_req = sock_path.clone();
+    let bad_resp = tokio::task::spawn_blocking(move || {
+        let mut raw_client = std::os::unix::net::UnixStream::connect(&sock_for_bad_req).unwrap();
+        raw_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        raw_client
+            .write_all(
+                b"POST /v1/attestations HTTP/1.1\r\n\
+                  Host: pix-gateway.internal\r\n\
+                  Content-Length: 21\r\n\
+                  Content-Length: 21\r\n\
+                  \r\n\
+                  {\"environment\":\"Pix\"}",
+            )
+            .unwrap();
+        raw_client.flush().unwrap();
+        let mut resp = Vec::new();
+        raw_client.read_to_end(&mut resp).unwrap();
+        String::from_utf8(resp).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "HttparseStrictCodec deve rejeitar cabeçalho duplicado em UDS, obtido: {bad_resp}"
+    );
+
+    server_task
+        .await
+        .unwrap()
+        .expect("serve_unix deve encerrar limpo após max_requests=2");
+
+    // 3. Rejeição anti-symlink, arquivo regular não-socket e lista vazia de UIDs.
+    assert!(
+        HardenedUnixListener::bind(
+            sock_dir.join("empty-uids.sock"),
+            HardenedUnixListenerConfig {
+                allowed_peer_uids: vec![],
+                ..HardenedUnixListenerConfig::default()
+            }
+        )
+        .is_err(),
+        "allowed_peer_uids vazio deve falhar fechado"
+    );
+
+    let regular_file = sock_dir.join("regular-file.sock");
+    std::fs::write(&regular_file, b"regular-file").unwrap();
+    assert!(
+        HardenedUnixListener::bind(&regular_file, HardenedUnixListenerConfig::default()).is_err(),
+        "arquivo regular no caminho do socket deve ser rejeitado fail-closed"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"regular-file",
+        "arquivo regular existente não pode ser removido"
+    );
+
+    let target_file = base.join("target-victim.txt");
+    std::fs::write(&target_file, b"untouched").unwrap();
+    let symlink_to_file = sock_dir.join("symlink-file.sock");
+    symlink(&target_file, &symlink_to_file).unwrap();
+    let err = HardenedUnixListener::bind(&symlink_to_file, HardenedUnixListenerConfig::default())
+        .err()
+        .expect("bind sobre symlink para arquivo deve falhar fechado");
+    assert!(
+        err.to_string().contains("symlink"),
+        "esperado diagnóstico anti-symlink, obtido: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&target_file).unwrap(),
+        b"untouched",
+        "alvo do symlink não pode ser alterado"
+    );
+
+    let dangling_symlink = sock_dir.join("dangling.sock");
+    symlink(base.join("does-not-exist"), &dangling_symlink).unwrap();
+    assert!(
+        HardenedUnixListener::bind(&dangling_symlink, HardenedUnixListenerConfig::default())
+            .is_err(),
+        "bind sobre symlink pendente deve falhar fechado"
+    );
+
+    let symlink_dir = base.join("dir-symlink");
+    symlink(&sock_dir, &symlink_dir).unwrap();
+    assert!(
+        HardenedUnixListener::bind(
+            symlink_dir.join("nested.sock"),
+            HardenedUnixListenerConfig::default()
+        )
+        .is_err(),
+        "bind com diretório pai symlink deve falhar fechado"
+    );
+
+    // 4. SO_PEERCRED rejeita fail-closed peer com UID fora de allowed_peer_uids.
+    let unauthorized_uid = if my_uid == u32::MAX {
+        my_uid - 1
+    } else {
+        my_uid + 1
+    };
+    let unauth_sock = sock_dir.join("unauth.sock");
+    let unauth_listener = HardenedUnixListener::bind(
+        &unauth_sock,
+        HardenedUnixListenerConfig {
+            allowed_peer_uids: vec![unauthorized_uid],
+            max_concurrent_connections: 4,
+            read_timeout: Duration::from_millis(500),
+            write_timeout: Duration::from_millis(500),
+            ..HardenedUnixListenerConfig::default()
+        },
+    )
+    .expect("vincular listener com UID distinto");
+
+    let (unauth_server, node_sk2, gw_keys2) =
+        build_minimal_uds_gateway_and_keys(Duration::from_secs(2));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let unauth_task = tokio::spawn(async move {
+        unauth_server
+            .serve_unix_with_shutdown(
+                unauth_listener,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                None,
+            )
+            .await
+    });
+
+    let unauth_sock_for_client = unauth_sock.clone();
+    let unauth_err = tokio::task::spawn_blocking(move || {
+        let client = GatewayHttpClient::new(GatewayClientConfig {
+            endpoint: GatewayEndpoint::UnixSocket(unauth_sock_for_client),
+            host_header: "pix-gateway.internal".into(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            client_auth: GatewayClientAuth::new("uds-node", node_sk2).unwrap(),
+            gateway_keys: gw_keys2,
+        })
+        .unwrap();
+        client.get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+    })
+    .await
+    .unwrap()
+    .expect_err("peer com UID não autorizado deve ser rejeitado via SO_PEERCRED");
+
+    assert!(
+        matches!(
+            unauth_err,
+            BcbError::InvalidGatewayResponse(_) | BcbError::GatewayTransport(_)
+        ),
+        "esperada rejeição imediata por encerramento de socket via SO_PEERCRED, obtido: {unauth_err:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    unauth_task
+        .await
+        .unwrap()
+        .expect("serve_unix_with_shutdown deve encerrar limpo");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_concurrent_burst_without_head_of_line_starvation() {
+    use arkhe_pix_bcb::GatewayAttestationsRequest;
+    use arkhe_pix_gateway::{
+        current_effective_uid, HardenedUnixListener, HardenedUnixListenerConfig,
+    };
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::time::Instant;
+
+    let base = std::env::temp_dir().join(format!(
+        "arkhe-pix-gw-uds-burst-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let sock_path = base.join("burst.sock");
+    let my_uid = current_effective_uid();
+
+    // 1. Sem head-of-line blocking: 2 clientes lentos travam por 1500ms, mas uma rajada de
+    //    6 clientes legítimos concorrentes conclui muito antes do read_timeout dos lentos.
+    let slow_read_timeout = Duration::from_millis(1500);
+    let listener = HardenedUnixListener::bind(
+        &sock_path,
+        HardenedUnixListenerConfig {
+            allowed_peer_uids: vec![my_uid],
+            max_concurrent_connections: 12,
+            read_timeout: slow_read_timeout,
+            write_timeout: Duration::from_secs(2),
+            ..HardenedUnixListenerConfig::default()
+        },
+    )
+    .expect("vincular HardenedUnixListener para rajada concorrente");
+
+    let (server, node_sk, gateway_keys) = build_minimal_uds_gateway_and_keys(slow_read_timeout);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_unix_with_shutdown(
+                listener,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                None,
+            )
+            .await
+    });
+
+    // Conecta 2 clientes lentos que enviam apenas cabeçalho parcial e seguram a conexão aberta.
+    let mut stalled_clients = Vec::new();
+    for _ in 0..2 {
+        let mut s = StdUnixStream::connect(&sock_path).expect("conectar cliente lento");
+        s.write_all(b"POST /v1/attestations HTTP/1.1\r\n")
+            .expect("escrever cabeçalho parcial");
+        s.flush().unwrap();
+        stalled_clients.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Dispara rajada concorrente de 6 clientes legítimos enquanto os 2 lentos ainda bloqueiam.
+    let shared_client = Arc::new(
+        GatewayHttpClient::new(GatewayClientConfig {
+            endpoint: GatewayEndpoint::UnixSocket(sock_path.clone()),
+            host_header: "pix-gateway.internal".into(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            client_auth: GatewayClientAuth::new("uds-node", node_sk).unwrap(),
+            gateway_keys,
+        })
+        .unwrap(),
+    );
+    let burst_start = Instant::now();
+    let mut burst_handles = Vec::new();
+    for _ in 0..6 {
+        let client = Arc::clone(&shared_client);
+        burst_handles.push(tokio::task::spawn_blocking(move || {
+            client.get_attestations(&GatewayAttestationsRequest {
+                environment: Environment::Pix,
+            })
+        }));
+    }
+
+    for handle in burst_handles {
+        let resp = handle
+            .await
+            .unwrap()
+            .expect("cliente legítimo na rajada concorrente deve ser atendido sem starvation");
+        assert!(resp.attestations.is_empty());
+    }
+    let burst_elapsed = burst_start.elapsed();
+    assert!(
+        burst_elapsed < Duration::from_millis(1000),
+        "rajada concorrente sofreu head-of-line blocking pelos clientes lentos: {burst_elapsed:?} >= 1s (slow_read_timeout={slow_read_timeout:?})"
+    );
+
+    drop(stalled_clients);
+    let _ = shutdown_tx.send(());
+    server_task
+        .await
+        .unwrap()
+        .expect("encerrar servidor de rajada concorrente");
+
+    // 2. Semáforo de concorrência limitada (max_concurrent_connections = 1) rejeita excedente
+    //    fail-closed enquanto o único permit está ocupado e recupera após read_timeout.
+    let cap_sock = base.join("semaphore.sock");
+    let cap_listener = HardenedUnixListener::bind(
+        &cap_sock,
+        HardenedUnixListenerConfig {
+            allowed_peer_uids: vec![my_uid],
+            max_concurrent_connections: 1,
+            read_timeout: Duration::from_millis(150),
+            write_timeout: Duration::from_secs(1),
+            ..HardenedUnixListenerConfig::default()
+        },
+    )
+    .expect("vincular listener com semáforo=1");
+
+    let (cap_server, cap_sk, cap_gk) =
+        build_minimal_uds_gateway_and_keys(Duration::from_millis(150));
+    let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
+    let cap_task = tokio::spawn(async move {
+        cap_server
+            .serve_unix_with_shutdown(
+                cap_listener,
+                async move {
+                    let _ = cap_rx.await;
+                },
+                None,
+            )
+            .await
+    });
+
+    let mut holder = StdUnixStream::connect(&cap_sock).expect("ocupar único permit do semáforo");
+    holder
+        .write_all(b"POST /v1/attestations HTTP/1.1\r\n")
+        .unwrap();
+    holder.flush().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let cap_sock_overflow = cap_sock.clone();
+    let cap_sk_overflow = cap_sk.clone();
+    let cap_gk_overflow = cap_gk.clone();
+    let overflow_err = tokio::task::spawn_blocking(move || {
+        let client = GatewayHttpClient::new(GatewayClientConfig {
+            endpoint: GatewayEndpoint::UnixSocket(cap_sock_overflow),
+            host_header: "pix-gateway.internal".into(),
+            connect_timeout: Duration::from_secs(1),
+            io_timeout: Duration::from_secs(1),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            client_auth: GatewayClientAuth::new("uds-node", cap_sk_overflow).unwrap(),
+            gateway_keys: cap_gk_overflow,
+        })
+        .unwrap();
+        client.get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+    })
+    .await
+    .unwrap()
+    .expect_err("conexão excedente acima de max_concurrent_connections deve falhar fechado");
+    assert!(
+        matches!(
+            overflow_err,
+            BcbError::InvalidGatewayResponse(_) | BcbError::GatewayTransport(_)
+        ),
+        "esperada rejeição fail-closed por saturação do semáforo, obtido: {overflow_err:?}"
+    );
+
+    // Aguarda despejo do cliente lento por read_timeout (150ms) e confirma recuperação.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(holder);
+
+    let cap_sock_recover = cap_sock.clone();
+    let recover_resp = tokio::task::spawn_blocking(move || {
+        let client = GatewayHttpClient::new(GatewayClientConfig {
+            endpoint: GatewayEndpoint::UnixSocket(cap_sock_recover),
+            host_header: "pix-gateway.internal".into(),
+            connect_timeout: Duration::from_secs(1),
+            io_timeout: Duration::from_secs(1),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            client_auth: GatewayClientAuth::new("uds-node", cap_sk).unwrap(),
+            gateway_keys: cap_gk,
+        })
+        .unwrap();
+        client.get_attestations(&GatewayAttestationsRequest {
+            environment: Environment::Pix,
+        })
+    })
+    .await
+    .unwrap()
+    .expect("após liberação do semáforo por timeout, cliente legítimo deve suceder");
+    assert!(recover_resp.attestations.is_empty());
+
+    let _ = cap_tx.send(());
+    cap_task
+        .await
+        .unwrap()
+        .expect("encerrar servidor de semáforo");
+    let _ = std::fs::remove_dir_all(&base);
 }

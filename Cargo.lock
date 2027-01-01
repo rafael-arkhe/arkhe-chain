@@ -1858,6 +1858,7 @@ dependencies = [
  "anyhow",
  "arkhe-pix-bcb",
  "arkhe-pix-bcb-native",
+ "arkhe-safety-transport",
  "arkhe-verify-core",
  "base64 0.22.1",
  "clap",
@@ -1867,13 +1868,13 @@ dependencies = [
  "hex",
  "p256",
  "rand_core 0.6.4",
- "rustix 1.1.7",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "signature 2.2.0",
  "thiserror 2.0.21",
+ "tokio",
  "x509-cert 0.2.5",
 ]
 
