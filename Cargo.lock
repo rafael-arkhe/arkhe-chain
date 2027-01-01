@@ -592,6 +592,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-pqc-core",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
  "arkhe-supervisor",
  "arkhe-tee",
  "arkhe-telemetry",
