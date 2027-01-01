@@ -30,6 +30,7 @@ export const USF_AGI_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
 export const USF_AGI_ORIGINAL_RC4_STATUS = 'NOT_RECOVERED' as const;
 export const USF_AGI_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
 export const USF_AGI_MAX_AGE_LIMIT_SECONDS = 86_400 as const;
+export const USF_AGI_O06_REQUIRED_COUNT = 48 as const;
 export const USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED = 0.85 as const;
 export const USF_AGI_MAX_ECE_VERIFIED = 0.05 as const;
 export const USF_AGI_MAX_BRIER_VERIFIED = 0.15 as const;
@@ -653,6 +654,13 @@ export type UsfAgiContainmentControlInput = {
   readonly graduatedStage?: UsfAgiGraduatedStage;
 };
 
+export type UsfAgiModelHashDiff = {
+  readonly currentPinnedDigest: string | null;
+  readonly candidateDigest: string;
+  readonly status: 'NEW_PIN' | 'UNCHANGED' | 'CHANGED' | 'INVALID_CANDIDATE';
+  readonly labelPtBr: string;
+};
+
 export type UsfAgiModelPromotionInput = {
   readonly modelId: string;
   readonly operation: UsfAgiModelRegistryOp;
@@ -661,12 +669,19 @@ export type UsfAgiModelPromotionInput = {
   readonly freezeGateStatus: string;
   readonly evidenceDigest: string;
   readonly currentHash?: string;
+  readonly currentPinnedDigest?: string | null;
   readonly candidateHash?: string;
   readonly o06Passed48Of48?: boolean;
   readonly freezeGateAuthorized?: boolean;
   readonly step2Confirmed?: boolean;
   readonly telemetryTau?: UsfAgiEpistemicTau;
   readonly o06PassedCount?: number;
+  readonly o06TotalCount?: number;
+};
+
+export type UsfAgiModelPromotionValidationResult = UsfAgiModalValidationResult & {
+  readonly blockedByO06Gate: boolean;
+  readonly hashDiff: UsfAgiModelHashDiff;
 };
 
 export type UsfAgiJcsExportPayload = {
@@ -2377,9 +2392,54 @@ export function validateAgiContainmentControl(
   };
 }
 
+export function computeUsfAgiModelHashDiff(
+  currentPinnedDigest: string | null | undefined,
+  candidateDigest: string,
+): UsfAgiModelHashDiff {
+  const normalizedCurrent =
+    typeof currentPinnedDigest === 'string' && currentPinnedDigest.trim().length > 0
+      ? currentPinnedDigest.trim()
+      : null;
+  const normalizedCandidate = candidateDigest.trim();
+
+  if (!isValidCanonicalSha256Digest(normalizedCandidate)) {
+    return {
+      currentPinnedDigest: normalizedCurrent,
+      candidateDigest: normalizedCandidate,
+      status: 'INVALID_CANDIDATE',
+      labelPtBr: 'Candidato SHA-256 inválido ou placeholder (bloqueado fail-closed)',
+    };
+  }
+
+  if (!normalizedCurrent) {
+    return {
+      currentPinnedDigest: null,
+      candidateDigest: normalizedCandidate,
+      status: 'NEW_PIN',
+      labelPtBr: 'Novo pin (nenhum digest previamente fixado no ModelRegistry)',
+    };
+  }
+
+  if (normalizedCurrent === normalizedCandidate) {
+    return {
+      currentPinnedDigest: normalizedCurrent,
+      candidateDigest: normalizedCandidate,
+      status: 'UNCHANGED',
+      labelPtBr: 'Inalterado (digest candidato idêntico ao digest atualmente fixado)',
+    };
+  }
+
+  return {
+    currentPinnedDigest: normalizedCurrent,
+    candidateDigest: normalizedCandidate,
+    status: 'CHANGED',
+    labelPtBr: 'Delta de hash detectado (digest candidato substitui digest fixado)',
+  };
+}
+
 export function validateAgiModelPromotion(
   input: UsfAgiModelPromotionInput,
-): UsfAgiModalValidationResult {
+): UsfAgiModelPromotionValidationResult {
   const errors: string[] = [];
   if (!input.modelId.trim()) {
     errors.push('Identificador do modelo no ModelRegistry é obrigatório.');
@@ -2398,8 +2458,9 @@ export function validateAgiModelPromotion(
         : 'Digest de evidência SHA-256 inválido (formato sha256:<64 hex>).',
     );
   }
-  const trimmedCurrent = (input.currentHash ?? '').trim();
-  const trimmedCandidate = (input.candidateHash ?? '').trim();
+  const trimmedCurrent = (input.currentHash ?? input.currentPinnedDigest ?? '').trim();
+  const trimmedCandidate = (input.candidateHash ?? input.evidenceDigest).trim();
+  const hashDiff = computeUsfAgiModelHashDiff(trimmedCurrent || null, trimmedCandidate);
   if (!isValidCanonicalSha256Digest(trimmedCurrent)) {
     errors.push(
       isPlaceholderSha256Digest(trimmedCurrent)
@@ -2421,17 +2482,19 @@ export function validateAgiModelPromotion(
       `Promoção bloqueada em modo fail-closed: tau=${input.telemetryTau} exige VERIFIED.`,
     );
   }
-  if (
-    input.o06PassedCount !== undefined &&
-    input.o06PassedCount < USF_AGI_O06_TOTAL_ITEMS
-  ) {
+  const o06Total = input.o06TotalCount ?? USF_AGI_O06_TOTAL_ITEMS;
+  const o06CountFailed =
+    (input.o06PassedCount !== undefined && input.o06PassedCount < o06Total) ||
+    o06Total !== USF_AGI_O06_TOTAL_ITEMS;
+  if (o06CountFailed) {
     errors.push(
-      `Checklist O-06 incompleto (${input.o06PassedCount}/${USF_AGI_O06_TOTAL_ITEMS}): promoção no ModelRegistry bloqueada.`,
+      `Checklist O-06 incompleto (${input.o06PassedCount ?? 0}/${o06Total}): promoção no ModelRegistry bloqueada.`,
     );
   }
   if (!input.o06Passed48Of48) {
     errors.push('Portão O-06 (48/48) não atingido: exige o06_passed_48_of_48=true.');
   }
+  const blockedByO06Gate = o06CountFailed || !input.o06Passed48Of48;
   if (input.pendingGatesCount > 0) {
     errors.push(`Existem ${input.pendingGatesCount} gate(s) normativo(s) pendente(s) no ModelRegistry.`);
   }
@@ -2452,6 +2515,8 @@ export function validateAgiModelPromotion(
     return {
       allowed: true,
       verdict: 'ALLOWED',
+      blockedByO06Gate: false,
+      hashDiff,
       errors: [],
       summary_pt_br: `Proposta ${input.operation} validada para ${input.modelId.trim()} (${input.expressivity}) com O-06 (48/48) e etapa 2 confirmada.`,
     };
@@ -2459,8 +2524,7 @@ export function validateAgiModelPromotion(
 
   const isNormativeBlock =
     (input.telemetryTau !== undefined && input.telemetryTau !== 'VERIFIED') ||
-    (input.o06PassedCount !== undefined && input.o06PassedCount < USF_AGI_O06_TOTAL_ITEMS) ||
-    !input.o06Passed48Of48 ||
+    blockedByO06Gate ||
     !input.freezeGateAuthorized ||
     input.freezeGateStatus === USF_AGI_FREEZE_GATE_STATUS ||
     input.freezeGateStatus === USF_AGI_FREEZE_GATE_LABEL ||
@@ -2470,6 +2534,8 @@ export function validateAgiModelPromotion(
   return {
     allowed: false,
     verdict: isNormativeBlock ? 'BLOCKED_FAIL_CLOSED' : 'VALIDATION_ERROR',
+    blockedByO06Gate,
+    hashDiff,
     errors,
     summary_pt_br: `Operação ${input.operation} bloqueada em modo fail-closed (${errors.length} impedimento(s)).`,
   };

@@ -52,6 +52,7 @@ import {
   USF_AGI_POLICY_ENGINE_ID,
   USF_AGI_SIGNATURE_PROFILE,
   USF_AGI_VIEWS,
+  computeUsfAgiModelHashDiff,
   validateAgiContainmentControl,
   validateAgiDispatchAction,
   validateAgiModelPromotion,
@@ -386,6 +387,14 @@ export function UsfAgiStudio({
     promoGuard?.freeze_gate_authorized === true && activeFreezeGate === 'AUTHORIZED';
   const promoStep2CanSubmit =
     !busyModal && promoStep2Confirmed && promoO06Passed && promoFreezeAuthorized;
+  const promoHashDiff = useMemo(
+    () =>
+      computeUsfAgiModelHashDiff(
+        promoGuard?.current_hash,
+        promoGuard?.candidate_hash ?? promoDigest,
+      ),
+    [promoGuard?.current_hash, promoGuard?.candidate_hash, promoDigest],
+  );
   const auditBundle = verified?.snapshot.audit_proof_bundle ?? null;
   const auditPqcEval = useMemo(
     () => (auditBundle ? evaluateEvidenceSignaturesFailClosed(auditBundle.evidence_signatures) : null),
@@ -3090,6 +3099,9 @@ export function UsfAgiStudio({
                   ) : (
                     'INDISPONIVEL_FAIL_CLOSED'
                   )}
+                </div>
+                <div>
+                  Estado ({promoHashDiff.status}): {promoHashDiff.labelPtBr}
                 </div>
               </dd>
             </div>

@@ -406,4 +406,38 @@ test('usf.telemetry.agi-studio.v2 shared JSON fixture parity (arkhe-ui <-> arkhe
     step2Confirmed: false,
   });
   assert.equal(noStep2.allowed, false);
+  assert.equal(noO06.blockedByO06Gate, true);
+  assert.equal(noO06.hashDiff.status, 'CHANGED');
+  assert.equal(noStep2.blockedByO06Gate, false);
+  assert.equal(noStep2.hashDiff.status, 'CHANGED');
+
+  assert.equal(agi.computeUsfAgiModelHashDiff(current_hash, current_hash).status, 'UNCHANGED');
+  assert.equal(agi.computeUsfAgiModelHashDiff(null, candidate_hash).status, 'NEW_PIN');
+  assert.equal(
+    agi.computeUsfAgiModelHashDiff(current_hash, `sha256:${'0'.repeat(64)}`).status,
+    'INVALID_CANDIDATE',
+  );
+
+  // Consumer check: Modal 4 (agi-model-promotion) must enforce 2-step ConfirmDialog + O-06 + hash diff
+  const agiStudioSrc = readFileSync(join(here, '../components/usf-agi-studio.tsx'), 'utf8');
+  assert.ok(
+    agiStudioSrc.includes('id="agi-model-promotion-confirm-dialog"'),
+    'usf-agi-studio.tsx deve montar ConfirmDialog 2 etapas para agi-model-promotion',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-o06-status"'),
+    'usf-agi-studio.tsx deve exibir estado do gate O-06 (48/48) em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-testid="agi-promo-hash-diff"'),
+    'usf-agi-studio.tsx deve exibir diff de hash SHA-256 em Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('computeUsfAgiModelHashDiff'),
+    'usf-agi-studio.tsx deve consumir computeUsfAgiModelHashDiff no Modal 4',
+  );
+  assert.ok(
+    agiStudioSrc.includes('onConfirm={handleConfirmPromotionStep2}'),
+    'ConfirmDialog de Modal 4 deve delegar validação final a handleConfirmPromotionStep2',
+  );
 });
