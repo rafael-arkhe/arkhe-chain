@@ -42,6 +42,7 @@ on:
       - 'packaging/core/deploy/cloud/**'
       - 'packaging/core/deploy/cloud/migrations/**'
       - 'storage/sql/crates/arkhe-sql/**'
+      - 'storage/sql/crates/arkhe-sql-pool/**'
       - 'storage/sql/migrations/**'
       - 'verification/crates/arkhe-spdx-eval/**'
       - 'verification/crates/arkhe-verify-core/**'
