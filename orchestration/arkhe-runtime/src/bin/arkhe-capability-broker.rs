@@ -91,6 +91,9 @@ enum Commands {
         /// Allowed admin peer UID(s) for SO_PEERCRED authentication (defaults to broker EUID).
         #[arg(long)]
         allowed_admin_uid: Vec<u32>,
+        /// Allowed dispatch peer UID(s) for SO_PEERCRED authentication (defaults to `--agent-uid`).
+        #[arg(long)]
+        allowed_dispatch_uid: Vec<u32>,
         /// Allowed worker module ID(s) for payment evidence authorization.
         #[arg(long, default_value = "ap2-payment-worker")]
         allowed_module: Vec<String>,
@@ -242,6 +245,7 @@ async fn run_serve(
     kms_token_env: Option<String>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
+    mut allowed_dispatch_uids: Vec<u32>,
     allowed_modules: Vec<String>,
     runtime_url: Option<String>,
     runtime_token: Option<String>,
@@ -269,6 +273,9 @@ async fn run_serve(
     let broker_euid = enforce_l1_uid_separation(agent_uid)?;
     if allowed_admin_uids.is_empty() {
         allowed_admin_uids.push(broker_euid);
+    }
+    if allowed_dispatch_uids.is_empty() {
+        allowed_dispatch_uids.push(agent_uid);
     }
 
     let channels_raw = fs::read_to_string(&channels_config).map_err(|e| {
@@ -320,7 +327,8 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone()),
             )
         }
         JournalBackend::Postgres => {
@@ -340,7 +348,8 @@ async fn run_serve(
                     executor,
                     allowed_admin_uids.clone(),
                 )
-                .await?,
+                .await?
+                .with_allowed_dispatch_uids(allowed_dispatch_uids.clone()),
             )
         }
     };
@@ -356,6 +365,7 @@ async fn run_serve(
             "brokerEuid": broker_euid,
             "isolatedFromAgentUid": agent_uid,
             "allowedAdminUids": allowed_admin_uids,
+            "allowedDispatchUids": allowed_dispatch_uids,
             "journalBackend": state.backend_description,
             "adminSocket": admin_socket.display().to_string(),
             "dispatchSocket": dispatch_socket.display().to_string(),
@@ -396,6 +406,7 @@ async fn run_serve(
     _keys_dir: Option<PathBuf>,
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
+    _allowed_dispatch_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
     _runtime_url: Option<String>,
     _runtime_token: Option<String>,
@@ -467,6 +478,7 @@ async fn main() {
             kms_token_env,
             agent_uid,
             allowed_admin_uid,
+            allowed_dispatch_uid,
             allowed_module,
             runtime_url,
             runtime_token,
@@ -486,6 +498,7 @@ async fn main() {
                 kms_token_env,
                 agent_uid,
                 allowed_admin_uid,
+                allowed_dispatch_uid,
                 allowed_module,
                 runtime_url,
                 runtime_token,

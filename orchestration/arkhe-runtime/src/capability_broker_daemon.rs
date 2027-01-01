@@ -638,6 +638,7 @@ pub fn enforce_l1_uid_separation(agent_uid: u32) -> Result<u32, String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum BrokerAdminRequest {
     Status,
     Engage { reason: String },
@@ -1718,6 +1719,7 @@ pub struct BrokerDaemonState<R: PolicyResolver, X: AsyncCapabilityExecutor> {
     pub broker: AsyncCapabilityBroker<R, BrokerJournal, X>,
     pub backend_description: String,
     pub allowed_admin_uids: Vec<u32>,
+    pub allowed_dispatch_uids: Vec<u32>,
 }
 
 impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
@@ -1763,6 +1765,7 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         Ok(Self {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
+            allowed_dispatch_uids: allowed_admin_uids.clone(),
             allowed_admin_uids,
         })
     }
@@ -1815,6 +1818,7 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         Ok(Self {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
+            allowed_dispatch_uids: allowed_admin_uids.clone(),
             allowed_admin_uids,
         })
     }
@@ -1837,6 +1841,7 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         Ok(Self {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
+            allowed_dispatch_uids: allowed_admin_uids.clone(),
             allowed_admin_uids,
         })
     }
@@ -1857,8 +1862,22 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         Ok(Self {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
+            allowed_dispatch_uids: allowed_admin_uids.clone(),
             allowed_admin_uids,
         })
+    }
+
+    /// Configura explicitamente a lista de UIDs autorizados via `SO_PEERCRED`
+    /// para o socket Unix de dispatch (lista vazia falha fechado).
+    pub fn with_allowed_dispatch_uids(mut self, allowed_dispatch_uids: Vec<u32>) -> Self {
+        self.allowed_dispatch_uids = allowed_dispatch_uids;
+        self
+    }
+
+    /// Verifica em modo fail-closed se `peer_uid` está autorizado a enviar
+    /// requisições no socket de dispatch.
+    pub fn is_dispatch_uid_allowed(&self, peer_uid: u32) -> bool {
+        self.allowed_dispatch_uids.contains(&peer_uid)
     }
 
     /// Encerra de forma cooperativa o backend de journal (ex.: dreno e
@@ -2014,17 +2033,28 @@ pub mod unix_sockets {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::Semaphore;
 
     const MAX_LINE_BYTES: usize = 256 * 1024;
+    const DEFAULT_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
+    const DEFAULT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_CONCURRENT_SOCKET_CONNECTIONS: usize = 64;
 
     async fn read_bounded_line(stream: &mut UnixStream) -> Result<String, String> {
-        let mut reader = BufReader::new(stream);
+        read_bounded_line_with_timeout(stream, DEFAULT_SOCKET_READ_TIMEOUT).await
+    }
+
+    async fn read_bounded_line_with_timeout(
+        stream: &mut UnixStream,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let mut reader = BufReader::new(stream).take((MAX_LINE_BYTES + 1) as u64);
         let mut buf = Vec::new();
-        let n = reader
-            .read_until(b'\n', &mut buf)
+        let n = tokio::time::timeout(timeout, reader.read_until(b'\n', &mut buf))
             .await
+            .map_err(|_| "socket read timed out".to_owned())?
             .map_err(|e| format!("socket read error: {e}"))?;
         if n == 0 {
             return Err("empty request".into());
@@ -2033,6 +2063,19 @@ pub mod unix_sockets {
             return Err("request exceeds maximum size".into());
         }
         String::from_utf8(buf).map_err(|_| "request is not valid UTF-8".into())
+    }
+
+    async fn write_response_with_timeout(
+        stream: &mut UnixStream,
+        out: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        tokio::time::timeout(timeout, stream.write_all(out))
+            .await
+            .map_err(|_| "socket write timed out".to_owned())?
+            .map_err(|e| format!("socket write error: {e}"))?;
+        let _ = tokio::time::timeout(timeout, stream.shutdown()).await;
+        Ok(())
     }
 
     /// Bind a Unix domain socket with restrictive filesystem permissions.
@@ -2063,12 +2106,51 @@ pub mod unix_sockets {
         R: PolicyResolver + Send + Sync + 'static,
         X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
+        serve_admin_listener_with_limits(
+            listener,
+            state,
+            MAX_CONCURRENT_SOCKET_CONNECTIONS,
+            DEFAULT_SOCKET_READ_TIMEOUT,
+            DEFAULT_SOCKET_WRITE_TIMEOUT,
+        )
+        .await;
+    }
+
+    fn parse_admin_request_strict(raw: &str) -> Result<BrokerAdminRequest, String> {
+        let req = arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(raw)
+            .map_err(|e| format!("invalid admin JSON: {e}"))?;
+        if matches!(req, BrokerAdminRequest::Status | BrokerAdminRequest::Audit) {
+            let value = arkhe_verify_core::from_json_str_strict::<serde_json::Value>(raw)
+                .map_err(|e| format!("invalid admin JSON: {e}"))?;
+            if value.as_object().is_none_or(|obj| obj.len() != 1) {
+                return Err("invalid admin JSON: unknown field in unit admin command".to_owned());
+            }
+        }
+        Ok(req)
+    }
+
+    async fn serve_admin_listener_with_limits<R, X>(
+        listener: UnixListener,
+        state: Arc<BrokerDaemonState<R, X>>,
+        max_concurrent_connections: usize,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) where
+        R: PolicyResolver + Send + Sync + 'static,
+        X: AsyncCapabilityExecutor + Send + Sync + 'static,
+    {
+        let semaphore = Arc::new(Semaphore::new(max_concurrent_connections));
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
+                let _permit = permit;
                 let cred = match stream.peer_cred() {
                     Ok(c) => c,
                     Err(e) => {
@@ -2081,13 +2163,14 @@ pub mod unix_sockets {
                         };
                         if let Ok(mut out) = serde_json::to_vec(&resp) {
                             out.push(b'\n');
-                            let _ = stream.write_all(&out).await;
+                            let _ =
+                                write_response_with_timeout(&mut stream, &out, write_timeout).await;
                         }
                         return;
                     }
                 };
-                let resp = match read_bounded_line(&mut stream).await {
-                    Ok(line) => match serde_json::from_str::<BrokerAdminRequest>(line.trim()) {
+                let resp = match read_bounded_line_with_timeout(&mut stream, read_timeout).await {
+                    Ok(line) => match parse_admin_request_strict(line.trim()) {
                         Ok(req) => {
                             state
                                 .handle_admin_request(cred.uid(), cred.pid(), req)
@@ -2095,7 +2178,7 @@ pub mod unix_sockets {
                         }
                         Err(e) => BrokerAdminResponse {
                             ok: false,
-                            error: Some(format!("invalid admin JSON: {e}")),
+                            error: Some(e),
                             state: None,
                             audit: None,
                             operator: None,
@@ -2111,8 +2194,7 @@ pub mod unix_sockets {
                 };
                 if let Ok(mut out) = serde_json::to_vec(&resp) {
                     out.push(b'\n');
-                    let _ = stream.write_all(&out).await;
-                    let _ = stream.shutdown().await;
+                    let _ = write_response_with_timeout(&mut stream, &out, write_timeout).await;
                 }
             });
         }
@@ -2126,33 +2208,82 @@ pub mod unix_sockets {
         R: PolicyResolver + Send + Sync + 'static,
         X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
+        serve_dispatch_listener_with_limits(
+            listener,
+            state,
+            MAX_CONCURRENT_SOCKET_CONNECTIONS,
+            DEFAULT_SOCKET_READ_TIMEOUT,
+            DEFAULT_SOCKET_WRITE_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn serve_dispatch_listener_with_limits<R, X>(
+        listener: UnixListener,
+        state: Arc<BrokerDaemonState<R, X>>,
+        max_concurrent_connections: usize,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) where
+        R: PolicyResolver + Send + Sync + 'static,
+        X: AsyncCapabilityExecutor + Send + Sync + 'static,
+    {
+        let semaphore = Arc::new(Semaphore::new(max_concurrent_connections));
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                if stream.peer_cred().is_err() {
+                let _permit = permit;
+                let cred = match stream.peer_cred() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let resp = BrokerDispatchResponse {
+                            ok: false,
+                            receipt: None,
+                            error: Some("SO_PEERCRED unavailable on dispatch socket".into()),
+                        };
+                        if let Ok(mut out) = serde_json::to_vec(&resp) {
+                            out.push(b'\n');
+                            let _ =
+                                write_response_with_timeout(&mut stream, &out, write_timeout).await;
+                        }
+                        return;
+                    }
+                };
+                if !state.is_dispatch_uid_allowed(cred.uid()) {
                     let resp = BrokerDispatchResponse {
                         ok: false,
                         receipt: None,
-                        error: Some("SO_PEERCRED unavailable on dispatch socket".into()),
+                        error: Some(format!(
+                            "unauthorized dispatch peer UID {} (SO_PEERCRED rejected)",
+                            cred.uid()
+                        )),
                     };
                     if let Ok(mut out) = serde_json::to_vec(&resp) {
                         out.push(b'\n');
-                        let _ = stream.write_all(&out).await;
+                        let _ = write_response_with_timeout(&mut stream, &out, write_timeout).await;
                     }
                     return;
                 }
-                let resp = match read_bounded_line(&mut stream).await {
-                    Ok(line) => match serde_json::from_str::<BrokerDispatchRequest>(line.trim()) {
-                        Ok(req) => state.handle_dispatch_request(req).await,
-                        Err(e) => BrokerDispatchResponse {
-                            ok: false,
-                            receipt: None,
-                            error: Some(format!("invalid dispatch JSON: {e}")),
-                        },
-                    },
+                let resp = match read_bounded_line_with_timeout(&mut stream, read_timeout).await {
+                    Ok(line) => {
+                        match arkhe_verify_core::from_json_str_strict::<BrokerDispatchRequest>(
+                            line.trim(),
+                        ) {
+                            Ok(req) => state.handle_dispatch_request(req).await,
+                            Err(e) => BrokerDispatchResponse {
+                                ok: false,
+                                receipt: None,
+                                error: Some(format!("invalid dispatch JSON: {e}")),
+                            },
+                        }
+                    }
                     Err(e) => BrokerDispatchResponse {
                         ok: false,
                         receipt: None,
@@ -2161,8 +2292,7 @@ pub mod unix_sockets {
                 };
                 if let Ok(mut out) = serde_json::to_vec(&resp) {
                     out.push(b'\n');
-                    let _ = stream.write_all(&out).await;
-                    let _ = stream.shutdown().await;
+                    let _ = write_response_with_timeout(&mut stream, &out, write_timeout).await;
                 }
             });
         }
@@ -2182,13 +2312,13 @@ pub mod unix_sockets {
         let mut payload =
             serde_json::to_vec(req).map_err(|e| format!("failed encoding admin request: {e}"))?;
         payload.push(b'\n');
-        stream
-            .write_all(&payload)
+        tokio::time::timeout(DEFAULT_SOCKET_WRITE_TIMEOUT, stream.write_all(&payload))
             .await
+            .map_err(|_| "failed writing admin request: timed out".to_owned())?
             .map_err(|e| format!("failed writing admin request: {e}"))?;
-        stream
-            .shutdown()
+        tokio::time::timeout(DEFAULT_SOCKET_WRITE_TIMEOUT, stream.shutdown())
             .await
+            .map_err(|_| "failed half-closing admin socket: timed out".to_owned())?
             .map_err(|e| format!("failed half-closing admin socket: {e}"))?;
         let line = read_bounded_line(&mut stream).await?;
         serde_json::from_str(line.trim()).map_err(|e| format!("invalid admin response JSON: {e}"))
@@ -2208,16 +2338,402 @@ pub mod unix_sockets {
         let mut payload = serde_json::to_vec(req)
             .map_err(|e| format!("failed encoding dispatch request: {e}"))?;
         payload.push(b'\n');
-        stream
-            .write_all(&payload)
+        tokio::time::timeout(DEFAULT_SOCKET_WRITE_TIMEOUT, stream.write_all(&payload))
             .await
+            .map_err(|_| "failed writing dispatch request: timed out".to_owned())?
             .map_err(|e| format!("failed writing dispatch request: {e}"))?;
-        stream
-            .shutdown()
+        tokio::time::timeout(DEFAULT_SOCKET_WRITE_TIMEOUT, stream.shutdown())
             .await
+            .map_err(|_| "failed half-closing dispatch socket: timed out".to_owned())?
             .map_err(|e| format!("failed half-closing dispatch socket: {e}"))?;
         let line = read_bounded_line(&mut stream).await?;
         serde_json::from_str(line.trim())
             .map_err(|e| format!("invalid dispatch response JSON: {e}"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        struct NoopPolicyResolver;
+
+        impl PolicyResolver for NoopPolicyResolver {
+            fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+        }
+
+        struct NoopExecutor;
+
+        #[async_trait]
+        impl AsyncCapabilityExecutor for NoopExecutor {
+            async fn execute(&self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+                Err("noop executor".into())
+            }
+
+            async fn execute_payment(
+                &self,
+                _intent: &WorkIntent,
+                _execution: &PaymentExecution,
+            ) -> Result<Vec<u8>, String> {
+                Err("noop executor".into())
+            }
+        }
+
+        fn make_test_state(
+            tmp_dir: &Path,
+            allowed_admin_uids: Vec<u32>,
+            allowed_dispatch_uids: Vec<u32>,
+        ) -> Arc<BrokerDaemonState<NoopPolicyResolver, NoopExecutor>> {
+            let db_path = tmp_dir.join("journal.sqlite");
+            let state = BrokerDaemonState::open_halted(
+                &db_path,
+                NoopPolicyResolver,
+                NoopExecutor,
+                allowed_admin_uids,
+            )
+            .expect("open_halted deve inicializar em modo fail-closed")
+            .with_allowed_dispatch_uids(allowed_dispatch_uids);
+            Arc::new(state)
+        }
+
+        fn unique_tmp_dir(prefix: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("deve criar diretório temporário");
+            dir
+        }
+
+        async fn send_raw_line(socket_path: &Path, raw: &[u8]) -> Result<String, String> {
+            let mut stream = UnixStream::connect(socket_path)
+                .await
+                .map_err(|e| format!("connect error: {e}"))?;
+            stream
+                .write_all(raw)
+                .await
+                .map_err(|e| format!("write error: {e}"))?;
+            stream
+                .shutdown()
+                .await
+                .map_err(|e| format!("shutdown error: {e}"))?;
+            read_bounded_line_with_timeout(&mut stream, Duration::from_secs(2)).await
+        }
+
+        #[test]
+        fn broker_admin_request_strict_json_rejects_unknown_and_duplicate_fields() {
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"status"}"#
+                ),
+                Ok(BrokerAdminRequest::Status)
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"maintenance"}"#
+                ),
+                Ok(BrokerAdminRequest::Engage { ref reason }) if reason == "maintenance"
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"disengage","reason":"ready"}"#
+                ),
+                Ok(BrokerAdminRequest::Disengage { ref reason }) if reason == "ready"
+            ));
+            assert!(matches!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"audit"}"#
+                ),
+                Ok(BrokerAdminRequest::Audit)
+            ));
+
+            // Unknown fields must be rejected (#[serde(deny_unknown_fields)] + strict unit check).
+            assert!(
+                parse_admin_request_strict(r#"{"command":"status","extra":true}"#).is_err(),
+                "campos desconhecidos em Status devem ser rejeitados"
+            );
+            assert!(
+                parse_admin_request_strict(r#"{"command":"audit","extra":true}"#).is_err(),
+                "campos desconhecidos em Audit devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"halt","unexpected":42}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Engage devem ser rejeitados"
+            );
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"disengage","reason":"ready","unexpected":42}"#
+                )
+                .is_err(),
+                "campos desconhecidos em Disengage devem ser rejeitados"
+            );
+
+            // Duplicate keys must be rejected by from_json_str_strict.
+            assert!(
+                arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                    r#"{"command":"engage","reason":"a","reason":"b"}"#
+                )
+                .is_err(),
+                "chaves duplicadas em BrokerAdminRequest devem ser rejeitadas"
+            );
+        }
+
+        #[tokio::test]
+        async fn read_bounded_line_enforces_size_limit_and_timeout() {
+            // 1. Oversized payload without newline is bounded by `.take((MAX_LINE_BYTES + 1) as u64)`
+            //    and rejected immediately without waiting for EOF.
+            let (mut server_side, mut client_side) =
+                UnixStream::pair().expect("UnixStream::pair deve funcionar");
+            let writer = tokio::spawn(async move {
+                let oversized = vec![b'a'; MAX_LINE_BYTES + 64];
+                let _ = client_side.write_all(&oversized).await;
+                // Keep socket open to prove server does NOT wait for EOF/newline.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+            let err = read_bounded_line_with_timeout(&mut server_side, Duration::from_millis(500))
+                .await
+                .expect_err("payload acima de MAX_LINE_BYTES deve falhar");
+            assert!(
+                err.contains("request exceeds maximum size"),
+                "erro inesperado para payload oversized: {err}"
+            );
+            writer.abort();
+
+            // 2. Idle peer triggers read timeout.
+            let (mut server_side, _idle_client) =
+                UnixStream::pair().expect("UnixStream::pair deve funcionar");
+            let err = read_bounded_line_with_timeout(&mut server_side, Duration::from_millis(50))
+                .await
+                .expect_err("peer ocioso deve estourar read_timeout");
+            assert!(
+                err.contains("socket read timed out"),
+                "erro inesperado para timeout de leitura: {err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn write_response_with_timeout_bounds_stalled_peer() {
+            let (mut server_side, _stalled_client) =
+                UnixStream::pair().expect("UnixStream::pair deve funcionar");
+            // Large buffer exceeds kernel Unix socket send buffer when peer never reads.
+            let large_payload = vec![b'x'; 8 * 1024 * 1024];
+            let err = write_response_with_timeout(
+                &mut server_side,
+                &large_payload,
+                Duration::from_millis(50),
+            )
+            .await
+            .expect_err("escrita em peer travado deve estourar write_timeout");
+            assert!(
+                err.contains("socket write timed out"),
+                "erro inesperado para timeout de escrita: {err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn serve_admin_listener_rejects_unknown_fields_and_duplicate_keys() {
+            let tmp = unique_tmp_dir("arkhe-broker-admin-strict");
+            let sock = tmp.join("admin.sock");
+            let my_uid = current_effective_uid().expect("deve obter EUID atual");
+            let state = make_test_state(&tmp, vec![my_uid], vec![my_uid]);
+            let listener = bind_restricted_socket(&sock, 0o600).expect("bind admin socket");
+            let task = tokio::spawn(serve_admin_listener(listener, Arc::clone(&state)));
+
+            // Unknown field rejected
+            let raw_resp = send_raw_line(&sock, br#"{"command":"status","rogue":1}"#)
+                .await
+                .expect("deve receber resposta JSON de erro");
+            let resp: BrokerAdminResponse =
+                serde_json::from_str(raw_resp.trim()).expect("resposta válida");
+            assert!(!resp.ok);
+            assert!(resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid admin JSON"));
+
+            // Duplicate key rejected
+            let dup_resp = send_raw_line(&sock, br#"{"command":"status","command":"audit"}"#)
+                .await
+                .expect("deve receber resposta JSON de erro");
+            let resp: BrokerAdminResponse =
+                serde_json::from_str(dup_resp.trim()).expect("resposta válida");
+            assert!(!resp.ok);
+            assert!(resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid admin JSON"));
+
+            task.abort();
+            state.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn serve_dispatch_listener_enforces_allowed_dispatch_uids_and_strict_json() {
+            let tmp = unique_tmp_dir("arkhe-broker-dispatch-uid");
+            let my_uid = current_effective_uid().expect("deve obter EUID atual");
+
+            // 1. Unauthorized UID (allowlist does not contain my_uid) -> rejected fail-closed.
+            let unauth_sock = tmp.join("dispatch-unauth.sock");
+            let unauth_state = make_test_state(&tmp, vec![my_uid], vec![my_uid.wrapping_add(1234)]);
+            let unauth_listener =
+                bind_restricted_socket(&unauth_sock, 0o660).expect("bind dispatch socket");
+            let unauth_task = tokio::spawn(serve_dispatch_listener(
+                unauth_listener,
+                Arc::clone(&unauth_state),
+            ));
+
+            let raw_resp = send_raw_line(&unauth_sock, b"{}\n")
+                .await
+                .expect("deve receber resposta de rejeição de UID");
+            let resp: BrokerDispatchResponse =
+                serde_json::from_str(raw_resp.trim()).expect("resposta válida");
+            assert!(!resp.ok);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("unauthorized dispatch peer UID"),
+                "erro esperado de UID não autorizado, obtido: {:?}",
+                resp.error
+            );
+            unauth_task.abort();
+            unauth_state.shutdown().await;
+
+            // 2. Empty allowed_dispatch_uids -> fail-closed rejection.
+            let empty_dir = unique_tmp_dir("arkhe-broker-dispatch-empty");
+            let empty_sock = empty_dir.join("dispatch-empty.sock");
+            let empty_state = make_test_state(&empty_dir, vec![my_uid], Vec::new());
+            let empty_listener =
+                bind_restricted_socket(&empty_sock, 0o660).expect("bind empty dispatch socket");
+            let empty_task = tokio::spawn(serve_dispatch_listener(
+                empty_listener,
+                Arc::clone(&empty_state),
+            ));
+            let raw_resp = send_raw_line(&empty_sock, b"{}\n")
+                .await
+                .expect("deve receber resposta de rejeição fail-closed");
+            let resp: BrokerDispatchResponse =
+                serde_json::from_str(raw_resp.trim()).expect("resposta válida");
+            assert!(!resp.ok);
+            assert!(resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unauthorized dispatch peer UID"));
+            empty_task.abort();
+            empty_state.shutdown().await;
+            let _ = std::fs::remove_dir_all(&empty_dir);
+
+            // 3. Authorized UID sending duplicate JSON keys -> rejected by from_json_str_strict.
+            let auth_dir = unique_tmp_dir("arkhe-broker-dispatch-auth");
+            let auth_sock = auth_dir.join("dispatch-auth.sock");
+            let auth_state = make_test_state(&auth_dir, vec![my_uid], vec![my_uid]);
+            let auth_listener =
+                bind_restricted_socket(&auth_sock, 0o660).expect("bind auth dispatch socket");
+            let auth_task = tokio::spawn(serve_dispatch_listener(
+                auth_listener,
+                Arc::clone(&auth_state),
+            ));
+            let raw_resp = send_raw_line(&auth_sock, br#"{"intent":null,"intent":null}"#)
+                .await
+                .expect("deve receber erro de JSON estrito");
+            let resp: BrokerDispatchResponse =
+                serde_json::from_str(raw_resp.trim()).expect("resposta válida");
+            assert!(!resp.ok);
+            assert!(resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid dispatch JSON"));
+
+            auth_task.abort();
+            auth_state.shutdown().await;
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn accept_loops_enforce_semaphore_concurrency_cap_fail_closed() {
+            let tmp = unique_tmp_dir("arkhe-broker-sem");
+            let admin_sock = tmp.join("admin.sock");
+            let dispatch_sock = tmp.join("dispatch.sock");
+            let my_uid = current_effective_uid().expect("deve obter EUID atual");
+            let state = make_test_state(&tmp, vec![my_uid], vec![my_uid]);
+
+            // Cap both listeners at 1 concurrent connection and a 2-second read timeout.
+            let admin_listener = bind_restricted_socket(&admin_sock, 0o600).expect("bind admin");
+            let dispatch_listener =
+                bind_restricted_socket(&dispatch_sock, 0o660).expect("bind dispatch");
+            let admin_task = tokio::spawn(serve_admin_listener_with_limits(
+                admin_listener,
+                Arc::clone(&state),
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            ));
+            let dispatch_task = tokio::spawn(serve_dispatch_listener_with_limits(
+                dispatch_listener,
+                Arc::clone(&state),
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            ));
+
+            // Hold the single admin permit with an idle client.
+            let idle_admin = UnixStream::connect(&admin_sock)
+                .await
+                .expect("primeiro cliente admin conecta");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Second concurrent admin connection must be dropped immediately (EOF / empty request).
+            let mut overflow_admin = UnixStream::connect(&admin_sock)
+                .await
+                .expect("segundo cliente admin abre socket");
+            let err =
+                read_bounded_line_with_timeout(&mut overflow_admin, Duration::from_millis(300))
+                    .await
+                    .expect_err("excesso de conexões admin deve ser encerrado imediatamente");
+            assert!(
+                err.contains("empty request") || err.contains("socket read error"),
+                "erro inesperado no overflow admin: {err}"
+            );
+
+            // Releasing the first client frees the permit for subsequent requests.
+            drop(idle_admin);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let status_resp = send_admin_command(&admin_sock, &BrokerAdminRequest::Status)
+                .await
+                .expect("após liberar permit, admin deve responder normalmente");
+            assert!(status_resp.ok);
+
+            // Same semaphore enforcement on dispatch listener.
+            let idle_dispatch = UnixStream::connect(&dispatch_sock)
+                .await
+                .expect("primeiro cliente dispatch conecta");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let mut overflow_dispatch = UnixStream::connect(&dispatch_sock)
+                .await
+                .expect("segundo cliente dispatch abre socket");
+            let err =
+                read_bounded_line_with_timeout(&mut overflow_dispatch, Duration::from_millis(300))
+                    .await
+                    .expect_err("excesso de conexões dispatch deve ser encerrado imediatamente");
+            assert!(
+                err.contains("empty request") || err.contains("socket read error"),
+                "erro inesperado no overflow dispatch: {err}"
+            );
+
+            drop(idle_dispatch);
+            admin_task.abort();
+            dispatch_task.abort();
+            state.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }
