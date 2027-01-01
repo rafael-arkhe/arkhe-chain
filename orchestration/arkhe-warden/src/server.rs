@@ -1005,3 +1005,192 @@ pub async fn serve_unix_socket(
     let sweep_interval = Duration::from_millis((bound_ms / 2).clamp(10, 500));
     serve_unix_socket_with_sweep_interval(socket_path, engine, shutdown, sweep_interval).await
 }
+
+#[cfg(test)]
+mod pqc_hybrid_tests {
+    use super::*;
+    use crate::protocol::{
+        ResetLatchOrder, WardenPqcPolicy, WardenSignatureAlgorithm, WARDEN_GLOBAL_ADDRESS,
+    };
+    use ed25519_dalek::SigningKey;
+
+    fn test_reset_order(order_id: &str, now_secs: u64) -> ResetLatchOrder {
+        ResetLatchOrder {
+            order_id: order_id.to_string(),
+            issuer: "safety-officer-pqc".to_string(),
+            target_address: WARDEN_GLOBAL_ADDRESS.to_string(),
+            role: AuthorityRole::SafetyOfficer,
+            reason: "reset auditado com assinatura PQC".to_string(),
+            issued_at: now_secs,
+            ttl_secs: 120,
+        }
+    }
+
+    fn test_peer_policy() -> (WardenPeerPolicy, WardenPeerCredentials) {
+        let policy = WardenPeerPolicy::new(vec![1000], vec![1500], vec![2000], None)
+            .expect("valid peer policy");
+        let peer = WardenPeerCredentials {
+            uid: 2000,
+            gid: 2000,
+            pid: Some(4242),
+        };
+        (policy, peer)
+    }
+
+    #[tokio::test]
+    async fn warden_engine_pqc_strict_accepts_hybrid_and_ml_dsa_65_and_rejects_downgrade_and_partial(
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("warden-pqc-strict.sqlite");
+        let (policy, peer) = test_peer_policy();
+
+        let ed_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let (ml_pk, ml_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x22u8; 32]);
+
+        let mut authorities = BTreeMap::new();
+        authorities.insert(
+            "safety-officer-pqc".to_string(),
+            TrustedWardenAuthorityKey::hybrid(
+                ed_sk.verifying_key(),
+                ml_pk.to_bytes().to_vec(),
+                Some(AuthorityRole::SafetyOfficer),
+            ),
+        );
+
+        let engine = WardenEngine::open_halted(&db_path, policy)
+            .expect("open halted")
+            .with_trusted_hybrid_authorities(authorities, WardenPqcPolicy::PqcStrict);
+
+        let now = u64::try_from(unix_now()).unwrap_or(1_700_000_000);
+
+        // 1. Downgrade clássico ED25519 isolado DEVE falhar fail-closed sob PqcStrict.
+        let legacy_ed = test_reset_order("ord-downgrade-ed", now)
+            .sign(&ed_sk)
+            .expect("sign ed25519");
+        let downgrade_err = engine
+            .reset_with_signed_order(peer, legacy_ed)
+            .await
+            .expect_err("ED25519 isolado deve ser rejeitado sob PqcStrict");
+        assert!(
+            matches!(downgrade_err, WardenError::InvalidOrderSignature { .. }),
+            "erro inesperado em downgrade: {downgrade_err:?}"
+        );
+
+        // 2. Assinatura híbrida parcial (sem componente ML-DSA-65) DEVE falhar fail-closed.
+        let mut partial_missing_ml = test_reset_order("ord-partial-missing-ml", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        partial_missing_ml.ml_dsa_65_signature_hex = None;
+        let partial_err = engine
+            .reset_with_signed_order(peer, partial_missing_ml)
+            .await
+            .expect_err("híbrida sem ML-DSA-65 deve falhar");
+        assert!(matches!(
+            partial_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 3. Assinatura híbrida com componente ML-DSA-65 corrompido DEVE falhar fail-closed.
+        let mut corrupted_ml = test_reset_order("ord-corrupted-ml", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        let mut ml_bytes = hex::decode(corrupted_ml.ml_dsa_65_signature_hex.as_ref().unwrap())
+            .expect("decode ml sig");
+        ml_bytes[0] ^= 0xff;
+        corrupted_ml.ml_dsa_65_signature_hex = Some(hex::encode(ml_bytes));
+        let corrupted_ml_err = engine
+            .reset_with_signed_order(peer, corrupted_ml)
+            .await
+            .expect_err("híbrida com ML-DSA-65 corrompido deve falhar");
+        assert!(matches!(
+            corrupted_ml_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 4. Assinatura híbrida com componente Ed25519 corrompido DEVE falhar fail-closed.
+        let mut corrupted_ed = test_reset_order("ord-corrupted-ed", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        let mut ed_bytes = hex::decode(&corrupted_ed.signature_hex).expect("decode ed sig");
+        ed_bytes[0] ^= 0xff;
+        corrupted_ed.signature_hex = hex::encode(ed_bytes);
+        let corrupted_ed_err = engine
+            .reset_with_signed_order(peer, corrupted_ed)
+            .await
+            .expect_err("híbrida com Ed25519 corrompido deve falhar");
+        assert!(matches!(
+            corrupted_ed_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 5. Contexto FIPS 204 vazio DEVE falhar fail-closed.
+        let mut empty_ctx = test_reset_order("ord-empty-ctx", now)
+            .sign_ml_dsa_65(&ml_sk)
+            .expect("sign ml-dsa-65");
+        empty_ctx.fips204_context = Some(String::new());
+        let empty_ctx_err = engine
+            .reset_with_signed_order(peer, empty_ctx)
+            .await
+            .expect_err("contexto FIPS 204 vazio deve falhar");
+        assert!(matches!(
+            empty_ctx_err,
+            WardenError::InvalidOrderSignature { .. }
+        ));
+
+        // 6. Assinatura válida HYBRID_ED25519_ML_DSA_65 DEVE ser aceita.
+        let valid_hybrid = test_reset_order("ord-valid-hybrid", now)
+            .sign_hybrid(&ed_sk, &ml_sk)
+            .expect("sign hybrid");
+        assert_eq!(
+            valid_hybrid.algorithm,
+            WardenSignatureAlgorithm::HybridEd25519MlDsa65
+        );
+        let state = engine
+            .reset_with_signed_order(peer, valid_hybrid)
+            .await
+            .expect("assinatura híbrida válida deve resetar latch");
+        assert!(!state.halted);
+
+        // 7. Assinatura válida ML_DSA_65 pura DEVE ser aceita.
+        let valid_ml = test_reset_order("ord-valid-ml-dsa-65", now)
+            .sign_ml_dsa_65(&ml_sk)
+            .expect("sign ml-dsa-65");
+        assert_eq!(valid_ml.algorithm, WardenSignatureAlgorithm::MlDsa65);
+        let state = engine
+            .reset_with_signed_order(peer, valid_ml)
+            .await
+            .expect("assinatura ML-DSA-65 válida deve ser aceita");
+        assert!(!state.halted);
+    }
+
+    #[tokio::test]
+    async fn warden_engine_legacy_policy_explicitly_allows_ed25519_pre_2028() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("warden-pqc-legacy.sqlite");
+        let (policy, peer) = test_peer_policy();
+
+        let ed_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let mut authorities = BTreeMap::new();
+        authorities.insert(
+            "safety-officer-pqc".to_string(),
+            TrustedWardenAuthorityKey::legacy_ed25519(
+                ed_sk.verifying_key(),
+                Some(AuthorityRole::SafetyOfficer),
+            ),
+        );
+
+        let engine = WardenEngine::open_halted(&db_path, policy)
+            .expect("open halted")
+            .with_trusted_hybrid_authorities(authorities, WardenPqcPolicy::LegacyAllowEd25519);
+
+        let now = u64::try_from(unix_now()).unwrap_or(1_700_000_000);
+        let legacy_ed = test_reset_order("ord-legacy-ok", now)
+            .sign(&ed_sk)
+            .expect("sign ed25519");
+        let state = engine
+            .reset_with_signed_order(peer, legacy_ed)
+            .await
+            .expect("ED25519 deve ser aceito apenas sob política legada explícita");
+        assert!(!state.halted);
+    }
+}

@@ -363,9 +363,117 @@ func (v *StaticHybridVerifier) SetReady(ready bool) {
 	v.ready = ready
 }
 
+func resolveEvidenceFIPS204Context(raw string) ([]byte, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%w: fips204_context obrigatório e não vazio para assinatura PQC", ErrSignatureInvalid)
+	}
+	if len(raw) > MaxFIPS204ContextLen {
+		return nil, fmt.Errorf("%w: fips204_context excede limite máximo de %d bytes", ErrSignatureInvalid, MaxFIPS204ContextLen)
+	}
+	return []byte(raw), nil
+}
+
 // VerifyDetached valida algoritmo, política PQC, chaves e assinaturas sobre os bytes JCS.
-func (v *StaticHybridVerifier) VerifyDetached(_ context.Context, _ DetachedSignature, _ []byte) error {
-	return ErrNotImplemented
+func (v *StaticHybridVerifier) VerifyDetached(_ context.Context, sig DetachedSignature, canonicalPayload []byte) error {
+	if v == nil {
+		return ErrSignatureInvalid
+	}
+	if !IsSupportedSignatureAlgorithm(sig.Algorithm) {
+		return fmt.Errorf("%w: algoritmo não autorizado %q", ErrSignatureInvalid, sig.Algorithm)
+	}
+	if strings.TrimSpace(sig.KeyID) == "" {
+		return fmt.Errorf("%w: key_id é obrigatório", ErrSignatureInvalid)
+	}
+
+	v.mu.RLock()
+	pub, ok := v.keys[sig.KeyID]
+	policy := v.policy
+	mlVerify := v.mlDSA65Verify
+	v.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: chave pública %q desconhecida", ErrSignatureInvalid, sig.KeyID)
+	}
+
+	switch sig.Algorithm {
+	case SignatureAlgorithmEd25519:
+		if policy == SignaturePolicyPQCStrict {
+			return fmt.Errorf("%w: downgrade clássico ED25519 rejeitado sob política pqc_strict", ErrSignatureInvalid)
+		}
+		if len(pub.Ed25519) != ed25519.PublicKeySize {
+			return fmt.Errorf("%w: chave pública Ed25519 ausente para %q", ErrSignatureInvalid, sig.KeyID)
+		}
+		if strings.TrimSpace(sig.Value) == "" {
+			return fmt.Errorf("%w: assinatura Ed25519 ausente", ErrSignatureInvalid)
+		}
+		sigBytes, err := base64.StdEncoding.DecodeString(sig.Value)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			return fmt.Errorf("%w: assinatura Ed25519 com base64 ou tamanho inválido", ErrSignatureInvalid)
+		}
+		if !ed25519.Verify(pub.Ed25519, canonicalPayload, sigBytes) {
+			return fmt.Errorf("%w: verificação Ed25519 falhou", ErrSignatureInvalid)
+		}
+		return nil
+
+	case SignatureAlgorithmMLDSA65:
+		if mlVerify == nil {
+			return fmt.Errorf("%w: backend verificador ML-DSA-65 não configurado (fail-closed)", ErrSignatureInvalid)
+		}
+		if len(pub.MLDSA65) != MLDSA65PublicKeySize {
+			return fmt.Errorf("%w: chave pública ML-DSA-65 ausente ou inválida para %q", ErrSignatureInvalid, sig.KeyID)
+		}
+		ctxBytes, err := resolveEvidenceFIPS204Context(sig.FIPS204Context)
+		if err != nil {
+			return err
+		}
+		rawB64 := strings.TrimSpace(sig.MLDSA65Value)
+		if rawB64 == "" {
+			rawB64 = strings.TrimSpace(sig.Value)
+		}
+		if rawB64 == "" {
+			return fmt.Errorf("%w: assinatura ML-DSA-65 ausente", ErrSignatureInvalid)
+		}
+		mlSigBytes, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil || len(mlSigBytes) != MLDSA65SignatureSize {
+			return fmt.Errorf("%w: assinatura ML-DSA-65 com base64 ou tamanho inválido", ErrSignatureInvalid)
+		}
+		if err := mlVerify(pub.MLDSA65, canonicalPayload, mlSigBytes, ctxBytes); err != nil {
+			return fmt.Errorf("%w: verificação ML-DSA-65 falhou: %v", ErrSignatureInvalid, err)
+		}
+		return nil
+
+	case SignatureAlgorithmHybridEd25519MLDSA65:
+		if mlVerify == nil {
+			return fmt.Errorf("%w: backend verificador ML-DSA-65 não configurado (fail-closed)", ErrSignatureInvalid)
+		}
+		if len(pub.Ed25519) != ed25519.PublicKeySize || len(pub.MLDSA65) != MLDSA65PublicKeySize {
+			return fmt.Errorf("%w: chave híbrida incompleta para %q", ErrSignatureInvalid, sig.KeyID)
+		}
+		ctxBytes, err := resolveEvidenceFIPS204Context(sig.FIPS204Context)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(sig.Value) == "" || strings.TrimSpace(sig.MLDSA65Value) == "" {
+			return fmt.Errorf("%w: assinatura híbrida parcial rejeitada (exige Ed25519 + ML-DSA-65)", ErrSignatureInvalid)
+		}
+		edSigBytes, err := base64.StdEncoding.DecodeString(sig.Value)
+		if err != nil || len(edSigBytes) != ed25519.SignatureSize {
+			return fmt.Errorf("%w: componente Ed25519 da assinatura híbrida inválido", ErrSignatureInvalid)
+		}
+		if !ed25519.Verify(pub.Ed25519, canonicalPayload, edSigBytes) {
+			return fmt.Errorf("%w: verificação Ed25519 da assinatura híbrida falhou", ErrSignatureInvalid)
+		}
+		mlSigBytes, err := base64.StdEncoding.DecodeString(sig.MLDSA65Value)
+		if err != nil || len(mlSigBytes) != MLDSA65SignatureSize {
+			return fmt.Errorf("%w: componente ML-DSA-65 da assinatura híbrida com base64 ou tamanho inválido", ErrSignatureInvalid)
+		}
+		if err := mlVerify(pub.MLDSA65, canonicalPayload, mlSigBytes, ctxBytes); err != nil {
+			return fmt.Errorf("%w: verificação ML-DSA-65 da assinatura híbrida falhou: %v", ErrSignatureInvalid, err)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("%w: algoritmo não autorizado %q", ErrSignatureInvalid, sig.Algorithm)
+	}
 }
 
 // CheckReady verifica prontidão fail-closed do verificador híbrido/PQC.
@@ -1508,6 +1616,9 @@ func computeRequestDigest(env SignedEvidenceEnvelope, canonicalHashHex string) s
 		env.Signature.Algorithm,
 		env.Signature.KeyID,
 		env.Signature.Value,
+	}
+	if env.Signature.MLDSA65Value != "" || env.Signature.FIPS204Context != "" {
+		parts = append(parts, env.Signature.MLDSA65Value, env.Signature.FIPS204Context)
 	}
 	for _, p := range parts {
 		_, _ = h.Write([]byte(p))
