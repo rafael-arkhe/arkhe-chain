@@ -5003,6 +5003,102 @@ def test_drift_envelope_blocks_flops_only_and_sync_drop_incomparability(
     )
     assert rc_unified_ok == record_mlops_eval.EXIT_OK
 
+    # 7. SSOT unificado: require_literature_controls=True com evaluation_inflation (6/6) e rejeição fail-closed da chave removida literature_controls
+    from reality_compiler.metric_comparability_contract import (
+        ComparabilityPolicy,
+        MetricComparabilityError,
+        audit_metric_comparability_payload,
+    )
+
+    valid_eval_inflation = {
+        **_base_inflation_dict(),
+        "benchmark_runtime": {
+            "evaluation_id": "cli-app16042024",
+            "baseline_epochs": 100,
+            "candidate_epochs": 100,
+            "baseline_augmentations": ["crop"],
+            "candidate_augmentations": ["crop"],
+            "baseline_distillation": "none",
+            "candidate_distillation": "none",
+            "baseline_hardware_profile": "A100-80GB-SXM4",
+            "candidate_hardware_profile": "A100-80GB-SXM4",
+            "compute_reporting_mode": "wall_clock_profile",
+            "wall_clock_latency_ms": 11.2,
+            "throughput_items_per_sec": 310.0,
+            "peak_memory_mb": 4096.0,
+            "direct_table_ranking_claimed": True,
+        },
+        "subgroup_confusion": {
+            "evaluation_id": "cli-s25123762",
+            "subgroup_metrics": {"majority": {"recall": 0.90}, "minority": {"recall": 0.85}},
+            "minority_class_name": "minority",
+            "minority_class_confusion_matrix": {"tp": 40, "fp": 4, "tn": 146, "fn": 10},
+        },
+    }
+    lit_strict_payload = {
+        "baseline": _run_dict("cli-base", wall_clock=100.0),
+        "candidate": _run_dict("cli-lit-strict-ok", wall_clock=90.0),
+        "policy": {"require_literature_controls": True},
+        "evaluation_inflation": valid_eval_inflation,
+    }
+    lit_strict_receipt = audit_metric_comparability_payload(lit_strict_payload)
+    assert lit_strict_receipt.passed is True
+    assert lit_strict_receipt.reasons == ()
+    assert ComparabilityPolicy(require_literature_controls=True).require_literature_controls is True
+
+    comp_lit_strict_file = tmp_path / "comp_lit_strict_ok.json"
+    comp_lit_strict_file.write_text(json.dumps(lit_strict_payload), encoding="utf-8")
+    rc_lit_strict_ok = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_lit_strict_ok.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_lit_strict_file),
+        ]
+    )
+    assert rc_lit_strict_ok == record_mlops_eval.EXIT_OK
+
+    # Payload legado contendo a chave removida literature_controls -> rejeitado fail-closed
+    legacy_payload = {
+        **lit_strict_payload,
+        "literature_controls": {},
+    }
+    with pytest.raises(MetricComparabilityError) as exc_legacy:
+        audit_metric_comparability_payload(legacy_payload)
+    assert exc_legacy.value.reason == "unknown_comparability_payload_fields"
+
+    comp_legacy_file = tmp_path / "comp_legacy_lit_controls.json"
+    comp_legacy_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    rc_legacy = record_mlops_eval.main(
+        [
+            "--receipt",
+            str(receipt_file),
+            "--envelope",
+            str(env_cli_file),
+            "--ledger",
+            str(tmp_path / "cli_ledger_legacy.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--metric",
+            "latency_p99_ms=45.0",
+            "--metric",
+            "embedding_drift_psi=0.04",
+            "--comparability-audit-json",
+            str(comp_legacy_file),
+        ]
+    )
+    assert rc_legacy == record_mlops_eval.EXIT_CONTRACT_ERROR
+
 
 def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
     tmp_path: Path,

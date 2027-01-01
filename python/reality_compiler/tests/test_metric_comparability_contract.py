@@ -1423,3 +1423,71 @@ def test_payload_evaluation_inflation_closed_schema_rejects_removed_literature_c
             evaluation_inflation=bad_inflation,
         )
     assert REASON_7718_GRANULARITY_PARITY_MISSING in exc_enforce.value.reasons
+
+
+def test_require_literature_controls_enforces_all_six_controls_single_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSOT: require_literature_controls=True avalia cada controle uma única vez e exige também app16042024 e s25123762."""
+    from reality_compiler.metric_comparability_contract import (
+        REASON_APP16042024_RUNTIME_INCOMPLETE,
+        REASON_S25123762_SUBGROUP_METRICS_MISSING,
+    )
+
+    assert not hasattr(mcc_module, "REASON_CONFLICTING_LITERATURE_SPEC")
+
+    base = _baseline_profile()
+    cand = _valid_candidate_profile()
+    full_inflation = EvaluationInflationSpec(
+        granularity_holdout=_valid_granularity_spec(),
+        domain_barrier_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_subset_ground_truth=_valid_sync_gt_spec(),
+        benchmark_runtime=_valid_benchmark_runtime_spec(),
+        subgroup_confusion=_valid_subgroup_confusion_spec(),
+    )
+    strict_policy = ComparabilityPolicy(require_literature_controls=True)
+
+    # 1. Caminho positivo via EvaluationInflationSpec + contagem de execução única (sem duplicação)
+    call_counts = {"granularity": 0, "runtime": 0}
+    orig_gran = mcc_module._evaluate_granularity_holdout
+    orig_rt = mcc_module._evaluate_benchmark_runtime
+
+    def _counted_gran(spec: GranularityHoldoutSpec):  # type: ignore[no-untyped-def]
+        call_counts["granularity"] += 1
+        return orig_gran(spec)
+
+    def _counted_rt(spec):  # type: ignore[no-untyped-def]
+        call_counts["runtime"] += 1
+        return orig_rt(spec)
+
+    monkeypatch.setattr(mcc_module, "_evaluate_granularity_holdout", _counted_gran)
+    monkeypatch.setattr(mcc_module, "_evaluate_benchmark_runtime", _counted_rt)
+
+    receipt = audit_metric_comparability(
+        base,
+        cand,
+        policy=strict_policy,
+        evaluation_inflation=full_inflation,
+    )
+    assert receipt.passed is True
+    assert receipt.reasons == ()
+    assert receipt.verify_fail_closed().receipt_digest == receipt.compute_receipt_digest()
+    assert call_counts == {"granularity": 1, "runtime": 1}
+
+    # 2. Negativo: require_literature_controls=True exige também app16042024 e s25123762
+    partial_inflation = EvaluationInflationSpec(
+        granularity_holdout=_valid_granularity_spec(),
+        domain_barrier_split=_valid_domain_split_spec(),
+        alarm_reliability=_valid_alarm_spec(),
+        sync_subset_ground_truth=_valid_sync_gt_spec(),
+    )
+    partial_receipt = audit_metric_comparability(
+        base,
+        cand,
+        policy=strict_policy,
+        evaluation_inflation=partial_inflation,
+    )
+    assert partial_receipt.passed is False
+    assert REASON_APP16042024_RUNTIME_INCOMPLETE in partial_receipt.reasons
+    assert REASON_S25123762_SUBGROUP_METRICS_MISSING in partial_receipt.reasons

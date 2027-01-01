@@ -505,7 +505,12 @@ class RunComparabilityProfile:
 
 @dataclass(frozen=True)
 class ComparabilityPolicy:
-    """Política fail-closed parametrizando limiares dos 6 controles do Eixo 4."""
+    """Política fail-closed parametrizando limiares dos 6 controles do Eixo 4.
+
+    Quando ``require_literature_controls=True``, exige os 6 controles da literatura
+    (``7718``, ``7733/7734``, ``7729``, ``7444``, ``app16042024``, ``s25123762``)
+    fornecidos exclusivamente via ``evaluation_inflation``.
+    """
 
     max_wall_clock_regression_pct: float = 0.0
     allow_disclosed_precision_change: bool = False
@@ -1306,37 +1311,12 @@ def parse_evaluation_inflation_spec(payload: Any) -> EvaluationInflationSpec | N
     if payload is None or isinstance(payload, EvaluationInflationSpec):
         return payload
     data = _reject_extra_keys(payload, _EVALUATION_INFLATION_KEYS, "evaluation_inflation")
+    ns = globals()
     return EvaluationInflationSpec(
-        granularity_holdout=(
-            None
-            if data.get("granularity_holdout") is None
-            else parse_granularity_holdout_spec(data["granularity_holdout"])
-        ),
-        domain_barrier_split=(
-            None
-            if data.get("domain_barrier_split") is None
-            else parse_domain_barrier_split_spec(data["domain_barrier_split"])
-        ),
-        alarm_reliability=(
-            None
-            if data.get("alarm_reliability") is None
-            else parse_alarm_reliability_spec(data["alarm_reliability"])
-        ),
-        sync_subset_ground_truth=(
-            None
-            if data.get("sync_subset_ground_truth") is None
-            else parse_sync_subset_ground_truth_spec(data["sync_subset_ground_truth"])
-        ),
-        benchmark_runtime=(
-            None
-            if data.get("benchmark_runtime") is None
-            else parse_benchmark_runtime_spec(data["benchmark_runtime"])
-        ),
-        subgroup_confusion=(
-            None
-            if data.get("subgroup_confusion") is None
-            else parse_subgroup_confusion_spec(data["subgroup_confusion"])
-        ),
+        **{
+            attr: None if data.get(attr) is None else ns[f"parse_{attr}_spec"](data[attr])
+            for _, attr in _LITERATURE_SPEC_FIELDS
+        }
     )
 
 
@@ -2061,19 +2041,28 @@ def _validate_run_profile(profile: RunComparabilityProfile, *, label: str) -> No
         )
 
 
-def _append_violations(
+def _apply_literature_control(
     reasons: list[str],
     details: list[str],
-    violations: Sequence[_Violation],
+    policy: ComparabilityPolicy,
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
+    control_id: ComparabilityControlId,
+    missing_reason: str | None = None,
     *,
     allowed_reasons: frozenset[str] | None = None,
 ) -> None:
-    for code, _, msg in violations:
-        if allowed_reasons is not None and code not in allowed_reasons:
-            continue
-        if code not in reasons:
-            reasons.append(code)
-        details.append(msg)
+    if control_id in lit_violations:
+        for code, _, msg in lit_violations[control_id]:
+            if allowed_reasons is None or code in allowed_reasons:
+                if code not in reasons:
+                    reasons.append(code)
+                details.append(msg)
+    elif policy.require_literature_controls and missing_reason:
+        if missing_reason not in reasons:
+            reasons.append(missing_reason)
+        details.append(
+            f"FAIL_CLOSED: política exige controle {control_id.value}, mas está ausente."
+        )
 
 
 def _collect_inflation_specs(
@@ -2089,14 +2078,43 @@ def _collect_inflation_specs(
             reason="invalid_evaluation_inflation",
         )
     return tuple(
-        spec
-        for spec in (
+        s
+        for s in (
             baseline.evaluation_inflation,
             candidate.evaluation_inflation,
             evaluation_inflation,
         )
-        if spec is not None
+        if s is not None
     )
+
+
+_LITERATURE_SPEC_FIELDS: tuple[tuple[ComparabilityControlId, str], ...] = (
+    (ComparabilityControlId.GRANULARITY_HOLDOUT_7718, "granularity_holdout"),
+    (ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734, "domain_barrier_split"),
+    (ComparabilityControlId.ALARM_RELIABILITY_7729, "alarm_reliability"),
+    (ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444, "sync_subset_ground_truth"),
+    (ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024, "benchmark_runtime"),
+    (ComparabilityControlId.SUBGROUP_CONFUSION_S25123762, "subgroup_confusion"),
+)
+
+
+def _evaluate_inflation_specs(
+    inflation_specs: Sequence[EvaluationInflationSpec],
+) -> dict[ComparabilityControlId, list[_Violation]]:
+    lit_violations: dict[ComparabilityControlId, list[_Violation]] = {}
+    ns = globals()
+
+    for spec in inflation_specs:
+        for control_id, attr in _LITERATURE_SPEC_FIELDS:
+            sub_spec = getattr(spec, attr)
+            if sub_spec is None:
+                continue
+            bucket = lit_violations.setdefault(control_id, [])
+            result = ns[f"_evaluate_{attr}"](sub_spec)
+            violations = result[0]
+            if violations:
+                bucket.extend(violations)
+    return lit_violations
 
 
 # ---------------------------------------------------------------------------
@@ -2108,7 +2126,7 @@ def _audit_c1_wall_clock_vs_flops(
     baseline: RunComparabilityProfile,
     candidate: RunComparabilityProfile,
     policy: ComparabilityPolicy,
-    inflation_specs: Sequence[EvaluationInflationSpec],
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
 ) -> ControlAuditFinding:
     """Controle 1 (7718 / app16042024): wall-clock vs FLOPs, granularidade espacial e holdout temporal."""
     reasons: list[str] = []
@@ -2134,28 +2152,23 @@ def _audit_c1_wall_clock_vs_flops(
                 f"(limite {policy.max_wall_clock_regression_pct:.2f}%)."
             )
 
-    has_7718 = False
-    for spec in inflation_specs:
-        if spec.granularity_holdout is not None:
-            has_7718 = True
-            v_7718, _ = _evaluate_granularity_holdout(spec.granularity_holdout)
-            _append_violations(reasons, details, v_7718)
-        if spec.benchmark_runtime is not None:
-            v_rt, _ = _evaluate_benchmark_runtime(spec.benchmark_runtime)
-            _append_violations(
-                reasons,
-                details,
-                v_rt,
-                allowed_reasons=frozenset(
-                    {REASON_C1_FLOPS_ONLY, REASON_APP16042024_RUNTIME_INCOMPLETE}
-                ),
-            )
-    if policy.require_literature_controls and not has_7718:
-        if REASON_7718_TEMPORAL_HOLDOUT_MISSING not in reasons:
-            reasons.append(REASON_7718_TEMPORAL_HOLDOUT_MISSING)
-        details.append(
-            "FAIL_CLOSED: política exige controle 7718 (granularity_holdout), mas especificação está ausente."
-        )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.GRANULARITY_HOLDOUT_7718,
+        REASON_7718_TEMPORAL_HOLDOUT_MISSING,
+    )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
+        REASON_APP16042024_RUNTIME_INCOMPLETE,
+        allowed_reasons=frozenset({REASON_C1_FLOPS_ONLY, REASON_APP16042024_RUNTIME_INCOMPLETE}),
+    )
 
     return ControlAuditFinding(
         control_id=RunComparabilityControlId.C1_WALL_CLOCK_VS_FLOPS,
@@ -2173,7 +2186,7 @@ def _audit_c2_sync_regime_parity(
     baseline: RunComparabilityProfile,
     candidate: RunComparabilityProfile,
     policy: ComparabilityPolicy,
-    inflation_specs: Sequence[EvaluationInflationSpec],
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
     *,
     aligned_on_target_quality: bool,
 ) -> ControlAuditFinding:
@@ -2220,19 +2233,14 @@ def _audit_c2_sync_regime_parity(
             f"effective_batch_size divergente entre baseline ({base_eff}) e candidata ({cand_eff})."
         )
 
-    has_7444 = False
-    for spec in inflation_specs:
-        if spec.sync_subset_ground_truth is not None:
-            has_7444 = True
-            v_7444, _, _ = _evaluate_sync_subset_ground_truth(spec.sync_subset_ground_truth)
-            _append_violations(reasons, details, v_7444)
-    if policy.require_literature_controls and not has_7444:
-        if REASON_7444_SUBSET_HASH_MISMATCH not in reasons:
-            reasons.append(REASON_7444_SUBSET_HASH_MISMATCH)
-        details.append(
-            "FAIL_CLOSED: política exige controle 7444 §5.2/§5.3.1 (sync_subset_ground_truth), "
-            "mas especificação está ausente."
-        )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444,
+        REASON_7444_SUBSET_HASH_MISMATCH,
+    )
 
     return ControlAuditFinding(
         control_id=RunComparabilityControlId.C2_SYNC_REGIME_PARITY,
@@ -2250,7 +2258,7 @@ def _audit_c3_hardware_precision_parity(
     baseline: RunComparabilityProfile,
     candidate: RunComparabilityProfile,
     policy: ComparabilityPolicy,
-    inflation_specs: Sequence[EvaluationInflationSpec],
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
     *,
     precision_change_disclosed: bool,
 ) -> ControlAuditFinding:
@@ -2280,26 +2288,22 @@ def _audit_c3_hardware_precision_parity(
             f"vs batch={cand_c.batch_size}/seq={cand_c.sequence_length}."
         )
 
-    has_7733_7734 = False
-    for spec in inflation_specs:
-        if spec.domain_barrier_split is not None:
-            has_7733_7734 = True
-            v_dom, _ = _evaluate_domain_barrier_split(spec.domain_barrier_split)
-            _append_violations(reasons, details, v_dom)
-        if spec.benchmark_runtime is not None:
-            v_rt, _ = _evaluate_benchmark_runtime(spec.benchmark_runtime)
-            _append_violations(
-                reasons,
-                details,
-                v_rt,
-                allowed_reasons=frozenset({REASON_APP16042024_TABLE_PARITY_MISMATCH}),
-            )
-    if policy.require_literature_controls and not has_7733_7734:
-        if REASON_7734_UNPURGED_SPLIT not in reasons:
-            reasons.append(REASON_7734_UNPURGED_SPLIT)
-        details.append(
-            "FAIL_CLOSED: política exige controle 7733/7734 (domain_barrier_split), mas especificação está ausente."
-        )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734,
+        REASON_7734_UNPURGED_SPLIT,
+    )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024,
+        allowed_reasons=frozenset({REASON_APP16042024_TABLE_PARITY_MISMATCH}),
+    )
 
     return ControlAuditFinding(
         control_id=RunComparabilityControlId.C3_HARDWARE_PRECISION_PARITY,
@@ -2317,7 +2321,7 @@ def _audit_c4_metric_protocol_parity(
     baseline: RunComparabilityProfile,
     candidate: RunComparabilityProfile,
     policy: ComparabilityPolicy,
-    inflation_specs: Sequence[EvaluationInflationSpec],
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
 ) -> ControlAuditFinding:
     """Controle 4 (7729): paridade de métrica, agregação, limiar, dataset, harness e confiabilidade de alarme."""
     reasons: list[str] = []
@@ -2367,18 +2371,14 @@ def _audit_c4_metric_protocol_parity(
             "Digest SHA-256 do harness de avaliação divergente entre baseline e candidata."
         )
 
-    has_7729 = False
-    for spec in inflation_specs:
-        if spec.alarm_reliability is not None:
-            has_7729 = True
-            v_alarm, _ = _evaluate_alarm_reliability(spec.alarm_reliability)
-            _append_violations(reasons, details, v_alarm)
-    if policy.require_literature_controls and not has_7729:
-        if REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR not in reasons:
-            reasons.append(REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR)
-        details.append(
-            "FAIL_CLOSED: política exige controle 7729 (alarm_reliability), mas especificação está ausente."
-        )
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.ALARM_RELIABILITY_7729,
+        REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR,
+    )
 
     return ControlAuditFinding(
         control_id=RunComparabilityControlId.C4_METRIC_PROTOCOL_PARITY,
@@ -2456,16 +2456,20 @@ def _audit_c6_demographic_minority_stratification(
     baseline: RunComparabilityProfile,
     candidate: RunComparabilityProfile,
     policy: ComparabilityPolicy,
-    inflation_specs: Sequence[EvaluationInflationSpec],
+    lit_violations: Mapping[ComparabilityControlId, Sequence[_Violation]],
 ) -> ControlAuditFinding:
     """Controle 6 (s25123762): estratificação demográfica/minoritária, matriz de confusão e disparidade."""
     reasons: list[str] = []
     details: list[str] = []
 
-    for spec in inflation_specs:
-        if spec.subgroup_confusion is not None:
-            v_sub, _ = _evaluate_subgroup_confusion(spec.subgroup_confusion)
-            _append_violations(reasons, details, v_sub)
+    _apply_literature_control(
+        reasons,
+        details,
+        policy,
+        lit_violations,
+        ComparabilityControlId.SUBGROUP_CONFUSION_S25123762,
+        REASON_S25123762_SUBGROUP_METRICS_MISSING,
+    )
 
     base_map = {s.stratum_id.strip(): s for s in baseline.subgroup_strata}
     cand_map = {s.stratum_id.strip(): s for s in candidate.subgroup_strata}
@@ -2663,27 +2667,28 @@ class DefaultMetricComparabilityAuditor:
         _validate_run_profile(baseline, label="baseline")
         _validate_run_profile(candidate, label="candidate")
         inflation_specs = _collect_inflation_specs(baseline, candidate, evaluation_inflation)
+        lit_violations = _evaluate_inflation_specs(inflation_specs)
 
         findings = (
-            _audit_c1_wall_clock_vs_flops(baseline, candidate, eff_policy, inflation_specs),
+            _audit_c1_wall_clock_vs_flops(baseline, candidate, eff_policy, lit_violations),
             _audit_c2_sync_regime_parity(
                 baseline,
                 candidate,
                 eff_policy,
-                inflation_specs,
+                lit_violations,
                 aligned_on_target_quality=aligned_on_target_quality,
             ),
             _audit_c3_hardware_precision_parity(
                 baseline,
                 candidate,
                 eff_policy,
-                inflation_specs,
+                lit_violations,
                 precision_change_disclosed=precision_change_disclosed,
             ),
-            _audit_c4_metric_protocol_parity(baseline, candidate, eff_policy, inflation_specs),
+            _audit_c4_metric_protocol_parity(baseline, candidate, eff_policy, lit_violations),
             _audit_c5_statistical_power_multiseed(baseline, candidate, eff_policy),
             _audit_c6_demographic_minority_stratification(
-                baseline, candidate, eff_policy, inflation_specs
+                baseline, candidate, eff_policy, lit_violations
             ),
         )
         reasons_list: list[str] = []
@@ -2691,7 +2696,6 @@ class DefaultMetricComparabilityAuditor:
             for code in finding.reason_codes:
                 if code not in reasons_list:
                     reasons_list.append(code)
-
         passed = all(finding.passed for finding in findings)
 
         draft = MetricComparabilityReceipt(
