@@ -1,3 +1,4 @@
+import fnmatch
 import importlib.util
 import json
 import re
@@ -5,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -302,6 +304,123 @@ def _read_ask_events_sources(src_dir: Path) -> str:
             f"Nenhum arquivo events*.rs encontrado em {src_dir} (falha fechada)"
         )
     return "\n".join(path.read_text(encoding="utf-8") for path in event_files)
+
+
+def _resolve_transitive_local_cargo_deps(repo_root: Path, crate_rel_dir: str) -> set[str]:
+    """Resolve todas as dependências locais `path` transitivas de um crate Cargo."""
+    resolved_root = repo_root.resolve()
+    workspace_cache: dict[str, dict[str, str]] = {}
+
+    def _load_workspace_deps(rel_dir: str) -> dict[str, str]:
+        cur = Path(rel_dir) if rel_dir else Path("")
+        while True:
+            key = "" if cur.as_posix() == "." else cur.as_posix()
+            if key in workspace_cache:
+                return workspace_cache[key]
+            manifest = (repo_root / key / "Cargo.toml") if key else (repo_root / "Cargo.toml")
+            if manifest.is_file():
+                data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+                ws = data.get("workspace")
+                if isinstance(ws, dict):
+                    ws_deps: dict[str, str] = {}
+                    raw_ws_deps = ws.get("dependencies")
+                    if isinstance(raw_ws_deps, dict):
+                        for dep_name, spec in raw_ws_deps.items():
+                            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                                target = (manifest.parent / spec["path"]).resolve()
+                                if target.is_dir():
+                                    try:
+                                        t_rel = target.relative_to(resolved_root).as_posix()
+                                        ws_deps[dep_name] = "" if t_rel == "." else t_rel
+                                    except ValueError:
+                                        pass
+                    workspace_cache[key] = ws_deps
+                    return ws_deps
+            if not key:
+                break
+            cur = cur.parent
+        workspace_cache[rel_dir] = {}
+        return {}
+
+    def _direct_local_deps(rel_dir: str) -> set[str]:
+        manifest = (repo_root / rel_dir / "Cargo.toml") if rel_dir else (repo_root / "Cargo.toml")
+        if not manifest.is_file():
+            raise FileNotFoundError(f"Cargo.toml ausente para crate local: {manifest}")
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        ws_deps = _load_workspace_deps(rel_dir)
+
+        dep_tables: list[dict] = []
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            tbl = data.get(section)
+            if isinstance(tbl, dict):
+                dep_tables.append(tbl)
+        target_map = data.get("target")
+        if isinstance(target_map, dict):
+            for target_cfg in target_map.values():
+                if not isinstance(target_cfg, dict):
+                    continue
+                for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    tbl = target_cfg.get(section)
+                    if isinstance(tbl, dict):
+                        dep_tables.append(tbl)
+
+        deps: set[str] = set()
+        base_dir = repo_root / rel_dir if rel_dir else repo_root
+        for tbl in dep_tables:
+            for dep_name, spec in tbl.items():
+                if not isinstance(spec, dict):
+                    continue
+                if isinstance(spec.get("path"), str):
+                    target = (base_dir / spec["path"]).resolve()
+                    if target.is_dir():
+                        try:
+                            t_rel = target.relative_to(resolved_root).as_posix()
+                            t_rel = "" if t_rel == "." else t_rel
+                            if t_rel and t_rel != rel_dir:
+                                deps.add(t_rel)
+                        except ValueError:
+                            pass
+                elif spec.get("workspace") is True:
+                    ws_key = (
+                        spec.get("package") if isinstance(spec.get("package"), str) else dep_name
+                    )
+                    ws_target = ws_deps.get(ws_key)
+                    if ws_target and ws_target != rel_dir:
+                        deps.add(ws_target)
+        return deps
+
+    visited: set[str] = set()
+    stack = list(_direct_local_deps(crate_rel_dir))
+    while stack:
+        dep = stack.pop()
+        if dep in visited or dep == crate_rel_dir:
+            continue
+        visited.add(dep)
+        for nxt in _direct_local_deps(dep):
+            if nxt not in visited:
+                stack.append(nxt)
+    return visited
+
+
+def _crate_dir_covered_by_workflow_paths(crate_dir: str, patterns: list[str]) -> bool:
+    """Verifica se `crate_dir` é coberto por ao menos um padrão positivo de `paths`."""
+    for raw_pattern in patterns:
+        if not isinstance(raw_pattern, str) or raw_pattern.startswith("!"):
+            continue
+        norm_pat = raw_pattern.strip()
+        while norm_pat.startswith("./"):
+            norm_pat = norm_pat[2:]
+        if norm_pat == "**":
+            return True
+        if norm_pat.endswith("/**"):
+            prefix = norm_pat[:-3].rstrip("/")
+            if crate_dir == prefix or crate_dir.startswith(prefix + "/"):
+                return True
+        if fnmatch.fnmatch(crate_dir, norm_pat) or fnmatch.fnmatch(
+            f"{crate_dir}/Cargo.toml", norm_pat
+        ):
+            return True
+    return False
 
 
 class InfraManifestTests(unittest.TestCase):
@@ -5666,6 +5785,54 @@ class InfraManifestTests(unittest.TestCase):
                     sys.modules.pop("yaml", None)
                 else:
                     sys.modules["yaml"] = orig_yaml
+
+    def test_multicloud_workflow_covers_wormgraph_transitive_cargo_deps(self):
+        """Garante que pull_request.paths de multicloud-validate.yml cubra todos os crates locais transitivos de evidence/arkhe-wormgraph."""
+        wormgraph_dir = "evidence/arkhe-wormgraph"
+        transitive_deps = _resolve_transitive_local_cargo_deps(ROOT, wormgraph_dir)
+        self.assertIn(
+            "storage/sql/crates/arkhe-sql",
+            transitive_deps,
+            "Fecho transitivo de evidence/arkhe-wormgraph deve incluir storage/sql/crates/arkhe-sql",
+        )
+        self.assertIn(
+            "storage/sql/crates/arkhe-sql-pool",
+            transitive_deps,
+            "Fecho transitivo de evidence/arkhe-wormgraph deve incluir storage/sql/crates/arkhe-sql-pool",
+        )
+
+        multicloud_wf = yaml.safe_load(MULTICLOUD_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIsInstance(multicloud_wf, dict)
+        on_section = multicloud_wf.get("on") if "on" in multicloud_wf else multicloud_wf.get(True)
+        self.assertIsInstance(on_section, dict)
+        pr_paths = on_section.get("pull_request", {}).get("paths", [])
+        self.assertIsInstance(pr_paths, list)
+        self.assertGreater(len(pr_paths), 0)
+
+        missing_deps = [
+            f"{dep_dir}/**"
+            for dep_dir in sorted(transitive_deps)
+            if not _crate_dir_covered_by_workflow_paths(dep_dir, pr_paths)
+        ]
+        self.assertEqual(
+            missing_deps,
+            [],
+            "multicloud-validate.yml pull_request.paths omite dependências Cargo locais transitivas "
+            f"de {wormgraph_dir}: {missing_deps}. Atualize via validate_workflows.py --fix-paths.",
+        )
+
+        # Verificação negativa (fail-closed): remover arkhe-sql-pool/** deve quebrar a cobertura.
+        without_sql_pool = [
+            p
+            for p in pr_paths
+            if not _crate_dir_covered_by_workflow_paths("storage/sql/crates/arkhe-sql-pool", [p])
+        ]
+        self.assertFalse(
+            _crate_dir_covered_by_workflow_paths(
+                "storage/sql/crates/arkhe-sql-pool", without_sql_pool
+            ),
+            "Verificador de cobertura deve sinalizar omissão quando storage/sql/crates/arkhe-sql-pool/** é removido",
+        )
 
 
 if __name__ == "__main__":

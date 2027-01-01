@@ -185,7 +185,7 @@ DEFAULT_PROFILE_CMD: tuple[str, ...] = (
     "-c",
     "import torch; x = torch.randn((1024, 1024), device='cuda'); _ = x @ x; torch.cuda.synchronize()",
 )
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 NCCL_COLLECTIVE_SCHEMA = "arkhe-nccl-collective/v1"
 REQUIRED_NCCL_COLLECTIVES = ("all_reduce", "all_gather")
 ALLOWED_NCCL_COLLECTIVES = frozenset(
@@ -243,9 +243,9 @@ ALLOWED_NCCL_ANTI_DEADLOCK_KEYS = frozenset(
 )
 PCIE_TOPO_TOKENS = frozenset(("PIX", "PXB", "PHB", "NODE", "SYS"))
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
-GPU_TOPO_DEV_RE = re.compile(r"^GPU\d+$")
-RDMA_TOPO_DEV_RE = re.compile(r"^(?:NIC\d+|IB\d+|HCA\d+|mlx\d+_\d+)$", re.IGNORECASE)
-NVLINK_TOKEN_RE = re.compile(r"^NV\d+$", re.IGNORECASE)
+GPU_TOPO_DEV_RE = re.compile(r"\AGPU\d+\Z")
+RDMA_TOPO_DEV_RE = re.compile(r"\A(?:NIC\d+|IB\d+|HCA\d+|mlx\d+_\d+)\Z", re.IGNORECASE)
+NVLINK_TOKEN_RE = re.compile(r"\ANV\d+\Z", re.IGNORECASE)
 NVSWITCH_TOKENS = frozenset(("NVSWITCH", "NVS"))
 
 
@@ -506,7 +506,7 @@ class GpuEvalManifest:
         _require_non_empty_str(self.run_profile, field_name="run_profile", require_printable=True)
         if (
             not isinstance(self.expected_weights_sha256, str)
-            or not SHA256_RE.match(self.expected_weights_sha256)
+            or not SHA256_RE.fullmatch(self.expected_weights_sha256)
             or self.expected_weights_sha256 == "0" * 64
         ):
             raise ValidationError("expected_weights_sha256 invalido ou nulo")
@@ -668,7 +668,7 @@ def _empty_gpu_topology(reason: str) -> dict[str, Any]:
 
 
 def _is_topo_device(token: str) -> bool:
-    return bool(GPU_TOPO_DEV_RE.match(token) or RDMA_TOPO_DEV_RE.match(token))
+    return bool(GPU_TOPO_DEV_RE.fullmatch(token) or RDMA_TOPO_DEV_RE.fullmatch(token))
 
 
 def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
@@ -708,11 +708,11 @@ def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
             col_dev: cell.strip() for col_dev, cell in zip(device_columns, cell_tokens, strict=True)
         }
 
-    gpu_devs = [dev for dev in device_columns if GPU_TOPO_DEV_RE.match(dev) and dev in matrix]
+    gpu_devs = [dev for dev in device_columns if GPU_TOPO_DEV_RE.fullmatch(dev) and dev in matrix]
     if not gpu_devs:
         return _empty_gpu_topology("nenhuma GPU listada na matriz nvidia-smi topo -m")
 
-    rdma_devices = sorted(dev for dev in device_columns if RDMA_TOPO_DEV_RE.match(dev))
+    rdma_devices = sorted(dev for dev in device_columns if RDMA_TOPO_DEV_RE.fullmatch(dev))
     nvlink_detected = False
     nvswitch_detected = False
     pcie_detected = False
@@ -731,7 +731,7 @@ def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
                 nvswitch_detected = True
                 nvlink_detected = True
                 nvlink_links += 1
-            elif NVLINK_TOKEN_RE.match(upper_link):
+            elif NVLINK_TOKEN_RE.fullmatch(upper_link):
                 nvlink_detected = True
                 nvlink_links += 1
             elif upper_link in PCIE_TOPO_TOKENS:
@@ -1053,8 +1053,8 @@ def validate_kernel_parity_record(
             raise ValidationError(f"reference_backend invalido: {ref!r}")
     if "kernel_sha256" in record:
         ksha = record["kernel_sha256"]
-        if not isinstance(ksha, str) or not SHA256_RE.match(ksha):
-            raise ValidationError("kernel_sha256 deve ser SHA-256 hexadecimal valido")
+        if not isinstance(ksha, str) or not SHA256_RE.fullmatch(ksha) or ksha == "0" * 64:
+            raise ValidationError("kernel_sha256 deve ser SHA-256 hexadecimal valido e nao nulo")
     if "autotune_config" in record and not isinstance(record["autotune_config"], dict):
         raise ValidationError("autotune_config deve ser um objeto JSON")
     if "cuda_comparison" in record and not isinstance(record["cuda_comparison"], dict):

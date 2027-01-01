@@ -4567,7 +4567,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "spec_id": CANONICAL_PATCHWORK_V2_SPEC_ID,
         "status": "ok",
     }
-    print(json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False))
+    print(
+        json.dumps(
+            summary,
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
     return 0
 
 
