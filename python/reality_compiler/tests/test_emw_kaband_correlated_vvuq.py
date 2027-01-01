@@ -21,6 +21,8 @@ Verifica:
 from __future__ import annotations
 
 import ast
+import importlib
+import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +40,11 @@ from reality_compiler.emw_kaband_correlated_contracts import (  # noqa: E402
     CDW_REFERENCE_TC_K,
     DIM_FREQUENCY,
     DIM_TEMPERATURE,
+    EMW_CORRELATED_PHASES_CONTRACT_ID,
+    EMW_KABAND_CORRELATED_CONTRACT_IDS,
     EMW_KABAND_CORRELATED_PROFILE_ID,
+    EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
+    FRONT_TO_CANONICAL_CONTRACT_ID,
     HASSAN_2025_KA_BAND_MTM_CST_ENVELOPE,
     HASSAN_2025_SENSORS_DOI,
     HEXALAYER_GRAPHENE_LAYERS,
@@ -57,6 +63,8 @@ from reality_compiler.emw_kaband_correlated_contracts import (  # noqa: E402
     KaBandCorrelatedVvuqVerdict,
     KaBandMtmAntennaEnvelope,
     RhombohedralHexalayerCdwEnvelope,
+    resolve_canonical_contract_id,
+    sha256_jcs_digest,
 )
 from reality_compiler.ir_contracts import (  # noqa: E402
     FORBIDDEN_PROMOTION_SOURCES,
@@ -770,6 +778,102 @@ def test_vvuq_comparison_consistent_discrepant_and_rejects_numerical_vs_numerica
     f5_exp_db = _make_front5_exp_artifact(metric_value=-15.2, metric_unit="dB")
     with pytest.raises(DimensionalMismatchError):
         validator.compare_numerical_vs_experimental(f5_cst, f5_exp_db)
+
+
+def test_canonical_contract_id_matches_arkhe_os_modular_ssot_per_front() -> None:
+    """Garante emissão do contract_id modular SSOT por frente e depreciação do símbolo legado."""
+    deleted_monolithic_id = "ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1"
+    expected_by_front = {
+        KaBandCorrelatedFront.FRONT_5_KA_BAND_MTM_ANTENNA: "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1",
+        KaBandCorrelatedFront.FRONT_6_C4_MIRRORLESS_ALTERMAGNET: "ARKHE-EMW-CORRELATED-PHASES-v0.1",
+        KaBandCorrelatedFront.FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW: "ARKHE-EMW-CORRELATED-PHASES-v0.1",
+    }
+
+    assert set(FRONT_TO_CANONICAL_CONTRACT_ID.keys()) == set(KaBandCorrelatedFront)
+    assert dict(FRONT_TO_CANONICAL_CONTRACT_ID) == expected_by_front
+    assert EMW_KABAND_MTM_ANTENNA_CONTRACT_ID == "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1"
+    assert EMW_CORRELATED_PHASES_CONTRACT_ID == "ARKHE-EMW-CORRELATED-PHASES-v0.1"
+    assert EMW_KABAND_CORRELATED_CONTRACT_IDS == (
+        "ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1",
+        "ARKHE-EMW-CORRELATED-PHASES-v0.1",
+    )
+    assert deleted_monolithic_id not in FRONT_TO_CANONICAL_CONTRACT_ID.values()
+
+    with pytest.raises(TypeError):
+        FRONT_TO_CANONICAL_CONTRACT_ID[KaBandCorrelatedFront.FRONT_5_KA_BAND_MTM_ANTENNA] = (  # type: ignore[index]
+            deleted_monolithic_id
+        )
+
+    with pytest.raises(OntologyValidationError):
+        resolve_canonical_contract_id("front_5_ka_band_mtm_antenna")  # type: ignore[arg-type]
+
+    validator = KaBandCorrelatedValidator()
+    front_pairs = [
+        (
+            KaBandCorrelatedFront.FRONT_5_KA_BAND_MTM_ANTENNA,
+            _make_front5_sim_artifact(),
+            _make_front5_exp_artifact(resonant_frequency_ghz=32.55),
+            0.5,
+        ),
+        (
+            KaBandCorrelatedFront.FRONT_6_C4_MIRRORLESS_ALTERMAGNET,
+            _make_front6_theory_artifact(),
+            _make_front6_exp_artifact(electronic_nematic_director_deg=25.0),
+            2.0,
+        ),
+        (
+            KaBandCorrelatedFront.FRONT_7_RHOMBOHEDRAL_HEXALAYER_CDW,
+            _make_front7_theory_artifact(),
+            _make_front7_exp_artifact(tc_k=7.4, temperature_k=4.2),
+            0.5,
+        ),
+    ]
+
+    for front, num_art, exp_art, max_delta in front_pairs:
+        expected_contract_id = expected_by_front[front]
+        assert resolve_canonical_contract_id(front) == expected_contract_id
+
+        num_node = validator.to_physical_measurement_node(num_art)
+        exp_node = validator.to_physical_measurement_node(exp_art)
+        num_meta = json.loads(num_node.metadata_jcs)
+        exp_meta = json.loads(exp_node.metadata_jcs)
+        assert num_meta["contract_id"] == expected_contract_id
+        assert exp_meta["contract_id"] == expected_contract_id
+        assert num_meta["contract_id"] != deleted_monolithic_id
+
+        vvuq = validator.compare_numerical_vs_experimental(
+            num_art,
+            exp_art,
+            max_metric_delta=max_delta,
+        )
+        base_payload = {
+            "profile_id": EMW_KABAND_CORRELATED_PROFILE_ID,
+            "contract_id": expected_contract_id,
+            "numerical_artifact_id": vvuq.numerical_artifact_id,
+            "experimental_artifact_id": vvuq.experimental_artifact_id,
+            "front": vvuq.front.value,
+            "numerical_backend": vvuq.numerical_backend.value,
+            "experimental_backend": vvuq.experimental_backend.value,
+            "metric_name": vvuq.metric_name,
+            "metric_unit": vvuq.metric_unit,
+            "metric_delta": vvuq.metric_delta,
+            "combined_metric_uncertainty": vvuq.combined_metric_uncertainty,
+            "effective_tolerance": vvuq.effective_tolerance,
+            "verdict": vvuq.verdict.value,
+            "reasons": list(vvuq.reasons),
+        }
+        assert vvuq.comparison_digest_sha256 == sha256_jcs_digest(base_payload)
+
+        legacy_payload = {**base_payload, "contract_id": deleted_monolithic_id}
+        assert vvuq.comparison_digest_sha256 != sha256_jcs_digest(legacy_payload)
+
+    contracts_mod = importlib.import_module("reality_compiler.emw_kaband_correlated_contracts")
+    with pytest.warns(DeprecationWarning, match="EMW_KABAND_CORRELATED_CONTRACT_ID"):
+        deprecated_value = contracts_mod.EMW_KABAND_CORRELATED_CONTRACT_ID
+    assert deprecated_value == EMW_KABAND_CORRELATED_CONTRACT_IDS
+
+    with pytest.raises(AttributeError):
+        _ = contracts_mod.NON_EXISTENT_EMW_SYMBOL
 
 
 # ---------------------------------------------------------------------------

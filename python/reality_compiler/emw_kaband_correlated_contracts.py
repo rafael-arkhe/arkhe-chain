@@ -33,6 +33,7 @@ de ``reality_compiler.ir_contracts``.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -77,7 +78,6 @@ EMW_KABAND_CORRELATED_CONTRACT_IDS: tuple[str, str] = (
     EMW_KABAND_MTM_ANTENNA_CONTRACT_ID,
     EMW_CORRELATED_PHASES_CONTRACT_ID,
 )
-EMW_KABAND_CORRELATED_CONTRACT_ID = "ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1"
 
 HASSAN_2025_SENSORS_DOI = "doi:10.3390/s25113545"
 MAZUMDAR_2026_ARXIV_ID = "arXiv:2612.45355v1"
@@ -1370,7 +1370,7 @@ class KaBandCorrelatedValidator:
         node_metadata.update(
             {
                 "profile_id": artifact.profile_id,
-                "contract_id": EMW_KABAND_CORRELATED_CONTRACT_ID,
+                "contract_id": resolve_canonical_contract_id(artifact.front),
                 "schema_version": EMW_KABAND_CORRELATED_SCHEMA_VERSION,
                 "artifact_id": artifact.artifact_id,
                 "front": artifact.front.value,
@@ -1548,7 +1548,7 @@ class KaBandCorrelatedValidator:
 
         digest_payload = {
             "profile_id": EMW_KABAND_CORRELATED_PROFILE_ID,
-            "contract_id": EMW_KABAND_CORRELATED_CONTRACT_ID,
+            "contract_id": resolve_canonical_contract_id(numerical_artifact.front),
             "numerical_artifact_id": numerical_artifact.artifact_id,
             "experimental_artifact_id": experimental_artifact.artifact_id,
             "front": numerical_artifact.front.value,
@@ -1595,7 +1595,6 @@ __all__ = [
     "DIM_MAGNETIC_FIELD",
     "DIM_TEMPERATURE",
     "EMW_CORRELATED_PHASES_CONTRACT_ID",
-    "EMW_KABAND_CORRELATED_CONTRACT_ID",
     "EMW_KABAND_CORRELATED_CONTRACT_IDS",
     "EMW_KABAND_CORRELATED_PROFILE_ID",
     "EMW_KABAND_CORRELATED_SCHEMA_VERSION",
@@ -1651,3 +1650,18 @@ __all__ = [
     "resolve_canonical_contract_id",
     "sha256_jcs_digest",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Compatibilidade temporária com depreciação explícita para ``EMW_KABAND_CORRELATED_CONTRACT_ID``."""
+    if name == "EMW_KABAND_CORRELATED_CONTRACT_ID":
+        warnings.warn(
+            "EMW_KABAND_CORRELATED_CONTRACT_ID está depreciado (o contrato monolítico "
+            "'ARKHE-EMW-KABAND-CORRELATED-PHASES-v0.1' foi removido do SSOT em arkhe-os); "
+            "utilize FRONT_TO_CANONICAL_CONTRACT_ID[front] ou "
+            "EMW_KABAND_CORRELATED_CONTRACT_IDS.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return EMW_KABAND_CORRELATED_CONTRACT_IDS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
