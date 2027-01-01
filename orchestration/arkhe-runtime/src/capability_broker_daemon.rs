@@ -637,7 +637,38 @@ pub fn enforce_l1_uid_separation(agent_uid: u32) -> Result<u32, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum BrokerAdminRequestWire {
+    Status {},
+    Engage { reason: String },
+    Disengage { reason: String },
+    Audit {},
+}
+
+impl From<BrokerAdminRequestWire> for BrokerAdminRequest {
+    fn from(wire: BrokerAdminRequestWire) -> Self {
+        match wire {
+            BrokerAdminRequestWire::Status {} => Self::Status,
+            BrokerAdminRequestWire::Engage { reason } => Self::Engage { reason },
+            BrokerAdminRequestWire::Disengage { reason } => Self::Disengage { reason },
+            BrokerAdminRequestWire::Audit {} => Self::Audit,
+        }
+    }
+}
+
+impl From<BrokerAdminRequest> for BrokerAdminRequestWire {
+    fn from(req: BrokerAdminRequest) -> Self {
+        match req {
+            BrokerAdminRequest::Status => Self::Status {},
+            BrokerAdminRequest::Engage { reason } => Self::Engage { reason },
+            BrokerAdminRequest::Disengage { reason } => Self::Disengage { reason },
+            BrokerAdminRequest::Audit => Self::Audit {},
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "BrokerAdminRequestWire", into = "BrokerAdminRequestWire")]
 pub enum BrokerAdminRequest {
     Status,
     Engage { reason: String },
@@ -1712,12 +1743,48 @@ impl AsyncDispatchJournal for BrokerJournal {
     }
 }
 
+/// Limites operacionais fail-closed para os listeners UDS do capability broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerUdsLimits {
+    /// Número máximo de conexões UDS simultâneas por listener (semáforo pré-spawn).
+    pub max_concurrent_connections: usize,
+    /// Tempo limite de leitura e escrita por conexão UDS.
+    pub io_timeout: Duration,
+}
+
+impl Default for BrokerUdsLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_connections: arkhe_safety_transport::DEFAULT_UDS_MAX_CONCURRENT_CLIENTS,
+            io_timeout: arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT,
+        }
+    }
+}
+
+impl BrokerUdsLimits {
+    /// Valida fail-closed os limites de concorrência e timeout dos listeners UDS.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent_connections == 0 {
+            return Err("FAIL_CLOSED: max_concurrent_connections deve ser maior que zero".into());
+        }
+        if self.io_timeout.is_zero() {
+            return Err("FAIL_CLOSED: io_timeout deve ser maior que zero".into());
+        }
+        Ok(())
+    }
+}
+
 /// Shared daemon state holding the fail-closed `AsyncCapabilityBroker` backed by
 /// either `SqliteDispatchJournal::open_halted` or `PgDispatchJournal` (halted).
 pub struct BrokerDaemonState<R: PolicyResolver, X: AsyncCapabilityExecutor> {
     pub broker: AsyncCapabilityBroker<R, BrokerJournal, X>,
     pub backend_description: String,
     pub allowed_admin_uids: Vec<u32>,
+    /// Allowlist explícita de UIDs autorizados via `SO_PEERCRED` no socket `dispatch`
+    /// (falha fechado se vazia).
+    pub allowed_dispatch_uids: Vec<u32>,
+    /// Limites de concorrência e timeout aplicados aos listeners UDS do broker.
+    pub uds_limits: BrokerUdsLimits,
 }
 
 impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
@@ -1764,6 +1831,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1816,6 +1885,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1838,6 +1909,8 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
     }
 
@@ -1858,7 +1931,67 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
+            allowed_dispatch_uids: Vec::new(),
+            uds_limits: BrokerUdsLimits::default(),
         })
+    }
+
+    /// Configura a allowlist explícita de UIDs autorizados via `SO_PEERCRED` no socket `dispatch`
+    /// (falha fechado se vazia).
+    pub fn with_allowed_dispatch_uids(
+        mut self,
+        allowed_dispatch_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        if allowed_dispatch_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_dispatch_uids não pode estar vazio".into());
+        }
+        self.allowed_dispatch_uids = allowed_dispatch_uids;
+        Ok(self)
+    }
+
+    /// Configura os limites de concorrência e timeout dos listeners UDS (falha fechado se inválidos).
+    pub fn with_uds_limits(mut self, uds_limits: BrokerUdsLimits) -> Result<Self, String> {
+        uds_limits.validate()?;
+        self.uds_limits = uds_limits;
+        Ok(self)
+    }
+
+    /// Constrói a configuração endurecida (`0o600`, `SO_PEERCRED`, semáforo e timeout) do socket admin.
+    pub fn admin_listener_config(
+        &self,
+    ) -> Result<arkhe_safety_transport::HardenedUnixListenerConfig, String> {
+        self.uds_limits.validate()?;
+        if self.allowed_admin_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_admin_uids não pode estar vazio".into());
+        }
+        let cfg = arkhe_safety_transport::HardenedUnixListenerConfig {
+            socket_mode: arkhe_safety_transport::DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids: self.allowed_admin_uids.clone(),
+            max_concurrent_connections: self.uds_limits.max_concurrent_connections,
+            read_timeout: self.uds_limits.io_timeout,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener admin: {e}"))?;
+        Ok(cfg)
+    }
+
+    /// Constrói a configuração endurecida (`0o600`, `SO_PEERCRED`, semáforo e timeout) do socket dispatch.
+    pub fn dispatch_listener_config(
+        &self,
+    ) -> Result<arkhe_safety_transport::HardenedUnixListenerConfig, String> {
+        self.uds_limits.validate()?;
+        if self.allowed_dispatch_uids.is_empty() {
+            return Err("FAIL_CLOSED: allowed_dispatch_uids não pode estar vazio".into());
+        }
+        let cfg = arkhe_safety_transport::HardenedUnixListenerConfig {
+            socket_mode: arkhe_safety_transport::DEFAULT_HARDENED_SOCKET_MODE,
+            allowed_peer_uids: self.allowed_dispatch_uids.clone(),
+            max_concurrent_connections: self.uds_limits.max_concurrent_connections,
+            read_timeout: self.uds_limits.io_timeout,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração inválida do listener dispatch: {e}"))?;
+        Ok(cfg)
     }
 
     /// Encerra de forma cooperativa o backend de journal (ex.: dreno e
@@ -2012,95 +2145,128 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
 #[cfg(unix)]
 pub mod unix_sockets {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use arkhe_safety_transport::{HardenedUnixListener, HardenedUnixListenerConfig};
     use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    };
+    use tokio::net::UnixStream;
 
-    const MAX_LINE_BYTES: usize = 256 * 1024;
+    pub const MAX_LINE_BYTES: usize = 256 * 1024;
+    const DEFAULT_CLIENT_IO_TIMEOUT: Duration =
+        arkhe_safety_transport::DEFAULT_UDS_IDLE_READ_TIMEOUT;
 
-    async fn read_bounded_line(stream: &mut UnixStream) -> Result<String, String> {
-        let mut reader = BufReader::new(stream);
+    async fn read_bounded_line<R>(reader: &mut R, io_timeout: Duration) -> Result<String, String>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let mut buf_reader = BufReader::new(reader.take((MAX_LINE_BYTES + 1) as u64));
         let mut buf = Vec::new();
-        let n = reader
-            .read_until(b'\n', &mut buf)
+        let n = tokio::time::timeout(io_timeout, buf_reader.read_until(b'\n', &mut buf))
             .await
+            .map_err(|_| format!("socket read timeout after {} ms", io_timeout.as_millis()))?
             .map_err(|e| format!("socket read error: {e}"))?;
         if n == 0 {
             return Err("empty request".into());
         }
         if buf.len() > MAX_LINE_BYTES {
-            return Err("request exceeds maximum size".into());
+            return Err(format!(
+                "request exceeds maximum size ({MAX_LINE_BYTES} bytes)"
+            ));
         }
         String::from_utf8(buf).map_err(|_| "request is not valid UTF-8".into())
     }
 
-    /// Bind a Unix domain socket with restrictive filesystem permissions.
-    pub fn bind_restricted_socket(path: &Path, mode: u32) -> Result<UnixListener, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed creating socket dir {}: {e}", parent.display()))?;
-            }
-        }
-        if path.exists() {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("failed removing stale socket {}: {e}", path.display()))?;
-        }
-        let listener = UnixListener::bind(path)
-            .map_err(|e| format!("failed binding Unix socket {}: {e}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("failed chmod on {}: {e}", path.display()))?;
-        Ok(listener)
+    async fn write_bounded_response<W>(
+        writer: &mut W,
+        payload: &[u8],
+        io_timeout: Duration,
+    ) -> Result<(), String>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        tokio::time::timeout(io_timeout, async {
+            writer.write_all(payload).await?;
+            writer.shutdown().await
+        })
+        .await
+        .map_err(|_| format!("socket write timeout after {} ms", io_timeout.as_millis()))?
+        .map_err(|e| format!("socket write error: {e}"))
     }
 
-    /// Serve the restricted admin Unix domain socket using Linux `SO_PEERCRED`
-    /// (`stream.peer_cred()`) and `AuthenticatedOperator::from_os_peer`.
+    /// Vincula um socket Unix endurecido (`0o600`, `SO_PEERCRED`, semáforo pré-spawn e timeout).
+    pub fn bind_hardened_socket(
+        path: &Path,
+        config: HardenedUnixListenerConfig,
+    ) -> Result<HardenedUnixListener, String> {
+        HardenedUnixListener::bind(path, config).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: falha ao vincular socket Unix endurecido {}: {e}",
+                path.display()
+            )
+        })
+    }
+
+    /// Vincula o socket `admin` endurecido (`0o600` + allowlist `allowed_admin_uids`).
+    pub fn bind_admin_listener<R, X>(
+        path: &Path,
+        state: &BrokerDaemonState<R, X>,
+    ) -> Result<HardenedUnixListener, String>
+    where
+        R: PolicyResolver,
+        X: AsyncCapabilityExecutor,
+    {
+        let cfg = state.admin_listener_config()?;
+        bind_hardened_socket(path, cfg)
+    }
+
+    /// Vincula o socket `dispatch` endurecido (`0o600` + allowlist `allowed_dispatch_uids`).
+    pub fn bind_dispatch_listener<R, X>(
+        path: &Path,
+        state: &BrokerDaemonState<R, X>,
+    ) -> Result<HardenedUnixListener, String>
+    where
+        R: PolicyResolver,
+        X: AsyncCapabilityExecutor,
+    {
+        let cfg = state.dispatch_listener_config()?;
+        bind_hardened_socket(path, cfg)
+    }
+
+    /// Serve o socket Unix endurecido `admin` utilizando [`HardenedUnixListener`]
+    /// (`0o600`, `SO_PEERCRED`, semáforo pré-spawn), leitura em streaming limitada
+    /// com timeout e deserialização JSON estrita (`arkhe_verify_core::from_json_str_strict`).
     pub async fn serve_admin_listener<R, X>(
-        listener: UnixListener,
+        listener: HardenedUnixListener,
         state: Arc<BrokerDaemonState<R, X>>,
     ) where
         R: PolicyResolver + Send + Sync + 'static,
         X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
+        let io_timeout = state.uds_limits.io_timeout;
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok(conn) = listener.accept().await else {
                 break;
             };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                let cred = match stream.peer_cred() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let resp = BrokerAdminResponse {
-                            ok: false,
-                            error: Some(format!("SO_PEERCRED failed: {e}")),
-                            state: None,
-                            audit: None,
-                            operator: None,
-                        };
-                        if let Ok(mut out) = serde_json::to_vec(&resp) {
-                            out.push(b'\n');
-                            let _ = stream.write_all(&out).await;
+                let (mut read_half, mut write_half, guard) = conn.into_split();
+                let cred = guard.peer_credentials();
+                let resp = match read_bounded_line(&mut read_half, io_timeout).await {
+                    Ok(line) => {
+                        match arkhe_verify_core::from_json_str_strict::<BrokerAdminRequest>(
+                            line.trim(),
+                        ) {
+                            Ok(req) => state.handle_admin_request(cred.uid, cred.pid, req).await,
+                            Err(e) => BrokerAdminResponse {
+                                ok: false,
+                                error: Some(format!("invalid admin JSON: {e}")),
+                                state: None,
+                                audit: None,
+                                operator: None,
+                            },
                         }
-                        return;
                     }
-                };
-                let resp = match read_bounded_line(&mut stream).await {
-                    Ok(line) => match serde_json::from_str::<BrokerAdminRequest>(line.trim()) {
-                        Ok(req) => {
-                            state
-                                .handle_admin_request(cred.uid(), cred.pid(), req)
-                                .await
-                        }
-                        Err(e) => BrokerAdminResponse {
-                            ok: false,
-                            error: Some(format!("invalid admin JSON: {e}")),
-                            state: None,
-                            audit: None,
-                            operator: None,
-                        },
-                    },
                     Err(e) => BrokerAdminResponse {
                         ok: false,
                         error: Some(e),
@@ -2111,59 +2277,67 @@ pub mod unix_sockets {
                 };
                 if let Ok(mut out) = serde_json::to_vec(&resp) {
                     out.push(b'\n');
-                    let _ = stream.write_all(&out).await;
-                    let _ = stream.shutdown().await;
+                    let _ = write_bounded_response(&mut write_half, &out, io_timeout).await;
                 }
+                drop(guard);
             });
         }
     }
 
-    /// Serve the agent dispatch Unix domain socket.
+    /// Serve o socket Unix endurecido `dispatch` utilizando [`HardenedUnixListener`]
+    /// (`0o600`, `SO_PEERCRED` com allowlist explícita, semáforo pré-spawn), leitura em
+    /// streaming limitada com timeout e deserialização JSON estrita.
     pub async fn serve_dispatch_listener<R, X>(
-        listener: UnixListener,
+        listener: HardenedUnixListener,
         state: Arc<BrokerDaemonState<R, X>>,
     ) where
         R: PolicyResolver + Send + Sync + 'static,
         X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
+        let io_timeout = state.uds_limits.io_timeout;
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok(conn) = listener.accept().await else {
                 break;
             };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                if stream.peer_cred().is_err() {
-                    let resp = BrokerDispatchResponse {
+                let (mut read_half, mut write_half, guard) = conn.into_split();
+                let cred = guard.peer_credentials();
+                let resp = if !state.allowed_dispatch_uids.contains(&cred.uid) {
+                    BrokerDispatchResponse {
                         ok: false,
                         receipt: None,
-                        error: Some("SO_PEERCRED unavailable on dispatch socket".into()),
-                    };
-                    if let Ok(mut out) = serde_json::to_vec(&resp) {
-                        out.push(b'\n');
-                        let _ = stream.write_all(&out).await;
+                        error: Some(format!(
+                            "unauthorized dispatch peer UID {} (SO_PEERCRED rejected)",
+                            cred.uid
+                        )),
                     }
-                    return;
-                }
-                let resp = match read_bounded_line(&mut stream).await {
-                    Ok(line) => match serde_json::from_str::<BrokerDispatchRequest>(line.trim()) {
-                        Ok(req) => state.handle_dispatch_request(req).await,
+                } else {
+                    match read_bounded_line(&mut read_half, io_timeout).await {
+                        Ok(line) => {
+                            match arkhe_verify_core::from_json_str_strict::<BrokerDispatchRequest>(
+                                line.trim(),
+                            ) {
+                                Ok(req) => state.handle_dispatch_request(req).await,
+                                Err(e) => BrokerDispatchResponse {
+                                    ok: false,
+                                    receipt: None,
+                                    error: Some(format!("invalid dispatch JSON: {e}")),
+                                },
+                            }
+                        }
                         Err(e) => BrokerDispatchResponse {
                             ok: false,
                             receipt: None,
-                            error: Some(format!("invalid dispatch JSON: {e}")),
+                            error: Some(e),
                         },
-                    },
-                    Err(e) => BrokerDispatchResponse {
-                        ok: false,
-                        receipt: None,
-                        error: Some(e),
-                    },
+                    }
                 };
                 if let Ok(mut out) = serde_json::to_vec(&resp) {
                     out.push(b'\n');
-                    let _ = stream.write_all(&out).await;
-                    let _ = stream.shutdown().await;
+                    let _ = write_bounded_response(&mut write_half, &out, io_timeout).await;
                 }
+                drop(guard);
             });
         }
     }
@@ -2182,15 +2356,10 @@ pub mod unix_sockets {
         let mut payload =
             serde_json::to_vec(req).map_err(|e| format!("failed encoding admin request: {e}"))?;
         payload.push(b'\n');
-        stream
-            .write_all(&payload)
+        write_bounded_response(&mut stream, &payload, DEFAULT_CLIENT_IO_TIMEOUT)
             .await
             .map_err(|e| format!("failed writing admin request: {e}"))?;
-        stream
-            .shutdown()
-            .await
-            .map_err(|e| format!("failed half-closing admin socket: {e}"))?;
-        let line = read_bounded_line(&mut stream).await?;
+        let line = read_bounded_line(&mut stream, DEFAULT_CLIENT_IO_TIMEOUT).await?;
         serde_json::from_str(line.trim()).map_err(|e| format!("invalid admin response JSON: {e}"))
     }
 
@@ -2208,16 +2377,402 @@ pub mod unix_sockets {
         let mut payload = serde_json::to_vec(req)
             .map_err(|e| format!("failed encoding dispatch request: {e}"))?;
         payload.push(b'\n');
-        stream
-            .write_all(&payload)
+        write_bounded_response(&mut stream, &payload, DEFAULT_CLIENT_IO_TIMEOUT)
             .await
             .map_err(|e| format!("failed writing dispatch request: {e}"))?;
-        stream
-            .shutdown()
-            .await
-            .map_err(|e| format!("failed half-closing dispatch socket: {e}"))?;
-        let line = read_bounded_line(&mut stream).await?;
+        let line = read_bounded_line(&mut stream, DEFAULT_CLIENT_IO_TIMEOUT).await?;
         serde_json::from_str(line.trim())
             .map_err(|e| format!("invalid dispatch response JSON: {e}"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::unix_sockets::{
+        bind_admin_listener, bind_dispatch_listener, send_admin_command, serve_admin_listener,
+        serve_dispatch_listener, MAX_LINE_BYTES,
+    };
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone)]
+    struct DummyPolicyResolver;
+
+    impl PolicyResolver for DummyPolicyResolver {
+        fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+            PolicyVerdict::Allow
+        }
+    }
+
+    struct DummyAsyncExecutor;
+
+    #[async_trait]
+    impl AsyncCapabilityExecutor for DummyAsyncExecutor {
+        async fn execute(&self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+            Err("dummy executor".into())
+        }
+    }
+
+    fn temp_test_dir(label: &str) -> std::path::PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-cap-broker-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+        dir
+    }
+
+    async fn send_raw_and_read_response(socket_path: &Path, raw: &[u8]) -> String {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .expect("conectar ao socket UDS");
+        stream.write_all(raw).await.expect("escrever payload bruto");
+        stream.shutdown().await.expect("half-close escrita");
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut out))
+            .await
+            .expect("resposta do servidor dentro do prazo")
+            .expect("ler resposta do servidor");
+        String::from_utf8(out).expect("resposta UTF-8 válida")
+    }
+
+    #[tokio::test]
+    async fn uds_admin_and_dispatch_reject_oversized_slow_and_duplicate_json() {
+        let dir = temp_test_dir("hardened-uds");
+        let db_path = dir.join("journal.sqlite");
+        let admin_sock = dir.join("admin.sock");
+        let dispatch_sock = dir.join("dispatch.sock");
+        let my_uid = current_effective_uid().expect("ler EUID atual");
+
+        // 1. Fail-closed quando allowed_dispatch_uids está vazio ou limites são zero.
+        let unconfigured_state = BrokerDaemonState::open_halted(
+            &db_path,
+            DummyPolicyResolver,
+            DummyAsyncExecutor,
+            vec![my_uid],
+        )
+        .expect("abrir broker fail-closed");
+        assert!(
+            unconfigured_state.dispatch_listener_config().is_err(),
+            "allowed_dispatch_uids vazio deve falhar fechado"
+        );
+        assert!(BrokerUdsLimits {
+            max_concurrent_connections: 0,
+            io_timeout: Duration::from_millis(100),
+        }
+        .validate()
+        .is_err());
+        assert!(BrokerUdsLimits {
+            max_concurrent_connections: 1,
+            io_timeout: Duration::ZERO,
+        }
+        .validate()
+        .is_err());
+
+        let state = Arc::new(
+            unconfigured_state
+                .with_allowed_dispatch_uids(vec![my_uid])
+                .expect("configurar allowed_dispatch_uids")
+                .with_uds_limits(BrokerUdsLimits {
+                    max_concurrent_connections: 4,
+                    io_timeout: Duration::from_millis(150),
+                })
+                .expect("configurar limites UDS"),
+        );
+
+        let admin_listener =
+            bind_admin_listener(&admin_sock, &state).expect("bind admin listener endurecido");
+        let dispatch_listener = bind_dispatch_listener(&dispatch_sock, &state)
+            .expect("bind dispatch listener endurecido");
+
+        // Permissões 0o600 obrigatórias em ambos os sockets.
+        assert_eq!(
+            std::fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dispatch_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
+        let dispatch_task = tokio::spawn(serve_dispatch_listener(
+            dispatch_listener,
+            Arc::clone(&state),
+        ));
+
+        // 2. Payload >256 KiB sem '\n' rejeitado em streaming (sem OOM e sem esperar '\n').
+        for (label, sock) in [("admin", &admin_sock), ("dispatch", &dispatch_sock)] {
+            // 2a. Exatamente MAX_LINE_BYTES + 1 bytes sem '\n' mantendo escrita aberta:
+            // o servidor corta imediatamente via take(MAX_LINE_BYTES + 1) e responde erro JSON.
+            let mut stream = UnixStream::connect(sock).await.expect("conectar socket");
+            let oversized = vec![b'a'; MAX_LINE_BYTES + 1];
+            stream
+                .write_all(&oversized)
+                .await
+                .expect("escrever MAX_LINE_BYTES + 1 bytes sem '\\n'");
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut out))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: oversized sem '\\n' não deve travar"))
+                .expect("ler resposta de rejeição oversized");
+            let resp_text = String::from_utf8(out).expect("UTF-8");
+            assert!(
+                resp_text.contains("exceeds maximum size"),
+                "{label}: esperado erro de tamanho máximo, obtido: {resp_text}"
+            );
+
+            // 2b. Fluxo muito acima do limite (512 KiB sem '\n'): rejeição imediata sem drenar o excesso.
+            let mut flood = UnixStream::connect(sock)
+                .await
+                .expect("conectar socket flood");
+            let flood_buf = vec![b'b'; MAX_LINE_BYTES * 2];
+            let _ = flood.write_all(&flood_buf).await;
+            let mut flood_out = Vec::new();
+            let flood_res =
+                tokio::time::timeout(Duration::from_secs(2), flood.read_to_end(&mut flood_out))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: flood oversized não deve travar"));
+            match flood_res {
+                Ok(_) => {
+                    let resp_text = String::from_utf8(flood_out).expect("UTF-8");
+                    assert!(
+                        resp_text.contains("exceeds maximum size") || resp_text.is_empty(),
+                        "{label}: resposta inesperada para flood oversized: {resp_text}"
+                    );
+                }
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "{label}: erro inesperado ao encerrar flood oversized: {e}"
+                    );
+                }
+            }
+        }
+
+        // 3. Peer lento/ocioso (sem '\n') sofre timeout de leitura.
+        for (label, sock) in [("admin", &admin_sock), ("dispatch", &dispatch_sock)] {
+            let mut slow = UnixStream::connect(sock)
+                .await
+                .expect("conectar peer lento");
+            slow.write_all(b"{\"partial\":")
+                .await
+                .expect("escrever parcial");
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut out))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: peer lento deve sofrer timeout"))
+                .expect("ler resposta de timeout");
+            let resp_text = String::from_utf8(out).expect("UTF-8");
+            assert!(
+                resp_text.contains("socket read timeout"),
+                "{label}: esperado erro de timeout de leitura, obtido: {resp_text}"
+            );
+        }
+
+        // 4. JSON com chave duplicada e campo extra em BrokerAdminRequest rejeitados.
+        let dup_admin_raw = send_raw_and_read_response(
+            &admin_sock,
+            b"{\"command\":\"status\",\"command\":\"audit\"}\n",
+        )
+        .await;
+        let dup_admin: BrokerAdminResponse =
+            serde_json::from_str(dup_admin_raw.trim()).expect("JSON de resposta admin");
+        assert!(!dup_admin.ok);
+        assert!(
+            dup_admin
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid admin JSON"),
+            "chave duplicada em admin deve ser rejeitada: {dup_admin:?}"
+        );
+
+        let extra_field_raw = send_raw_and_read_response(
+            &admin_sock,
+            b"{\"command\":\"status\",\"unexpected_field\":123}\n",
+        )
+        .await;
+        let extra_field: BrokerAdminResponse =
+            serde_json::from_str(extra_field_raw.trim()).expect("JSON de resposta admin");
+        assert!(!extra_field.ok);
+        assert!(
+            extra_field
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid admin JSON"),
+            "campo extra em BrokerAdminRequest::Status deve ser rejeitado (deny_unknown_fields): {extra_field:?}"
+        );
+
+        let extra_engage_raw = send_raw_and_read_response(
+            &admin_sock,
+            b"{\"command\":\"engage\",\"reason\":\"halt\",\"unexpected_field\":true}\n",
+        )
+        .await;
+        let extra_engage: BrokerAdminResponse =
+            serde_json::from_str(extra_engage_raw.trim()).expect("JSON de resposta admin");
+        assert!(!extra_engage.ok);
+        assert!(
+            extra_engage
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid admin JSON"),
+            "campo extra em BrokerAdminRequest::Engage deve ser rejeitado (deny_unknown_fields): {extra_engage:?}"
+        );
+
+        // 5. JSON com chave duplicada em BrokerDispatchRequest rejeitado por from_json_str_strict.
+        let dup_dispatch_raw =
+            send_raw_and_read_response(&dispatch_sock, b"{\"intent\":1,\"intent\":2}\n").await;
+        let dup_dispatch: BrokerDispatchResponse =
+            serde_json::from_str(dup_dispatch_raw.trim()).expect("JSON de resposta dispatch");
+        assert!(!dup_dispatch.ok);
+        assert!(
+            dup_dispatch
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid dispatch JSON"),
+            "chave duplicada em dispatch deve ser rejeitada: {dup_dispatch:?}"
+        );
+
+        // 6. Comando admin válido continua funcionando normalmente.
+        let ok_status = send_admin_command(&admin_sock, &BrokerAdminRequest::Status)
+            .await
+            .expect("comando status válido deve responder");
+        assert!(ok_status.ok);
+
+        admin_task.abort();
+        dispatch_task.abort();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uds_dispatch_rejects_unauthorized_uid_and_enforces_semaphore_saturation() {
+        let dir = temp_test_dir("uid-and-sem");
+        let db_path = dir.join("journal.sqlite");
+        let unauth_dispatch_sock = dir.join("dispatch-unauth.sock");
+        let sem_admin_sock = dir.join("admin-sem.sock");
+        let my_uid = current_effective_uid().expect("ler EUID atual");
+        let other_uid = if my_uid == u32::MAX {
+            my_uid - 1
+        } else {
+            my_uid + 1
+        };
+
+        // 1. UID não autorizado no socket dispatch é rejeitado pré-spawn via SO_PEERCRED.
+        let unauth_state = Arc::new(
+            BrokerDaemonState::open_halted(
+                &db_path,
+                DummyPolicyResolver,
+                DummyAsyncExecutor,
+                vec![my_uid],
+            )
+            .expect("abrir broker")
+            .with_allowed_dispatch_uids(vec![other_uid])
+            .expect("configurar UID distinto")
+            .with_uds_limits(BrokerUdsLimits {
+                max_concurrent_connections: 2,
+                io_timeout: Duration::from_millis(200),
+            })
+            .expect("configurar limites"),
+        );
+        let unauth_listener = bind_dispatch_listener(&unauth_dispatch_sock, &unauth_state)
+            .expect("bind dispatch com UID distinto");
+        let unauth_task = tokio::spawn(serve_dispatch_listener(
+            unauth_listener,
+            Arc::clone(&unauth_state),
+        ));
+
+        let mut client = UnixStream::connect(&unauth_dispatch_sock)
+            .await
+            .expect("conectar ao socket dispatch não autorizado");
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut buf))
+            .await
+            .expect("peer não autorizado deve ser encerrado imediatamente")
+            .expect("ler EOF de rejeição");
+        assert_eq!(
+            n, 0,
+            "UID não autorizado no dispatch não pode receber resposta"
+        );
+        unauth_task.abort();
+        unauth_state.shutdown().await;
+
+        // 2. Saturação do semáforo (max_concurrent_connections = 1) descarta conexão excedente pré-spawn.
+        let sem_state = Arc::new(
+            BrokerDaemonState::open_halted(
+                &db_path,
+                DummyPolicyResolver,
+                DummyAsyncExecutor,
+                vec![my_uid],
+            )
+            .expect("abrir broker")
+            .with_allowed_dispatch_uids(vec![my_uid])
+            .expect("configurar dispatch UID")
+            .with_uds_limits(BrokerUdsLimits {
+                max_concurrent_connections: 1,
+                io_timeout: Duration::from_millis(250),
+            })
+            .expect("configurar semáforo unitário"),
+        );
+        let sem_listener =
+            bind_admin_listener(&sem_admin_sock, &sem_state).expect("bind admin com 1 permit");
+        let sem_task = tokio::spawn(serve_admin_listener(sem_listener, Arc::clone(&sem_state)));
+
+        // Peer 1 ocupa o único permit ficando ocioso.
+        let mut holder = UnixStream::connect(&sem_admin_sock)
+            .await
+            .expect("conectar peer 1");
+        holder
+            .write_all(b"{\"command\":")
+            .await
+            .expect("escrever início parcial");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Peer 2 tenta conectar enquanto o semáforo está saturado -> EOF imediato (<120ms).
+        let started = std::time::Instant::now();
+        let mut rejected = UnixStream::connect(&sem_admin_sock)
+            .await
+            .expect("conectar peer 2");
+        let mut rejected_buf = Vec::new();
+        let rejected_n = tokio::time::timeout(
+            Duration::from_secs(1),
+            rejected.read_to_end(&mut rejected_buf),
+        )
+        .await
+        .expect("peer 2 deve ser rejeitado rapidamente pela saturação do semáforo")
+        .expect("ler EOF");
+        assert_eq!(rejected_n, 0, "conexão excedente não pode receber dados");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "rejeição por semáforo deve ser imediata (elapsed={:?})",
+            started.elapsed()
+        );
+
+        // Após liberar peer 1, novo cliente volta a ser atendido normalmente.
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let recovered = send_admin_command(&sem_admin_sock, &BrokerAdminRequest::Status)
+            .await
+            .expect("listener deve voltar a atender após liberação do permit");
+        assert!(recovered.ok);
+
+        sem_task.abort();
+        sem_state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

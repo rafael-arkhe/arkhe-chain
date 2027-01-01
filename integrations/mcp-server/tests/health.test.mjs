@@ -21,22 +21,34 @@ import {
   ALLOWED_MCP_ARGUMENT_KEYS,
   ALLOWED_MCP_PARAMS_KEYS,
   ALLOWED_MCP_TOP_LEVEL_KEYS,
-  ALLOWED_TAU_EPISTEMIC_LABELS,
+  ALLOWED_PROPOSED_WORK_KEYS,
+  ALLOWED_WORK_INTENT_KEYS,
   CONTAINMENT_GATE_TIMEOUT,
   ContainmentMediationError,
   DEFAULT_CONTAINMENT_TIMEOUT_MS,
   MCP_AUTHORITY_MODE,
   assertContainmentDecision,
-  buildProposedWorkPayload,
   parseStrictJsonF01,
 } from "../src/containment-contract.js";
 
-const SAMPLE_TELEMETRY = Object.freeze({
-  cpu_usage: 41.5,
-  network_latency: 12.25,
-  active_connections: 7,
-  memory_usage: 62.75,
-});
+function makeCanonicalProposedWork(overrides = {}) {
+  const baseIntent = {
+    requested_by: "tenant-prod",
+    intent_type: "Publish",
+    target: Array(32).fill(1),
+    parameters_digest: Array(32).fill(2),
+    context_refs: [],
+    request_identity: Array(32).fill(3),
+    claimed_created_at: 1700000000,
+  };
+  return {
+    ...overrides,
+    intent: {
+      ...baseIntent,
+      ...(overrides.intent ?? {}),
+    },
+  };
+}
 
 async function startServer(server) {
   server.listen(0, "127.0.0.1");
@@ -111,8 +123,9 @@ test("test_mcp_rejects_unmediated_call", async () => {
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "executar ação sem gate",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "executar ação sem gate" },
+            }),
           },
         },
       }),
@@ -190,8 +203,9 @@ test("test_mcp_rejects_unmediated_call", async () => {
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "tentativa de authority none",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "tentativa de authority none" },
+            }),
           },
         },
       }),
@@ -216,8 +230,9 @@ test("test_mcp_rejects_unmediated_call", async () => {
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "tentativa de bypass",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "tentativa de bypass" },
+            }),
             bypassContainment: true,
           },
         },
@@ -240,7 +255,11 @@ test("test_mcp_rejects_unmediated_call", async () => {
         method: "tools/call",
         params: {
           name: "arkhe_submit_work",
-          arguments: { capability: "publish", prompt: "sem tenant" },
+          arguments: {
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "sem tenant" },
+            }),
+          },
         },
       }),
     });
@@ -264,9 +283,9 @@ test("test_mcp_rejects_unmediated_call", async () => {
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "ação negada pelo gate",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "ação negada pelo gate" },
+            }),
           },
         },
       }),
@@ -291,9 +310,9 @@ test("test_mcp_rejects_unmediated_call", async () => {
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "ação autorizada via ContainmentGate",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "ação autorizada via ContainmentGate" },
+            }),
           },
         },
       }),
@@ -354,9 +373,9 @@ test("test_authorize_aborts_fail_closed_on_containment_gate_timeout", async () =
   const signalDecision = await signalClient.authorize({
     tenantId: "tenant-prod",
     fencingEpoch: 1,
-    capability: "publish",
-    prompt: "validar sinal de abort",
-    telemetry: SAMPLE_TELEMETRY,
+    proposedWork: makeCanonicalProposedWork({
+      payload: { prompt: "validar sinal de abort" },
+    }),
   });
   assert.equal(signalDecision.admitted, true);
   assert.ok(observedSignal instanceof AbortSignal);
@@ -394,9 +413,9 @@ test("test_authorize_aborts_fail_closed_on_containment_gate_timeout", async () =
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "ação contra ContainmentGate travado",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "ação contra ContainmentGate travado" },
+            }),
           },
         },
       }),
@@ -433,13 +452,21 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
   assert.ok(Object.isFrozen(ALLOWED_MCP_TOP_LEVEL_KEYS));
   assert.ok(Object.isFrozen(ALLOWED_MCP_PARAMS_KEYS));
   assert.ok(Object.isFrozen(ALLOWED_MCP_ARGUMENT_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_PROPOSED_WORK_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_WORK_INTENT_KEYS));
   assert.ok(ALLOWED_MCP_TOP_LEVEL_KEYS.includes("jsonrpc"));
   assert.ok(ALLOWED_MCP_TOP_LEVEL_KEYS.includes("params"));
   assert.ok(ALLOWED_MCP_PARAMS_KEYS.includes("name"));
   assert.ok(ALLOWED_MCP_PARAMS_KEYS.includes("arguments"));
   assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("tenant_id"));
-  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("capability"));
-  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("prompt"));
+  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("proposed_work"));
+  assert.equal(ALLOWED_MCP_ARGUMENT_KEYS.includes("capability"), false);
+  assert.equal(ALLOWED_MCP_ARGUMENT_KEYS.includes("prompt"), false);
+  assert.ok(ALLOWED_PROPOSED_WORK_KEYS.includes("tau_epistemic_label"));
+  assert.ok(ALLOWED_PROPOSED_WORK_KEYS.includes("adapter_manifest_id"));
+  assert.ok(ALLOWED_PROPOSED_WORK_KEYS.includes("agi_protocol_envelope"));
+  assert.ok(ALLOWED_WORK_INTENT_KEYS.includes("context_refs"));
+  assert.equal(Object.hasOwn(containmentContract, "buildProposedWorkPayload"), false);
 
   // 2. Parser JSON estrito F0.1: rejeita duplicatas literais, colisões Unicode NFC,
   //    constantes não-finitas e surrogates desemparelhados.
@@ -580,8 +607,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "chave desconhecida top-level",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "chave desconhecida top-level" },
+            }),
           },
         },
       }),
@@ -606,8 +634,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           unexpected_params_key: "x",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "chave desconhecida params",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "chave desconhecida params" },
+            }),
           },
         },
       }),
@@ -631,8 +660,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "chave desconhecida arguments",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "chave desconhecida arguments" },
+            }),
             unexpected_arg_key: 42,
           },
         },
@@ -658,8 +688,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "autoridade fora da allowlist",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "autoridade fora da allowlist" },
+            }),
           },
         },
       }),
@@ -683,8 +714,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "cabeçalho authority fora da allowlist",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "cabeçalho authority fora da allowlist" },
+            }),
           },
         },
       }),
@@ -709,9 +741,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "decisão contraditória do gate",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "decisão contraditória do gate" },
+            }),
           },
         },
       }),
@@ -736,9 +768,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "resposta upstream com chave duplicada",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "resposta upstream com chave duplicada" },
+            }),
           },
         },
       }),
@@ -765,9 +797,9 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "chamada válida com contrato fechado F0.1",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "chamada válida com contrato fechado F0.1" },
+            }),
           },
         },
       }),
@@ -876,8 +908,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "tentativa de admin_override no payload",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "tentativa de admin_override no payload" },
+            }),
           },
         },
       }),
@@ -902,8 +935,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "tentativa de admin_override no cabeçalho",
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "tentativa de admin_override no cabeçalho" },
+            }),
           },
         },
       }),
@@ -931,9 +965,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "decisão contraditória admitted+Deny",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "decisão contraditória admitted+Deny" },
+            }),
           },
         },
       }),
@@ -961,9 +995,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "decisão contraditória allowed_false+Allow",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "decisão contraditória allowed_false+Allow" },
+            }),
           },
         },
       }),
@@ -991,9 +1025,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "resposta upstream com chave duplicada",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "resposta upstream com chave duplicada" },
+            }),
           },
         },
       }),
@@ -1028,9 +1062,9 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
           name: "arkhe_submit_work",
           arguments: {
             tenant_id: "tenant-prod",
-            capability: "publish",
-            prompt: "chamada válida F0.1",
-            telemetry: SAMPLE_TELEMETRY,
+            proposed_work: makeCanonicalProposedWork({
+              payload: { prompt: "chamada válida F0.1" },
+            }),
           },
         },
       }),
@@ -1044,6 +1078,243 @@ test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", asy
     assert.equal(upstreamCalls, 4);
   } finally {
     await stopServer(mediatedServer);
+    await stopServer(runtimeMock);
+  }
+});
+
+test("mcp-server forwards canonical ProposedWork without synthesizing telemetry or stripping agi_protocol_envelope", async () => {
+  // 1. A lógica paralela `buildProposedWorkPayload` deve estar ausente do contrato.
+  assert.equal(Object.hasOwn(containmentContract, "buildProposedWorkPayload"), false);
+
+  const delegationKey = "arkhe-test-delegation-secret-key-32b";
+  const observedPayloads = [];
+  let nextRuntimeResponse = {
+    status: 200,
+    contentType: "application/json",
+    rawBody: JSON.stringify({
+      admitted: true,
+      decision: "Allow",
+      operation_id: "op-passthrough-001",
+      receipt_digest: "d".repeat(64),
+    }),
+  };
+
+  const runtimeMock = http.createServer(async (req, res) => {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/work");
+    verifyDelegatedHmacToken(req.headers.authorization, delegationKey);
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    observedPayloads.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    res.writeHead(nextRuntimeResponse.status, {
+      "content-type": nextRuntimeResponse.contentType,
+    });
+    res.end(nextRuntimeResponse.rawBody);
+  });
+  const runtimeUrl = await startServer(runtimeMock);
+  const mcpServer = createMcpServer({ runtimeUrl, delegationKey });
+  const mcpUrl = await startServer(mcpServer);
+
+  try {
+    // 2. Payload canônico sem `telemetry` e com `context_refs`, `tau_epistemic_label`,
+    //    `adapter_manifest_id` e `agi_protocol_envelope` DEVE ser encaminhado verbatim.
+    const canonicalProposedWork = makeCanonicalProposedWork({
+      intent: {
+        requested_by: "tenant-prod",
+        intent_type: "ReleaseSoftware",
+        context_refs: [Array(32).fill(9)],
+      },
+      tau_epistemic_label: "REPORTADO",
+      adapter_manifest_id: "adapter.mcp.v1",
+      agi_protocol_envelope: {
+        protocol_version: "1.0.0",
+        session_id: "sess-agi-001",
+        step_index: 4,
+        candidate_act_digest_hex: "e".repeat(64),
+      },
+      payload: {
+        summary: "release canônico pass-through",
+      },
+    });
+
+    const resForward = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "7",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            proposed_work: canonicalProposedWork,
+          },
+        },
+      }),
+    });
+    assert.equal(resForward.status, 200);
+    const forwardBody = await resForward.json();
+    assert.equal(forwardBody.result.ok, true);
+    assert.equal(forwardBody.result.decision.operationId, "op-passthrough-001");
+
+    assert.equal(observedPayloads.length, 1);
+    const forwarded = observedPayloads[0];
+    assert.equal(Object.hasOwn(forwarded, "telemetry"), false);
+    assert.deepEqual(forwarded, canonicalProposedWork);
+    assert.deepEqual(forwarded.intent.context_refs, [Array(32).fill(9)]);
+    assert.equal(forwarded.tau_epistemic_label, "REPORTADO");
+    assert.equal(forwarded.adapter_manifest_id, "adapter.mcp.v1");
+    assert.deepEqual(forwarded.agi_protocol_envelope, canonicalProposedWork.agi_protocol_envelope);
+
+    // 3. Rejeição HTTP 422 JSON do `arkhe-runtime` (ex.: rótulo tau auto-autorizante)
+    //    DEVE ser propagada fielmente com status 422 sem sintetizar campos ausentes.
+    nextRuntimeResponse = {
+      status: 422,
+      contentType: "application/json",
+      rawBody: JSON.stringify({
+        error: "invalid_tau_epistemic_label",
+        message: "rótulo τ auto-autorizante CONFIRMADO rejeitado por POST /v1/work",
+      }),
+    };
+    const res422Json = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "8",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            proposed_work: makeCanonicalProposedWork({
+              tau_epistemic_label: "CONFIRMADO",
+            }),
+          },
+        },
+      }),
+    });
+    assert.equal(res422Json.status, 422);
+    const body422Json = await res422Json.json();
+    assert.equal(body422Json.error.code, "CONTAINMENT_GATE_REJECTED");
+    assert.match(body422Json.error.message, /invalid_tau_epistemic_label|CONFIRMADO/);
+    assert.equal(observedPayloads.length, 2);
+    assert.equal(Object.hasOwn(observedPayloads[1], "telemetry"), false);
+
+    // 4. Rejeição HTTP 422 em texto plano (Axum JsonRejection) DEVE ser propagada como 422.
+    nextRuntimeResponse = {
+      status: 422,
+      contentType: "text/plain; charset=utf-8",
+      rawBody: "Failed to deserialize the JSON body into the target type: missing field `context_refs`",
+    };
+    const incompleteWork = {
+      intent: {
+        requested_by: "tenant-prod",
+        intent_type: "Publish",
+        target: Array(32).fill(1),
+        parameters_digest: Array(32).fill(2),
+        request_identity: Array(32).fill(3),
+        claimed_created_at: 1700000000,
+      },
+    };
+    const res422Text = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "9",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            proposed_work: incompleteWork,
+          },
+        },
+      }),
+    });
+    assert.equal(res422Text.status, 422);
+    const body422Text = await res422Text.json();
+    assert.equal(body422Text.error.code, "CONTAINMENT_GATE_REJECTED");
+    assert.match(body422Text.error.message, /missing field `context_refs`/);
+    assert.equal(observedPayloads.length, 3);
+    assert.equal(Object.hasOwn(observedPayloads[2].intent, "context_refs"), false);
+
+    // 5. Rejeição HTTP 400 do `arkhe-runtime` DEVE ser propagada fielmente como 400.
+    nextRuntimeResponse = {
+      status: 400,
+      contentType: "application/json",
+      rawBody: JSON.stringify({
+        error: "INVALID_ADAPTER_MANIFEST_ID",
+        message: "adapter_manifest_id inválido",
+      }),
+    };
+    const res400 = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "10",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 104,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            proposed_work: makeCanonicalProposedWork({
+              adapter_manifest_id: "../traversal",
+            }),
+          },
+        },
+      }),
+    });
+    assert.equal(res400.status, 400);
+    const body400 = await res400.json();
+    assert.equal(body400.error.code, "CONTAINMENT_GATE_REJECTED");
+    assert.match(body400.error.message, /INVALID_ADAPTER_MANIFEST_ID/);
+
+    // 6. Chamada legada sem `proposed_work` (com `capability`/`prompt`) DEVE falhar fechado (400)
+    //    antes de alcançar o `arkhe-runtime`.
+    const countBeforeLegacy = observedPayloads.length;
+    const resLegacy = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "11",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 105,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "payload legado proibido",
+          },
+        },
+      }),
+    });
+    assert.equal(resLegacy.status, 400);
+    assert.equal((await resLegacy.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(observedPayloads.length, countBeforeLegacy);
+  } finally {
+    await stopServer(mcpServer);
     await stopServer(runtimeMock);
   }
 });
@@ -1148,301 +1419,6 @@ test("test_mcp_server_artifacts_synced_with_release_manifest", () => {
         `Drift detectado entre \`${relPath}\` e \`${manifestRelPath}\` (família=mcp_server, id=${JSON.stringify(id)}): esperado sha256=${expectedSha256} (${expectedSizeBytes} B), obtido sha256=${actualSha256} (${actualSizeBytes} B). Execute \`${remediationHint}\` para ressincronizar \`${manifestRelPath}\`.`,
       );
     }
-  }
-});
-
-test("buildProposedWorkPayload rejects missing telemetry, forbids synthetic defaults, rejects self-asserted CONFIRMADO tau label, and propagates adapter_manifest_id and agi_protocol_envelope", async () => {
-  const baseRequest = {
-    tenantId: "tenant-elo1",
-    fencingEpoch: 4,
-    capability: "publish",
-    prompt: "executar publicação auditada com telemetria real",
-  };
-
-  // 1. Telemetria ausente ou incompleta DEVE falhar fechado (sem defaults sintéticos 25/15/10/30).
-  for (const badTelemetry of [
-    undefined,
-    null,
-    {},
-    { cpu_usage: 41.5, network_latency: 12.25, active_connections: 7 },
-    { cpu_usage: 41.5, network_latency: 12.25, memory_usage: 62.75 },
-  ]) {
-    assert.throws(
-      () => buildProposedWorkPayload({ ...baseRequest, telemetry: badTelemetry }, 1700000000),
-      (err) =>
-        err instanceof ContainmentMediationError &&
-        err.code === "MISSING_TELEMETRY" &&
-        err.status === 400,
-      `esperada rejeição fail-closed MISSING_TELEMETRY para: ${JSON.stringify(badTelemetry)}`,
-    );
-  }
-
-  for (const invalidTelemetry of [
-    { cpu_usage: -1, network_latency: 10, active_connections: 1, memory_usage: 20 },
-    { cpu_usage: Number.NaN, network_latency: 10, active_connections: 1, memory_usage: 20 },
-    { cpu_usage: 10, network_latency: Number.POSITIVE_INFINITY, active_connections: 1, memory_usage: 20 },
-    { cpu_usage: "10", network_latency: 10, active_connections: 1, memory_usage: 20 },
-  ]) {
-    assert.throws(
-      () => buildProposedWorkPayload({ ...baseRequest, telemetry: invalidTelemetry }, 1700000000),
-      (err) =>
-        err instanceof ContainmentMediationError &&
-        err.code === "INVALID_TELEMETRY" &&
-        err.status === 400,
-      `esperada rejeição fail-closed INVALID_TELEMETRY para: ${JSON.stringify(invalidTelemetry)}`,
-    );
-  }
-
-  // 2. Auto-afirmação `CONFIRMADO` (e equivalentes auto-autorizantes) DEVE falhar fechado.
-  assert.equal(ALLOWED_TAU_EPISTEMIC_LABELS.includes("CONFIRMADO"), false);
-  for (const forbiddenTau of ["CONFIRMADO", "confirmado", "VERIFIED", "COMPLETED", "AUTORIZADO", "APROVADO", ""]) {
-    assert.throws(
-      () =>
-        buildProposedWorkPayload(
-          {
-            ...baseRequest,
-            telemetry: SAMPLE_TELEMETRY,
-            tauEpistemicLabel: forbiddenTau,
-          },
-          1700000000,
-        ),
-      (err) =>
-        err instanceof ContainmentMediationError &&
-        err.code === "INVALID_TAU_EPISTEMIC_LABEL" &&
-        err.status === 400,
-      `esperada rejeição fail-closed para tau_epistemic_label=${JSON.stringify(forbiddenTau)}`,
-    );
-  }
-
-  // 3. `adapter_manifest_id`, `context_refs` e `agi_protocol_envelope` inválidos DEVEM falhar fechado.
-  for (const badManifestId of ["", "../escape", "bad id", "a".repeat(129)]) {
-    assert.throws(
-      () =>
-        buildProposedWorkPayload(
-          {
-            ...baseRequest,
-            telemetry: SAMPLE_TELEMETRY,
-            adapterManifestId: badManifestId,
-          },
-          1700000000,
-        ),
-      (err) =>
-        err instanceof ContainmentMediationError &&
-        err.code === "INVALID_ADAPTER_MANIFEST_ID" &&
-        err.status === 400,
-    );
-  }
-
-  assert.throws(
-    () =>
-      buildProposedWorkPayload(
-        {
-          ...baseRequest,
-          telemetry: SAMPLE_TELEMETRY,
-          contextRefs: ["not-a-digest32"],
-        },
-        1700000000,
-      ),
-    (err) =>
-      err instanceof ContainmentMediationError &&
-      err.code === "INVALID_CONTEXT_REFS" &&
-      err.status === 400,
-  );
-
-  assert.throws(
-    () =>
-      buildProposedWorkPayload(
-        {
-          ...baseRequest,
-          telemetry: SAMPLE_TELEMETRY,
-          agiProtocolEnvelope: { freeze_gate: "NOT_AUTHORIZED" },
-        },
-        1700000000,
-      ),
-    (err) =>
-      err instanceof ContainmentMediationError &&
-      err.code === "INVALID_AGI_PROTOCOL_ENVELOPE" &&
-      err.status === 400,
-  );
-
-  // 4. Payload válido propaga integralmente telemetry real (sem defaults sintéticos),
-  //    context_refs, tau_epistemic_label, adapter_manifest_id e agi_protocol_envelope.
-  const digestRefBytes = Array.from({ length: 32 }, (_, i) => i + 1);
-  const digestRefHex = "ab".repeat(32);
-  const expectedHexAsBytes = Array.from(Buffer.from(digestRefHex, "hex"));
-  const validEnvelope = {
-    freeze_gate: "NOT_AUTHORIZED",
-    require_human_boundary: true,
-    observed_physical_ms: 1700000000000,
-    identity_binding: { binding_id: "bind-01", canonical_agent_id: "agent-01" },
-    causality: { causality_record_id: "caus-01", hlc_physical_ms: 1700000000000 },
-    intent: { intent_id: "intent-01", generation_epoch: 4 },
-  };
-  const realTelemetry = {
-    cpu_usage: 73.2,
-    network_latency: 4.8,
-    active_connections: 19,
-    memory_usage: 58.4,
-    external_goal: "publish_verified_artifact",
-  };
-
-  const built = buildProposedWorkPayload(
-    {
-      ...baseRequest,
-      telemetry: realTelemetry,
-      contextRefs: [digestRefBytes, digestRefHex],
-      tauEpistemicLabel: "HIPÓTESE",
-      adapterManifestId: "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01",
-      agiProtocolEnvelope: validEnvelope,
-    },
-    1700000000,
-  );
-
-  assert.deepEqual(built.telemetry, realTelemetry);
-  assert.notEqual(built.telemetry.cpu_usage, 25.0);
-  assert.notEqual(built.telemetry.network_latency, 15.0);
-  assert.notEqual(built.telemetry.active_connections, 10.0);
-  assert.notEqual(built.telemetry.memory_usage, 30.0);
-  assert.deepEqual(built.intent.context_refs, [digestRefBytes, expectedHexAsBytes]);
-  assert.equal(built.tau_epistemic_label, "HIPÓTESE");
-  assert.equal(built.adapter_manifest_id, "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01");
-  assert.deepEqual(built.agi_protocol_envelope, validEnvelope);
-
-  // 5. Consumidor HTTP real (POST /mcp -> POST /v1/work): rejeita ANTES do fetch
-  //    quando telemetry está ausente ou tau_epistemic_label === "CONFIRMADO",
-  //    e propaga todos os campos em chamada válida.
-  const delegationKey = "arkhe-test-delegation-secret-key-32b";
-  let upstreamCalls = 0;
-  let lastUpstreamBody = null;
-
-  const runtimeMock = http.createServer(async (req, res) => {
-    upstreamCalls++;
-    const chunks = [];
-    for await (const chunk of req) {
-      chunks.push(chunk);
-    }
-    lastUpstreamBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({
-        admitted: true,
-        decision: "Allow",
-        operation_id: "op-elo1-001",
-        receipt_digest: "d".repeat(64),
-      }),
-    );
-  });
-  const runtimeUrl = await startServer(runtimeMock);
-  const mcpServer = createMcpServer({ runtimeUrl, delegationKey });
-  const mcpUrl = await startServer(mcpServer);
-
-  try {
-    // 5a. tools/list expõe inputSchema exigindo telemetry e excluindo CONFIRMADO.
-    const toolsRes = await fetch(`${mcpUrl}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/list" }),
-    });
-    assert.equal(toolsRes.status, 200);
-    const toolsBody = await toolsRes.json();
-    const submitTool = toolsBody.result.tools.find((t) => t.name === "arkhe_submit_work");
-    assert.ok(submitTool?.inputSchema);
-    assert.equal(submitTool.inputSchema.additionalProperties, false);
-    assert.ok(submitTool.inputSchema.required.includes("telemetry"));
-    assert.equal(
-      submitTool.inputSchema.properties.tau_epistemic_label.enum.includes("CONFIRMADO"),
-      false,
-    );
-
-    // 5b. POST /mcp sem telemetry -> HTTP 400 MISSING_TELEMETRY sem chamar /v1/work.
-    const resNoTelemetry = await fetch(`${mcpUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-arkhe-fencing-epoch": "4",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 101,
-        method: "tools/call",
-        params: {
-          name: "arkhe_submit_work",
-          arguments: {
-            tenant_id: "tenant-elo1",
-            capability: "publish",
-            prompt: "chamada sem telemetria deve ser rejeitada antes do fetch",
-          },
-        },
-      }),
-    });
-    assert.equal(resNoTelemetry.status, 400);
-    assert.equal((await resNoTelemetry.json()).error.code, "MISSING_TELEMETRY");
-    assert.equal(upstreamCalls, 0);
-
-    // 5c. POST /mcp com tau_epistemic_label="CONFIRMADO" -> HTTP 400 sem chamar /v1/work.
-    const resConfirmado = await fetch(`${mcpUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-arkhe-fencing-epoch": "4",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 102,
-        method: "tools/call",
-        params: {
-          name: "arkhe_submit_work",
-          arguments: {
-            tenant_id: "tenant-elo1",
-            capability: "publish",
-            prompt: "auto-afirmação CONFIRMADO proibida",
-            telemetry: realTelemetry,
-            tau_epistemic_label: "CONFIRMADO",
-          },
-        },
-      }),
-    });
-    assert.equal(resConfirmado.status, 400);
-    assert.equal((await resConfirmado.json()).error.code, "INVALID_TAU_EPISTEMIC_LABEL");
-    assert.equal(upstreamCalls, 0);
-
-    // 5d. POST /mcp completo propaga telemetry real, context_refs, tau_epistemic_label,
-    //     adapter_manifest_id e agi_protocol_envelope para POST /v1/work.
-    const resValid = await fetch(`${mcpUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-arkhe-fencing-epoch": "4",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 103,
-        method: "tools/call",
-        params: {
-          name: "arkhe_submit_work",
-          arguments: {
-            tenant_id: "tenant-elo1",
-            capability: "publish",
-            prompt: "chamada válida Elo 1 completa",
-            telemetry: realTelemetry,
-            context_refs: [digestRefBytes, digestRefHex],
-            tau_epistemic_label: "REPORTADO",
-            adapter_manifest_id: "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01",
-            agi_protocol_envelope: validEnvelope,
-          },
-        },
-      }),
-    });
-    assert.equal(resValid.status, 200);
-    assert.equal(upstreamCalls, 1);
-    assert.deepEqual(lastUpstreamBody.telemetry, realTelemetry);
-    assert.deepEqual(lastUpstreamBody.intent.context_refs, [digestRefBytes, expectedHexAsBytes]);
-    assert.equal(lastUpstreamBody.tau_epistemic_label, "REPORTADO");
-    assert.equal(lastUpstreamBody.adapter_manifest_id, "AOS.UCF.ADAPTER:ARKHE-AI-MCP-01");
-    assert.deepEqual(lastUpstreamBody.agi_protocol_envelope, validEnvelope);
-  } finally {
-    await stopServer(mcpServer);
-    await stopServer(runtimeMock);
   }
 });
 

@@ -16,7 +16,7 @@ import math
 import re
 import sys
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -3087,47 +3087,65 @@ def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> 
     )
 
 
-_STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z")
+_STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z", flags=re.ASCII)
 _STRICT_CHUNK_SIZE_HEX_RE = re.compile(rb"\A[0-9a-fA-F]+\Z")
 _MAX_CHUNK_LINE_BYTES: int = 8192
 _MAX_TRAILER_LINES: int = 64
 
 
-def _invalid_framing_response(message: str) -> ApiResponse:
+def _invalid_framing_response(
+    message: str,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> ApiResponse:
     return ApiResponse(
         status_code=400,
         body={
             "error": {
                 "code": "INVALID_PAYLOAD",
                 "message": message,
-                "details": {},
+                "details": dict(details) if details is not None else {},
             }
         },
     )
 
 
+def _decode_header_part(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.decode("latin-1")
+    return value
+
+
 def _extract_header_values(headers: Any, header_name: str) -> list[str]:
     if headers is None:
         return []
-    if hasattr(headers, "get_all"):
-        raw_values = headers.get_all(header_name)
-        return [str(val) for val in raw_values] if raw_values else []
-    if hasattr(headers, "getlist"):
-        return [str(val) for val in headers.getlist(header_name)]
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw_values = get_all(header_name)
+        return [str(_decode_header_part(val)) for val in raw_values] if raw_values else []
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        raw_values = getlist(header_name)
+        return [str(_decode_header_part(val)) for val in raw_values] if raw_values else []
     target = header_name.lower()
     if isinstance(headers, Mapping):
-        return [
-            str(val)
-            for key, val in headers.items()
-            if isinstance(key, str) and key.lower() == target
-        ]
-    if isinstance(headers, Sequence) and not isinstance(headers, (str, bytes, bytearray)):
+        extracted_map: list[str] = []
+        for key, val in headers.items():
+            decoded_key = _decode_header_part(key)
+            if isinstance(decoded_key, str) and decoded_key.lower() == target:
+                extracted_map.append(str(_decode_header_part(val)))
+        return extracted_map
+    if isinstance(headers, Iterable) and not isinstance(headers, (str, bytes, bytearray)):
         extracted: list[str] = []
         for item in headers:
-            if isinstance(item, Sequence) and len(item) == 2:
-                key, val = item[0], item[1]
-                if isinstance(key, str) and key.lower() == target:
-                    extracted.append(str(val))
+            if (
+                isinstance(item, Sequence)
+                and not isinstance(item, (str, bytes, bytearray))
+                and len(item) == 2
+            ):
+                decoded_key = _decode_header_part(item[0])
+                if isinstance(decoded_key, str) and decoded_key.lower() == target:
+                    extracted.append(str(_decode_header_part(item[1])))
         return extracted
     return []
 
@@ -3139,16 +3157,17 @@ def _validate_content_length_header(
 ) -> tuple[int | None, ApiResponse | None]:
     if content_length_raw is None:
         return None, None
+    validated_max = _validate_max_body_bytes(max_body_bytes)
     if not isinstance(content_length_raw, str):
         return None, _invalid_framing_response("Cabeçalho Content-Length inválido.")
     normalized = content_length_raw.strip(" \t")
     if not _STRICT_CONTENT_LENGTH_RE.fullmatch(normalized):
         return None, _invalid_framing_response("Cabeçalho Content-Length inválido.")
     content_length = int(normalized)
-    if content_length > max_body_bytes:
+    if content_length > validated_max:
         return None, _payload_too_large_response(
             received_bytes=content_length,
-            max_body_bytes=max_body_bytes,
+            max_body_bytes=validated_max,
         )
     return content_length, None
 
@@ -3356,7 +3375,11 @@ def _make_request_handler(
                 if len(raw_body) != content_length:
                     self._send_api_response(
                         _invalid_framing_response(
-                            "Corpo da requisição truncado em relação ao cabeçalho Content-Length."
+                            "Corpo da requisição truncado em relação ao cabeçalho Content-Length.",
+                            details={
+                                "content_length": content_length,
+                                "received_bytes": len(raw_body),
+                            },
                         )
                     )
                     return
@@ -3518,7 +3541,11 @@ def build_fastapi_app(
         if content_length is not None and len(raw) != content_length:
             return _to_json_response(
                 _invalid_framing_response(
-                    "Corpo da requisição truncado em relação ao cabeçalho Content-Length."
+                    "Corpo da requisição truncado em relação ao cabeçalho Content-Length.",
+                    details={
+                        "content_length": content_length,
+                        "received_bytes": len(raw),
+                    },
                 )
             )
 
@@ -3545,13 +3572,22 @@ def build_fastapi_app(
             if query_params_obj is not None and hasattr(query_params_obj, "multi_items")
             else ()
         )
+        request_headers: tuple[tuple[str, str], ...]
+        if isinstance(headers, Mapping):
+            request_headers = tuple(headers.items())
+        elif headers is not None:
+            request_headers = tuple(
+                (str(_decode_header_part(k)), str(_decode_header_part(v))) for k, v in headers
+            )
+        else:
+            request_headers = ()
         return _to_json_response(
             service.handle(
                 ApiRequest(
                     method="POST",
                     path=f"{API_PREFIX}/{subpath}",
                     body=body_obj,
-                    headers=tuple(headers.items()) if isinstance(headers, Mapping) else (),
+                    headers=request_headers,
                     query_params=query_params,
                 )
             )
