@@ -43,6 +43,8 @@ pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_CONCURRENT_MCU_CLIENTS: usize = 16;
 /// Timeout padrão de ociosidade por conexão UDS no servidor da MCU (fail-closed).
 pub const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout fail-closed de escrita (`write_all` + `flush`) de resposta RPC UDS no servidor da MCU.
+pub const DEFAULT_SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1350,10 +1352,11 @@ impl UnixSocketMcuServer {
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via
-    /// `SO_PEERCRED`, aplicando semáforo de concorrência (`UdsServerLimits`) e leitura estrita
-    /// delimitada com timeout via `arkhe_safety_transport::read_strict_json_line_with_timeout`.
+    /// `SO_PEERCRED`, aplicando semáforo de concorrência (`UdsServerLimits`), leitura estrita
+    /// delimitada com timeout via `arkhe_safety_transport::read_strict_json_line_with_timeout`
+    /// e escrita fail-closed (`write_all` + `flush`) com [`DEFAULT_SERVER_WRITE_TIMEOUT`].
     pub async fn serve(self) -> Result<(), TransportError> {
-        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::io::BufReader;
 
         let semaphore = self.limits.connection_semaphore()?;
         let idle_read_timeout = self.limits.idle_read_timeout;
@@ -1405,11 +1408,14 @@ impl UnixSocketMcuServer {
                         Ok(None) => break,
                         Ok(Some(req)) => {
                             let resp = handle_rpc(&mcu, req);
-                            let Ok(mut out) = serde_json::to_vec(&resp) else {
-                                break;
-                            };
-                            out.push(b'\n');
-                            if write_half.write_all(&out).await.is_err() {
+                            if write_mcu_response_with_timeout(
+                                &mut write_half,
+                                &resp,
+                                DEFAULT_SERVER_WRITE_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1417,21 +1423,26 @@ impl UnixSocketMcuServer {
                             let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
                                 "requisição RPC excede limite máximo de {max_bytes} bytes ou não possui delimitador de linha"
                             )));
-                            if let Ok(mut out) = serde_json::to_vec(&resp) {
-                                out.push(b'\n');
-                                let _ = write_half.write_all(&out).await;
-                            }
+                            let _ = write_mcu_response_with_timeout(
+                                &mut write_half,
+                                &resp,
+                                DEFAULT_SERVER_WRITE_TIMEOUT,
+                            )
+                            .await;
                             break;
                         }
                         Err(TransportError::InvalidJsonLine(reason)) => {
                             let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
                                 "requisição RPC inválida: {reason}"
                             )));
-                            let Ok(mut out) = serde_json::to_vec(&resp) else {
-                                break;
-                            };
-                            out.push(b'\n');
-                            if write_half.write_all(&out).await.is_err() {
+                            if write_mcu_response_with_timeout(
+                                &mut write_half,
+                                &resp,
+                                DEFAULT_SERVER_WRITE_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1441,6 +1452,25 @@ impl UnixSocketMcuServer {
             });
         }
     }
+}
+
+#[cfg(unix)]
+async fn write_mcu_response_with_timeout(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    resp: &McuRpcResponse,
+    timeout: Duration,
+) -> Result<(), ()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut out = serde_json::to_vec(resp).map_err(|_| ())?;
+    out.push(b'\n');
+    tokio::time::timeout(timeout, async {
+        write_half.write_all(&out).await?;
+        write_half.flush().await
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
 }
 
 #[cfg(unix)]

@@ -1708,15 +1708,10 @@ async fn serve_unix_socket_with_limits_enforces_max_concurrent_clients_and_write
     let mut c3_buf = Vec::new();
     let c3_rejected = match write_res {
         Err(_) => true,
-        Ok(()) => {
-            match tokio::time::timeout(Duration::from_millis(500), c3.read_to_end(&mut c3_buf))
-                .await
-            {
-                Ok(Ok(0)) => true,
-                Ok(Err(_)) => true,
-                _ => false,
-            }
-        }
+        Ok(()) => matches!(
+            tokio::time::timeout(Duration::from_millis(500), c3.read_to_end(&mut c3_buf)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        ),
     };
     assert!(
         c3_rejected,

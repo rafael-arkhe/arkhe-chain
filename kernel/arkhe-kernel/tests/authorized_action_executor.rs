@@ -1815,10 +1815,7 @@ mod cross_process_consumers {
         let mut probe_buf = Vec::new();
         let probe_rejected = match probe_write {
             Err(_) => true,
-            Ok(()) => match probe.read_to_end(&mut probe_buf) {
-                Ok(0) | Err(_) => true,
-                Ok(_) => false,
-            },
+            Ok(()) => matches!(probe.read_to_end(&mut probe_buf), Ok(0) | Err(_)),
         };
         assert!(
             probe_rejected,

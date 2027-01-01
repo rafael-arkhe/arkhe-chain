@@ -2676,21 +2676,16 @@ pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<SafetyPlaneEngine>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let listener = bind_restricted_unix_listener(socket_path).map_err(|e| e.to_string())?;
-
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _addr)) = listener.accept().await else {
-                engine.handle_ipc_unavailable();
-                break;
-            };
-            let eng = engine.clone();
-            tokio::spawn(async move {
-                let _ = handle_peer(stream, &eng).await;
-            });
-        }
-    });
-    Ok(handle)
+    serve_unix_socket_with_limits(
+        socket_path,
+        engine,
+        UdsServerLimits {
+            idle_read_timeout: SAFETY_IPC_READ_TIMEOUT,
+            max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
+            ..UdsServerLimits::default()
+        },
+    )
+    .await
 }
 
 /// Inicializa e serve o socket Unix restrito (`0o600`), autenticando cada peer via
@@ -2698,9 +2693,31 @@ pub async fn serve_unix_socket(
 pub async fn serve_unix_socket_with_limits(
     socket_path: &Path,
     engine: Arc<SafetyPlaneEngine>,
-    _limits: UdsServerLimits,
+    limits: UdsServerLimits,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    serve_unix_socket(socket_path, engine).await
+    let semaphore = limits.connection_semaphore().map_err(|e| e.to_string())?;
+    let listener = bind_restricted_unix_listener(socket_path).map_err(|e| e.to_string())?;
+    let idle_read_timeout = limits.idle_read_timeout;
+    let max_line_bytes = limits.max_line_bytes;
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _addr)) = listener.accept().await else {
+                engine.handle_ipc_unavailable();
+                break;
+            };
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let eng = engine.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = handle_peer(stream, &eng, idle_read_timeout, max_line_bytes).await;
+            });
+        }
+    });
+    Ok(handle)
 }
 
 fn fail_closed_ipc_response(
@@ -2737,25 +2754,48 @@ fn fail_closed_ipc_response(
     }
 }
 
+async fn write_ipc_line(
+    writer_half: &mut tokio::net::unix::WriteHalf<'_>,
+    out: &[u8],
+) -> Result<(), String> {
+    tokio::time::timeout(SAFETY_IPC_WRITE_TIMEOUT, async {
+        writer_half.write_all(out).await?;
+        writer_half.flush().await
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "FAIL_CLOSED_IPC_WRITE_TIMEOUT: ipc_write_timeout_exceeded: {}ms",
+            SAFETY_IPC_WRITE_TIMEOUT.as_millis()
+        )
+    })?
+    .map_err(|e| e.to_string())
+}
+
 async fn write_ipc_response(
     writer_half: &mut tokio::net::unix::WriteHalf<'_>,
     response: &SafetyIpcResponse,
 ) -> Result<(), String> {
     let mut out = serde_json::to_vec(response).map_err(|e| e.to_string())?;
     out.push(b'\n');
-    writer_half.write_all(&out).await.map_err(|e| e.to_string())
+    write_ipc_line(writer_half, &out).await
 }
 
-async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Result<(), String> {
+async fn handle_peer(
+    mut stream: UnixStream,
+    engine: &SafetyPlaneEngine,
+    idle_read_timeout: Duration,
+    max_line_bytes: usize,
+) -> Result<(), String> {
     let cred = read_peer_credentials(&stream).map_err(|e| e.to_string())?;
     let uid = cred.uid;
     let pid = cred.pid;
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
+    let mut reader = BufReader::new(reader_half.take(max_line_bytes as u64 + 1));
     let mut line = String::new();
     let read_bytes =
-        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+        match tokio::time::timeout(idle_read_timeout, reader.read_line(&mut line)).await {
             Ok(Ok(0)) => return Ok(()),
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
@@ -2775,7 +2815,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                     "FAIL_CLOSED_IPC_READ_TIMEOUT",
                     format!(
                         "ipc_read_timeout_exceeded: {}ms",
-                        SAFETY_IPC_READ_TIMEOUT.as_millis()
+                        idle_read_timeout.as_millis()
                     ),
                 );
                 let _ = write_ipc_response(&mut writer_half, &response).await;
@@ -2783,12 +2823,12 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
             }
         };
 
-    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+    if read_bytes > max_line_bytes {
         let response = fail_closed_ipc_response(
             engine,
             uid,
             "FAIL_CLOSED_PAYLOAD_TOO_LARGE",
-            format!("ipc_payload_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"),
+            format!("ipc_payload_too_large: max={max_line_bytes}"),
         );
         let _ = write_ipc_response(&mut writer_half, &response).await;
         return Ok(());
@@ -2807,10 +2847,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
         }
         let mut out = serde_json::to_vec(&combined).map_err(|e| e.to_string())?;
         out.push(b'\n');
-        writer_half
-            .write_all(&out)
-            .await
-            .map_err(|e| e.to_string())?;
+        write_ipc_line(&mut writer_half, &out).await?;
         return Ok(());
     }
     let response = match parsed {
@@ -2971,5 +3008,27 @@ mod health_tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_ipc_line_times_out_fail_closed_on_stalled_peer() {
+        let (mut server_stream, _stalled_peer) =
+            UnixStream::pair().expect("criar par UnixStream para teste de write timeout");
+        let (_reader, mut writer_half) = server_stream.split();
+        // Payload de 2 MiB excede o buffer de envio do socket Unix quando o peer não lê.
+        let large_payload = vec![b'x'; 2 * 1024 * 1024];
+        let started = Instant::now();
+        let err = write_ipc_line(&mut writer_half, &large_payload)
+            .await
+            .expect_err("write_ipc_line deve expirar fail-closed em peer que não lê");
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("FAIL_CLOSED_IPC_WRITE_TIMEOUT"),
+            "erro deve indicar FAIL_CLOSED_IPC_WRITE_TIMEOUT, obtido: {err}"
+        );
+        assert!(
+            elapsed >= SAFETY_IPC_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "timeout deve respeitar SAFETY_IPC_WRITE_TIMEOUT (elapsed={elapsed:?})"
+        );
     }
 }
