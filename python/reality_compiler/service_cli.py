@@ -3089,8 +3089,9 @@ def _payload_too_large_response(*, received_bytes: int, max_body_bytes: int) -> 
 
 _STRICT_CONTENT_LENGTH_RE = re.compile(r"\A[0-9]+\Z", flags=re.ASCII)
 _STRICT_CHUNK_SIZE_HEX_RE = re.compile(rb"\A[0-9a-fA-F]+\Z")
-_MAX_CHUNK_LINE_BYTES: int = 8192
-_MAX_TRAILER_LINES: int = 64
+_MAX_CHUNK_LINE_BYTES: int = 64
+_MAX_CHUNK_COUNT: int = 1024
+_MAX_CHUNK_WIRE_OVERHEAD_BYTES: int = 64
 
 
 def _invalid_framing_response(
@@ -3239,10 +3240,17 @@ def _read_chunked_body(
     rfile: Any,
     max_body_bytes: int,
 ) -> tuple[bytes | None, ApiResponse | None]:
-    """Lê corpo HTTP com Transfer-Encoding: chunked sob limite estrito max_body_bytes."""
+    """Lê corpo HTTP com Transfer-Encoding: chunked sob limites estritos fail-closed.
+
+    Rejeita ``chunk-ext`` (``;...``), trailers não vazios após ``0\\r\\n`` e excessos
+    de ``wire_bytes`` ou ``_MAX_CHUNK_COUNT`` com ``400 INVALID_PAYLOAD``.
+    """
     validated_limit = _validate_max_body_bytes(max_body_bytes)
+    max_wire_bytes = validated_limit * 2 + _MAX_CHUNK_WIRE_OVERHEAD_BYTES
     chunks: list[bytes] = []
     total_bytes = 0
+    wire_bytes = 0
+    chunk_count = 0
 
     while True:
         size_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
@@ -3254,50 +3262,60 @@ def _read_chunked_body(
             return None, _invalid_framing_response(
                 "Linha de tamanho chunked inválida ou sem CRLF (RFC 9112)."
             )
+        wire_bytes += len(size_line)
+        if wire_bytes > max_wire_bytes:
+            return None, _invalid_framing_response(
+                "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                details={
+                    "wire_bytes": wire_bytes,
+                    "max_wire_bytes": max_wire_bytes,
+                },
+            )
 
         raw_line = size_line[:-2]
         if b"\r" in raw_line or b"\n" in raw_line:
             return None, _invalid_framing_response(
                 "Linha de tamanho chunked malformada (RFC 9112)."
             )
-
         if b";" in raw_line:
-            size_part, _, _ = raw_line.partition(b";")
-            size_part = size_part.rstrip(b" \t")
-        else:
-            size_part = raw_line
-
-        if not _STRICT_CHUNK_SIZE_HEX_RE.fullmatch(size_part):
+            return None, _invalid_framing_response(
+                "Extensões de chunk (chunk-ext) não são permitidas (RFC 9112)."
+            )
+        if not _STRICT_CHUNK_SIZE_HEX_RE.fullmatch(raw_line):
             return None, _invalid_framing_response(
                 "Tamanho de chunk hexadecimal inválido (RFC 9112)."
             )
 
-        chunk_size = int(size_part.decode("ascii"), 16)
+        chunk_size = int(raw_line.decode("ascii"), 16)
         if chunk_size == 0:
-            for _ in range(_MAX_TRAILER_LINES + 1):
-                trailer_line = rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
-                if not trailer_line:
-                    return None, _invalid_framing_response(
-                        "Corpo chunked truncado na seção de trailers (RFC 9112)."
-                    )
-                if len(trailer_line) > _MAX_CHUNK_LINE_BYTES or not trailer_line.endswith(b"\r\n"):
-                    return None, _invalid_framing_response(
-                        "Trailer chunked inválido ou sem CRLF (RFC 9112)."
-                    )
-                if trailer_line == b"\r\n":
-                    return b"".join(chunks), None
-                raw_trailer = trailer_line[:-2]
-                if b"\r" in raw_trailer or b"\n" in raw_trailer or b":" not in raw_trailer:
-                    return None, _invalid_framing_response(
-                        "Cabeçalho de trailer chunked malformado (RFC 9112)."
-                    )
-                field_name, _, _ = raw_trailer.partition(b":")
-                if not field_name or b" " in field_name or b"\t" in field_name:
-                    return None, _invalid_framing_response(
-                        "Cabeçalho de trailer chunked malformado (RFC 9112)."
-                    )
+            trailer_end = rfile.read(2)
+            wire_bytes += len(trailer_end)
+            if len(trailer_end) != 2:
+                return None, _invalid_framing_response(
+                    "Corpo chunked truncado após o terminador 0\\r\\n (RFC 9112)."
+                )
+            if trailer_end != b"\r\n":
+                return None, _invalid_framing_response(
+                    "Trailers chunked não são permitidos após o terminador 0\\r\\n (RFC 9112)."
+                )
+            if wire_bytes > max_wire_bytes:
+                return None, _invalid_framing_response(
+                    "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                    details={
+                        "wire_bytes": wire_bytes,
+                        "max_wire_bytes": max_wire_bytes,
+                    },
+                )
+            return b"".join(chunks), None
+
+        chunk_count += 1
+        if chunk_count > _MAX_CHUNK_COUNT:
             return None, _invalid_framing_response(
-                "Número máximo de linhas de trailer chunked excedido (RFC 9112)."
+                "Número máximo de chunks excedido (RFC 9112).",
+                details={
+                    "chunk_count": chunk_count,
+                    "max_chunk_count": _MAX_CHUNK_COUNT,
+                },
             )
 
         next_total = total_bytes + chunk_size
@@ -3305,6 +3323,16 @@ def _read_chunked_body(
             return None, _payload_too_large_response(
                 received_bytes=next_total,
                 max_body_bytes=validated_limit,
+            )
+
+        next_wire = wire_bytes + chunk_size + 2
+        if next_wire > max_wire_bytes:
+            return None, _invalid_framing_response(
+                "Limite máximo de bytes de enquadramento chunked excedido (RFC 9112).",
+                details={
+                    "wire_bytes": next_wire,
+                    "max_wire_bytes": max_wire_bytes,
+                },
             )
 
         chunk_data = rfile.read(chunk_size)
@@ -3317,6 +3345,7 @@ def _read_chunked_body(
             return None, _invalid_framing_response(
                 "Terminador CRLF ausente após dados do chunk (RFC 9112)."
             )
+        wire_bytes = next_wire
         chunks.append(chunk_data)
         total_bytes = next_total
 
