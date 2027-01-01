@@ -1534,6 +1534,112 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
     ));
 }
 
+#[cfg(feature = "model-attestation")]
+#[test]
+fn signed_model_adapter_strict_lowercase_hex_deserialization_and_v2_raw_bytes_digest() {
+    use arkhe_tee::model_attestation::{
+        ModelAttestation, SignedModelAdapter, MODEL_ATTESTATION_DOMAIN,
+        MODEL_ATTESTATION_DOMAIN_V1, MODEL_ATTESTATION_DOMAIN_V2,
+    };
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(MODEL_ATTESTATION_DOMAIN, MODEL_ATTESTATION_DOMAIN_V2);
+    assert_ne!(MODEL_ATTESTATION_DOMAIN_V1, MODEL_ATTESTATION_DOMAIN_V2);
+
+    let base_digest = Digest32::from([0x44u8; 32]);
+    let adapter_digest = Digest32::from([0x88u8; 32]);
+    let signer = SigningKey::from_bytes(&[0x77u8; 32]);
+    let adapter = SignedModelAdapter::sign(base_digest, "lora-strict-v2", adapter_digest, &signer)
+        .expect("assinar adaptador");
+    let att = ModelAttestation {
+        base_model_sha256: base_digest,
+        active_adapters: vec![adapter.clone()],
+        memory_patch_guard_enabled: true,
+        aaca_binding: None,
+    };
+
+    // 1. Round-trip JSON canônico em hex minúsculo preserva exatamente os bytes brutos.
+    let canonical_json = serde_json::to_value(&att).expect("serializar ModelAttestation");
+    let decoded: ModelAttestation =
+        serde_json::from_value(canonical_json.clone()).expect("desserializar JSON canônico");
+    assert_eq!(decoded, att);
+    assert_eq!(
+        decoded.active_adapters[0].signer_pubkey.as_bytes(),
+        &signer.verifying_key().to_bytes()
+    );
+    assert_eq!(decoded.active_adapters[0].signature.as_bytes().len(), 64);
+
+    // 2. Desserialização estrita rejeita hex maiúsculo, espaços, prefixo 0x, vazio e truncado.
+    let pk_lower = adapter.signer_pubkey.to_hex();
+    let sig_lower = adapter.signature.to_hex();
+    for bad_pk in [
+        pk_lower.to_ascii_uppercase(),
+        format!(" {pk_lower}"),
+        format!("{pk_lower} "),
+        format!("0x{pk_lower}"),
+        String::new(),
+        pk_lower[..62].to_string(),
+    ] {
+        let mut mutated = canonical_json.clone();
+        mutated["active_adapters"][0]["signer_pubkey_hex"] = serde_json::Value::String(bad_pk);
+        assert!(
+            serde_json::from_value::<ModelAttestation>(mutated).is_err(),
+            "signer_pubkey_hex não canônico deve falhar na desserialização"
+        );
+    }
+
+    for bad_sig in [
+        sig_lower.to_ascii_uppercase(),
+        format!(" {sig_lower}"),
+        format!("{sig_lower} "),
+        format!("0x{sig_lower}"),
+        String::new(),
+        sig_lower[..126].to_string(),
+    ] {
+        let mut mutated = canonical_json.clone();
+        mutated["active_adapters"][0]["signature_hex"] = serde_json::Value::String(bad_sig);
+        assert!(
+            serde_json::from_value::<ModelAttestation>(mutated).is_err(),
+            "signature_hex não canônico deve falhar na desserialização"
+        );
+    }
+
+    // 3. ModelAttestation::digest() usa MODEL_ATTESTATION_DOMAIN_V2 e hasheia bytes brutos (32B / 64B).
+    let update_len_prefixed = |hasher: &mut Sha256, bytes: &[u8]| {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(bytes);
+    };
+
+    let mut expected_v2 = Sha256::new();
+    expected_v2.update(MODEL_ATTESTATION_DOMAIN_V2);
+    update_len_prefixed(&mut expected_v2, base_digest.as_bytes());
+    expected_v2.update([1u8]);
+    expected_v2.update(1u64.to_le_bytes());
+    update_len_prefixed(&mut expected_v2, b"lora-strict-v2");
+    update_len_prefixed(&mut expected_v2, adapter_digest.as_bytes());
+    update_len_prefixed(&mut expected_v2, adapter.signer_pubkey.as_bytes());
+    update_len_prefixed(&mut expected_v2, adapter.signature.as_bytes());
+    expected_v2.update([0u8]);
+    let expected_v2_digest = Digest32::from(<[u8; 32]>::from(expected_v2.finalize()));
+    assert_eq!(att.digest(), expected_v2_digest);
+
+    // Garante separação de domínio em relação ao formato legado V1 (strings hexadecimais).
+    let mut legacy_v1 = Sha256::new();
+    legacy_v1.update(MODEL_ATTESTATION_DOMAIN_V1);
+    update_len_prefixed(&mut legacy_v1, base_digest.as_bytes());
+    legacy_v1.update([1u8]);
+    legacy_v1.update(1u64.to_le_bytes());
+    update_len_prefixed(&mut legacy_v1, b"lora-strict-v2");
+    update_len_prefixed(&mut legacy_v1, adapter_digest.as_bytes());
+    update_len_prefixed(&mut legacy_v1, pk_lower.as_bytes());
+    update_len_prefixed(&mut legacy_v1, sig_lower.as_bytes());
+    legacy_v1.update([0u8]);
+    let legacy_v1_digest = Digest32::from(<[u8; 32]>::from(legacy_v1.finalize()));
+    assert_ne!(att.digest(), legacy_v1_digest);
+}
+
 #[test]
 fn test_mtace_rejects_missing_flops_and_proof_of_training() {
     use arkhe_tee::compute_attestation::{
