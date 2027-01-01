@@ -50,6 +50,8 @@ _AUX_MODE_NAMES: dict[int, str] = {
 _SERIAL_RX_FUNCTION_MASK = 64
 _ARM_STANDARD_LOW_US = 1000
 _ARM_STANDARD_HIGH_US = 2000
+_ARM_MARGIN_MIN_START_US = 1300
+_ARM_MARGIN_MAX_END_US = 1700
 
 
 class FlightConfigNormalizationError(ValueError):
@@ -513,6 +515,13 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
                         f"faixa ARM [{start}, {end}] cobre integralmente "
                         f"[{_ARM_STANDARD_LOW_US}, {_ARM_STANDARD_HIGH_US}] "
                         "(configuração always-armed proibida)"
+                    )
+                elif not (start >= _ARM_MARGIN_MIN_START_US or end <= _ARM_MARGIN_MAX_END_US):
+                    violations.append(
+                        f"{prefix}modes.arm: "
+                        f"faixa ARM [{start}, {end}] não preserva margem desarmada obrigatória "
+                        f"(exigido range_start >= {_ARM_MARGIN_MIN_START_US} ou "
+                        f"range_end <= {_ARM_MARGIN_MAX_END_US}; configuração always-armed proibida)"
                     )
 
         additional = modes.get("additional_modes")

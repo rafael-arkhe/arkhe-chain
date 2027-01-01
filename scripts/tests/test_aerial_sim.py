@@ -192,6 +192,39 @@ class TestEpisodeContractFailClosed(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     contract_mod.parse_strict_json_object(bad_raw, source="unit-test")
 
+    def test_failsafe_summary_rejects_non_null_telemetry_or_verified_when_not_injected(
+        self,
+    ) -> None:
+        base_kwargs: dict[str, Any] = {
+            "injected": False,
+            "link_loss_step": None,
+            "first_cutoff_step": None,
+            "cutoff_latency_steps": None,
+            "max_rpm_after_link_loss": None,
+            "altitude_at_link_loss_m": None,
+            "min_altitude_after_link_loss_m": None,
+            "altitude_drop_m": None,
+            "thrust_cutoff_verified": False,
+        }
+        valid_summary = contract_mod.FailsafeSummary(**base_kwargs)
+        self.assertFalse(valid_summary.injected)
+        self.assertFalse(valid_summary.thrust_cutoff_verified)
+
+        invalid_overrides: list[dict[str, Any]] = [
+            {"thrust_cutoff_verified": True},
+            {"link_loss_step": 0},
+            {"first_cutoff_step": 0},
+            {"cutoff_latency_steps": 0},
+            {"max_rpm_after_link_loss": 0.0},
+            {"altitude_at_link_loss_m": 1.0},
+            {"min_altitude_after_link_loss_m": 0.0},
+            {"altitude_drop_m": 0.0},
+        ]
+        for override in invalid_overrides:
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    contract_mod.FailsafeSummary(**{**base_kwargs, **override})
+
 
 class TestDeterministicEpisodeRunnerStdlib(unittest.TestCase):
     """Testes determinísticos do executor de episódio e corte de empuxo sem dependência de PyBullet."""

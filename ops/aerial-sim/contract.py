@@ -299,9 +299,27 @@ class FailsafeSummary:
         if not isinstance(self.thrust_cutoff_verified, bool):
             raise ValueError("thrust_cutoff_verified deve ser booleano.")
         if not self.injected:
-            if self.link_loss_step is not None or self.first_cutoff_step is not None:
+            if self.thrust_cutoff_verified:
                 raise ValueError(
-                    "FailsafeSummary inconsistente: injected=False com passos preenchidos."
+                    "FailsafeSummary inconsistente: injected=False exige thrust_cutoff_verified=False."
+                )
+            non_null_fields = [
+                field_name
+                for field_name in (
+                    "link_loss_step",
+                    "first_cutoff_step",
+                    "cutoff_latency_steps",
+                    "max_rpm_after_link_loss",
+                    "altitude_at_link_loss_m",
+                    "min_altitude_after_link_loss_m",
+                    "altitude_drop_m",
+                )
+                if getattr(self, field_name) is not None
+            ]
+            if non_null_fields:
+                raise ValueError(
+                    "FailsafeSummary inconsistente: injected=False exige campos pós-perda nulos "
+                    f"(preenchidos: {', '.join(non_null_fields)})."
                 )
         else:
             _require_strict_int(self.link_loss_step, "link_loss_step", minimum=0)
