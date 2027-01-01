@@ -51,12 +51,36 @@ REQUIRED_CONFUSION_MATRIX_KEYS: frozenset[str] = frozenset({"tp", "fp", "tn", "f
 # ---------------------------------------------------------------------------
 
 
+class MetricComparabilityError(RealityCompilerError):
+    """Erro estrutural ou de validação fail-closed no contrato de comparabilidade (Eixo 4)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_metric_comparability_payload",
+        control_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.control_id = control_id
+
+
 class MetricInflationError(EpistemicLaunderingError):
     """Lançada quando uma métrica ou promoção incorre em inflação epistêmica bloqueada pelo Eixo 4."""
 
 
-class BenchmarkComparabilityError(RealityCompilerError):
+class BenchmarkComparabilityError(MetricComparabilityError):
     """Lançada quando há violação de comparabilidade direta entre configurações/tabelas ou de schema estrito."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "benchmark_comparability_error",
+        control_id: str | None = None,
+    ) -> None:
+        super().__init__(message, reason=reason, control_id=control_id)
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +214,23 @@ class SubgroupConfusionSpec:
     subgroup_metrics: Mapping[str, Mapping[str, float]]
     minority_class_name: str
     minority_class_confusion_matrix: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class EvaluationInflationSpec:
+    """Especificação unificada dos controles anti-inflação da literatura Eixo 4.
+
+    Consolida opcionalmente os 6 controles da literatura (``7718``, ``7733/7734``,
+    ``7729``, ``7444 §5.2/§5.3.1``, ``app16042024``, ``s25123762``) para acoplamento
+    direto em ``RunComparabilityProfile`` e ``audit_metric_comparability_payload()``.
+    """
+
+    granularity_holdout: GranularityHoldoutSpec | None = None
+    domain_barrier_split: DomainBarrierSplitSpec | None = None
+    alarm_reliability: AlarmReliabilitySpec | None = None
+    sync_subset_ground_truth: SyncSubsetGroundTruthSpec | None = None
+    benchmark_runtime: BenchmarkRuntimeSpec | None = None
+    subgroup_confusion: SubgroupConfusionSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1282,25 +1323,27 @@ REASON_C6_MINORITY_REGRESSION = "axis4_c6_minority_class_regression"
 REASON_C6_WORST_GROUP_FLOOR = "axis4_c6_worst_group_below_floor"
 REASON_C6_DISPARITY_GAP_EXCEEDED = "axis4_c6_disparity_gap_exceeded"
 
+# Códigos de motivo canônicos dos controles da literatura (7718/7733/7734/7729/7444/app16042024/s25123762)
+REASON_7718_GRANULARITY_PARITY_MISSING = "axis4_7718_granularity_spatial_parity_missing"
+REASON_7718_TEMPORAL_HOLDOUT_MISSING = "axis4_7718_same_location_temporal_holdout_missing"
+REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER = "axis4_7733_zero_shot_composite_domain_barrier"
+REASON_7734_UNPURGED_SPLIT = "axis4_7734_unpurged_block_split"
+REASON_7734_IDENTIFIER_LEAKAGE_UNCHECKED = "axis4_7734_identifier_leakage_unchecked"
+REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR = "axis4_7729_missing_false_alarms_per_hour"
+REASON_7729_FALSE_ALARMS_EXCEED_MAX = "axis4_7729_false_alarms_exceed_max"
+REASON_7729_GATING_REMOVAL_INFLATION = "axis4_7729_gating_removal_alarm_inflation"
+REASON_7444_SUBSET_HASH_MISMATCH = "axis4_7444_evaluated_subset_hash_mismatch"
+REASON_7444_SYNC_DROP_RATE_MISMATCH = "axis4_7444_sync_drop_rate_mismatch"
+REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING = "axis4_7444_shared_map_odometry_laundering"
+REASON_APP16042024_RUNTIME_INCOMPLETE = "axis4_app16042024_runtime_profile_incomplete"
+REASON_APP16042024_TABLE_PARITY_MISMATCH = "axis4_app16042024_table_parity_mismatch"
+REASON_S25123762_SUBGROUP_METRICS_MISSING = "axis4_s25123762_subgroup_metrics_missing"
+REASON_S25123762_CONFUSION_MATRIX_INVALID = "axis4_s25123762_confusion_matrix_invalid"
+
 
 # ---------------------------------------------------------------------------
 # Exceções tipadas (fail-closed)
 # ---------------------------------------------------------------------------
-
-
-class MetricComparabilityError(RealityCompilerError):
-    """Erro estrutural ou de validação fail-closed no contrato de comparabilidade (Eixo 4)."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        reason: str = "invalid_metric_comparability_payload",
-        control_id: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.reason = reason
-        self.control_id = control_id
 
 
 class MetricIncomparabilityOverclaimError(EpistemicLaunderingError):
@@ -1415,6 +1458,7 @@ class RunComparabilityProfile:
     compute: ComputeTelemetryProfile
     protocol: EvaluationProtocolProfile
     subgroup_strata: tuple[SubgroupStratumMetric, ...] = ()
+    evaluation_inflation: EvaluationInflationSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1433,6 +1477,7 @@ class ComparabilityPolicy:
     max_minority_regression: float = 0.01
     min_worst_group_score: float | None = None
     max_subgroup_disparity_gap: float | None = 0.15
+    require_literature_controls: bool = False
 
 
 @dataclass(frozen=True)
@@ -1630,6 +1675,7 @@ class RunComparabilityAuditorProtocol(Protocol):
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        evaluation_inflation: EvaluationInflationSpec | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def enforce(
@@ -1640,6 +1686,7 @@ class RunComparabilityAuditorProtocol(Protocol):
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        evaluation_inflation: EvaluationInflationSpec | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def audit_payload(self, payload: Mapping[str, Any]) -> MetricComparabilityReceipt: ...
@@ -2795,11 +2842,27 @@ __all__ = [
     "REASON_C6_MISSING_STRATIFICATION",
     "REASON_C6_UNMATCHED_STRATA",
     "REASON_C6_WORST_GROUP_FLOOR",
+    "REASON_7444_SHARED_MAP_GROUND_TRUTH_LAUNDERING",
+    "REASON_7444_SUBSET_HASH_MISMATCH",
+    "REASON_7444_SYNC_DROP_RATE_MISMATCH",
+    "REASON_7718_GRANULARITY_PARITY_MISSING",
+    "REASON_7718_TEMPORAL_HOLDOUT_MISSING",
+    "REASON_7729_FALSE_ALARMS_EXCEED_MAX",
+    "REASON_7729_GATING_REMOVAL_INFLATION",
+    "REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR",
+    "REASON_7733_ZERO_SHOT_COMPOSITE_BARRIER",
+    "REASON_7734_IDENTIFIER_LEAKAGE_UNCHECKED",
+    "REASON_7734_UNPURGED_SPLIT",
+    "REASON_APP16042024_RUNTIME_INCOMPLETE",
+    "REASON_APP16042024_TABLE_PARITY_MISMATCH",
+    "REASON_S25123762_CONFUSION_MATRIX_INVALID",
+    "REASON_S25123762_SUBGROUP_METRICS_MISSING",
     "RUN_COMPARABILITY_CONTRACT_VERSION",
     "ComparabilityPolicy",
     "ComputeTelemetryProfile",
     "ControlAuditFinding",
     "DefaultMetricComparabilityAuditor",
+    "EvaluationInflationSpec",
     "EvaluationProtocolProfile",
     "MetricAggregationMode",
     "MetricComparabilityError",
