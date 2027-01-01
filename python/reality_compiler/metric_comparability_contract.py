@@ -54,9 +54,31 @@ REQUIRED_CONFUSION_MATRIX_KEYS: frozenset[str] = frozenset({"tp", "fp", "tn", "f
 class MetricInflationError(EpistemicLaunderingError):
     """Lançada quando uma métrica ou promoção incorre em inflação epistêmica bloqueada pelo Eixo 4."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        control_id: ComparabilityControlId | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.control_id = control_id
+
 
 class BenchmarkComparabilityError(RealityCompilerError):
     """Lançada quando há violação de comparabilidade direta entre configurações/tabelas ou de schema estrito."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        control_id: ComparabilityControlId | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.control_id = control_id
 
 
 # ---------------------------------------------------------------------------
@@ -1282,6 +1304,33 @@ REASON_C6_MINORITY_REGRESSION = "axis4_c6_minority_class_regression"
 REASON_C6_WORST_GROUP_FLOOR = "axis4_c6_worst_group_below_floor"
 REASON_C6_DISPARITY_GAP_EXCEEDED = "axis4_c6_disparity_gap_exceeded"
 
+# Códigos de motivo canônicos dos 6 controles da literatura (Bloco A -> Bloco B)
+REASON_LIT_GRANULARITY_HOLDOUT_7718 = "axis4_lit_granularity_holdout_7718"
+REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734 = "axis4_lit_domain_barrier_split_7733_7734"
+REASON_LIT_ALARM_RELIABILITY_7729 = "axis4_lit_alarm_reliability_7729"
+REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444 = "axis4_lit_sync_subset_ground_truth_7444"
+REASON_LIT_BENCHMARK_RUNTIME_APP16042024 = "axis4_lit_benchmark_runtime_app16042024"
+REASON_LIT_SUBGROUP_CONFUSION_S25123762 = "axis4_lit_subgroup_confusion_s25123762"
+
+LITERATURE_CONTROL_REASON_MAP: Mapping[ComparabilityControlId, str] = MappingProxyType(
+    {
+        ComparabilityControlId.GRANULARITY_HOLDOUT_7718: REASON_LIT_GRANULARITY_HOLDOUT_7718,
+        ComparabilityControlId.DOMAIN_BARRIER_SPLIT_7733_7734: (
+            REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734
+        ),
+        ComparabilityControlId.ALARM_RELIABILITY_7729: REASON_LIT_ALARM_RELIABILITY_7729,
+        ComparabilityControlId.SYNC_SUBSET_GROUND_TRUTH_7444: (
+            REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444
+        ),
+        ComparabilityControlId.BENCHMARK_RUNTIME_APP16042024: (
+            REASON_LIT_BENCHMARK_RUNTIME_APP16042024
+        ),
+        ComparabilityControlId.SUBGROUP_CONFUSION_S25123762: (
+            REASON_LIT_SUBGROUP_CONFUSION_S25123762
+        ),
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Exceções tipadas (fail-closed)
@@ -1446,6 +1495,18 @@ class ControlAuditFinding:
 
 
 @dataclass(frozen=True)
+class LiteratureControlsBundle:
+    """Pacote imutável opcional dos 6 controles da literatura (Bloco A) acoplados ao payload do Bloco B."""
+
+    granularity: GranularityHoldoutSpec | None = None
+    domain_split: DomainBarrierSplitSpec | None = None
+    alarm_reliability: AlarmReliabilitySpec | None = None
+    sync_ground_truth: SyncSubsetGroundTruthSpec | None = None
+    benchmark_runtime: BenchmarkRuntimeSpec | None = None
+    subgroup_confusion: SubgroupConfusionSpec | None = None
+
+
+@dataclass(frozen=True)
 class MetricComparabilityReceipt:
     """Recibo canônico imutável da auditoria de comparabilidade de métricas (Eixo 4)."""
 
@@ -1457,6 +1518,9 @@ class MetricComparabilityReceipt:
     reasons: tuple[str, ...]
     receipt_digest: str
     schema_version: str = METRIC_COMPARABILITY_RECEIPT_SCHEMA_VERSION
+    literature_controls_evaluated: tuple[ComparabilityControlId, ...] = ()
+    literature_receipts: tuple[ComparabilityAuditReceipt, ...] = ()
+    literature_rejection_reasons: tuple[str, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida consistência estrutural fail-closed e serializa o corpo canônico do recibo."""
@@ -1541,17 +1605,98 @@ class MetricComparabilityReceipt:
                 reason="incomplete_axis4_findings",
             )
         clean_reasons = tuple(_require_run_non_empty_str(r, "reason") for r in self.reasons)
-        all_controls_passed = all(f.passed for f in self.findings)
-        if self.passed:
-            if not all_controls_passed or clean_reasons:
+        lit_controls = tuple(self.literature_controls_evaluated)
+        seen_lit_controls: set[ComparabilityControlId] = set()
+        for lit_ctrl in lit_controls:
+            if not isinstance(lit_ctrl, ComparabilityControlId):
                 raise MetricComparabilityError(
-                    "Inconsistência fail-closed: recibo aprovado exige todos os 6 controles aprovados e reasons vazio.",
+                    f"literature_controls_evaluated contém controle inválido: {lit_ctrl!r}.",
+                    reason="invalid_literature_control_id",
+                )
+            if lit_ctrl in seen_lit_controls:
+                raise MetricComparabilityError(
+                    f"Controle da literatura duplicado no recibo: {lit_ctrl.value}.",
+                    reason="duplicate_literature_control_id",
+                )
+            seen_lit_controls.add(lit_ctrl)
+
+        lit_receipts_canonical: list[dict[str, Any]] = []
+        seen_lit_receipt_controls: set[ComparabilityControlId] = set()
+        for lit_rcpt in self.literature_receipts:
+            if not isinstance(lit_rcpt, ComparabilityAuditReceipt):
+                raise MetricComparabilityError(
+                    "Item em 'literature_receipts' deve ser ComparabilityAuditReceipt.",
+                    reason="invalid_literature_receipt",
+                )
+            if not lit_rcpt.allowed:
+                raise MetricComparabilityError(
+                    f"Recibo da literatura {lit_rcpt.control_id.value} com allowed=False proibido.",
+                    reason="invalid_literature_receipt_allowed",
+                )
+            if lit_rcpt.control_id not in seen_lit_controls:
+                raise MetricComparabilityError(
+                    f"Recibo da literatura {lit_rcpt.control_id.value} ausente em "
+                    "literature_controls_evaluated.",
+                    reason="undeclared_literature_receipt",
+                )
+            if lit_rcpt.control_id in seen_lit_receipt_controls:
+                raise MetricComparabilityError(
+                    f"Recibo da literatura duplicado para {lit_rcpt.control_id.value}.",
+                    reason="duplicate_literature_receipt",
+                )
+            seen_lit_receipt_controls.add(lit_rcpt.control_id)
+            lit_entry: dict[str, Any] = {
+                "allowed": True,
+                "contract_version": _require_run_non_empty_str(
+                    lit_rcpt.contract_version, "literature_receipt.contract_version"
+                ),
+                "control_id": lit_rcpt.control_id.value,
+                "evaluation_id": _require_run_non_empty_str(
+                    lit_rcpt.evaluation_id, "literature_receipt.evaluation_id"
+                ),
+                "summary": _require_run_non_empty_str(
+                    lit_rcpt.summary, "literature_receipt.summary"
+                ),
+            }
+            if lit_rcpt.ground_truth_reference_type is not None:
+                lit_entry["ground_truth_reference_type"] = (
+                    lit_rcpt.ground_truth_reference_type.value
+                )
+            lit_receipts_canonical.append(lit_entry)
+
+        clean_lit_rejections = tuple(
+            _require_run_non_empty_str(code, "literature_rejection_reason")
+            for code in self.literature_rejection_reasons
+        )
+        if not lit_controls and (lit_receipts_canonical or clean_lit_rejections):
+            raise MetricComparabilityError(
+                "Inconsistência fail-closed: resultados de literature_controls presentes sem "
+                "literature_controls_evaluated.",
+                reason="inconsistent_literature_controls_receipt",
+            )
+        if lit_controls and (
+            len(lit_receipts_canonical) + len(clean_lit_rejections) != len(lit_controls)
+        ):
+            raise MetricComparabilityError(
+                "Inconsistência fail-closed: soma de literature_receipts e "
+                "literature_rejection_reasons diverge de literature_controls_evaluated.",
+                reason="inconsistent_literature_controls_count",
+            )
+
+        all_controls_passed = all(f.passed for f in self.findings)
+        all_literature_passed = len(clean_lit_rejections) == 0
+        if self.passed:
+            if not all_controls_passed or not all_literature_passed or clean_reasons:
+                raise MetricComparabilityError(
+                    "Inconsistência fail-closed: recibo aprovado exige todos os controles "
+                    "aprovados e reasons vazio.",
                     reason="inconsistent_passing_comparability_receipt",
                 )
         else:
-            if all_controls_passed or not clean_reasons:
+            if (all_controls_passed and all_literature_passed) or not clean_reasons:
                 raise MetricComparabilityError(
-                    "Inconsistência fail-closed: recibo reprovado exige ao menos um controle falho e reasons não vazio.",
+                    "Inconsistência fail-closed: recibo reprovado exige ao menos um controle "
+                    "falho e reasons não vazio.",
                     reason="inconsistent_failing_comparability_receipt",
                 )
             for code in failed_control_reasons:
@@ -1560,9 +1705,16 @@ class MetricComparabilityReceipt:
                         f"Inconsistência fail-closed: motivo {code!r} ausente em receipt.reasons.",
                         reason="missing_finding_reason_in_receipt",
                     )
+            for code in clean_lit_rejections:
+                if code not in clean_reasons:
+                    raise MetricComparabilityError(
+                        f"Inconsistência fail-closed: motivo de literatura {code!r} ausente em "
+                        "receipt.reasons.",
+                        reason="missing_literature_reason_in_receipt",
+                    )
 
         findings_canonical.sort(key=lambda item: item["control_id"])
-        return {
+        canonical_dict: dict[str, Any] = {
             "baseline_run_id": baseline_id,
             "candidate_run_id": candidate_id,
             "controls_evaluated": [ctrl.value for ctrl in CANONICAL_AXIS4_CONTROLS],
@@ -1571,6 +1723,14 @@ class MetricComparabilityReceipt:
             "reasons": list(clean_reasons),
             "schema_version": self.schema_version,
         }
+        if lit_controls:
+            lit_receipts_canonical.sort(key=lambda item: item["control_id"])
+            canonical_dict["literature_controls_evaluated"] = sorted(
+                ctrl.value for ctrl in lit_controls
+            )
+            canonical_dict["literature_receipts"] = lit_receipts_canonical
+            canonical_dict["literature_rejection_reasons"] = list(clean_lit_rejections)
+        return canonical_dict
 
     def compute_receipt_digest(self) -> str:
         """Calcula o digest SHA-256 canônico JCS (RFC 8785) do corpo deste recibo."""
@@ -1630,6 +1790,8 @@ class RunComparabilityAuditorProtocol(Protocol):
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        literature_controls: LiteratureControlsBundle | None = None,
+        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def enforce(
@@ -1640,6 +1802,8 @@ class RunComparabilityAuditorProtocol(Protocol):
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        literature_controls: LiteratureControlsBundle | None = None,
+        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt: ...
 
     def audit_payload(self, payload: Mapping[str, Any]) -> MetricComparabilityReceipt: ...
@@ -1658,6 +1822,17 @@ _ALLOWED_PAYLOAD_KEYS: frozenset[str] = frozenset(
         "policy",
         "aligned_on_target_quality",
         "precision_change_disclosed",
+        "literature_controls",
+    }
+)
+_ALLOWED_LITERATURE_CONTROLS_KEYS: frozenset[str] = frozenset(
+    {
+        "granularity",
+        "domain_split",
+        "alarm_reliability",
+        "sync_ground_truth",
+        "benchmark_runtime",
+        "subgroup_confusion",
     }
 )
 _ALLOWED_RUN_KEYS: frozenset[str] = frozenset(
@@ -2578,8 +2753,11 @@ class DefaultMetricComparabilityAuditor:
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        literature_controls: LiteratureControlsBundle | None = None,
+        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt:
         """Executa os 6 controles do Eixo 4 e retorna `MetricComparabilityReceipt` assinado por digest JCS."""
+        del literature_controls, literature_auditor
         eff_policy = _validate_policy(policy if policy is not None else ComparabilityPolicy())
         _require_bool(aligned_on_target_quality, "aligned_on_target_quality")
         _require_bool(precision_change_disclosed, "precision_change_disclosed")
@@ -2647,6 +2825,8 @@ class DefaultMetricComparabilityAuditor:
         policy: ComparabilityPolicy | None = None,
         aligned_on_target_quality: bool = False,
         precision_change_disclosed: bool = False,
+        literature_controls: LiteratureControlsBundle | None = None,
+        literature_auditor: MetricComparabilityAuditorProtocol | None = None,
     ) -> MetricComparabilityReceipt:
         """Executa os 6 controles do Eixo 4 e lança `MetricIncomparabilityOverclaimError` se reprovado."""
         receipt = self.audit(
@@ -2655,6 +2835,8 @@ class DefaultMetricComparabilityAuditor:
             policy=policy,
             aligned_on_target_quality=aligned_on_target_quality,
             precision_change_disclosed=precision_change_disclosed,
+            literature_controls=literature_controls,
+            literature_auditor=literature_auditor,
         )
         if not receipt.passed:
             raise MetricIncomparabilityOverclaimError(
@@ -2703,6 +2885,8 @@ def audit_metric_comparability(
     policy: ComparabilityPolicy | None = None,
     aligned_on_target_quality: bool = False,
     precision_change_disclosed: bool = False,
+    literature_controls: LiteratureControlsBundle | None = None,
+    literature_auditor: MetricComparabilityAuditorProtocol | None = None,
 ) -> MetricComparabilityReceipt:
     """Função de conveniência fail-closed para auditar os 6 controles do Eixo 4."""
     return _DEFAULT_AUDITOR.audit(
@@ -2711,6 +2895,8 @@ def audit_metric_comparability(
         policy=policy,
         aligned_on_target_quality=aligned_on_target_quality,
         precision_change_disclosed=precision_change_disclosed,
+        literature_controls=literature_controls,
+        literature_auditor=literature_auditor,
     )
 
 
@@ -2721,6 +2907,8 @@ def enforce_metric_comparability(
     policy: ComparabilityPolicy | None = None,
     aligned_on_target_quality: bool = False,
     precision_change_disclosed: bool = False,
+    literature_controls: LiteratureControlsBundle | None = None,
+    literature_auditor: MetricComparabilityAuditorProtocol | None = None,
 ) -> MetricComparabilityReceipt:
     """Função de conveniência que lança `MetricIncomparabilityOverclaimError` em violação do Eixo 4."""
     return _DEFAULT_AUDITOR.enforce(
@@ -2729,6 +2917,8 @@ def enforce_metric_comparability(
         policy=policy,
         aligned_on_target_quality=aligned_on_target_quality,
         precision_change_disclosed=precision_change_disclosed,
+        literature_controls=literature_controls,
+        literature_auditor=literature_auditor,
     )
 
 
@@ -2795,12 +2985,20 @@ __all__ = [
     "REASON_C6_MISSING_STRATIFICATION",
     "REASON_C6_UNMATCHED_STRATA",
     "REASON_C6_WORST_GROUP_FLOOR",
+    "LITERATURE_CONTROL_REASON_MAP",
+    "REASON_LIT_ALARM_RELIABILITY_7729",
+    "REASON_LIT_BENCHMARK_RUNTIME_APP16042024",
+    "REASON_LIT_DOMAIN_BARRIER_SPLIT_7733_7734",
+    "REASON_LIT_GRANULARITY_HOLDOUT_7718",
+    "REASON_LIT_SUBGROUP_CONFUSION_S25123762",
+    "REASON_LIT_SYNC_SUBSET_GROUND_TRUTH_7444",
     "RUN_COMPARABILITY_CONTRACT_VERSION",
     "ComparabilityPolicy",
     "ComputeTelemetryProfile",
     "ControlAuditFinding",
     "DefaultMetricComparabilityAuditor",
     "EvaluationProtocolProfile",
+    "LiteratureControlsBundle",
     "MetricAggregationMode",
     "MetricComparabilityError",
     "MetricComparabilityReceipt",
