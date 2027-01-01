@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import {
   Download,
@@ -58,6 +58,8 @@ export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
   readonly isOnline?: boolean;
+  readonly requestedView?: UsfAgiViewId | null;
+  readonly requestedModal?: UsfAgiModalId | null;
 }
 
 export type AgiExportFeedback = {
@@ -110,9 +112,23 @@ export function UsfAgiStudio({
   agiTelemetry,
   repositorySnapshot,
   isOnline = true,
+  requestedView = null,
+  requestedModal = null,
 }: UsfAgiStudioProps) {
-  const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
-  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
+  const [activeView, setActiveView] = useState<UsfAgiViewId>(requestedView ?? 'cognition');
+  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(requestedModal);
+
+  useEffect(() => {
+    if (requestedView) {
+      setActiveView(requestedView);
+    }
+  }, [requestedView]);
+
+  useEffect(() => {
+    if (requestedModal) {
+      setActiveModal(requestedModal);
+    }
+  }, [requestedModal]);
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
   const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);

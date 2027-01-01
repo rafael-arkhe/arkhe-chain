@@ -274,4 +274,55 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(promotionDialog).toHaveCount(0);
   });
+
+  test('Top Bar Epistêmica persistente e Command Palette (Ctrl+K) cumprem WCAG 2.2 AA (axe-core = 0)', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const topBar = page.getByTestId('epistemic-top-bar');
+    await expect(topBar).toBeVisible();
+    await expect(page.getByTestId('epistemic-tau-badge')).toHaveAttribute('data-epistemic-tau', 'MISSING');
+    await expect(page.getByTestId('epistemic-freeze-gate')).toHaveAttribute(
+      'data-freeze-gate',
+      'NOT_AUTHORIZED',
+    );
+    await expect(page.getByTestId('epistemic-bitllm-health')).toHaveAttribute(
+      'data-bitllm-health',
+      'OFFLINE',
+    );
+    await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
+      'data-workspace-id',
+      'ws-local-default',
+    );
+
+    // Abre Command Palette via Ctrl+K e valida combobox + axe-core WCAG 2.2 AA = 0
+    await page.keyboard.press('Control+k');
+    const dialog = page.getByTestId('command-palette-dialog');
+    await expect(dialog).toBeVisible();
+    const combobox = page.getByTestId('command-palette-combobox');
+    await expect(combobox).toHaveAttribute('role', 'combobox');
+    await expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    await expect(combobox).toBeFocused();
+
+    await assertNoWcag22AaViolations(page, '/usf Command Palette (Ctrl+K) aberto');
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/intra-epistemic-command-palette.png', fullPage: false });
+    }
+
+    // Troca workspace isolado pelo Command Palette
+    await page.getByTestId('command-palette-option-workspace:ws-audit-sandbox').dispatchEvent('mousedown');
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
+      'data-workspace-id',
+      'ws-audit-sandbox',
+    );
+
+    // Reabre Command Palette e salta para visão L4 (Conformidade) mantendo Top Bar Epistêmica visível
+    await page.keyboard.press('Control+k');
+    await expect(dialog).toBeVisible();
+    await page.getByTestId('command-palette-option-view:conformance').dispatchEvent('mousedown');
+    await expect(page.getByRole('heading', { name: /Executor de Conformidade/i })).toBeVisible();
+    await expect(topBar).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf?view=conformance após salto via Command Palette');
+  });
 });

@@ -3161,6 +3161,30 @@ function UsfUnifiedStudioContent() {
             agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
             repositorySnapshot={repoSnapshot.data ?? null}
             isOnline={isOnline}
+            requestedView={
+              searchParams.get('agiView') === 'cognition' ||
+              searchParams.get('agiView') === 'containment' ||
+              searchParams.get('agiView') === 'evaluation' ||
+              searchParams.get('agiView') === 'governance'
+                ? (searchParams.get('agiView') as
+                    | 'cognition'
+                    | 'containment'
+                    | 'evaluation'
+                    | 'governance')
+                : null
+            }
+            requestedModal={
+              searchParams.get('agiModal') === 'agi-dispatch-action' ||
+              searchParams.get('agiModal') === 'agi-containment-control' ||
+              searchParams.get('agiModal') === 'agi-evidence-inspector' ||
+              searchParams.get('agiModal') === 'agi-model-promotion'
+                ? (searchParams.get('agiModal') as
+                    | 'agi-dispatch-action'
+                    | 'agi-containment-control'
+                    | 'agi-evidence-inspector'
+                    | 'agi-model-promotion')
+                : null
+            }
           />
 
           {/* ================================================================
