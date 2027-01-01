@@ -1,12 +1,15 @@
-use arkhe_safety_transport::UdsServerLimits;
+use arkhe_safety_transport::{TransportError, UdsServerLimits, DEFAULT_UDS_WRITE_TIMEOUT};
 use arkhe_warden::{
     current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
-    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
-    KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SqliteWardenStore, UnixSocketWardenClient,
-    WardenClient, WardenCommand, WardenEngine, WardenError, WardenPeerCredentials,
-    WardenPeerPolicy, WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
-    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID,
-    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED,
+    write_warden_response_with_timeout, AuthorityRole, CheckGrantRequest,
+    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
+    KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SignedWardenOrder, SqliteWardenStore,
+    UnixSocketWardenClient, WardenClient, WardenCommand, WardenEngine, WardenError,
+    WardenOrderKind, WardenOrderPayload, WardenOrderValidator, WardenPeerCredentials,
+    WardenPeerPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
+    CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_IN_MEMORY_SEEN_ORDER_IDS,
     MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
 };
 use ed25519_dalek::SigningKey;
@@ -1094,4 +1097,193 @@ async fn test_warden_uds_server_enforces_connection_semaphore_limit() {
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader() {
+    // 1. Contrato de constante e mapeamento de TransportError::WriteTimeout -> WardenError::Timeout.
+    assert_eq!(DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, DEFAULT_UDS_WRITE_TIMEOUT);
+    assert_eq!(
+        arkhe_warden::server::map_transport_error(TransportError::WriteTimeout { timeout_ms: 50 }),
+        WardenError::Timeout
+    );
+
+    // 2. Slow-reader com buffer saturado (64 bytes < resposta NDJSON): sem
+    //    `write_strict_line_with_timeout`, `write_all` bloqueia indefinidamente e nunca libera
+    //    o permit do semáforo (`max_concurrent_clients = 1`).
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+    let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+    let large_response = WardenResponse {
+        ok: true,
+        code: CODE_OK.to_owned(),
+        peer_uid: Some(1000),
+        peer_pid: Some(4242),
+        decision: None,
+        revocation: None,
+        state: None,
+        outcome_report: None,
+        error: Some("x".repeat(512)),
+    };
+
+    let writer_task = tokio::spawn(async move {
+        let _permit = permit;
+        write_warden_response_with_timeout(&mut writer, &large_response, Duration::from_millis(60))
+            .await
+    });
+
+    let write_res = tokio::time::timeout(Duration::from_millis(400), writer_task)
+        .await
+        .expect("write_warden_response_with_timeout deve expirar e liberar permit em slow-reader")
+        .expect("task de escrita não deve entrar em pânico");
+    assert_eq!(
+        write_res,
+        Err(WardenError::Timeout),
+        "slow-reader deve falhar fechado com WardenError::Timeout"
+    );
+    assert!(
+        semaphore.try_acquire().is_ok(),
+        "permit do semáforo deve ser liberado imediatamente após write timeout"
+    );
+
+    // 3. E2E sobre `serve_unix_socket_with_limits` com `max_concurrent_clients = 1` e timeout curto:
+    //    cliente 1 envia comando válido sem drenar leitura; conexão 2 subsequente obtém resposta.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-write-timeout.sqlite");
+    let sock_path = dir.path().join("warden-write-timeout.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+    let engine =
+        Arc::new(WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open).unwrap());
+    let limits = UdsServerLimits {
+        max_concurrent_clients: 1,
+        idle_read_timeout: Duration::from_millis(120),
+        max_line_bytes: MAX_WARDEN_IPC_LINE_BYTES,
+    };
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = sock_path.clone();
+    let server = tokio::spawn(async move {
+        arkhe_warden::server::serve_unix_socket_with_limits(
+            &sock_clone,
+            engine,
+            rx,
+            Duration::from_millis(50),
+            limits,
+        )
+        .await
+    });
+    wait_for_socket(&sock_path).await;
+
+    let mut slow_client = UnixStream::connect(&sock_path).await.unwrap();
+    slow_client
+        .write_all(b"{\"command\":\"status\"}\n")
+        .await
+        .unwrap();
+    slow_client.flush().await.unwrap();
+    // Não drena a leitura da resposta e mantém o socket aberto.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let healthy_client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+    let state = healthy_client
+        .status()
+        .await
+        .expect("segunda conexão deve obter resposta após liberação do permit");
+    assert!(!state.halted);
+
+    drop(slow_client);
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap() {
+    assert!(MAX_IN_MEMORY_SEEN_ORDER_IDS > 0);
+
+    let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    let mut issuers = BTreeMap::new();
+    issuers.insert("warden-issuer".to_string(), sk.verifying_key());
+    let validator =
+        Ed25519WardenOrderValidator::new(issuers.clone(), 10, 5).with_max_seen_order_ids(2);
+    assert_eq!(validator.max_seen_order_ids(), 2);
+
+    let make_order = |order_id: &str, issued_at: u64, ttl_secs: u64| {
+        SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: order_id.to_string(),
+                issuer: "warden-issuer".to_string(),
+                target_address: WARDEN_GLOBAL_ADDRESS.to_string(),
+                kind: WardenOrderKind::LatchAndRevoke,
+                revoke_grant_ids: Vec::new(),
+                reason: "bounded_seen_order_ids_test".to_string(),
+                issued_at,
+                ttl_secs,
+                authority_role: None,
+            },
+            &sk,
+        )
+        .unwrap()
+    };
+
+    // 1. Preenche o teto ativo (2 ordens válidas em t=1000, expiram em t=1010).
+    let order_1 = make_order("ord-bounded-001", 1_000, 10);
+    let order_2 = make_order("ord-bounded-002", 1_000, 10);
+    validator.validate_order(&order_1, 1_000).unwrap();
+    validator.validate_order(&order_2, 1_002).unwrap();
+    assert_eq!(validator.seen_order_ids_len().unwrap(), 2);
+
+    // 2. Replay de ordem ainda ativa continua falhando fechado com ReplayedOrder mesmo no teto.
+    let replay_err = validator
+        .validate_order(&order_1, 1_005)
+        .expect_err("replay de ordem ativa deve ser rejeitado");
+    assert!(matches!(
+        replay_err,
+        WardenError::ReplayedOrder { ref order_id } if order_id == "ord-bounded-001"
+    ));
+
+    // 3. 3ª ordem ativa distinta acima do teto falha fechado com SeenOrderCapacityExceeded.
+    let order_3 = make_order("ord-bounded-003", 1_005, 10);
+    let cap_err = validator
+        .validate_order(&order_3, 1_005)
+        .expect_err("ordem acima do teto ativo deve falhar fechado");
+    assert_eq!(
+        cap_err,
+        WardenError::SeenOrderCapacityExceeded {
+            active_entries: 2,
+            max_entries: 2,
+        }
+    );
+    assert_eq!(validator.seen_order_ids_len().unwrap(), 2);
+
+    // 4. Avança o relógio além de issued_at + effective_max_age (1000 + 10 = 1010 < 1011):
+    //    ordens expiradas são expurgadas da RAM e nova ordem passa com len == 1.
+    let order_4 = make_order("ord-bounded-004", 1_011, 10);
+    validator
+        .validate_order(&order_4, 1_011)
+        .expect("expurgo de entradas expiradas deve liberar capacidade para nova ordem");
+    assert_eq!(
+        validator.seen_order_ids_len().unwrap(),
+        1,
+        "entradas expiradas (ord-bounded-001 e ord-bounded-002) devem ter sido expurgadas"
+    );
+
+    // 5. Reenvio da ordem expirada falha fechado por janela de frescor (StaleOrder).
+    let stale_err = validator
+        .validate_order(&order_1, 1_011)
+        .expect_err("ordem expirada após expurgo deve falhar com StaleOrder");
+    assert!(matches!(stale_err, WardenError::StaleOrder { .. }));
+
+    // 6. Teto zero falha fechado imediatamente.
+    let zero_cap_validator =
+        Ed25519WardenOrderValidator::new(issuers, 10, 5).with_max_seen_order_ids(0);
+    let zero_err = zero_cap_validator
+        .validate_order(&order_4, 1_011)
+        .expect_err("teto zero deve falhar fechado");
+    assert_eq!(
+        zero_err,
+        WardenError::SeenOrderCapacityExceeded {
+            active_entries: 0,
+            max_entries: 0,
+        }
+    );
 }

@@ -8,6 +8,7 @@
 //!   enquanto preserva integralmente a tabela `revoked_grants`.
 
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+use arkhe_safety_transport::DEFAULT_UDS_WRITE_TIMEOUT;
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,13 @@ pub const MAX_WARDEN_IPC_LINE_BYTES: usize = 16_384;
 
 /// Timeout padrão para leitura e escrita IPC no socket Unix do Warden.
 pub const DEFAULT_WARDEN_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão fail-closed para escrita (incluindo `flush`) de respostas IPC no socket Unix do Warden.
+pub const DEFAULT_WARDEN_IPC_WRITE_TIMEOUT: Duration = DEFAULT_UDS_WRITE_TIMEOUT;
+
+/// Teto máximo padrão de entradas ativas em memória no cache anti-replay `seen_order_ids`
+/// de [`Ed25519WardenOrderValidator`] (`R-I25`, `R-I26`).
+pub const MAX_IN_MEMORY_SEEN_ORDER_IDS: usize = 65_536;
 
 pub const CODE_OK: &str = "OK";
 pub const CODE_GRANT_REVOKED: &str = "GRANT_REVOKED";
@@ -376,6 +384,7 @@ pub struct Ed25519WardenOrderValidator {
     issuer_roles: BTreeMap<String, AuthorityRole>,
     max_order_age_secs: u64,
     max_clock_skew_secs: u64,
+    max_seen_order_ids: usize,
     seen_order_ids: Mutex<HashSet<String>>,
 }
 
@@ -390,6 +399,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles: BTreeMap::new(),
             max_order_age_secs,
             max_clock_skew_secs,
+            max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashSet::new()),
         }
     }
@@ -412,6 +422,7 @@ impl Ed25519WardenOrderValidator {
             issuer_roles,
             max_order_age_secs,
             max_clock_skew_secs,
+            max_seen_order_ids: MAX_IN_MEMORY_SEEN_ORDER_IDS,
             seen_order_ids: Mutex::new(HashSet::new()),
         }
     }
@@ -424,6 +435,26 @@ impl Ed25519WardenOrderValidator {
             DEFAULT_ORDER_MAX_AGE_SECS,
             DEFAULT_MAX_CLOCK_SKEW_SECS,
         )
+    }
+
+    /// Configura o teto máximo fail-closed de entradas ativas em memória em `seen_order_ids`.
+    pub fn with_max_seen_order_ids(mut self, max_seen_order_ids: usize) -> Self {
+        self.max_seen_order_ids = max_seen_order_ids;
+        self
+    }
+
+    /// Retorna o teto máximo configurado de entradas ativas em memória em `seen_order_ids`.
+    pub const fn max_seen_order_ids(&self) -> usize {
+        self.max_seen_order_ids
+    }
+
+    /// Retorna a quantidade atual de entradas mantidas em memória em `seen_order_ids`.
+    pub fn seen_order_ids_len(&self) -> Result<usize, WardenError> {
+        let seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        Ok(seen.len())
     }
 
     /// Retorna o papel de autoridade vinculado criptograficamente a `issuer`, se configurado.
@@ -557,6 +588,11 @@ pub enum WardenError {
     FutureOrderTimestamp { issued_at: u64, now: u64 },
     #[error("FAIL_CLOSED: replay de order_id detectado em W1 ('{order_id}')")]
     ReplayedOrder { order_id: String },
+    #[error("FAIL_CLOSED: capacidade máxima do cache anti-replay em memória atingida em W1 (active_entries={active_entries}, max_entries={max_entries})")]
+    SeenOrderCapacityExceeded {
+        active_entries: usize,
+        max_entries: usize,
+    },
     #[error("FAIL_CLOSED: emissor da ordem Warden não autorizado ('{issuer}')")]
     UnauthorizedIssuer { issuer: String },
     #[error("FAIL_CLOSED: payload da ordem Warden inválido ({reason})")]

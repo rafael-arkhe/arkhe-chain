@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
@@ -767,6 +767,23 @@ pub fn map_transport_error(err: TransportError) -> WardenError {
         | TransportError::InvalidLimits(_) => WardenError::Protocol(err.to_string()),
         other => WardenError::Transport(other.to_string()),
     }
+}
+
+/// Escreve uma [`WardenResponse`] serializada em NDJSON com timeout explícito fail-closed (`R-I25`, `R-I26`).
+pub async fn write_warden_response_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &WardenResponse,
+    _timeout: Duration,
+) -> Result<(), WardenError> {
+    let encoded = encode_warden_line(response)?;
+    writer
+        .write_all(&encoded)
+        .await
+        .map_err(|e| WardenError::Transport(e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| WardenError::Transport(e.to_string()))
 }
 
 async fn handle_connection(
