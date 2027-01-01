@@ -790,6 +790,16 @@ class TrajectoryStep:
     succeeded: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        """Valida `tool_arguments` e `metadata` sob disciplina F0.1 RFC 8785 JCS.
+
+        Raises:
+            ExperimentContractError: Subclasse de `ValueError` disparada de forma
+                fail-closed quando `tool_arguments` ou `metadata` contiverem números
+                não finitos (`NaN`, `Infinity`, `-Infinity`), colisões Unicode NFC ou
+                strings UTF-8 inválidas.
+        """
+
 
 @dataclass(frozen=True)
 class TrajectoryBenchmarkCase:

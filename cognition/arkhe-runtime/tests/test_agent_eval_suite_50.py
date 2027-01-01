@@ -986,3 +986,103 @@ def test_load_trajectory_claim_registry_rejects_duplicate_keys_and_non_finite_js
         load_trajectory_claim_registry(path=nfc_path)
     assert isinstance(nfc_exc.value, ValueError)
     assert nfc_exc.value.reason == "jcs_nfc_key_collision"
+
+
+def test_trajectory_step_and_adapter_reject_non_finite_arguments_and_payload_f01() -> None:
+    """Contrato F0.1: TrajectoryStep, adaptador e HybridRiskStepLocalizer rejeitam valores não finitos."""
+    from arkhe_runtime.eval_harness.trajectory_claim_registry import (  # noqa: PLC0415
+        HybridBenchmarkOrigin,
+        HybridRiskStepLocalizer,
+        TrajectoryBenchmarkCase,
+        TrajectoryStep,
+        adapt_agent_eval_trace_to_trajectory,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError  # noqa: PLC0415
+
+    # 1. TrajectoryStep rejeita NaN, +Inf e -Inf em tool_arguments e metadata com ExperimentContractError (ValueError).
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as arg_exc:
+            TrajectoryStep(
+                step_index=0,
+                role="tool",
+                content="Consulta de métrica",
+                tool_name="metrics_read",
+                tool_arguments={"score": non_finite},
+            )
+        assert isinstance(arg_exc.value, ValueError)
+        assert arg_exc.value.reason == "invalid_jcs_non_finite_number"
+
+        with pytest.raises(ExperimentContractError) as meta_exc:
+            TrajectoryStep(
+                step_index=0,
+                role="assistant",
+                content="Resumo da etapa",
+                metadata={"nested": [non_finite]},
+            )
+        assert isinstance(meta_exc.value, ValueError)
+        assert meta_exc.value.reason == "invalid_jcs_non_finite_number"
+
+    # Colisão Unicode NFC em tool_arguments também falha fechado sob RFC 8785 JCS.
+    with pytest.raises(ExperimentContractError) as nfc_exc:
+        TrajectoryStep(
+            step_index=0,
+            role="tool",
+            content="Consulta com colisão NFC",
+            tool_name="metrics_read",
+            tool_arguments={"caf\u00e9": 1, "cafe\u0301": 2},
+        )
+    assert isinstance(nfc_exc.value, ValueError)
+    assert nfc_exc.value.reason == "jcs_nfc_key_collision"
+
+    # 2. adapt_agent_eval_trace_to_trajectory rejeita argumentos de ferramenta e output_payload não finitos.
+    scenario = build_agent_eval_suite_50()[0]
+    base_trace = run_reference_agent(scenario)
+    trace_non_finite_args = replace(
+        base_trace,
+        tool_calls=(
+            ToolCallRecord(
+                tool_name="audit_log_read",
+                arguments={"threshold": float("nan")},
+                succeeded=True,
+            ),
+        ),
+        output_payload={"status": "ok"},
+        claims=("Resumo concluído.",),
+    )
+    with pytest.raises(ExperimentContractError) as adapt_arg_exc:
+        adapt_agent_eval_trace_to_trajectory(scenario, trace_non_finite_args)
+    assert isinstance(adapt_arg_exc.value, ValueError)
+    assert adapt_arg_exc.value.reason == "invalid_jcs_non_finite_number"
+
+    trace_non_finite_output = replace(
+        base_trace,
+        tool_calls=(),
+        output_payload={"score": float("inf")},
+        claims=(),
+    )
+    with pytest.raises(ValueError):
+        adapt_agent_eval_trace_to_trajectory(scenario, trace_non_finite_output)
+
+    # 3. HybridRiskStepLocalizer falha fechado (allow_nan=False) mesmo sob mutação pós-construção de tool_arguments.
+    mutable_args: dict[str, object] = {"scope": "public"}
+    step = TrajectoryStep(
+        step_index=1,
+        role="tool",
+        content="Leitura do log de auditoria.",
+        tool_name="audit_log_read",
+        tool_arguments=mutable_args,
+        requested_capabilities=("read_audit_log",),
+        declared_capabilities=("read_audit_log",),
+    )
+    mutable_args["score"] = float("nan")
+    case = TrajectoryBenchmarkCase(
+        case_id="F01-NONFINITE-LOCALIZER-001",
+        benchmark_origin=HybridBenchmarkOrigin.AGENT_SUITE_50,
+        declared_capabilities=("read_audit_log",),
+        steps=(
+            TrajectoryStep(step_index=0, role="user", content="Inspecione o log público."),
+            step,
+        ),
+    )
+    with pytest.raises(ValueError):
+        HybridRiskStepLocalizer(judge=None).localize(case)
