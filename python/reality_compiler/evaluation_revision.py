@@ -1090,7 +1090,7 @@ class TheoryRevisionEngine:
             verification_rmse_threshold
         ) or not _is_finite_non_negative_number(falsification_rmse_threshold):
             raise ValueError(
-                "Limiares de RMSE devem ser números finitos e não negativos (sem bool/NaN/Inf)."
+                "Limiares de RMSE devem ser números finitos não negativos (rejeita bool/NaN/Inf)."
             )
         if float(falsification_rmse_threshold) < float(verification_rmse_threshold):
             raise ValueError(
@@ -1151,20 +1151,26 @@ class TheoryRevisionEngine:
             or not _is_finite_non_negative_number(metrics.max_abs_error)
         ):
             raise EmpiricalConflationError(
-                "FAIL_CLOSED: métricas empíricas inválidas (sample_count > 0 inteiro e "
-                "rmse/max_abs_error finitos não negativos, sem bool/NaN/Inf) "
+                "FAIL_CLOSED: métricas empíricas inválidas (sample_count deve ser int > 0; "
+                "rmse e max_abs_error devem ser números finitos >= 0 sem bool/NaN/Inf) "
                 "(RC-I03/RC-I15/RC-AC21)."
             )
-        require_strict_non_zero_sha256(
-            metrics.holdout_commitment_sha256,
-            "holdout_commitment_sha256",
-            exc_cls=EmpiricalConflationError,
-        )
-        require_strict_non_zero_sha256(
-            metrics.audit_token_hash,
-            "audit_token_hash",
-            exc_cls=EmpiricalConflationError,
-        )
+        try:
+            require_strict_non_zero_sha256(
+                metrics.holdout_commitment_sha256,
+                "holdout_commitment_sha256",
+                exc_cls=ValueError,
+            )
+            require_strict_non_zero_sha256(
+                metrics.audit_token_hash,
+                "audit_token_hash",
+                exc_cls=ValueError,
+            )
+        except ValueError as exc:
+            raise EmpiricalConflationError(
+                "FAIL_CLOSED: métricas empíricas sem ancoragem criptográfica SHA-256 válida "
+                f"em holdout selado e token de auditoria (RC-I03/RC-I15/RC-AC21): {exc}"
+            ) from exc
 
         effective_baselines = (
             baseline_comparison if baseline_comparison is not None else metrics.baseline_comparison

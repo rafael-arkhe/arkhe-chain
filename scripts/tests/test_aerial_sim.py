@@ -386,6 +386,216 @@ class TestEpisodeContractFailClosed(unittest.TestCase):
                     contract_mod.FailsafeSummary(**kwargs)
 
 
+class TestAerialSimContract(unittest.TestCase):
+    """Testes consumidores fail-closed da disciplina AACA/F0.1 e de EpisodeOutputContract."""
+
+    @staticmethod
+    def _sample(
+        step: int,
+        *,
+        rpm: tuple[float, float, float, float] = (14_000.0, 14_000.0, 14_000.0, 14_000.0),
+        link_active: bool = True,
+        failsafe_triggered: bool = False,
+    ) -> Any:
+        return contract_mod.TelemetrySample(
+            step=step,
+            sim_time_s=(step + 1) / 48.0,
+            position_m=(0.0, 0.0, 1.0),
+            target_position_m=(0.0, 0.0, 1.0),
+            velocity_mps=(0.0, 0.0, 0.0),
+            rpy_rad=(0.0, 0.0, 0.0),
+            commanded_rpm=rpm,
+            position_error_m=0.0,
+            link_active=link_active,
+            failsafe_triggered=failsafe_triggered,
+        )
+
+    def test_parse_strict_json_rejects_float_overflow_and_nfd_collisions(self) -> None:
+        # Controle válido NFC com float finito passa
+        ok = contract_mod.parse_strict_json_object(
+            '{"seed": 42, "target_altitude_m": 1.5, "label": "caf\\u00e9"}',
+            source="unit-test",
+        )
+        self.assertEqual(ok["seed"], 42)
+        self.assertEqual(ok["target_altitude_m"], 1.5)
+
+        invalid_payloads = [
+            ("float_overflow_pos", '{"target_altitude_m": 1e500}'),
+            ("float_overflow_neg", '{"target_altitude_m": -1e500}'),
+            ("nfd_raw_value", '{"label": "cafe\u0301"}'),
+            ("nfd_escaped_value", '{"label": "cafe\\u0301"}'),
+            ("nfd_escaped_key", '{"cafe\\u0301": 1}'),
+            ("nfc_key_collision_escaped", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("utf8_bom", '\ufeff{"seed": 42}'),
+        ]
+        for label, raw in invalid_payloads:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    contract_mod.parse_strict_json_object(raw, source="unit-test")
+
+    def test_episode_output_contract_rejects_forged_sha256_and_failsafe_mismatch(self) -> None:
+        valid_hash = "0123456789abcdef" * 4
+
+        # Controle válido: link_loss_step=1 com corte de empuxo verificado na telemetria
+        cfg_loss = contract_mod.EpisodeInputContract(steps=2, link_loss_step=1)
+        telemetry_loss_ok = (
+            self._sample(
+                0,
+                rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                link_active=True,
+                failsafe_triggered=False,
+            ),
+            self._sample(1, rpm=(0.0, 0.0, 0.0, 0.0), link_active=False, failsafe_triggered=True),
+        )
+        failsafe_loss_ok = contract_mod.FailsafeSummary(
+            injected=True,
+            link_loss_step=1,
+            first_cutoff_step=1,
+            cutoff_latency_steps=0,
+            max_rpm_after_link_loss=0.0,
+            altitude_at_link_loss_m=1.0,
+            min_altitude_after_link_loss_m=0.8,
+            altitude_drop_m=0.2,
+            thrust_cutoff_verified=True,
+        )
+        valid_out = contract_mod.EpisodeOutputContract(
+            schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+            backend="unit-test-backend",
+            input_contract=cfg_loss,
+            steps_executed=2,
+            mean_position_error_m=0.0,
+            max_position_error_m=0.0,
+            max_tilt_observed_rad=0.0,
+            final_position_m=(0.0, 0.0, 1.0),
+            failsafe=failsafe_loss_ok,
+            telemetry=telemetry_loss_ok,
+            episode_sha256=valid_hash,
+        )
+        self.assertEqual(valid_out.episode_sha256, valid_hash)
+
+        # 1. episode_sha256 não-hexadecimal, maiúsculo ou com quebra de linha falha fechado
+        for bad_hash in ("z" * 64, "A" * 64, valid_hash + "\n", "0" * 63):
+            with self.subTest(bad_hash=bad_hash):
+                with self.assertRaises(ValueError):
+                    contract_mod.EpisodeOutputContract(
+                        schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+                        backend="unit-test-backend",
+                        input_contract=cfg_loss,
+                        steps_executed=2,
+                        mean_position_error_m=0.0,
+                        max_position_error_m=0.0,
+                        max_tilt_observed_rad=0.0,
+                        final_position_m=(0.0, 0.0, 1.0),
+                        failsafe=failsafe_loss_ok,
+                        telemetry=telemetry_loss_ok,
+                        episode_sha256=bad_hash,
+                    )
+
+        # 2. input_contract.link_loss_step=None com failsafe.injected=True (step 99 > 2) falha fechado
+        cfg_no_loss = contract_mod.EpisodeInputContract(steps=2, link_loss_step=None)
+        forged_failsafe_step99 = contract_mod.FailsafeSummary(
+            injected=True,
+            link_loss_step=99,
+            first_cutoff_step=99,
+            cutoff_latency_steps=0,
+            max_rpm_after_link_loss=0.0,
+            altitude_at_link_loss_m=1.0,
+            min_altitude_after_link_loss_m=0.8,
+            altitude_drop_m=0.2,
+            thrust_cutoff_verified=True,
+        )
+        with self.subTest(case="link_loss_none_with_injected_true"):
+            with self.assertRaises(ValueError):
+                contract_mod.EpisodeOutputContract(
+                    schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+                    backend="unit-test-backend",
+                    input_contract=cfg_no_loss,
+                    steps_executed=2,
+                    mean_position_error_m=0.0,
+                    max_position_error_m=0.0,
+                    max_tilt_observed_rad=0.0,
+                    final_position_m=(0.0, 0.0, 1.0),
+                    failsafe=forged_failsafe_step99,
+                    telemetry=(self._sample(0), self._sample(1)),
+                    episode_sha256=valid_hash,
+                )
+
+        # 3. Divergência de link_loss_step (input=0 vs failsafe=1) falha fechado
+        cfg_loss_step0 = contract_mod.EpisodeInputContract(steps=2, link_loss_step=0)
+        with self.subTest(case="link_loss_step_mismatch"):
+            with self.assertRaises(ValueError):
+                contract_mod.EpisodeOutputContract(
+                    schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+                    backend="unit-test-backend",
+                    input_contract=cfg_loss_step0,
+                    steps_executed=2,
+                    mean_position_error_m=0.0,
+                    max_position_error_m=0.0,
+                    max_tilt_observed_rad=0.0,
+                    final_position_m=(0.0, 0.0, 1.0),
+                    failsafe=failsafe_loss_ok,
+                    telemetry=telemetry_loss_ok,
+                    episode_sha256=valid_hash,
+                )
+
+        # 4. thrust_cutoff_verified=True com RPM 14000 pós-link_loss_step falha fechado
+        telemetry_nonzero_rpm = (
+            self._sample(
+                0,
+                rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                link_active=True,
+                failsafe_triggered=False,
+            ),
+            self._sample(
+                1,
+                rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                link_active=False,
+                failsafe_triggered=True,
+            ),
+        )
+        with self.subTest(case="thrust_cutoff_verified_with_nonzero_rpm"):
+            with self.assertRaises(ValueError):
+                contract_mod.EpisodeOutputContract(
+                    schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+                    backend="unit-test-backend",
+                    input_contract=cfg_loss,
+                    steps_executed=2,
+                    mean_position_error_m=0.0,
+                    max_position_error_m=0.0,
+                    max_tilt_observed_rad=0.0,
+                    final_position_m=(0.0, 0.0, 1.0),
+                    failsafe=failsafe_loss_ok,
+                    telemetry=telemetry_nonzero_rpm,
+                    episode_sha256=valid_hash,
+                )
+
+        # 5. thrust_cutoff_verified=True com failsafe_triggered=False pós-link_loss_step falha fechado
+        telemetry_not_triggered = (
+            self._sample(
+                0,
+                rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                link_active=True,
+                failsafe_triggered=False,
+            ),
+            self._sample(1, rpm=(0.0, 0.0, 0.0, 0.0), link_active=False, failsafe_triggered=False),
+        )
+        with self.subTest(case="thrust_cutoff_verified_with_failsafe_triggered_false"):
+            with self.assertRaises(ValueError):
+                contract_mod.EpisodeOutputContract(
+                    schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+                    backend="unit-test-backend",
+                    input_contract=cfg_loss,
+                    steps_executed=2,
+                    mean_position_error_m=0.0,
+                    max_position_error_m=0.0,
+                    max_tilt_observed_rad=0.0,
+                    final_position_m=(0.0, 0.0, 1.0),
+                    failsafe=failsafe_loss_ok,
+                    telemetry=telemetry_not_triggered,
+                    episode_sha256=valid_hash,
+                )
+
+
 class TestDeterministicEpisodeRunnerStdlib(unittest.TestCase):
     """Testes determinísticos do executor de episódio e corte de empuxo sem dependência de PyBullet."""
 

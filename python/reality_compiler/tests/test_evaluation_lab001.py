@@ -898,3 +898,106 @@ def test_evaluate_and_revise_blocks_empirical_promotion_bypass_vectors() -> None
                 falsification_rmse_threshold=1.0,
                 requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
             )
+
+
+def test_evaluate_and_revise_fail_closed_rejects_invalid_metrics_thresholds_and_hashes() -> None:
+    """RC-M11/RC-M12: evaluate_and_revise rejeita fail-closed rmse/max_abs_error/sample_count/limiares inválidos e hashes não-SHA-256."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+    valid_holdout = hashlib.sha256(b"holdout-strict-valid").hexdigest()
+    valid_token = hashlib.sha256(b"audit-token-strict-valid").hexdigest()
+
+    hypothesis = TheoryHypothesis(
+        hypothesis_id="hyp-strict-boundary-v1",
+        model_family="quadratic_free_fall",
+        version=1,
+        parameters=(("k", 4.905),),
+        scope_domain="free_fall_domain",
+    )
+
+    def _make_metrics(**overrides: object) -> EmpiricalEvaluationMetrics:
+        base: dict[str, object] = {
+            "hypothesis_id": hypothesis.hypothesis_id,
+            "theory_version": hypothesis.version,
+            "rmse": 0.10,
+            "max_abs_error": 0.20,
+            "sample_count": 10,
+            "holdout_commitment_sha256": valid_holdout,
+            "audit_token_hash": valid_token,
+        }
+        base.update(overrides)
+        return EmpiricalEvaluationMetrics(**base)  # type: ignore[arg-type]
+
+    # 1. Limiares inválidos: bool, NaN, Inf, -Inf, não-numérico e negativo -> ValueError
+    for bad_verif, bad_falsif in (
+        (True, 1.0),
+        (False, 1.0),
+        (0.5, True),
+        (float("nan"), 1.0),
+        (0.5, float("nan")),
+        (float("inf"), float("inf")),
+        (0.5, float("inf")),
+        (float("-inf"), 1.0),
+        ("0.5", 1.0),
+        (0.5, "1.0"),
+        (-0.1, 1.0),
+    ):
+        with pytest.raises(ValueError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(),
+                verification_rmse_threshold=bad_verif,  # type: ignore[arg-type]
+                falsification_rmse_threshold=bad_falsif,  # type: ignore[arg-type]
+            )
+
+    # 2. Métricas inválidas: rmse < 0, bool/NaN/Inf em rmse/max_abs_error, sample_count bool -> EmpiricalConflationError
+    for bad_field, bad_value in (
+        ("rmse", -0.01),
+        ("rmse", True),
+        ("rmse", False),
+        ("rmse", float("nan")),
+        ("rmse", float("inf")),
+        ("rmse", float("-inf")),
+        ("max_abs_error", -0.5),
+        ("max_abs_error", True),
+        ("max_abs_error", False),
+        ("max_abs_error", float("nan")),
+        ("max_abs_error", float("inf")),
+        ("max_abs_error", float("-inf")),
+        ("sample_count", True),
+        ("sample_count", False),
+    ):
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(**{bad_field: bad_value}),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+            )
+
+    # 3. Hashes inválidos: não-SHA-256, zeroed, maiúsculas, prefixo 0x ou whitespace nas bordas -> EmpiricalConflationError
+    for bad_hash in (
+        "not-a-sha256",
+        "g" * 64,
+        "0" * 64,
+        valid_holdout.upper(),
+        f"0x{valid_holdout}",
+        f" {valid_holdout}",
+        f"{valid_holdout} ",
+        f"{valid_holdout}\n",
+        f"\t{valid_holdout}\t",
+    ):
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(holdout_commitment_sha256=bad_hash),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+            )
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(audit_token_hash=bad_hash),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+            )
