@@ -4,17 +4,18 @@ Implementação canônica única do Reality Compiler (`REALITY-COMPILER-ARCHITEC
 
 O catálogo normativo `CANONICAL_RC_CATALOG` (`RC-M01..M12`, `RC-I01..I16`, `RC-T001..T016`, `RC-AC01..AC25`) é definido em [`ir_contracts.py`](./ir_contracts.py) e reexportado por [`__init__.py`](./__init__.py).
 
-## Catálogo de Perfis `RealityIR.Physical` — Domínio EMW (Frentes 1–7)
+## Catálogo de Perfis `RealityIR.Physical` — Domínio EMW (6/6 Famílias Canônicas: Frentes 1–7 e 9–11)
 
-### Frentes 1–7 — Ativas e Protegidas por Gate `python -O` no CI
+### Frentes 1–7 e 9–11 — Ativas e Protegidas por Gate `python -O` no CI
 
-Os perfis executáveis e validadores fail-closed das Frentes 1–7 estão implementados em `python/reality_compiler/` e executam sob `python -O` no job `reality-compiler-tests` de [`.github/workflows/python-monorepo-ci.yml`](../../.github/workflows/python-monorepo-ci.yml):
+Os perfis executáveis e validadores fail-closed das Frentes 1–7 e 9–11 estão implementados em `python/reality_compiler/` e executam sob `python -O` no job `reality-compiler-tests` de [`.github/workflows/python-monorepo-ci.yml`](../../.github/workflows/python-monorepo-ci.yml):
 
 | Frente(s) | Escopo / Perfil `RealityIR.Physical` | Módulo(s) | Suíte(s) de Teste (`python -O`) |
 | --- | --- | --- | --- |
 | Frentes 1–2 | Auditor multiescala EMW (`.s2p` / CST/FEM, passividade, RL, RAB, Rozanov) e metamateriais THz PCM AIST (`emw_thz_pcm_aist`) | `emw_multiscale_auditor.py`, `emw_thz_contracts.py` | `tests/test_emw_multiscale_auditor.py`, `tests/test_emw_thz_pcm_aist_vvuq.py` |
 | Frentes 3–4 | Spintrônica e magnônica (`emw_spintronics_magnonics` — MSP/EOSP, SAF/SFM, FMR/VVUQ) | `emw_spintronics_contracts.py` | `tests/test_emw_spintronics_vvuq.py` |
 | Frentes 5–7 | Antena MTM banda Ka (`ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`, Frente 5), altermagnetos C4 sem planos de espelho e CDW histerética em grafeno romboédrico hexacamada (`ARKHE-EMW-CORRELATED-PHASES-v0.1`, Frentes 6–7) — perfil `emw_kaband_correlated_phases` | `emw_kaband_correlated_contracts.py` | `tests/test_emw_kaband_correlated_vvuq.py` |
+| Frentes 9–11 | Tomografia & Fotônica THz (`ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1`, invariantes `THZ-TP-I01..I06`: terminologia THz, separação confocal cromática vs. Radon `THz-CT`, governança `DL-CT` `CNN-PGD`/`X-CTReNet`, bloqueio `NARRATIVE_REVIEW`/`ABSTRACT_ONLY` para guias poliméricos/anéis alto Q e QCL THz `VO_2`, separação estrita de `3GLRNV1z9q4` e `MT50apLf6HA`) — perfil `emw_thz_tomography_photonics` | `emw_thz_tomography_photonics_contracts.py` | `tests/test_emw_thz_tomography_photonics_vvuq.py` |
 
 Comando canônico de verificação local e em CI (fail-closed com `assert` desativado):
 

@@ -113,14 +113,39 @@ fn strict_json_rejects_duplicate_keys_nfc_collisions_trailing_and_unknown_fields
         Err(StrictJsonError::DuplicateKey("a".to_string()))
     );
 
+    let escaped_nfc_err =
+        from_strict_json_slice::<serde_json::Value>(br#"{"caf\u00e9":1,"cafe\u0301":2}"#)
+            .expect_err("colisão NFC via escapes Unicode deve ser rejeitada");
     assert_eq!(
-        from_strict_json_slice::<serde_json::Value>(br#"{"caf\u00e9":1,"cafe\u0301":2}"#),
-        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
+        escaped_nfc_err,
+        StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string())
+    );
+    assert!(
+        escaped_nfc_err.to_string().contains("colisão Unicode NFC"),
+        "mensagem de erro deve indicar colisão Unicode NFC: {escaped_nfc_err}"
     );
 
     let utf8_nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
     assert_eq!(
         from_strict_json_slice::<serde_json::Value>(utf8_nfc_collision.as_bytes()),
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    let reversed_nfc_collision = "{\"cafe\u{0301}\":1,\"caf\u{00e9}\":2}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(reversed_nfc_collision.as_bytes()),
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    let nested_nfc_collision = "{\"outer\":{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(nested_nfc_collision.as_bytes()),
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    let literal_nfd_dup = "{\"cafe\u{0301}\":1,\"cafe\u{0301}\":2}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(literal_nfd_dup.as_bytes()),
         Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
     );
 

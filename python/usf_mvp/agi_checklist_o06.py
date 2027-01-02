@@ -169,8 +169,8 @@ ALLOWED_AUDIT_VERDICT_VALUES: frozenset[str] = frozenset({"PASS", "HOLD", "FAIL"
 ALLOWED_SIGNATURE_STATUS_VALUES: frozenset[str] = frozenset({"VERIFIED", "INVALID", "MISSING"})
 ALLOWED_AUDIT_TAU_VALUES: frozenset[str] = frozenset({"VERIFIED", "HOLD", "EXPIRED", "INVALID"})
 
-_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_PLACEHOLDER_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-f])\1{63}$")
+_SHA256_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
+_PLACEHOLDER_SHA256_DIGEST_RE = re.compile(r"\Asha256:([0-9a-f])\1{63}\Z", re.ASCII)
 
 
 class ItemEvidenceStatus(str, Enum):
@@ -1644,8 +1644,8 @@ def audit_workspace_agi_checklist_48(
 def _is_canonical_non_placeholder_sha256(value: Any) -> bool:
     return (
         isinstance(value, str)
-        and bool(_SHA256_DIGEST_RE.match(value))
-        and not bool(_PLACEHOLDER_SHA256_DIGEST_RE.match(value))
+        and bool(_SHA256_DIGEST_RE.fullmatch(value))
+        and not bool(_PLACEHOLDER_SHA256_DIGEST_RE.fullmatch(value))
     )
 
 

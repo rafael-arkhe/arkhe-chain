@@ -281,6 +281,45 @@
       "expected": "schema_error",
       "expected_error_substring": "modes.additional_modes",
       "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "vbat_sub_100_centivolts",
+      "description": "vbat_min_cell_voltage abaixo de 100 centivolts (33 -> 0.33 V) não pode ser reescalado para 3.3 V e deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 33"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "vbat_single_digit_min_3",
+      "description": "vbat_min_cell_voltage de dígito único (3 -> 0.03 V) não pode ser tratado como 3.0 V e deve falhar fechado.",
+      "append_lines": ["set vbat_min_cell_voltage = 3"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "missing_feature_rx_serial",
+      "description": "Ausência de `feature RX_SERIAL` no diff all Betaflight deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "remove_lines": ["feature RX_SERIAL"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_FEATURE_RX_SERIAL"
+    },
+    {
+      "id": "missing_angle_mode",
+      "description": "Ausência do modo ANGLE (mode_id=1) ativo no diff all Betaflight deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "remove_lines": ["aux 1 1 1 1300 1700 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "aux_out_of_bounds_angle_overwrite",
+      "description": "Sobrescrita do slot ANGLE com faixa PWM fora de [900, 2100] (1300..2200) não pode ser silenciada e deve falhar fechado.",
+      "append_lines": ["aux 1 1 1 1300 2200 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes.additional_modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
     }
   ],
   "radio_profile_vectors": [

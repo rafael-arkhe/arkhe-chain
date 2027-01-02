@@ -552,7 +552,7 @@ def normalize_diff_all(
             "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` fora da forma normal Unicode NFC."
         )
 
-    aux_min_us, aux_max_us = policy["aux_active_range_us"]
+    aux_min_us = int(policy["aux_active_range_us"][0])
 
     firmware: dict[str, Any] | None = None
     receiver: dict[str, Any] = {}
@@ -638,7 +638,8 @@ def normalize_diff_all(
         )
     if firmware["family"] == "Betaflight" and "RX_SERIAL" not in features_enabled:
         raise FlightConfigNormalizationError(
-            "FAIL_CLOSED: feature `RX_SERIAL` ausente em `Betaflight diff all` (`BF_FEATURE_RX_SERIAL`)."
+            "FAIL_CLOSED: feature `RX_SERIAL` obrigatória ausente em `Betaflight diff all` "
+            "(`feature RX_SERIAL` / `BF_FEATURE_RX_SERIAL`)."
         )
 
     serial_rx_uarts = sorted(

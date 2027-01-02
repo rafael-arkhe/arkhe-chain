@@ -253,6 +253,7 @@ def test_ibm_and_azure_qpu_stubs_fail_closed_without_credentials_and_validate_wr
         )
 
 
+@pytest.mark.quantum
 def test_qiskit_and_aer_adapters_emit_validated_envelopes() -> None:
     qiskit = pytest.importorskip("qiskit")
     from arkhe_rf.qpe_estimator import run_qpe
@@ -875,6 +876,7 @@ def test_codesign_budget_negative_vectors_fail_closed(
         validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
 
 
+@pytest.mark.quantum
 def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() -> None:
     """Teste consumidor: adaptadores, QPE e pipeline QML em arkhe-rf emitem QG-2/QNT-08 válido."""
     qiskit = pytest.importorskip("qiskit")
