@@ -593,6 +593,11 @@ def validate_operator_review(
     )
 
 
+def parse_strict_json_object(raw_text: str) -> Any:
+    """Interpreta JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC, não-finitos ou surrogates)."""
+    raise NotImplementedError("parse_strict_json_object ainda não implementado")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
