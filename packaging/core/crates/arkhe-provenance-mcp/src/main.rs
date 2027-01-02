@@ -2,7 +2,7 @@ mod cli_verify;
 
 use arkhe_provenance_mcp::{
     connect_if_configured, parse_strict_json_slice, runtime_client_from_env, serve_stdio_async,
-    try_router_with, AppState, TenantRosters,
+    try_router_with_runtime, AppState, TenantRosters,
 };
 use clap::{Parser, Subcommand};
 use cli_verify::{run_verify, run_verify_zkagent, VerifyArgs, VerifyZkAgentArgs};
@@ -67,19 +67,44 @@ enum Command {
     /// `trust.json` e provas `AKG-MMR-v2`.
     #[command(name = "verify-zkagent")]
     VerifyZkAgent(Box<VerifyZkAgentArgs>),
-    /// Serve GET /health and POST /v1/verify.
+    /// Serve GET /health, GET /readyz, GET /metrics, POST /mcp and POST /v1/verify.
     /// DATABASE_URL is optional. When it is set, the process connects and
     /// creates provenance_observations before accepting requests.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
     },
-    /// Speak MCP on stdin/stdout. One tool, verify_receipt. No database.
+    /// Speak consolidated MCP on stdin/stdout (verify_receipt, get_acal_snapshot, verify_artifact, verify_mmr, verify_c2pa_claim_signature, arkhe_submit_work).
     Mcp,
+}
+
+async fn run_probe_readyz() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("MCP_PORT")
+        .ok()
+        .as_deref()
+        .unwrap_or("8787")
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("MCP_PORT inválido para --probe-readyz"))?;
+    let url = format!("http://127.0.0.1:{port}/readyz");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "sonda /readyz retornou status inválido: HTTP {}",
+            resp.status()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().skip(1).any(|arg| arg == "--probe-readyz") {
+        return run_probe_readyz().await;
+    }
     match Cli::parse().command {
         Command::Verify(args) => run_verify(*args)?,
         Command::VerifyZkAgent(args) => run_verify_zkagent(*args)?,
@@ -641,7 +666,8 @@ async fn main() -> anyhow::Result<()> {
                     metrics: std::sync::Arc::clone(&metrics),
                 },
             };
-            let app_router = try_router_with(app_state).map_err(|err| {
+            let runtime_client = runtime_client_from_env().map(std::sync::Arc::new);
+            let app_router = try_router_with_runtime(app_state, runtime_client).map_err(|err| {
                 anyhow::anyhow!(
                     "FAIL_CLOSED: falha de governança de pricing/flags no boot (M-S21): {err}"
                 )

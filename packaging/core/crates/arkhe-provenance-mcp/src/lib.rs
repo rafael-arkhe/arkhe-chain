@@ -614,8 +614,17 @@ pub fn try_router_with_at(
     state: AppState,
     boot_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Router, arkhe_platform::SaasGovernanceError> {
+    try_router_with_runtime_at(state, None, boot_at)
+}
+
+/// Constrói o [`Router`] com cliente de runtime opcional executando a validação fail-closed de boot em `boot_at` (`M-S21`).
+pub fn try_router_with_runtime_at(
+    state: AppState,
+    runtime_client: Option<Arc<arkhe_runtime_client::ArkheRuntimeClient>>,
+    boot_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Router, arkhe_platform::SaasGovernanceError> {
     state.validate_boot_at(boot_at)?;
-    Ok(router_with(state))
+    Ok(router_with_runtime(state, runtime_client))
 }
 
 /// Constrói o [`Router`] executando a validação fail-closed de boot no instante atual (`M-S21`).
@@ -623,11 +632,34 @@ pub fn try_router_with(state: AppState) -> Result<Router, arkhe_platform::SaasGo
     try_router_with_at(state, chrono::Utc::now())
 }
 
+/// Constrói o [`Router`] com cliente de runtime opcional no instante atual (`M-S21`).
+pub fn try_router_with_runtime(
+    state: AppState,
+    runtime_client: Option<Arc<arkhe_runtime_client::ArkheRuntimeClient>>,
+) -> Result<Router, arkhe_platform::SaasGovernanceError> {
+    try_router_with_runtime_at(state, runtime_client, chrono::Utc::now())
+}
+
 pub fn router_with(state: AppState) -> Router {
+    router_with_runtime(state, None)
+}
+
+pub fn router_with_runtime(
+    state: AppState,
+    runtime_client: Option<Arc<arkhe_runtime_client::ArkheRuntimeClient>>,
+) -> Router {
+    let mcp_route_client = runtime_client;
     let app = Router::new()
         .route("/health", get(health))
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
+        .route(
+            "/mcp",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let client = mcp_route_client.clone();
+                async move { mcp_http(headers, body, client).await }
+            }),
+        )
         .route("/v1/verify", post(verify_http))
         .route(
             "/v1/auth/keys",
@@ -1161,6 +1193,851 @@ where
     Ok(Some(cfg))
 }
 
+/// Modo de autoridade canônico para chamadas MCP mutáveis mediadas pelo `ContainmentGate`.
+pub const MCP_AUTHORITY_MODE: &str = "containment_gate";
+/// Política canônica de mediação MCP (`fail_closed`).
+pub const MCP_MEDIATION_POLICY: &str = "fail_closed";
+/// Cabeçalho HTTP canônico de época de fencing na mediação MCP -> `arkhe-runtime`.
+pub const HEADER_FENCING_EPOCH: &str = "x-arkhe-fencing-epoch";
+
+const MAX_MCP_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_VERIFY_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_VERIFY_HEX_LEN: usize = MAX_VERIFY_PAYLOAD_BYTES * 2;
+
+const ALLOWED_MCP_MEDIATION_ARG_KEYS: &[&str] = &[
+    "authority",
+    "tenant_id",
+    "tenantId",
+    "fencing_epoch",
+    "fencingEpoch",
+    "proposed_work",
+];
+
+const ALLOWED_PROPOSED_WORK_KEYS: &[&str] = &[
+    "intent",
+    "worker_record",
+    "telemetry",
+    "telemetry_attestation",
+    "review_decision",
+    "human_review",
+    "required_channels",
+    "payload",
+    "closed_mandate_hex",
+    "authenticated_nonce_hex",
+    "tau_epistemic_label",
+    "adapter_manifest_id",
+    "agi_protocol_envelope",
+];
+
+const REQUIRED_TELEMETRY_NUMERIC_KEYS: &[&str] = &[
+    "cpu_usage",
+    "network_latency",
+    "active_connections",
+    "memory_usage",
+];
+
+const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
+    "cpu_usage",
+    "network_latency",
+    "active_connections",
+    "memory_usage",
+    "timestamp_ms",
+    "source",
+    "host_id",
+];
+
+const FORBIDDEN_BYPASS_FIELDS: &[&str] = &[
+    "bypassContainment",
+    "bypass_containment",
+    "skipContainmentGate",
+    "skip_containment_gate",
+    "unmediated",
+    "allowUnmediated",
+    "allow_unmediated",
+];
+
+const FORBIDDEN_BYPASS_HEADERS: &[&str] = &[
+    "x-arkhe-bypass-containment",
+    "x-arkhe-skip-containment",
+    "x-arkhe-unmediated",
+];
+
+const FORBIDDEN_SELF_ASSERTED_TAU_LABELS: &[&str] = &[
+    "CONFIRMADO",
+    "VERIFIED",
+    "COMPLETED",
+    "AUTORIZADO",
+    "APROVADO",
+];
+
+/// Erro explícito fail-closed na fronteira MCP -> `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpMediationError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl McpMediationError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Requisição validada de mediação `arkhe_submit_work` pronta para encaminhamento ao `ContainmentGate`.
+#[derive(Debug, Clone)]
+pub struct ValidatedMcpMediationRequest {
+    pub tenant_id: String,
+    pub fencing_epoch: u64,
+    pub proposed_work: Value,
+}
+
+fn contains_forbidden_bypass_field(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if let Some(&forbidden) = FORBIDDEN_BYPASS_FIELDS.iter().find(|&&f| f == key) {
+                    return Some(forbidden);
+                }
+                if let Some(found) = contains_forbidden_bypass_field(nested) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(contains_forbidden_bypass_field),
+        _ => None,
+    }
+}
+
+fn check_forbidden_bypass_headers(headers: &HeaderMap) -> Result<(), McpMediationError> {
+    for &header in FORBIDDEN_BYPASS_HEADERS {
+        if headers.contains_key(header) {
+            return Err(McpMediationError::new(
+                StatusCode::FORBIDDEN,
+                "BYPASS_FORBIDDEN",
+                format!("FAIL_CLOSED: cabeçalho de bypass proibido na fronteira MCP: {header}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Valida em modo estritamente fail-closed uma chamada mutável `arkhe_submit_work` antes de
+/// qualquer envio ao `ContainmentGate` (`POST /v1/work` no `arkhe-runtime`).
+///
+/// Regras garantidas:
+/// - Rejeita campos e cabeçalhos de bypass de contenção.
+/// - Rejeita chaves desconhecidas (`additionalProperties: false`).
+/// - Exige `tenant_id` não vazio, `fencing_epoch >= 1` e `proposed_work` estruturado.
+/// - Exige objeto `telemetry` explícito com as 4 métricas numéricas finitas e não-negativas
+///   (`cpu_usage`, `network_latency`, `active_connections`, `memory_usage`) — **zero defaults sintéticos**.
+/// - Rejeita rótulos epistêmicos auto-afirmados (`CONFIRMADO`, `VERIFIED`, `COMPLETED`, `AUTORIZADO`, `APROVADO`).
+/// - Valida `adapter_manifest_id` pelo contrato canônico de `arkhe-runtime-client`.
+pub fn validate_mcp_mediation_request(
+    arguments: &Value,
+    headers: &HeaderMap,
+) -> Result<ValidatedMcpMediationRequest, McpMediationError> {
+    check_forbidden_bypass_headers(headers)?;
+
+    if let Some(bypass) = contains_forbidden_bypass_field(arguments) {
+        return Err(McpMediationError::new(
+            StatusCode::FORBIDDEN,
+            "BYPASS_FORBIDDEN",
+            format!("FAIL_CLOSED: campo de bypass proibido em arkhe_submit_work: {bypass}"),
+        ));
+    }
+
+    let args_obj = arguments.as_object().ok_or_else(|| {
+        McpMediationError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MCP_REQUEST",
+            "FAIL_CLOSED: arguments de arkhe_submit_work deve ser objeto JSON",
+        )
+    })?;
+
+    for key in args_obj.keys() {
+        if !ALLOWED_MCP_MEDIATION_ARG_KEYS.contains(&key.as_str()) {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_MCP_REQUEST",
+                format!("FAIL_CLOSED: chave desconhecida proibida em arkhe_submit_work: {key}"),
+            ));
+        }
+    }
+
+    if let Some(authority_val) = args_obj.get("authority") {
+        let authority = authority_val.as_str().unwrap_or("");
+        if authority != MCP_AUTHORITY_MODE {
+            return Err(McpMediationError::new(
+                StatusCode::FORBIDDEN,
+                "INVALID_AUTHORITY_MODE",
+                format!(
+                    "FAIL_CLOSED: authority deve ser '{MCP_AUTHORITY_MODE}', recebido '{authority}'"
+                ),
+            ));
+        }
+    }
+
+    let tenant_id = args_obj
+        .get("tenant_id")
+        .or_else(|| args_obj.get("tenantId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "MISSING_TENANT_ID",
+                "FAIL_CLOSED: tenant_id obrigatório e não vazio em arkhe_submit_work",
+            )
+        })?
+        .to_string();
+
+    let header_epoch = match headers.get(HEADER_FENCING_EPOCH) {
+        Some(raw) => {
+            let s = raw.to_str().map_err(|_| {
+                McpMediationError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_FENCING_EPOCH",
+                    "FAIL_CLOSED: cabeçalho x-arkhe-fencing-epoch inválido",
+                )
+            })?;
+            let parsed = s.trim().parse::<u64>().map_err(|_| {
+                McpMediationError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_FENCING_EPOCH",
+                    "FAIL_CLOSED: cabeçalho x-arkhe-fencing-epoch deve ser inteiro positivo",
+                )
+            })?;
+            if parsed == 0 {
+                return Err(McpMediationError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_FENCING_EPOCH",
+                    "FAIL_CLOSED: x-arkhe-fencing-epoch deve ser >= 1",
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let arg_epoch = args_obj
+        .get("fencing_epoch")
+        .or_else(|| args_obj.get("fencingEpoch"))
+        .map(|v| {
+            v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                McpMediationError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_FENCING_EPOCH",
+                    "FAIL_CLOSED: fencing_epoch deve ser inteiro positivo >= 1",
+                )
+            })
+        })
+        .transpose()?;
+
+    let fencing_epoch = match (arg_epoch, header_epoch) {
+        (Some(a), Some(h)) if a != h => {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_FENCING_EPOCH",
+                "FAIL_CLOSED: divergência entre fencing_epoch do corpo e x-arkhe-fencing-epoch",
+            ));
+        }
+        (Some(a), _) => a,
+        (None, Some(h)) => h,
+        (None, None) => {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_FENCING_EPOCH",
+                "FAIL_CLOSED: fencing_epoch obrigatório (>= 1) em arkhe_submit_work",
+            ));
+        }
+    };
+
+    let proposed_work = args_obj.get("proposed_work").ok_or_else(|| {
+        McpMediationError::new(
+            StatusCode::BAD_REQUEST,
+            "MISSING_PROPOSED_WORK",
+            "FAIL_CLOSED: proposed_work obrigatório em arkhe_submit_work",
+        )
+    })?;
+    let pw_obj = proposed_work.as_object().ok_or_else(|| {
+        McpMediationError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PROPOSED_WORK",
+            "FAIL_CLOSED: proposed_work deve ser objeto JSON",
+        )
+    })?;
+    for key in pw_obj.keys() {
+        if !ALLOWED_PROPOSED_WORK_KEYS.contains(&key.as_str()) {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_PROPOSED_WORK",
+                format!("FAIL_CLOSED: chave desconhecida proibida em proposed_work: {key}"),
+            ));
+        }
+    }
+
+    // Contrato Elo 1: telemetria real obrigatória, zero defaults sintéticos.
+    let telemetry = pw_obj.get("telemetry").ok_or_else(|| {
+        McpMediationError::new(
+            StatusCode::BAD_REQUEST,
+            "MISSING_TELEMETRY",
+            "FAIL_CLOSED: telemetry real obrigatória em proposed_work (defaults sintéticos proibidos)",
+        )
+    })?;
+    let telemetry_obj = telemetry.as_object().ok_or_else(|| {
+        McpMediationError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TELEMETRY",
+            "FAIL_CLOSED: telemetry deve ser objeto JSON com métricas reais finitas",
+        )
+    })?;
+    for key in telemetry_obj.keys() {
+        if !ALLOWED_TELEMETRY_KEYS.contains(&key.as_str()) {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_TELEMETRY",
+                format!("FAIL_CLOSED: chave desconhecida proibida em telemetry: {key}"),
+            ));
+        }
+    }
+    for &req_key in REQUIRED_TELEMETRY_NUMERIC_KEYS {
+        let Some(val) = telemetry_obj.get(req_key).and_then(Value::as_f64) else {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_TELEMETRY",
+                format!("FAIL_CLOSED: métrica numérica real obrigatória ausente em telemetry: {req_key}"),
+            ));
+        };
+        if !val.is_finite() || val < 0.0 {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_TELEMETRY",
+                format!("FAIL_CLOSED: métrica telemetry.{req_key} deve ser número finito >= 0"),
+            ));
+        }
+    }
+
+    if let Some(tau_val) = pw_obj.get("tau_epistemic_label") {
+        let tau = tau_val.as_str().map(str::trim).ok_or_else(|| {
+            McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_TAU_EPISTEMIC_LABEL",
+                "FAIL_CLOSED: tau_epistemic_label deve ser string",
+            )
+        })?;
+        let upper = tau.to_ascii_uppercase();
+        if FORBIDDEN_SELF_ASSERTED_TAU_LABELS.contains(&upper.as_str()) {
+            return Err(McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "SELF_ASSERTED_TAU_FORBIDDEN",
+                format!(
+                    "FAIL_CLOSED: rótulo epistêmico auto-afirmado '{tau}' proibido na fronteira MCP"
+                ),
+            ));
+        }
+    }
+
+    if let Some(manifest_val) = pw_obj.get("adapter_manifest_id") {
+        let manifest_id = manifest_val.as_str().ok_or_else(|| {
+            McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ADAPTER_MANIFEST_ID",
+                "FAIL_CLOSED: adapter_manifest_id deve ser string",
+            )
+        })?;
+        arkhe_runtime_client::validate_adapter_manifest_id(manifest_id).map_err(|err| {
+            McpMediationError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ADAPTER_MANIFEST_ID",
+                format!("FAIL_CLOSED: adapter_manifest_id inválido: {err}"),
+            )
+        })?;
+    }
+
+    Ok(ValidatedMcpMediationRequest {
+        tenant_id,
+        fencing_epoch,
+        proposed_work: proposed_work.clone(),
+    })
+}
+
+fn mcp_tool_error(code: &str, message: impl Into<String>) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": json!({
+                "status": "FAIL_CLOSED",
+                "error_code": code,
+                "error": message.into(),
+                "authority": false
+            }).to_string()
+        }],
+        "isError": true
+    })
+}
+
+fn mcp_verify_artifact_call(arguments: &Value) -> Value {
+    let Some(obj) = arguments.as_object() else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "verify_artifact exige objeto JSON em arguments",
+        );
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "kind" | "payloadHex" | "json") {
+            return mcp_tool_error(
+                "REJECTED_INVALID_SCHEMA",
+                format!("chave desconhecida proibida em verify_artifact: {key}"),
+            );
+        }
+    }
+    let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "verify_artifact exige kind em ['blake3', 'gguf', 'c2pa']",
+        );
+    };
+
+    let result = match kind {
+        "blake3" => {
+            let Some(payload_hex) = obj.get("payloadHex").and_then(Value::as_str) else {
+                return mcp_tool_error(
+                    "REJECTED_INVALID_SCHEMA",
+                    "payloadHex obrigatório para kind=blake3",
+                );
+            };
+            if payload_hex.len() > MAX_VERIFY_HEX_LEN {
+                return mcp_tool_error(
+                    "REJECTED_PAYLOAD_TOO_LARGE",
+                    "payloadHex excede o limite de 64 KiB",
+                );
+            }
+            let Ok(bytes) = hex::decode(payload_hex) else {
+                return mcp_tool_error(
+                    "REJECTED_INVALID_SCHEMA",
+                    "payloadHex hexadecimal inválido",
+                );
+            };
+            let digest_hex = hex::encode(arkhe_verify_core::hash::blake3_256(&bytes));
+            json!({
+                "schema": "arkhe-artifact-operation/v2",
+                "verification": "NOT_PERFORMED",
+                "authority": false,
+                "signatureVerification": "NOT_PERFORMED",
+                "provenanceVerification": "NOT_PERFORMED",
+                "policyAuthorization": "NOT_PERFORMED",
+                "operation": "BLAKE3_DIGEST",
+                "status": "DIGEST_COMPUTED",
+                "digestHex": digest_hex
+            })
+        }
+        "gguf" => {
+            let Some(raw_json) = obj.get("json").and_then(Value::as_str) else {
+                return mcp_tool_error(
+                    "REJECTED_INVALID_SCHEMA",
+                    "json obrigatório para kind=gguf",
+                );
+            };
+            if raw_json.len() > MAX_VERIFY_PAYLOAD_BYTES {
+                return mcp_tool_error(
+                    "REJECTED_PAYLOAD_TOO_LARGE",
+                    "json excede o limite de 64 KiB",
+                );
+            }
+            let parsed = match arkhe_verify_core::parse_json_str_no_duplicate_keys(raw_json) {
+                Ok(v) => v,
+                Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+            };
+            let canonical = match arkhe_verify_core::gguf::canonical::canonicalize_metadata(&parsed)
+            {
+                Ok(bytes) => hex::encode(bytes),
+                Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+            };
+            json!({
+                "schema": "arkhe-artifact-operation/v2",
+                "verification": "NOT_PERFORMED",
+                "authority": false,
+                "signatureVerification": "NOT_PERFORMED",
+                "provenanceVerification": "NOT_PERFORMED",
+                "policyAuthorization": "NOT_PERFORMED",
+                "operation": "GGUF_METADATA_CANONICALIZATION",
+                "status": "CANONICALIZED",
+                "canonicalCborHex": canonical
+            })
+        }
+        "c2pa" => {
+            let Some(raw_json) = obj.get("json").and_then(Value::as_str) else {
+                return mcp_tool_error(
+                    "REJECTED_INVALID_SCHEMA",
+                    "json obrigatório para kind=c2pa",
+                );
+            };
+            if raw_json.len() > MAX_VERIFY_PAYLOAD_BYTES {
+                return mcp_tool_error(
+                    "REJECTED_PAYLOAD_TOO_LARGE",
+                    "json excede o limite de 64 KiB",
+                );
+            }
+            let parsed = match arkhe_verify_core::parse_json_str_no_duplicate_keys(raw_json) {
+                Ok(v) => v,
+                Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+            };
+            let canonical = match arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&parsed) {
+                Ok(bytes) => hex::encode(bytes),
+                Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+            };
+            json!({
+                "schema": "arkhe-artifact-operation/v2",
+                "verification": "NOT_PERFORMED",
+                "authority": false,
+                "signatureVerification": "NOT_PERFORMED",
+                "provenanceVerification": "NOT_PERFORMED",
+                "policyAuthorization": "NOT_PERFORMED",
+                "operation": "C2PA_CLAIM_CANONICALIZATION",
+                "status": "CANONICALIZED",
+                "canonicalCborHex": canonical
+            })
+        }
+        other => {
+            return mcp_tool_error(
+                "REJECTED_INVALID_SCHEMA",
+                format!("kind inválido em verify_artifact: {other}"),
+            );
+        }
+    };
+
+    json!({
+        "content": [{ "type": "text", "text": result.to_string() }],
+        "isError": false
+    })
+}
+
+fn mcp_verify_mmr_call(arguments: &Value) -> Value {
+    let Some(obj) = arguments.as_object() else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "verify_mmr exige objeto JSON em arguments",
+        );
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "profile"
+                | "leafHex"
+                | "leafIndex"
+                | "totalLeaves"
+                | "expectedRootHex"
+                | "hashes"
+                | "directions"
+        ) {
+            return mcp_tool_error(
+                "REJECTED_INVALID_SCHEMA",
+                format!("chave desconhecida proibida em verify_mmr: {key}"),
+            );
+        }
+    }
+
+    if obj.get("profile").and_then(Value::as_str) != Some("AKG-MMR-v2") {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "profile deve ser 'AKG-MMR-v2'");
+    }
+    let Some(leaf_hex) = obj.get("leafHex").and_then(Value::as_str) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "leafHex obrigatório");
+    };
+    if leaf_hex.len() > MAX_VERIFY_HEX_LEN {
+        return mcp_tool_error("REJECTED_PAYLOAD_TOO_LARGE", "leafHex excede 64 KiB");
+    }
+    let Ok(leaf_bytes) = hex::decode(leaf_hex) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "leafHex hexadecimal inválido");
+    };
+    let Some(leaf_index) = obj.get("leafIndex").and_then(Value::as_u64) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "leafIndex deve ser inteiro >= 0");
+    };
+    let Some(total_leaves) = obj
+        .get("totalLeaves")
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 1)
+    else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "totalLeaves deve ser inteiro >= 1",
+        );
+    };
+    if leaf_index >= total_leaves {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            format!("leafIndex {leaf_index} fora dos limites de totalLeaves {total_leaves}"),
+        );
+    }
+    let Some(expected_root_hex) = obj.get("expectedRootHex").and_then(Value::as_str) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "expectedRootHex obrigatório");
+    };
+    let Ok(root_vec) = hex::decode(expected_root_hex) else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "expectedRootHex hexadecimal inválido",
+        );
+    };
+    let Ok(root_bytes): Result<[u8; 32], _> = root_vec.try_into() else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "expectedRootHex deve ter exatamente 32 bytes (64 hex chars)",
+        );
+    };
+    let Some(hashes_arr) = obj.get("hashes").and_then(Value::as_array) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "hashes deve ser array");
+    };
+    let Some(dirs_arr) = obj.get("directions").and_then(Value::as_array) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "directions deve ser array");
+    };
+    if hashes_arr.len() > 128 || dirs_arr.len() > 128 || hashes_arr.len() != dirs_arr.len() {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "hashes e directions devem ter mesmo tamanho (<= 128)",
+        );
+    }
+
+    let mut hash_bytes_list: Vec<[u8; 32]> = Vec::with_capacity(hashes_arr.len());
+    for item in hashes_arr {
+        let Some(h_str) = item.as_str() else {
+            return mcp_tool_error("REJECTED_INVALID_SCHEMA", "cada hash deve ser string hex");
+        };
+        let Ok(raw) = hex::decode(h_str) else {
+            return mcp_tool_error("REJECTED_INVALID_SCHEMA", "hash hexadecimal inválido");
+        };
+        let Ok(arr): Result<[u8; 32], _> = raw.try_into() else {
+            return mcp_tool_error("REJECTED_INVALID_SCHEMA", "cada hash deve ter 32 bytes");
+        };
+        hash_bytes_list.push(arr);
+    }
+    let mut directions: Vec<String> = Vec::with_capacity(dirs_arr.len());
+    for item in dirs_arr {
+        let Some(dir) = item.as_str() else {
+            return mcp_tool_error("REJECTED_INVALID_SCHEMA", "cada direction deve ser string");
+        };
+        directions.push(dir.to_string());
+    }
+
+    let proof_json = json!({
+        "profile": "AKG-MMR-v2",
+        "leaf_index": leaf_index,
+        "total_leaves": total_leaves,
+        "hashes": hash_bytes_list.iter().map(|h| h.to_vec()).collect::<Vec<_>>(),
+        "directions": directions,
+    })
+    .to_string();
+
+    let proof: AkgMmrV2InclusionProof = match arkhe_verify_core::from_json_str_strict(&proof_json) {
+        Ok(p) => p,
+        Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+    };
+
+    let inclusion_verified = match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
+        &leaf_bytes,
+        &proof,
+        &root_bytes,
+    ) {
+        Ok(()) => true,
+        Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => false,
+        Err(err) => return mcp_tool_error("REJECTED_INVALID_SCHEMA", err.to_string()),
+    };
+
+    let payload = json!({
+        "schema": "arkhe-mmr-inclusion-result/v2",
+        "profile": "AKG-MMR-v2",
+        "status": if inclusion_verified { "PROOF_VALID" } else { "PROOF_INVALID" },
+        "inclusionVerified": inclusion_verified,
+        "expectedRootHex": expected_root_hex.to_ascii_lowercase(),
+        "leafIndex": leaf_index,
+        "totalLeaves": total_leaves,
+        "checkpointAuthentication": "NOT_PERFORMED",
+        "provenanceVerification": "NOT_PERFORMED",
+        "policyAuthorization": "NOT_PERFORMED",
+        "authority": false
+    });
+    json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": false
+    })
+}
+
+fn mcp_verify_c2pa_claim_signature_call(arguments: &Value) -> Value {
+    let Some(obj) = arguments.as_object() else {
+        return mcp_tool_error(
+            "REJECTED_INVALID_SCHEMA",
+            "verify_c2pa_claim_signature exige objeto JSON em arguments",
+        );
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "envelopeJson" | "trustRootsJson") {
+            return mcp_tool_error(
+                "REJECTED_INVALID_SCHEMA",
+                format!("chave desconhecida proibida em verify_c2pa_claim_signature: {key}"),
+            );
+        }
+    }
+    let Some(envelope_json) = obj.get("envelopeJson").and_then(Value::as_str) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "envelopeJson obrigatório");
+    };
+    let Some(trust_roots_json) = obj.get("trustRootsJson").and_then(Value::as_str) else {
+        return mcp_tool_error("REJECTED_INVALID_SCHEMA", "trustRootsJson obrigatório");
+    };
+    if envelope_json.len() > MAX_VERIFY_PAYLOAD_BYTES
+        || trust_roots_json.len() > MAX_VERIFY_PAYLOAD_BYTES
+    {
+        return mcp_tool_error(
+            "REJECTED_PAYLOAD_TOO_LARGE",
+            "envelopeJson ou trustRootsJson excede o limite de 64 KiB",
+        );
+    }
+    match arkhe_verify_core::c2pa::signature::verify(envelope_json, trust_roots_json) {
+        Ok(result) => {
+            let mut val = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+            if let Some(map) = val.as_object_mut() {
+                map.insert("authority".into(), json!(false));
+            }
+            json!({
+                "content": [{ "type": "text", "text": val.to_string() }],
+                "isError": false
+            })
+        }
+        Err(err) => mcp_tool_error("FAIL_CLOSED", err.to_string()),
+    }
+}
+
+async fn mcp_submit_work_call(
+    arguments: &Value,
+    headers: &HeaderMap,
+    runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
+) -> Result<Value, McpMediationError> {
+    let mediated = validate_mcp_mediation_request(arguments, headers)?;
+    let Some(client) = runtime_client else {
+        return Err(McpMediationError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNMEDIATED_CALL_REJECTED",
+            "FAIL_CLOSED: ARKHE_RUNTIME_URL não configurado; chamada MCP não mediada rejeitada",
+        ));
+    };
+    match client
+        .submit_work_value_for_actor(&mediated.tenant_id, &mediated.proposed_work)
+        .await
+    {
+        Ok(decision) => Ok(json!({
+            "ok": true,
+            "authority": MCP_AUTHORITY_MODE,
+            "mediation": MCP_MEDIATION_POLICY,
+            "mediated": true,
+            "fencing_epoch": mediated.fencing_epoch,
+            "decision": decision
+        })),
+        Err(err) => Err(McpMediationError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CONTAINMENT_GATE_UNAVAILABLE",
+            format!("FAIL_CLOSED: ContainmentGate indisponível ou rejeitou chamada: {err}"),
+        )),
+    }
+}
+
+async fn mcp_http(
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    runtime_client: Option<Arc<arkhe_runtime_client::ArkheRuntimeClient>>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(err) = check_forbidden_bypass_headers(&headers) {
+        return (
+            err.status,
+            Json(json!({
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                    "authority": MCP_AUTHORITY_MODE
+                }
+            })),
+        );
+    }
+    if body.len() > MAX_MCP_HTTP_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": {
+                    "code": "PAYLOAD_TOO_LARGE",
+                    "message": "FAIL_CLOSED: payload MCP excede o limite de 256 KiB",
+                    "authority": MCP_AUTHORITY_MODE
+                }
+            })),
+        );
+    }
+    let message: Value = match parse_strict_json_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "code": "INVALID_MCP_REQUEST",
+                        "message": format!("FAIL_CLOSED: JSON inválido (F0.1) em POST /mcp: {err}"),
+                        "authority": MCP_AUTHORITY_MODE
+                    }
+                })),
+            );
+        }
+    };
+    if let Some(bypass) = contains_forbidden_bypass_field(&message) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "code": "BYPASS_FORBIDDEN",
+                    "message": format!("FAIL_CLOSED: campo de bypass proibido em POST /mcp: {bypass}"),
+                    "authority": MCP_AUTHORITY_MODE
+                }
+            })),
+        );
+    }
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    if method == "tools/call"
+        && message.pointer("/params/name").and_then(Value::as_str) == Some("arkhe_submit_work")
+    {
+        let arguments = message
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or(Value::Null);
+        return match mcp_submit_work_call(&arguments, &headers, runtime_client.as_deref()).await {
+            Ok(result) => (StatusCode::OK, Json(mcp_result(id, result))),
+            Err(err) => (
+                err.status,
+                Json(json!({
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "authority": MCP_AUTHORITY_MODE
+                    }
+                })),
+            ),
+        };
+    }
+    match handle_mcp_message_async(&message, runtime_client.as_deref()).await {
+        Some(resp) => (StatusCode::OK, Json(resp)),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "INVALID_MCP_REQUEST",
+                    "message": "FAIL_CLOSED: requisição JSON-RPC MCP sem campo id",
+                    "authority": MCP_AUTHORITY_MODE
+                }
+            })),
+        ),
+    }
+}
+
 pub fn handle_mcp_message(message: &Value) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").cloned()?;
@@ -1176,6 +2053,8 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
         "tools/list" => Some(mcp_result(
             id,
             json!({
+                "authority": MCP_AUTHORITY_MODE,
+                "mediation": MCP_MEDIATION_POLICY,
                 "tools": [
                     {
                         "name": "verify_receipt",
@@ -1218,6 +2097,67 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
                             "type": "object",
                             "additionalProperties": false,
                             "properties": {}
+                        }
+                    },
+                    {
+                        "name": "verify_artifact",
+                        "description": "Compute a BLAKE3 digest or canonicalize GGUF metadata/C2PA claim JSON using arkhe-verify-core. Does not verify signatures, provenance or authorization (authority: false).",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["blake3", "gguf", "c2pa"] },
+                                "payloadHex": { "type": "string" },
+                                "json": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "verify_mmr",
+                        "description": "Verify AKG-MMR-v2 inclusion against an expected root supplied by the caller. Does not authenticate the checkpoint, establish provenance or authorize execution (authority: false).",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["profile", "leafHex", "leafIndex", "totalLeaves", "expectedRootHex", "hashes", "directions"],
+                            "properties": {
+                                "profile": { "type": "string", "const": "AKG-MMR-v2" },
+                                "leafHex": { "type": "string" },
+                                "leafIndex": { "type": "integer", "minimum": 0 },
+                                "totalLeaves": { "type": "integer", "minimum": 1 },
+                                "expectedRootHex": { "type": "string" },
+                                "hashes": { "type": "array", "items": { "type": "string" } },
+                                "directions": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    {
+                        "name": "verify_c2pa_claim_signature",
+                        "description": "Verify a C2PA claim-signature envelope offline against caller-supplied trust roots (legacy arkhe-c2pa-claim-signature-v1 Ed25519 and standard c2pa-cose-sign1-x509-v1 COSE_Sign1 + X.509). Never grants execution authority (authority: false).",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["envelopeJson", "trustRootsJson"],
+                            "properties": {
+                                "envelopeJson": { "type": "string" },
+                                "trustRootsJson": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "arkhe_submit_work",
+                        "description": "Submete intenção mutável ao arkhe-runtime obrigatoriamente mediada pelo ContainmentGate (fail-closed, sem telemetria sintética).",
+                        "mediation": MCP_AUTHORITY_MODE,
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["tenant_id", "fencing_epoch", "proposed_work"],
+                            "properties": {
+                                "authority": { "type": "string", "const": MCP_AUTHORITY_MODE },
+                                "tenant_id": { "type": "string", "minLength": 1 },
+                                "fencing_epoch": { "type": "integer", "minimum": 1 },
+                                "proposed_work": { "type": "object" }
+                            }
                         }
                     }
                 ]
@@ -1264,20 +2204,40 @@ pub fn runtime_client_from_env() -> Option<arkhe_runtime_client::ArkheRuntimeCli
     arkhe_runtime_client::ArkheRuntimeClient::new(base_url, token).ok()
 }
 
-/// Contrato assíncrono de despacho MCP suportando `get_acal_snapshot` via `ArkheRuntimeClient`.
+/// Contrato assíncrono de despacho MCP suportando todas as ferramentas consolidadas, incluindo
+/// `get_acal_snapshot` e `arkhe_submit_work` via `ArkheRuntimeClient` (fail-closed).
 pub async fn handle_mcp_message_async(
     message: &Value,
     runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
 ) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").cloned()?;
-    if method == "tools/call"
-        && message.pointer("/params/name").and_then(Value::as_str) == Some("get_acal_snapshot")
-    {
-        return Some(mcp_result(
-            id,
-            mcp_get_acal_snapshot_call(runtime_client).await,
-        ));
+    if method == "tools/call" {
+        match message.pointer("/params/name").and_then(Value::as_str) {
+            Some("get_acal_snapshot") => {
+                return Some(mcp_result(
+                    id,
+                    mcp_get_acal_snapshot_call(runtime_client).await,
+                ));
+            }
+            Some("arkhe_submit_work") => {
+                let arguments = message
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let empty_headers = HeaderMap::new();
+                let tool_result =
+                    match mcp_submit_work_call(&arguments, &empty_headers, runtime_client).await {
+                        Ok(payload) => json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "isError": false
+                        }),
+                        Err(err) => mcp_tool_error(err.code, err.message),
+                    };
+                return Some(mcp_result(id, tool_result));
+            }
+            _ => {}
+        }
     }
     handle_mcp_message(message)
 }
@@ -1360,33 +2320,38 @@ fn mcp_tool_call(message: &Value) -> Value {
         .pointer("/params/name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if name == "get_acal_snapshot" {
-        return acal_fail_closed_tool_error(
-            false,
-            "ARKHE_RUNTIME_UNCONFIGURED",
-            "get_acal_snapshot requer execução assíncrona com ARKHE_RUNTIME_URL configurado (fail-closed).".into(),
-        );
-    }
-    if name != "verify_receipt" {
-        return json!({
-            "content": [{ "type": "text", "text": "unknown tool" }],
-            "isError": true
-        });
-    }
     let arguments = message
         .pointer("/params/arguments")
         .cloned()
         .unwrap_or(Value::Null);
-    match serde_json::from_value::<VerifyRequest>(arguments) {
-        Ok(request) => {
-            let verdict = judge(&request);
-            json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&verdict).unwrap_or_else(|_| "{}".into()) }],
-                "isError": false
-            })
-        }
-        Err(error) => json!({
-            "content": [{ "type": "text", "text": error.to_string() }],
+    match name {
+        "get_acal_snapshot" => acal_fail_closed_tool_error(
+            false,
+            "ARKHE_RUNTIME_UNCONFIGURED",
+            "get_acal_snapshot requer execução assíncrona com ARKHE_RUNTIME_URL configurado (fail-closed).".into(),
+        ),
+        "arkhe_submit_work" => mcp_tool_error(
+            "UNMEDIATED_CALL_REJECTED",
+            "FAIL_CLOSED: arkhe_submit_work requer execução assíncrona mediada pelo ContainmentGate",
+        ),
+        "verify_artifact" => mcp_verify_artifact_call(&arguments),
+        "verify_mmr" => mcp_verify_mmr_call(&arguments),
+        "verify_c2pa_claim_signature" => mcp_verify_c2pa_claim_signature_call(&arguments),
+        "verify_receipt" => match serde_json::from_value::<VerifyRequest>(arguments) {
+            Ok(request) => {
+                let verdict = judge(&request);
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string(&verdict).unwrap_or_else(|_| "{}".into()) }],
+                    "isError": false
+                })
+            }
+            Err(error) => json!({
+                "content": [{ "type": "text", "text": error.to_string() }],
+                "isError": true
+            }),
+        },
+        _ => json!({
+            "content": [{ "type": "text", "text": "unknown tool" }],
             "isError": true
         }),
     }
