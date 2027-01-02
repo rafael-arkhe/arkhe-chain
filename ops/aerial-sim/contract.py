@@ -12,12 +12,15 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 CONTRACT_SCHEMA_VERSION = "arkhe.aerial_sim.episode.v1"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ALLOWED_CONTROL_MODES: frozenset[str] = frozenset({"pid", "angle"})
 ALLOWED_TRAJECTORIES: frozenset[str] = frozenset({"hover", "circle", "waypoints"})
@@ -89,8 +92,32 @@ def _require_vec(value: Any, name: str, length: int) -> tuple[float, ...]:
     return tuple(_require_finite_float(item, f"{name}[{idx}]") for idx, item in enumerate(value))
 
 
+def _require_strict_nfc(value: str, *, source: str, context: str) -> None:
+    """Valida UTF-8 estrito (sem surrogates) e forma normal Unicode NFC (perfil F0.1)."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{source}: {context} contém UTF-8 inválido ou surrogate proibido."
+        ) from exc
+    if not unicodedata.is_normalized("NFC", value):
+        raise ValueError(f"{source}: {context} fora da forma normal Unicode NFC.")
+
+
+def _validate_decoded_nfc(node: Any, *, source: str, path: str = "$") -> None:
+    """Valida recursivamente que todas as strings decodificadas (incluindo \\uXXXX) estão em NFC."""
+    if isinstance(node, str):
+        _require_strict_nfc(node, source=source, context=f"string JSON em {path!r}")
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            _validate_decoded_nfc(value, source=source, path=f"{path}.{key}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _validate_decoded_nfc(item, source=source, path=f"{path}[{idx}]")
+
+
 def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]:
-    """Faz parse de objeto JSON em modo fail-closed rejeitando NaN/Inf e chaves duplicadas."""
+    """Faz parse de objeto JSON em modo fail-closed (perfil F0.1: finito, NFC, sem BOM/duplicatas)."""
     if isinstance(raw, bytes):
         text = raw.decode("utf-8")
     elif isinstance(raw, str):
@@ -98,24 +125,42 @@ def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]
     else:
         raise ValueError(f"{source}: entrada deve ser str ou bytes.")
 
+    if text.startswith("\ufeff"):
+        raise ValueError(f"{source}: BOM UTF-8 proibido.")
+    _require_strict_nfc(text, source=source, context="documento JSON")
+
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"{source}: constante JSON não permitida: {token!r}")
 
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"{source}: número JSON não finito proibido: {token!r}")
+        return value
+
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
         for key, val in pairs:
-            if key in result:
-                raise ValueError(f"{source}: chave JSON duplicada detectada: {key!r}")
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result or nfc_key in seen_nfc:
+                raise ValueError(
+                    f"{source}: chave JSON duplicada ou colidente em NFC detectada: {key!r}"
+                )
+            _require_strict_nfc(key, source=source, context=f"chave JSON {key!r}")
+            seen_nfc.add(nfc_key)
             result[key] = val
         return result
 
     parsed = json.loads(
         text,
         parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
         object_pairs_hook=_reject_duplicate_keys,
     )
     if not isinstance(parsed, dict):
         raise ValueError(f"{source}: raiz JSON deve ser um objeto.")
+    _validate_decoded_nfc(parsed, source=source)
     return parsed
 
 
@@ -426,19 +471,152 @@ class EpisodeOutputContract:
             raise ValueError(f"schema_version inválido: {self.schema_version!r}")
         if not isinstance(self.backend, str) or not self.backend.strip():
             raise ValueError("backend deve ser string não vazia.")
+        if not isinstance(self.input_contract, EpisodeInputContract):
+            raise ValueError("input_contract deve ser instância de EpisodeInputContract.")
+        if not isinstance(self.failsafe, FailsafeSummary):
+            raise ValueError("failsafe deve ser instância de FailsafeSummary.")
+        if not isinstance(self.telemetry, tuple) or not all(
+            isinstance(sample, TelemetrySample) for sample in self.telemetry
+        ):
+            raise ValueError("telemetry deve ser tupla de TelemetrySample.")
         _require_strict_int(self.steps_executed, "steps_executed", minimum=1)
+        if self.steps_executed != self.input_contract.steps:
+            raise ValueError(
+                f"steps_executed ({self.steps_executed}) difere de "
+                f"input_contract.steps ({self.input_contract.steps})."
+            )
         if len(self.telemetry) != self.steps_executed:
             raise ValueError(
                 f"len(telemetry) ({len(self.telemetry)}) difere de steps_executed ({self.steps_executed})."
             )
-        _require_finite_float(self.mean_position_error_m, "mean_position_error_m", minimum=0.0)
-        _require_finite_float(self.max_position_error_m, "max_position_error_m", minimum=0.0)
+        for expected_step, sample in enumerate(self.telemetry):
+            if sample.step != expected_step:
+                raise ValueError(
+                    f"Telemetria fora de ordem ou descontínua no índice {expected_step}: "
+                    f"recebido step={sample.step}."
+                )
+        mean_err = _require_finite_float(
+            self.mean_position_error_m, "mean_position_error_m", minimum=0.0
+        )
+        max_err = _require_finite_float(
+            self.max_position_error_m, "max_position_error_m", minimum=0.0
+        )
+        if max_err + 1e-6 < mean_err:
+            raise ValueError(
+                f"max_position_error_m ({max_err}) não pode ser menor que "
+                f"mean_position_error_m ({mean_err})."
+            )
         _require_finite_float(self.max_tilt_observed_rad, "max_tilt_observed_rad", minimum=0.0)
         object.__setattr__(
             self, "final_position_m", _require_vec(self.final_position_m, "final_position_m", 3)
         )
-        if not isinstance(self.episode_sha256, str) or len(self.episode_sha256) != 64:
-            raise ValueError("episode_sha256 deve ser hash SHA-256 hexadecimal de 64 caracteres.")
+        if (
+            not isinstance(self.episode_sha256, str)
+            or _SHA256_HEX_RE.fullmatch(self.episode_sha256) is None
+        ):
+            raise ValueError(
+                "episode_sha256 deve ser hash SHA-256 hexadecimal minúsculo de 64 caracteres."
+            )
+
+        # Invariante cruzado fail-closed: input_contract <-> failsafe <-> telemetry
+        expected_loss_step = self.input_contract.link_loss_step
+        if expected_loss_step is None:
+            if self.failsafe.injected:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: input_contract.link_loss_step=None "
+                    "com failsafe.injected=True."
+                )
+            for sample in self.telemetry:
+                if not sample.link_active or sample.failsafe_triggered:
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: telemetria sinaliza perda de enlace "
+                        f"no passo {sample.step} com input_contract.link_loss_step=None."
+                    )
+        else:
+            if not self.failsafe.injected:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: input_contract.link_loss_step="
+                    f"{expected_loss_step} exige failsafe.injected=True."
+                )
+            if self.failsafe.link_loss_step != expected_loss_step:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.link_loss_step "
+                    f"({self.failsafe.link_loss_step}) difere de input_contract.link_loss_step "
+                    f"({expected_loss_step})."
+                )
+            if expected_loss_step >= self.steps_executed:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: link_loss_step "
+                    f"({expected_loss_step}) deve ser < steps_executed ({self.steps_executed})."
+                )
+            if (
+                self.failsafe.first_cutoff_step is not None
+                and self.failsafe.first_cutoff_step >= self.steps_executed
+            ):
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.first_cutoff_step "
+                    f"({self.failsafe.first_cutoff_step}) deve ser < steps_executed "
+                    f"({self.steps_executed})."
+                )
+
+            for sample in self.telemetry[:expected_loss_step]:
+                if not sample.link_active or sample.failsafe_triggered:
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: falha de enlace antecipada "
+                        f"no passo {sample.step} antes de link_loss_step={expected_loss_step}."
+                    )
+
+            post_loss = self.telemetry[expected_loss_step:]
+            observed_max_rpm = max(max(sample.commanded_rpm) for sample in post_loss)
+            observed_first_cutoff = next(
+                (sample.step for sample in post_loss if max(sample.commanded_rpm) == 0.0),
+                None,
+            )
+            all_post_loss_latched = all(
+                (not sample.link_active) and sample.failsafe_triggered for sample in post_loss
+            )
+
+            if self.failsafe.first_cutoff_step != observed_first_cutoff:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.first_cutoff_step "
+                    f"({self.failsafe.first_cutoff_step}) difere da telemetria "
+                    f"({observed_first_cutoff})."
+                )
+            if self.failsafe.max_rpm_after_link_loss is None or not math.isclose(
+                self.failsafe.max_rpm_after_link_loss,
+                observed_max_rpm,
+                rel_tol=1e-6,
+                abs_tol=1e-6,
+            ):
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.max_rpm_after_link_loss "
+                    f"({self.failsafe.max_rpm_after_link_loss}) difere do máximo observado "
+                    f"na telemetria pós-falha ({observed_max_rpm})."
+                )
+            if self.failsafe.min_altitude_after_link_loss_m is not None:
+                observed_min_alt = min(sample.position_m[2] for sample in post_loss)
+                if not math.isclose(
+                    self.failsafe.min_altitude_after_link_loss_m,
+                    observed_min_alt,
+                    rel_tol=1e-6,
+                    abs_tol=1e-6,
+                ):
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: "
+                        "failsafe.min_altitude_after_link_loss_m "
+                        f"({self.failsafe.min_altitude_after_link_loss_m}) difere da telemetria "
+                        f"({observed_min_alt})."
+                    )
+            if self.failsafe.thrust_cutoff_verified:
+                if (
+                    not all_post_loss_latched
+                    or observed_max_rpm != 0.0
+                    or observed_first_cutoff != expected_loss_step
+                ):
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
+                        "contradiz a telemetria pós-perda de enlace."
+                    )
 
     @classmethod
     def build(
