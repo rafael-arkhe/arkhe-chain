@@ -117,7 +117,6 @@
   <script nonce="{{ csp_nonce }}">
     const I18N = {
       globalCoherence: "Coerência global",
-      decoherence: "τ decoerência",
       state: "estado",
       running: "EM EXECUÇÃO",
       idle: "OCIOSO",
@@ -186,7 +185,6 @@
         createMetricRow("ψ_C (Patch 19)", fmt(o.psi_C)),
         createMetricRow("Q (Patch 20)", fmt(o.q_coefficient)),
         createMetricRow(I18N.globalCoherence, fmt(o.global_coherence)),
-        createMetricRow(I18N.decoherence, fmt(o.decoherence_time)),
         createMetricRow(I18N.state, o.running ? I18N.running : I18N.idle)
       );
     }

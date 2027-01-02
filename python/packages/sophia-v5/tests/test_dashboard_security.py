@@ -377,7 +377,6 @@ def test_dashboard_xss_payloads_rendered_as_text(tmp_path, monkeypatch) -> None:
                     "psi_C": None,
                     "q_coefficient": "not-a-num",
                     "global_coherence": 0.5,
-                    "decoherence_time": 1.25,
                     "running": False,
                 },
                 "temporal": {

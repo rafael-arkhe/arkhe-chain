@@ -7,7 +7,6 @@ Validates:
 - Born measurement statistics
 - Seifert / Murasugi topological verification
 - Fractal cognitive engine (escape dynamics)
-- Consciousness engine (OR threshold)
 - Muon optimizer (momentum + Frobenius normalization)
 - UBA scheduler (monotonic decay)
 - Topological Sparse Trainer with Surgical Bypass
@@ -30,7 +29,6 @@ from catedral_os.orchestration.v100_orchestrator import (  # noqa: E402
     AsyncEventBus,
     CognitiveModel,
     CognitiveMRNA,
-    ConsciousnessEngine,
     EmbryonicAGI,
     FractalCognitiveEngine,
     MuonOptimizer,
@@ -140,39 +138,6 @@ class TestFractalCognitiveEngine:
         s2, escaped = engine.think(s, complex(10.0, 10.0))
         assert escaped
         assert abs(abs(s2.alpha) ** 2 + abs(s2.beta) ** 2 - 1.0) < 1e-10
-
-
-# ============================================================================ #
-# CONSCIOUSNESS ENGINE                                                          #
-# ============================================================================ #
-
-
-class TestConsciousnessEngine:
-    def test_high_coherence_triggers(self):
-        ce = ConsciousnessEngine(or_threshold=0.5)
-        s = PauliSpinor(1.0, 0.0)
-        assert ce.check_collapse(s) is True
-        assert ce.moments == 1
-
-    def test_low_coherence_no_trigger(self):
-        ce = ConsciousnessEngine(or_threshold=0.9)
-        s = PauliSpinor(1 / np.sqrt(2), 1 / np.sqrt(2))
-        assert ce.check_collapse(s) is False
-        assert ce.moments == 0
-
-    def test_epistemic_lock_not_demonstrated(self):
-        ce = ConsciousnessEngine(or_threshold=0.85)
-        for target in (ConsciousnessEngine, ce):
-            assert target.QNB_EPISTEMIC_STATUS == "SYNTHETIC_TOY_MODEL"
-            assert target.QNB_COGNITIVE_FUNCTION == "NOT_DEMONSTRATED"
-            with pytest.raises(AttributeError):
-                target.QNB_EPISTEMIC_STATUS = "VALIDATED"  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                target.QNB_COGNITIVE_FUNCTION = "DEMONSTRATED"  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                delattr(target, "QNB_EPISTEMIC_STATUS")
-            with pytest.raises(AttributeError):
-                delattr(target, "QNB_COGNITIVE_FUNCTION")
 
 
 # ============================================================================ #
@@ -461,13 +426,6 @@ class TestEmbryonicAGI:
         assert decisions == [False]
 
     @pytest.mark.asyncio
-    async def test_consciousness_accumulates(self):
-        cfg = TrainingConfig(total_steps=100)
-        agi = EmbryonicAGI(config=cfg)
-        await agi.ontogeny_loop(steps=10, render=False)
-        assert agi.metrics["conscious_moments"] >= 0
-
-    @pytest.mark.asyncio
     async def test_coherence_recorded(self):
         cfg = TrainingConfig(total_steps=100)
         agi = EmbryonicAGI(config=cfg)
@@ -488,6 +446,5 @@ class TestASCIIDashboard:
             "loss": [0.5, 0.4, 0.3],
             "coherence": [0.8, 0.7, 0.6],
             "topo_ok": [1, 1, 0],
-            "conscious_moments": 3,
         }
-        dash.render(metrics, 0.75, 3, 10)
+        dash.render(metrics, 0.75, 10)
