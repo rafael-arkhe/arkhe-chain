@@ -23,6 +23,10 @@ export const FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES: readonly string[] = Object.fr
   '/vscode',
   '/code-server',
   '/ide-proxy',
+  '/jupyter',
+  '/rstudio',
+  '/ide',
+  '/third-party',
   '/proxy',
   '/_proxy',
 ]);
