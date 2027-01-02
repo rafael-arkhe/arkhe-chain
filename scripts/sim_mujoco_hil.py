@@ -543,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = {args.scenario: reports[args.scenario].to_summary_dict()}
 
     if args.as_json:
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         for name, item in summary.items():
             print(

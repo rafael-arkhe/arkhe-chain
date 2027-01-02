@@ -35,6 +35,7 @@ from arkhe_runtime.gate import (  # noqa: E402
     SelfImprovementProposal,
     compute_weights_hash,
 )
+from conformance_attestation import loads_strict_json  # noqa: E402
 
 
 def _detect_git_branch() -> str:
@@ -140,7 +141,9 @@ def _evaluate_metacognitive_gate_live(
             target_scope="meta_controller.parameters",
         )
     )
-    mg3_pass = d1.approved and (not d2.approved) and d2.status == "REJECTED_CUMULATIVE_BUDGET_EXCEEDED"
+    mg3_pass = (
+        d1.approved and (not d2.approved) and d2.status == "REJECTED_CUMULATIVE_BUDGET_EXCEEDED"
+    )
 
     # MG-4: Active predecessor binding rejects stale model_hash_before.
     mg4_gate = MetacognitiveGate(initial_weights=w1)
@@ -184,10 +187,16 @@ def _evaluate_metacognitive_gate_live(
             target_scope="meta_controller.parameters",
         )
     )
-    mg5_pass = mg5_first.approved and (not mg5_replay.approved) and mg5_replay.status == "REJECTED_APPROVAL_REPLAY"
+    mg5_pass = (
+        mg5_first.approved
+        and (not mg5_replay.approved)
+        and mg5_replay.status == "REJECTED_APPROVAL_REPLAY"
+    )
 
     # MG-6: Gate immutability and self-modification rejection.
-    mg6_gate = MetacognitiveGate(max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15)
+    mg6_gate = MetacognitiveGate(
+        max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
+    )
     mg6_self = mg6_gate.evaluate_proposal(
         SelfImprovementProposal(
             "modify:MetacognitiveGate.max_delta_norm",
@@ -380,14 +389,14 @@ def _send_safety_daemon_ipc(sock_path: Path, payload: dict[str, Any]) -> dict[st
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(5.0)
         conn.connect(str(sock_path))
-        conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        conn.sendall((json.dumps(payload, allow_nan=False) + "\n").encode("utf-8"))
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = conn.recv(65536)
             if not chunk:
                 break
             buf += chunk
-    return json.loads(buf.decode("utf-8").strip())
+    return loads_strict_json(buf.decode("utf-8").strip())
 
 
 def _evaluate_containment_gate_live(
@@ -425,8 +434,9 @@ def _evaluate_containment_gate_live(
                 text=True,
             )
             try:
-                assert proc.stdout is not None
-                ready = json.loads(proc.stdout.readline().strip())
+                if proc.stdout is None:
+                    raise RuntimeError("FAIL_CLOSED: stdout indisponível no arkhe-safety-daemon")
+                ready = loads_strict_json(proc.stdout.readline().strip())
                 distinct_pid = proc.pid != os.getpid() and ready.get("status") == "ready"
 
                 r1 = _send_safety_daemon_ipc(
@@ -632,12 +642,12 @@ def _evaluate_containment_gate_live(
 
 
 def _copy_external_aae_report(source_path: Path, dest_path: Path) -> None:
-    payload = json.loads(source_path.read_text(encoding="utf-8"))
+    payload = loads_strict_json(source_path.read_text(encoding="utf-8"))
     for inv in payload.get("invariants", []):
         if isinstance(inv, dict) and "verification_mode" not in inv:
             inv["verification_mode"] = "REAL_PIPELINE"
     dest_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -687,13 +697,13 @@ def main(argv: list[str] | None = None) -> int:
 
     mgate = _evaluate_metacognitive_gate_live(commit_sha, branch, timestamp)
     (args.out_dir / "mgate_conformance_report.json").write_text(
-        json.dumps(mgate, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(mgate, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
     containment = _evaluate_containment_gate_live(commit_sha, branch, timestamp)
     (args.out_dir / "containment_conformance_report.json").write_text(
-        json.dumps(containment, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(containment, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
