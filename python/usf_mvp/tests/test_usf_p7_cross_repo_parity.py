@@ -935,3 +935,27 @@ def test_usf_i02_uniform_sha256_placeholder_guard_cross_repo_parity() -> None:
         assert "bytes.iter().all(|&b| b == first)" in rust_src
         assert "pub fn is_placeholder_sha256_digest" in rust_src
         assert "pub fn is_valid_sha256_digest" in rust_src
+
+
+def test_freeze_gate_o06_rejects_trailing_newline_and_uniform_evidence_digests() -> None:
+    """Trava O-06 rejeita fail-closed evidence_digest com newline final, maiúsculas ou hex uniforme."""
+    full_evidences = _make_full_o06_evidences()
+    valid_digest = full_evidences[0].evidence_digest
+
+    bad_digests = (
+        f"{valid_digest}\n",
+        f"sha256:{'0' * 64}",
+        f"sha256:{'a' * 64}",
+        f"sha256:{'f' * 64}",
+        valid_digest.upper(),
+    )
+    for bad_digest in bad_digests:
+        mutated = (replace(full_evidences[0], evidence_digest=bad_digest), *full_evidences[1:])
+        report = evaluate_freeze_gate_o06(
+            mutated,
+            negative_domain_removal_test_passed=True,
+        )
+        assert report.authorized is False, f"esperado bloqueio para {bad_digest!r}"
+        assert report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+        assert "F-01" in report.invalid_item_ids
+        assert any(err.code == ParityErrorCode.CHECKLIST_EVIDENCE_INVALID for err in report.errors)

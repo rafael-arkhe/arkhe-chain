@@ -789,6 +789,72 @@ def test_audit_proof_bundle_v1_json_key_parity_and_fail_closed_invariants(
     assert exc_agitb.value.code == ErrorCode.CONTRACT_MISMATCH
 
 
+def test_audit_proof_bundle_v1_rejects_trailing_newline_and_uniform_sha256_digests(
+    tmp_path: Path,
+) -> None:
+    """Rejeita fail-closed digests SHA-256 com newline final ou hex uniforme em AuditProofBundleV1."""
+    chain_root, arkhe_root, arkhe_os_root, qagi_root = _create_isolated_4repo_workspace(tmp_path)
+    o06_report = audit_workspace_agi_checklist_48(
+        repo_root=chain_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        require_all_repos=True,
+    )
+    valid_o05_digest = canonical_jcs_digest({"bundle": "o05-strict-digest-test"})
+    o05_dict = {
+        "independent_runs": 2,
+        "verified": True,
+        "artifact_digest": valid_o05_digest,
+    }
+    agitb_signals = [
+        {
+            "signal_id": f"S{idx + 1:02d}",
+            "name": f"Sinal AGITB {idx + 1}",
+            "status": "PASS",
+            "score": 0.92,
+            "tau": "VERIFIED",
+        }
+        for idx in range(12)
+    ]
+    base_bundle = build_audit_proof_bundle_v1(
+        o06_report=o06_report,
+        o05_reproduction=o05_dict,
+        agitb_signals=agitb_signals,
+        xu_tgr={"normative_generality_score": 0.91, "tau": "VERIFIED"},
+        ed25519_status="VERIFIED",
+        ml_dsa_65_status="VERIFIED",
+        c2pa_manifest_id="urn:c2pa:arkhe:manifest-o06-strict-001",
+        rekor_log_index=424243,
+    )
+    valid_sig_digest = base_bundle["evidence_signatures"]["jcs_sha256"]
+
+    bad_digests = (
+        f"{valid_o05_digest}\n",
+        f"sha256:{'0' * 64}",
+        f"sha256:{'a' * 64}",
+        f"sha256:{'f' * 64}",
+    )
+    for bad in bad_digests:
+        tampered_o05 = dict(base_bundle)
+        tampered_o05["o05_reproduction"] = {
+            **base_bundle["o05_reproduction"],
+            "artifact_digest": bad,
+        }
+        with pytest.raises(UsfError) as exc_o05:
+            validate_audit_proof_bundle_v1(tampered_o05)
+        assert exc_o05.value.code == ErrorCode.CONTRACT_MISMATCH
+
+        tampered_sig = dict(base_bundle)
+        tampered_sig["evidence_signatures"] = {
+            **base_bundle["evidence_signatures"],
+            "jcs_sha256": f"{valid_sig_digest}\n" if bad.endswith("\n") else bad,
+        }
+        with pytest.raises(UsfError) as exc_sig:
+            validate_audit_proof_bundle_v1(tampered_sig)
+        assert exc_sig.value.code == ErrorCode.CONTRACT_MISMATCH
+
+
 def test_sha256_digest_validation_rejects_trailing_newline(tmp_path: Path) -> None:
     """Digests sha256:<64-hex> com '\\n' final são rejeitados em helper e em AuditProofBundleV1."""
     valid_digest = canonical_jcs_digest({"scope": "o06-trailing-newline-check"})

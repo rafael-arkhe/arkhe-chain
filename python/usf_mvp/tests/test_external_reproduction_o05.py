@@ -27,7 +27,6 @@ import copy
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -38,8 +37,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from usf_mvp.external_reproduction_o05 import (
-    _SHA256_DIGEST_RE,
-    _SHA256_HEX_RE,
     ALLOWED_REPORT_KEYS,
     FORBIDDEN_RUNTIME_MODULE_PREFIXES,
     O05_REPORT_SCHEMA_VERSION,
@@ -50,6 +47,8 @@ from usf_mvp.external_reproduction_o05 import (
     VerificationStatus,
     build_signed_reproduction_bundle,
     canonical_jcs_digest,
+    is_strict_lower_hex,
+    is_strict_sha256_digest,
     strict_json_loads,
     verify_reproduction_bundle,
 )
@@ -501,56 +500,56 @@ def test_zero_assert_nodes_in_production_module() -> None:
     )
 
 
-def test_o05_digest_regexes_enforce_strict_anchors_and_reject_trailing_newline(
+def test_strict_digest_and_hex_reject_trailing_newline_and_uniform_placeholders(
     tmp_path: Path,
 ) -> None:
-    """Helpers de digest O-05 usam ancoragem estrita \\A...\\Z (re.ASCII) e rejeitam '\\n' final."""
-    assert _SHA256_HEX_RE.pattern == r"\A[0-9a-f]{64}\Z"
-    assert bool(_SHA256_HEX_RE.flags & re.ASCII) is True
-    assert _SHA256_DIGEST_RE.pattern == r"\Asha256:[0-9a-f]{64}\Z"
-    assert bool(_SHA256_DIGEST_RE.flags & re.ASCII) is True
-
+    """Rejeita fail-closed digests uniformes e newline final em payload, artefatos e veredictos O-05."""
     valid_hex = hashlib.sha256(b"o05-digest-anchor-test").hexdigest()
     valid_digest = f"sha256:{valid_hex}"
-    assert _SHA256_HEX_RE.fullmatch(valid_hex) is not None
-    assert _SHA256_HEX_RE.match(f"{valid_hex}\n") is None
-    assert _SHA256_HEX_RE.fullmatch(f"{valid_hex}\n") is None
-    assert _SHA256_DIGEST_RE.fullmatch(valid_digest) is not None
-    assert _SHA256_DIGEST_RE.match(f"{valid_digest}\n") is None
-    assert _SHA256_DIGEST_RE.fullmatch(f"{valid_digest}\n") is None
+    assert is_strict_lower_hex(valid_hex, length=64) is True
+    assert is_strict_lower_hex(f"{valid_hex}\n", length=64) is False
+    assert is_strict_sha256_digest(valid_digest) is True
+    assert is_strict_sha256_digest(f"{valid_digest}\n") is False
+    assert is_strict_sha256_digest(f"sha256:{'0' * 64}") is False
 
     bundle, _public_raw, public_pem, _artifacts_dir = _make_signed_fixture(tmp_path)
 
-    bad_payload_digest = copy.deepcopy(bundle)
-    bad_payload_digest["payload_jcs_digest"] = f"{bundle['payload_jcs_digest']}\n"
-    rep_payload = verify_reproduction_bundle(
-        bad_payload_digest,
-        public_key=public_pem,
-        verifier_id="verificador-externo-nl-01",
-    )
-    assert rep_payload.status == VerificationStatus.VERIFICATION_FAILED
-    assert rep_payload.failure_code == O05FailureCode.PAYLOAD_DIGEST_MISMATCH.value
+    for bad_digest in (
+        f"{bundle['payload_jcs_digest']}\n",
+        f"sha256:{'0' * 64}",
+        f"sha256:{'a' * 64}",
+        f"sha256:{'f' * 64}",
+    ):
+        tampered_payload = copy.deepcopy(bundle)
+        tampered_payload["payload_jcs_digest"] = bad_digest
+        report_payload = verify_reproduction_bundle(
+            tampered_payload,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_payload.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_payload.failure_code == O05FailureCode.PAYLOAD_DIGEST_MISMATCH.value
+        assert "Formato inválido de payload_jcs_digest" in report_payload.reason
 
-    bad_artifact_hex = copy.deepcopy(bundle)
-    bad_artifact_hex["payload"]["artifacts"][0]["sha256"] = (
-        f"{bundle['payload']['artifacts'][0]['sha256']}\n"
-    )
-    rep_art = verify_reproduction_bundle(
-        bad_artifact_hex,
-        public_key=public_pem,
-        verifier_id="verificador-externo-nl-02",
-    )
-    assert rep_art.status == VerificationStatus.VERIFICATION_FAILED
-    assert rep_art.failure_code == O05FailureCode.ARTIFACT_INTEGRITY_FAILURE.value
+        tampered_verdict = copy.deepcopy(bundle)
+        tampered_verdict["payload"]["verdicts"][0]["verdict_jcs_digest"] = bad_digest
+        report_verdict = verify_reproduction_bundle(
+            tampered_verdict,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_verdict.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_verdict.failure_code == O05FailureCode.VERDICT_REPRODUCTION_MISMATCH.value
+        assert "Formato inválido de verdict_jcs_digest" in report_verdict.reason
 
-    bad_verdict_digest = copy.deepcopy(bundle)
-    bad_verdict_digest["payload"]["verdicts"][0]["verdict_jcs_digest"] = (
-        f"{bundle['payload']['verdicts'][0]['verdict_jcs_digest']}\n"
-    )
-    rep_verdict = verify_reproduction_bundle(
-        bad_verdict_digest,
-        public_key=public_pem,
-        verifier_id="verificador-externo-nl-03",
-    )
-    assert rep_verdict.status == VerificationStatus.VERIFICATION_FAILED
-    assert rep_verdict.failure_code == O05FailureCode.VERDICT_REPRODUCTION_MISMATCH.value
+    valid_art_hex = bundle["payload"]["artifacts"][0]["sha256"]
+    for bad_hex in (f"{valid_art_hex}\n", valid_art_hex.upper()):
+        tampered_art = copy.deepcopy(bundle)
+        tampered_art["payload"]["artifacts"][0]["sha256"] = bad_hex
+        report_art = verify_reproduction_bundle(
+            tampered_art,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_art.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_art.failure_code == O05FailureCode.ARTIFACT_INTEGRITY_FAILURE.value

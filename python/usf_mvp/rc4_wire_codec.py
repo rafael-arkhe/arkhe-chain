@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from usf_mvp.contracts import UsfError, strict_json_loads
+from usf_mvp.contracts import (
+    UsfError,
+    is_strict_lower_hex,
+    is_strict_sha256_digest,
+    strict_json_loads,
+)
 
 DOMAIN_SEP_EVIDENCE_ID = b"USF-CANON-1-EVIDENCE-V1\x00"
 DOMAIN_SEP_SIGNATURE_PREFIX = b"USF-CANON-1-SIG-V1\x00"
@@ -30,9 +34,6 @@ JSON_SAFE_UINT_MAX = (1 << 53) - 1
 
 SCALAR_TYPES = frozenset({"string", "bytes", "uint64", "uint32", "bool"})
 VARINT_SCALAR_TYPES = frozenset({"uint64", "uint32", "bool"})
-
-OCI_SHA256_RE = re.compile(r"\Asha256:([0-9a-f]{64})\Z", re.ASCII)
-HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 IDENTIFIER_SET_REPEATED_FIELDS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -946,10 +947,8 @@ __all__ = [
     "DOMAIN_SEP_CHECKPOINT",
     "DOMAIN_SEP_EVIDENCE_ID",
     "DOMAIN_SEP_SIGNATURE_PREFIX",
-    "HEX_LOWER_RE",
     "IDENTIFIER_SET_REPEATED_FIELDS",
     "JSON_SAFE_UINT_MAX",
-    "OCI_SHA256_RE",
     "SCALAR_TYPES",
     "TERMINAL_VERIFIED_DOMAIN_STATES",
     "UINT32_MAX",
@@ -963,6 +962,8 @@ __all__ = [
     "StrictProtoWireCodec",
     "UsfCanon1Rc4Projector",
     "default_rc4_schema_dir",
+    "is_strict_lower_hex",
+    "is_strict_sha256_digest",
     "load_rc4_normative_profile",
     "require_rc4",
     "serialize_rfc8785_jcs",

@@ -1852,7 +1852,87 @@ def test_27_normative_profile_rejects_duplicate_profile_id_and_non_finite_json()
             _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, nan_dir)
 
 
-def test_28_semantic_gate_rejects_trailing_newline_in_runtime_image_digest_and_nv_index_hex() -> (
+def test_28_strict_digest_and_hex_reject_trailing_newline_and_uniform_placeholders() -> None:
+    """Rejeita fail-closed newline final e placeholders uniformes em runtime_image_digest e nv_index_hex."""
+    profile = load_rc4_normative_profile()
+    projector = UsfCanon1Rc4Projector(profile)
+    verifier = UsfRc4SemanticGateVerifier(profile)
+
+    img_sha = sha256_bytes(b"oci-rootfs-layer-strict-v1")
+    art_sha = sha256_bytes(b"compiled-binary-strict-v1")
+    req_sha = sha256_bytes(b"exec-request-strict-01")
+    nonce = sha256_bytes(b"challenge-nonce-strict-01")
+
+    base_manifest = {
+        "schema_version": "1.0.0-rc4",
+        "execution_id": "exec-strict-0001",
+        "device_id": "dev-node-01",
+        "boot_id": "boot-uuid-0001",
+        "executor_id": "exec-daemon-01",
+        "runner_id": "runner-p1-01",
+        "artifact_id": "art-001",
+        "artifact_digest": art_sha,
+        "artifact_immutability_mode": "FS_VERITY_RO",
+        "runtime_image_digest": f"sha256:{img_sha.hex()}",
+        "configuration_digest": sha256_bytes(b"cfg"),
+        "plan_digest": sha256_bytes(b"plan"),
+        "test_selection_digest": sha256_bytes(b"tsel"),
+        "test_ids": ["test-01"],
+        "raw_results_digest": sha256_bytes(b"rawres"),
+        "logs_digest": sha256_bytes(b"logs"),
+        "challenge_nonce": nonce,
+        "request_digest": req_sha,
+        "started_at_ms": 1_700_000_000_100,
+        "completed_at_ms": 1_700_000_000_900,
+        "scope": _sample_scope(),
+        "evidence": [_sample_evidence_ref(1)],
+        "signatures": [
+            {
+                "algorithm": "Ed25519",
+                "key_id": "key-producer-01",
+                "authority_id": "auth-producer",
+                "signature": b"\x11" * 64,
+            }
+        ],
+    }
+    verifier.validate_message("ExecutionManifest", base_manifest)
+
+    for bad_digest in (
+        f"sha256:{img_sha.hex()}\n",
+        f"sha256:{'0' * 64}",
+        f"sha256:{'a' * 64}",
+        f"sha256:{'f' * 64}",
+    ):
+        bad_manifest = copy.deepcopy(base_manifest)
+        bad_manifest["runtime_image_digest"] = bad_digest
+        _expect_rc4_error(
+            "INVALID_DIGEST_FORMAT",
+            verifier.validate_message,
+            "ExecutionManifest",
+            bad_manifest,
+        )
+
+    bundle, _keys = _build_fixture_trust_store(projector)
+    tpm_root_pin = copy.deepcopy(bundle["root_pins"][0])
+    tpm_root_pin["pin_origin"] = "ROOT_PIN_ORIGIN_TPM_NV_INDEX"
+    tpm_root_pin.pop("mount_id", None)
+    tpm_root_pin.pop("mount_ns_id", None)
+    tpm_root_pin.pop("mount_flags", None)
+    tpm_root_pin["nv_index_hex"] = "0x01400001"
+    verifier.validate_message("RootPinRecord", tpm_root_pin)
+
+    for bad_nv in ("0x01400001\n", "0x0140ABCD"):
+        bad_pin = copy.deepcopy(tpm_root_pin)
+        bad_pin["nv_index_hex"] = bad_nv
+        _expect_rc4_error(
+            "INVALID_TPM_NV_INDEX",
+            verifier.validate_message,
+            "RootPinRecord",
+            bad_pin,
+        )
+
+
+def test_29_semantic_gate_rejects_trailing_newline_in_runtime_image_digest_and_nv_index_hex() -> (
     None
 ):
     """UsfRc4SemanticGateVerifier rejeita '\\n' final em runtime_image_digest e nv_index_hex."""

@@ -17,9 +17,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .rc4_wire_codec import (
-    HEX_LOWER_RE,
     IDENTIFIER_SET_REPEATED_FIELDS,
-    OCI_SHA256_RE,
     TERMINAL_VERIFIED_DOMAIN_STATES,
     UINT32_MAX,
     UINT64_MAX,
@@ -29,6 +27,8 @@ from .rc4_wire_codec import (
     StrictProtoWireCodec,
     UsfCanon1Rc4Projector,
     _is_strict_int,
+    is_strict_lower_hex,
+    is_strict_sha256_digest,
     require_rc4,
     sha256_bytes,
     validate_strict_nfc,
@@ -245,8 +245,7 @@ class UsfRc4SemanticGateVerifier:
                 and len(val.strip()) > 0
             ):
                 if fspec.digest_constraint == "OCI_SHA256_PREFIXED_LOWER_HEX_STRING":
-                    m = OCI_SHA256_RE.fullmatch(val)
-                    if m is None or m.group(1) == "0" * 64:
+                    if not is_strict_sha256_digest(val):
                         raise Rc4ValidationError(
                             "INVALID_DIGEST_FORMAT",
                             "esperado formato 'sha256:<64-hex-minúsculo-não-nulo>'",
@@ -394,9 +393,7 @@ class UsfRc4SemanticGateVerifier:
             elif origin == "ROOT_PIN_ORIGIN_TPM_NV_INDEX":
                 nv = str(data.get("nv_index_hex", ""))
                 require_rc4(
-                    nv.startswith("0x")
-                    and len(nv) >= 4
-                    and HEX_LOWER_RE.fullmatch(nv[2:]) is not None,
+                    nv.startswith("0x") and len(nv) >= 4 and is_strict_lower_hex(nv[2:]),
                     "INVALID_TPM_NV_INDEX",
                     "nv_index_hex deve ser hexadecimal minúsculo prefixado por 0x",
                     f"{path}.nv_index_hex",
@@ -634,14 +631,14 @@ class UsfRc4SemanticGateVerifier:
             "ARTIFACT_DIGEST_MISMATCH",
             "artifact_digest diverge entre ExecutionManifest e ExecutionObservation",
         )
-        m = OCI_SHA256_RE.fullmatch(manifest["runtime_image_digest"])
+        runtime_img_digest = manifest["runtime_image_digest"]
         require_rc4(
-            m is not None,
+            is_strict_sha256_digest(runtime_img_digest),
             "INVALID_DIGEST_FORMAT",
             "ExecutionManifest.runtime_image_digest inválido",
             "$.manifest.runtime_image_digest",
         )
-        manifest_img_bytes = bytes.fromhex(m.group(1))  # type: ignore[union-attr]
+        manifest_img_bytes = bytes.fromhex(runtime_img_digest[7:])
         require_rc4(
             manifest_img_bytes == bytes(observation["runtime_image_digest"]),
             "RUNTIME_IMAGE_DIGEST_MISMATCH",
