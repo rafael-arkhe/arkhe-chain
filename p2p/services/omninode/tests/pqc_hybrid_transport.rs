@@ -884,3 +884,237 @@ async fn browser_ws_pqc_strict_validates_wss_tls_config_and_hybrid_identity_proo
     let _ = shutdown_tx.send(());
     let _ = ws_handle.await;
 }
+
+#[tokio::test]
+async fn spawn_browser_handshake_ws_server_inherits_server_pqc_strict_policy() {
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+        Keypair::generate_ed25519(),
+        Arc::new(PeerAllowlist::empty()),
+    )
+    .with_transport_policy(TransportAntiDowngradePolicy::pqc_strict());
+
+    let (ws_addr, shutdown_tx, ws_handle) = server
+        .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
+        .await
+        .expect("spawn browser_ws herdando política pqc_strict do servidor");
+    let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
+
+    let client = Ed25519Actor::from_seed([0xA1; 32]);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("conectar browser_ws");
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+        "clientRole": "browser-light-client",
+        "did": client.did,
+        "publicKeyHex": hex::encode(client.public_key_bytes),
+        "relayUrl": ws_url,
+    });
+    ws.send(WsMessage::Text(hello.to_string().into()))
+        .await
+        .expect("enviar hello");
+    let challenge_text = match ws.next().await.expect("challenge").expect("ok") {
+        WsMessage::Text(t) => t,
+        other => panic!("esperado Text challenge, obtido {other:?}"),
+    };
+    let challenge: RelayHandshakeChallenge =
+        serde_json::from_str(&challenge_text).expect("parse challenge");
+    let transcript = build_browser_handshake_transcript(
+        &ws_url,
+        &challenge.relay_peer_id,
+        &client.did,
+        &challenge.nonce,
+        &challenge.issued_at,
+        &challenge.expires_at,
+    );
+    let auth = serde_json::json!({
+        "type": "authenticate",
+        "did": client.did,
+        "nonce": challenge.nonce,
+        "signatureHex": client.sign_hex(&transcript),
+    });
+    ws.send(WsMessage::Text(auth.to_string().into()))
+        .await
+        .expect("enviar authenticate clássico");
+    let err_text = match ws.next().await.expect("resposta de erro").expect("ok") {
+        WsMessage::Text(t) => t,
+        other => panic!("esperado Text error, obtido {other:?}"),
+    };
+    let err_msg: RelayHandshakeErrorMessage =
+        serde_json::from_str(&err_text).expect("parse erro fail-closed");
+    assert_eq!(err_msg.code, "PQC_DOWNGRADE_REJECTED");
+    assert!(
+        err_msg.message.contains("pqc_strict") || err_msg.message.contains("downgrade clássico"),
+        "mensagem esperada de bloqueio pqc_strict, obtido: {}",
+        err_msg.message
+    );
+
+    let snap = server.browser_ws_metrics_snapshot();
+    assert_eq!(snap.pqc_downgrade_rejected, 1);
+
+    let _ = shutdown_tx.send(());
+    let _ = ws_handle.await;
+}
+
+#[tokio::test]
+async fn omninode_binary_boot_honors_pqc_strict_on_browser_ws_and_rejects_invalid_env() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema")
+        .as_nanos();
+    let base_dir = std::env::temp_dir().join(format!(
+        "omninode-pqc-strict-boot-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base_dir).expect("criar diretório temporário");
+
+    // 1. OMNINODE_PQC_STRICT=invalido deve abortar o boot fail-closed com exit(1).
+    let invalid_out = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PQC_STRICT", "invalido")
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_HEALTH_ADDR", "127.0.0.1:0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            base_dir.join("invalid-identity.key"),
+        )
+        .env_remove("OMNINODE_ENV")
+        .env_remove("OMNINODE_STORAGE_PATH")
+        .env_remove("OMNINODE_PRIVACY_MODE")
+        .env_remove("OMNINODE_BROWSER_WS_ADDR")
+        .env_remove("VERCEL")
+        .output()
+        .expect("executar omninode-service com OMNINODE_PQC_STRICT=invalido");
+    assert_eq!(
+        invalid_out.status.code(),
+        Some(1),
+        "esperado exit(1) para OMNINODE_PQC_STRICT=invalido, obtido status={:?}, stderr={}",
+        invalid_out.status,
+        String::from_utf8_lossy(&invalid_out.stderr)
+    );
+    let invalid_stderr = String::from_utf8_lossy(&invalid_out.stderr);
+    assert!(
+        invalid_stderr.contains("OMNINODE_PQC_STRICT"),
+        "stderr deveria mencionar OMNINODE_PQC_STRICT, obtido: {invalid_stderr}"
+    );
+
+    // 2. OMNINODE_PQC_STRICT=true + OMNINODE_BROWSER_WS_ADDR=127.0.0.1:0 deve rejeitar cliente clássico.
+    let mut child = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PQC_STRICT", "true")
+        .env("OMNINODE_BROWSER_WS_ADDR", "127.0.0.1:0")
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_HEALTH_ADDR", "127.0.0.1:0")
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            base_dir.join("strict-identity.key"),
+        )
+        .env_remove("OMNINODE_ENV")
+        .env_remove("OMNINODE_STORAGE_PATH")
+        .env_remove("OMNINODE_PRIVACY_MODE")
+        .env_remove("VERCEL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar binário omninode-service com OMNINODE_PQC_STRICT=true");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let _child_guard = ChildGuard(child);
+
+    let bound_ws_addr = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let line = line.expect("ler linha stdout");
+                if let Some(rest) = line.strip_prefix("OMNINODE_BROWSER_WS_READY=") {
+                    if let Some(addr_str) = rest.split_whitespace().next() {
+                        return addr_str
+                            .parse::<SocketAddr>()
+                            .expect("SocketAddr válido em OMNINODE_BROWSER_WS_READY");
+                    }
+                }
+            }
+            panic!("binário omninode encerrou sem emitir OMNINODE_BROWSER_WS_READY");
+        }),
+    )
+    .await
+    .expect("timeout aguardando OMNINODE_BROWSER_WS_READY")
+    .expect("tarefa de leitura de stdout");
+
+    let ws_url = format!("ws://{bound_ws_addr}{BROWSER_HANDSHAKE_PATH}");
+    let client = Ed25519Actor::from_seed([0xB2; 32]);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("conectar ao browser_ws do binário omninode");
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
+        "clientRole": "browser-light-client",
+        "did": client.did,
+        "publicKeyHex": hex::encode(client.public_key_bytes),
+        "relayUrl": ws_url,
+    });
+    ws.send(WsMessage::Text(hello.to_string().into()))
+        .await
+        .expect("enviar hello");
+    let challenge_text = match ws.next().await.expect("challenge").expect("ok") {
+        WsMessage::Text(t) => t,
+        other => panic!("esperado Text challenge, obtido {other:?}"),
+    };
+    let challenge: RelayHandshakeChallenge =
+        serde_json::from_str(&challenge_text).expect("parse challenge");
+    let transcript = build_browser_handshake_transcript(
+        &ws_url,
+        &challenge.relay_peer_id,
+        &client.did,
+        &challenge.nonce,
+        &challenge.issued_at,
+        &challenge.expires_at,
+    );
+    let auth = serde_json::json!({
+        "type": "authenticate",
+        "did": client.did,
+        "nonce": challenge.nonce,
+        "signatureHex": client.sign_hex(&transcript),
+    });
+    ws.send(WsMessage::Text(auth.to_string().into()))
+        .await
+        .expect("enviar authenticate clássico");
+    let err_text = match ws.next().await.expect("resposta de erro").expect("ok") {
+        WsMessage::Text(t) => t,
+        other => panic!("esperado Text error, obtido {other:?}"),
+    };
+    let err_msg: RelayHandshakeErrorMessage =
+        serde_json::from_str(&err_text).expect("parse erro fail-closed");
+    assert_eq!(err_msg.code, "PQC_DOWNGRADE_REJECTED");
+    assert!(
+        err_msg.message.contains("pqc_strict") || err_msg.message.contains("downgrade clássico"),
+        "mensagem esperada de bloqueio pqc_strict, obtido: {}",
+        err_msg.message
+    );
+
+    drop(_child_guard);
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
