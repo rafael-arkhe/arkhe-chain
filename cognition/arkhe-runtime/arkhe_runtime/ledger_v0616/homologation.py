@@ -76,6 +76,10 @@ from .nca001_adapter import (
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
 HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING = "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING"
 HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH = "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH"
+TRUST_STORE_SCHEMA = "aaca-trust-store-v0.6.16"
+HOMOLOGATION_CLI_TRUST_STORE_INVALID = "HOMOLOGATION_CLI_TRUST_STORE_INVALID"
+HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION = "HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION"
+HOMOLOGATION_CLI_ALLOWED_G9_ROLES: frozenset[str] = frozenset({"m4_gate"})
 BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
 PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
@@ -3069,6 +3073,16 @@ def _require_cli_adversarial_commit_sha_match(
     )
 
 
+def _load_cli_g9_trust_store(paths: Sequence[str]) -> AuthorityTrustStore:
+    """Carrega fail-closed um ou mais arquivos JSON de trust store restritos a G9 (papel ``m4_gate``).
+
+    Disciplina epistêmica: chaves carregadas via ``--trust-store`` na CLI autenticam
+    exclusivamente evidência de coleta de plataforma em ``G9``, sendo proibidas de
+    conceder papéis capazes de aprovar ``G12`` ou ancoragem/testemunha externa (``G2``/``G10``).
+    """
+    raise NotImplementedError("Implementação de _load_cli_g9_trust_store pendente no commit 2.")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI reproduzível para consolidar artefatos locais na matriz ``G0–G12``.
 
@@ -3128,6 +3142,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--manifest-dir",
         default=None,
         help="Diretório contendo MANIFEST.sha256 de entrada para verificação bijetiva em G8.",
+    )
+    parser.add_argument(
+        "--trust-store",
+        action="append",
+        default=None,
+        help=(
+            "Arquivo JSON de chaves públicas Ed25519 (schema aaca-trust-store-v0.6.16, "
+            "restrito ao papel m4_gate para atestações de plataforma G9). Pode ser repetido."
+        ),
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -3359,7 +3382,10 @@ __all__ = [
     "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES",
     "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED",
     "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING",
+    "HOMOLOGATION_CLI_ALLOWED_G9_ROLES",
     "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH",
+    "HOMOLOGATION_CLI_TRUST_STORE_INVALID",
+    "HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",
@@ -3377,6 +3403,7 @@ __all__ = [
     "REQUIRED_G9_PLATFORMS",
     "ReleaseReadinessStatus",
     "SUPPORTED_G9_REAL_FILESYSTEMS",
+    "TRUST_STORE_SCHEMA",
     "classify_g9_filesystem",
     "evaluate_homologation_matrix",
     "inspect_ledger_v0616_baseline",
