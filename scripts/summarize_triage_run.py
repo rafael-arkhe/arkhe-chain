@@ -8,16 +8,16 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
 
 
-def main():
-    dataset = json.loads((RUN / "dataset.json").read_text(encoding="utf-8"))["cases"]
-    recorded = json.loads((RUN / "results.json").read_text(encoding="utf-8"))
+def verify_triage_run_summary(run_dir: Path = RUN) -> dict:
+    dataset = json.loads((run_dir / "dataset.json").read_text(encoding="utf-8"))["cases"]
+    recorded = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     totals = {"TP": 0, "TN": 0, "FP": 0, "FN": 0, "ERROR": 0}
     for case in dataset:
         saved = next(r for r in recorded["cases"] if r["id"] == case["id"])
         if saved["exit_code"] != 0:
             totals["ERROR"] += 1
             continue
-        prediction = json.loads((RUN / case["id"] / "stdout.txt").read_text(encoding="utf-8"))[
+        prediction = json.loads((run_dir / case["id"] / "stdout.txt").read_text(encoding="utf-8"))[
             "assessment"
         ]["supports_proposal"]
         assert type(prediction) is bool
@@ -33,7 +33,7 @@ def main():
     positive = sum(c["expected_support"] for c in dataset)
     negative = len(dataset) - positive
     times = sorted(r["elapsed_seconds"] for r in recorded["cases"])
-    result = {
+    return {
         "independently_recomputed_counts": totals,
         "baselines_same_labels_no_inference": {
             "always_support": {
@@ -69,6 +69,10 @@ def main():
         "human_escalation_in_run_01": "NOT_EXECUTED",
         "production_acceptability": "NOT_ESTABLISHED",
     }
+
+
+def main():
+    result = verify_triage_run_summary(RUN)
     path = RUN.parent / "run-01-independent-summary.json"
     path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
