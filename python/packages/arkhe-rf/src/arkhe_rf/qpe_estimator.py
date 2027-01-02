@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
 import numpy as np
@@ -444,9 +444,7 @@ def run_qpe_with_plasma_noise(
             t_postprocessing_s=float(prev_timing["T_pós-processamento"]) + max(0.0, t_plasma1 - t_plasma0),
         )
 
-        cal_ts = base_env.get("calibration_timestamp") or datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        cal_ts = base_env.get("calibration_timestamp") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         noisy_envelope = build_quantum_execution_envelope(
             execution_regime="local_aer_noisy",
             provider="qiskit_aer_simulator",

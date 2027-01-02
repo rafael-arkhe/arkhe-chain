@@ -662,13 +662,6 @@ theorem example_embedding_ne_zero : ∃ i, example_embedding i ≠ 0 :=
 example : cosine_similarity example_embedding example_embedding = 1 :=
   cosine_self example_embedding example_embedding_ne_zero
 
-#check @cosine_similarity
-#check LLMSystem
-#check @platonic_convergence
-#check @belief_curvature
-#check llm_amend_preserves_audit
-#check llm_amend_preserves_fidelity
-
 -- ============================================================================
 -- 10. LIMITAÇÕES HONESTAS
 -- ============================================================================

@@ -585,17 +585,6 @@ example : 0 ≤ awake_state.fragmentation_risk ∧
 example : (perc_amend { perc := fragmented_state, history := #[], zeno_count := 0 }).perc.is_awake :=
   zeno_restores_awake { perc := fragmented_state, history := #[], zeno_count := 0 }
 
-#check threshold_in_gap1
-#check giant_implies_awake
-#check fragmentation_risk_bounded
-#check PercolationSystem
-#check perc_cycle_preserves_invariant
-#check perc_cycle_reduces_stress
-#check fragmented_state_violates_invariant
-#check perc_amend_preserves_history
-#check zeno_measure_step_refinement
-#check zeno_measure_no_veto_step
-
 -- ============================================================================
 -- LIMITAÇÕES HONESTAS
 -- ============================================================================
