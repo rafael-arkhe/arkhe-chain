@@ -197,11 +197,11 @@ struct AnchorSigningPreimage<'a> {
 }
 
 fn decode_hex_32(input: &str, field: &'static str) -> Result<[u8; 32], AnchorAttestationError> {
-    let trimmed = input.strip_prefix("0x").unwrap_or(input);
-    if trimmed.len() != 64 {
+    if input.len() != 64 {
         return Err(AnchorAttestationError::InvalidField(field));
     }
-    let bytes = hex::decode(trimmed).map_err(|_| AnchorAttestationError::InvalidField(field))?;
+    let bytes = crate::decode_strict_lower_hex(input)
+        .map_err(|_| AnchorAttestationError::InvalidField(field))?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| AnchorAttestationError::InvalidField(field))?;
@@ -381,12 +381,12 @@ impl AnchorAttestation {
         let signing_digest = self.signing_digest();
         let mut delegates = Vec::with_capacity(self.witness_signatures.len());
         for witness in &self.witness_signatures {
-            let pk_bytes = hex::decode(&witness.public_key_hex)
+            let pk_bytes = crate::decode_strict_lower_hex(&witness.public_key_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let public_key: [u8; 32] = pk_bytes
                 .try_into()
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
-            let sig_bytes = hex::decode(&witness.signature_hex)
+            let sig_bytes = crate::decode_strict_lower_hex(&witness.signature_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let signature: [u8; 64] = sig_bytes
                 .try_into()
@@ -557,5 +557,73 @@ mod tests {
         policy.allow_rekor = true;
         let ok = rekor_att.verify(&policy).expect("rekor allowed");
         assert_eq!(ok.verified_witnesses, 2);
+    }
+
+    #[test]
+    fn rejects_non_canonical_hex_in_witnesses_and_digest_fields() {
+        let (base_att, policy, _) = sample_attestation_and_policy();
+        let canonical_digest = base_att
+            .verify(&policy)
+            .expect("atestação canônica deve verificar")
+            .attestation_digest;
+
+        // Maiúsculas em public_key_hex ou signature_hex causariam maleabilidade em attestation_digest.
+        let mut upper_pk = base_att.clone();
+        upper_pk.witness_signatures[0].public_key_hex =
+            upper_pk.witness_signatures[0].public_key_hex.to_uppercase();
+        assert_ne!(upper_pk.attestation_digest(), canonical_digest);
+        assert!(matches!(
+            upper_pk.verify(&policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut upper_sig = base_att.clone();
+        upper_sig.witness_signatures[0].signature_hex =
+            upper_sig.witness_signatures[0].signature_hex.to_uppercase();
+        assert_ne!(upper_sig.attestation_digest(), canonical_digest);
+        assert!(matches!(
+            upper_sig.verify(&policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        // Prefixo 0x e whitespace em public_key_hex / signature_hex.
+        let mut prefixed_pk = base_att.clone();
+        prefixed_pk.witness_signatures[0].public_key_hex =
+            format!("0x{}", prefixed_pk.witness_signatures[0].public_key_hex);
+        assert!(matches!(
+            prefixed_pk.verify(&policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut ws_sig = base_att.clone();
+        ws_sig.witness_signatures[0].signature_hex =
+            format!(" {} ", ws_sig.witness_signatures[0].signature_hex);
+        assert!(matches!(
+            ws_sig.verify(&policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        // Maiúsculas, prefixo 0x e whitespace em state_root_or_proof_digest e payload_digest.
+        for bad_digest in [
+            "CC".repeat(32),
+            format!("0x{}", "cc".repeat(32)),
+            format!(" {} ", "cc".repeat(32)),
+        ] {
+            let mut bad_state_root = base_att.clone();
+            bad_state_root.state_root_or_proof_digest = bad_digest.clone();
+            assert!(matches!(
+                bad_state_root.verify(&policy),
+                Err(AnchorAttestationError::InvalidField(
+                    "state_root_or_proof_digest"
+                ))
+            ));
+
+            let mut bad_payload = base_att.clone();
+            bad_payload.payload_digest = bad_digest;
+            assert!(matches!(
+                bad_payload.verify(&policy),
+                Err(AnchorAttestationError::InvalidField("payload_digest"))
+            ));
+        }
     }
 }

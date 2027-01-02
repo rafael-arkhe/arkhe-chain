@@ -113,9 +113,10 @@ pub fn verify_with_profile(
     if raw.len() > MAX_TOKEN {
         return Err("entitlement token exceeds size limit");
     }
-    let token: Token = serde_json::from_slice(raw).map_err(|_| "malformed entitlement token")?;
+    let token: Token =
+        crate::from_json_slice_strict(raw).map_err(|_| "malformed entitlement token")?;
     let e: Entitlement =
-        serde_json::from_str(&token.payload).map_err(|_| "malformed entitlement payload")?;
+        crate::from_json_str_strict(&token.payload).map_err(|_| "malformed entitlement payload")?;
     if !well_formed(&e) {
         return Err("entitlement payload violates profile");
     }
@@ -125,13 +126,13 @@ pub fn verify_with_profile(
         .enforce_algorithm(alg, None, now_i64)
         .map_err(|_| "entitlement algorithm rejected by pqc_strict policy")?;
 
-    let sig_bytes =
-        hex::decode(&token.signature).map_err(|_| "invalid entitlement signature encoding")?;
+    let sig_bytes = crate::decode_strict_lower_hex(&token.signature)
+        .map_err(|_| "invalid entitlement signature encoding")?;
     let msg = digest(token.payload.as_bytes()).0;
 
     match alg {
         TokenAlg::ED25519_LEGACY_PRE_2028 => {
-            let key: [u8; 32] = hex::decode(&e.key_id)
+            let key: [u8; 32] = crate::decode_strict_lower_hex(&e.key_id)
                 .ok()
                 .and_then(|k| k.try_into().ok())
                 .ok_or("invalid entitlement key id")?;

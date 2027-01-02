@@ -282,6 +282,20 @@ pub fn from_json_str_strict<T: serde::de::DeserializeOwned>(
     from_json_slice_strict(s.as_bytes())
 }
 
+/// Decodifica hexadecimal minúsculo estrito (`0-9`, `a-f`), rejeitando
+/// maiúsculas (`A-F`), prefixo `0x`, whitespace nas bordas ou interno e
+/// comprimento ímpar.
+#[cfg(feature = "full")]
+pub(crate) fn decode_strict_lower_hex(input: &str) -> Result<Vec<u8>, &'static str> {
+    if !input
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid strict lowercase hex");
+    }
+    hex::decode(input).map_err(|_| "invalid strict lowercase hex")
+}
+
 #[cfg(all(
     test,
     any(
