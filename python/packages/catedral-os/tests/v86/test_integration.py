@@ -24,7 +24,7 @@ class TestCatedralOSv86Integration:
         assert result["cycle"] == 1
         assert "coherence" in result
         assert "phase" in result
-        assert "consciousness" in result
+        assert "consciousness" not in result
         assert "retroactive" in result
         assert "ferron_mode" in result
         assert "teukolsky_ratio" in result

@@ -3376,7 +3376,9 @@ def _make_request_handler(
                 super().log_message(format, *args)
 
         def _send_api_response(self, response: ApiResponse) -> None:
-            raw_bytes = json.dumps(response.body, ensure_ascii=False).encode("utf-8")
+            raw_bytes = json.dumps(response.body, ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
             self.send_response(response.status_code)
             has_content_type = False
             for key, value in response.headers:
@@ -3875,12 +3877,18 @@ def main(
             cli_evidence = _load_evidence_file(args.evidence)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         report = svc.readiness(evidence=cli_evidence)
         if args.as_json:
-            out.write(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n")
+            out.write(
+                json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            )
         else:
             out.write(_format_readiness_text(report) + "\n")
         if args.strict and report.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED:
@@ -3899,7 +3907,13 @@ def main(
             error_message = (
                 exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
             )
-            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
+            err.write(
+                json.dumps(
+                    {"error": {"code": error_code, "message": error_message}},
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         serialized_bundle = (
             json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
@@ -3930,7 +3944,13 @@ def main(
             error_message = (
                 exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
             )
-            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
+            err.write(
+                json.dumps(
+                    {"error": {"code": error_code, "message": error_message}},
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         serialized = json.dumps(exported, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output is not None:
@@ -3944,14 +3964,18 @@ def main(
             payload = _load_cli_payload(args.payload, inp)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         resp = svc.handle(
             ApiRequest(method="POST", path=f"{API_PREFIX}/observations", body=payload)
         )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "validate-hypothesis":
@@ -3959,14 +3983,18 @@ def main(
             payload = _load_cli_payload(args.payload, inp)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         resp = svc.handle(
             ApiRequest(method="POST", path=f"{API_PREFIX}/hypotheses/validate", body=payload)
         )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "run-lab":
@@ -3987,7 +4015,7 @@ def main(
                 )
             )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "serve":
@@ -3998,6 +4026,7 @@ def main(
                 json.dumps(
                     {"error": {"code": "INVALID_PAYLOAD", "message": str(exc)}},
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
                 + "\n"
             )
@@ -4018,6 +4047,7 @@ def main(
                     "max_body_bytes": server.max_body_bytes,
                 },
                 ensure_ascii=False,
+                allow_nan=False,
             )
             + "\n"
         )

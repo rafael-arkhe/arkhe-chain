@@ -22,6 +22,8 @@ pub const STRIPE_METER_EVENT_SCHEMA: &str = "arkhe-stripe-meter-event/v1";
 pub const BILLING_PLANS_SCHEMA: &str = "arkhe-billing-plans/v1";
 pub const BILLING_ACCOUNT_SCHEMA: &str = "arkhe-billing-account/v1";
 pub const DEFAULT_STRIPE_API_BASE_URL: &str = "https://api.stripe.com";
+/// Número máximo de assinaturas `v1=` aceitas em um único cabeçalho `Stripe-Signature`.
+pub const MAX_STRIPE_WEBHOOK_SIGNATURES: usize = 16;
 
 pub const VALID_PLAN_TIERS: [&str; 3] = ["starter", "pro", "enterprise"];
 pub const VALID_SUBSCRIPTION_STATUSES: [&str; 8] = [
@@ -1006,7 +1008,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Limite máximo de bytes aceito para o cabeçalho `Stripe-Signature`.
 pub const MAX_STRIPE_SIGNATURE_HEADER_BYTES: usize = 4_096;
 /// Limite máximo de entradas `v1=` aceitas em um único cabeçalho `Stripe-Signature`.
-pub const MAX_STRIPE_SIGNATURE_V1_ENTRIES: usize = 16;
+pub const MAX_STRIPE_SIGNATURE_V1_ENTRIES: usize = MAX_STRIPE_WEBHOOK_SIGNATURES;
 
 /// Cabeçalho `Stripe-Signature` analisado e validado com limites explícitos.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1019,7 +1021,8 @@ pub struct ParsedStripeSignatureHeader {
 
 impl ParsedStripeSignatureHeader {
     /// Analisa e valida um cabeçalho `Stripe-Signature` aplicando teto de bytes,
-    /// unicidade de `t=`, validação estrita de 32 bytes para `v1=` e limite de entradas.
+    /// unicidade e positividade de `t=`, validação estrita de 32 bytes em hex minúsculo
+    /// para `v1=` e limite de entradas.
     pub fn parse(header: &str) -> anyhow::Result<Self> {
         if header.len() > MAX_STRIPE_SIGNATURE_HEADER_BYTES {
             anyhow::bail!(
@@ -1037,6 +1040,9 @@ impl ParsedStripeSignatureHeader {
                 let parsed_ts = t.parse::<i64>().map_err(|_| {
                     anyhow::anyhow!("timestamp t= inválido no cabeçalho Stripe-Signature")
                 })?;
+                if parsed_ts <= 0 {
+                    anyhow::bail!("Stripe-Signature timestamp must be positive");
+                }
                 timestamp = Some(parsed_ts);
             } else if let Some(v1) = part.strip_prefix("v1=") {
                 if v1_signatures.len() >= MAX_STRIPE_SIGNATURE_V1_ENTRIES {
@@ -1044,14 +1050,15 @@ impl ParsedStripeSignatureHeader {
                         "cabeçalho Stripe-Signature excede o limite máximo de {MAX_STRIPE_SIGNATURE_V1_ENTRIES} entradas v1="
                     );
                 }
-                let decoded = hex::decode(v1).map_err(|_| {
+                if !is_hex64(v1) {
+                    anyhow::bail!(
+                        "assinatura v1= deve possuir exatamente 64 caracteres hexadecimais minúsculos no cabeçalho Stripe-Signature"
+                    );
+                }
+                let mut sig = [0u8; 32];
+                hex::decode_to_slice(v1, &mut sig).map_err(|_| {
                     anyhow::anyhow!(
                         "assinatura v1= com codificação hexadecimal inválida no cabeçalho Stripe-Signature"
-                    )
-                })?;
-                let sig: [u8; 32] = decoded.try_into().map_err(|_| {
-                    anyhow::anyhow!(
-                        "assinatura v1= deve possuir exatamente 32 bytes no cabeçalho Stripe-Signature"
                     )
                 })?;
                 v1_signatures.push(sig);
@@ -1088,6 +1095,9 @@ pub fn verify_stripe_webhook_signature(
 ) -> anyhow::Result<i64> {
     if webhook_secret.is_empty() {
         anyhow::bail!("webhook_secret must be non-empty");
+    }
+    if now_unix <= 0 {
+        anyhow::bail!("now_unix must be positive");
     }
     let tolerance = u64::try_from(tolerance_seconds)
         .map_err(|_| anyhow::anyhow!("tolerance_seconds deve ser não negativo"))?;
@@ -1845,6 +1855,94 @@ mod tests {
         // Outside replay tolerance rejected.
         assert!(
             verify_stripe_webhook_signature(&sig, payload, "whsec_test", ts + 600, 300).is_err()
+        );
+        // Overflow aritmético com i64::MIN rejeitado sem panic.
+        let sig_i64_min = sign_stripe_webhook_payload("whsec_test", i64::MIN, payload);
+        assert!(
+            verify_stripe_webhook_signature(&sig_i64_min, payload, "whsec_test", ts, 300).is_err(),
+            "ts = i64::MIN deve ser rejeitado fail-closed"
+        );
+        // Overflow aritmético com now_unix.wrapping_sub(i64::MIN) rejeitado sem panic (inclusive em --release).
+        let wrapped_ts = ts.wrapping_sub(i64::MIN);
+        let sig_wrapped = sign_stripe_webhook_payload("whsec_test", wrapped_ts, payload);
+        assert!(
+            verify_stripe_webhook_signature(&sig_wrapped, payload, "whsec_test", ts, 300).is_err(),
+            "ts = now_unix.wrapping_sub(i64::MIN) deve ser rejeitado fail-closed"
+        );
+        // Timestamp extremo positivo (i64::MAX) rejeitado sem overflow.
+        let sig_i64_max = sign_stripe_webhook_payload("whsec_test", i64::MAX, payload);
+        assert!(
+            verify_stripe_webhook_signature(&sig_i64_max, payload, "whsec_test", ts, 300).is_err(),
+            "ts = i64::MAX deve ser rejeitado sem overflow"
+        );
+        // Timestamps não positivos (ts <= 0) rejeitados.
+        for bad_ts in [0_i64, -1_i64] {
+            let sig_bad_ts = sign_stripe_webhook_payload("whsec_test", bad_ts, payload);
+            assert!(
+                verify_stripe_webhook_signature(&sig_bad_ts, payload, "whsec_test", ts, 300)
+                    .is_err(),
+                "ts = {bad_ts} deve ser rejeitado"
+            );
+        }
+        // now_unix <= 0 rejeitado.
+        for bad_now in [0_i64, -1_i64, i64::MIN] {
+            assert!(
+                verify_stripe_webhook_signature(&sig, payload, "whsec_test", bad_now, 300).is_err(),
+                "now_unix = {bad_now} deve ser rejeitado"
+            );
+        }
+        // tolerance_seconds < 0 rejeitado.
+        assert!(
+            verify_stripe_webhook_signature(&sig, payload, "whsec_test", ts, -1).is_err(),
+            "tolerance_seconds < 0 deve ser rejeitado"
+        );
+        // Campo t= duplicado rejeitado mesmo com MAC válido.
+        let valid_v1 = sig
+            .split(',')
+            .find_map(|part| part.strip_prefix("v1="))
+            .unwrap();
+        let dup_t_header = format!("t={ts},t={ts},v1={valid_v1}");
+        assert!(
+            verify_stripe_webhook_signature(&dup_t_header, payload, "whsec_test", ts, 300).is_err(),
+            "cabeçalho com t= duplicado deve ser rejeitado"
+        );
+        // Assinaturas v1= malformadas rejeitadas mesmo na presença de um v1= válido.
+        let malformed_headers = [
+            format!("t={ts},v1=not-valid-hex,v1={valid_v1}"),
+            format!("t={ts},v1=abcd,v1={valid_v1}"),
+            format!("t={ts},v1={},v1={valid_v1}", valid_v1.to_ascii_uppercase()),
+        ];
+        for malformed in malformed_headers {
+            assert!(
+                verify_stripe_webhook_signature(&malformed, payload, "whsec_test", ts, 300)
+                    .is_err(),
+                "v1= malformado deve ser rejeitado fail-closed: {malformed}"
+            );
+        }
+        // Exatamente MAX_STRIPE_WEBHOOK_SIGNATURES (16) entradas v1= com a última válida é aceito.
+        let dummy_v1 = "00".repeat(32);
+        let mut at_limit_parts = vec![format!("t={ts}")];
+        for _ in 0..(MAX_STRIPE_WEBHOOK_SIGNATURES - 1) {
+            at_limit_parts.push(format!("v1={dummy_v1}"));
+        }
+        at_limit_parts.push(format!("v1={valid_v1}"));
+        let at_limit_header = at_limit_parts.join(",");
+        assert_eq!(
+            verify_stripe_webhook_signature(&at_limit_header, payload, "whsec_test", ts, 300)
+                .unwrap(),
+            ts
+        );
+        // Mais de MAX_STRIPE_WEBHOOK_SIGNATURES (17) entradas v1= falha fechado.
+        let mut over_limit_parts = vec![format!("t={ts}")];
+        for _ in 0..MAX_STRIPE_WEBHOOK_SIGNATURES {
+            over_limit_parts.push(format!("v1={dummy_v1}"));
+        }
+        over_limit_parts.push(format!("v1={valid_v1}"));
+        let over_limit_header = over_limit_parts.join(",");
+        assert!(
+            verify_stripe_webhook_signature(&over_limit_header, payload, "whsec_test", ts, 300)
+                .is_err(),
+            "mais de MAX_STRIPE_WEBHOOK_SIGNATURES entradas v1= deve ser rejeitado"
         );
     }
 

@@ -208,6 +208,14 @@
             "type": "string"
           }
         },
+        "remove_lines": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "expected": {
           "type": "string",
           "enum": [

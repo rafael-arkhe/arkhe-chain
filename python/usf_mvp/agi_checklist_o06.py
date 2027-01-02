@@ -18,14 +18,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from usf_mvp.contracts import ErrorCode, UsfError, strict_json_loads
+from usf_mvp.contracts import ErrorCode, UsfError, is_strict_sha256_digest, strict_json_loads
 from usf_mvp.rc4_canon_validator import serialize_rfc8785_jcs
 
 AGI_CHECKLIST_48_SCHEMA_VERSION = "usf.agi-checklist-48-o06.v1"
@@ -168,9 +167,6 @@ ALLOWED_EVIDENCE_SIGNATURES_KEYS: frozenset[str] = (
 ALLOWED_AUDIT_VERDICT_VALUES: frozenset[str] = frozenset({"PASS", "HOLD", "FAIL"})
 ALLOWED_SIGNATURE_STATUS_VALUES: frozenset[str] = frozenset({"VERIFIED", "INVALID", "MISSING"})
 ALLOWED_AUDIT_TAU_VALUES: frozenset[str] = frozenset({"VERIFIED", "HOLD", "EXPIRED", "INVALID"})
-
-_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_PLACEHOLDER_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-f])\1{63}$")
 
 
 class ItemEvidenceStatus(str, Enum):
@@ -1642,11 +1638,7 @@ def audit_workspace_agi_checklist_48(
 
 
 def _is_canonical_non_placeholder_sha256(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(_SHA256_DIGEST_RE.match(value))
-        and not bool(_PLACEHOLDER_SHA256_DIGEST_RE.match(value))
-    )
+    return is_strict_sha256_digest(value, reject_uniform=True)
 
 
 def _is_strict_int_value(value: Any) -> bool:

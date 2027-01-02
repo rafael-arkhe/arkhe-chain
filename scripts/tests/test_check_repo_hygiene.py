@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import subprocess
 import sys
@@ -321,17 +322,17 @@ class RepoHygieneGuardTests(unittest.TestCase):
 
     def test_regex_dollar_match_ast_guard_rejects_vulnerable_snippet(self) -> None:
         vulnerable = (
-            'import re\n'
+            "import re\n"
             'SAFE_ID_RE = re.compile(r"^[a-z]+$")\n'
-            'def check(val: str) -> bool:\n'
-            '    return bool(SAFE_ID_RE.match(val))\n'
+            "def check(val: str) -> bool:\n"
+            "    return bool(SAFE_ID_RE.match(val))\n"
         )
         safe = (
-            'import re\n'
+            "import re\n"
             'SAFE_ID_RE = re.compile(r"\\A[a-z]+\\Z", re.ASCII)\n'
             'ML_RE = re.compile(r"^[a-z]+$", re.MULTILINE)\n'
-            'def check(val: str) -> bool:\n'
-            '    return SAFE_ID_RE.fullmatch(val) is not None and bool(ML_RE.match(val))\n'
+            "def check(val: str) -> bool:\n"
+            "    return SAFE_ID_RE.fullmatch(val) is not None and bool(ML_RE.match(val))\n"
         )
         self.assertTrue(
             crh.is_regex_dollar_guard_target(
@@ -354,6 +355,49 @@ class RepoHygieneGuardTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_softspace2_manifest_integrity_guard_blocks_drift_and_guides_reseal(self) -> None:
+        manifest_rel = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+        tracked_rel = "scripts/verify_softspace2_contract.py"
+        original_body = '"""stub verifier."""\nVALUE = 1\n'
+        expected_digest = hashlib.sha256(original_body.encode("utf-8")).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {
+                    tracked_rel: original_body,
+                    manifest_rel: f"{expected_digest}  {tracked_rel}\n",
+                },
+            )
+            self.assertEqual(crh.check_softspace2_manifest_integrity(repo), [])
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+            # Simula drift sem resselar docs/contracts/SOFTSPACE2-MANIFEST.sha256.
+            (repo / tracked_rel).write_text('"""stub verifier."""\nVALUE = 2\n', encoding="utf-8")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = crh.main(["--root", str(repo)])
+            output = stdout.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn(tracked_rel, output)
+            self.assertIn(
+                "python3 scripts/source_manifest.py --scope softspace2 --write",
+                output,
+            )
+
+            # Arquivo selado ausente em disco também falha fechado.
+            (repo / tracked_rel).unlink()
+            missing_violations = crh.check_softspace2_manifest_integrity(repo)
+            self.assertEqual(len(missing_violations), 1)
+            self.assertEqual(missing_violations[0][0], tracked_rel)
+
+            # Linha malformada no manifesto falha fechado.
+            (repo / manifest_rel).write_text("malformed-entry\n", encoding="utf-8")
+            malformed_violations = crh.check_softspace2_manifest_integrity(repo)
+            self.assertEqual(len(malformed_violations), 1)
+            self.assertEqual(malformed_violations[0][0], manifest_rel)
 
 
 if __name__ == "__main__":

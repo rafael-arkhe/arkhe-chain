@@ -20,19 +20,24 @@ import argparse
 import ast
 import configparser
 import datetime
+import decimal
 import fnmatch
 import hashlib
+import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 IGNORED_DIRS = {
@@ -59,10 +64,376 @@ EXCLUDED_INTEGRATION_SOURCE_EXTS = {
     ".yaml",
     ".json",
 }
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+GIT_REV_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+ISO_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z", re.ASCII)
+SEMVER_TAG_RE = re.compile(r"\Av[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\Z", re.ASCII)
+
+
+def _load_f01_jcs_core() -> ModuleType | None:
+    """Carrega o helper SSOT `f01_jcs_core` quando disponível (pacote ou árvore do repositório)."""
+    try:
+        import arkhe_runtime.f01_jcs_core as core
+
+        return core
+    except ImportError:
+        pass
+
+    try:
+        core_path = (
+            Path(__file__).resolve().parents[1]
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "f01_jcs_core.py"
+        )
+    except IndexError:
+        return None
+    if not core_path.is_file():
+        return None
+
+    module_name = "_arkhe_f01_jcs_core"
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(module_name, core_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        return None
+    return module
+
+
+_F01_JCS_CORE: ModuleType | None = _load_f01_jcs_core()
+_JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+_STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_STRICT_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
+class _FallbackF01JcsCanonicalizationError(ValueError):
+    """Erro fail-closed standalone equivalente a `f01_jcs_core.F01JcsCanonicalizationError`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "contract_violation",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.invariant = invariant
+
+
+def _fallback_normalize_utf8_nfc(text: str) -> str:
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise _FallbackF01JcsCanonicalizationError(
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _fallback_jcs_encode_number(value: int | float) -> str:
+    if isinstance(value, bool):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Booleano não é número JCS válido: {value!r}",
+            reason="unsupported_jcs_value_type",
+            invariant="F0-I03",
+        )
+    if isinstance(value, int):
+        if abs(value) > _JCS_MAX_SAFE_INT:
+            raise _FallbackF01JcsCanonicalizationError(
+                f"Inteiro fora da faixa segura IEEE-754 (±{_JCS_MAX_SAFE_INT}) em JCS: {value!r}",
+                reason="invalid_jcs_unsafe_integer",
+                invariant="F0-I03",
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _fallback_jcs_encode_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _fallback_jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_fallback_normalize_utf8_nfc(value), ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_fallback_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise _FallbackF01JcsCanonicalizationError(
+                    f"Chave de objeto JCS deve ser string: {key!r}",
+                    reason="invalid_jcs_object_key",
+                    invariant="F0-I03",
+                )
+            normalized_key = _fallback_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise _FallbackF01JcsCanonicalizationError(
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_fallback_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise _FallbackF01JcsCanonicalizationError(
+        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}",
+        reason="unsupported_jcs_value_type",
+        invariant="F0-I03",
+    )
+
+
+def _fallback_jcs_canonical_bytes(payload: Any) -> bytes:
+    return _fallback_jcs_encode_value(payload).encode("utf-8")
+
+
+def _fallback_validate_strict_json_utf8(value: Any) -> None:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise _FallbackF01JcsCanonicalizationError(
+                f"String inválida em UTF-8 proibida na desserialização F0.1: {value!r}",
+                reason="invalid_jcs_utf8_string",
+                invariant="F0-I03",
+            ) from exc
+    elif isinstance(value, list):
+        for item in value:
+            _fallback_validate_strict_json_utf8(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _fallback_validate_strict_json_utf8(item)
+
+
+def _fallback_strict_json_loads(raw: str) -> Any:
+    if not isinstance(raw, str):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Entrada JSON estrita F0.1 deve ser str, obtido {type(raw).__name__}",
+            reason="invalid_strict_json_input",
+            invariant="F0-I03",
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise _FallbackF01JcsCanonicalizationError(
+            "Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+
+    def _parse_strict_finite_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise _FallbackF01JcsCanonicalizationError(
+                "Literal numérico JSON não finito (overflow IEEE-754) proibido sob disciplina F0.1: "
+                f"{token!r}",
+                reason="invalid_jcs_non_finite_number",
+                invariant="F0-I03",
+            )
+        return val
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            normalized_key = _fallback_normalize_utf8_nfc(key)
+            if key in seen_raw_keys:
+                raise _FallbackF01JcsCanonicalizationError(
+                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}",
+                    reason="jcs_duplicate_key",
+                    invariant="F0-I03",
+                )
+            if normalized_key in result:
+                raise _FallbackF01JcsCanonicalizationError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
+                    f"{normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    try:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_strict_finite_float,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except _FallbackF01JcsCanonicalizationError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise _FallbackF01JcsCanonicalizationError(
+            f"JSON inválido sob disciplina F0.1: {exc}",
+            reason="invalid_json_syntax",
+            invariant="F0-I03",
+        ) from exc
+
+    _fallback_validate_strict_json_utf8(parsed)
+    return parsed
+
+
+def _fallback_is_strict_hex(
+    value: Any,
+    expected_len: int | None = None,
+    *,
+    length: int | None = None,
+    allowed_lengths: Collection[int] | None = None,
+    lowercase_only: bool = True,
+    even_length: bool = True,
+    allow_empty: bool = False,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    if not isinstance(value, str):
+        return False
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+    if expected_len is not None and length is not None and expected_len != length:
+        return False
+    target_len = expected_len if expected_len is not None else length
+    if target_len is not None:
+        if isinstance(target_len, bool) or not isinstance(target_len, int) or target_len <= 0:
+            return False
+        if len(body) != target_len:
+            return False
+    if allowed_lengths is not None and len(body) not in allowed_lengths:
+        return False
+    if not allow_empty and not body:
+        return False
+    if target_len is None and even_length and (len(body) % 2) != 0:
+        return False
+    charset = _STRICT_HEX_LOWER_CHARS if lowercase_only else _STRICT_HEX_CHARS
+    return all(ch in charset for ch in body)
+
+
+def _fallback_is_strict_sha256_hex(
+    value: Any,
+    *,
+    allow_zero: bool = True,
+    lowercase_only: bool = True,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    if not _fallback_is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=lowercase_only,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    ):
+        return False
+    if not allow_zero:
+        body = value
+        if allow_sha256_prefix and body.startswith("sha256:"):
+            body = body[7:]
+        elif allow_0x_prefix and body.startswith("0x"):
+            body = body[2:]
+        if body == "0" * 64:
+            return False
+    return True
+
+
+def _fallback_parse_strict_hex_bytes(value: str, *, expected_bytes: int) -> bytes:
+    if (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes <= 0
+    ):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"expected_bytes inválido para hex: {expected_bytes!r}",
+            reason="invalid_strict_hex",
+            invariant="F0-I03",
+        )
+    if not _fallback_is_strict_hex(
+        value,
+        expected_len=expected_bytes * 2,
+        lowercase_only=True,
+        even_length=True,
+        allow_empty=False,
+        allow_0x_prefix=False,
+        allow_sha256_prefix=False,
+    ):
+        raise _FallbackF01JcsCanonicalizationError(
+            f"Hexadecimal estrito inválido para hex (tipo={type(value).__name__})",
+            reason="invalid_strict_hex",
+            invariant="F0-I03",
+        )
+    return bytes.fromhex(value)
+
+
+if _F01_JCS_CORE is not None:
+    F01JcsCanonicalizationError = _F01_JCS_CORE.F01JcsCanonicalizationError
+    jcs_canonical_bytes = _F01_JCS_CORE.jcs_canonical_bytes
+    strict_json_loads = _F01_JCS_CORE.strict_json_loads
+    is_strict_hex = _F01_JCS_CORE.is_strict_hex
+    is_strict_sha256_hex = _F01_JCS_CORE.is_strict_sha256_hex
+    parse_strict_hex_bytes = _F01_JCS_CORE.parse_strict_hex_bytes
+else:
+    F01JcsCanonicalizationError = _FallbackF01JcsCanonicalizationError
+    jcs_canonical_bytes = _fallback_jcs_canonical_bytes
+    strict_json_loads = _fallback_strict_json_loads
+    is_strict_hex = _fallback_is_strict_hex
+    is_strict_sha256_hex = _fallback_is_strict_sha256_hex
+    parse_strict_hex_bytes = _fallback_parse_strict_hex_bytes
 SOLIDITY_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -122,7 +493,7 @@ def load_registry(registry_path: Path) -> dict:
     registry_meta = data.get("registry", {})
     if isinstance(registry_meta, dict) and "min_guard_workflow_rev" in registry_meta:
         min_guard_rev = registry_meta.get("min_guard_workflow_rev")
-        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.match(min_guard_rev.strip()):
+        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.fullmatch(min_guard_rev.strip()):
             raise ValueError(
                 "[registry].min_guard_workflow_rev inválido "
                 f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
@@ -137,7 +508,7 @@ def load_registry(registry_path: Path) -> dict:
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
-        if not GIT_REV_RE.match(entry["min_rev"].strip()):
+        if not GIT_REV_RE.fullmatch(entry["min_rev"].strip()):
             raise ValueError(
                 f"Crate reservado {crate_name!r} com min_rev inválido "
                 f"(esperado SHA Git de 40 hex): {entry['min_rev']!r}"
@@ -181,7 +552,7 @@ def load_registry(registry_path: Path) -> dict:
             )
         if "sunset_date" in entry:
             sunset_date = entry.get("sunset_date")
-            if not isinstance(sunset_date, str) or not ISO_DATE_RE.match(sunset_date.strip()):
+            if not isinstance(sunset_date, str) or not ISO_DATE_RE.fullmatch(sunset_date.strip()):
                 raise ValueError(
                     f"Entrada [deprecated_duplicates.{crate_name}] possui 'sunset_date' inválido "
                     f"(esperado YYYY-MM-DD): {sunset_date!r}"
@@ -235,11 +606,11 @@ def load_registry(registry_path: Path) -> dict:
         val = solidity_tc.get(field)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"Campo obrigatório [toolchain.solidity].{field} ausente ou vazio")
-    if not SEMVER_TAG_RE.match(solidity_tc["foundry_version"]):
+    if not SEMVER_TAG_RE.fullmatch(solidity_tc["foundry_version"]):
         raise ValueError(
             f"[toolchain.solidity].foundry_version inválido: {solidity_tc['foundry_version']!r}"
         )
-    if not SHA256_RE.match(solidity_tc["foundry_sha256"]):
+    if not is_strict_sha256_hex(solidity_tc["foundry_sha256"]):
         raise ValueError(
             f"[toolchain.solidity].foundry_sha256 inválido (esperado 64 hex minúsculos): "
             f"{solidity_tc['foundry_sha256']!r}"
@@ -1247,9 +1618,7 @@ def validate_workspaces(
                 )
                 continue
             exc_path = (
-                exc.get("path", "").strip().rstrip("/")
-                if isinstance(exc.get("path"), str)
-                else ""
+                exc.get("path", "").strip().rstrip("/") if isinstance(exc.get("path"), str) else ""
             )
             exc_wf = (
                 exc.get("ci_workflow", "").strip()
@@ -1433,13 +1802,13 @@ def validate_constitutional_manifest(
         )
     for sha_field in sha_fields:
         val = cm.get(sha_field, "")
-        if isinstance(val, str) and not SHA256_RE.match(val):
+        if isinstance(val, str) and not is_strict_sha256_hex(val):
             errors.append(
                 f"[constitutional_manifest].{sha_field} inválido (esperado 64 hex minúsculos): {val!r}"
             )
 
     min_core_rev = cm.get("min_arkhe_core_rev", "")
-    if isinstance(min_core_rev, str) and not GIT_REV_RE.match(min_core_rev):
+    if isinstance(min_core_rev, str) and not GIT_REV_RE.fullmatch(min_core_rev):
         errors.append(
             f"[constitutional_manifest].min_arkhe_core_rev inválido (esperado SHA Git de 40 hex): {min_core_rev!r}"
         )
@@ -1464,7 +1833,7 @@ def validate_constitutional_manifest(
                     f"esperado {expected_sha}, obtido {actual_sha}"
                 )
             try:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = strict_json_loads(raw.decode("utf-8"))
                 invariants = parsed.get("invariants", [])
                 if not isinstance(invariants, list) or len(invariants) != 18:
                     errors.append(
@@ -1491,7 +1860,7 @@ def validate_constitutional_manifest(
                 errors.append(f"Catálogo de idioma obrigatório ausente: {rel_locale}")
                 continue
             try:
-                catalog = json.loads(locale_path.read_text(encoding="utf-8"))
+                catalog = strict_json_loads(locale_path.read_text(encoding="utf-8"))
             except Exception as exc:
                 errors.append(f"JSON inválido em {rel_locale}: {exc}")
                 continue
@@ -1573,9 +1942,9 @@ def validate_constitutional_manifest(
     def _default_is_ancestor(ancestor_rev: str, descendant_rev: str) -> bool:
         if canonical_repo_root is None:
             return False
-        if not isinstance(ancestor_rev, str) or not GIT_REV_RE.match(ancestor_rev):
+        if not isinstance(ancestor_rev, str) or not GIT_REV_RE.fullmatch(ancestor_rev):
             return False
-        if not isinstance(descendant_rev, str) or not GIT_REV_RE.match(descendant_rev):
+        if not isinstance(descendant_rev, str) or not GIT_REV_RE.fullmatch(descendant_rev):
             return False
         proc = subprocess.run(
             [
@@ -1617,7 +1986,7 @@ def validate_constitutional_manifest(
             if "arkhe-chain" not in str(git_url):
                 continue
             rev = core_dep.get("rev")
-            if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+            if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                 errors.append(
                     f"{rel_path}: dependência arkhe-core deve fixar 'rev' Git completo de 40 hex (obtido: {rev!r})"
                 )
@@ -1853,7 +2222,7 @@ def validate_git_dependency_ancestry(
                     continue
                 target_repo = match.group(1)
                 rev = dep_spec.get("rev")
-                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path}: dependência git {dep_name!r} ({target_repo}) deve fixar "
                         f"'rev' completo de 40 hex (obtido: {rev!r})"
@@ -1957,7 +2326,7 @@ def validate_reserved_crate_min_rev_pins(
                     continue
 
                 rev = dep_spec.get("rev")
-                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                if not isinstance(rev, str) or not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path} [{section_name}]: dependência reservada {canonical_crate!r} "
                         f"({owner_repo}) deve fixar 'rev' completo de 40 hex >= min_rev={min_rev} "
@@ -2089,7 +2458,7 @@ def validate_reserved_crates_on_disk_and_main(
             )
 
         min_rev = spec["min_rev"].strip()
-        if not GIT_REV_RE.match(min_rev):
+        if not GIT_REV_RE.fullmatch(min_rev):
             errors.append(
                 f"Revisão min_rev inválida para crate reservado {crate_name!r} em {repo_name}: {min_rev!r}"
             )
@@ -2402,7 +2771,7 @@ def validate_cargo_git_pin_ancestry(
                 git_dir = clone_target
 
             for rel_path, section_name, dep_name, git_url, rev in repo_pins:
-                if not GIT_REV_RE.match(rev):
+                if not GIT_REV_RE.fullmatch(rev):
                     errors.append(
                         f"{rel_path} [{section_name}]: pino Git {dep_name!r} em {git_url!r} "
                         f"deve usar SHA de 40 caracteres hex (obtido: {rev!r})"
@@ -2476,9 +2845,7 @@ def validate_repository(
         registered_repos = {
             spec["repo"].strip()
             for spec in repositories_section.values()
-            if isinstance(spec, dict)
-            and isinstance(spec.get("repo"), str)
-            and spec["repo"].strip()
+            if isinstance(spec, dict) and isinstance(spec.get("repo"), str) and spec["repo"].strip()
         }
         if repo_name not in registered_repos:
             errors.append(
@@ -2906,7 +3273,7 @@ def validate_satellite_guard_workflow(
         return errors
 
     min_guard_rev = raw_min_rev.strip()
-    if not GIT_REV_RE.match(min_guard_rev):
+    if not GIT_REV_RE.fullmatch(min_guard_rev):
         return [
             "[registry].min_guard_workflow_rev inválido "
             f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
@@ -2980,7 +3347,7 @@ def validate_satellite_guard_workflow(
 
     valid_uses_shas: list[str] = []
     for ref_val in canonical_uses_refs:
-        if not GIT_REV_RE.match(ref_val):
+        if not GIT_REV_RE.fullmatch(ref_val):
             errors.append(
                 f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} fixa referência inválida "
                 f"{ref_val!r} em {CANONICAL_REUSABLE_GUARD_WORKFLOW} "
@@ -3001,7 +3368,7 @@ def validate_satellite_guard_workflow(
         )
     else:
         for reg_ref in registry_refs:
-            if not GIT_REV_RE.match(reg_ref):
+            if not GIT_REV_RE.fullmatch(reg_ref):
                 errors.append(
                     f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
                     f"registry_ref inválido {reg_ref!r} (esperado SHA Git de 40 hex minúsculos)"
@@ -3019,7 +3386,7 @@ def validate_satellite_guard_workflow(
                     f"[registry].min_guard_workflow_rev={min_guard_rev}"
                 )
 
-    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.match(ref)]
+    valid_registry_refs = [ref for ref in registry_refs if GIT_REV_RE.fullmatch(ref)]
     if (
         valid_registry_refs
         and canonical_repo_root is not None
@@ -3037,7 +3404,7 @@ def validate_satellite_guard_workflow(
         ):
             if _normalize_git_repo_key(git_url) != canonical_repo_key:
                 continue
-            if not GIT_REV_RE.match(rev):
+            if not GIT_REV_RE.fullmatch(rev):
                 continue
             paths_set, deps_set = cargo_revs_info.setdefault(rev, (set(), set()))
             paths_set.add(rel_path)
@@ -3272,7 +3639,7 @@ def validate_canonical_paths_and_main_reachability(
 
     checked_cache: dict[str, bool] = {}
     for label, rev in revs_to_check:
-        if not GIT_REV_RE.match(rev):
+        if not GIT_REV_RE.fullmatch(rev):
             errors.append(
                 f"Revisão mínima inválida em [{label}] para {repo_name} "
                 f"(esperado SHA Git de 40 hex): {rev!r}"
@@ -4140,10 +4507,10 @@ CANONICAL_SINGLE_HARNESS_PATHS: frozenset[str] = frozenset(
         "cognition/arkhe-runtime/arkhe_runtime/eval_runner.py",
     }
 )
-EVAL_MODULE_FILE_RE = re.compile(r"^eval_.+\.py$")
-EVAL_PACKAGE_DIR_RE = re.compile(r"^eval_.+$")
+EVAL_MODULE_FILE_RE = re.compile(r"\Aeval_.+\.py\Z")
+EVAL_PACKAGE_DIR_RE = re.compile(r"\Aeval_.+\Z")
 BESPOKE_BENCHMARK_SCAFFOLDING_RE = re.compile(
-    r"^(?!test_)(?:"
+    r"\A(?!test_)(?:"
     r"benchmark_scaffold.*|"
     r".*_benchmark_scaffold.*|"
     r".*_benchmark_harness.*|"
@@ -4151,7 +4518,7 @@ BESPOKE_BENCHMARK_SCAFFOLDING_RE = re.compile(
     r".*_eval_harness.*|"
     r".*_eval_runner.*|"
     r".*_eval_adapter.*"
-    r")\.py$"
+    r")\.py\Z"
 )
 SINGLE_HARNESS_WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]"})
 
@@ -4232,15 +4599,15 @@ class SingleHarnessRule:
             return False
         parts = Path(normalized).parts
         filename = parts[-1]
-        if EVAL_MODULE_FILE_RE.match(filename):
+        if EVAL_MODULE_FILE_RE.fullmatch(filename):
             return True
-        if BESPOKE_BENCHMARK_SCAFFOLDING_RE.match(filename):
+        if BESPOKE_BENCHMARK_SCAFFOLDING_RE.fullmatch(filename):
             return True
-        return any(EVAL_PACKAGE_DIR_RE.match(part) for part in parts[:-1])
+        return any(EVAL_PACKAGE_DIR_RE.fullmatch(part) for part in parts[:-1])
 
     def is_governed_eval_package_dir(self, dir_name: str) -> bool:
         """Identifica diretórios de pacote Python com prefixo `eval_*`."""
-        return bool(EVAL_PACKAGE_DIR_RE.match(dir_name))
+        return bool(EVAL_PACKAGE_DIR_RE.fullmatch(dir_name))
 
     @classmethod
     def from_registry(cls, registry: Mapping[str, Any] | None) -> SingleHarnessRule:
@@ -4712,8 +5079,8 @@ PREREG_PROTECTED_PROTOCOL_PATTERNS: tuple[str, ...] = (
 )
 PREREG_FORBIDDEN_SIGNATURE_SCHEMES: frozenset[str] = frozenset({"", "none", "unsigned"})
 PREREG_ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"locked", "superseded", "revoked"})
-PREREG_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
-PREREG_HEX_RE = re.compile(r"^[0-9a-f]+$")
+PREREG_ISO_UTC_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\Z", re.ASCII)
+PREREG_HEX_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 # Códigos determinísticos de violação do gate de integridade de pré-registro
 PREREG_MANIFEST_INVALID_JSON = "PREREG_MANIFEST_INVALID_JSON"
@@ -4814,9 +5181,7 @@ def compute_prereg_manifest_digest(payload: Mapping[str, Any]) -> str:
         "supersedes_manifest_sha256": payload.get("supersedes_manifest_sha256"),
         "signed_commit_sha": payload.get("signed_commit_sha"),
     }
-    serialized = json.dumps(
-        canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    serialized = jcs_canonical_bytes(canonical_payload)
     return hashlib.sha256(PREREG_PROTOCOL_SIGNATURE_DOMAIN + serialized).hexdigest()
 
 
@@ -4836,7 +5201,7 @@ def _normalize_prereg_rel_path(raw_path: Any) -> str | None:
 
 
 def _is_valid_nonzero_sha256(value: Any) -> bool:
-    return isinstance(value, str) and bool(SHA256_RE.match(value)) and value != "0" * 64
+    return is_strict_sha256_hex(value, allow_zero=False)
 
 
 def _verify_prereg_ed25519_signature(
@@ -4845,6 +5210,14 @@ def _verify_prereg_ed25519_signature(
     manifest_sha256: str,
 ) -> bool | None:
     """Verifica criptograficamente assinatura Ed25519 quando `cryptography` está disponível."""
+    if not _is_valid_nonzero_sha256(manifest_sha256):
+        return False
+    try:
+        pubkey_bytes = parse_strict_hex_bytes(pubkey_hex, expected_bytes=32)
+        signature_bytes = parse_strict_hex_bytes(signature_hex, expected_bytes=64)
+    except (F01JcsCanonicalizationError, ValueError):
+        return False
+
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -4852,9 +5225,9 @@ def _verify_prereg_ed25519_signature(
         return None
 
     try:
-        pubkey = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
+        pubkey = Ed25519PublicKey.from_public_bytes(pubkey_bytes)
         message = PREREG_PROTOCOL_SIGNATURE_DOMAIN + manifest_sha256.encode("ascii")
-        pubkey.verify(bytes.fromhex(signature_hex), message)
+        pubkey.verify(signature_bytes, message)
         return True
     except (InvalidSignature, ValueError):
         return False
@@ -4867,8 +5240,8 @@ def parse_prereg_protocol_manifest(
     """Analisa e valida o schema/digest/assinatura de um manifesto pré-registrado."""
     violations: list[PreregIntegrityViolation] = []
     try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        data = strict_json_loads(raw_text)
+    except (F01JcsCanonicalizationError, json.JSONDecodeError) as exc:
         violations.append(
             PreregIntegrityViolation(
                 code=PREREG_MANIFEST_INVALID_JSON,
@@ -4983,8 +5356,8 @@ def parse_prereg_protocol_manifest(
         )
 
     signed_commit_sha = data.get("signed_commit_sha")
-    if signed_commit_sha is not None and (
-        not isinstance(signed_commit_sha, str) or not GIT_REV_RE.match(signed_commit_sha)
+    if signed_commit_sha is not None and not is_strict_hex(
+        signed_commit_sha, expected_len=40, lowercase_only=True
     ):
         violations.append(
             PreregIntegrityViolation(
@@ -5058,12 +5431,9 @@ def parse_prereg_protocol_manifest(
                     detail=f"Esquema de assinatura ausente ou proibido: {scheme!r}.",
                 )
             )
-        if (
-            not isinstance(pubkey_hex, str)
-            or not pubkey_hex
-            or not PREREG_HEX_RE.match(pubkey_hex)
-            or set(pubkey_hex) == {"0"}
-        ):
+        if not is_strict_hex(pubkey_hex, lowercase_only=True, even_length=True) or set(
+            pubkey_hex
+        ) == {"0"}:
             sig_ok = False
             violations.append(
                 PreregIntegrityViolation(
@@ -5073,9 +5443,8 @@ def parse_prereg_protocol_manifest(
                 )
             )
         if (
-            not isinstance(sig_hex, str)
+            not is_strict_hex(sig_hex, lowercase_only=True, even_length=True)
             or len(sig_hex) < 64
-            or not PREREG_HEX_RE.match(sig_hex)
             or set(sig_hex) == {"0"}
         ):
             sig_ok = False
@@ -5086,7 +5455,7 @@ def parse_prereg_protocol_manifest(
                     detail="Campo 'signature.signature_hex' ausente, curto demais, inválido ou zerado.",
                 )
             )
-        if not isinstance(signed_at_utc, str) or not PREREG_ISO_UTC_RE.match(signed_at_utc):
+        if not isinstance(signed_at_utc, str) or not PREREG_ISO_UTC_RE.fullmatch(signed_at_utc):
             sig_ok = False
             violations.append(
                 PreregIntegrityViolation(

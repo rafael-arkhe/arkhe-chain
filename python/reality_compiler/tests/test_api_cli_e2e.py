@@ -2817,3 +2817,62 @@ def test_reality_compiler_ast_forbids_dollar_anchor_regexes() -> None:
         "Violações de âncora '$' ou '.match()' detectadas em python/reality_compiler/:\n"
         + "\n".join(violations)
     )
+
+
+def test_reality_compiler_ast_requires_allow_nan_false_on_json_dumps() -> None:
+    """Invariante AST: todo módulo de produção em `python/reality_compiler/` exige `allow_nan=False` em `json.dumps`."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    prod_modules = sorted(pkg_root.glob("*.py"))
+    expected_modules = {
+        "compiler_engine.py",
+        "diff_physics_backend.py",
+        "ir_contracts.py",
+        "service_cli.py",
+    }
+    found_names = {p.name for p in prod_modules}
+    assert expected_modules.issubset(found_names), (
+        f"Módulos esperados ausentes em {pkg_root}: {expected_modules - found_names}"
+    )
+
+    violations: list[str] = []
+    for module_path in prod_modules:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        json_module_aliases: set[str] = {"json"}
+        json_dumps_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "dumps":
+                        json_dumps_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            is_json_dumps = (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in json_module_aliases
+            ) or (isinstance(node.func, ast.Name) and node.func.id in json_dumps_aliases)
+            if not is_json_dumps:
+                continue
+
+            has_allow_nan_false = any(
+                kw.arg == "allow_nan"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_allow_nan_false:
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada json.dumps(...) sem allow_nan=False explícito."
+                )
+
+    assert violations == [], (
+        "Chamadas json.dumps sem allow_nan=False detectadas em python/reality_compiler/:\n"
+        + "\n".join(violations)
+    )

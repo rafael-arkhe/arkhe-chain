@@ -355,6 +355,15 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
     for vec in diff_vectors:
         vec_id = vec["id"]
         raw_diff = base_diff
+        if "remove_lines" in vec:
+            to_remove = {line.strip() for line in vec["remove_lines"]}
+            lines = raw_diff.splitlines()
+            filtered = [line for line in lines if line.strip() not in to_remove]
+            assert len(filtered) < len(lines), (
+                f"[{vec_id}] remove_lines não encontrou linhas alvo em base_valid_diff_all: "
+                f"{vec['remove_lines']}"
+            )
+            raw_diff = "\n".join(filtered) + "\n"
         if "prefix" in vec:
             raw_diff = vec["prefix"] + raw_diff
         if "append_lines" in vec:
@@ -502,12 +511,18 @@ def test_aux_slot_clear_and_overwrite_fail_closed() -> None:
     assert overwritten_errors, "Sobrescrita do slot 0 de ARM por ANGLE deve falhar a validação."
     assert any("arm" in err for err in overwritten_errors)
 
-    # 3. Limpar slot 1 (ANGLE) mantém ARM no slot 0 e remove ANGLE de additional_modes
+    # 3. Limpar slot 1 (ANGLE) mantém ARM no slot 0, remove ANGLE de additional_modes e falha fechado no schema Betaflight
     diff_cleared_angle = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 1 1 1 900 900 0 0\n"
     cleared_angle_profile = normalizer.normalize_diff_all(diff_cleared_angle)
     assert cleared_angle_profile["modes"]["arm"]["aux_channel"] == "AUX1"
     assert "additional_modes" not in cleared_angle_profile["modes"]
-    assert normalizer.validate_profile(cleared_angle_profile, normalizer.FC_PROFILE_SCHEMA) == []
+    cleared_angle_errors = normalizer.validate_profile(
+        cleared_angle_profile, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert cleared_angle_errors, (
+        "Limpeza do slot 1 de ANGLE com `900 900` deve falhar fechado em betaflight_diff_all."
+    )
+    assert any("modes" in err for err in cleared_angle_errors)
 
 
 @pytest.mark.parametrize(
@@ -1433,6 +1448,11 @@ def test_parity_vectors_pin_cd805df_and_exact_arkhe_fpv_gate_rule_ids() -> None:
         "bf_bypass_vbat_min_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
         "bf_bypass_vbat_warning_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
         "bf_bypass_vbat_warning_below_min": "BF_VBAT_CELL_LIMITS",
+        "vbat_sub_100_centivolts": "BF_VBAT_CELL_LIMITS",
+        "vbat_single_digit_min_3": "BF_VBAT_CELL_LIMITS",
+        "missing_feature_rx_serial": "BF_FEATURE_RX_SERIAL",
+        "missing_angle_mode": "BF_AUX_ANGLE_MODE",
+        "aux_out_of_bounds_angle_overwrite": "BF_AUX_ANGLE_MODE",
     }
     for vec_id, expected_rule in expected_rules.items():
         assert vec_id in by_id, f"Vetor obrigatório ausente: {vec_id}"
@@ -1581,3 +1601,342 @@ def test_verify_fpv_gate_parity_stdout_parser_rejects_non_strict_json_fail_close
     )
     with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
         parity_verifier.run_differential_binary_audit(minimal_vectors_rule, fake_binary)
+
+
+def test_betaflight_parity_strict_centivolts_rx_serial_angle_and_aux_bounds() -> None:
+    """Trava paridade estrita com arkhe-fpv-gate para VBAT, RX_SERIAL, ANGLE e faixas aux."""
+    # 1. Centivolts < 100 não podem ser reescalados (33 -> 0.33 V, 3 -> 0.03 V, 35 -> 0.35 V)
+    for field_key, raw_val, expected_v, err_path in (
+        ("vbat_min_cell_voltage", "33", 0.33, "battery.min_cell_voltage"),
+        ("vbat_min_cell_voltage", "3", 0.03, "battery.min_cell_voltage"),
+        ("vbat_warning_cell_voltage", "35", 0.35, "battery.warning_cell_voltage"),
+    ):
+        diff_vbat = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nset {field_key} = {raw_val}\n"
+        profile = normalizer.normalize_diff_all(diff_vbat)
+        prop_name = (
+            "min_cell_voltage" if field_key == "vbat_min_cell_voltage" else "warning_cell_voltage"
+        )
+        assert profile["battery"][prop_name] == expected_v
+        errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"{field_key}={raw_val} deveria falhar fechado no schema."
+        assert any(err_path in err for err in errors)
+
+    # 2. Ausência de `feature RX_SERIAL` no Betaflight deve falhar fechado na normalização
+    diff_without_rx_serial = "\n".join(
+        line
+        for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines()
+        if line.strip() != "feature RX_SERIAL"
+    )
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="RX_SERIAL"):
+        normalizer.normalize_diff_all(diff_without_rx_serial)
+
+    # 3. `aux` fora de [900, 2100] (diferente do sentinel 900 900) não é silenciado e falha no schema
+    for aux_line, expected_field in (
+        ("aux 1 1 1 1300 2200 0 0", "range_end"),
+        ("aux 1 1 1 800 1700 0 0", "range_start"),
+        ("aux 3 13 2 1700 2200 0 0", "range_end"),
+    ):
+        diff_oob = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\n{aux_line}\n"
+        oob_profile = normalizer.normalize_diff_all(diff_oob)
+        oob_errors = normalizer.validate_profile(oob_profile, normalizer.FC_PROFILE_SCHEMA)
+        assert oob_errors, f"Diretiva `{aux_line}` fora de [900, 2100] não pode ser silenciada."
+        assert any(expected_field in err for err in oob_errors)
+
+    # 4. Modo ANGLE ausente em betaflight_diff_all (mesmo com outro modo ativo) falha fechado
+    diff_only_beeper = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 1 1 1 1300 1700 0 0",
+        "aux 1 13 1 1300 1700 0 0",
+    )
+    beeper_profile = normalizer.normalize_diff_all(diff_only_beeper)
+    beeper_errors = normalizer.validate_profile(beeper_profile, normalizer.FC_PROFILE_SCHEMA)
+    assert beeper_errors, "betaflight_diff_all sem modo ANGLE deve falhar fechado."
+    assert any("modes.additional_modes" in err for err in beeper_errors)
+
+
+def test_fpv_gate_parity_diff_all_vectors() -> None:
+    """Valida todos os `diff_all_vectors` pinados, incluindo os 4 desvios de paridade corrigidos."""
+    bundle = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    base_diff = bundle["base_valid_diff_all"]
+    diff_vectors = bundle["diff_all_vectors"]
+    by_id = {vec["id"]: vec for vec in diff_vectors}
+
+    # Garante presença obrigatória dos 4 novos vetores negativos de paridade no contrato pinado
+    required_negative_vectors = {
+        "bf_bypass_vbat_min_cell_voltage_decivolts_33": ("schema_error", "BF_VBAT_CELL_LIMITS"),
+        "bf_bypass_vbat_min_cell_voltage_raw_volts_3": ("schema_error", "BF_VBAT_CELL_LIMITS"),
+        "bf_bypass_feature_rx_serial_disabled": ("parse_error", "BF_FEATURE_RX_SERIAL"),
+        "bf_bypass_aux_angle_out_of_pwm_bounds": ("schema_error", "BF_AUX_ANGLE_MODE"),
+    }
+    for vec_id, (expected_kind, expected_rule) in required_negative_vectors.items():
+        assert vec_id in by_id, f"Vetor negativo obrigatório ausente: {vec_id}"
+        assert by_id[vec_id]["expected"] == expected_kind
+        assert by_id[vec_id]["arkhe_fpv_gate_rule"] == expected_rule
+
+    for vec in diff_vectors:
+        vec_id = vec["id"]
+        raw_diff = base_diff
+        if "remove_lines" in vec:
+            to_remove = {line.strip() for line in vec["remove_lines"]}
+            lines = raw_diff.splitlines()
+            filtered = [line for line in lines if line.strip() not in to_remove]
+            assert len(filtered) < len(lines), (
+                f"[{vec_id}] remove_lines não encontrou linhas alvo em base_valid_diff_all: "
+                f"{vec['remove_lines']}"
+            )
+            raw_diff = "\n".join(filtered) + "\n"
+        if "prefix" in vec:
+            raw_diff = vec["prefix"] + raw_diff
+        if "append_lines" in vec:
+            raw_diff = raw_diff.rstrip("\n") + "\n" + "\n".join(vec["append_lines"]) + "\n"
+
+        expected = vec["expected"]
+        if expected == "parse_error":
+            with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+                normalizer.normalize_diff_all(raw_diff, require_rust_gate=False)
+        elif expected == "schema_error":
+            profile = normalizer.normalize_diff_all(raw_diff, require_rust_gate=False)
+            errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+            assert errors, f"[{vec_id}] esperado erro fail-closed, obtido errors=[]."
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert any(needle in err for err in errors), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {errors}"
+                )
+        elif expected == "valid":
+            profile = normalizer.normalize_diff_all(raw_diff, require_rust_gate=False)
+            assert normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA) == []
+        else:
+            pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
+
+    # Rede de segurança adicional: ausência completa de `feature RX_SERIAL` em Betaflight falha fechado
+    diff_without_rx_serial_feature = "\n".join(
+        line
+        for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines()
+        if line.strip() != "feature RX_SERIAL"
+    )
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="BF_FEATURE_RX_SERIAL"):
+        normalizer.normalize_diff_all(diff_without_rx_serial_feature, require_rust_gate=False)
+
+    # Rede de segurança adicional: `dir=2` na diretiva `aux` falha fechado em paridade com betaflight_elrs.rs
+    diff_invalid_aux_dir = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 1 1 1 1300 1700 2 0\n"
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="BF_PARSE_ERROR"):
+        normalizer.normalize_diff_all(diff_invalid_aux_dir, require_rust_gate=False)
+
+    # Se o binário `arkhe-fpv-gate` estiver disponível no ambiente, valida auditoria diferencial real
+    real_gate_bin = normalizer.discover_arkhe_fpv_gate_bin()
+    if real_gate_bin is not None:
+        diff_errors = parity_verifier.run_differential_binary_audit(bundle, real_gate_bin)
+        assert diff_errors == [], (
+            f"Drift diferencial detectado contra {real_gate_bin}: {diff_errors}"
+        )
+
+
+def test_normalizer_delegates_to_arkhe_fpv_gate_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida delegação segura a `arkhe-fpv-gate` e bloqueio fail-closed sob `ARKHE_FPV_REQUIRE_RUST_GATE=1`."""
+    missing_bin = tmp_path / "missing-arkhe-fpv-gate"
+
+    # 1. Ausência do binário sob `ARKHE_FPV_REQUIRE_RUST_GATE=1` deve falhar fechado na API Python
+    monkeypatch.setenv(normalizer.ENV_REQUIRE_RUST_GATE, "1")
+    monkeypatch.setenv(normalizer.ENV_FPV_GATE_BIN, str(missing_bin))
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+
+    # 2. Ausência do binário sob `--require-rust-gate` deve falhar fechado na CLI
+    safe_file = tmp_path / "safe_bf.txt"
+    safe_file.write_text(VALID_BETAFLIGHT_DIFF_ALL, encoding="utf-8")
+    cli_missing = subprocess.run(
+        [
+            sys.executable,
+            str(NORMALIZER_SCRIPT),
+            str(safe_file),
+            "--require-rust-gate",
+            "--arkhe-fpv-gate-bin",
+            str(missing_bin),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_missing.returncode != 0
+    assert "FAIL_CLOSED:" in cli_missing.stderr
+
+    # 3. Valor inválido em `ARKHE_FPV_REQUIRE_RUST_GATE` deve falhar fechado
+    monkeypatch.setenv(normalizer.ENV_REQUIRE_RUST_GATE, "maybe")
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+
+    # 4. Delegação via subprocesso seguro (`shell=False`, timeout explícito) com stub controlado
+    fake_bin = tmp_path / "fake-arkhe-fpv-gate"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv(normalizer.ENV_REQUIRE_RUST_GATE, "1")
+    monkeypatch.setenv(normalizer.ENV_FPV_GATE_BIN, str(fake_bin))
+
+    valid_parse_json = json.dumps(
+        {
+            "features_enabled": ["RX_SERIAL"],
+            "features_disabled": [],
+            "serial_ports": [
+                {
+                    "uart_id": 0,
+                    "function_mask": 64,
+                    "msp_baud": 115200,
+                    "gps_baud": 57600,
+                    "telemetry_baud": 0,
+                    "blackbox_baud": 115200,
+                }
+            ],
+            "channel_map": "AETR1234",
+            "aux_rules": [
+                {
+                    "slot_index": 0,
+                    "mode_id": 0,
+                    "aux_channel": 0,
+                    "range_start": 1700,
+                    "range_end": 2100,
+                    "dir": 0,
+                }
+            ],
+            "settings": {
+                "serialrx_provider": "CRSF",
+                "motor_pwm_protocol": "DSHOT600",
+                "failsafe_procedure": "DROP",
+                "vbat_min_cell_voltage": "330",
+                "vbat_warning_cell_voltage": "350",
+            },
+            "props_off_failsafe_marker": False,
+        }
+    )
+    valid_audit_json = json.dumps({"passed": True, "failed_rule_ids": []})
+
+    recorded_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_calls.append((cmd, kwargs))
+        assert kwargs.get("shell") is False
+        assert kwargs.get("timeout") == 7.5
+        if "--parse-diff-only" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=valid_parse_json, stderr=""
+            )
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=valid_audit_json, stderr=""
+        )
+
+    monkeypatch.setattr(normalizer.subprocess, "run", _fake_run_ok)
+    delegated_profile = normalizer.normalize_diff_all(
+        VALID_BETAFLIGHT_DIFF_ALL,
+        rust_gate_timeout_s=7.5,
+    )
+    assert delegated_profile["firmware"]["family"] == "Betaflight"
+    assert len(recorded_calls) == 2
+    assert "--parse-diff-only" in recorded_calls[0][0]
+    assert "audit-flight" in recorded_calls[1][0]
+    assert "--radio" in recorded_calls[1][0]
+
+    # iNav não deve invocar o binário Betaflight `arkhe-fpv-gate`
+    recorded_calls.clear()
+    inav_profile = normalizer.normalize_diff_all(VALID_INAV_DIFF_ALL)
+    assert inav_profile["firmware"]["family"] == "iNav"
+    assert recorded_calls == []
+
+    # 5. Falha fechada em reprovação normativa (`rc=2`) do `arkhe-fpv-gate audit-flight`
+    def _fake_run_reject(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--parse-diff-only" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=valid_parse_json, stderr=""
+            )
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=2,
+            stdout=json.dumps({"passed": False, "failed_rule_ids": ["BF_AUX_ANGLE_MODE"]}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(normalizer.subprocess, "run", _fake_run_reject)
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="BF_AUX_ANGLE_MODE"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+
+    # 6. Falha fechada em divergência semântica entre Rust `--parse-diff-only` e projetor Python
+    divergent_parse_json = valid_parse_json.replace('"DSHOT600"', '"DSHOT300"')
+
+    def _fake_run_divergent(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=divergent_parse_json, stderr=""
+        )
+
+    monkeypatch.setattr(normalizer.subprocess, "run", _fake_run_divergent)
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="divergência semântica"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+
+    # 7. Falha fechada em timeout explícito do subprocesso
+    def _fake_run_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(normalizer.subprocess, "run", _fake_run_timeout)
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="timeout"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL, rust_gate_timeout_s=1.0)
+
+    # 8. Falha fechada em JSON não estrito (chaves duplicadas) retornado pelo subprocesso
+    def _fake_run_dup_json(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout='{"passed": true, "passed": false}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(normalizer.subprocess, "run", _fake_run_dup_json)
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+
+    # 9. Integração real fim-a-fim via CLI quando o binário compilado `arkhe-fpv-gate` existe
+    monkeypatch.undo()
+    real_gate_bin = normalizer.discover_arkhe_fpv_gate_bin()
+    if real_gate_bin is not None:
+        cli_ok = subprocess.run(
+            [
+                sys.executable,
+                str(NORMALIZER_SCRIPT),
+                str(safe_file),
+                "--validate",
+                "--require-rust-gate",
+                "--arkhe-fpv-gate-bin",
+                str(real_gate_bin),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_ok.returncode == 0, cli_ok.stderr
+        parsed_cli = json.loads(cli_ok.stdout)
+        assert parsed_cli["failsafe"]["procedure"] == "DROP"
+
+        # Sem ANGLE mode, Python puro sem --validate aceitaria, mas `arkhe-fpv-gate` em modo estrito bloqueia
+        no_angle_file = tmp_path / "no_angle_bf.txt"
+        no_angle_file.write_text(
+            VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 1 1 1 900 900 0 0\n",
+            encoding="utf-8",
+        )
+        cli_blocked = subprocess.run(
+            [
+                sys.executable,
+                str(NORMALIZER_SCRIPT),
+                str(no_angle_file),
+                "--require-rust-gate",
+                "--arkhe-fpv-gate-bin",
+                str(real_gate_bin),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_blocked.returncode != 0
+        assert "FAIL_CLOSED:" in cli_blocked.stderr
+        assert "BF_AUX_ANGLE_MODE" in cli_blocked.stderr

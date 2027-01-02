@@ -4,6 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -161,6 +162,80 @@ pub enum LedgerError {
         "FAIL_CLOSED: violação de contrato de schema (schema drift / DB-T10) na tabela '{table}': {detail}"
     )]
     SchemaDriftViolation { table: &'static str, detail: String },
+    #[error(
+        "FAIL_CLOSED: conflito de serialização SSI / write skew (DB-T06) entre '{tx1_id}' e '{tx2_id}': {detail}"
+    )]
+    SerializationConflict {
+        tx1_id: String,
+        tx2_id: String,
+        detail: String,
+    },
+}
+
+/// Valida de forma fail-closed (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`) se duas
+/// transações concorrentes sob isolamento `SERIALIZABLE` (SSI) formam um ciclo de
+/// rw-antidependência (*write skew*): `R(tx1) ∩ W(tx2) ≠ ∅` e `R(tx2) ∩ W(tx1) ≠ ∅`.
+///
+/// Retorna `Err(LedgerError::SerializationConflict { .. })` determinístico quando um ciclo
+/// de *write skew* é detectado ou quando identificadores/chaves inválidos impedem a prova de
+/// serializabilidade, abortando `tx2` de forma fail-closed.
+pub fn verify_serializable_write_skew(
+    tx1_id: &str,
+    tx1_read_set: &[&str],
+    tx1_write_set: &[&str],
+    tx2_id: &str,
+    tx2_read_set: &[&str],
+    tx2_write_set: &[&str],
+) -> Result<(), LedgerError> {
+    if tx1_id.trim().is_empty() || tx2_id.trim().is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: "identificador de transação vazio ou em branco impede prova SSI".to_string(),
+        });
+    }
+
+    fn validate_set<'a>(
+        tx1_id: &str,
+        tx2_id: &str,
+        label: &'static str,
+        keys: &[&'a str],
+    ) -> Result<BTreeSet<&'a str>, LedgerError> {
+        let mut set = BTreeSet::new();
+        for key in keys {
+            if key.trim().is_empty() {
+                return Err(LedgerError::SerializationConflict {
+                    tx1_id: tx1_id.to_string(),
+                    tx2_id: tx2_id.to_string(),
+                    detail: format!("chave vazia ou em branco em {label} impede prova SSI"),
+                });
+            }
+            set.insert(*key);
+        }
+        Ok(set)
+    }
+
+    let r1 = validate_set(tx1_id, tx2_id, "tx1_read_set", tx1_read_set)?;
+    let w1 = validate_set(tx1_id, tx2_id, "tx1_write_set", tx1_write_set)?;
+    let r2 = validate_set(tx1_id, tx2_id, "tx2_read_set", tx2_read_set)?;
+    let w2 = validate_set(tx1_id, tx2_id, "tx2_write_set", tx2_write_set)?;
+
+    let r1_w2: Vec<&str> = r1.intersection(&w2).copied().collect();
+    let r2_w1: Vec<&str> = r2.intersection(&w1).copied().collect();
+
+    if !r1_w2.is_empty() && !r2_w1.is_empty() {
+        return Err(LedgerError::SerializationConflict {
+            tx1_id: tx1_id.to_string(),
+            tx2_id: tx2_id.to_string(),
+            detail: format!(
+                "ciclo rw-antidependência detectado (R({tx1_id})∩W({tx2_id})=[{}], R({tx2_id})∩W({tx1_id})=[{}]); {tx2_id} abortada",
+                r1_w2.join(", "),
+                r2_w1.join(", "),
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
