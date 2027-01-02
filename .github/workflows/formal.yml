@@ -347,36 +347,59 @@ jobs:
           import sys
 
           ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-          FORBIDDEN_AXIOMS = ("sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler")
-          AXIOM_LINE_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
+          FORBIDDEN_AXIOMS = {"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"}
 
           text = sys.stdin.read()
-          errors = []
-          matched_lines = 0
-          for line in text.splitlines():
-              match = AXIOM_LINE_RE.search(line)
-              if match:
-                  matched_lines += 1
-                  axioms = [ax.strip() for ax in match.group(1).split(",") if ax.strip()]
-                  disallowed = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
-                  if disallowed:
-                      errors.append(
-                          f"Axioma(s) fora da allowlist {sorted(ALLOWED_AXIOMS)}: {disallowed} em: {line.strip()}"
-                      )
+          if not text.strip():
+              print("::error::Saída vazia de #print axioms nas provas formais", file=sys.stderr)
+              sys.exit(1)
+
+          entries: list[str] = []
+          for raw_line in text.splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if entries and (
+                  entries[-1].endswith("depends on axioms:")
+                  or ("[" in entries[-1] and "]" not in entries[-1])
+              ):
+                  entries[-1] = f"{entries[-1]} {line}"
               else:
-                  for forbidden in FORBIDDEN_AXIOMS:
-                      if forbidden in line:
-                          errors.append(f"Axioma proibido '{forbidden}' detectado em: {line.strip()}")
+                  entries.append(line)
 
-          if matched_lines == 0:
-              errors.append(
-                  "Nenhuma linha 'depends on axioms: [...]' emitida por #print axioms (fail-closed)."
-              )
+          depends_re = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
+          no_axioms_re = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
 
-          if errors:
-              for err in errors:
+          checked = 0
+          violations: list[str] = []
+          for entry in entries:
+              if no_axioms_re.match(entry):
+                  checked += 1
+                  continue
+              match = depends_re.match(entry)
+              if not match:
+                  violations.append(f"Linha inesperada em #print axioms: {entry}")
+                  continue
+              checked += 1
+              theorem = match.group(1)
+              axioms = [ax.strip() for ax in match.group(2).split(",") if ax.strip()]
+              disallowed = [
+                  ax for ax in axioms if ax in FORBIDDEN_AXIOMS or ax not in ALLOWED_AXIOMS
+              ]
+              if disallowed:
+                  violations.append(f"{theorem}: axiomas não permitidos {disallowed}")
+
+          if checked == 0:
+              print("::error::Nenhum teorema verificado na saída de #print axioms", file=sys.stderr)
+              sys.exit(1)
+          if violations:
+              for err in violations:
                   print(f"::error::{err}", file=sys.stderr)
               sys.exit(1)
+          print(
+              f"OK: {checked} teoremas verificados apenas com axiomas padrão "
+              f"{sorted(ALLOWED_AXIOMS)}"
+          )
           PY
 
   live-arkhe-lean-ffi-differential:
