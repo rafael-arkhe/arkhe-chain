@@ -250,6 +250,37 @@
       "expected": "schema_error",
       "expected_error_substring": "battery.warning_cell_voltage",
       "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_decivolts_33",
+      "description": "vbat_min_cell_voltage em centivolts Betaflight 4.x igual a 33 (0.33 V) não pode ser mascarado como 3.3 V por divisão por 10.",
+      "append_lines": ["set vbat_min_cell_voltage = 33"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_vbat_min_cell_voltage_raw_volts_3",
+      "description": "vbat_min_cell_voltage em centivolts Betaflight 4.x igual a 3 (0.03 V) não pode ser mascarado como 3.0 V bruto.",
+      "append_lines": ["set vbat_min_cell_voltage = 3"],
+      "expected": "schema_error",
+      "expected_error_substring": "battery.min_cell_voltage",
+      "arkhe_fpv_gate_rule": "BF_VBAT_CELL_LIMITS"
+    },
+    {
+      "id": "bf_bypass_feature_rx_serial_disabled",
+      "description": "Desabilitar feature RX_SERIAL (feature -RX_SERIAL) deve falhar fechado em paridade com BF_FEATURE_RX_SERIAL.",
+      "append_lines": ["feature -RX_SERIAL"],
+      "expected": "parse_error",
+      "arkhe_fpv_gate_rule": "BF_FEATURE_RX_SERIAL"
+    },
+    {
+      "id": "bf_bypass_aux_angle_out_of_pwm_bounds",
+      "description": "Faixa aux de ANGLE fora de [900, 2100] (1700..2200) não pode ser descartada silenciosamente com continue.",
+      "append_lines": ["aux 1 1 1 1700 2200 0 0"],
+      "expected": "schema_error",
+      "expected_error_substring": "modes.additional_modes",
+      "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
     }
   ],
   "radio_profile_vectors": [

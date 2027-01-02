@@ -11,7 +11,9 @@ import argparse
 import functools
 import json
 import math
+import os
 import re
+import shutil
 import sys
 import unicodedata
 from pathlib import Path
@@ -25,6 +27,13 @@ RADIO_PROFILE_SCHEMA = "radio-profile.v1.schema.json"
 BUNDLE_SCHEMA = "flight-profile-bundle.v1.schema.json"
 PARITY_VECTORS_SCHEMA = "fpv-gate-parity-vectors.v1.schema.json"
 PARITY_VECTORS_FILE = "fpv-gate-parity-vectors.v1.json"
+
+ENV_REQUIRE_RUST_GATE = "ARKHE_FPV_REQUIRE_RUST_GATE"
+ENV_FPV_GATE_BIN = "ARKHE_FPV_GATE_BIN"
+DEFAULT_RUST_GATE_TIMEOUT_SECONDS = 15.0
+
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
 
 _HEADER_RE = re.compile(
     r"^#\s*(?P<family>Betaflight|INAV|iNav)\s*/\s*(?P<board>[A-Za-z0-9_.-]+)"
@@ -61,6 +70,49 @@ class FlightConfigNormalizationError(ValueError):
 
 class FlightConfigValidationError(ValueError):
     """Erro fail-closed disparado quando o perfil JSON viola o JSON Schema normativo."""
+
+
+def is_rust_gate_required(explicit: bool | None = None) -> bool:
+    """Retorna se o modo estrito de delegação ao binário `arkhe-fpv-gate` está ativo."""
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get(ENV_REQUIRE_RUST_GATE)
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSY_ENV_VALUES:
+        return False
+    raise FlightConfigNormalizationError(
+        f"FAIL_CLOSED: valor inválido para `{ENV_REQUIRE_RUST_GATE}`: {raw!r} "
+        "(esperado 1/true/yes/on ou 0/false/no/off)."
+    )
+
+
+def discover_arkhe_fpv_gate_bin(explicit_bin: Path | None = None) -> Path | None:
+    """Localiza o binário canônico `arkhe-fpv-gate` sem fallback silencioso quando explicitado."""
+    if explicit_bin is not None:
+        return explicit_bin if explicit_bin.is_file() else None
+
+    env_bin = os.environ.get(ENV_FPV_GATE_BIN)
+    if env_bin is not None and env_bin.strip():
+        candidate = Path(env_bin.strip())
+        return candidate if candidate.is_file() else None
+
+    sibling = REPO_ROOT.parent / "arkhe-os"
+    for profile in ("release", "debug"):
+        candidate = sibling / "target" / profile / "arkhe-fpv-gate"
+        if candidate.is_file():
+            return candidate
+
+    which_bin = shutil.which("arkhe-fpv-gate")
+    if which_bin:
+        candidate = Path(which_bin)
+        if candidate.is_file():
+            return candidate
+
+    return None
 
 
 @functools.lru_cache(maxsize=4)
@@ -215,7 +267,13 @@ def _normalize_cell_voltage(raw: str, field_name: str) -> float:
     return float(value)
 
 
-def normalize_diff_all(raw_text: str) -> dict[str, Any]:
+def normalize_diff_all(
+    raw_text: str,
+    *,
+    require_rust_gate: bool | None = None,
+    rust_gate_bin: Path | None = None,
+    rust_gate_timeout_s: float = DEFAULT_RUST_GATE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     """Normaliza uma saída textual `diff all` de Betaflight ou iNav para JSON estruturado.
 
     Mantém semântica estritamente fail-closed alinhada ao núcleo `arkhe-fpv-gate`:
@@ -825,6 +883,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SCHEMAS_DIR,
         help="Diretório contendo os JSON Schemas normativos fechados.",
     )
+    parser.add_argument(
+        "--require-rust-gate",
+        action="store_true",
+        help=(
+            "Ativa o modo estrito exigindo delegação normativa ao binário canônico "
+            "`arkhe-fpv-gate` para `Betaflight diff all` (também ativável via "
+            f"`{ENV_REQUIRE_RUST_GATE}=1`)."
+        ),
+    )
+    parser.add_argument(
+        "--arkhe-fpv-gate-bin",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho explícito do binário `arkhe-fpv-gate` "
+            f"(sobrescreve `{ENV_FPV_GATE_BIN}` e descoberta automática)."
+        ),
+    )
+    parser.add_argument(
+        "--rust-gate-timeout",
+        type=float,
+        default=DEFAULT_RUST_GATE_TIMEOUT_SECONDS,
+        help="Timeout explícito em segundos para invocação do subprocesso `arkhe-fpv-gate`.",
+    )
     return parser
 
 
@@ -847,7 +929,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             rendered = json.dumps(bundle_payload, indent=2, ensure_ascii=False) + "\n"
         else:
-            normalized = normalize_diff_all(raw_text)
+            normalized = normalize_diff_all(
+                raw_text,
+                require_rust_gate=True if args.require_rust_gate else None,
+                rust_gate_bin=args.arkhe_fpv_gate_bin,
+                rust_gate_timeout_s=args.rust_gate_timeout,
+            )
             if args.validate:
                 validate_or_raise(
                     normalized,
