@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import http from 'node:http';
 import { sign, verify, createHash, generateKeyPairSync } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -8,6 +8,10 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 
 process.env.ARKHE_ENTERPRISE_PHASE = 'external';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-'));

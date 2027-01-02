@@ -1,4 +1,4 @@
-import { govState, govRead, govCreate, govSettings, govChallenge, govAction, govExport, govPilot } from './govtech.mjs';
+import { govState, govRead, govCreate, govSettings, govChallenge, govAction, govExport, govPilot, govVerifyReceipt } from './govtech.mjs';
 import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
 import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
@@ -17,7 +17,7 @@ import {
   extractClientIp,
   verifyLoginTurnstile,
 } from './auth-protection.mjs';
-import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
+import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise, verifyEnterpriseProfileReceipt } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
@@ -515,13 +515,15 @@ async function dispatch(request, segments = []) {
       if (segments.length === 3 && method === 'GET') return json(govRead(user, segments[2]));
       if (segments.length === 4) {
         if (segments[3] === 'challenge' && method === 'GET') return json(govChallenge(user, segments[2]));
-        if (segments[3] === 'action' && method === 'POST') return json(govAction(user, segments[2], await body(request)));
+        if (segments[3] === 'action' && method === 'POST') return json(await govAction(user, segments[2], await body(request)));
+        if (segments[3] === 'verify' && method === 'GET') return json(govVerifyReceipt(user, segments[2]));
         if (segments[3] === 'export' && method === 'GET') return json(govExport(user, segments[2]), 200, { 'Content-Disposition': `attachment; filename="arkhe-govtech-${segments[2]}.json"` });
       }
     }
     if (path === 'enterprise/receipts/policy' && method === 'GET') return json(pixPolicy(user));
     if (path === 'enterprise/receipts/verify' && method === 'POST') return json(await evaluatePixReceipt(user, await body(request)));
     if (path === 'enterprise' && method === 'GET') return json(enterpriseState(user));
+    if (path === 'enterprise/verify' && method === 'GET') return json(verifyEnterpriseProfileReceipt(user));
     if (path === 'enterprise/personas' && method === 'POST') return json(savePersonas(user, await body(request)));
     if (path === 'enterprise/preview' && method === 'POST') return json(previewEnterprise(user, await body(request), request.headers.get('idempotency-key') ?? undefined));
     if (path === 'enterprise/representation/challenge' && method === 'POST') return json(representationChallenge(user, await body(request)));
@@ -886,7 +888,7 @@ async function dispatch(request, segments = []) {
           const data = await body(request);
           return json(challenge(user, id, data.action, { reason: data.reason }));
         }
-        if (segments[2] === 'transition' && method === 'POST') return json(transition(user, id, await body(request)));
+        if (segments[2] === 'transition' && method === 'POST') return json(await transition(user, id, await body(request)));
         if (segments[2] === 'publish' && method === 'POST') return json(await publish(user, id));
         if (segments[2] === 'reconcile' && method === 'POST') return json(reconcile(user, id, await body(request)));
       }

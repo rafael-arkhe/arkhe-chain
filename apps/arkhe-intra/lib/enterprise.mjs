@@ -7,6 +7,11 @@ import { normalizeCnpj, validCnpj } from './cnpj.mjs';
 export { validCnpj } from './cnpj.mjs';
 import { requireRepresentation, representationPolicy } from './enterprise-representation.mjs';
 import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
+import {
+  createRuntimeClientFromEnv,
+  validateRuntimeClient,
+  verifyRuntimeReceiptWithWasm,
+} from './runtime-client.mjs';
 
 /**
  * Contrato de expurgo determinístico por TTL nas tabelas mutáveis do fluxo Enterprise
@@ -163,7 +168,7 @@ export function previewEnterprise(user, input, requestKey) {
   return response;
   });
 }
-export async function commitEnterprise(user, input) {
+export async function commitEnterprise(user, input, { runtimeClient } = {}) {
   owner(user); enterpriseTables(); purgeExpiredEnterpriseRecords(db(), Date.now()); demand(input.confirm === true, 400, 'Confirme explicitamente o preview.');
   demand(input.representation_basis === undefined, 403, 'A base de representação deve ser verificada pelo servidor.');
   demand(!profile(), 409, 'A organização já possui um perfil imutável.');
@@ -172,6 +177,26 @@ export async function commitEnterprise(user, input) {
   const initialConfiguration = JSON.parse(initial.value);
   requireRepresentation(user, initialConfiguration, input.representationId, initial.hash);
   const identityEvidence = await verifyCnpjRegistry(initialConfiguration, initial.hash);
+
+  // Mediação obrigatória via arkhe-runtime-client (/v1 -> ContainmentGate -> WormGraph), fail-closed.
+  const client = runtimeClient ? validateRuntimeClient(runtimeClient) : createRuntimeClientFromEnv();
+  const runtimeReceipt = await client.submitProtectedTransition({
+    app: 'arkhe-enterprise',
+    intentType: 'EnterpriseProfileCommit',
+    action: 'commit_enterprise',
+    actorId: user.id,
+    actorRole: user.role,
+    resourceId: initialConfiguration.cnpj,
+    digest: initial.hash,
+    payload: {
+      sectorId: initialConfiguration.sectorId,
+      sectorVersion: initialConfiguration.sectorVersion,
+      representationId: input.representationId,
+      registrySource: identityEvidence.source,
+      registryResponseHash: identityEvidence.responseHash,
+    },
+  });
+
   return transaction(() => {
     demand(!profile(), 409, 'A organização já possui um perfil imutável.');
     const row = db().prepare('SELECT * FROM enterprise_previews WHERE user_id=?').get(user.id);
@@ -180,7 +205,15 @@ export async function commitEnterprise(user, input) {
     const representation_basis = requireRepresentation(user, configuration, input.representationId, row.hash);
     const sector = sectors.find(value => value.id === configuration.sectorId);
     demand(sector && hash(sector) === configuration.sectorHash, 409, 'O catálogo mudou. Gere um novo preview.');
-    const value = { ...configuration, identityEvidence, representation_basis, confirmedBy: user.id, confirmedAt: new Date().toISOString(), previewHash: row.hash };
+    const value = {
+      ...configuration,
+      identityEvidence,
+      representation_basis,
+      runtimeReceipt,
+      confirmedBy: user.id,
+      confirmedAt: new Date().toISOString(),
+      previewHash: row.hash,
+    };
     db().prepare('INSERT INTO enterprise_profile VALUES(1,?)').run(JSON.stringify(value));
     db().prepare('DELETE FROM enterprise_previews').run();
     appendEvent(user.id, 'enterprise-profile-confirmed', null, {
@@ -194,7 +227,29 @@ export async function commitEnterprise(user, input) {
       powersVerified: representation_basis.powers_verified,
       externalTimestamp: representation_basis.external_timestamp,
       custodyReceiptId: representation_basis.custody.receipt_id,
+      runtimeRecordHash: runtimeReceipt.record_hash,
     });
     return value;
   });
+}
+
+export function verifyEnterpriseProfileReceipt(user, { verifyWasm } = {}) {
+  authenticated(user);
+  enterpriseTables();
+  const current = profile();
+  demand(current?.runtimeReceipt, 422, 'Perfil Enterprise sem recibo de admissão do arkhe-runtime.');
+  const report = verifyRuntimeReceiptWithWasm({
+    receipt: current.runtimeReceipt,
+    expectedPayload: {
+      cnpj: current.cnpj,
+      previewHash: current.previewHash,
+      sectorId: current.sectorId,
+    },
+    wasm: verifyWasm,
+  });
+  return {
+    ...report,
+    cnpj: current.cnpj,
+    previewHash: current.previewHash,
+  };
 }

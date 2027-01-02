@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createHashChainIntegrityChecker, db, runSchemaInitOnce, transaction } from './store.mjs';
-import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
+import {
+  createRuntimeClientFromEnv,
+  validateRuntimeClient,
+  verifyRuntimeReceiptWithWasm,
+} from './runtime-client.mjs';
 import {
   DAY_MS,
   DEFAULT_GOVTECH_RETENTION_DAYS,
@@ -230,37 +234,177 @@ export function govChallenge(user,id) {
   const statement=JSON.stringify({domain:'arkhe-govtech/review/v1',caseId:c.id,revision:c.revision,proposalDigest:c.digest,policyDigest:proof.policyDigest,policyRevision:proof.policyRevision,reviewer:user.id,verdict:'approve',expires:Date.now()+300000});
   return {statement,proof};
 }
-export function govAction(user,id,input) {
-  init(); return transaction(()=>{
-    const c=read(user,id);fail(input.revision===c.revision,409,'Processo alterado; atualize antes de continuar.');
-    if(input.action==='submit') {
-      fail(user.id===c.authorId&&c.status==='draft',403,'Somente o autor pode enviar um rascunho.');
-      c.proof=validate(user,c);c.status='review';
-    } else if(input.action==='approve') {
-      fail(elevated(user)&&user.id!==c.authorId,403,'A revisão exige pessoa diferente do proponente.');fail(c.status==='review',409,'Estado inválido para aprovação.');
-      const proof=validate(user,c); let s;try{s=JSON.parse(input.statement);}catch{fail(false,400,'Desafio inválido.');}
-      fail(s.domain==='arkhe-govtech/review/v1'&&s.caseId===id&&s.revision===c.revision&&s.proposalDigest===c.digest&&s.policyDigest===proof.policyDigest&&s.policyRevision===proof.policyRevision&&s.reviewer===user.id&&s.verdict==='approve'&&Number.isSafeInteger(s.expires)&&s.expires>Date.now()&&s.expires<=Date.now()+300000,409,'Desafio expirado ou divergente.');
-      fail(verifySignature(input.statement,input.signature,user.publicKey),403,'Assinatura Ed25519 inválida.');
-      c.review={statement:input.statement,signature:input.signature,publicKey:user.publicKey,reviewer:user.id,at:new Date().toISOString()};c.proof=proof;c.status='authorized';
-    } else if(input.action==='reject') {
-      fail(elevated(user)&&user.id!==c.authorId&&c.status==='review',403,'Rejeição exige revisão independente.');
-      c.rejection=redactPiiText(text(input.reason,5,1000,'motivo')).text;c.status='rejected';
-    } else if(input.action==='execute') {
-      fail(user.role==='owner',403,'Execução exige governança.');
-      if(c.status==='executed') return c;
-      fail(c.status==='authorized',409,'Processo sem autorização.');const proof=validate(user,c);
-      fail(c.review&&c.proof.policyDigest===proof.policyDigest,409,'Política alterada; solicite nova revisão.');
-      // Local effect + journal + evidence share one SQLite transaction. No remote exactly-once claim.
-      const release=externalRelease();
-      fail(release.released===false,409,'Efeito externo não habilitado.');
-      const operationId=hash('arkhe-govtech/operation/v1\n'+c.id+'\n'+c.digest);
-      c.receipt=redactPiiValue({domain:'arkhe-govtech/synthetic-receipt/v1',operationId,caseId:c.id,proposalDigest:c.digest,policyDigest:proof.policyDigest,target:kinds.find(k=>k.id===c.kind).target,total:proof.total,at:new Date().toISOString(),externalEffect:release.released});
-      db().prepare('INSERT INTO gov_journal VALUES(?,?,?)').run(operationId,c.id,JSON.stringify(c.receipt));c.status='executed';
-    } else if(input.action==='resubmit') {
-      fail(user.id===c.authorId||user.role==='owner',403,'Somente o autor ou a governança pode solicitar nova revisão.');fail(['revalidation_required','authorized'].includes(c.status),409,'Estado inválido para nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
-    } else fail(false,400,'Ação inválida.');
-    c.revision++;save(c);append(user,input.action,c,{status:c.status,proposalDigest:c.digest,policyDigest:c.proof?.policyDigest||null,review:c.review,receipt:c.receipt,reason:c.rejection||null});return c;
+export async function govAction(user, id, input, { runtimeClient } = {}) {
+  init();
+  const initial = read(user, id);
+  fail(input.revision === initial.revision, 409, 'Processo alterado; atualize antes de continuar.');
+
+  let preparedProof = null;
+  let preparedRejection = null;
+  let preparedRelease = null;
+
+  if (input.action === 'submit') {
+    fail(user.id === initial.authorId && initial.status === 'draft', 403, 'Somente o autor pode enviar um rascunho.');
+    preparedProof = validate(user, initial);
+  } else if (input.action === 'approve') {
+    fail(elevated(user) && user.id !== initial.authorId, 403, 'A revisão exige pessoa diferente do proponente.');
+    fail(initial.status === 'review', 409, 'Estado inválido para aprovação.');
+    preparedProof = validate(user, initial);
+    let s;
+    try {
+      s = JSON.parse(input.statement);
+    } catch {
+      fail(false, 400, 'Desafio inválido.');
+    }
+    fail(
+      s.domain === 'arkhe-govtech/review/v1' &&
+        s.caseId === id &&
+        s.revision === initial.revision &&
+        s.proposalDigest === initial.digest &&
+        s.policyDigest === preparedProof.policyDigest &&
+        s.policyRevision === preparedProof.policyRevision &&
+        s.reviewer === user.id &&
+        s.verdict === 'approve' &&
+        Number.isSafeInteger(s.expires) &&
+        s.expires > Date.now() &&
+        s.expires <= Date.now() + 300000,
+      409,
+      'Desafio expirado ou divergente.',
+    );
+    fail(
+      typeof input.signature === 'string' && input.signature.trim().length > 0,
+      403,
+      'Assinatura Ed25519 obrigatória para submissão ao arkhe-runtime.',
+    );
+  } else if (input.action === 'reject') {
+    fail(elevated(user) && user.id !== initial.authorId && initial.status === 'review', 403, 'Rejeição exige revisão independente.');
+    preparedRejection = redactPiiText(text(input.reason, 5, 1000, 'motivo')).text;
+  } else if (input.action === 'execute') {
+    fail(user.role === 'owner', 403, 'Execução exige governança.');
+    if (initial.status === 'executed') return initial;
+    fail(initial.status === 'authorized', 409, 'Processo sem autorização.');
+    preparedProof = validate(user, initial);
+    fail(initial.review && initial.proof.policyDigest === preparedProof.policyDigest, 409, 'Política alterada; solicite nova revisão.');
+    preparedRelease = externalRelease();
+    fail(preparedRelease.released === false, 409, 'Efeito externo não habilitado.');
+  } else if (input.action === 'resubmit') {
+    fail(user.id === initial.authorId || user.role === 'owner', 403, 'Somente o autor ou a governança pode solicitar nova revisão.');
+    fail(['revalidation_required', 'authorized'].includes(initial.status), 409, 'Estado inválido para nova revisão.');
+    preparedProof = validate(user, initial);
+  } else {
+    fail(false, 400, 'Ação inválida.');
+  }
+
+  // Mediação obrigatória via arkhe-runtime-client (/v1 -> ContainmentGate -> WormGraph), fail-closed.
+  const client = runtimeClient ? validateRuntimeClient(runtimeClient) : createRuntimeClientFromEnv();
+  const runtimeReceipt = await client.submitProtectedTransition({
+    app: 'arkhe-govtech',
+    intentType: 'GovTechTransition',
+    action: input.action,
+    actorId: user.id,
+    actorRole: user.role,
+    resourceId: initial.id,
+    revision: initial.revision,
+    digest: initial.digest,
+    statement: input.statement ?? null,
+    signature: input.signature ?? null,
+    publicKey: user.publicKey ?? null,
+    payload: {
+      agency: initial.agency,
+      kind: initial.kind,
+      status: initial.status,
+      policyDigest: preparedProof?.policyDigest ?? initial.proof?.policyDigest ?? null,
+    },
   });
+
+  return transaction(() => {
+    const c = read(user, id);
+    fail(input.revision === c.revision, 409, 'Processo alterado; atualize antes de continuar.');
+    if (input.action === 'submit') {
+      fail(user.id === c.authorId && c.status === 'draft', 403, 'Somente o autor pode enviar um rascunho.');
+      c.proof = validate(user, c);
+      c.status = 'review';
+    } else if (input.action === 'approve') {
+      fail(elevated(user) && user.id !== c.authorId, 403, 'A revisão exige pessoa diferente do proponente.');
+      fail(c.status === 'review', 409, 'Estado inválido para aprovação.');
+      c.review = {
+        statement: input.statement,
+        signature: input.signature,
+        publicKey: user.publicKey,
+        reviewer: user.id,
+        at: new Date().toISOString(),
+        runtimeReceipt,
+      };
+      c.proof = validate(user, c);
+      c.status = 'authorized';
+    } else if (input.action === 'reject') {
+      fail(elevated(user) && user.id !== c.authorId && c.status === 'review', 403, 'Rejeição exige revisão independente.');
+      c.rejection = preparedRejection;
+      c.status = 'rejected';
+    } else if (input.action === 'execute') {
+      fail(user.role === 'owner', 403, 'Execução exige governança.');
+      if (c.status === 'executed') return c;
+      fail(c.status === 'authorized', 409, 'Processo sem autorização.');
+      const proof = validate(user, c);
+      fail(c.review && c.proof.policyDigest === proof.policyDigest, 409, 'Política alterada; solicite nova revisão.');
+      const release = externalRelease();
+      fail(release.released === false, 409, 'Efeito externo não habilitado.');
+      const operationId = hash('arkhe-govtech/operation/v1\n' + c.id + '\n' + c.digest);
+      c.receipt = redactPiiValue({
+        domain: 'arkhe-govtech/synthetic-receipt/v1',
+        operationId,
+        caseId: c.id,
+        proposalDigest: c.digest,
+        policyDigest: proof.policyDigest,
+        target: kinds.find((k) => k.id === c.kind).target,
+        total: proof.total,
+        at: new Date().toISOString(),
+        externalEffect: release.released,
+        runtimeReceipt,
+      });
+      db().prepare('INSERT INTO gov_journal VALUES(?,?,?)').run(operationId, c.id, JSON.stringify(c.receipt));
+      c.status = 'executed';
+    } else if (input.action === 'resubmit') {
+      fail(user.id === c.authorId || user.role === 'owner', 403, 'Somente o autor ou a governança pode solicitar nova revisão.');
+      fail(['revalidation_required', 'authorized'].includes(c.status), 409, 'Estado inválido para nova revisão.');
+      c.review = null;
+      c.proof = validate(user, c);
+      c.status = 'review';
+    }
+    c.runtimeReceipt = runtimeReceipt;
+    c.revision++;
+    save(c);
+    append(user, input.action, c, {
+      status: c.status,
+      proposalDigest: c.digest,
+      policyDigest: c.proof?.policyDigest || null,
+      review: c.review,
+      receipt: c.receipt,
+      runtimeRecordHash: runtimeReceipt.record_hash,
+      reason: c.rejection || null,
+    });
+    return c;
+  });
+}
+export function govVerifyReceipt(user, id, { verifyWasm } = {}) {
+  init();
+  const c = read(user, id);
+  fail(c.runtimeReceipt, 422, 'Processo sem recibo de admissão do arkhe-runtime.');
+  const report = verifyRuntimeReceiptWithWasm({
+    receipt: c.runtimeReceipt,
+    expectedPayload: {
+      caseId: c.id,
+      digest: c.digest,
+      status: c.status,
+      revision: c.revision,
+    },
+    wasm: verifyWasm,
+  });
+  return {
+    ...report,
+    caseId: c.id,
+    status: c.status,
+  };
 }
 export function govExport(user,id) {
   init();const c=read(user,id);

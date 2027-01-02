@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync,readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sign,createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-govtech-test-'));
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
@@ -549,14 +553,14 @@ test('GovTech: init executa DDL uma única vez por (connection, key) e permanece
  }
 });
 
-test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases/gov_journal e preservam isolamento por autor',()=>{
+test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases/gov_journal e preservam isolamento por autor',async ()=>{
  const allUsers=accounts().map(publicUser);
  const ownerUser=allUsers.find(u=>u.role==='owner');
  const authorUser=allUsers.find(u=>u.role==='author');
  const reviewerUser=allUsers.find(u=>u.role==='reviewer');
  assert.ok(ownerUser&&authorUser&&reviewerUser,'usuários padrão owner/author/reviewer devem existir');
  const reviewerPrivateKey=readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'reviewer.private.pem'));
- const approveDirect=caseRecord=>{
+ const approveDirect=async caseRecord=>{
   const ch=govChallenge(reviewerUser,caseRecord.id);
   const signature=sign(null,Buffer.from(ch.statement),reviewerPrivateKey).toString('base64');
   return govAction(reviewerUser,caseRecord.id,{revision:caseRecord.revision,action:'approve',statement:ch.statement,signature});
@@ -609,15 +613,15 @@ test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases
 
  // 3. Isolamento fail-closed por autor em gov_cases e gov_journal + visibilidade integral para owner/reviewer
  let ownerExecCase=govCreate(ownerUser,{...proposal,reference:'SYNTH-2026/IDX-OWNER-EXEC',agency:'fazenda',title:'Execução restrita de governança'});
- ownerExecCase=govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'submit'});
- ownerExecCase=approveDirect(ownerExecCase);
- ownerExecCase=govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'execute'});
+ ownerExecCase=await govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'submit'});
+ ownerExecCase=await approveDirect(ownerExecCase);
+ ownerExecCase=await govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'execute'});
  assert.equal(ownerExecCase.status,'executed');
 
  let authorExecCase=govCreate(authorUser,{...proposal,reference:'SYNTH-2026/IDX-AUTHOR-EXEC',agency:'inovacao',title:'Execução restrita de autoria'});
- authorExecCase=govAction(authorUser,authorExecCase.id,{revision:authorExecCase.revision,action:'submit'});
- authorExecCase=approveDirect(authorExecCase);
- authorExecCase=govAction(ownerUser,authorExecCase.id,{revision:authorExecCase.revision,action:'execute'});
+ authorExecCase=await govAction(authorUser,authorExecCase.id,{revision:authorExecCase.revision,action:'submit'});
+ authorExecCase=await approveDirect(authorExecCase);
+ authorExecCase=await govAction(ownerUser,authorExecCase.id,{revision:authorExecCase.revision,action:'execute'});
  assert.equal(authorExecCase.status,'executed');
 
  const authorState=govState(authorUser);
@@ -644,13 +648,13 @@ test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases
 
  // 4. govSettings (policy e stop) usa consultas indexadas mantendo escopo por órgão e integridade de gov_events
  let fazendaAuth=govCreate(authorUser,{...proposal,reference:'SYNTH-2026/IDX-FAZENDA',agency:'fazenda',title:'Autorizado fazenda para teste de índice'});
- fazendaAuth=govAction(authorUser,fazendaAuth.id,{revision:fazendaAuth.revision,action:'submit'});
- fazendaAuth=approveDirect(fazendaAuth);
+ fazendaAuth=await govAction(authorUser,fazendaAuth.id,{revision:fazendaAuth.revision,action:'submit'});
+ fazendaAuth=await approveDirect(fazendaAuth);
  assert.equal(fazendaAuth.status,'authorized');
 
  let seadAuth=govCreate(ownerUser,{...proposal,reference:'SYNTH-2026/IDX-SEAD',agency:'administracao',title:'Autorizado administração para teste de índice'});
- seadAuth=govAction(ownerUser,seadAuth.id,{revision:seadAuth.revision,action:'submit'});
- seadAuth=approveDirect(seadAuth);
+ seadAuth=await govAction(ownerUser,seadAuth.id,{revision:seadAuth.revision,action:'submit'});
+ seadAuth=await approveDirect(seadAuth);
  assert.equal(seadAuth.status,'authorized');
 
  const cfgBefore=govState(ownerUser).config;

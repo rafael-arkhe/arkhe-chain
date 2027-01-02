@@ -3250,6 +3250,7 @@ def main():
     errors.extend(check_slo_budgets_parity(ROOT))
     errors.extend(check_adr_catalog(ROOT))
     errors.extend(check_verify_wasm_strict_json_boundary(ROOT))
+    errors.extend(check_apps_runtime_mediation_boundary(ROOT))
     errors.extend(check_root_topology(ROOT, architecture))
     errors.extend(check_root_files_allowlist(ROOT))
     if errors:
@@ -3393,6 +3394,85 @@ def check_verify_wasm_strict_json_boundary(root: Path) -> list[str]:
                 errors.append(
                     f"verify-wasm F0.1 boundary: uso direto proibido de serde_json::from_str/from_slice fora de #[cfg(test)] em {rel_path}:{line_no}"
                 )
+
+    return errors
+
+
+def check_apps_runtime_mediation_boundary(root: Path) -> list[str]:
+    """Guardrail A03: bloqueia assinatura/aprovação local desconectada e exige arkhe-runtime-client (/v1) + arkhe-verify-wasm em apps/*."""
+    errors: list[str] = []
+    intra_lib = root / "apps" / "arkhe-intra" / "lib"
+
+    runtime_client_path = intra_lib / "runtime-client.mjs"
+    if not runtime_client_path.is_file():
+        errors.append(
+            "apps A03 boundary: módulo obrigatório ausente apps/arkhe-intra/lib/runtime-client.mjs"
+        )
+    else:
+        rc_text = runtime_client_path.read_text(encoding="utf-8")
+        if "/v1/work" not in rc_text:
+            errors.append(
+                "apps A03 boundary: apps/arkhe-intra/lib/runtime-client.mjs deve rotear transições protegidas via /v1/work"
+            )
+        if "arkhe_verify_wasm.js" not in rc_text:
+            errors.append(
+                "apps A03 boundary: apps/arkhe-intra/lib/runtime-client.mjs deve carregar o módulo canônico arkhe_verify_wasm.js"
+            )
+        if re.search(r"\bblake3Hex\b", rc_text):
+            errors.append(
+                "apps A03 boundary: fallback JS ad-hoc (blake3Hex) proibido em apps/arkhe-intra/lib/runtime-client.mjs"
+            )
+
+    forbidden_signing_patterns = [
+        (re.compile(r"\bverifySignature\b"), "uso proibido de verifySignature local"),
+        (
+            re.compile(r"\b(?:node:crypto|crypto\.subtle)\b[^\n]*\b(?:verify|createPublicKey)\b"),
+            "verificação criptográfica local desconectada proibida",
+        ),
+        (re.compile(r"\bverifyBundle\b"), "uso proibido de verificador JS ad-hoc (verifyBundle)"),
+    ]
+
+    protected_modules = [
+        "documents.mjs",
+        "govtech.mjs",
+        "enterprise.mjs",
+        "enterprise-representation.mjs",
+    ]
+    for fname in protected_modules:
+        mod_path = intra_lib / fname
+        rel_path = f"apps/arkhe-intra/lib/{fname}"
+        if not mod_path.is_file():
+            errors.append(f"apps A03 boundary: módulo protegido ausente {rel_path}")
+            continue
+        text = mod_path.read_text(encoding="utf-8")
+        if "./runtime-client.mjs" not in text:
+            errors.append(
+                f"apps A03 boundary: {rel_path} deve importar mediação de ./runtime-client.mjs"
+            )
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            code = raw_line.split("//", 1)[0]
+            for pattern, desc in forbidden_signing_patterns:
+                if pattern.search(code):
+                    errors.append(f"apps A03 boundary: {desc} em {rel_path}:{line_no}")
+
+    # Também bloqueia introdução de assinatura/aprovação local desconectada em apps/arkhe-govtech e apps/arkhe-enterprise
+    for app_name in ("arkhe-govtech", "arkhe-enterprise"):
+        for subdir in ("app", "lib"):
+            scan_dir = root / "apps" / app_name / subdir
+            if not scan_dir.is_dir():
+                continue
+            for file_path in sorted(scan_dir.rglob("*")):
+                if file_path.suffix not in (".js", ".mjs", ".ts", ".tsx") or not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(root).as_posix()
+                for line_no, raw_line in enumerate(
+                    file_path.read_text(encoding="utf-8").splitlines(), start=1
+                ):
+                    code = raw_line.split("//", 1)[0]
+                    if re.search(r"\bverifySignature\b", code):
+                        errors.append(
+                            f"apps A03 boundary: uso proibido de verifySignature local em {rel}:{line_no}"
+                        )
 
     return errors
 

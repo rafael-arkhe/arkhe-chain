@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { sign } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { effectAllowed } from '../lib/n8n-gate.mjs';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
 
 const intra = fileURLToPath(new URL('..', import.meta.url));
 const gate = fileURLToPath(new URL('../scripts/n8n-gate.mjs', import.meta.url));
@@ -29,6 +30,8 @@ test('o comando local para o fluxo quando o pacote não confere', () => {
   const key = role => readFileSync(join(data, `${role}.private.pem`));
 
   return (async () => {
+    const runtimeMock = await startMockArkheRuntime();
+    try {
     const { login } = await import('../lib/auth.mjs');
     const { createDocument, challenge, transition, exportDocument } = await import('../lib/documents.mjs');
     const { exportTrust } = await import('../lib/credentials.mjs');
@@ -42,7 +45,7 @@ test('o comando local para o fluxo quando o pacote não confere', () => {
     });
     for (const [user, action, pem] of [[author, 'submit', key('author')], [reviewer, 'review', key('reviewer')], [owner, 'approve', key('owner')]]) {
       const current = challenge(user, created.id, action);
-      transition(user, created.id, {
+      await transition(user, created.id, {
         action,
         digest: current.digest,
         revision: current.revision,
@@ -83,6 +86,9 @@ test('o comando local para o fluxo quando o pacote não confere', () => {
     const absent = run(bundlePath, join(data, 'ausente.json'));
     assert.notEqual(absent.status, 0);
     assert.equal(notices(absent.status), 0);
+    } finally {
+      await runtimeMock.close();
+    }
   })();
 
   function run(bundlePath, trustPath) {
