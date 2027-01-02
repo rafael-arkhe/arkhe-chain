@@ -16,6 +16,7 @@ import cognition_ci as ci
 COGNITION_SCRIPTS_FOR_STRICT_JSON_AST_GUARD: tuple[str, ...] = (
     "scripts/cognition_ci.py",
     "scripts/cognition_conformance.py",
+    "scripts/cognitive_pilot.py",
 )
 
 

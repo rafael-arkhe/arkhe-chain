@@ -79,11 +79,32 @@ test('SA-I13 / OpenHands#16492: middleware rejeita rotas de proxy same-origin nÃ
     '/code-server',
     '/code-server/proxy/8080',
     '/ide-proxy/session',
+    '/jupyter',
+    '/jupyter/lab',
+    '/rstudio',
+    '/rstudio/session',
+    '/ide',
+    '/ide/workspace',
+    '/third-party',
+    '/third-party/ext',
     '/proxy/backend',
     '/_proxy/ext',
+    '/%76scode',
+    '/%76scode/static/workbench.js',
+    '/%6aupyter/lab',
+    '//vscode',
+    '///jupyter/tree',
+    '/vscode//session',
   ];
 
+  assert.equal(mod.FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES.length, 9);
+
   for (const pathname of blockedPaths) {
+    assert.equal(
+      mod.isForbiddenSameOriginProxyPath(pathname),
+      true,
+      `isForbiddenSameOriginProxyPath(${pathname}) deve retornar true`,
+    );
     const res = mod.middleware(new NextRequest(`http://studio.localhost:3003${pathname}`));
     assert.equal(res.status, 403, `caminho de proxy same-origin ${pathname} deve retornar 403`);
     const body = await res.json();
@@ -94,6 +115,15 @@ test('SA-I13 / OpenHands#16492: middleware rejeita rotas de proxy same-origin nÃ
     assert.match(res.headers.get('cache-control') || '', /\bno-store\b/i);
     assert.match(res.headers.get('content-security-policy') || '', /frame-src 'none'/);
   }
+
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/%2Fvscode'), true);
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/%E0%A4%A'), true);
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/%zz'), true);
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/usf'), false);
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/ideology'), false);
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/proxy-safe'), false);
+  assert.equal(mod.isForbiddenSameOriginProxyPath(''), false);
+  assert.equal(mod.isForbiddenSameOriginProxyPath(undefined), false);
 });
 
 test('bloqueia /jupyter, /rstudio, /ide, /third-party, /%76scode e //code-server com 403 fail-closed', async () => {

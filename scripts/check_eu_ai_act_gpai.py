@@ -1056,30 +1056,35 @@ def _validate_serious_incident_notification(
     runbook_path_valid = len(violations) == before_runbook and isinstance(runbook_rel, str)
 
     runbook_section = notif.get("runbook_section")
-    if not isinstance(runbook_section, str) or not _is_non_empty_str(runbook_section):
+    if (
+        not isinstance(runbook_section, str)
+        or not _is_non_empty_str(runbook_section)
+        or runbook_section != runbook_section.strip()
+        or any(ch in runbook_section for ch in ("\n", "\r"))
+    ):
         violations.append(
             ComplianceViolation(
                 code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
                 field=f"{notif_prefix}.runbook_section",
                 message=(
                     f"Campo '{notif_prefix}.runbook_section' deve indicar o título da seção "
-                    "canônica no runbook de incidentes."
+                    "canônica no runbook de incidentes sem espaços nas extremidades ou quebras de linha."
                 ),
             )
         )
     elif runbook_path_valid and isinstance(runbook_rel, str):
-        runbook_file = (repo_root.resolve() / runbook_rel.strip()).resolve()
+        runbook_file = (repo_root.resolve() / runbook_rel).resolve()
         runbook_text = runbook_file.read_text(encoding="utf-8")
-        heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section.strip())}\s*$")
+        heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section)}\s*$")
         if not heading_pattern.search(runbook_text):
             violations.append(
                 ComplianceViolation(
                     code=ERR_RUNBOOK_SECTION_MISSING,
                     field=f"{notif_prefix}.runbook_section",
-                    path=runbook_rel.strip(),
+                    path=runbook_rel,
                     message=(
-                        f"Seção canônica '{runbook_section.strip()}' não encontrada como "
-                        f"título Markdown em '{runbook_rel.strip()}'."
+                        f"Seção canônica '{runbook_section}' não encontrada como "
+                        f"título Markdown em '{runbook_rel}'."
                     ),
                 )
             )
@@ -1089,14 +1094,14 @@ def _validate_serious_incident_notification(
         runbooks_list = (
             inc_resp.get("runbooks_and_controls") if isinstance(inc_resp, Mapping) else None
         )
-        if isinstance(runbooks_list, list) and runbook_rel.strip() not in runbooks_list:
+        if isinstance(runbooks_list, list) and runbook_rel not in runbooks_list:
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
                     field=f"{notif_prefix}.runbook_path",
-                    path=runbook_rel.strip(),
+                    path=runbook_rel,
                     message=(
-                        f"runbook_path '{runbook_rel.strip()}' deve constar em "
+                        f"runbook_path '{runbook_rel}' deve constar em "
                         "art_55_systemic_risk_mitigation.incident_response.runbooks_and_controls."
                     ),
                 )
@@ -1153,7 +1158,7 @@ _STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 def _is_non_zero_sha256_hex(value: Any) -> bool:
     if not isinstance(value, str) or SHA256_HEX_RE.fullmatch(value) is None:
         return False
-    return value != "0" * 64
+    return len(set(value)) > 1
 
 
 def _validate_training_data_provenance_and_datacard(
@@ -1378,7 +1383,21 @@ def _validate_repo_relative_path(
         )
         return
 
-    rel = raw_path.strip()
+    if raw_path != raw_path.strip() or any(ch in raw_path for ch in ("\n", "\r")):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                path=raw_path,
+                message=(
+                    "Caminho referenciado não pode conter espaços nas extremidades "
+                    "ou quebras de linha ('\\n'/'\\r')."
+                ),
+            )
+        )
+        return
+
+    rel = raw_path
     if rel.startswith("/") or "\\" in rel:
         violations.append(
             ComplianceViolation(
@@ -1829,6 +1848,18 @@ def validate_versioned_data_cards(
                         ),
                     )
                 )
+
+        if "hash" in raw_item and not _is_non_zero_sha256_hex(raw_item.get("hash")):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_VERSIONED_DATA_CARD,
+                    field=f"{prefix}.hash",
+                    message=(
+                        "hash de VersionedDataCard deve ser SHA-256 hexadecimal minúsculo "
+                        "de 64 caracteres não degenerado."
+                    ),
+                )
+            )
 
         if "pii_redaction_applied" not in raw_item:
             violations.append(
