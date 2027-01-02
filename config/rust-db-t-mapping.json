@@ -336,10 +336,25 @@
     },
     {
       "protocol_id": "DB-T16",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I02",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-14",
+      "description": "Barreira fail-closed de horizonte de tombstone (SafeReclaimWatermark::validate_tombstone_drop / ERR_UNSAFE_RECLAIM_SEQ) preservando tombstones sob compactação parcial, snapshots ativos e limites de watermark em evidence/arkhe-wormgraph/src/retention.rs.",
+      "cargo_test": {
+        "package": "arkhe-wormgraph",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
+        "test_functions": [
+          "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T17",
