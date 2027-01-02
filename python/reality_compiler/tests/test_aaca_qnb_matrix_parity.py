@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -61,6 +62,23 @@ _SIBLING_ARKHE_OS_MATRIX = (
     / "contracts"
     / "AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
 )
+_SSOT_PATH_ENV_VAR = "ARKHE_OS_AACA_QNB_MATRIX_PATH"
+_REQUIRE_SSOT_ENV_VAR = "ARKHE_REQUIRE_ARKHE_OS_SSOT_MATRIX"
+
+
+def _resolve_ssot_matrix_path() -> tuple[Path | None, bool]:
+    """Resolve o caminho do SSOT em `arkhe-os` e indica se sua validação é obrigatória."""
+    env_path = os.environ.get(_SSOT_PATH_ENV_VAR, "").strip()
+    require_ssot = os.environ.get(_REQUIRE_SSOT_ENV_VAR, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if env_path:
+        return Path(env_path), True
+    if _SIBLING_ARKHE_OS_MATRIX.is_file():
+        return _SIBLING_ARKHE_OS_MATRIX, True
+    return None, require_ssot
 
 
 def _build_valid_d02_profile(
@@ -147,21 +165,39 @@ def test_validator_module_contains_zero_assert_statements_for_python_o_safety() 
 
 
 def test_fixture_and_arkhe_os_ssot_matrix_jcs_parity() -> None:
-    """Valida a fixture canônica e garante paridade exata com o SSOT em `arkhe-os` quando presente."""
+    """Valida a fixture canônica e garante paridade exata com o SSOT em `arkhe-os`."""
     validator = AacaQnbMatrixValidator()
     assert isinstance(validator, AacaQnbMatrixValidatorProtocol)
 
     fixture_matrix, fixture_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
     assert len(fixture_digest) == 64
     assert fixture_matrix["contract_id"] == AACA_QNB_CONTRACT_ID
+    assert fixture_matrix["status"] == "NORMATIVE_CLOSED_MATRIX"
     assert fixture_matrix["normative_state"] == {
         "IMPLEMENTATION": "NOT_APPLICABLE",
         "SPECIFICATION": "NOT_FROZEN",
     }
 
-    if _SIBLING_ARKHE_OS_MATRIX.is_file():
-        _, ssot_digest = validator.load_and_validate_matrix(_SIBLING_ARKHE_OS_MATRIX)
+    ssot_path, ssot_required = _resolve_ssot_matrix_path()
+    if ssot_required:
+        if ssot_path is None or not ssot_path.is_file():
+            pytest.fail(
+                "FAIL_CLOSED: SSOT AACA-QNB-EXPERIMENT-MATRIX-v0.1.json obrigatório "
+                f"({_SSOT_PATH_ENV_VAR} / {_REQUIRE_SSOT_ENV_VAR}=1) ausente em {ssot_path!s}."
+            )
+        _, ssot_digest = validator.load_and_validate_matrix(ssot_path)
         assert fixture_digest == ssot_digest
+
+
+def test_required_ssot_env_fails_closed_when_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Garante falha fechada quando o SSOT pinado obrigatório estiver ausente no CI."""
+    missing_path = tmp_path / "missing-AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
+    monkeypatch.setenv(_SSOT_PATH_ENV_VAR, str(missing_path))
+    monkeypatch.setenv(_REQUIRE_SSOT_ENV_VAR, "1")
+    with pytest.raises(pytest.fail.Exception, match="FAIL_CLOSED"):
+        test_fixture_and_arkhe_os_ssot_matrix_jcs_parity()
 
 
 @pytest.mark.parametrize("experiment_id", AACA_QNB_EXPECTED_EXPERIMENT_IDS)
@@ -315,3 +351,29 @@ def test_qnb_i01_i02_i05_reject_epistemic_laundering_d02_drift_and_tampered_lock
     valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
     with pytest.raises(QnbMatrixValidationError, match="QNB-I02"):
         validator.cross_validate_d02_profile(tampered_matrix, valid_profile)
+
+
+def test_ssot_closed_sections_reject_tampering_fail_closed() -> None:
+    """Rejeita adulterações nas travas fechadas do SSOT (ARCHITECTURE_FREEZE, subdomínios, protocolos, D04)."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    tampered_freeze = copy.deepcopy(matrix)
+    tampered_freeze["epistemic_locks"]["ARCHITECTURE_FREEZE"] = "AUTHORIZED"
+    with pytest.raises(QnbMatrixValidationError, match="ARCHITECTURE_FREEZE"):
+        validator.validate_matrix(tampered_freeze)
+
+    tampered_subdomain = copy.deepcopy(matrix)
+    tampered_subdomain["subdomains"][0]["evidence_levels"]["E1"] = "TESTED"
+    with pytest.raises(QnbMatrixValidationError, match="evidence_levels"):
+        validator.validate_matrix(tampered_subdomain)
+
+    tampered_d04 = copy.deepcopy(matrix)
+    tampered_d04["aaca_integration_mapping"]["D04"]["agi_core_depends_on_qnb"] = True
+    with pytest.raises(QnbMatrixValidationError, match="agi_core_depends_on_qnb"):
+        validator.validate_matrix(tampered_d04)
+
+    tampered_protocols = copy.deepcopy(matrix)
+    tampered_protocols["experimental_protocols"] = tampered_protocols["experimental_protocols"][:-1]
+    with pytest.raises(QnbMatrixValidationError, match="experimental_protocols"):
+        validator.validate_matrix(tampered_protocols)

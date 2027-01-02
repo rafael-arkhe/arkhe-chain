@@ -352,6 +352,22 @@ jobs:
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
+      - name: Fetch pinned arkhe-os AACA-QNB SSOT matrix (SHA-40)
+        env:
+          ARKHE_OS_SSOT_SHA: "476dd53e18d1959ae775119e57d1f3ad8ddb6377"
+          ARKHE_OS_SSOT_SHA256: "63e74a8260ee742ac468f1b22a65beea1896ae4cffb85808adc7d2688a5a2b6e"
+        run: |
+          set -euo pipefail
+          ssot_dir="${RUNNER_TEMP}/aaca-qnb-ssot"
+          ssot_file="${ssot_dir}/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
+          mkdir -p "${ssot_dir}"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/rafael-arkhe/arkhe-os/${ARKHE_OS_SSOT_SHA}/docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json" \
+            -o "${ssot_file}"
+          printf '%s  %s\n' "${ARKHE_OS_SSOT_SHA256}" "${ssot_file}" | sha256sum --check -
+          echo "ARKHE_OS_AACA_QNB_MATRIX_PATH=${ssot_file}" >> "${GITHUB_ENV}"
+          echo "ARKHE_REQUIRE_ARKHE_OS_SSOT_MATRIX=1" >> "${GITHUB_ENV}"
+
       - name: Run Reality Compiler stdlib-only test suite (python -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests
 
