@@ -271,11 +271,13 @@ pub(crate) mod receipt_envelope_cbor_hex {
     }
 }
 
-/// Calcula o digest BLAKE3 canônico de um [`Receipt`] para vinculação a
-/// [`ReceiptEnvelope::payload_digest`].
+/// Calcula o digest BLAKE3 canônico (`AKG-CBOR-v1`) de um [`Receipt`] para
+/// vinculação a [`ReceiptEnvelope::payload_digest`], delegando para
+/// [`arkhe_flow::canonical_receipt_digest`].
 pub fn canonical_receipt_payload_digest(receipt: &Receipt) -> [u8; 32] {
-    let receipt_bytes = serde_json::to_vec(receipt).unwrap_or_default();
-    Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &receipt_bytes).0
+    arkhe_flow::canonical_receipt_digest(receipt)
+        .expect("canonical AKG-CBOR-v1 receipt digest")
+        .0
 }
 
 fn resolve_and_validate_receipt_envelope_bindings<'a>(

@@ -4,12 +4,12 @@
 //! from the bytes the caller supplies. It does not apply an effect, and it
 //! does not talk to PostgreSQL.
 
+use arkhe_verify_core::aid::merkle as rfc6962_merkle;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -26,14 +26,13 @@ pub const ANCHOR_ENTRY_DOMAIN: &[u8] = b"arkhe-anchor-entry/v1\n";
 pub const SOLANA_CHECKPOINT_PDA_TRANSPORT: &str = "solana:checkpoint-pda/v1";
 pub const SOLANA_CHECKPOINT_PROFILE: &str = "arkhe-mmr-checkpoint@1";
 pub const SOLANA_CHECKPOINT_DOMAIN: &[u8] = b"AKG:MMR:CHECKPOINT:v1\0";
-pub const SOLANA_MMR_PROFILE_DIGEST_HEX: &str =
-    "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450";
+pub const SOLANA_MMR_PROFILE_DIGEST_HEX: &str = AKG_MMR_V2_PROFILE_DIGEST_HEX;
 
 /// Tamanho máximo aceito por [`read_json`] para leitura limitada de artefatos JSON (4 MiB).
 pub const MAX_READ_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Profundidade máxima de aninhamento JSON aceita por [`read_json`] sob AACA-F0.1 (`32`).
-pub const MAX_READ_JSON_DEPTH: usize = arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH;
+pub const MAX_READ_JSON_DEPTH: usize = arkhe_verify_core::DEFAULT_MAX_JSON_DEPTH;
 
 pub const GATE0_FLOW_SEED: [u8; 32] = [0x01; 32];
 pub const GATE0_STORAGE_SEED: [u8; 32] = [0x02; 32];
@@ -358,36 +357,14 @@ pub struct VerifyInput<'a> {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    usf_contracts::sha256_bytes_hex(bytes)
 }
 
 pub fn canonical(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(true) => "true".to_string(),
-        Value::Bool(false) => "false".to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => serde_json::to_string(text).expect("string"),
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(canonical).collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|key| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(key).expect("key"),
-                        canonical(&map[key])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-    }
+    usf_contracts::canonical_jcs_string(value).unwrap_or_else(|_| {
+        String::from_utf8(arkhe_verify_core::provenance_broker::canonical_json(value))
+            .expect("canonical JSON is valid UTF-8")
+    })
 }
 
 pub use arkhe_core::Digest32;
@@ -396,103 +373,156 @@ pub use arkhe_verify_core::mmr::{
     AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
 };
 
-pub const MERKLE_PROFILE: &str = "arkhe-storage-merkle/v1";
+pub const MERKLE_PROFILE: &str = AKG_MMR_V2_PROFILE_ID;
 pub const LEGACY_MERKLE_PROFILE: &str = "arkhe-storage-merkle/v1";
 pub const LLM_OUTPUT_UNVERIFIED: &str = "llm_output_unverified";
 
 /// Codifica um valor JSON em bytes canônicos `AKG-CBOR-v1` via `arkhe-verify-core`.
-pub fn canonical_cbor_bytes(_value: &Value) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-CBOR-v1 pendente")
+pub fn canonical_cbor_bytes(value: &Value) -> anyhow::Result<Vec<u8>> {
+    arkhe_verify_core::cbor::canonical::encode_json(value)
+        .map_err(|err| anyhow::anyhow!("falha na codificação canônica AKG-CBOR-v1: {err}"))
 }
 
 /// Codifica um [`Receipt`] em bytes canônicos `AKG-CBOR-v1` via `arkhe-verify-core`.
-pub fn canonical_receipt_cbor_bytes(_receipt: &Receipt) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-CBOR-v1 pendente")
+pub fn canonical_receipt_cbor_bytes(receipt: &Receipt) -> anyhow::Result<Vec<u8>> {
+    let value = serde_json::to_value(receipt)?;
+    canonical_cbor_bytes(&value)
 }
 
 /// Calcula o digest BLAKE3 canônico (`AKG:PROVENANCE:RECEIPT:v1\0 || AKG-CBOR-v1(receipt)`).
-pub fn canonical_receipt_digest(_receipt: &Receipt) -> anyhow::Result<Digest32> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação Digest32/AKG-CBOR-v1 pendente")
+pub fn canonical_receipt_digest(receipt: &Receipt) -> anyhow::Result<Digest32> {
+    let bytes = canonical_receipt_cbor_bytes(receipt)?;
+    Ok(Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &bytes))
 }
 
 /// Gera raiz e prova de inclusão canônicas `AKG-MMR-v2` via `arkhe-verify-core::mmr::Mmr`.
 pub fn prove_mmr(
-    _statements: &[String],
-    _index: usize,
+    statements: &[String],
+    index: usize,
 ) -> anyhow::Result<(String, AkgMmrV2InclusionProof)> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+    if statements.is_empty() || index >= statements.len() {
+        anyhow::bail!("merkle index is outside the leaves");
+    }
+    let raw_leaves: Vec<&[u8]> = statements.iter().map(String::as_bytes).collect();
+    let mmr = AkgMmrV2::from_raw_leaves(&raw_leaves);
+    let proof = mmr
+        .generate_proof(index)
+        .map_err(|err| anyhow::anyhow!("AKG-MMR-v2 proof generation failed: {err}"))?;
+    Ok((hex::encode(mmr.root()), proof))
 }
 
 /// Verifica prova de inclusão canônica `AKG-MMR-v2` via `arkhe-verify-core::mmr`.
 pub fn verify_mmr_proof(
-    _statement: &str,
-    _proof: &AkgMmrV2InclusionProof,
-    _expected_root_hex: &str,
+    statement: &str,
+    proof: &AkgMmrV2InclusionProof,
+    expected_root_hex: &str,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+    if !is_hex64(expected_root_hex) {
+        anyhow::bail!("expected merkle root is malformed");
+    }
+    let root_bytes: [u8; 32] = hex::decode(expected_root_hex)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected merkle root must be 32 bytes"))?;
+    arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
+        statement.as_bytes(),
+        proof,
+        &root_bytes,
+    )
+    .map_err(|err| anyhow::anyhow!("AKG-MMR-v2 inclusion proof verification failed: {err}"))
 }
 
-/// Verifica prova serializada de inclusão de artefato contra a raiz declarada.
+fn encode_akg_mmr_v2_proof_steps(proof: &AkgMmrV2InclusionProof) -> Vec<String> {
+    let mut steps = Vec::with_capacity(1 + proof.hashes.len());
+    steps.push(format!("N:{}", proof.total_leaves));
+    for (direction, hash) in proof.directions.iter().zip(proof.hashes.iter()) {
+        steps.push(format!("{direction}:{}", hex::encode(hash)));
+    }
+    steps
+}
+
+fn decode_akg_mmr_v2_proof_steps(
+    leaf_index: u64,
+    steps: &[String],
+) -> anyhow::Result<AkgMmrV2InclusionProof> {
+    let Some(header) = steps.first() else {
+        anyhow::bail!("AKG-MMR-v2 merkle proof is missing total_leaves header");
+    };
+    let total_str = header
+        .strip_prefix("N:")
+        .ok_or_else(|| anyhow::anyhow!("AKG-MMR-v2 merkle proof header is malformed"))?;
+    let total_leaves: u64 = total_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("AKG-MMR-v2 total_leaves must be an integer"))?;
+    if total_leaves == 0 || leaf_index >= total_leaves {
+        anyhow::bail!("AKG-MMR-v2 leaf_index is out of bounds for total_leaves");
+    }
+    let mut hashes = Vec::with_capacity(steps.len().saturating_sub(1));
+    let mut directions = Vec::with_capacity(steps.len().saturating_sub(1));
+    for step in &steps[1..] {
+        let (direction, hash_hex) = step
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("AKG-MMR-v2 merkle proof step is malformed"))?;
+        let valid_dir = direction == "left"
+            || direction == "right"
+            || direction
+                .strip_prefix("bag_peak_")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_dir || !is_hex64(hash_hex) {
+            anyhow::bail!("AKG-MMR-v2 merkle proof step is malformed");
+        }
+        let hash: [u8; 32] = hex::decode(hash_hex)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("AKG-MMR-v2 proof hash must be 32 bytes"))?;
+        directions.push(direction.to_string());
+        hashes.push(hash);
+    }
+    Ok(AkgMmrV2InclusionProof {
+        profile: AKG_MMR_V2_PROFILE_ID.to_string(),
+        leaf_index,
+        total_leaves,
+        hashes,
+        directions,
+    })
+}
+
+/// Verifica prova serializada de inclusão `AKG-MMR-v2` contra a raiz declarada.
 pub fn verify_merkle_proof(
-    _statement: &str,
-    _index: u64,
-    _proof: &[String],
-    _expected_root_hex: &str,
+    statement: &str,
+    index: u64,
+    proof: &[String],
+    expected_root_hex: &str,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("Frente 2A Commit 1 (fail-first): delegação AKG-MMR-v2 pendente")
+    let decoded = decode_akg_mmr_v2_proof_steps(index, proof)?;
+    verify_mmr_proof(statement, &decoded, expected_root_hex)
 }
 
 pub fn artifact_statement(artifact: &str, model: &str, data: &str, pipeline: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"arkhe-storage-leaf/v1\n");
-    hasher.update(artifact.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(model.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(data.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(pipeline.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-pub fn merkle_leaf_node(statement: &str) -> String {
-    labeled_sha("leaf", statement, "")
+    let payload = format!("arkhe-storage-leaf/v1\n{artifact}\n{model}\n{data}\n{pipeline}");
+    sha256_hex(payload.as_bytes())
 }
 
 pub fn prove_merkle(statements: &[String], index: usize) -> anyhow::Result<(String, Vec<String>)> {
-    if statements.is_empty() || index >= statements.len() {
-        anyhow::bail!("merkle index is outside the leaves");
-    }
-    let mut level: Vec<String> = statements.iter().map(|statement| merkle_leaf_node(statement)).collect();
-    let mut cursor = index;
-    let mut proof = Vec::new();
-    while level.len() > 1 {
-        if cursor % 2 == 1 {
-            proof.push(format!("L:{}", level[cursor - 1]));
-        } else if cursor + 1 < level.len() {
-            proof.push(format!("R:{}", level[cursor + 1]));
-        }
-        let mut next = Vec::new();
-        let mut pair = 0;
-        while pair < level.len() {
-            if pair + 1 == level.len() {
-                next.push(level[pair].clone());
-            } else {
-                next.push(labeled_sha("node", &level[pair], &level[pair + 1]));
-            }
-            pair += 2;
-        }
-        cursor /= 2;
-        level = next;
-    }
-    Ok((level[0].clone(), proof))
+    let (root, proof) = prove_mmr(statements, index)?;
+    Ok((root, encode_akg_mmr_v2_proof_steps(&proof)))
 }
 
-pub fn fold_merkle(statement: &str, index: u64, proof: &[String]) -> anyhow::Result<String> {
-    let mut acc = merkle_leaf_node(statement);
+/// Adaptador mínimo somente-leitura para verificação retrocompatível de fixtures
+/// congeladas no perfil legado `arkhe-storage-merkle/v1` (ex.: `fixtures/gate0/artifact.json`),
+/// delegando SHA-256 para `arkhe-verify-core::hash::sha256`.
+fn verify_legacy_storage_merkle_v1(
+    statement: &str,
+    index: u64,
+    proof: &[String],
+    expected_root_hex: &str,
+) -> anyhow::Result<()> {
+    let mut acc = hex::encode(arkhe_verify_core::hash::sha256(
+        format!("leaf\n{statement}").as_bytes(),
+    ));
     let mut cursor = index;
     for step in proof {
-        let (side, sibling) = step.split_once(':').ok_or_else(|| anyhow::anyhow!("merkle proof step is malformed"))?;
+        let (side, sibling) = step
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("merkle proof step is malformed"))?;
         if !is_hex64(sibling) || (side != "L" && side != "R") {
             anyhow::bail!("merkle proof step is malformed");
         }
@@ -500,26 +530,18 @@ pub fn fold_merkle(statement: &str, index: u64, proof: &[String]) -> anyhow::Res
         if (side == "L") != sibling_is_left {
             anyhow::bail!("merkle proof side does not match the index");
         }
-        acc = if side == "L" {
-            labeled_sha("node", sibling, &acc)
+        let node_preimage = if side == "L" {
+            format!("node\n{sibling}\n{acc}")
         } else {
-            labeled_sha("node", &acc, sibling)
+            format!("node\n{acc}\n{sibling}")
         };
+        acc = hex::encode(arkhe_verify_core::hash::sha256(node_preimage.as_bytes()));
         cursor /= 2;
     }
-    Ok(acc)
-}
-
-fn labeled_sha(label: &str, left: &str, right: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(label.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(left.as_bytes());
-    if !right.is_empty() || label == "node" {
-        hasher.update(b"\n");
-        hasher.update(right.as_bytes());
+    if acc != expected_root_hex {
+        anyhow::bail!("merkle proof does not fold to the stated root");
     }
-    hex::encode(hasher.finalize())
+    Ok(())
 }
 
 pub fn artifact_body(
@@ -611,11 +633,7 @@ pub fn invariant_body(
 }
 
 pub fn commit_root(previous_root: &str, admission_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(previous_root.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(admission_id.as_bytes());
-    hex::encode(hasher.finalize())
+    sha256_hex(format!("{previous_root}\n{admission_id}").as_bytes())
 }
 
 pub fn empty_root() -> String {
@@ -725,51 +743,23 @@ pub fn anchor_entry_bytes(commit_id: &str, reference: &str) -> Vec<u8> {
     out
 }
 
-/// RFC 6962 leaf hash: `SHA256(0x00 || data)`.
+/// RFC 6962 leaf hash: delega diretamente para `arkhe_verify_core::aid::merkle::leaf_hash`.
 pub fn rfc6962_leaf_hash(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0x00]);
-    h.update(data);
-    h.finalize().into()
+    rfc6962_merkle::leaf_hash(data)
 }
 
-/// RFC 6962 interior node hash: `SHA256(0x01 || left || right)`.
+/// RFC 6962 interior node hash: delega diretamente para `arkhe_verify_core::aid::merkle::node_hash`.
 pub fn rfc6962_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0x01]);
-    h.update(left);
-    h.update(right);
-    h.finalize().into()
+    rfc6962_merkle::node_hash(left, right)
 }
 
-fn largest_power_of_two_less_than(n: usize) -> usize {
-    debug_assert!(n > 1);
-    let mut k = 1usize;
-    while (k << 1) < n {
-        k <<= 1;
-    }
-    k
-}
-
-/// Compute the RFC 6962 Merkle Tree Hash (MTH) over raw leaf payloads.
+/// Compute the RFC 6962 Merkle Tree Hash (MTH) over raw leaf payloads via `arkhe-verify-core`.
 pub fn rfc6962_root(leaves: &[&[u8]]) -> anyhow::Result<String> {
     if leaves.is_empty() {
         anyhow::bail!("rfc6962 tree cannot be empty");
     }
-    let hashed: Vec<[u8; 32]> = leaves.iter().map(|d| rfc6962_leaf_hash(d)).collect();
-    Ok(hex::encode(rfc6962_mth(&hashed)))
-}
-
-fn rfc6962_mth(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
-    match leaf_hashes.len() {
-        1 => leaf_hashes[0],
-        n => {
-            let k = largest_power_of_two_less_than(n);
-            let left = rfc6962_mth(&leaf_hashes[..k]);
-            let right = rfc6962_mth(&leaf_hashes[k..]);
-            rfc6962_node_hash(&left, &right)
-        }
-    }
+    let owned: Vec<Vec<u8>> = leaves.iter().map(|d| d.to_vec()).collect();
+    Ok(hex::encode(rfc6962_merkle::tree_hash(&owned)))
 }
 
 /// Generate an RFC 6962 inclusion proof `(root_hex, hashes)` for `index` in `leaves`.
@@ -777,25 +767,25 @@ pub fn rfc6962_prove(leaves: &[&[u8]], index: usize) -> anyhow::Result<(String, 
     if leaves.is_empty() || index >= leaves.len() {
         anyhow::bail!("rfc6962 leaf index out of bounds");
     }
-    let hashed: Vec<[u8; 32]> = leaves.iter().map(|d| rfc6962_leaf_hash(d)).collect();
-    let root = hex::encode(rfc6962_mth(&hashed));
+    let owned: Vec<Vec<u8>> = leaves.iter().map(|d| d.to_vec()).collect();
+    let root = hex::encode(rfc6962_merkle::tree_hash(&owned));
     let mut path = Vec::new();
-    rfc6962_path(&hashed, index, &mut path);
+    rfc6962_path(&owned, index, &mut path);
     Ok((root, path.into_iter().map(hex::encode).collect()))
 }
 
-fn rfc6962_path(leaf_hashes: &[[u8; 32]], m: usize, out: &mut Vec<[u8; 32]>) {
-    let n = leaf_hashes.len();
+fn rfc6962_path(leaves: &[Vec<u8>], m: usize, out: &mut Vec<[u8; 32]>) {
+    let n = leaves.len();
     if n <= 1 {
         return;
     }
-    let k = largest_power_of_two_less_than(n);
+    let k = rfc6962_merkle::split_point(n);
     if m < k {
-        rfc6962_path(&leaf_hashes[..k], m, out);
-        out.push(rfc6962_mth(&leaf_hashes[k..]));
+        rfc6962_path(&leaves[..k], m, out);
+        out.push(rfc6962_merkle::tree_hash(&leaves[k..]));
     } else {
-        rfc6962_path(&leaf_hashes[k..], m - k, out);
-        out.push(rfc6962_mth(&leaf_hashes[..k]));
+        rfc6962_path(&leaves[k..], m - k, out);
+        out.push(rfc6962_merkle::tree_hash(&leaves[..k]));
     }
 }
 
@@ -1151,8 +1141,24 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T>
             MAX_READ_JSON_BYTES
         );
     }
-    let value = arkhe_strict_json::parse_json_value_no_duplicate_keys(&bytes, MAX_READ_JSON_DEPTH)
-        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: {err}"))?;
+    let value =
+        arkhe_verify_core::parse_json_value_no_duplicate_keys_with_depth(&bytes, MAX_READ_JSON_DEPTH)
+            .map_err(|err| match err {
+                arkhe_verify_core::StrictJsonParseError::DuplicateKey(msg) => {
+                    anyhow::anyhow!("FAIL_CLOSED: chave JSON duplicada ou colisão NFC ({msg})")
+                }
+                arkhe_verify_core::StrictJsonParseError::MaxDepthExceeded { max_depth } => {
+                    anyhow::anyhow!(
+                        "FAIL_CLOSED: profundidade de aninhamento JSON excede o limite máximo de {max_depth}"
+                    )
+                }
+                arkhe_verify_core::StrictJsonParseError::TrailingData(msg) => {
+                    anyhow::anyhow!("FAIL_CLOSED: tokens remanescentes após o valor JSON ({msg})")
+                }
+                arkhe_verify_core::StrictJsonParseError::Syntax(msg) => {
+                    anyhow::anyhow!("FAIL_CLOSED: sintaxe JSON inválida ({msg})")
+                }
+            })?;
     Ok(serde_json::from_value(value)?)
 }
 
@@ -1420,13 +1426,17 @@ fn check_artifact(input: &VerifyInput<'_>, components: &mut BTreeMap<String, Str
         .and_then(Value::as_array)
         .map(|steps| steps.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
-    match fold_merkle(&statement, index, &proof) {
-        Ok(folded) if folded == stated("merkle_root") => {
+    let profile = stated("merkle_profile");
+    let merkle_result = if profile == MERKLE_PROFILE {
+        verify_merkle_proof(&statement, index, &proof, stated("merkle_root"))
+    } else if profile == LEGACY_MERKLE_PROFILE {
+        verify_legacy_storage_merkle_v1(&statement, index, &proof, stated("merkle_root"))
+    } else {
+        Err(anyhow::anyhow!("merkle profile is not {MERKLE_PROFILE}"))
+    };
+    match merkle_result {
+        Ok(()) => {
             components.insert("merkle".into(), "PASS".into());
-        }
-        Ok(_) => {
-            components.insert("merkle".into(), "FAIL".into());
-            notes.push("merkle proof does not fold to the stated root".into());
         }
         Err(error) => {
             components.insert("merkle".into(), "FAIL".into());
@@ -1767,20 +1777,32 @@ fn validate_body(body: &Value) -> anyhow::Result<()> {
             for key in ["artifact_sha256", "data_sha256", "merkle_root", "model_sha256", "pipeline_sha256"] {
                 require_hex(map, key)?;
             }
-            if required_str(map, "merkle_profile")? != MERKLE_PROFILE {
-                anyhow::bail!("merkle profile is not arkhe-storage-merkle/v1");
-            }
+            let profile = required_str(map, "merkle_profile")?;
             let index = map.get("leaf_index").and_then(Value::as_u64).ok_or_else(|| anyhow::anyhow!("leaf_index must be an integer"))?;
             if index > 1_000_000 {
                 anyhow::bail!("leaf index is out of range");
             }
             let proof = map.get("merkle_proof").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("merkle proof must be an array"))?;
-            for step in proof {
-                let text = step.as_str().ok_or_else(|| anyhow::anyhow!("merkle proof step must be a string"))?;
-                let sibling = text.strip_prefix("L:").or_else(|| text.strip_prefix("R:")).ok_or_else(|| anyhow::anyhow!("merkle proof step is malformed"))?;
-                if !is_hex64(sibling) {
-                    anyhow::bail!("merkle proof sibling is malformed");
+            if profile == MERKLE_PROFILE {
+                let steps: Vec<String> = proof
+                    .iter()
+                    .map(|step| {
+                        step.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| anyhow::anyhow!("merkle proof step must be a string"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let _ = decode_akg_mmr_v2_proof_steps(index, &steps)?;
+            } else if profile == LEGACY_MERKLE_PROFILE {
+                for step in proof {
+                    let text = step.as_str().ok_or_else(|| anyhow::anyhow!("merkle proof step must be a string"))?;
+                    let sibling = text.strip_prefix("L:").or_else(|| text.strip_prefix("R:")).ok_or_else(|| anyhow::anyhow!("merkle proof step is malformed"))?;
+                    if !is_hex64(sibling) {
+                        anyhow::bail!("merkle proof sibling is malformed");
+                    }
                 }
+            } else {
+                anyhow::bail!("merkle profile is not {MERKLE_PROFILE}");
             }
         }
         "agent-action" => {
@@ -1850,7 +1872,7 @@ fn require_hex(map: &Map<String, Value>, key: &str) -> anyhow::Result<()> {
 }
 
 fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    usf_contracts::validate_sha256_hex(value, "digest").is_ok()
 }
 
 fn check_role(role: &str) -> anyhow::Result<()> {
@@ -3225,8 +3247,9 @@ mod tests {
         let pid = std::process::id();
 
         // Escalar na raiz com max_depth = 0 é aceito.
-        let scalar = arkhe_strict_json::parse_json_value_no_duplicate_keys(br#""arkhe""#, 0)
-            .expect("escalar na raiz deve ser aceito com max_depth=0");
+        let scalar =
+            arkhe_verify_core::parse_json_value_no_duplicate_keys_with_depth(br#""arkhe""#, 0)
+                .expect("escalar na raiz deve ser aceito com max_depth=0");
         assert_eq!(scalar, Value::String("arkhe".to_string()));
 
         // Exatamente 32 níveis de objetos aninhados deve ser aceito.
@@ -3270,7 +3293,7 @@ mod tests {
             "]".repeat(MAX_READ_JSON_DEPTH)
         );
         assert!(
-            arkhe_strict_json::parse_json_value_no_duplicate_keys(
+            arkhe_verify_core::parse_json_value_no_duplicate_keys_with_depth(
                 ok_arr.as_bytes(),
                 MAX_READ_JSON_DEPTH,
             )
