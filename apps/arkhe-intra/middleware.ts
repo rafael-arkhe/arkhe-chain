@@ -1,6 +1,72 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
 const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
+const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const RFC6761_LOCALHOST_SUBDOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
+
+/**
+ * Ressalva normativa SA-I13 (RFC 6761 + W3C Secure Contexts):
+ * Browsers resolvem subdomínios `*.localhost` nativamente em loopback com Secure Context
+ * (isolando `localStorage`, `IndexedDB` e `CORS` por workspace). Ferramentas OS/CLI em
+ * Linux/Docker (`curl`, Node, Rust, Python) dependem do resolver do sistema operacional
+ * (`systemd-resolved` / `/etc/hosts`).
+ */
+export const SA_I13_OS_CLI_RESOLVER_CAVEAT_PT_BR =
+  'RFC 6761 / SA-I13: browsers resolvem *.localhost nativamente em loopback; CLI/OS em Linux/Docker dependem de systemd-resolved ou /etc/hosts.' as const;
+
+/**
+ * Prefixos de proxy same-origin proibidos sob SA-I13 (vetor OpenHands#16492):
+ * proxying de IDE/extensões/code-server na mesma origem do Canvas expõe `localStorage`
+ * e chaves de sessão a scripts de superfícies auxiliares.
+ */
+export const FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES: readonly string[] = Object.freeze([
+  '/vscode',
+  '/code-server',
+  '/ide-proxy',
+  '/proxy',
+  '/_proxy',
+]);
+
+export function isLocalhostHostname(hostname: string | undefined): boolean {
+  if (!hostname) return false;
+  const normalized = hostname.trim().toLowerCase();
+  return LOCALHOST_HOSTNAMES.has(normalized) || RFC6761_LOCALHOST_SUBDOMAIN_RE.test(normalized);
+}
+
+export function isWorkspaceSubdomainHost(hostname: string | undefined): boolean {
+  if (!hostname) return false;
+  return RFC6761_LOCALHOST_SUBDOMAIN_RE.test(hostname.trim().toLowerCase());
+}
+
+export function isForbiddenSameOriginProxyPath(pathname: string | undefined): boolean {
+  if (!pathname) return false;
+  const normalized = pathname.trim().toLowerCase();
+  return FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES.some(
+    prefix => normalized === prefix || normalized.startsWith(`${prefix}/`),
+  );
+}
+
+export interface WorkspaceOriginScope {
+  readonly host: string;
+  readonly isWorkspaceSubdomain: boolean;
+  readonly isolationHeaderValue: string;
+}
+
+export function resolveWorkspaceOriginScope(requestUrl: string): WorkspaceOriginScope {
+  let host = 'unknown';
+  try {
+    host = new URL(requestUrl).hostname.toLowerCase();
+  } catch {
+    host = 'unknown';
+  }
+  const isSubdomain = isWorkspaceSubdomainHost(host);
+  const scopeToken = isSubdomain ? `workspace-origin=${host}` : `host=${host}`;
+  return {
+    host,
+    isWorkspaceSubdomain: isSubdomain,
+    isolationHeaderValue: `strict; ${scopeToken}; storage-shared=blocked; sa-i13=enforced`,
+  };
+}
 
 function isTurnstileEnabledForCsp(env = process.env): boolean {
   const rawFlag = (env.ARKHE_TURNSTILE_ENABLED || '').trim().toLowerCase();
@@ -20,8 +86,7 @@ function isTurnstileEnabledForCsp(env = process.env): boolean {
     const origin = (env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003').trim();
     try {
       const host = new URL(origin).hostname.toLowerCase();
-      const loopback = host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-      return !loopback;
+      return !isLocalhostHostname(host);
     } catch {
       return true;
     }
@@ -52,7 +117,11 @@ export function buildCsp(
     ...(isDev ? ["'unsafe-eval'"] : []),
   ].join(' ');
 
+  // SA-I13: connect-src permanece estrito em 'self' (vinculado à origem exata do workspace *.localhost,
+  // sem wildcard *.localhost) para impedir vazamento entre workspaces ou exfiltração.
   const connectSrc = turnstileEnabled ? `'self' ${TURNSTILE_ORIGIN}` : "'self'";
+  // SA-I13: frame-src nunca inclui 'self', bloqueando iframes/proxies same-origin não autorizados.
+  const frameSrc = turnstileEnabled ? `frame-src ${TURNSTILE_ORIGIN}` : "frame-src 'none'";
 
   return [
     "default-src 'self'",
@@ -62,7 +131,7 @@ export function buildCsp(
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     `connect-src ${connectSrc}`,
-    ...(turnstileEnabled ? [`frame-src 'self' ${TURNSTILE_ORIGIN}`] : []),
+    frameSrc,
     "font-src 'self'",
     "frame-ancestors 'none'",
     "base-uri 'none'",
@@ -77,10 +146,34 @@ export function buildCsp(
 export function middleware(request: NextRequest) {
   const nonce = generateNonce();
   const csp = buildCsp(nonce);
+  const workspaceScope = resolveWorkspaceOriginScope(request.url);
+
+  if (isForbiddenSameOriginProxyPath(request.nextUrl.pathname)) {
+    return NextResponse.json(
+      {
+        error: 'FORBIDDEN_SAME_ORIGIN_PROXY',
+        invariant: 'SA-I13',
+        reason:
+          'Proxy same-origin de superfície auxiliar bloqueado em modo fail-closed (OpenHands#16492): utilize subdomínio *.localhost dedicado.',
+        osCliResolverNote: SA_I13_OS_CLI_RESOLVER_CAVEAT_PT_BR,
+      },
+      {
+        status: 403,
+        headers: {
+          'Content-Security-Policy': csp,
+          'Cache-Control': 'no-store',
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'X-Arkhe-Workspace-Origin-Isolation': workspaceScope.isolationHeaderValue,
+        },
+      },
+    );
+  }
 
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set('x-nonce', nonce);
   requestHeaders.set('Content-Security-Policy', csp);
+  requestHeaders.set('x-arkhe-workspace-origin', workspaceScope.host);
 
   const response = NextResponse.next({
     request: {
@@ -89,6 +182,9 @@ export function middleware(request: NextRequest) {
   });
 
   response.headers.set('Content-Security-Policy', csp);
+  response.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  response.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  response.headers.set('X-Arkhe-Workspace-Origin-Isolation', workspaceScope.isolationHeaderValue);
   if (!request.nextUrl.pathname.startsWith('/api/')) {
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('Vary', 'Cookie, Authorization');
