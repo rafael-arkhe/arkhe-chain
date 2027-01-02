@@ -109,7 +109,7 @@
     },
     {
       "id": "integration",
-      "path": "integration",
+      "path": "integrations",
       "layer": "integration",
       "status": "active",
       "authority": false
@@ -220,14 +220,14 @@
     },
     {
       "id": "auth-md",
-      "path": "integration/auth-md",
+      "path": "integrations/auth-md",
       "layer": "integration",
       "status": "local-candidate",
       "authority": false
     },
     {
       "id": "orkut",
-      "path": "integration/orkut",
+      "path": "examples/orkut",
       "layer": "integration",
       "status": "local-candidate",
       "authority": false
@@ -263,14 +263,14 @@
     },
     {
       "id": "arkhe-ethercat-types",
-      "path": "integration/arkhe-ethercat-types",
+      "path": "integrations/arkhe-ethercat-types",
       "layer": "integration",
       "status": "active-contract",
       "authority": false
     },
     {
       "id": "arkhe-ethercat-bus",
-      "path": "integration/arkhe-ethercat-bus",
+      "path": "integrations/arkhe-ethercat-bus",
       "layer": "integration",
       "status": "active-adapter",
       "authority": false
@@ -291,14 +291,14 @@
     },
     {
       "id": "arkhe-shmup",
-      "path": "apps/arkhe-shmup",
+      "path": "examples/arkhe-shmup",
       "layer": "application",
       "status": "local-prototype",
       "authority": false
     },
     {
       "id": "arkhe-shmup-unity",
-      "path": "apps/arkhe-shmup-unity",
+      "path": "examples/arkhe-shmup-unity",
       "layer": "application",
       "status": "local-prototype",
       "authority": false

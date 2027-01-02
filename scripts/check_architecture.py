@@ -248,9 +248,9 @@ ADR_SCOPE_DIRS = {
     "P2P": "p2p/docs/adr",
     "VERIF": "verification/docs/ADR",
     "GOV": "governance/arkhe-governance/docs",
-    "PIX": "integration/arkhe-pix/docs/adr",
-    "KYA": "integration/arkhe-kya/docs/adr",
-    "ENT": "arkhe-enterprise/specs/adr",
+    "PIX": "integrations/arkhe-pix/docs/adr",
+    "KYA": "integrations/arkhe-kya/docs/adr",
+    "ENT": "apps/arkhe-enterprise/docs/specs/adr",
 }
 VALID_ADR_STATUSES = frozenset(
     {
@@ -2036,7 +2036,6 @@ RUST_CRATE_ROOTS = (
     "orchestration",
     "storage",
     "verification",
-    "integration",
     "integrations",
     "barrier",
     "state",
@@ -3398,9 +3397,7 @@ def check_root_topology(root: Path, architecture: dict) -> list[str]:
         if name.startswith(".") or name in EPHEMERAL_ROOT_DIRS:
             continue
         if any(name.startswith(prefix) for prefix in forbidden_prefixes):
-            errors.append(
-                f"root_topology: diretório raiz com prefixo legado proibido: {name}/"
-            )
+            errors.append(f"root_topology: diretório raiz com prefixo legado proibido: {name}/")
             continue
         if name not in forbidden_set and name not in canonical_set:
             errors.append(

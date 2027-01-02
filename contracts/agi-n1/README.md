@@ -22,14 +22,14 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 - **`contracts/agi-n1/N1EpisodeAnchor.sol`**:
   - Ancoragem MMR append-only de episódios N1 com vínculo imutável a `HumanDecision`.
 
-## Suítes de Testes (`test/agi-n1/`)
+## Suítes de Testes (`tests/agi-n1/`)
 
-- `test/agi-n1/AgiN1Stage0.t.sol` — testes do Stage 0 (M0 + M1) sobre `AgiN1GateFacade`, `SafetyPlane` e `ModelRegistry`.
-- `test/agi-n1/ActionGateFailClosed.t.sol` — invariantes *fail-closed* e verificação de assinatura ECDSA low-s.
-- `test/agi-n1/ModelVersionRegistryMandatePromote.t.sol` — ciclo `registerModelVersion`/`pin`/`promote`/`resolve` e rejeição de aliases mutáveis.
-- `test/agi-n1/AgiN1GovernanceCompliance.t.sol` — conformidade M6 (LGPD + Decreto 13.135/2026), guarda de PII, `consent_scope` e ancoragem `WormGraphN1Anchor`.
-- `test/agi-n1/AgiN1Stage1To3.t.sol` — ancoragem MMR + `HumanDecision` (Estágio 1), guarda de PII e `consent_scope` (Estágio 3) e replay histórico `pin`/`promote`/`resolve`.
-- `test/agi-n1/fork/AgiN1Fork.t.sol` — validação fork em Arbitrum Sepolia sobre `DeployLocal.s.sol`.
+- `tests/agi-n1/AgiN1Stage0.t.sol` — testes do Stage 0 (M0 + M1) sobre `AgiN1GateFacade`, `SafetyPlane` e `ModelRegistry`.
+- `tests/agi-n1/ActionGateFailClosed.t.sol` — invariantes *fail-closed* e verificação de assinatura ECDSA low-s.
+- `tests/agi-n1/ModelVersionRegistryMandatePromote.t.sol` — ciclo `registerModelVersion`/`pin`/`promote`/`resolve` e rejeição de aliases mutáveis.
+- `tests/agi-n1/AgiN1GovernanceCompliance.t.sol` — conformidade M6 (LGPD + Decreto 13.135/2026), guarda de PII, `consent_scope` e ancoragem `WormGraphN1Anchor`.
+- `tests/agi-n1/AgiN1Stage1To3.t.sol` — ancoragem MMR + `HumanDecision` (Estágio 1), guarda de PII e `consent_scope` (Estágio 3) e replay histórico `pin`/`promote`/`resolve`.
+- `tests/agi-n1/fork/AgiN1Fork.t.sol` — validação fork em Arbitrum Sepolia sobre `DeployLocal.s.sol`.
 
 ## ABIs Publicados (`contracts/agi-n1/abi/`)
 

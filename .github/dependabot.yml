@@ -91,7 +91,7 @@ updates:
       - "/apps/arkhe-ask"
       - "/apps/arkhe-intra"
       - "/deploy/federation"
-      - "/integration/arkhe-crm-bridge/receipt-receiver/deploy"
+      - "/integrations/arkhe-crm-bridge/receipt-receiver/deploy"
       - "/kernel/arkhe-chain/testnet/docker"
       - "/ops/aerial-sim"
       - "/ops/gpu"

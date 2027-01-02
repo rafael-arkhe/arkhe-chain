@@ -107,7 +107,7 @@ _ARKHE_CHAIN_PROBED_PATHS: tuple[str, ...] = (
     "scripts/check_eu_ai_act_gpai.py",
     "scripts/audit_gate.py",
     "ops/runbooks/ir-playbooks.md",
-    "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+    "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
     "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
     "scripts/verify_federation_contract.py",
     "cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py",

@@ -81,7 +81,7 @@
       }
     },
     "arkhe-ritual": {
-      "directory": "integration/arkhe-ritual/migrations",
+      "directory": "integrations/arkhe-ritual/migrations",
       "rls_roles": [
         "arkhe_ritual_app",
         "arkhe_ritual_worker",

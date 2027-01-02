@@ -409,7 +409,7 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
         "build_paths": [
             "verification/crates/arkhe-verify-cli/Cargo.toml",
             "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
-            "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+            "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
             "packaging/e01/cli.mjs",
         ],
         "artifacts": [
@@ -425,7 +425,7 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
             ),
             (
                 "arkhe-pix-cli-manifest",
-                "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+                "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
                 "cargo-manifest",
             ),
             ("arkhe-e01-cli", "packaging/e01/cli.mjs", "node-cli-entrypoint"),
@@ -505,7 +505,7 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
             "apps/arkhe-ask/openapi.json",
             "apps/arkhe-custody/openapi.json",
             "integrations/arkhe-python-runtime/openapi.json",
-            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
         ],
         "artifacts": [
             ("runtime-openapi", "orchestration/arkhe-runtime/openapi.json", "openapi-spec"),
@@ -518,7 +518,7 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
             ),
             (
                 "federation-grpc-proto",
-                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+                "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
                 "protobuf-grpc-contract",
             ),
         ],
@@ -602,7 +602,7 @@ def _smoke_cli(root: Path) -> ReleaseSmokeStatus:
     for rel in (
         "verification/crates/arkhe-verify-cli/Cargo.toml",
         "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
-        "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+        "integrations/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
     ):
         data = tomllib.loads((root / rel).read_text(encoding="utf-8"))
         name = data.get("package", {}).get("name")
@@ -916,7 +916,7 @@ def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
             raise RuntimeError(f"Especificação OpenAPI 3.x inválida: {rel}")
         checked.append(rel)
 
-    proto_rel = "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+    proto_rel = "integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     proto_text = (root / proto_rel).read_text(encoding="utf-8")
     if 'syntax = "proto3";' not in proto_text or "service " not in proto_text:
         raise RuntimeError(f"Contrato gRPC Protobuf inválido: {proto_rel}")

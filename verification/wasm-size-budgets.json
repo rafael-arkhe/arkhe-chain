@@ -23,7 +23,7 @@
     {
       "id": "arkhe-pix-wasm",
       "package": "arkhe-pix-wasm",
-      "manifest_path": "integration/arkhe-pix/crates/arkhe-pix-wasm/Cargo.toml",
+      "manifest_path": "integrations/arkhe-pix/crates/arkhe-pix-wasm/Cargo.toml",
       "artifact": "arkhe_pix_wasm.wasm",
       "baseline_raw_bytes": 291598,
       "max_raw_bytes": 350000
@@ -31,7 +31,7 @@
     {
       "id": "arkhe-kya",
       "package": "arkhe-kya-experimental",
-      "manifest_path": "integration/arkhe-kya/Cargo.toml",
+      "manifest_path": "integrations/arkhe-kya/Cargo.toml",
       "artifact": "arkhe_kya_experimental.wasm",
       "baseline_raw_bytes": 417697,
       "max_raw_bytes": 500000

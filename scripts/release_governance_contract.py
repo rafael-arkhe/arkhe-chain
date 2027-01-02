@@ -511,12 +511,12 @@ DESIGN_PARTNERS_REL = "docs/mercado/design-partners.md"
 
 SALESFORCE_ROOT_WORKFLOW_REL = ".github/workflows/salesforce-crm-bridge.yml"
 SALESFORCE_NESTED_WORKFLOW_REL = (
-    "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml"
+    "integrations/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml"
 )
-SALESFORCE_OPERATIONS_REL = "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
+SALESFORCE_OPERATIONS_REL = "integrations/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
 SALESFORCE_IMPLEMENTATION_REL = "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md"
 SALESFORCE_VALIDATION_EVIDENCE_REL = (
-    "integration/arkhe-crm-bridge/salesforce/evidence/validation.json"
+    "integrations/arkhe-crm-bridge/salesforce/evidence/validation.json"
 )
 
 ONPREM_PROFILE_REL = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
