@@ -278,6 +278,16 @@ class CognitionEvidenceTests(unittest.TestCase):
         self.assertIn("unittest", conformance_text)
         self.assertIn("discover", conformance_text)
 
+    def test_cognition_conformance_runs_cognitive_pilot_suite(self):
+        conformance_text = (ci.ROOT / "scripts/cognition_conformance.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"-O"', conformance_text)
+        self.assertIn('"tests"', conformance_text)
+        self.assertIn("test_cognitive_pilot.py", conformance_text)
+        self.assertIn("unittest", conformance_text)
+        self.assertIn("discover", conformance_text)
+
     def test_cognition_conformance_isolates_arkhe_perception_single_threaded(self):
         import cognition_conformance as conf
 

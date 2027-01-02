@@ -193,16 +193,24 @@ class PilotTests(unittest.TestCase):
                 )
 
     def test_validate_structured_answer_and_infer_reject_duplicate_keys_and_nan_f01(self):
-        dup_answer = '{"answer": 999, "answer": 11, "confidence_bps": 0, "confidence_bps": 9000}'
-        self.assertEqual(pilot.validate_structured_answer(dup_answer), (False, None, None))
-        self.assertFalse(pilot.correct_answer(dup_answer, "stop", "11", grammar_constrained=True))
-        self.assertEqual(
-            pilot.validate_structured_answer('{"answer": 11, "confidence_bps": NaN}'),
-            (False, None, None),
+        duplicate_and_non_finite_answers = (
+            '{"answer": 99, "answer": 11, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": 1000, "confidence_bps": 9000}',
+            '{"answer": 999, "answer": 11, "confidence_bps": 0, "confidence_bps": 9000}',
+            '{"answer": NaN, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": NaN}',
+            '{"answer": 11, "confidence_bps": Infinity}',
+            '{"answer": 11, "confidence_bps": -Infinity}',
         )
+        for forged in duplicate_and_non_finite_answers:
+            with self.subTest(structured_answer=forged):
+                self.assertEqual(pilot.validate_structured_answer(forged), (False, None, None))
+                self.assertFalse(
+                    pilot.correct_answer(forged, "stop", "11", grammar_constrained=True)
+                )
 
         class _FakeResponse:
-            def __init__(self, payload_bytes):
+            def __init__(self, payload_bytes: bytes):
                 self._payload = payload_bytes
 
             def __enter__(self):
@@ -211,11 +219,11 @@ class PilotTests(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self, _limit=-1):
+            def read(self, _limit: int = -1) -> bytes:
                 return self._payload
 
         class _FakeOpener:
-            def __init__(self, payload_bytes):
+            def __init__(self, payload_bytes: bytes):
                 self._payload = payload_bytes
 
             def open(self, _req, timeout=60):
@@ -243,6 +251,20 @@ class PilotTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 pilot.infer("http://127.0.0.1:8087/v1", {"model": "unit-fixture"})
+
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with (
+                self.subTest(bad_request_float=bad_float),
+                patch.object(
+                    pilot.urllib.request,
+                    "build_opener",
+                    return_value=_FakeOpener(
+                        b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}]}'
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.infer("http://127.0.0.1:8087/v1", {"temperature": bad_float})
 
         sample_case = next(pilot.cases())
         bad_worker_outputs = (
