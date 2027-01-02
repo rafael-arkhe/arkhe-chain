@@ -259,12 +259,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
     actions.push({
       id: 'bitllm-local-dispatch',
       label: 'Despachar inferência BitLLM local (127.0.0.1:7778)',
-      description: 'Sonda Rust adiada: bloqueado em modo fail-closed (UNPROBED_OFFLINE)',
+      description: 'Bloqueado em modo fail-closed enquanto BitLLM local estiver OFFLINE ou τ != VERIFIED',
       category: 'governance',
       requiresVerifiedTau: true,
       keywords: ['bitllm', '127.0.0.1', '7778', 'inferência', 'fail-closed'],
       onSelect: () => {
-        // Fail-closed: bloqueado por canExecuteCommandPaletteAction enquanto UNPROBED_OFFLINE.
+        // Fail-closed: bloqueado por canExecuteCommandPaletteAction enquanto BitLLM estiver OFFLINE ou perfil DEGRADED/RECOVERY.
       },
     });
 
