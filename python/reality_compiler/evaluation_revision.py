@@ -23,14 +23,35 @@ from reality_compiler.ir_contracts import require_strict_non_zero_sha256
 GENESIS_HASH: str = "0" * 64
 
 
-def _is_finite_non_negative_number(value: Any) -> bool:
-    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+def _is_finite_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito (rejeita bool, NaN e ±Inf)."""
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(float(value))
-        and float(value) >= 0.0
     )
+
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return _is_finite_number(value) and float(value) >= 0.0
+
+
+def _is_strict_int(value: Any, *, minimum: int = 0) -> bool:
+    """Retorna True apenas para int estrito >= minimum (rejeita bool e demais tipos)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _require_strict_sha256_or_genesis(
+    value: Any,
+    field_name: str,
+    *,
+    exc_cls: type[Exception] = ValueError,
+) -> str:
+    """Valida digest SHA-256 hexadecimal minúsculo estrito, aceitando GENESIS_HASH."""
+    if isinstance(value, str) and value == GENESIS_HASH:
+        return value
+    return require_strict_non_zero_sha256(value, field_name, exc_cls=exc_cls)
 
 
 _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
@@ -200,6 +221,33 @@ class ObservationRecord:
     y: float
     metadata: tuple[tuple[str, str], ...] = ()
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.record_id, str) or not self.record_id.strip():
+            raise ValueError(
+                "FAIL_CLOSED: record_id de ObservationRecord deve ser string não vazia."
+            )
+        if not _is_finite_number(self.x) or not _is_finite_number(self.y):
+            raise ValueError(
+                f"FAIL_CLOSED: ObservationRecord '{self.record_id}' exige coordenadas x e y "
+                "numéricas finitas (rejeita bool/NaN/Inf)."
+            )
+        if not isinstance(self.metadata, tuple):
+            raise ValueError(
+                f"FAIL_CLOSED: metadata de ObservationRecord '{self.record_id}' deve ser "
+                "tupla de pares (str, str)."
+            )
+        for pair in self.metadata:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: metadata de ObservationRecord '{self.record_id}' deve "
+                    "conter apenas pares (str, str)."
+                )
+
 
 @dataclass(frozen=True)
 class HoldoutCommitment:
@@ -234,6 +282,42 @@ class NegativeEvidenceEntry:
     holdout_commitment_sha256: str
     prev_hash: str
     entry_hash: str
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.sequence, minimum=0):
+            raise ValueError(
+                "FAIL_CLOSED: sequence de NegativeEvidenceEntry deve ser inteiro >= 0 (rejeita bool)."
+            )
+        if not isinstance(self.hypothesis_id, str) or not self.hypothesis_id.strip():
+            raise ValueError(
+                "FAIL_CLOSED: hypothesis_id de NegativeEvidenceEntry não pode ser vazio."
+            )
+        if not _is_strict_int(self.theory_version, minimum=1):
+            raise ValueError(
+                "FAIL_CLOSED: theory_version de NegativeEvidenceEntry deve ser inteiro >= 1 (rejeita bool)."
+            )
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("FAIL_CLOSED: reason de NegativeEvidenceEntry não pode ser vazio.")
+        if not _is_finite_non_negative_number(self.residual_rmse):
+            raise ValueError(
+                "FAIL_CLOSED: residual_rmse de NegativeEvidenceEntry deve ser número finito >= 0 "
+                "(rejeita bool/NaN/Inf)."
+            )
+        require_strict_non_zero_sha256(
+            self.holdout_commitment_sha256,
+            "holdout_commitment_sha256",
+            exc_cls=ValueError,
+        )
+        _require_strict_sha256_or_genesis(
+            self.prev_hash,
+            "prev_hash",
+            exc_cls=ValueError,
+        )
+        require_strict_non_zero_sha256(
+            self.entry_hash,
+            "entry_hash",
+            exc_cls=ValueError,
+        )
 
 
 @dataclass(frozen=True)
@@ -817,16 +901,25 @@ class SealedHoldoutVault:
     ) -> None:
         if not records:
             raise ValueError("Conjunto de holdout não pode ser vazio.")
-        if not vault_id.strip():
+        if not isinstance(vault_id, str) or not vault_id.strip():
             raise ValueError("Identificador do cofre de holdout não pode ser vazio.")
-        if not audit_token.strip():
+        if not isinstance(audit_token, str) or not audit_token.strip():
             raise ValueError("Token inicial de auditoria não pode ser vazio.")
 
         validated: list[ObservationRecord] = []
         for rec in records:
-            if not math.isfinite(rec.x) or not math.isfinite(rec.y):
+            if not isinstance(rec, ObservationRecord):
                 raise ValueError(
-                    f"Registro de holdout '{rec.record_id}' contém coordenada não finita."
+                    "FAIL_CLOSED: todos os registros do cofre de holdout devem ser ObservationRecord."
+                )
+            if not isinstance(rec.record_id, str) or not rec.record_id.strip():
+                raise ValueError(
+                    "FAIL_CLOSED: registro de holdout contém record_id ausente ou vazio."
+                )
+            if not _is_finite_number(rec.x) or not _is_finite_number(rec.y):
+                raise ValueError(
+                    f"FAIL_CLOSED: registro de holdout '{rec.record_id}' contém coordenada "
+                    "inválida ou não finita (rejeita bool/NaN/Inf)."
                 )
             validated.append(rec)
 
@@ -879,7 +972,7 @@ class SealedHoldoutVault:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: não é permitido rotacionar token em cofre de holdout arquivado."
             )
-        if not new_audit_token.strip():
+        if not isinstance(new_audit_token, str) or not new_audit_token.strip():
             raise ValueError("Novo token de auditoria não pode ser vazio.")
 
         new_hash = _token_sha256(new_audit_token)
@@ -897,6 +990,10 @@ class SealedHoldoutVault:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: leitura do holdout bloqueada na fase "
                 f"{self._phase.value} (permitida apenas em INDEPENDENT_EVALUATION, RC-I08/RC-T008)."
+            )
+        if not isinstance(audit_token, str) or not audit_token.strip():
+            raise HoldoutLeakageError(
+                "FAIL_CLOSED: token de auditoria inválido para abertura do holdout selado (RC-I08/RC-T008)."
             )
 
         candidate_hash = _token_sha256(audit_token)
@@ -960,14 +1057,21 @@ class NegativeEvidenceLedger:
     ) -> NegativeEvidenceEntry:
         self.verify_integrity()
 
-        if not hypothesis_id.strip():
+        if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
             raise ValueError("Identificador da hipótese não pode ser vazio.")
-        if theory_version < 1:
-            raise ValueError("Versão da teoria deve ser >= 1.")
-        if not reason.strip():
+        if not _is_strict_int(theory_version, minimum=1):
+            raise ValueError("Versão da teoria deve ser inteiro >= 1 (rejeita bool).")
+        if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Motivo da falsificação não pode ser vazio.")
-        if not holdout_commitment_sha256.strip():
-            raise ValueError("Commitment SHA-256 do holdout não pode ser vazio.")
+        if not _is_finite_non_negative_number(residual_rmse):
+            raise ValueError(
+                "FAIL_CLOSED: residual_rmse deve ser número finito >= 0 (rejeita bool/NaN/Inf)."
+            )
+        require_strict_non_zero_sha256(
+            holdout_commitment_sha256,
+            "holdout_commitment_sha256",
+            exc_cls=ValueError,
+        )
 
         sequence = len(self._entries)
         prev_hash = self.head_hash
@@ -996,16 +1100,56 @@ class NegativeEvidenceLedger:
     def verify_integrity(self) -> str:
         expected_prev = GENESIS_HASH
         for idx, entry in enumerate(self._entries):
-            if entry.sequence != idx:
+            if not isinstance(entry, NegativeEvidenceEntry):
+                raise NegativeEvidenceTamperError(
+                    "FAIL_CLOSED: entrada adulterada com tipo inválido no ledger negativo "
+                    f"na posição {idx} (RC-I10/RC-T010)."
+                )
+            if not _is_strict_int(entry.sequence, minimum=0) or entry.sequence != idx:
                 raise NegativeEvidenceTamperError(
                     "FAIL_CLOSED: violação de sequência no ledger negativo "
-                    f"(esperado={idx}, encontrado={entry.sequence}, RC-I10/RC-T010)."
+                    f"(esperado={idx}, encontrado={entry.sequence!r}, RC-I10/RC-T010)."
                 )
+            if not isinstance(entry.hypothesis_id, str) or not entry.hypothesis_id.strip():
+                raise NegativeEvidenceTamperError(
+                    "FAIL_CLOSED: hypothesis_id inválido no ledger negativo "
+                    f"na entrada {idx} (RC-I10/RC-T010)."
+                )
+            if not _is_strict_int(entry.theory_version, minimum=1):
+                raise NegativeEvidenceTamperError(
+                    "FAIL_CLOSED: theory_version inválido no ledger negativo "
+                    f"na entrada {idx} (encontrado={entry.theory_version!r}, RC-I10/RC-T010)."
+                )
+            if not isinstance(entry.reason, str) or not entry.reason.strip():
+                raise NegativeEvidenceTamperError(
+                    "FAIL_CLOSED: reason inválido no ledger negativo "
+                    f"na entrada {idx} (RC-I10/RC-T010)."
+                )
+            if not _is_finite_non_negative_number(entry.residual_rmse):
+                raise NegativeEvidenceTamperError(
+                    "FAIL_CLOSED: residual_rmse inválido no ledger negativo "
+                    f"na entrada {idx} (encontrado={entry.residual_rmse!r}, RC-I10/RC-T010)."
+                )
+            require_strict_non_zero_sha256(
+                entry.holdout_commitment_sha256,
+                "holdout_commitment_sha256",
+                exc_cls=NegativeEvidenceTamperError,
+            )
+            _require_strict_sha256_or_genesis(
+                entry.prev_hash,
+                "prev_hash",
+                exc_cls=NegativeEvidenceTamperError,
+            )
             if entry.prev_hash != expected_prev:
                 raise NegativeEvidenceTamperError(
                     "FAIL_CLOSED: quebra de encadeamento prev_hash no ledger negativo "
                     f"na entrada {idx} (RC-I10/RC-T010)."
                 )
+            require_strict_non_zero_sha256(
+                entry.entry_hash,
+                "entry_hash",
+                exc_cls=NegativeEvidenceTamperError,
+            )
             expected_hash = _compute_negative_entry_hash(
                 sequence=entry.sequence,
                 hypothesis_id=entry.hypothesis_id,
