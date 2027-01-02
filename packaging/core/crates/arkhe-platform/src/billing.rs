@@ -1025,23 +1025,44 @@ pub fn verify_stripe_webhook_signature(
     if webhook_secret.is_empty() {
         anyhow::bail!("webhook_secret must be non-empty");
     }
+    if now_unix <= 0 {
+        anyhow::bail!("now_unix must be positive");
+    }
+    if tolerance_seconds < 0 {
+        anyhow::bail!("tolerance_seconds must be non-negative");
+    }
     let mut timestamp: Option<i64> = None;
-    let mut signatures: Vec<Vec<u8>> = Vec::new();
+    let mut signatures: Vec<[u8; 32]> = Vec::new();
     for part in header.split(',') {
         let part = part.trim();
         if let Some(t) = part.strip_prefix("t=") {
-            timestamp = Some(t.parse::<i64>()?);
-        } else if let Some(v1) = part.strip_prefix("v1=") {
-            if let Ok(decoded) = hex::decode(v1) {
-                signatures.push(decoded);
+            if timestamp.is_some() {
+                anyhow::bail!("Stripe-Signature contains duplicate timestamp");
             }
+            let parsed = t.parse::<i64>()?;
+            if parsed <= 0 {
+                anyhow::bail!("Stripe-Signature timestamp must be positive");
+            }
+            timestamp = Some(parsed);
+        } else if let Some(v1) = part.strip_prefix("v1=") {
+            if signatures.len() >= MAX_STRIPE_WEBHOOK_SIGNATURES {
+                anyhow::bail!(
+                    "Stripe-Signature exceeds maximum of {MAX_STRIPE_WEBHOOK_SIGNATURES} v1 signatures"
+                );
+            }
+            if !is_hex64(v1) {
+                anyhow::bail!("Stripe-Signature contains malformed v1 signature");
+            }
+            let mut decoded = [0u8; 32];
+            hex::decode_to_slice(v1, &mut decoded)?;
+            signatures.push(decoded);
         }
     }
     let ts = timestamp.ok_or_else(|| anyhow::anyhow!("Stripe-Signature missing timestamp"))?;
     if signatures.is_empty() {
         anyhow::bail!("Stripe-Signature missing v1 signature");
     }
-    if (now_unix - ts).abs() > tolerance_seconds {
+    if now_unix.abs_diff(ts) > (tolerance_seconds as u64) {
         anyhow::bail!("Stripe-Signature timestamp outside tolerance window");
     }
     let mut signed = format!("{ts}.").into_bytes();

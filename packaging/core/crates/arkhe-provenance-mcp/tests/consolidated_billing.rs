@@ -2271,7 +2271,10 @@ async fn stripe_webhook_rejects_malformed_overflow_duplicate_and_excess_signatur
     let excess_v1_header = excess_v1_parts.join(",");
 
     let rejected_cases = [
-        ("i64::MIN timestamp", format!("t={},v1={dummy_v1}", i64::MIN)),
+        (
+            "i64::MIN timestamp",
+            format!("t={},v1={dummy_v1}", i64::MIN),
+        ),
         (
             "now.wrapping_sub(i64::MIN) timestamp",
             format!("t={wrapped_ts},v1={dummy_v1}"),
