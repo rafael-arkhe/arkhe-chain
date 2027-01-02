@@ -518,12 +518,11 @@ def test_rejects_placeholder_roles_metadata_and_combined_bypass_payload() -> Non
 def test_parse_strict_json_object_contract_and_f01_rejections() -> None:
     """Rejeita violações F0.1 (chaves duplicadas/NFC, não-finitos, overflow, surrogates, não-objeto)."""
     sig = inspect.signature(validator.parse_strict_json_object)
-    assert list(sig.parameters.keys()) == ["raw"]
+    assert list(sig.parameters.keys()) == ["raw_text"]
 
     assert validator.parse_strict_json_object(
         '{"a": 1, "b": "caf\\u00e9", "c": [1.25, true, null]}'
     ) == {"a": 1, "b": "café", "c": [1.25, True, None]}
-    assert validator.parse_strict_json_object(b'{"ok": true}') == {"ok": True}
     assert validator.parse_strict_json_object('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "😀"}
 
     invalid_payloads: tuple[Any, ...] = (
@@ -645,6 +644,171 @@ def test_ci_workflow_enforces_e01_validator_suite_and_template_cli() -> None:
         "python -O scripts/validate_e01_operator_review.py "
         "config/e01-operator-review-template.json --allow-pending"
     ) in content
+
+
+def _run_cli_on_raw_json(raw_json: str, *extra_args: str) -> tuple[int, dict[str, Any]]:
+    with tempfile.TemporaryDirectory() as td:
+        review_file = Path(td) / "review.json"
+        review_file.write_text(raw_json, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(VALIDATOR_SCRIPT), str(review_file), "--json", *extra_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        payload = json.loads(proc.stdout)
+        return proc.returncode, payload
+
+
+def _make_valid_approved_json_prefix() -> str:
+    record = _make_valid_approved_record()
+    serialized = json.dumps(record, ensure_ascii=False)
+    assert serialized.endswith("}")
+    return serialized[:-1]
+
+
+def test_parse_strict_json_object_signature_and_valid_input() -> None:
+    """Verifica a assinatura pública e a aceitação de JSON estrito válido."""
+    sig = inspect.signature(validator.parse_strict_json_object)
+    assert list(sig.parameters.keys()) == ["raw_text"]
+    parsed = validator.parse_strict_json_object(
+        '{"status": "APPROVED", "decision": "APPROVE", "score": 1.25, "ok": true}'
+    )
+    assert parsed == {"status": "APPROVED", "decision": "APPROVE", "score": 1.25, "ok": True}
+
+
+def test_rejects_duplicate_decision_and_tutorial_read_keys_f01() -> None:
+    """Rejeita chaves duplicadas em decision e tutorial_read no parser e na CLI (fail-closed)."""
+    tc = unittest.TestCase()
+    prefix = _make_valid_approved_json_prefix()
+
+    # 1) Chave duplicada "decision": "REJECT" sobrescrita por "decision": "APPROVE".
+    dup_decision_raw = (
+        prefix.replace('"decision": "APPROVE"', '"decision": "REJECT", "decision": "APPROVE"', 1)
+        + "}"
+    )
+    with tc.assertRaises(ValueError):
+        validator.parse_strict_json_object(dup_decision_raw)
+    rc_dec, payload_dec = _run_cli_on_raw_json(dup_decision_raw)
+    assert rc_dec == 1
+    assert payload_dec["valid"] is False
+    assert validator.E01_INVALID_SCHEMA in payload_dec["reason_codes"]
+
+    # 2) Chave duplicada "tutorial_read": false sobrescrita por "tutorial_read": true.
+    dup_tutorial_raw = (
+        prefix.replace('"tutorial_read": true', '"tutorial_read": false, "tutorial_read": true', 1)
+        + "}"
+    )
+    with tc.assertRaises(ValueError):
+        validator.parse_strict_json_object(dup_tutorial_raw)
+    rc_tut, payload_tut = _run_cli_on_raw_json(dup_tutorial_raw)
+    assert rc_tut == 1
+    assert payload_tut["valid"] is False
+    assert validator.E01_INVALID_SCHEMA in payload_tut["reason_codes"]
+
+
+def test_rejects_unicode_nfc_key_collision_f01() -> None:
+    """Rejeita colisão Unicode NFC ("revis\\u00e3o" vs "revisa\\u0303o") no parser e na CLI."""
+    tc = unittest.TestCase()
+    prefix = _make_valid_approved_json_prefix()
+
+    nfc_raw = prefix + ', "revis\\u00e3o": "ok", "revisa\\u0303o": "override"}'
+    with tc.assertRaises(ValueError):
+        validator.parse_strict_json_object(nfc_raw)
+    rc_nfc, payload_nfc = _run_cli_on_raw_json(nfc_raw)
+    assert rc_nfc == 1
+    assert payload_nfc["valid"] is False
+    assert validator.E01_INVALID_SCHEMA in payload_nfc["reason_codes"]
+
+    # Também rejeita caracteres literais pré-composto + decomposto.
+    nfc_literal = prefix + ', "revis\u00e3o": "ok", "revisa\u0303o": "override"}'
+    with tc.assertRaises(ValueError):
+        validator.parse_strict_json_object(nfc_literal)
+    rc_lit, payload_lit = _run_cli_on_raw_json(nfc_literal)
+    assert rc_lit == 1
+    assert payload_lit["valid"] is False
+    assert validator.E01_INVALID_SCHEMA in payload_lit["reason_codes"]
+
+
+def test_rejects_nonfinite_constants_and_utf8_surrogates_f01() -> None:
+    """Rejeita NaN, Infinity, -Infinity, overflow IEEE-754 e surrogates UTF-8 inválidos."""
+    tc = unittest.TestCase()
+    prefix = _make_valid_approved_json_prefix()
+
+    for label, extra in (
+        ("nan", ', "extra_metric": NaN'),
+        ("infinity", ', "extra_metric": Infinity'),
+        ("neg_infinity", ', "extra_metric": -Infinity'),
+        ("float_overflow", ', "extra_metric": 1e309'),
+        ("neg_float_overflow", ', "extra_metric": -1e309'),
+        ("escaped_surrogate_val", ', "extra_note": "\\ud800"'),
+        ("escaped_surrogate_low", ', "extra_note": "\\udfff"'),
+        ("escaped_surrogate_key", ', "\\ud800": "bad"'),
+    ):
+        raw = prefix + extra + "}"
+        with tc.assertRaises(ValueError, msg=label):
+            validator.parse_strict_json_object(raw)
+        rc, payload = _run_cli_on_raw_json(raw)
+        assert rc == 1, label
+        assert payload["valid"] is False, label
+        assert validator.E01_INVALID_SCHEMA in payload["reason_codes"], label
+
+    # Surrogate literal direto em string Python e tipos não-str.
+    for bad_input in ('{"a": "\ud800"}', None, 123, b'{"ok": true}'):
+        with tc.assertRaises(ValueError):
+            validator.parse_strict_json_object(bad_input)  # type: ignore[arg-type]
+
+
+def test_ast_guard_forbids_bare_json_loads_and_requires_allow_nan_false() -> None:
+    """Guarda AST: proíbe json.loads fora de parse_strict_json_object e exige allow_nan=False em json.dumps."""
+    source = VALIDATOR_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(VALIDATOR_SCRIPT))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "json":
+            imported = {alias.name for alias in node.names}
+            assert "loads" not in imported, "Import direto de json.loads não é permitido."
+            assert "dumps" not in imported, "Import direto de json.dumps não é permitido."
+
+    loads_locations: list[tuple[str | None, ast.Call]] = []
+    dumps_calls: list[ast.Call] = []
+
+    def _visit(node: ast.AST, enclosing_fn: str | None = None) -> None:
+        next_fn = enclosing_fn
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_fn = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "json":
+                if node.func.attr == "loads":
+                    loads_locations.append((enclosing_fn, node))
+                elif node.func.attr == "dumps":
+                    dumps_calls.append(node)
+        for child in ast.iter_child_nodes(node):
+            _visit(child, next_fn)
+
+    _visit(tree)
+
+    assert loads_locations, "Esperado ao menos um json.loads protegido em parse_strict_json_object."
+    for fn_name, call_node in loads_locations:
+        assert fn_name == "parse_strict_json_object", (
+            f"json.loads nu encontrado fora de parse_strict_json_object (em {fn_name!r}, "
+            f"linha {call_node.lineno})."
+        )
+        kw_names = {kw.arg for kw in call_node.keywords}
+        assert {"object_pairs_hook", "parse_constant", "parse_float"}.issubset(kw_names), (
+            f"json.loads em parse_strict_json_object deve passar object_pairs_hook, "
+            f"parse_constant e parse_float (encontrado: {sorted(kw_names)})."
+        )
+
+    assert dumps_calls, "Esperado ao menos um json.dumps em validate_e01_operator_review.py."
+    for call_node in dumps_calls:
+        allow_nan_kw = next((kw for kw in call_node.keywords if kw.arg == "allow_nan"), None)
+        assert allow_nan_kw is not None, (
+            f"json.dumps na linha {call_node.lineno} deve especificar allow_nan=False."
+        )
+        assert isinstance(allow_nan_kw.value, ast.Constant) and allow_nan_kw.value.value is False, (
+            f"json.dumps na linha {call_node.lineno} deve usar allow_nan=False."
+        )
 
 
 def load_tests(

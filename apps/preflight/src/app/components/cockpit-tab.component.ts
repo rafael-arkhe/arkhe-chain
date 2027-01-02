@@ -19,7 +19,7 @@ import {
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {deriveEpistemicTauSnapshot} from '../services/preflight-verifier-core';
 import {SampleScenario} from '../services/sample-ledgers';
-import {ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
+import {ArkheAgiCopyDetail, ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 import {AgiPrimitivesPanelComponent} from './agi-primitives-panel.component';
 import {ReportExportActionsComponent} from './report-export-actions.component';
@@ -252,7 +252,8 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         [epistemicTau]="resolvedEpistemicTau()"
         [verificationReport]="verificationReport()"
         [currentLedger]="currentLedger()"
-        (agiActionSubmitted)="agiActionSubmitted.emit($event)" />
+        (agiActionSubmitted)="agiActionSubmitted.emit($event)"
+        (evidenceCopied)="evidenceCopied.emit($event)" />
 
       <!-- Status Banner -->
       <arkhe-status-region
@@ -803,4 +804,5 @@ export class CockpitTabComponent {
   readonly dismissBackendNotice = output<void>();
   readonly selectInspectorTarget = output<'A' | 'B'>();
   readonly agiActionSubmitted = output<ArkheAgiSubmitDetail>();
+  readonly evidenceCopied = output<ArkheAgiCopyDetail>();
 }

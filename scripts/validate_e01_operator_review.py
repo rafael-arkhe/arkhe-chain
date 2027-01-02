@@ -595,6 +595,68 @@ def validate_operator_review(
     )
 
 
+def parse_strict_json_object(raw_text: str) -> dict[str, Any]:
+    """Interpreta JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC, não-finitos ou surrogates)."""
+    if not isinstance(raw_text, str):
+        raise ValueError("A entrada JSON deve ser uma string UTF-8 válida.")
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("A entrada JSON contém surrogates UTF-8 inválidos.") from exc
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("Chave de objeto JSON contém surrogate UTF-8 inválido.") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"Chave JSON duplicada detectada: {key!r}.")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"Colisão Unicode NFC de chave JSON detectada: {key!r}.")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def _reject_nonfinite_constant(token: str) -> Any:
+        raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Número de ponto flutuante JSON não-finito: {token!r}.")
+        return value
+
+    parsed = json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonfinite_constant,
+        parse_float=_parse_finite_float,
+    )
+
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "String JSON decodificada contém surrogate UTF-8 inválido."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+    if not isinstance(parsed, dict):
+        raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
+    return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -624,86 +686,15 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_strict_json_object(raw: str | bytes) -> dict[str, Any]:
-    """Interpreta um objeto JSON estrito (F0.1) a partir de str ou bytes UTF-8."""
-    if isinstance(raw, bytes):
-        try:
-            decoded = raw.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise ValueError("A entrada JSON deve ser UTF-8 válido.") from exc
-    elif isinstance(raw, str):
-        try:
-            raw.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError("A entrada JSON deve ser UTF-8 válido sem surrogates.") from exc
-        decoded = raw
-    else:
-        raise ValueError("A entrada JSON deve ser str ou bytes.")
-
-    def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        seen_nfc: set[str] = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(
-                    "Chave de objeto JSON contém UTF-8 inválido ou surrogate solitário."
-                ) from exc
-            nfc_key = unicodedata.normalize("NFC", key)
-            if key in result:
-                raise ValueError(f"Chave JSON duplicada detectada: {key!r}.")
-            if nfc_key in seen_nfc:
-                raise ValueError(f"Chave JSON duplicada após normalização NFC detectada: {key!r}.")
-            seen_nfc.add(nfc_key)
-            result[key] = value
-        return result
-
-    def _reject_nonfinite(token: str) -> Any:
-        raise ValueError(f"Constante numérica JSON não-finita não permitida: {token!r}.")
-
-    def _parse_finite_float(token: str) -> float:
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError(f"Overflow de ponto flutuante JSON não-finito: {token!r}.")
-        return value
-
-    parsed = json.loads(
-        decoded,
-        object_pairs_hook=_unique_object_pairs,
-        parse_constant=_reject_nonfinite,
-        parse_float=_parse_finite_float,
-    )
-
-    stack: list[Any] = [parsed]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(
-                    "String JSON decodificada contém UTF-8 inválido ou surrogate solitário."
-                ) from exc
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-
-    if not isinstance(parsed, dict):
-        raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
-    return parsed
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do validador de revisão de operador E01."""
     parser = _build_parser()
     args = parser.parse_args(argv)
 
     try:
-        raw_bytes = args.review_path.read_bytes()
-        payload = parse_strict_json_object(raw_bytes)
-    except (OSError, ValueError) as exc:
+        raw_text = args.review_path.read_text(encoding="utf-8")
+        payload = parse_strict_json_object(raw_text)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         result = ReviewValidationResult(
             valid=False,
             status=None,
@@ -716,7 +707,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = validate_operator_review(payload, allow_pending=args.allow_pending)
 
     if args.as_json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
     elif result.valid:
         state_label = "PENDENTE (permitido por --allow-pending)" if result.is_pending else "VÁLIDO"
         print(

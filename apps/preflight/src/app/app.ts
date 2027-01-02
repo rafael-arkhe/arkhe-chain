@@ -2,6 +2,7 @@ import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, ef
 import {MatIconModule} from '@angular/material/icon';
 import {MatTabsModule} from '@angular/material/tabs';
 import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
+import {type ArkheAgiCopyDetail, type ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
 import {
   ArkheLedger,
   EpistemicTauSnapshot,
@@ -688,6 +689,36 @@ export class App {
     if (this.verificationError()) {
       this.dismissVerificationError();
     }
+  }
+
+  handleAgiActionSubmitted(detail: ArkheAgiSubmitDetail): void {
+    const title = `Ação AGI auditada (${detail.modalKind} · ${detail.verdict})`;
+    this.c2paStore.addIntakeMessage('info', title, detail.summaryPtBr);
+    this.notifications.success(
+      `Ação AGI submetida (${detail.modalKind} · ${detail.verdict}): ${detail.summaryPtBr}`,
+    );
+  }
+
+  handleAgiEvidenceCopied(detail: ArkheAgiCopyDetail): void {
+    if (detail.copied) {
+      const digestPreview = detail.jcsSha256 ? ` (${detail.jcsSha256.slice(0, 20)}…)` : '';
+      this.c2paStore.addIntakeMessage(
+        'info',
+        'Evidência AGI JCS copiada',
+        `Recibo canônico RFC 8785 copiado para a área de transferência${digestPreview}.`,
+      );
+      this.notifications.success(`Evidência AGI JCS copiada${digestPreview}.`);
+      return;
+    }
+
+    this.c2paStore.addIntakeMessage(
+      'warning',
+      'Falha ao copiar evidência AGI JCS',
+      'Não foi possível copiar o recibo canônico RFC 8785 para a área de transferência.',
+    );
+    this.notifications.warning(
+      'Não foi possível copiar a evidência AGI JCS para a área de transferência.',
+    );
   }
 
   onModalKeydown(event: KeyboardEvent) {
