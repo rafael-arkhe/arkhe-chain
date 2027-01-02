@@ -1378,6 +1378,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else tempfile.mkdtemp(prefix="arkhe_k_j_")
     )
 
+    if args.emit_trust_store_entry and (not args.sign_ephemeral or args.mode == "benchmarks"):
+        raise IntegrityError(
+            f"{EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL} "
+            f"(mode={args.mode!r}, sign_ephemeral={args.sign_ephemeral!r})"
+        )
+
     exit_code = 0
     if args.mode in ("benchmarks", "all"):
         bench_report = run_benchmarks_k1_k24(
@@ -1396,7 +1402,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         signer: PrincipalSigner | None = None
         ts: AuthorityTrustStore | None = None
         if args.sign_ephemeral:
-            signer = PrincipalSigner.generate("cli-platform-j-m4-gate", "m4_gate")
+            safe_verifier = re.sub(r"[^A-Za-z0-9._:-]+", "-", args.verifier_id.strip()).strip("-")[
+                :64
+            ]
+            ephemeral_principal_id = (
+                f"cli-platform-j-m4-gate:{safe_verifier}"
+                if safe_verifier
+                else "cli-platform-j-m4-gate"
+            )
+            signer = PrincipalSigner.generate(ephemeral_principal_id, "m4_gate")
             ts = AuthorityTrustStore()
             ts.register_principal(
                 principal_id=signer.principal_id,
@@ -1415,6 +1429,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.path.join(out_dir, "platform_j1_j12_probe.json"),
             canonical_bytes(probe_result.to_dict()),
         )
+        if args.emit_trust_store_entry and ts is not None:
+            write_atomic_replace(
+                os.path.join(out_dir, PLATFORM_J_TRUST_STORE_ENTRY_FILENAME),
+                canonical_bytes(ts.to_dict()),
+            )
         if not probe_result.g9_promotable:
             exit_code = 1
 
