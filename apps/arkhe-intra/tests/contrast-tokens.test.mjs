@@ -216,8 +216,9 @@ const canonicalTokensCss = readFileSync(
   join(repoRoot, 'packages/tokens/dist/tokens.css'),
   'utf8',
 );
+const { resolveVendoredUiTarball } = await import('../../../scripts/verify_arkhe_ui_tarball.mjs');
 const uiTokensCss = readFileFromTgz(
-  join(repoRoot, 'vendor/arkhe-ui-0.1.0.tgz'),
+  resolveVendoredUiTarball(repoRoot),
   'package/dist/tokens.css',
 );
 const tokensCss = `${canonicalTokensCss}\n${uiTokensCss}`;
