@@ -197,11 +197,11 @@ struct AnchorSigningPreimage<'a> {
 }
 
 fn decode_hex_32(input: &str, field: &'static str) -> Result<[u8; 32], AnchorAttestationError> {
-    let trimmed = input.strip_prefix("0x").unwrap_or(input);
-    if trimmed.len() != 64 {
+    if input.len() != 64 {
         return Err(AnchorAttestationError::InvalidField(field));
     }
-    let bytes = hex::decode(trimmed).map_err(|_| AnchorAttestationError::InvalidField(field))?;
+    let bytes = crate::decode_strict_lower_hex(input)
+        .map_err(|_| AnchorAttestationError::InvalidField(field))?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| AnchorAttestationError::InvalidField(field))?;
@@ -381,12 +381,12 @@ impl AnchorAttestation {
         let signing_digest = self.signing_digest();
         let mut delegates = Vec::with_capacity(self.witness_signatures.len());
         for witness in &self.witness_signatures {
-            let pk_bytes = hex::decode(&witness.public_key_hex)
+            let pk_bytes = crate::decode_strict_lower_hex(&witness.public_key_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let public_key: [u8; 32] = pk_bytes
                 .try_into()
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
-            let sig_bytes = hex::decode(&witness.signature_hex)
+            let sig_bytes = crate::decode_strict_lower_hex(&witness.signature_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let signature: [u8; 64] = sig_bytes
                 .try_into()

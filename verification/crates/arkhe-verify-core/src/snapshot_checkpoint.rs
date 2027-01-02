@@ -176,7 +176,7 @@ impl SignedSnapshotCheckpoint {
         if vk.is_weak() {
             return Err("weak pinned snapshot checkpoint Ed25519 public key".into());
         }
-        let sig_bytes = hex::decode(self.signature_hex.trim())
+        let sig_bytes = crate::decode_strict_lower_hex(&self.signature_hex)
             .map_err(|_| "invalid snapshot checkpoint signature hex".to_string())?;
         let sig_arr: [u8; 64] = sig_bytes
             .try_into()
