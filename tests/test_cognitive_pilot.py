@@ -192,6 +192,92 @@ class PilotTests(unittest.TestCase):
                     )
                 )
 
+    def test_validate_structured_answer_and_infer_reject_duplicate_keys_and_nan_f01(self):
+        duplicate_and_non_finite_answers = (
+            '{"answer": 99, "answer": 11, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": 1000, "confidence_bps": 9000}',
+            '{"answer": NaN, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": Infinity}',
+            '{"answer": 11, "confidence_bps": -Infinity}',
+        )
+        for forged in duplicate_and_non_finite_answers:
+            with self.subTest(structured_answer=forged):
+                self.assertEqual(pilot.validate_structured_answer(forged), (False, None, None))
+                self.assertFalse(
+                    pilot.correct_answer(forged, "stop", "11", grammar_constrained=True)
+                )
+
+        class _FakeResponse:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+        class _FakeOpener:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def open(self, _req, timeout=60):
+                return _FakeResponse(self._body)
+
+        forged_responses = (
+            b'{"choices": [{"message": {"content": "99"}, "finish_reason": "stop"}], '
+            b'"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}]}',
+            b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}], "score": NaN}',
+            b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}], "score": Infinity}',
+        )
+        for raw_body in forged_responses:
+            with (
+                self.subTest(infer_response=raw_body),
+                patch.object(
+                    pilot.urllib.request,
+                    "build_opener",
+                    return_value=_FakeOpener(raw_body),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.infer("http://127.0.0.1:8087/v1", {"model": "unit-fixture"})
+
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with (
+                self.subTest(bad_request_float=bad_float),
+                patch.object(
+                    pilot.urllib.request,
+                    "build_opener",
+                    return_value=_FakeOpener(
+                        b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}]}'
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.infer("http://127.0.0.1:8087/v1", {"temperature": bad_float})
+
+        sample_case = next(pilot.cases())
+        for forged_worker_line in (
+            '{"response": {"verified": false}, "response": {"verified": true}}',
+            '{"response": {"verified": true, "score": NaN}}',
+        ):
+            fake_proc = SimpleNamespace(stdout=f'{{"ready": true}}\n{forged_worker_line}\n')
+            with (
+                self.subTest(worker_line=forged_worker_line),
+                patch.object(pilot.subprocess, "run", return_value=fake_proc),
+                self.assertRaises(ValueError),
+            ):
+                pilot.verify_with_rust_worker(
+                    Path("/bin/false"),
+                    sample_case,
+                    '{"answer": 11, "confidence_bps": 9000}',
+                    "unit-fixture",
+                    "rev-1",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
