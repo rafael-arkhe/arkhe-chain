@@ -12856,8 +12856,9 @@ def test_model_foundry_modules_forbid_raw_json_loads() -> None:
 
 
 def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
-    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace."""
+    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace interno e nas bordas."""
     from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
         ModelArtifactManifestError,
     )
     from arkhe_runtime.model_artifact_manifest import (
@@ -12883,6 +12884,11 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         "a" * 30 + "  " + "b" * 32,
         "0" * 30 + "  " + "0" * 32,
         "a" * 31 + "\t\n" + "b" * 31,
+        "a" * 64 + "\n",
+        " " + "a" * 64,
+        "\t" + "a" * 64 + "\r\n",
+        "0x" + "a" * 64 + "\n",
+        " 0x" + "a" * 64,
     ):
         with pytest.raises(ModelArtifactManifestError) as exc_mam:
             mam_require_non_zero_hex(bad_hex, "digest")
@@ -12895,6 +12901,58 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
+
+    # AiArtifactPin deve rejeitar newlines em hf_commit_sha, weights_sha256 e signature_ref
+    valid_commit = "a" * 40
+    valid_weights = "b" * 64
+    valid_sig_ref = "sig:ed25519:h5-v2-whitespace-check"
+    assert (
+        AiArtifactPin(
+            model_id="arkhe/test-model-v1",
+            hf_commit_sha=valid_commit,
+            weights_sha256=valid_weights,
+            policy_epoch=1,
+            safety_plane_epoch=1,
+            signature_ref=valid_sig_ref,
+        ).to_canonical_dict()["hf_commit_sha"]
+        == valid_commit
+    )
+
+    for pin_kwargs, expected_reason in (
+        (
+            {
+                "hf_commit_sha": valid_commit + "\n",
+                "weights_sha256": valid_weights,
+                "signature_ref": valid_sig_ref,
+            },
+            "invalid_hf_commit_sha",
+        ),
+        (
+            {
+                "hf_commit_sha": valid_commit,
+                "weights_sha256": valid_weights + "\n",
+                "signature_ref": valid_sig_ref,
+            },
+            "invalid_weights_sha256",
+        ),
+        (
+            {
+                "hf_commit_sha": valid_commit,
+                "weights_sha256": valid_weights,
+                "signature_ref": valid_sig_ref + "\n",
+            },
+            "invalid_signature_ref",
+        ),
+    ):
+        pin = AiArtifactPin(
+            model_id="arkhe/test-model-v1",
+            policy_epoch=1,
+            safety_plane_epoch=1,
+            **pin_kwargs,
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_pin:
+            pin.to_canonical_dict()
+        assert exc_pin.value.reason == expected_reason
 
 
 @pytest.mark.parametrize(
