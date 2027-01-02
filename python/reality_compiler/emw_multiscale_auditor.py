@@ -66,7 +66,7 @@ class RozanovViolationError(EmwAuditError):
     """Lançada quando a integral de reflexão viola o limite físico de Rozanov."""
 
 
-class OperationalQualificationError(EmwAuditError):
+class OperationalQualificationError(EmwAuditError, EpistemicLaunderingError):
     """Lançada quando amostra de bancada (ex.: parafina FCN@CAs) ou sem qualificação ambiental completa tenta promoção operacional (EMW-I05)."""
 
 
@@ -1127,35 +1127,41 @@ class EmwMultiscaleAuditor:
         paraffin_hint = bool(parser_metadata.get("paraffin_bench_hint_in_comments"))
         emw_i05_violations: list[str] = []
 
-        # EMW-I05: VNA em parafina de bancada != revestimento estrutural qualificado em ambiente operacional
+        # EMW-I05 (gate único fail-closed, sem assert): VNA em parafina de bancada != revestimento
+        # estrutural qualificado em ambiente operacional (qualificação industrial H05/HW-I01..I20
+        # remetida à fronteira MT50apLf6HA).
         if spec.claim_operational_qualification:
             if is_synthetic:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): origem sintética/simulação "
-                    f"({origin.value!r}) não pode ser promovida a qualificação operacional."
+                    f"({origin.value!r}) não pode ser promovida a qualificação operacional "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not spec.is_structurally_qualified_matrix:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): matriz de ensaio "
                     f"{spec.test_matrix_type.value!r} (amostra de bancada/parafina ou simulação) "
-                    "bloqueia promoção a revestimento estrutural qualificado."
+                    "bloqueia promoção a revestimento estrutural qualificado "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if paraffin_hint:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): metadados/comentários do "
                     "arquivo indicam amostra de bancada em parafina (ex.: FCN@CAs), bloqueando "
-                    "promoção a qualificação operacional."
+                    "promoção a qualificação operacional (fronteira industrial MT50apLf6HA)."
                 )
             if not spec.environmental_qualification.is_fully_qualified:
                 missing_env = ", ".join(spec.environmental_qualification.missing_qualifications)
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação ambiental/"
-                    f"industrial incompleta; requisitos ausentes: {missing_env}."
+                    f"industrial incompleta; requisitos ausentes: {missing_env} "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not passive or (spec.pec_backed and not rozanov.compliant):
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação operacional "
-                    "bloqueada por violação física de passividade ou limite de Rozanov."
+                    "bloqueada por violação física de passividade ou limite de Rozanov "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
 
             if emw_i05_violations:
@@ -1169,7 +1175,7 @@ class EmwMultiscaleAuditor:
             and not is_synthetic
             and passive
             and (not spec.pec_backed or rozanov.compliant)
-            and spec.is_structurally_qualified_matrix
+            and spec.test_matrix_type is TestMatrixType.STRUCTURAL_COATING_QUALIFIED
             and spec.environmental_qualification.is_fully_qualified
             and not paraffin_hint
         )

@@ -582,6 +582,7 @@ def test_fcn_cas_paraffin_epistemic_node_metadata_and_contract_parity() -> None:
     """EMW-I05: valida modelo único (TestMatrixType + EnvironmentalQualificationStatus), metadado EpistemicNode e remoção do modelo paralelo."""
     assert not hasattr(emw_auditor_module, "SpecimenMatrix")
     assert "SpecimenMatrix" not in emw_auditor_module.__all__
+    assert issubclass(OperationalQualificationError, (EmwAuditError, EpistemicLaunderingError))
 
     # Interface rejeita argumentos legados removidos (SpecimenMatrix / operational_qualification_claimed).
     with pytest.raises(TypeError):
@@ -726,7 +727,7 @@ def test_emw_i05_adversarial_no_bypass_under_python_O() -> None:
             assert diag.operational_qualification_authorized is False
             if claim:
                 assert diag.reality_ir_node.maturity is EpistemicMaturity.FALSIFIED
-                assert any("EMW-I05" in v for v in diag.violations)
+                assert any("EMW-I05" in v and "MT50apLf6HA" in v for v in diag.violations)
 
     # 2) paraffin_bench_hint_in_comments=True nunca autoriza promoção, mesmo com
     # STRUCTURAL_COATING_QUALIFIED e todas as 4 flags ambientais True.
