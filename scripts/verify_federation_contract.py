@@ -267,7 +267,9 @@ def is_non_degenerate_sha256_hex(value: Any) -> bool:
     e digests compostos por um único caractere repetido (`len(set(value)) <= 1`,
     como `'0' * 64`, `'a' * 64` e `'f' * 64`).
     """
-    raise NotImplementedError("Interface declarada no Commit 1; implementação no Commit 2.")
+    if not isinstance(value, str) or SHA256_HEX_RE.fullmatch(value) is None:
+        return False
+    return len(set(value)) > 1
 
 
 def validate_strict_repo_relative_path(raw_path: Any, repo_root: Path) -> tuple[bool, str]:
@@ -279,7 +281,23 @@ def validate_strict_repo_relative_path(raw_path: Any, repo_root: Path) -> tuple[
 
     Retorna `(True, raw_path)` quando válido ou `(False, reason)` em caso de rejeição.
     """
-    raise NotImplementedError("Interface declarada no Commit 1; implementação no Commit 2.")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False, "empty"
+    if raw_path != raw_path.strip() or "\n" in raw_path or "\r" in raw_path:
+        return False, "whitespace_or_newline"
+    if "\\" in raw_path or raw_path.startswith("/") or ":" in raw_path.split("/", 1)[0]:
+        return False, "path_traversal"
+
+    rel = Path(raw_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return False, "path_traversal"
+
+    resolved_root = repo_root.resolve()
+    candidate = (resolved_root / rel).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        return False, "path_traversal"
+
+    return True, raw_path
 
 
 def canonicalize_nfc_jcs(value: Any) -> str:

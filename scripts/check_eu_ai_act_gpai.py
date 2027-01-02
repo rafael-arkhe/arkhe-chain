@@ -31,7 +31,9 @@ from verify_federation_contract import (  # noqa: E402
     STRICT_JSON_REASON_NFC_KEY_COLLISION,
     STRICT_JSON_REASON_NON_FINITE,
     StrictJsonF01Error,
+    is_non_degenerate_sha256_hex,
     loads_strict_json,
+    validate_strict_repo_relative_path,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -640,27 +642,35 @@ def _validate_repo_relative_ref_with_anchor(
     checked_paths: set[str],
 ) -> None:
     """Valida caminho relativo ao repositório com âncora Markdown '#secao' opcional."""
-    if not _is_non_empty_str(raw_ref):
+    if (
+        not isinstance(raw_ref, str)
+        or not _is_non_empty_str(raw_ref)
+        or raw_ref != raw_ref.strip()
+        or "\n" in raw_ref
+        or "\r" in raw_ref
+    ):
         violations.append(
             ComplianceViolation(
                 code=ERR_INVALID_FIELD_VALUE,
                 field=field,
-                message="Referência de evidência/runbook deve ser uma string não vazia.",
+                message=(
+                    "Referência de evidência/runbook deve ser uma string não vazia "
+                    "sem espaços iniciais/finais ou quebras de linha."
+                ),
             )
         )
         return
 
-    ref = raw_ref.strip()
+    ref = raw_ref
     if "#" in ref:
         rel_path, anchor = ref.split("#", 1)
-        anchor = anchor.strip()
-        if not anchor:
+        if not anchor or anchor != anchor.strip():
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_FIELD_VALUE,
                     field=field,
                     path=ref,
-                    message="Âncora '#' em referência de seção não pode estar vazia.",
+                    message="Âncora '#' em referência de seção não pode estar vazia ou conter espaços nas bordas.",
                 )
             )
             return
@@ -678,7 +688,7 @@ def _validate_repo_relative_ref_with_anchor(
     if len(violations) != before_count or not anchor:
         return
 
-    target_file = (repo_root.resolve() / rel_path.strip()).resolve()
+    target_file = (repo_root.resolve() / rel_path).resolve()
     content = target_file.read_text(encoding="utf-8", errors="replace")
     heading_slugs: set[str] = set()
     for line in content.splitlines():
@@ -699,7 +709,7 @@ def _validate_repo_relative_ref_with_anchor(
                 code=ERR_INVALID_FIELD_VALUE,
                 field=field,
                 path=ref,
-                message=(f"Âncora de seção '#{anchor}' não encontrada em '{rel_path.strip()}'."),
+                message=(f"Âncora de seção '#{anchor}' não encontrada em '{rel_path}'."),
             )
         )
 
@@ -1056,30 +1066,36 @@ def _validate_serious_incident_notification(
     runbook_path_valid = len(violations) == before_runbook and isinstance(runbook_rel, str)
 
     runbook_section = notif.get("runbook_section")
-    if not isinstance(runbook_section, str) or not _is_non_empty_str(runbook_section):
+    if (
+        not isinstance(runbook_section, str)
+        or not _is_non_empty_str(runbook_section)
+        or runbook_section != runbook_section.strip()
+        or "\n" in runbook_section
+        or "\r" in runbook_section
+    ):
         violations.append(
             ComplianceViolation(
                 code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
                 field=f"{notif_prefix}.runbook_section",
                 message=(
                     f"Campo '{notif_prefix}.runbook_section' deve indicar o título da seção "
-                    "canônica no runbook de incidentes."
+                    "canônica no runbook de incidentes sem espaços nas bordas ou quebras de linha."
                 ),
             )
         )
     elif runbook_path_valid and isinstance(runbook_rel, str):
-        runbook_file = (repo_root.resolve() / runbook_rel.strip()).resolve()
+        runbook_file = (repo_root.resolve() / runbook_rel).resolve()
         runbook_text = runbook_file.read_text(encoding="utf-8")
-        heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section.strip())}\s*$")
+        heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section)}\s*$")
         if not heading_pattern.search(runbook_text):
             violations.append(
                 ComplianceViolation(
                     code=ERR_RUNBOOK_SECTION_MISSING,
                     field=f"{notif_prefix}.runbook_section",
-                    path=runbook_rel.strip(),
+                    path=runbook_rel,
                     message=(
-                        f"Seção canônica '{runbook_section.strip()}' não encontrada como "
-                        f"título Markdown em '{runbook_rel.strip()}'."
+                        f"Seção canônica '{runbook_section}' não encontrada como "
+                        f"título Markdown em '{runbook_rel}'."
                     ),
                 )
             )
@@ -1089,14 +1105,14 @@ def _validate_serious_incident_notification(
         runbooks_list = (
             inc_resp.get("runbooks_and_controls") if isinstance(inc_resp, Mapping) else None
         )
-        if isinstance(runbooks_list, list) and runbook_rel.strip() not in runbooks_list:
+        if isinstance(runbooks_list, list) and runbook_rel not in runbooks_list:
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
                     field=f"{notif_prefix}.runbook_path",
-                    path=runbook_rel.strip(),
+                    path=runbook_rel,
                     message=(
-                        f"runbook_path '{runbook_rel.strip()}' deve constar em "
+                        f"runbook_path '{runbook_rel}' deve constar em "
                         "art_55_systemic_risk_mitigation.incident_response.runbooks_and_controls."
                     ),
                 )
@@ -1145,15 +1161,6 @@ def _validate_serious_incident_notification(
             violations=violations,
             checked_paths=checked_paths,
         )
-
-
-_STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
-
-
-def _is_non_zero_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or SHA256_HEX_RE.fullmatch(value) is None:
-        return False
-    return value != "0" * 64
 
 
 def _validate_training_data_provenance_and_datacard(
@@ -1334,14 +1341,14 @@ def _validate_training_data_provenance_and_datacard(
                 )
             )
         card_hash = raw_card.get("hash")
-        if not _is_non_zero_sha256_hex(card_hash):
+        if not is_non_degenerate_sha256_hex(card_hash):
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_VERSIONED_DATA_CARD,
                     field=f"{card_field}.hash",
                     message=(
                         "hash de versioned_data_card deve ser SHA-256 hexadecimal minúsculo "
-                        "de 64 caracteres não nulo."
+                        "de 64 caracteres não degenerado."
                     ),
                 )
             )
@@ -1368,54 +1375,45 @@ def _validate_repo_relative_path(
     violations: list[ComplianceViolation],
     checked_paths: set[str],
 ) -> None:
-    if not _is_non_empty_str(raw_path):
-        violations.append(
-            ComplianceViolation(
-                code=ERR_INVALID_FIELD_VALUE,
-                field=field,
-                message="Caminho referenciado deve ser uma string não vazia.",
+    ok, detail = validate_strict_repo_relative_path(raw_path, repo_root)
+    if not ok:
+        if detail == "empty":
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=field,
+                    message="Caminho referenciado deve ser uma string não vazia.",
+                )
             )
-        )
+        elif detail == "whitespace_or_newline":
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=field,
+                    path=raw_path if isinstance(raw_path, str) else None,
+                    message=(
+                        "Caminho referenciado não pode conter espaços iniciais/finais "
+                        "ou quebras de linha."
+                    ),
+                )
+            )
+        else:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_PATH_TRAVERSAL,
+                    field=field,
+                    path=raw_path if isinstance(raw_path, str) else None,
+                    message=(
+                        "Caminho referenciado inválido ou fora da raiz do repositório "
+                        "(fail-closed)."
+                    ),
+                )
+            )
         return
 
-    rel = raw_path.strip()
-    if rel.startswith("/") or "\\" in rel:
-        violations.append(
-            ComplianceViolation(
-                code=ERR_PATH_TRAVERSAL,
-                field=field,
-                path=rel,
-                message="Caminho referenciado deve ser relativo ao repositório e usar separador '/'.",
-            )
-        )
-        return
-
-    parts = Path(rel).parts
-    if ".." in parts:
-        violations.append(
-            ComplianceViolation(
-                code=ERR_PATH_TRAVERSAL,
-                field=field,
-                path=rel,
-                message="Path traversal ('..') proibido em caminhos referenciados.",
-            )
-        )
-        return
-
+    rel = detail
     resolved_root = repo_root.resolve()
     candidate = (resolved_root / rel).resolve()
-    try:
-        candidate.relative_to(resolved_root)
-    except ValueError:
-        violations.append(
-            ComplianceViolation(
-                code=ERR_PATH_TRAVERSAL,
-                field=field,
-                path=rel,
-                message="Caminho referenciado escapa da raiz do repositório.",
-            )
-        )
-        return
 
     if not candidate.is_file():
         violations.append(
@@ -1673,14 +1671,14 @@ def validate_training_data_provenance_records(
             )
         else:
             raw_sha = raw_item.get("sha256")
-            if not _is_non_zero_sha256_hex(raw_sha):
+            if not is_non_degenerate_sha256_hex(raw_sha):
                 violations.append(
                     ComplianceViolation(
                         code=ERR_INVALID_FIELD_VALUE,
                         field=f"{prefix}.sha256",
                         message=(
                             f"Campo '{prefix}.sha256' deve ser um digest SHA-256 hexadecimal "
-                            "de 64 caracteres em minúsculas e não nulo."
+                            "de 64 caracteres em minúsculas e não degenerado."
                         ),
                     )
                 )
