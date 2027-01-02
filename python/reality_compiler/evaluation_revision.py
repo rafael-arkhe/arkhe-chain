@@ -51,7 +51,20 @@ def _require_strict_sha256_or_genesis(
     """Valida digest SHA-256 hexadecimal minúsculo estrito, aceitando GENESIS_HASH."""
     if isinstance(value, str) and value == GENESIS_HASH:
         return value
-    return require_strict_non_zero_sha256(value, field_name, exc_cls=exc_cls)
+    return require_strict_non_zero_sha256(value, field_name=field_name, exc_cls=exc_cls)
+
+
+def _validate_strict_token_or_id(value: Any, *, field_name: str) -> str:
+    """Valida identificador/token não vazio sem espaços nas bordas ou caracteres de controle."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser string não vazia sem espaços nas bordas."
+        )
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in value
+    ):
+        raise ValueError(f"FAIL_CLOSED: {field_name} não pode conter caracteres de controle.")
+    return value
 
 
 _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
@@ -901,10 +914,8 @@ class SealedHoldoutVault:
     ) -> None:
         if not records:
             raise ValueError("Conjunto de holdout não pode ser vazio.")
-        if not isinstance(vault_id, str) or not vault_id.strip():
-            raise ValueError("Identificador do cofre de holdout não pode ser vazio.")
-        if not isinstance(audit_token, str) or not audit_token.strip():
-            raise ValueError("Token inicial de auditoria não pode ser vazio.")
+        _validate_strict_token_or_id(vault_id, field_name="vault_id")
+        _validate_strict_token_or_id(audit_token, field_name="audit_token")
 
         validated: list[ObservationRecord] = []
         for rec in records:
@@ -919,7 +930,7 @@ class SealedHoldoutVault:
             if not _is_finite_number(rec.x) or not _is_finite_number(rec.y):
                 raise ValueError(
                     f"FAIL_CLOSED: registro de holdout '{rec.record_id}' contém coordenada "
-                    "inválida ou não finita (rejeita bool/NaN/Inf)."
+                    "inválida ou não finita (rejeita bool/NaN/Inf, RC-I08)."
                 )
             validated.append(rec)
 
@@ -972,8 +983,7 @@ class SealedHoldoutVault:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: não é permitido rotacionar token em cofre de holdout arquivado."
             )
-        if not isinstance(new_audit_token, str) or not new_audit_token.strip():
-            raise ValueError("Novo token de auditoria não pode ser vazio.")
+        _validate_strict_token_or_id(new_audit_token, field_name="new_audit_token")
 
         new_hash = _token_sha256(new_audit_token)
         if new_hash in self._consumed_token_hashes or new_hash == self._active_token_hash:
@@ -995,7 +1005,6 @@ class SealedHoldoutVault:
             raise HoldoutLeakageError(
                 "FAIL_CLOSED: token de auditoria inválido para abertura do holdout selado (RC-I08/RC-T008)."
             )
-
         candidate_hash = _token_sha256(audit_token)
         if candidate_hash in self._consumed_token_hashes:
             raise HoldoutLeakageError(
@@ -1060,16 +1069,18 @@ class NegativeEvidenceLedger:
         if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
             raise ValueError("Identificador da hipótese não pode ser vazio.")
         if not _is_strict_int(theory_version, minimum=1):
-            raise ValueError("Versão da teoria deve ser inteiro >= 1 (rejeita bool).")
+            raise ValueError(
+                "FAIL_CLOSED: versão da teoria deve ser inteiro >= 1 (rejeita bool, RC-I10)."
+            )
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Motivo da falsificação não pode ser vazio.")
         if not _is_finite_non_negative_number(residual_rmse):
             raise ValueError(
-                "FAIL_CLOSED: residual_rmse deve ser número finito >= 0 (rejeita bool/NaN/Inf)."
+                "FAIL_CLOSED: residual_rmse deve ser número finito >= 0 (rejeita bool/NaN/Inf, RC-I10)."
             )
         require_strict_non_zero_sha256(
             holdout_commitment_sha256,
-            "holdout_commitment_sha256",
+            field_name="holdout_commitment_sha256",
             exc_cls=ValueError,
         )
 
@@ -1132,12 +1143,12 @@ class NegativeEvidenceLedger:
                 )
             require_strict_non_zero_sha256(
                 entry.holdout_commitment_sha256,
-                "holdout_commitment_sha256",
+                field_name="holdout_commitment_sha256",
                 exc_cls=NegativeEvidenceTamperError,
             )
             _require_strict_sha256_or_genesis(
                 entry.prev_hash,
-                "prev_hash",
+                field_name="prev_hash",
                 exc_cls=NegativeEvidenceTamperError,
             )
             if entry.prev_hash != expected_prev:
@@ -1147,7 +1158,7 @@ class NegativeEvidenceLedger:
                 )
             require_strict_non_zero_sha256(
                 entry.entry_hash,
-                "entry_hash",
+                field_name="entry_hash",
                 exc_cls=NegativeEvidenceTamperError,
             )
             expected_hash = _compute_negative_entry_hash(
