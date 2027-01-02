@@ -1,0 +1,63 @@
+name: Provenance Broker CI (python3 -O)
+
+on:
+  pull_request:
+    paths:
+      - "scripts/validate_provenance_broker.py"
+      - "scripts/validate_provenance_broker_v2.py"
+      - "scripts/validate_provenance_extraction_run.py"
+      - "scripts/compare_provenance_broker.py"
+      - "scripts/provenance_broker_*.py"
+      - "scripts/provenance_broker_*.mjs"
+      - "scripts/provenance_extraction_harness.py"
+      - "schemas/provenance-broker/**"
+      - "tests/provenance-broker/**"
+      - ".github/workflows/provenance-broker-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/validate_provenance_broker.py"
+      - "scripts/validate_provenance_broker_v2.py"
+      - "scripts/validate_provenance_extraction_run.py"
+      - "scripts/compare_provenance_broker.py"
+      - "scripts/provenance_broker_*.py"
+      - "scripts/provenance_broker_*.mjs"
+      - "scripts/provenance_extraction_harness.py"
+      - "schemas/provenance-broker/**"
+      - "tests/provenance-broker/**"
+      - ".github/workflows/provenance-broker-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  provenance-broker-v3-1:
+    name: Provenance Broker v3.1 Suite (python3 -O, pinned deps)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned provenance dependencies
+        run: >-
+          python3 -m pip install --no-cache-dir
+          blake3==1.0.12
+          jsonschema==4.26.0
+          cryptography==46.0.7
+
+      - name: Run provenance broker v3.1 unittest suite under python3 -O
+        run: python3 -O -m unittest discover -s tests/provenance-broker/v3.1 -v
