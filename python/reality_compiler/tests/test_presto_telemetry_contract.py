@@ -910,6 +910,14 @@ def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
     """Bloqueia bypass de trailing newline (`'7d\\n'`) em `windows_observed` nos fluxos canônico e legado."""
     malformed_windows = ("7d\n", "30d\n", "7d\r\n", "\n7d")
 
+    # 1) Caminho direto `validate_sdlc_presto_phase_mapping()` (taxonomia canônica)
+    for bad_window in malformed_windows:
+        canonical_mapping = _sample_sdlc_presto_phase_mapping()
+        canonical_mapping["dora_metric_bindings"][0]["windows_observed"] = [bad_window, "30d"]
+        with pytest.raises(PrestoSchemaValidationError):
+            validate_sdlc_presto_phase_mapping(canonical_mapping)
+
+    # 2) Ponte `project_dora_v1_report_readonly()` nos fluxos canônico e legado `arkhe`
     for mapping_factory in (_sample_sdlc_presto_phase_mapping, _sample_arkhe_presto_phase_mapping):
         base_payload = _sample_dora_v1_report()
         base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
