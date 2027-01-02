@@ -93,6 +93,7 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
         with:
           extra-paths: |
+            scripts/placeholder_markers.py
             scripts/validate_e01_operator_review.py
             scripts/tests/test_validate_e01_operator_review.py
             config/e01-operator-review-template.json

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from check_adr_epistemic import (  # noqa: E402
     REQUIRED_GEOPOLITICAL_AXES,
     SEALED_ADR_COMPANION_DOCS,
     STUB_BYTE_THRESHOLD,
+    _has_substantive_content,
     check_adr_epistemic,
     evaluate_adr_epistemic,
     extract_sealed_adr_addendum,
@@ -129,6 +131,81 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
         result = evaluate_adr_epistemic("docs/adr/ADR-032-secao-vazia.md", body)
         self.assertFalse(result.is_complete)
         self.assertIn("Responsável pela Revisão", result.empty_clauses)
+
+    def test_placeholder_and_degenerate_epistemic_sections_are_rejected(self) -> None:
+        """Seções preenchidas com placeholders (>=10B) ou texto degenerado falham fechado."""
+        placeholder_bodies = (
+            "TODO: preencher depois da revisão arquitetural",
+            "TBD — definir após reunião de arquitetura",
+            "TBA: será definido no próximo ciclo",
+            "WIP: seção em elaboração contínua",
+            "FIXME: completar justificativa técnica",
+            "placeholder para preenchimento futuro",
+            "a definir posteriormente pelo comitê",
+            "preencher antes do merge definitivo",
+            "[TODO: completar alternativas rejeitadas]",
+            "<TBD: definir gatilho de revisão>",
+            "- **Equipe responsável:** TBD",
+            "- **Equipe responsável:** a definir",
+            "- **Alternativa A:** TODO: preencher depois\n- **Alternativa B:** N/A",
+            "1. TODO: preencher item um\n2. TBD: preencher item dois",
+            "aaaaaaaaaaaa",
+            "ababababababab",
+            "............",
+            "____________",
+            "| --- | --- |\n|     |     |",
+        )
+        for bad_section in placeholder_bodies:
+            with self.subTest(bad_section=bad_section):
+                self.assertFalse(
+                    _has_substantive_content(bad_section),
+                    msg=f"conteúdo placeholder/degenerado deveria ser rejeitado: {bad_section!r}",
+                )
+                body = _complete_epistemic_adr().replace(
+                    "- **Equipe responsável:** Arquitetura Core & Governança Documental (cadência semestral).\n",
+                    f"{bad_section}\n",
+                )
+                result = evaluate_adr_epistemic("docs/adr/ADR-032-placeholder.md", body)
+                self.assertFalse(result.is_complete, msg=bad_section)
+                self.assertIn("Responsável pela Revisão", result.empty_clauses, msg=bad_section)
+
+        # Prosa legítima em pt-BR iniciada por "todo/Todo" (quantificador) deve continuar válida.
+        valid_ptbr_bodies = (
+            "Todo ADR editável é versionado em Markdown UTF-8 no diretório canônico.",
+            "- **Premissas:** todo o repositório segue validação determinística fail-closed.",
+        )
+        for valid_section in valid_ptbr_bodies:
+            with self.subTest(valid_section=valid_section):
+                self.assertTrue(
+                    _has_substantive_content(valid_section),
+                    msg=f"prosa pt-BR legítima foi rejeitada indevidamente: {valid_section!r}",
+                )
+
+    def test_shared_placeholder_module_contract_and_grader_isolation(self) -> None:
+        """check_adr_epistemic e validate_e01_operator_review compartilham placeholder_markers; grader permanece isolado."""
+        scripts_dir = ROOT / "scripts"
+
+        def _imported_top_modules(path: Path) -> set[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    mods.add(node.module.split(".")[0])
+            return mods
+
+        self.assertIn(
+            "placeholder_markers", _imported_top_modules(scripts_dir / "check_adr_epistemic.py")
+        )
+        self.assertIn(
+            "placeholder_markers",
+            _imported_top_modules(scripts_dir / "validate_e01_operator_review.py"),
+        )
+        self.assertNotIn(
+            "placeholder_markers",
+            _imported_top_modules(scripts_dir / "grade_external_citation_review.py"),
+        )
 
     def test_ratchet_blocks_stub_count_increase_and_modified_legacy_adr(self) -> None:
         """O ratchet impede aumento de stubs e exige 100% em ADR legado modificado."""
