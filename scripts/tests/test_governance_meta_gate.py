@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import copy
 import importlib.util
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -138,9 +141,9 @@ class ReleaseGovernanceContractTests(unittest.TestCase):
             ),
         )
 
-        # 2. Smoke check --help deve incluir scripts/rust_db_t_aggregator.py.
+        # 2. Smoke check --help deve incluir scripts/rust_db_t_aggregator.py sob python3 -O.
         smoke_marker = "Governance CLI smoke checks (--help)"
-        smoke_end_marker = 'python3 "$script" --help'
+        smoke_end_marker = 'python3 -O "$script" --help'
         self.assertIn(smoke_marker, workflow_text)
         self.assertIn(smoke_end_marker, workflow_text)
         smoke_block = workflow_text[
@@ -1838,6 +1841,307 @@ class StrictJsonGovernanceGuardTests(unittest.TestCase):
             findings,
             [(8, "let _ = serde_json::from_str::<()>(raw);")],
             msg=f"Guarda estática deve detectar chamada de produção após método #[cfg(test)]: {findings}",
+        )
+
+
+def _pattern_has_unescaped_dollar_anchor(pattern: str) -> bool:
+    """Retorna True se o padrão regex contiver âncora `$` fora de classe `[...]` e sem escape."""
+    in_char_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+            continue
+        if ch == "]" and in_char_class:
+            in_char_class = False
+            continue
+        if ch == "$" and not in_char_class:
+            return True
+    return False
+
+
+def _call_uses_multiline_flag(call: ast.Call, pattern: str) -> bool:
+    """Retorna True quando a chamada `re.*` habilita modo multiline (`(?m)` / `re.MULTILINE` / `re.M`)."""
+    if "(?m)" in pattern or re.search(r"\(\?[aiLmsux]*m[aiLmsux]*[:)]", pattern):
+        return True
+    flag_nodes = list(call.args[1:]) + [kw.value for kw in call.keywords if kw.arg == "flags"]
+    for node in flag_nodes:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Attribute) and sub.attr in ("MULTILINE", "M"):
+                return True
+            if isinstance(sub, ast.Name) and sub.id in ("MULTILINE", "M"):
+                return True
+    return False
+
+
+def _find_runtime_dollar_regex_violations(source: str, filename: str) -> list[tuple[int, str]]:
+    """Detecta regexes runtime (`re.compile`/`match`/`fullmatch`/`search`) com âncora `$` não-multiline."""
+    tree = ast.parse(source, filename=filename)
+    findings: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if not (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "re"
+            and node.func.attr in ("compile", "match", "fullmatch", "search")
+        ):
+            continue
+        if not node.args:
+            continue
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            pat = arg0.value
+        else:
+            continue
+        if _call_uses_multiline_flag(node, pat):
+            continue
+        if _pattern_has_unescaped_dollar_anchor(pat):
+            findings.append((node.lineno, pat))
+    return sorted(findings)
+
+
+def _load_verify_handoff_module() -> object:
+    path = (
+        ROOT / "docs" / "evidence" / "2026-12-26-agi-external-audit-handoff" / "verify_handoff.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_verify_handoff_hardening", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Não foi possível carregar {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class GovernanceValidatorsHardeningGuardTests(unittest.TestCase):
+    """Guarda AST multi-script (sem `ast.Assert`, sem `$` runtime) e casos negativos fail-closed sob `python3 -O`."""
+
+    GOVERNANCE_VALIDATOR_SCRIPTS: tuple[str, ...] = (
+        "scripts/unified_release_packaging.py",
+        "scripts/check_python_undefined_names.py",
+        "scripts/check_eu_ai_act_gpai.py",
+        "scripts/check_release_gates.py",
+        "scripts/check_architecture_registry.py",
+        "scripts/sync_constitutional_invariants.py",
+        "scripts/check_ci_ignored_tests.py",
+        "scripts/check_nist_ai_rmf_matrix.py",
+        "scripts/check_l2_manifest_audit.py",
+        "scripts/rust_db_t_aggregator.py",
+        "scripts/verify_federated_sovereignty_contract.py",
+        "tools/scripts/check_repo_hygiene.py",
+        "scripts/static_audit.py",
+        "scripts/check_formal_lockfile.py",
+        "scripts/generate_release_policies.py",
+        "tools/scripts/guardrail_preflight.py",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py",
+    )
+
+    def test_governance_validators_forbid_ast_assert_and_runtime_dollar_anchor(self) -> None:
+        """Falha se qualquer validador do governance-meta-gate ou verify_handoff usar `ast.Assert` ou `$` runtime."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        wf_text = workflow_path.read_text(encoding="utf-8")
+        wf_scripts = {
+            m.group(1)
+            for m in re.finditer(r"((?:scripts|tools/scripts)/[A-Za-z0-9_]+\.py)\b", wf_text)
+        }
+        uncovered = sorted(wf_scripts - set(self.GOVERNANCE_VALIDATOR_SCRIPTS))
+        self.assertEqual(
+            uncovered,
+            [],
+            msg=(
+                "Validadores listados em governance-meta-gate.yml devem estar cobertos pela guarda AST: "
+                f"{uncovered}"
+            ),
+        )
+
+        assert_violations: list[str] = []
+        regex_violations: list[str] = []
+        for rel in self.GOVERNANCE_VALIDATOR_SCRIPTS:
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), msg=f"Validador monitorado ausente: {rel}")
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    assert_violations.append(f"{rel}:{node.lineno}")
+            for lineno, pat in _find_runtime_dollar_regex_violations(source, rel):
+                regex_violations.append(f"{rel}:{lineno}: {pat!r}")
+
+        self.assertEqual(
+            assert_violations,
+            [],
+            msg=(
+                "Validadores de governança não podem depender de `assert` (removido sob `python3 -O`): "
+                f"{assert_violations}"
+            ),
+        )
+        self.assertEqual(
+            regex_violations,
+            [],
+            msg=(
+                "Regexes runtime de validadores de governança devem ancorar com `\\A...\\Z` "
+                "(sem `$` não-multiline fora de blocos JSON Schema): "
+                f"{regex_violations}"
+            ),
+        )
+
+    def test_gpai_validators_reject_zero_sha_whitespace_and_trailing_newline(self) -> None:
+        """Fail-closed: check_eu_ai_act_gpai rejeita 0*64, whitespace e `\\n` final com `\\A...\\Z` + `.fullmatch()`."""
+        self.assertEqual(ceag.SHA256_HEX_RE.pattern, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(ceag.SEMVER_RE.pattern, r"\A\d+\.\d+\.\d+\Z")
+        self.assertEqual(
+            ceag._SEMVER_DATA_CARD_RE.pattern,
+            r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z",
+        )
+
+        # Blocos JSON Schema devem manter padrões ECMA-262 (`^...$`), nunca `\A...\Z`.
+        self.assertEqual(
+            ceag.TRAINING_DATA_PROVENANCE_RECORD_SCHEMA["properties"]["sha256"]["pattern"],
+            r"^[0-9a-f]{64}$",
+        )
+        self.assertEqual(
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["hash"]["pattern"],
+            r"^[0-9a-f]{64}$",
+        )
+        self.assertEqual(
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["version"]["pattern"],
+            r"^\d+\.\d+\.\d+$",
+        )
+
+        valid_sha = "a" * 64
+        bad_shas = (
+            "0" * 64,
+            f"{valid_sha}\n",
+            f" {valid_sha}",
+            f"{valid_sha} ",
+            f"\t{valid_sha}\r",
+            "a" * 31 + "\n" + "b" * 32,
+        )
+        for bad_sha in bad_shas:
+            with self.subTest(kind="sha256_helper", bad_sha=repr(bad_sha)):
+                self.assertFalse(ceag._is_non_zero_sha256_hex(bad_sha))
+                if bad_sha != "0" * 64:
+                    self.assertIsNone(ceag.SHA256_HEX_RE.fullmatch(bad_sha))
+                    self.assertIsNone(ceag.SHA256_HEX_RE.match(bad_sha))
+
+        for bad_semver in ("1.0.0\n", " 1.0.0", "1.0.0 ", "1.0.0\t"):
+            with self.subTest(kind="semver_regex", bad_semver=repr(bad_semver)):
+                self.assertIsNone(ceag.SEMVER_RE.fullmatch(bad_semver))
+                self.assertIsNone(ceag.SEMVER_RE.match(bad_semver))
+                self.assertIsNone(ceag._SEMVER_DATA_CARD_RE.fullmatch(bad_semver))
+                self.assertIsNone(ceag._SEMVER_DATA_CARD_RE.match(bad_semver))
+
+        base_pkg = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+
+        # 1. training_data_provenance_records[*].sha256 rejeita 0*64, whitespace e \n final
+        for bad_sha in bad_shas:
+            with self.subTest(kind="provenance_sha256", bad_sha=repr(bad_sha)):
+                mutated = copy.deepcopy(base_pkg)
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = bad_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith(".sha256") for v in violations),
+                    msg=f"Deveria rejeitar sha256={bad_sha!r}: {violations}",
+                )
+
+        # 2. versioned_data_card.version e versioned_data_cards[*].version rejeitam whitespace e \n final
+        for bad_ver in ("1.2.3\n", " 1.2.3", "1.2.3 "):
+            with self.subTest(kind="data_card_version", bad_ver=repr(bad_ver)):
+                mutated_summary = copy.deepcopy(base_pkg)
+                mutated_summary["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "version"
+                ] = bad_ver
+                summary_violations = ceag.validate_package_structure(
+                    mutated_summary, repo_root=ROOT
+                )
+                self.assertTrue(
+                    any(
+                        v.field.endswith("versioned_data_card.version") for v in summary_violations
+                    ),
+                    msg=f"Deveria rejeitar version={bad_ver!r}: {summary_violations}",
+                )
+
+                mutated_card = copy.deepcopy(base_pkg)
+                mutated_card["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+                    "version"
+                ] = bad_ver
+                card_violations = ceag.validate_package_structure(mutated_card, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith(".version") for v in card_violations),
+                    msg=f"Deveria rejeitar card version={bad_ver!r}: {card_violations}",
+                )
+
+    def test_verify_handoff_sha256_regex_and_manifest_reject_zero_whitespace_and_newline(
+        self,
+    ) -> None:
+        """Fail-closed: verify_handoff.py usa `\\A[0-9a-f]{64}\\Z` e rejeita 0*64, whitespace e `\\n`."""
+        vh = _load_verify_handoff_module()
+        self.assertEqual(vh.SHA256_HEX_RE.pattern, r"\A[0-9a-f]{64}\Z")
+
+        valid_sha = "a" * 64
+        self.assertIsNotNone(vh.SHA256_HEX_RE.fullmatch(valid_sha))
+        for bad_sha in (
+            f"{valid_sha}\n",
+            f" {valid_sha}",
+            f"{valid_sha} ",
+            "a" * 31 + " " + "b" * 32,
+            "a" * 31 + "\t" + "b" * 32,
+        ):
+            with self.subTest(bad_sha=repr(bad_sha)):
+                self.assertIsNone(vh.SHA256_HEX_RE.fullmatch(bad_sha))
+                self.assertIsNone(vh.SHA256_HEX_RE.match(bad_sha))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            handoff_dir = root / "docs" / "evidence" / "2026-12-26-agi-external-audit-handoff"
+            handoff_dir.mkdir(parents=True)
+            dummy = handoff_dir / "README.md"
+            dummy.write_text("# dummy\n", encoding="utf-8")
+            manifest = handoff_dir / "MANIFEST.sha256"
+            for label, line in (
+                (
+                    "zero_sha",
+                    f"{'0' * 64}  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+                (
+                    "internal_space",
+                    f"{'a' * 31} {'b' * 32}  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+                (
+                    "trailing_tab_in_hash",
+                    f"{valid_sha}\t  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md\n",
+                ),
+            ):
+                with self.subTest(label=label):
+                    manifest.write_text(line, encoding="utf-8")
+                    ok, errors = vh.verify_manifest_file(manifest, root, handoff_dir=handoff_dir)
+                    self.assertFalse(ok)
+                    self.assertTrue(
+                        any("hash invalido (SHA-256)" in err for err in errors),
+                        msg=errors,
+                    )
+
+    def test_governance_meta_gate_workflow_runs_validators_under_python_O(self) -> None:
+        """Falha se governance-meta-gate.yml deixar de executar validadores sob `python3 -O` / `PYTHONOPTIMIZE`."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        wf_text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            'PYTHONOPTIMIZE: "1"',
+            wf_text,
+            msg='governance-meta-gate.yml deve exportar PYTHONOPTIMIZE: "1" para rodar validadores sob -O.',
+        )
+        self.assertIn('python3 -O "$script" --help', wf_text)
+        self.assertIn("python3 -O scripts/check_eu_ai_act_gpai.py --check", wf_text)
+        self.assertIn(
+            "python3 -O scripts/verify_federated_sovereignty_contract.py --self-check", wf_text
         )
 
 
