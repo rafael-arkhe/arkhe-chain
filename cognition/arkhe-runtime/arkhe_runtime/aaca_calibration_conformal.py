@@ -1009,7 +1009,10 @@ def evaluate_conformal_shift(
         default_if_unset=NonconformityMode.PROBABILITY_RESIDUAL,
         invariant="AACA-I11",
     )
-    assert resolved_mode is not None
+    if resolved_mode is None:
+        raise ValueError(
+            "resolved_mode não pode ser None após resolução de não-conformidade (AACA-I11)."
+        )
     cal = _validate_scores(
         calibration_scores,
         "calibration_scores",

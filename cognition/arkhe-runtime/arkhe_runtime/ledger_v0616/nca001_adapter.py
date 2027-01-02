@@ -933,7 +933,15 @@ class NCA001LedgerAdapter:
         report_path = os.path.join(output_dir, "nca001-gate-report-v0.6.17.json")
         write_atomic_replace(
             report_path,
-            (json.dumps(signed_report.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            (
+                json.dumps(
+                    signed_report.to_dict(),
+                    indent=2,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8"),
         )
         manifest_path = write_v0617_sha256_manifest(output_dir)
         verify_v0617_sha256_manifest(output_dir)
