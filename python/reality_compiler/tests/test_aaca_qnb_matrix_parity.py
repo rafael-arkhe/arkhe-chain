@@ -54,6 +54,9 @@ from reality_compiler.ir_contracts import (  # noqa: E402
 _REALITY_COMPILER_DIR = Path(__file__).resolve().parents[1]
 _FIXTURE_PATH = _REALITY_COMPILER_DIR / "fixtures" / "aaca_qnb_experiment_matrix_v0_1.fixture.json"
 _VALIDATOR_MODULE_PATH = _REALITY_COMPILER_DIR / "aaca_qnb_matrix_validator.py"
+_EXPECTED_MATRIX_JCS_DIGEST_SHA256 = (
+    "6e1b9a9862ff83a30ad003f0076a536fef46b65e5cfca1e1d60baaa2f46e03d0"
+)
 _SIBLING_ARKHE_OS_MATRIX = (
     Path(__file__).resolve().parents[4]
     / "arkhe-os"
@@ -153,6 +156,7 @@ def test_fixture_and_arkhe_os_ssot_matrix_jcs_parity() -> None:
 
     fixture_matrix, fixture_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
     assert len(fixture_digest) == 64
+    assert fixture_digest == _EXPECTED_MATRIX_JCS_DIGEST_SHA256
     assert fixture_matrix["contract_id"] == AACA_QNB_CONTRACT_ID
     assert fixture_matrix["normative_state"] == {
         "IMPLEMENTATION": "NOT_APPLICABLE",
@@ -162,6 +166,7 @@ def test_fixture_and_arkhe_os_ssot_matrix_jcs_parity() -> None:
     if _SIBLING_ARKHE_OS_MATRIX.is_file():
         _, ssot_digest = validator.load_and_validate_matrix(_SIBLING_ARKHE_OS_MATRIX)
         assert fixture_digest == ssot_digest
+        assert ssot_digest == _EXPECTED_MATRIX_JCS_DIGEST_SHA256
 
 
 @pytest.mark.parametrize("experiment_id", AACA_QNB_EXPECTED_EXPERIMENT_IDS)
@@ -315,3 +320,82 @@ def test_qnb_i01_i02_i05_reject_epistemic_laundering_d02_drift_and_tampered_lock
     valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
     with pytest.raises(QnbMatrixValidationError, match="QNB-I02"):
         validator.cross_validate_d02_profile(tampered_matrix, valid_profile)
+
+
+def test_validate_matrix_rejects_subdomains_cardinality_and_baseline_mutations() -> None:
+    """Falha fail-closed para mutações em `subdomains` (cardinalidade, linha de base e promoção)."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. Cardinalidade fechada violada (< 8 subdomínios)
+    missing_subdomain = copy.deepcopy(matrix)
+    missing_subdomain["subdomains"].pop()
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.subdomains"):
+        validator.validate_matrix(missing_subdomain)
+
+    # 2. Promoção implícita ou alteração do nível de evidência inicial E1
+    promoted_e1 = copy.deepcopy(matrix)
+    promoted_e1["subdomains"][0]["evidence_levels"]["E1"] = "TESTED"
+    with pytest.raises(QnbMatrixValidationError, match=r"evidence_levels\.E1"):
+        validator.validate_matrix(promoted_e1)
+
+    implicit_promotion = copy.deepcopy(matrix)
+    implicit_promotion["subdomains"][0]["implicit_promotion_allowed"] = True
+    with pytest.raises(QnbMatrixValidationError, match=r"implicit_promotion_allowed"):
+        validator.validate_matrix(implicit_promotion)
+
+    # 3. Referência a protocolo fora da matriz fechada
+    bad_protocol_ref = copy.deepcopy(matrix)
+    bad_protocol_ref["subdomains"][0]["covered_by_protocols"] = ["QNB-EXP-99"]
+    with pytest.raises(QnbMatrixValidationError, match=r"covered_by_protocols"):
+        validator.validate_matrix(bad_protocol_ref)
+
+
+def test_validate_matrix_rejects_experimental_protocols_mutations() -> None:
+    """Falha fail-closed para mutações em `experimental_protocols` (cardinalidade, labs e travas)."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. Cardinalidade fechada violada (< 5 protocolos)
+    missing_protocol = copy.deepcopy(matrix)
+    missing_protocol["experimental_protocols"].pop()
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experimental_protocols"):
+        validator.validate_matrix(missing_protocol)
+
+    # 2. Replicação mono-laboratório (< 2)
+    single_lab_protocol = copy.deepcopy(matrix)
+    single_lab_protocol["experimental_protocols"][0]["multi_lab_replication_min_labs"] = 1
+    with pytest.raises(QnbMatrixValidationError, match=r"multi_lab_replication_min_labs"):
+        validator.validate_matrix(single_lab_protocol)
+
+    # 3. Trava epistêmica ARCHITECTURE_FREEZE adulterada
+    tampered_lock = copy.deepcopy(matrix)
+    tampered_lock["experimental_protocols"][0]["epistemic_locks"]["ARCHITECTURE_FREEZE"] = (
+        "AUTHORIZED"
+    )
+    with pytest.raises(QnbMatrixValidationError, match=r"ARCHITECTURE_FREEZE"):
+        validator.validate_matrix(tampered_lock)
+
+
+def test_validate_matrix_rejects_integration_mapping_and_d04_agi_dependency_mutations() -> None:
+    """Falha fail-closed se `aaca_integration_mapping` perder domínio ou habilitar dependência AGI em D04."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. D04.mandatory_agi_dependency = True
+    d04_mandatory = copy.deepcopy(matrix)
+    d04_mandatory["aaca_integration_mapping"]["D04"]["mandatory_agi_dependency"] = True
+    with pytest.raises(QnbMatrixValidationError, match=r"D04\.mandatory_agi_dependency"):
+        validator.validate_matrix(d04_mandatory)
+
+    # 2. D04.agi_core_depends_on_qnb = True
+    d04_core_dep = copy.deepcopy(matrix)
+    d04_core_dep["aaca_integration_mapping"]["D04"]["agi_core_depends_on_qnb"] = True
+    with pytest.raises(QnbMatrixValidationError, match=r"D04\.agi_core_depends_on_qnb"):
+        validator.validate_matrix(d04_core_dep)
+
+    # 3. Domínio obrigatório ausente (D11 removido)
+    missing_domain = copy.deepcopy(matrix)
+    del missing_domain["aaca_integration_mapping"]["D11"]
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.aaca_integration_mapping"):
+        validator.validate_matrix(missing_domain)
