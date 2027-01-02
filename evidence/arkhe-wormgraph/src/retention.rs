@@ -306,16 +306,21 @@ impl SafeReclaimWatermark {
         replication_ack_seq: u64,
         acir_anchor_seq: u64,
     ) -> Result<TombstoneCompactionDecision, WatermarkError> {
-        let _ = (
-            tombstone_seq,
-            older_level_seq,
-            active_snapshot_min_seq,
-            replication_ack_seq,
-            acir_anchor_seq,
-        );
-        unimplemented!(
-            "DB-T16: validação de barreira de horizonte de tombstone pendente (Commit 2)"
-        )
+        let safe_horizon_seq = older_level_seq
+            .min(active_snapshot_min_seq)
+            .min(replication_ack_seq)
+            .min(acir_anchor_seq);
+        if tombstone_seq > safe_horizon_seq {
+            return Err(WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq,
+                older_level_seq,
+                active_snapshot_min_seq,
+                replication_ack_seq,
+                acir_anchor_seq,
+                safe_horizon_seq,
+            });
+        }
+        Ok(TombstoneCompactionDecision::DropTombstone { safe_horizon_seq })
     }
 }
 

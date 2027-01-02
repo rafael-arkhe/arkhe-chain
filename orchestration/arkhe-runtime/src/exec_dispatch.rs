@@ -3611,8 +3611,32 @@ pub fn verify_sync_replica_eligibility(
     replica: &SyncReplicaStatus,
     max_allowed_lag: u64,
 ) -> Result<(), SyncReplicaExclusionReason> {
-    let _ = (primary, replica, max_allowed_lag);
-    unimplemented!("DB-T25: verificação de elegibilidade de réplica síncrona pendente (Commit 2)")
+    if replica.protocol_epoch != primary.protocol_epoch {
+        return Err(SyncReplicaExclusionReason::EpochMismatch {
+            primary_epoch: primary.protocol_epoch,
+            replica_epoch: replica.protocol_epoch,
+        });
+    }
+    if replica.commit_seq > primary.commit_seq {
+        return Err(SyncReplicaExclusionReason::ReplicaAheadOfPrimary {
+            primary_seq: primary.commit_seq,
+            replica_seq: replica.commit_seq,
+        });
+    }
+    let lag = primary.commit_seq - replica.commit_seq;
+    if lag > max_allowed_lag {
+        return Err(SyncReplicaExclusionReason::LagExceedsContract {
+            lag,
+            max_allowed_lag,
+        });
+    }
+    if replica.log_prefix_digest != primary.log_prefix_digest {
+        return Err(SyncReplicaExclusionReason::LogPrefixDivergence {
+            expected_digest: primary.log_prefix_digest,
+            actual_digest: replica.log_prefix_digest,
+        });
+    }
+    Ok(())
 }
 
 /// Valida um conjunto de réplicas candidatas contra o estado autoritativo do primário,
@@ -3624,8 +3648,55 @@ pub fn verify_sync_replica_quorum(
     max_allowed_lag: u64,
     required_quorum: usize,
 ) -> Result<SyncReplicaQuorumReport, SyncReplicaQuorumError> {
-    let _ = (primary, replicas, max_allowed_lag, required_quorum);
-    unimplemented!("DB-T25: verificação de quórum síncrono fail-closed pendente (Commit 2)")
+    if primary.protocol_epoch == 0 {
+        return Err(SyncReplicaQuorumError::InvalidContract(
+            "protocol_epoch do primário deve ser >= 1".into(),
+        ));
+    }
+    if required_quorum == 0 {
+        return Err(SyncReplicaQuorumError::InvalidContract(
+            "required_quorum deve ser >= 1".into(),
+        ));
+    }
+
+    let mut seen_replicas = std::collections::BTreeSet::new();
+    let mut accepted_replicas = Vec::new();
+    let mut excluded_replicas = Vec::new();
+
+    for replica in replicas {
+        if replica.replica_id.trim().is_empty() {
+            return Err(SyncReplicaQuorumError::InvalidContract(
+                "replica_id não pode ser vazio".into(),
+            ));
+        }
+        if !seen_replicas.insert(replica.replica_id.clone()) {
+            return Err(SyncReplicaQuorumError::InvalidContract(format!(
+                "replica_id duplicado detectado no quórum síncrono: {}",
+                replica.replica_id
+            )));
+        }
+        match verify_sync_replica_eligibility(primary, replica, max_allowed_lag) {
+            Ok(()) => accepted_replicas.push(replica.replica_id.clone()),
+            Err(reason) => excluded_replicas.push(ExcludedSyncReplica {
+                replica_id: replica.replica_id.clone(),
+                reason,
+            }),
+        }
+    }
+
+    if accepted_replicas.len() < required_quorum {
+        return Err(SyncReplicaQuorumError::QuorumNotMet {
+            required_quorum,
+            accepted_replicas,
+            excluded_replicas,
+        });
+    }
+
+    Ok(SyncReplicaQuorumReport {
+        accepted_replicas,
+        excluded_replicas,
+        required_quorum,
+    })
 }
 
 #[cfg(test)]
