@@ -749,3 +749,30 @@ def test_validate_attention_envelope_fails_closed_under_python_optimize(
     monkeypatch.setattr(bridge_mod, "_to_fixed_u64", lambda _v: "invalid-fixed-point")
     with pytest.raises(ValueError):
         bridge_mod.validate_attention_envelope(valid_spec)
+
+
+def test_validate_attention_envelope_rejects_none_and_invalid_types_without_assert_under_python_optimize() -> (
+    None
+):
+    """Garante falha fechada sem `assert` em `validate_attention_envelope` sob `python3 -O`."""
+    import ast
+    import inspect
+    from typing import Any, cast
+
+    from arkhe_runtime.aaca_formal_bridge import validate_attention_envelope
+
+    source = inspect.getsource(validate_attention_envelope)
+    tree = ast.parse(source)
+    assert not any(isinstance(node, ast.Assert) for node in ast.walk(tree)), (
+        "validate_attention_envelope não deve depender de assert em produção sob python3 -O"
+    )
+
+    valid = _valid_formal_certificate().attention_envelope
+    invalid_specs = (
+        replace(valid, value_lower=cast(Any, None)),
+        replace(valid, simplex_sum=cast(Any, "invalid")),
+        replace(valid, output_lipschitz_radius=float("nan")),
+    )
+    for bad_spec in invalid_specs:
+        verdict = validate_attention_envelope(bad_spec)
+        assert verdict is AacaLeanVerdictCode.ERR_AACA_OVERFLOW

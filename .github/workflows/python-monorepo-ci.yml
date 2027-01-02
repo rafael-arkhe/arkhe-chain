@@ -630,6 +630,9 @@ jobs:
             cognition/arkhe-runtime/tests/test_aaca_formal_bridge_consumer.py \
             cognition/arkhe-runtime/tests/test_ag8_neural_rl_gate.py \
             cognition/arkhe-runtime/tests/test_aaca_calibration_conformal_consumer.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0616.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_homologation_matrix.py \
+            cognition/arkhe-runtime/tests/test_ledger_v0617_benchmarks_k_and_platform_j.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i_ext.py \
             --import-mode=importlib \

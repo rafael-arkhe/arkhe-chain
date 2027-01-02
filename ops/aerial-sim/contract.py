@@ -12,12 +12,15 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 CONTRACT_SCHEMA_VERSION = "arkhe.aerial_sim.episode.v1"
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 ALLOWED_CONTROL_MODES: frozenset[str] = frozenset({"pid", "angle"})
 ALLOWED_TRAJECTORIES: frozenset[str] = frozenset({"hover", "circle", "waypoints"})
@@ -89,33 +92,94 @@ def _require_vec(value: Any, name: str, length: int) -> tuple[float, ...]:
     return tuple(_require_finite_float(item, f"{name}[{idx}]") for idx, item in enumerate(value))
 
 
+def _validate_strict_unicode_nfc(value: str, *, source: str, field: str) -> None:
+    """Valida UTF-8 estrito (sem surrogates) e forma normal Unicode NFC (AACA/F0.1)."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{source}: {field} contém UTF-8 inválido ou surrogate proibido (AACA/F0.1)."
+        ) from exc
+    if not unicodedata.is_normalized("NFC", value):
+        raise ValueError(f"{source}: {field} fora da forma normal Unicode NFC (AACA/F0.1).")
+
+
+def _validate_decoded_json_strings_nfc(root: Any, *, source: str) -> None:
+    """Valida iterativamente todas as strings decodificadas quanto a UTF-8 estrito e NFC."""
+    stack: list[tuple[str, Any]] = [("$", root)]
+    while stack:
+        path, current = stack.pop()
+        if isinstance(current, str):
+            _validate_strict_unicode_nfc(current, source=source, field=f"string JSON em '{path}'")
+        elif isinstance(current, dict):
+            for key, val in current.items():
+                stack.append((f"{path}.{key}", val))
+        elif isinstance(current, list):
+            for idx, item in enumerate(current):
+                stack.append((f"{path}[{idx}]", item))
+
+
 def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]:
-    """Faz parse de objeto JSON em modo fail-closed rejeitando NaN/Inf e chaves duplicadas."""
+    """Faz parse de objeto JSON em modo fail-closed (AACA/F0.1).
+
+    Rejeita BOM UTF-8, UTF-8 inválido/surrogates, strings fora da forma normal Unicode NFC,
+    constantes não finitas (`NaN`/`Infinity`), overflow IEEE-754 (`1e500` -> `inf`),
+    chaves duplicadas e colisões NFC de chaves.
+    """
     if isinstance(raw, bytes):
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8", errors="strict")
     elif isinstance(raw, str):
         text = raw
     else:
         raise ValueError(f"{source}: entrada deve ser str ou bytes.")
 
+    if text.startswith("\ufeff"):
+        raise ValueError(f"{source}: BOM UTF-8 proibido pela disciplina AACA/F0.1.")
+    _validate_strict_unicode_nfc(text, source=source, field="entrada JSON")
+
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"{source}: constante JSON não permitida: {token!r}")
 
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{source}: literal numérico JSON não finito (overflow IEEE-754): {token!r}"
+            )
+        return value
+
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
         for key, val in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"{source}: chave JSON com UTF-8 inválido/surrogate: {key!r}"
+                ) from exc
+            nfc_key = unicodedata.normalize("NFC", key)
             if key in result:
                 raise ValueError(f"{source}: chave JSON duplicada detectada: {key!r}")
+            if nfc_key in seen_nfc:
+                raise ValueError(
+                    f"{source}: colisão NFC de chaves JSON detectada: {key!r} (NFC={nfc_key!r})"
+                )
+            if not unicodedata.is_normalized("NFC", key):
+                raise ValueError(f"{source}: chave JSON fora da forma normal Unicode NFC: {key!r}")
+            seen_nfc.add(nfc_key)
             result[key] = val
         return result
 
     parsed = json.loads(
         text,
         parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
         object_pairs_hook=_reject_duplicate_keys,
     )
     if not isinstance(parsed, dict):
         raise ValueError(f"{source}: raiz JSON deve ser um objeto.")
+    _validate_decoded_json_strings_nfc(parsed, source=source)
     return parsed
 
 
@@ -437,8 +501,57 @@ class EpisodeOutputContract:
         object.__setattr__(
             self, "final_position_m", _require_vec(self.final_position_m, "final_position_m", 3)
         )
-        if not isinstance(self.episode_sha256, str) or len(self.episode_sha256) != 64:
-            raise ValueError("episode_sha256 deve ser hash SHA-256 hexadecimal de 64 caracteres.")
+        if not isinstance(self.input_contract, EpisodeInputContract):
+            raise ValueError("input_contract deve ser instância válida de EpisodeInputContract.")
+        if not isinstance(self.failsafe, FailsafeSummary):
+            raise ValueError("failsafe deve ser instância válida de FailsafeSummary.")
+        if (
+            not isinstance(self.episode_sha256, str)
+            or _SHA256_HEX_RE.fullmatch(self.episode_sha256) is None
+        ):
+            raise ValueError(
+                "episode_sha256 deve corresponder ao padrão hexadecimal SHA-256 ^[0-9a-f]{64}$."
+            )
+
+        expected_injected = self.input_contract.link_loss_step is not None
+        if self.failsafe.injected != expected_injected:
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: failsafe.injected "
+                f"({self.failsafe.injected}) difere de "
+                f"(input_contract.link_loss_step is not None) ({expected_injected})."
+            )
+        if self.failsafe.link_loss_step != self.input_contract.link_loss_step:
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: failsafe.link_loss_step "
+                f"({self.failsafe.link_loss_step}) difere de "
+                f"input_contract.link_loss_step ({self.input_contract.link_loss_step})."
+            )
+
+        if self.failsafe.thrust_cutoff_verified:
+            loss_step = self.failsafe.link_loss_step
+            if loss_step is None:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
+                    "com link_loss_step=None."
+                )
+            post_loss = [sample for sample in self.telemetry if sample.step >= loss_step]
+            if not post_loss:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
+                    f"sem amostras de telemetria pós-link_loss_step ({loss_step})."
+                )
+            for sample in post_loss:
+                if not sample.failsafe_triggered:
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
+                        f"com failsafe_triggered=False no passo {sample.step} (>= {loss_step})."
+                    )
+                if any(rpm != 0.0 for rpm in sample.commanded_rpm):
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
+                        f"com commanded_rpm != 0.0 ({sample.commanded_rpm}) "
+                        f"no passo {sample.step} (>= {loss_step})."
+                    )
 
     @classmethod
     def build(

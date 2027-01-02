@@ -1068,3 +1068,44 @@ def test_ag8_gate_fail_closed_none_and_invalid_state_under_python_optimize(
     )
     with pytest.raises(ValueError):
         gate.evaluate(cnn_sub)
+
+
+def test_ag8_verify_formal_proof_rejects_none_ref_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sob `python3 -O`, `_verify_formal_proof` deve levantar `ValueError` se `formal_proof_ref` for None."""
+    from arkhe_runtime import ag8_neural_rl_gate
+
+    gate = Ag8NeuralRlGate()
+    submission = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        model_id="cnn-none-ref-o-flag",
+        verification_artifact=_valid_vjp_artifact(),
+        formal_certificate=_valid_formal_certificate(),
+    )
+    monkeypatch.setattr(ag8_neural_rl_gate, "_is_non_zero_sha256_hex", lambda _ref: True)
+    with pytest.raises(ValueError):
+        gate._verify_formal_proof(submission, None)
+
+
+def test_ag8_evaluate_rejects_none_vanilla_gap_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sob `python3 -O`, `evaluate` deve levantar `ValueError` se `v_gap` vier None após validação."""
+    from arkhe_runtime import ag8_neural_rl_gate
+
+    gate = Ag8NeuralRlGate()
+    submission = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        model_id="cnn-none-vgap-o-flag",
+        is_robust_model=True,
+        verification_artifact=_valid_crown_artifact(),
+        vanilla_gap_report=_valid_vanilla_gap_report(),
+    )
+    monkeypatch.setattr(
+        ag8_neural_rl_gate,
+        "_validate_ag8_vanilla_gap_report",
+        lambda _report: (Decimal("0.935"), Decimal("0.842"), None),
+    )
+    with pytest.raises(ValueError):
+        gate.evaluate(submission)

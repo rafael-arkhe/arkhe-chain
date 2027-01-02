@@ -913,7 +913,9 @@ class Ag8NeuralRlGate:
                 "formal_proof_ref deve ser um digest SHA-256 hexadecimal não nulo de 64 caracteres.",
             )
         if not isinstance(formal_proof_ref, str):
-            raise ValueError("formal_proof_ref deve ser string SHA-256 após validação.")
+            raise ValueError(
+                "formal_proof_ref deve ser string SHA-256 não nula após validação (AACA-I9)."
+            )
         normalized_ref = formal_proof_ref.strip().lower()
 
         if submission.formal_certificate is None:
@@ -1327,7 +1329,9 @@ class Ag8NeuralRlGate:
                 )
             v_clean, r_clean, v_gap = _validate_ag8_vanilla_gap_report(gap_report)
             if v_gap is None:
-                raise ValueError("vanilla_gap não pode ser None após validação A-G8.")
+                raise ValueError(
+                    "vanilla_gap não pode ser None após validação de VanillaGapReport (AACA-I5)."
+                )
             expected_gap = r_clean - v_clean
             if abs(v_gap - expected_gap) > self.vanilla_gap_tolerance:
                 return self._build_verdict(

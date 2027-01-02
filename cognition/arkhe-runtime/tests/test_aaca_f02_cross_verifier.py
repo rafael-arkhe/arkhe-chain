@@ -783,3 +783,61 @@ def test_aaca_f02_fail_closed_non_finite_and_rust_ipc_under_python_optimize(
 
     with pytest.raises(ValueError):
         f02_mod.serialize_matrix_canonical_bytes([_PoisonCase()])  # type: ignore[list-item]
+
+
+def test_f02_jcs_number_formatters_reject_non_finite_under_python_optimize() -> None:
+    """Falha explícita com ValueError sob `python3 -O` para floats não finitos em JCS."""
+    from arkhe_runtime.aaca_f02_verifier import _ref_format_es_number
+
+    cleanroom = IsolatedCleanRoomF02Verifier()
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _ref_format_es_number(bad_float)
+        with pytest.raises(ValueError):
+            cleanroom._cleanroom_jcs_dump(bad_float)
+
+
+def test_rust_independent_verifier_invoke_rejects_nan_and_duplicate_keys_under_python_optimize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fronteira IPC Rust rejeita NaN no envio e NaN/Infinity/chaves duplicadas no retorno."""
+    from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError
+
+    fake_bin = tmp_path / "aaca_f02_verifier_cli"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    verifier = RustIndependentF02Verifier(fake_bin)
+
+    # 1. Envio com NaN/Infinity deve falhar fechado (allow_nan=False) antes do subprocesso.
+    def _must_not_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise AssertionError("subprocess.run não deveria ser invocado com payload NaN")
+
+    monkeypatch.setattr(subprocess, "run", _must_not_run)
+    with pytest.raises(ValueError):
+        verifier._invoke({"command": "canonicalize", "bad_float": float("nan")})
+
+    # 2. Retorno IPC do verificador Rust com NaN, Infinity, chave duplicada ou colisão NFC.
+    malicious_payloads = (
+        b'{"ok": true, "score": NaN}',
+        b'{"ok": true, "score": Infinity}',
+        b'{"ok": false, "ok": true}',
+        '{"e\u0301": 1, "\u00e9": 2}'.encode(),
+    )
+    for raw_stdout in malicious_payloads:
+
+        def _fake_run(
+            *args: object,
+            _stdout: bytes = raw_stdout,
+            **kwargs: object,
+        ) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(
+                args=[str(fake_bin)],
+                returncode=0,
+                stdout=_stdout,
+                stderr=b"",
+            )
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        with pytest.raises(F01JcsCanonicalizationError):
+            verifier._invoke({"command": "canonicalize", "raw_hex": "7b7d"})

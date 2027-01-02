@@ -634,3 +634,27 @@ def test_evaluate_conformal_shift_rejects_none_mode_under_python_optimize(
                 require_comparable_baseline=False,
             ),
         )
+
+
+def test_evaluate_conformal_shift_rejects_none_resolved_mode_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sob `python3 -O`, `evaluate_conformal_shift` deve levantar `ValueError` se `resolved_mode` for None."""
+    from arkhe_runtime import aaca_calibration_conformal
+
+    monkeypatch.setattr(
+        aaca_calibration_conformal,
+        "_resolve_nonconformity_mode",
+        lambda *args, **kwargs: None,
+    )
+    with pytest.raises(ValueError):
+        aaca_calibration_conformal.evaluate_conformal_shift(
+            calibration_scores=tuple(0.10 + 0.01 * (i % 10) for i in range(30)),
+            eval_scores=tuple(0.11 + 0.01 * (i % 10) for i in range(30)),
+            spec=ConformalShiftSpec(
+                method=ConformalMethod.SPLIT,
+                alpha=0.10,
+                coverage_margin=0.05,
+            ),
+            baseline_scores=tuple(0.10 + 0.01 * (i % 10) for i in range(30)),
+        )

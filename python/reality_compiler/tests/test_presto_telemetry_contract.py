@@ -938,7 +938,7 @@ def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
 
 def test_dora_bridge_rejects_non_ascii_unicode_digits_in_window_key() -> None:
     """Bloqueia bypass de dígitos Unicode não-ASCII (`'1\\u0667d'`) em `windows_observed`."""
-    unicode_digit_windows = ("1\u0667d", "3\u06f0d", "1\u0967d", "7\uff10d")
+    unicode_digit_windows = ("1\u0667d", "1\uff10d", "3\u06f0d", "1\u0967d", "7\uff10d")
 
     # Validação direta em validate_sdlc_presto_phase_mapping()
     canonical_mapping = _sample_sdlc_presto_phase_mapping()
