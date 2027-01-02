@@ -560,12 +560,12 @@ def generate_evaluator_keypair() -> tuple[str, str]:
 def pubkey_hex_from_private_hex(private_key_hex: str) -> str:
     """Deriva a chave pública Ed25519 (64 hex) a partir da chave privada (64 hex)."""
     _require_cryptography("pubkey_hex_from_private_hex")
-    if not _is_hex_len(private_key_hex.strip().lower(), 64):
+    if not isinstance(private_key_hex, str) or not _is_hex_len(private_key_hex, 64):
         raise EvaluationReceiptError(
             "Chave privada Ed25519 deve ter 64 dígitos hexadecimais.",
             reason="invalid_private_key",
         )
-    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex))
     return (
         priv.public_key()
         .public_bytes(
@@ -607,8 +607,7 @@ class EvaluatorKeyRegistry:
                 f"Chave pública do avaliador deve ser string hex: {pubkey_hex!r}",
                 reason="invalid_evaluator_pubkey",
             )
-        normalized = pubkey_hex.strip().lower()
-        if not _is_hex_len(normalized, 64):
+        if not _is_hex_len(pubkey_hex, 64):
             raise EvaluationReceiptError(
                 f"Chave pública Ed25519 inválida (esperado 64 hex): {pubkey_hex!r}",
                 reason="invalid_evaluator_pubkey",
@@ -616,13 +615,13 @@ class EvaluatorKeyRegistry:
         # Valida que os bytes correspondem a um ponto Ed25519 válido.
         _require_cryptography("EvaluatorKeyRegistry._normalize_pubkey")
         try:
-            Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
         except Exception as exc:
             raise EvaluationReceiptError(
                 f"Chave pública Ed25519 malformada: {exc}",
                 reason="invalid_evaluator_pubkey",
             ) from exc
-        return normalized
+        return pubkey_hex
 
     def pin_key(self, pubkey_hex: str) -> str:
         normalized = self._normalize_pubkey(pubkey_hex)
@@ -706,13 +705,16 @@ class EvaluatorKeyRegistry:
     def is_trusted(self, pubkey_hex: str) -> bool:
         if self._key_file_path is not None and self._key_file_path.is_file():
             self.reload_from_file()
-        normalized = pubkey_hex.strip().lower()
-        return normalized in self._trusted and normalized not in self._revoked
+        if not _is_hex_len(pubkey_hex, 64):
+            return False
+        return pubkey_hex in self._trusted and pubkey_hex not in self._revoked
 
     def is_revoked(self, pubkey_hex: str) -> bool:
         if self._key_file_path is not None and self._key_file_path.is_file():
             self.reload_from_file()
-        return pubkey_hex.strip().lower() in self._revoked
+        if not _is_hex_len(pubkey_hex, 64):
+            return False
+        return pubkey_hex in self._revoked
 
 
 @dataclass(frozen=True)
@@ -1040,12 +1042,12 @@ def sign_evaluation_receipt(
 ) -> EvaluationReceipt:
     """Assina um `EvaluationReceipt` canônico usando a chave Ed25519 exclusiva do avaliador."""
     _require_cryptography("sign_evaluation_receipt")
-    if not _is_hex_len(private_key_hex.strip().lower(), 64):
+    if not isinstance(private_key_hex, str) or not _is_hex_len(private_key_hex, 64):
         raise EvaluationReceiptError(
             "Chave privada Ed25519 do avaliador inválida.",
             reason="invalid_private_key",
         )
-    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex))
     pub_hex = (
         priv.public_key()
         .public_bytes(
