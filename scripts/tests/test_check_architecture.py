@@ -28,6 +28,7 @@ from check_architecture import (  # noqa: E402
     check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
     check_pure_verifier_dependencies,
+    check_root_topology,
     check_rust_members_against_registry,
     check_slo_budgets_parity,
     check_verify_wasm_strict_json_boundary,
@@ -1949,6 +1950,69 @@ def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test():
     VerifyWasmStrictJsonBoundaryTests(
         "test_rejects_direct_serde_json_in_prod_and_allows_cfg_test"
     ).test_rejects_direct_serde_json_in_prod_and_allows_cfg_test()
+
+
+class RootTopologyGuardTests(unittest.TestCase):
+    def test_real_repo_passes_root_topology_guard(self):
+        architecture = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        self.assertEqual(check_root_topology(ROOT, architecture), [])
+
+    def test_rejects_forbidden_root_dirs_prefixes_and_legacy_paths(self):
+        architecture = {
+            "root_topology": {
+                "canonical_root_dirs": ["apps", "design", "examples", "integrations", "tests"],
+                "forbidden_root_dirs": ["integration", "test", "arkhe-enterprise", "custodia"],
+                "forbidden_root_prefixes": ["stitch_arkhe_"],
+                "forbidden_legacy_paths": ["apps/arkhe-shmup", "apps/arkhe-shmup-unity"],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            for name in ("apps", "design", "examples", "integrations", "tests", ".git", "target"):
+                (tmp_root / name).mkdir()
+            self.assertEqual(check_root_topology(tmp_root, architecture), [])
+
+            # Reintrodução de diretórios legados falha fechado.
+            for legacy_dir in (
+                "integration",
+                "test",
+                "arkhe-enterprise",
+                "custodia",
+                "stitch_arkhe_novo_prototipo",
+                "diretorio_nao_canonico",
+            ):
+                (tmp_root / legacy_dir).mkdir()
+            (tmp_root / "apps" / "arkhe-shmup").mkdir()
+            (tmp_root / "apps" / "arkhe-shmup-unity").mkdir()
+
+            errs = check_root_topology(tmp_root, architecture)
+            joined = "\n".join(errs)
+            self.assertIn("integration/", joined)
+            self.assertIn("test/", joined)
+            self.assertIn("arkhe-enterprise/", joined)
+            self.assertIn("custodia/", joined)
+            self.assertIn("stitch_arkhe_novo_prototipo/", joined)
+            self.assertIn("diretorio_nao_canonico/", joined)
+            self.assertIn("apps/arkhe-shmup", joined)
+            self.assertIn("apps/arkhe-shmup-unity", joined)
+
+    def test_missing_root_topology_config_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errs = check_root_topology(Path(tmp), {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("root_topology", errs[0])
+
+
+def test_real_repo_passes_root_topology_guard():
+    RootTopologyGuardTests(
+        "test_real_repo_passes_root_topology_guard"
+    ).test_real_repo_passes_root_topology_guard()
+
+
+def test_rejects_forbidden_root_dirs_prefixes_and_legacy_paths():
+    RootTopologyGuardTests(
+        "test_rejects_forbidden_root_dirs_prefixes_and_legacy_paths"
+    ).test_rejects_forbidden_root_dirs_prefixes_and_legacy_paths()
 
 
 if __name__ == "__main__":
