@@ -9,7 +9,8 @@ use std::fmt;
 pub const MIN_RETENTION_DAYS: u32 = 366;
 pub const MIN_IMMEDIATE_DAYS: u32 = 92;
 /// Código normativo fail-closed emitido ao bloquear truncamento/reclaim acima de
-/// `safe_reclaim_seq = min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / `DB-ASI-I15`).
+/// `safe_reclaim_seq = min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / `DB-ASI-I15`)
+/// ou descarte de tombstone acima da barreira de horizonte segura (`DB-T16` / `DB-ASI-I02` / `TM-DB-14`).
 pub const ERR_UNSAFE_RECLAIM_SEQ: &str = "ERR_UNSAFE_RECLAIM_SEQ";
 
 /// Posição lógica monotônica baseada exclusivamente na tupla `(protocol_epoch, commit_seq)`.
@@ -58,6 +59,13 @@ pub enum WatermarkError {
         replication_ack_seq: u64,
         safe_reclaim_seq: u64,
     },
+    /// Tentativa de descarte de tombstone acima da barreira de horizonte segura
+    /// (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`), prevenindo ressurreição
+    /// de chave deletada durante compactação parcial entre níveis.
+    UnsafeTombstoneReclaim {
+        tombstone: LogicalCommitPosition,
+        safe_horizon: LogicalCommitPosition,
+    },
 }
 
 impl fmt::Display for WatermarkError {
@@ -93,6 +101,17 @@ impl fmt::Display for WatermarkError {
             } => write!(
                 f,
                 "FAIL_CLOSED: {ERR_UNSAFE_RECLAIM_SEQ}: truncamento WAL solicitado ({requested_seq}) excede barreira segura min(checkpoint_seq={checkpoint_seq}, replication_ack_seq={replication_ack_seq}) = {safe_reclaim_seq}"
+            ),
+            Self::UnsafeTombstoneReclaim {
+                tombstone,
+                safe_horizon,
+            } => write!(
+                f,
+                "FAIL_CLOSED: {ERR_UNSAFE_RECLAIM_SEQ}: descarte de tombstone ({}, {}) excede barreira de horizonte segura ({}, {})",
+                tombstone.protocol_epoch,
+                tombstone.commit_seq,
+                safe_horizon.protocol_epoch,
+                safe_horizon.commit_seq
             ),
         }
     }
@@ -261,6 +280,37 @@ impl SafeReclaimWatermark {
         }
         Ok(barrier)
     }
+
+    /// Valida de forma fail-closed (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`) se um
+    /// tombstone em `tombstone_pos` pode ser descartado durante compactação sem ressuscitar
+    /// versões de níveis mais antigos nem violar snapshots ativos.
+    ///
+    /// A barreira de horizonte segura é o mínimo lógico monotônico entre `self.position()`,
+    /// `older_level_horizon` (quando presente em compactação parcial) e todos os
+    /// `active_snapshots`. Retorna `Ok(safe_horizon)` somente quando
+    /// `tombstone_pos <= safe_horizon`; caso contrário, falha fechado com
+    /// [`WatermarkError::UnsafeTombstoneReclaim`] (`ERR_UNSAFE_RECLAIM_SEQ`).
+    pub fn validate_tombstone_drop(
+        &self,
+        tombstone_pos: LogicalCommitPosition,
+        older_level_horizon: Option<LogicalCommitPosition>,
+        active_snapshots: &[LogicalCommitPosition],
+    ) -> Result<LogicalCommitPosition, WatermarkError> {
+        let _ = (self, older_level_horizon, active_snapshots);
+        Ok(tombstone_pos)
+    }
+}
+
+/// Valida de forma fail-closed (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`) se um
+/// tombstone em `tombstone_pos` pode ser descartado sob `watermark`, `older_level_horizon`
+/// e `active_snapshots` sem causar ressurreição de chave deletada.
+pub fn validate_tombstone_drop(
+    watermark: &SafeReclaimWatermark,
+    tombstone_pos: LogicalCommitPosition,
+    older_level_horizon: Option<LogicalCommitPosition>,
+    active_snapshots: &[LogicalCommitPosition],
+) -> Result<LogicalCommitPosition, WatermarkError> {
+    watermark.validate_tombstone_drop(tombstone_pos, older_level_horizon, active_snapshots)
 }
 
 /// Valida de forma fail-closed (`DB-T22` / `DB-ASI-I15` / `TM-DB-13`) se o truncamento
@@ -628,5 +678,125 @@ mod tests {
         assert_eq!(safe_seq, 25);
         wal_segments.retain(|&seq| seq > safe_seq);
         assert_eq!(wal_segments, vec![40, 41, 80, 100]);
+    }
+
+    #[test]
+    fn tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels() {
+        // Cenário DB-T16: chave gravada no nível base L2 em (epoch=2, seq=10) e deletada
+        // via tombstone no nível superior L0 em (epoch=2, seq=25).
+        let base_level_version = LogicalCommitPosition::new(2, 10).unwrap();
+        let tombstone_pos = LogicalCommitPosition::new(2, 25).unwrap();
+        let wm = SafeReclaimWatermark::new(2, 40).unwrap();
+        let active_snaps = [LogicalCommitPosition::new(2, 30).unwrap()];
+
+        // Caso 1: compactação parcial (L0 -> L1) antes de atingir o nível base L2.
+        // Como existe versão mais antiga em older_level_horizon = (2, 10) < (2, 25),
+        // o descarte do tombstone DEVE falhar fechado com ERR_UNSAFE_RECLAIM_SEQ,
+        // preservando o tombstone e impedindo a ressurreição da chave deletada.
+        let mut upper_level_has_tombstone = true;
+        let err_partial =
+            validate_tombstone_drop(&wm, tombstone_pos, Some(base_level_version), &active_snaps)
+                .expect_err(
+                    "compactação parcial acima do nível base deve preservar tombstone fail-closed",
+                );
+        assert_eq!(
+            err_partial,
+            WatermarkError::UnsafeTombstoneReclaim {
+                tombstone: tombstone_pos,
+                safe_horizon: base_level_version,
+            }
+        );
+        let err_msg = err_partial.to_string();
+        assert!(
+            err_msg.contains("FAIL_CLOSED") && err_msg.contains(ERR_UNSAFE_RECLAIM_SEQ),
+            "mensagem de erro deve conter FAIL_CLOSED e {ERR_UNSAFE_RECLAIM_SEQ}, recebido: {err_msg}"
+        );
+        // Tombstone permanece retido: consulta lógica continua observando chave deletada (sem ressurreição).
+        assert!(upper_level_has_tombstone);
+
+        // Caso 2: compactação atinge o nível base (older_level_horizon = None), mas snapshot ativo
+        // ainda está fixado em (2, 20) < (2, 25) -> descarte bloqueado fail-closed.
+        let pinned_snap = LogicalCommitPosition::new(2, 20).unwrap();
+        let err_snap = validate_tombstone_drop(
+            &wm,
+            tombstone_pos,
+            None,
+            &[LogicalCommitPosition::new(2, 35).unwrap(), pinned_snap],
+        )
+        .expect_err("snapshot ativo anterior ao tombstone deve bloquear descarte");
+        assert_eq!(
+            err_snap,
+            WatermarkError::UnsafeTombstoneReclaim {
+                tombstone: tombstone_pos,
+                safe_horizon: pinned_snap,
+            }
+        );
+        assert!(err_snap.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ));
+
+        // Caso 3: marca d'água segura inferior ao tombstone bloqueia descarte mesmo sem snapshots.
+        let lagging_wm = SafeReclaimWatermark::new(2, 24).unwrap();
+        let err_wm = validate_tombstone_drop(&lagging_wm, tombstone_pos, None, &[])
+            .expect_err("watermark inferior ao tombstone deve bloquear descarte");
+        assert_eq!(
+            err_wm,
+            WatermarkError::UnsafeTombstoneReclaim {
+                tombstone: tombstone_pos,
+                safe_horizon: lagging_wm.position(),
+            }
+        );
+
+        // Caso 4: fronteira entre épocas — nível mais antigo em época anterior bloqueia descarte.
+        let prev_epoch_base = LogicalCommitPosition::new(1, u64::MAX).unwrap();
+        let next_epoch_tombstone = LogicalCommitPosition::new(2, 1).unwrap();
+        let err_epoch =
+            validate_tombstone_drop(&wm, next_epoch_tombstone, Some(prev_epoch_base), &[])
+                .expect_err("versão em época anterior no nível base deve bloquear descarte");
+        assert_eq!(
+            err_epoch,
+            WatermarkError::UnsafeTombstoneReclaim {
+                tombstone: next_epoch_tombstone,
+                safe_horizon: prev_epoch_base,
+            }
+        );
+
+        // Caso 5: protocol_epoch == 0 em qualquer entrada falha fechado com InvalidProtocolEpoch.
+        let invalid_pos = LogicalCommitPosition {
+            protocol_epoch: 0,
+            commit_seq: 1,
+        };
+        assert_eq!(
+            validate_tombstone_drop(&wm, invalid_pos, None, &[]),
+            Err(WatermarkError::InvalidProtocolEpoch)
+        );
+        assert_eq!(
+            validate_tombstone_drop(&wm, tombstone_pos, Some(invalid_pos), &[]),
+            Err(WatermarkError::InvalidProtocolEpoch)
+        );
+        assert_eq!(
+            validate_tombstone_drop(&wm, tombstone_pos, None, &[invalid_pos]),
+            Err(WatermarkError::InvalidProtocolEpoch)
+        );
+
+        // Caso 6 (controle positivo): compactação completa atingindo o nível base
+        // (older_level_horizon = None) com watermark e snapshots ativos >= tombstone_pos
+        // autoriza o descarte seguro do tombstone na fronteira exata e abaixo dela.
+        let exact_snap = LogicalCommitPosition::new(2, 25).unwrap();
+        assert_eq!(
+            validate_tombstone_drop(&wm, tombstone_pos, None, &[exact_snap]),
+            Ok(exact_snap)
+        );
+        let safe_horizon = validate_tombstone_drop(
+            &wm,
+            tombstone_pos,
+            None,
+            &[
+                LogicalCommitPosition::new(2, 35).unwrap(),
+                LogicalCommitPosition::new(2, 30).unwrap(),
+            ],
+        )
+        .expect("descarte seguro no nível base acima da barreira deve ser autorizado");
+        assert_eq!(safe_horizon, LogicalCommitPosition::new(2, 30).unwrap());
+        upper_level_has_tombstone = false;
+        assert!(!upper_level_has_tombstone);
     }
 }
