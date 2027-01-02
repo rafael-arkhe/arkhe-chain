@@ -2747,31 +2747,564 @@ def check_pure_verifier_dependencies(manifest, forbid_dependencies):
     return sorted(pure_deps.intersection(forbid_dependencies))
 
 
+def _strip_rust_cfg_test_and_comments(text: str) -> str:
+    """Remove comentários // e blocos #[cfg(test)] de código Rust para análise de produção."""
+    cfg_test_re = re.compile(r"^#\[cfg\([^]]*\btest\b[^]]*\)\]")
+    kept_lines: list[str] = []
+    pending_cfg_test = False
+    test_brace_depth = 0
+
+    for raw_line in text.splitlines():
+        code = raw_line.split("//", 1)[0]
+        trimmed = code.strip()
+
+        if test_brace_depth > 0:
+            test_brace_depth = max(0, test_brace_depth + code.count("{") - code.count("}"))
+            continue
+
+        if cfg_test_re.match(trimmed):
+            pending_cfg_test = True
+            continue
+
+        if pending_cfg_test:
+            if "{" in code:
+                test_brace_depth = max(0, code.count("{") - code.count("}"))
+                pending_cfg_test = False
+                continue
+            if trimmed.endswith(";"):
+                pending_cfg_test = False
+                continue
+            continue
+
+        kept_lines.append(code)
+
+    return "\n".join(kept_lines)
+
+
+def _strip_solidity_comments(text: str) -> str:
+    """Remove comentários /* ... */ e // de arquivos Solidity."""
+    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return "\n".join(line.split("//", 1)[0] for line in no_block.splitlines())
+
+
+def _resolve_member_component(member: str, components: list[dict]):
+    """Resolve o componente mais específico de config/architecture.json que cobre o membro Cargo."""
+    matches = [
+        comp
+        for comp in components
+        if isinstance(comp, dict)
+        and isinstance(comp.get("path"), str)
+        and (member == comp["path"] or member.startswith(comp["path"] + "/"))
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda comp: len(comp["path"]), reverse=True)
+    return matches[0]
+
+
 def validate_component_rings(architecture):
     """Valida o contrato dos 4 anéis concêntricos e o campo obrigatório 'ring' em cada componente."""
-    return ["not implemented: validate_component_rings"]
+    errors = []
+    rings = architecture.get("rings")
+    if not isinstance(rings, dict):
+        errors.append(
+            "missing or invalid top-level 'rings' declaration in config/architecture.json"
+        )
+    else:
+        expected_ring_ids = set(CANONICAL_RING_RANKS.keys())
+        actual_ring_ids = set(rings.keys())
+        missing_rings = sorted(expected_ring_ids - actual_ring_ids)
+        extra_rings = sorted(actual_ring_ids - expected_ring_ids)
+        for ring_id in missing_rings:
+            errors.append(f"rings declaration missing canonical ring '{ring_id}'")
+        for ring_id in extra_rings:
+            errors.append(f"rings declaration contains unknown ring '{ring_id}'")
+        for ring_id, expected_rank in CANONICAL_RINGS:
+            entry = rings.get(ring_id)
+            if not isinstance(entry, dict):
+                errors.append(f"rings['{ring_id}'] must be a JSON object")
+                continue
+            rank = entry.get("rank")
+            if type(rank) is not int or rank != expected_rank:
+                errors.append(f"rings['{ring_id}'].rank must be {expected_rank}, got {rank!r}")
+
+    components = architecture.get("components")
+    if not isinstance(components, list) or not components:
+        errors.append("architecture 'components' must be a non-empty list")
+        return errors
+
+    for index, comp in enumerate(components):
+        if not isinstance(comp, dict):
+            errors.append(f"components[{index}] must be a JSON object")
+            continue
+        comp_id = comp.get("id", f"<index:{index}>")
+        comp_path = comp.get("path", "")
+        ring = comp.get("ring")
+        if not isinstance(ring, str) or not ring.strip():
+            errors.append(f"component '{comp_id}' missing mandatory 'ring' field")
+            continue
+        if ring not in CANONICAL_RING_RANKS:
+            errors.append(
+                f"component '{comp_id}' has invalid ring '{ring}' "
+                f"(expected one of {sorted(CANONICAL_RING_RANKS)})"
+            )
+            continue
+        if isinstance(comp_path, str):
+            for canonical_ring, prefixes in CANONICAL_RING_PREFIXES.items():
+                if any(
+                    comp_path == prefix or comp_path.startswith(prefix + "/") for prefix in prefixes
+                ):
+                    if ring != canonical_ring:
+                        errors.append(
+                            f"component '{comp_id}' ({comp_path}) must belong to ring "
+                            f"'{canonical_ring}', got '{ring}'"
+                        )
+                    break
+
+    return errors
 
 
-def check_dependency_dag_allowlist(
-    architecture, workspace_members, parsed_manifests, waivers=None
-):
+def _detect_crate_dependency_cycles(graph: dict[str, set[str]]) -> list[str]:
+    """Detecta ciclos no grafo direcionado de dependências entre crates usando DFS 3-cores."""
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
+    stack: list[str] = []
+    cycles: list[str] = []
+    seen_cycles: set[tuple[str, ...]] = set()
+
+    def dfs(node: str):
+        state[node] = 1
+        stack.append(node)
+        for neighbor in sorted(graph.get(node, ())):
+            neighbor_state = state.get(neighbor, 0)
+            if neighbor_state == 1:
+                idx = stack.index(neighbor)
+                cycle_nodes = stack[idx:] + [neighbor]
+                canonical = tuple(cycle_nodes)
+                if canonical not in seen_cycles:
+                    seen_cycles.add(canonical)
+                    cycles.append("dependency cycle detected: " + " -> ".join(cycle_nodes))
+            elif neighbor_state == 0:
+                dfs(neighbor)
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(graph.keys()):
+        if state.get(node, 0) == 0:
+            dfs(node)
+
+    return cycles
+
+
+def check_dependency_dag_allowlist(architecture, workspace_members, parsed_manifests, waivers=None):
     """Impõe a allowlist DAG estrita por anel/camada substituindo a antiga blacklist de dependency_walls."""
-    return ["not implemented: check_dependency_dag_allowlist"]
+    errors = []
+    waivers = waivers or []
+    walls = architecture.get("dependency_walls")
+    if not isinstance(walls, dict):
+        return [
+            "dependency_walls must be a JSON object with mode 'strict-dag-allowlist' "
+            "(legacy blacklist list format is forbidden)"
+        ]
+    if walls.get("mode") != "strict-dag-allowlist":
+        errors.append(
+            f"dependency_walls.mode must be 'strict-dag-allowlist', got {walls.get('mode')!r}"
+        )
+    if "forbids" in walls:
+        errors.append("dependency_walls must not use legacy blacklist key 'forbids'")
+
+    expected_order = [ring_id for ring_id, _ in CANONICAL_RINGS]
+    if walls.get("ring_order") != expected_order:
+        errors.append(
+            f"dependency_walls.ring_order must equal {expected_order}, got {walls.get('ring_order')!r}"
+        )
+
+    layer_allowlist = walls.get("layer_allowlist")
+    if not isinstance(layer_allowlist, dict) or not layer_allowlist:
+        errors.append("dependency_walls.layer_allowlist must be a non-empty object")
+        layer_allowlist = {}
+
+    # Valida a coerência estrutural de layer_allowlist (nenhuma inversão declarada).
+    for src_key, spec in sorted(layer_allowlist.items()):
+        if ":" not in src_key or not isinstance(spec, dict):
+            errors.append(f"invalid layer_allowlist entry for '{src_key}'")
+            continue
+        src_ring, _src_layer = src_key.split(":", 1)
+        if src_ring not in CANONICAL_RING_RANKS:
+            errors.append(f"layer_allowlist key '{src_key}' references unknown ring '{src_ring}'")
+            continue
+        src_rank = CANONICAL_RING_RANKS[src_ring]
+        inner_layers = spec.get("inner_layers")
+        same_ring_layers = spec.get("same_ring_layers")
+        if not isinstance(inner_layers, list) or not isinstance(same_ring_layers, list):
+            errors.append(
+                f"layer_allowlist['{src_key}'] must declare list fields 'inner_layers' and 'same_ring_layers'"
+            )
+            continue
+        for dst_key in inner_layers:
+            if not isinstance(dst_key, str) or ":" not in dst_key:
+                errors.append(f"invalid inner_layers target {dst_key!r} under '{src_key}'")
+                continue
+            dst_ring = dst_key.split(":", 1)[0]
+            if dst_ring not in CANONICAL_RING_RANKS:
+                errors.append(f"unknown target ring '{dst_ring}' in inner_layers of '{src_key}'")
+            elif CANONICAL_RING_RANKS[dst_ring] >= src_rank:
+                errors.append(
+                    f"layer_allowlist['{src_key}'].inner_layers must only reference strictly inner rings, "
+                    f"got '{dst_key}'"
+                )
+        for dst_key in same_ring_layers:
+            if not isinstance(dst_key, str) or ":" not in dst_key:
+                errors.append(f"invalid same_ring_layers target {dst_key!r} under '{src_key}'")
+                continue
+            dst_ring = dst_key.split(":", 1)[0]
+            if dst_ring not in CANONICAL_RING_RANKS:
+                errors.append(
+                    f"unknown target ring '{dst_ring}' in same_ring_layers of '{src_key}'"
+                )
+            elif CANONICAL_RING_RANKS[dst_ring] != src_rank:
+                errors.append(
+                    f"layer_allowlist['{src_key}'].same_ring_layers must only reference same ring '{src_ring}', "
+                    f"got '{dst_key}'"
+                )
+
+    raw_legacy = walls.get("legacy_ring_inversions", [])
+    legacy_set: set[tuple[str, str, str]] = set()
+    valid_groups = {"dependencies", "build-dependencies", "dev-dependencies"}
+    if not isinstance(raw_legacy, list):
+        errors.append("dependency_walls.legacy_ring_inversions must be a JSON list")
+    else:
+        for idx, item in enumerate(raw_legacy):
+            if not isinstance(item, dict):
+                errors.append(f"legacy_ring_inversions[{idx}] must be a JSON object")
+                continue
+            src_m = item.get("from")
+            dst_pkg = item.get("to")
+            grp = item.get("group")
+            reason = item.get("reason")
+            if (
+                not isinstance(src_m, str)
+                or not src_m
+                or "*" in src_m
+                or not isinstance(dst_pkg, str)
+                or not dst_pkg
+                or "*" in dst_pkg
+                or grp not in valid_groups
+                or not isinstance(reason, str)
+                or not reason.strip()
+            ):
+                errors.append(
+                    f"legacy_ring_inversions[{idx}] must declare exact non-wildcard 'from', 'to', valid 'group' and 'reason'"
+                )
+                continue
+            legacy_set.add((src_m, dst_pkg, grp))
+
+    components = architecture.get("components", [])
+    pkg_to_member: dict[str, str] = {}
+    member_meta: dict[str, tuple[str, int, str]] = {}
+    for member in workspace_members:
+        manifest = parsed_manifests.get(member)
+        if manifest is not None and isinstance(manifest.get("package"), dict):
+            pkg_name = manifest["package"].get("name")
+            if isinstance(pkg_name, str) and pkg_name:
+                pkg_to_member[pkg_name] = member
+        comp = _resolve_member_component(member, components)
+        if comp is None:
+            errors.append(
+                f"workspace member '{member}' is not mapped to any architecture component"
+            )
+            continue
+        ring = comp.get("ring")
+        layer = comp.get("layer")
+        if ring not in CANONICAL_RING_RANKS or not isinstance(layer, str) or not layer:
+            errors.append(f"workspace member '{member}' has invalid component ring/layer metadata")
+            continue
+        member_meta[member] = (ring, CANONICAL_RING_RANKS[ring], f"{ring}:{layer}")
+
+    # Grafo de dependências de produção/build para detecção de ciclos.
+    crate_graph: dict[str, set[str]] = {member: set() for member in workspace_members}
+    all_groups = ("dependencies", "build-dependencies", "dev-dependencies")
+
+    for member in workspace_members:
+        manifest = parsed_manifests.get(member)
+        if manifest is None or member not in member_meta:
+            continue
+        src_ring, src_rank, src_key = member_meta[member]
+        allow_spec = layer_allowlist.get(src_key)
+
+        for group in all_groups:
+            group_deps = manifest.get(group, {})
+            if not isinstance(group_deps, dict):
+                continue
+            for dep_name in sorted(group_deps.keys()):
+                target_member = pkg_to_member.get(dep_name)
+                if target_member is None:
+                    continue
+                if group in ("dependencies", "build-dependencies"):
+                    crate_graph[member].add(target_member)
+                if target_member not in member_meta:
+                    continue
+                dst_ring, dst_rank, dst_key = member_meta[target_member]
+
+                if has_active_waiver(
+                    waivers,
+                    rule="dependency_wall",
+                    path=f"{member}/Cargo.toml",
+                    detail=dep_name,
+                ):
+                    continue
+
+                if src_rank < dst_rank:
+                    if (member, dep_name, group) not in legacy_set:
+                        errors.append(
+                            f"ring inversion: {member} ({src_ring}) -> {dep_name} "
+                            f"({target_member}, {dst_ring}) in [{group}]"
+                        )
+                    continue
+
+                if allow_spec is None:
+                    errors.append(
+                        f"missing layer_allowlist entry for '{src_key}' (required by {member})"
+                    )
+                    continue
+
+                if src_rank == dst_rank:
+                    allowed_same = allow_spec.get("same_ring_layers", [])
+                    if dst_key not in allowed_same:
+                        errors.append(
+                            f"same-ring dependency not allowlisted: {member} ({src_key}) -> "
+                            f"{dep_name} ({dst_key}) in [{group}]"
+                        )
+                else:
+                    allowed_inner = allow_spec.get("inner_layers", [])
+                    if dst_key not in allowed_inner:
+                        errors.append(
+                            f"inner-ring dependency not allowlisted: {member} ({src_key}) -> "
+                            f"{dep_name} ({dst_key}) in [{group}]"
+                        )
+
+    errors.extend(_detect_crate_dependency_cycles(crate_graph))
+
+    member_rules = walls.get("member_allowlist_rules", [])
+    if not isinstance(member_rules, list) or not member_rules:
+        errors.append("dependency_walls.member_allowlist_rules must be a non-empty list")
+    else:
+        for idx, rule in enumerate(member_rules):
+            if not isinstance(rule, dict):
+                errors.append(f"member_allowlist_rules[{idx}] must be a JSON object")
+                continue
+            rule_id = rule.get("id")
+            allowed_targets = rule.get("allowed_targets")
+            if not isinstance(rule_id, str) or not rule_id or not isinstance(allowed_targets, list):
+                errors.append(
+                    f"member_allowlist_rules[{idx}] must declare 'id' and list 'allowed_targets'"
+                )
+                continue
+            if "forbids" in rule:
+                errors.append(
+                    f"member_allowlist_rules['{rule_id}'] must not use blacklist 'forbids'"
+                )
+                continue
+            groups = rule.get("groups", list(all_groups))
+            matched_members = [
+                m
+                for m in workspace_members
+                if m in rule.get("from_members", [])
+                or any(m.startswith(prefix) for prefix in rule.get("from_prefixes", []))
+            ]
+            if not matched_members:
+                errors.append(f"member allowlist rule matches no crate: {rule_id}")
+                continue
+            exact_allowed = {
+                t for t in allowed_targets if isinstance(t, str) and not t.endswith("*")
+            }
+            prefix_allowed = [
+                t[:-1] for t in allowed_targets if isinstance(t, str) and t.endswith("*")
+            ]
+            for member in matched_members:
+                manifest = parsed_manifests.get(member)
+                if manifest is None:
+                    continue
+                for group in groups:
+                    for dep_name in sorted(manifest.get(group, {}).keys()):
+                        target_member = pkg_to_member.get(dep_name)
+                        if target_member is None:
+                            continue
+                        if dep_name in exact_allowed or any(
+                            target_member.startswith(pref) for pref in prefix_allowed
+                        ):
+                            continue
+                        if has_active_waiver(
+                            waivers,
+                            rule="dependency_wall",
+                            path=f"{member}/Cargo.toml",
+                            detail=dep_name,
+                        ):
+                            continue
+                        errors.append(
+                            f"member allowlist '{rule_id}' violated: {member} -> "
+                            f"{dep_name} ({target_member}) in [{group}]"
+                        )
+
+    return errors
 
 
 def check_canonical_identity_kernel_boundary(root, architecture, workspace_members, waivers=None):
     """Garante que nenhum crate fora de kernel/ define tipos canônicos de identidade."""
-    return ["not implemented: check_canonical_identity_kernel_boundary"]
+    errors = []
+    waivers = waivers or []
+    root_path = Path(root)
+    walls = architecture.get("dependency_walls", {})
+    guard = walls.get("canonical_identity_guard") if isinstance(walls, dict) else None
+    if not isinstance(guard, dict):
+        return ["missing dependency_walls.canonical_identity_guard declaration"]
+    authority_prefix = guard.get("authority_prefix")
+    identity_types = guard.get("types")
+    if authority_prefix != "kernel/" or not isinstance(identity_types, list) or not identity_types:
+        return [
+            "dependency_walls.canonical_identity_guard must declare authority_prefix='kernel/' and non-empty 'types'"
+        ]
+
+    patterns = [
+        (type_name, re.compile(rf"\bpub\s+(?:struct|enum|type)\s+{re.escape(type_name)}\b"))
+        for type_name in identity_types
+        if isinstance(type_name, str) and type_name
+    ]
+    for member in workspace_members:
+        if member.startswith(authority_prefix):
+            continue
+        src_dir = root_path / member / "src"
+        if not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            rel_path = rs_file.relative_to(root_path).as_posix()
+            code = _strip_rust_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
+            for type_name, pattern in patterns:
+                if pattern.search(code):
+                    if has_active_waiver(
+                        waivers, rule="work_identity", path=rel_path, detail=type_name
+                    ):
+                        continue
+                    errors.append(
+                        f"canonical identity type '{type_name}' defined outside {authority_prefix}: {rel_path}"
+                    )
+    return errors
 
 
 def check_packaging_verification_primitives(root, architecture, workspace_members):
     """Garante que nenhum crate em packaging/ redefine primitivas de verification/."""
-    return ["not implemented: check_packaging_verification_primitives"]
+    errors = []
+    root_path = Path(root)
+    walls = architecture.get("dependency_walls", {})
+    guard = walls.get("packaging_verification_guard") if isinstance(walls, dict) else None
+    if not isinstance(guard, dict):
+        return ["missing dependency_walls.packaging_verification_guard declaration"]
+    packaging_prefix = guard.get("packaging_prefix")
+    primitives = guard.get("forbidden_primitives")
+    if packaging_prefix != "packaging/" or not isinstance(primitives, list) or not primitives:
+        return [
+            "dependency_walls.packaging_verification_guard must declare packaging_prefix='packaging/' and non-empty 'forbidden_primitives'"
+        ]
+
+    patterns = [
+        (
+            prim,
+            re.compile(
+                rf"\bpub\s+(?:async\s+)?(?:struct|enum|fn|const|trait|type)\s+{re.escape(prim)}\b"
+            ),
+        )
+        for prim in primitives
+        if isinstance(prim, str) and prim
+    ]
+    for member in workspace_members:
+        if not member.startswith(packaging_prefix):
+            continue
+        src_dir = root_path / member / "src"
+        if not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            rel_path = rs_file.relative_to(root_path).as_posix()
+            code = _strip_rust_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
+            for prim, pattern in patterns:
+                if pattern.search(code):
+                    errors.append(
+                        f"packaging/ crate redefines verification/ primitive '{prim}': {rel_path}"
+                    )
+    return errors
 
 
 def check_policy_authority_gate_boundary(root, architecture, workspace_members):
     """Garante que contracts/ e kernel/arkhe-chain não atuam como autoridade de política sem ActionGate/ContainmentGate."""
-    return ["not implemented: check_policy_authority_gate_boundary"]
+    errors = []
+    root_path = Path(root)
+    walls = architecture.get("dependency_walls", {})
+    guard = walls.get("policy_authority_guard") if isinstance(walls, dict) else None
+    if not isinstance(guard, dict):
+        return ["missing dependency_walls.policy_authority_guard declaration"]
+    contracts_dir_rel = guard.get("contracts_dir")
+    consensus_member = guard.get("consensus_member")
+    gate_tokens = guard.get("required_gate_tokens")
+    if (
+        not isinstance(contracts_dir_rel, str)
+        or not contracts_dir_rel
+        or not isinstance(consensus_member, str)
+        or not consensus_member
+        or not isinstance(gate_tokens, list)
+        or "ActionGate" not in gate_tokens
+        or "ContainmentGate" not in gate_tokens
+    ):
+        return [
+            "dependency_walls.policy_authority_guard must declare contracts_dir, consensus_member, and required_gate_tokens containing ActionGate and ContainmentGate"
+        ]
+
+    sol_policy_re = re.compile(
+        r"\b(?:enum\s+PolicyVerdict|function\s+(?:decideEvent|authorizeAction|evaluatePolicy|approvePolicy))\b"
+    )
+    rs_policy_re = re.compile(
+        r"\b(?:pub\s+enum\s+PolicyVerdict|PolicyVerdict::Allow|AuthorizationDecision::Allow|pub\s+fn\s+(?:decide_event|evaluate_policy|authorize_action))\b"
+    )
+
+    contracts_dir = root_path / contracts_dir_rel
+    if contracts_dir.is_dir():
+        for file_path in sorted(contracts_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            if any(
+                part in {"target", "node_modules", "out", "cache", "lib"}
+                for part in file_path.parts
+            ):
+                continue
+            rel_path = file_path.relative_to(root_path).as_posix()
+            if file_path.suffix == ".sol":
+                code = _strip_solidity_comments(
+                    file_path.read_text(encoding="utf-8", errors="ignore")
+                )
+                if sol_policy_re.search(code) and not any(tok in code for tok in gate_tokens):
+                    errors.append(
+                        f"contract acts as policy authority without ActionGate/ContainmentGate: {rel_path}"
+                    )
+            elif file_path.suffix == ".rs":
+                code = _strip_rust_cfg_test_and_comments(
+                    file_path.read_text(encoding="utf-8", errors="ignore")
+                )
+                if rs_policy_re.search(code) and not any(tok in code for tok in gate_tokens):
+                    errors.append(
+                        f"contract crate acts as policy authority without ActionGate/ContainmentGate: {rel_path}"
+                    )
+
+    if consensus_member in workspace_members:
+        consensus_src = root_path / consensus_member / "src"
+        if consensus_src.is_dir():
+            for rs_file in sorted(consensus_src.rglob("*.rs")):
+                rel_path = rs_file.relative_to(root_path).as_posix()
+                code = _strip_rust_cfg_test_and_comments(
+                    rs_file.read_text(encoding="utf-8", errors="ignore")
+                )
+                if rs_policy_re.search(code) and not any(tok in code for tok in gate_tokens):
+                    errors.append(
+                        f"consensus crate {consensus_member} acts as policy authority without ActionGate/ContainmentGate: {rel_path}"
+                    )
+
+    return errors
 
 
 def main():
@@ -2909,38 +3442,19 @@ def main():
         overlap = skeleton_names.intersection(kernel_manifest.get(group, {}))
         check(not overlap, "live gate depends on the skeleton: " + ", ".join(sorted(overlap)))
 
-    def dependency_names(manifest, groups):
-        found = set()
-        for group in groups:
-            found.update(manifest.get(group, {}))
-        return found
-
-    for wall in architecture.get("dependency_walls", []):
-        groups = wall.get("groups", ["dependencies", "dev-dependencies", "build-dependencies"])
-        members = [
-            member
-            for member in workspace["members"]
-            if member in wall.get("from_members", [])
-            or any(member.startswith(prefix) for prefix in wall.get("from_prefixes", []))
-        ]
-        check(bool(members), "dependency wall matches no crate: " + wall["id"])
-        for member in members:
-            manifest = parsed_manifests.get(member)
-            if manifest is None:
-                continue
-            crossed = {
-                dep
-                for dep in dependency_names(manifest, groups).intersection(wall["forbids"])
-                if not has_active_waiver(
-                    waivers,
-                    rule="dependency_wall",
-                    path=f"{member}/Cargo.toml",
-                    detail=dep,
-                )
-            }
-            check(
-                not crossed, member + " crosses " + wall["id"] + ": " + ", ".join(sorted(crossed))
-            )
+    errors.extend(validate_component_rings(architecture))
+    errors.extend(
+        check_dependency_dag_allowlist(
+            architecture, workspace["members"], parsed_manifests, waivers=waivers
+        )
+    )
+    errors.extend(
+        check_canonical_identity_kernel_boundary(
+            ROOT, architecture, workspace["members"], waivers=waivers
+        )
+    )
+    errors.extend(check_packaging_verification_primitives(ROOT, architecture, workspace["members"]))
+    errors.extend(check_policy_authority_gate_boundary(ROOT, architecture, workspace["members"]))
     check(
         not (ROOT / "models/pins/unpinned.toml").exists(),
         "models/pins/unpinned.toml must remain removed (INT-04)",

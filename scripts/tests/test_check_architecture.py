@@ -1962,7 +1962,10 @@ def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test():
 def _minimal_4ring_architecture():
     return {
         "rings": {
-            "tcb-core": {"rank": 0, "canonical_prefixes": list(CANONICAL_RING_PREFIXES["tcb-core"])},
+            "tcb-core": {
+                "rank": 0,
+                "canonical_prefixes": list(CANONICAL_RING_PREFIXES["tcb-core"]),
+            },
             "runtime-product": {
                 "rank": 1,
                 "canonical_prefixes": list(CANONICAL_RING_PREFIXES["runtime-product"]),
@@ -2004,8 +2007,18 @@ def _minimal_4ring_architecture():
                 "layer": "contracts",
                 "ring": "anchors-and-adapters",
             },
-            {"id": "cognition", "path": "cognition", "layer": "cognition", "ring": "surfaces-and-labs"},
-            {"id": "app-demo", "path": "apps/demo", "layer": "application", "ring": "surfaces-and-labs"},
+            {
+                "id": "cognition",
+                "path": "cognition",
+                "layer": "cognition",
+                "ring": "surfaces-and-labs",
+            },
+            {
+                "id": "app-demo",
+                "path": "apps/demo",
+                "layer": "application",
+                "ring": "surfaces-and-labs",
+            },
         ],
         "dependency_walls": {
             "mode": "strict-dag-allowlist",
@@ -2196,7 +2209,9 @@ class FourRingDagAllowlistTests(unittest.TestCase):
 
         # 1. Inversão de anel: Ring 0 (kernel/arkhe-core) -> Ring 3 (arkhe-agent) deve falhar.
         manifests_inv = json.loads(json.dumps(manifests))
-        manifests_inv["kernel/arkhe-core"]["dependencies"]["arkhe-agent"] = {"path": "../../cognition/arkhe-agent"}
+        manifests_inv["kernel/arkhe-core"]["dependencies"]["arkhe-agent"] = {
+            "path": "../../cognition/arkhe-agent"
+        }
         errors = check_dependency_dag_allowlist(arch, members, manifests_inv)
         self.assertTrue(
             any("ring inversion" in err and "kernel/arkhe-core" in err for err in errors),
@@ -2280,7 +2295,10 @@ class FourRingDagAllowlistTests(unittest.TestCase):
             (orch_src / "lib.rs").write_text("pub struct WorkloadIdentity;\n", encoding="utf-8")
             errors = check_canonical_identity_kernel_boundary(root, arch, members)
             self.assertTrue(
-                any("WorkloadIdentity" in err and "orchestration/arkhe-runtime" in err for err in errors),
+                any(
+                    "WorkloadIdentity" in err and "orchestration/arkhe-runtime" in err
+                    for err in errors
+                ),
                 msg=f"expected canonical identity outside kernel error, got: {errors}",
             )
 
@@ -2327,8 +2345,12 @@ class FourRingDagAllowlistTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (chain_src / "lib.rs").write_text("pub fn validate_block() -> bool { true }\n", encoding="utf-8")
-            self.assertEqual(check_policy_authority_gate_boundary(root, arch, ["kernel/arkhe-chain"]), [])
+            (chain_src / "lib.rs").write_text(
+                "pub fn validate_block() -> bool { true }\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                check_policy_authority_gate_boundary(root, arch, ["kernel/arkhe-chain"]), []
+            )
 
             # Caso negativo 1: contrato em contracts/ decide política sem ActionGate/ContainmentGate.
             (sol_dir / "RoguePolicy.sol").write_text(
