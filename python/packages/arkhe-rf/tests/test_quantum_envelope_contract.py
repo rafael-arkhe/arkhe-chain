@@ -681,3 +681,275 @@ def test_validate_quantum_execution_envelope_rejects_forbidden_historical_patter
 
     with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
         parse_quantum_envelope_json(json.dumps(tampered), schema_path=SCHEMA_PATH)
+
+
+# --------------------- QG-2 / QNT-08 (timing_breakdown & codesign_budget) --
+
+
+def _resign(envelope: dict) -> dict:
+    digest = _canonical_provenance_sha256(envelope)
+    envelope["provenance_signature"]["payload_sha256"] = digest
+    envelope["provenance_signature"]["signature_hex"] = digest
+    return envelope
+
+
+def test_qg2_timing_breakdown_and_codesign_budget_accepts_valid_envelopes() -> None:
+    """Aceita timing_breakdown e codesign_budget válidos em schema v1.1.0 e Python."""
+    from arkhe_rf.quantum_envelope import (
+        build_codesign_budget,
+        build_timing_breakdown,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+
+    # 1. Circuito não codificado em simulador ideal.
+    unencoded = _valid_envelope()
+    unencoded["payload"]["timing_breakdown"] = build_timing_breakdown(
+        t_preparation_ms=0.15,
+        t_encoding_ms=0.0,
+        t_execution_ms=1.25,
+        t_mitigation_ms=0.0,
+        t_postprocessing_ms=0.10,
+    )
+    unencoded["payload"]["codesign_budget"] = build_codesign_budget(physical_qubits=4)
+    _resign(unencoded)
+    schema_validator.validate(unencoded)
+    validate_quantum_execution_envelope(unencoded, schema_path=SCHEMA_PATH)
+    assert unencoded["payload"]["codesign_budget"]["logical_qubits"] == 0
+    assert unencoded["payload"]["codesign_budget"]["code_distance"] == 1
+    assert unencoded["payload"]["codesign_budget"]["realtime_decode_feasible"] is None
+
+    # 2. Código [[5,1,3]] em simulador ideal sem latência de decodificador modelada -> False.
+    encoded_unmodeled = _valid_envelope()
+    encoded_unmodeled["payload"]["timing_breakdown"] = build_timing_breakdown(
+        t_preparation_ms=0.2,
+        t_encoding_ms=0.3,
+        t_execution_ms=0.5,
+        t_mitigation_ms=0.0,
+        t_postprocessing_ms=0.1,
+    )
+    encoded_unmodeled["payload"]["codesign_budget"] = build_codesign_budget(
+        physical_qubits=5,
+        logical_qubits=1,
+        code_distance=3,
+    )
+    _resign(encoded_unmodeled)
+    schema_validator.validate(encoded_unmodeled)
+    validate_quantum_execution_envelope(encoded_unmodeled, schema_path=SCHEMA_PATH)
+    assert encoded_unmodeled["payload"]["codesign_budget"]["realtime_decode_feasible"] is False
+
+    # 3. Código [[5,1,3]] com modelo de ciclo/decodificador viável e inviável.
+    feasible_env = _valid_envelope()
+    feasible_env["payload"]["codesign_budget"] = build_codesign_budget(
+        physical_qubits=5,
+        logical_qubits=1,
+        code_distance=3,
+        logical_cycle_time_us=10.0,
+        decoder_latency_us=4.5,
+        physical_error_rate=0.001,
+        erasure_rate=0.0,
+        realtime_decode_feasible=True,
+    )
+    _resign(feasible_env)
+    schema_validator.validate(feasible_env)
+    validate_quantum_execution_envelope(feasible_env, schema_path=SCHEMA_PATH)
+
+    infeasible_env = _valid_envelope()
+    infeasible_env["payload"]["codesign_budget"] = build_codesign_budget(
+        physical_qubits=5,
+        logical_qubits=1,
+        code_distance=3,
+        logical_cycle_time_us=10.0,
+        decoder_latency_us=12.5,
+        physical_error_rate=0.005,
+        erasure_rate=0.01,
+        realtime_decode_feasible=False,
+    )
+    _resign(infeasible_env)
+    schema_validator.validate(infeasible_env)
+    validate_quantum_execution_envelope(infeasible_env, schema_path=SCHEMA_PATH)
+
+
+def test_qg2_timing_breakdown_rejects_inconsistent_sum_negative_nonfinite_and_extra() -> None:
+    """Testes negativos fail-closed para payload.timing_breakdown (também válidos sob python -O)."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+
+    # 1. Soma inconsistente acima da tolerância 1e-6 ms.
+    bad_sum = _valid_envelope()
+    bad_sum["payload"]["timing_breakdown"] = {
+        "t_preparation_ms": 1.0,
+        "t_encoding_ms": 0.5,
+        "t_execution_ms": 2.0,
+        "t_mitigation_ms": 0.0,
+        "t_postprocessing_ms": 0.25,
+        "t_total_ms": 3.76,
+    }
+    _resign(bad_sum)
+    with pytest.raises(QuantumEnvelopeError, match="soma das parcelas"):
+        validate_quantum_execution_envelope(bad_sum, schema_path=SCHEMA_PATH)
+
+    # 2. Valor negativo rejeitado em Python e no JSON Schema.
+    negative = _valid_envelope()
+    negative["payload"]["timing_breakdown"] = {
+        "t_preparation_ms": -0.1,
+        "t_encoding_ms": 0.0,
+        "t_execution_ms": 0.5,
+        "t_mitigation_ms": 0.0,
+        "t_postprocessing_ms": 0.0,
+        "t_total_ms": 0.4,
+    }
+    _resign(negative)
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(negative)
+    with pytest.raises(QuantumEnvelopeError, match="t_preparation_ms"):
+        validate_quantum_execution_envelope(negative, schema_path=SCHEMA_PATH)
+
+    # 3. NaN / Inf rejeitados fail-closed.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        non_finite = _valid_envelope()
+        non_finite["payload"]["timing_breakdown"] = {
+            "t_preparation_ms": 0.0,
+            "t_encoding_ms": 0.0,
+            "t_execution_ms": bad_val,
+            "t_mitigation_ms": 0.0,
+            "t_postprocessing_ms": 0.0,
+            "t_total_ms": bad_val,
+        }
+        with pytest.raises(QuantumEnvelopeError, match="numérico finito"):
+            validate_quantum_execution_envelope(non_finite, schema_path=SCHEMA_PATH)
+
+    # 4. Campo extra (additionalProperties=false) rejeitado em schema e Python.
+    extra_field = _valid_envelope()
+    extra_field["payload"]["timing_breakdown"] = {
+        "t_preparation_ms": 0.0,
+        "t_encoding_ms": 0.0,
+        "t_execution_ms": 1.0,
+        "t_mitigation_ms": 0.0,
+        "t_postprocessing_ms": 0.0,
+        "t_total_ms": 1.0,
+        "t_extra_ms": 0.0,
+    }
+    _resign(extra_field)
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(extra_field)
+    with pytest.raises(QuantumEnvelopeError, match="additionalProperties"):
+        validate_quantum_execution_envelope(extra_field, schema_path=SCHEMA_PATH)
+
+
+def test_qg2_codesign_budget_rejects_invalid_qubit_ratio_and_realtime_decode_claims() -> None:
+    """Testes negativos fail-closed para payload.codesign_budget (também válidos sob python -O)."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+
+    # 1. physical_qubits < logical_qubits -> rejeitado.
+    bad_qubits = _valid_envelope()
+    bad_qubits["payload"]["codesign_budget"] = {
+        "physical_qubits": 3,
+        "logical_qubits": 5,
+        "code_distance": 3,
+        "logical_cycle_time_us": None,
+        "decoder_latency_us": None,
+        "physical_error_rate": 0.0,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": False,
+    }
+    _resign(bad_qubits)
+    with pytest.raises(QuantumEnvelopeError, match="physical_qubits >= logical_qubits"):
+        validate_quantum_execution_envelope(bad_qubits, schema_path=SCHEMA_PATH)
+
+    # 2. decoder_latency_us > logical_cycle_time_us com realtime_decode_feasible=True -> rejeitado.
+    false_claim = _valid_envelope()
+    false_claim["payload"]["codesign_budget"] = {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_time_us": 10.0,
+        "decoder_latency_us": 15.0,
+        "physical_error_rate": 0.001,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": True,
+    }
+    _resign(false_claim)
+    with pytest.raises(QuantumEnvelopeError, match="realtime_decode_feasible"):
+        validate_quantum_execution_envelope(false_claim, schema_path=SCHEMA_PATH)
+
+    # 3. realtime_decode_feasible=True sem decoder_latency_us e logical_cycle_time_us -> rejeitado.
+    missing_latencies = _valid_envelope()
+    missing_latencies["payload"]["codesign_budget"] = {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_time_us": None,
+        "decoder_latency_us": None,
+        "physical_error_rate": 0.0,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": True,
+    }
+    _resign(missing_latencies)
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(missing_latencies)
+    with pytest.raises(QuantumEnvelopeError, match="explícitos"):
+        validate_quantum_execution_envelope(missing_latencies, schema_path=SCHEMA_PATH)
+
+    # 4. logical_qubits >= 1 e code_distance >= 3 com realtime_decode_feasible=None -> rejeitado.
+    null_feasible = _valid_envelope()
+    null_feasible["payload"]["codesign_budget"] = {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_time_us": None,
+        "decoder_latency_us": None,
+        "physical_error_rate": 0.0,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": None,
+    }
+    _resign(null_feasible)
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(null_feasible)
+    with pytest.raises(QuantumEnvelopeError, match="obrigatório"):
+        validate_quantum_execution_envelope(null_feasible, schema_path=SCHEMA_PATH)
+
+    # 5. decoder_latency_us <= logical_cycle_time_us mas realtime_decode_feasible=False -> rejeitado.
+    inconsistent_false = _valid_envelope()
+    inconsistent_false["payload"]["codesign_budget"] = {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_time_us": 10.0,
+        "decoder_latency_us": 5.0,
+        "physical_error_rate": 0.001,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": False,
+    }
+    _resign(inconsistent_false)
+    with pytest.raises(QuantumEnvelopeError, match="realtime_decode_feasible"):
+        validate_quantum_execution_envelope(inconsistent_false, schema_path=SCHEMA_PATH)
+
+    # 6. Campo extra em codesign_budget -> rejeitado.
+    extra_budget = _valid_envelope()
+    extra_budget["payload"]["codesign_budget"] = {
+        "physical_qubits": 4,
+        "logical_qubits": 0,
+        "code_distance": 1,
+        "logical_cycle_time_us": None,
+        "decoder_latency_us": None,
+        "physical_error_rate": 0.0,
+        "erasure_rate": 0.0,
+        "realtime_decode_feasible": None,
+        "forged_ft_claim": True,
+    }
+    _resign(extra_budget)
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(extra_budget)
+    with pytest.raises(QuantumEnvelopeError, match="additionalProperties"):
+        validate_quantum_execution_envelope(extra_budget, schema_path=SCHEMA_PATH)

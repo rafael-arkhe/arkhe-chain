@@ -168,6 +168,169 @@
         "circuit_source": {
           "type": "string",
           "description": "Representação textual OpenQASM/QIR do circuito arquivado."
+        },
+        "timing_breakdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Decomposição temporal alinhada ao contrato QG-2 / QNT-08 (Qnt08TimingBreakdown de arkhe-os), em milissegundos finitos >= 0, com t_total_ms igual à soma das cinco parcelas dentro de 1e-6 ms.",
+          "required": [
+            "t_preparation_ms",
+            "t_encoding_ms",
+            "t_execution_ms",
+            "t_mitigation_ms",
+            "t_postprocessing_ms",
+            "t_total_ms"
+          ],
+          "properties": {
+            "t_preparation_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo de preparação de circuito/parâmetros (T_preparação) em milissegundos."
+            },
+            "t_encoding_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo de codificação de dados/estado lógico (T_codificação) em milissegundos."
+            },
+            "t_execution_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo de execução/amostragem quântica ou simulação (T_execução) em milissegundos."
+            },
+            "t_mitigation_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo de mitigação de erros ou leitura (T_mitigação) em milissegundos."
+            },
+            "t_postprocessing_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo de pós-processamento clássico e selagem (T_pós-processamento) em milissegundos."
+            },
+            "t_total_ms": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tempo total (T_total) em milissegundos, igual à soma das cinco parcelas."
+            }
+          }
+        },
+        "codesign_budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Orçamento de codesign físico-lógico (QG-2 / QNT-08). Indica exclusivamente contabilidade de modelo/simulação, nunca execução tolerante a falhas em QPU física.",
+          "required": [
+            "physical_qubits",
+            "logical_qubits",
+            "code_distance",
+            "logical_cycle_time_us",
+            "decoder_latency_us",
+            "physical_error_rate",
+            "erasure_rate",
+            "realtime_decode_feasible"
+          ],
+          "properties": {
+            "physical_qubits": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Número de qubits físicos alocados no circuito (>= 1 e >= logical_qubits)."
+            },
+            "logical_qubits": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Número de qubits lógicos codificados (>= 0; 0 para circuitos não codificados)."
+            },
+            "code_distance": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Distância de código QEC (>= 1; 1 para circuitos não codificados)."
+            },
+            "logical_cycle_time_us": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "description": "Tempo de ciclo lógico em microssegundos (> 0), ou null quando não aplicável em simulador ideal."
+            },
+            "decoder_latency_us": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Latência do decodificador em microssegundos (>= 0), ou null quando não modelada."
+            },
+            "physical_error_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Taxa de erro físico por operação/qubit no intervalo [0, 1] (0.0 em simulador ideal)."
+            },
+            "erasure_rate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Taxa de apagamento (erasure) no intervalo [0, 1] (0.0 quando não modelada)."
+            },
+            "realtime_decode_feasible": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "Viabilidade de decodificação em tempo real no modelo de orçamento (decoder_latency_us <= logical_cycle_time_us). Booleano obrigatório quando logical_qubits >= 1 e code_distance >= 3; nunca implica execução FT em QPU física."
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "logical_qubits": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "code_distance": {
+                    "type": "integer",
+                    "minimum": 3
+                  }
+                },
+                "required": [
+                  "logical_qubits",
+                  "code_distance"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "realtime_decode_feasible": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "realtime_decode_feasible": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "realtime_decode_feasible"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "logical_cycle_time_us": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "decoder_latency_us": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          ]
         }
       }
     }

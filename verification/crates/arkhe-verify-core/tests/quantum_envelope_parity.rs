@@ -760,3 +760,207 @@ fn test_rejects_legacy_v1_0_0_envelope_fail_closed() {
         QuantumEnvelopeError::UnsupportedSchemaVersion("1.0.0".to_string())
     );
 }
+
+#[test]
+fn rejects_invalid_timing_breakdown_fail_closed() {
+    // 1. Soma inconsistente acima de 1e-6 ms.
+    let mut bad_sum: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    bad_sum["payload"].as_object_mut().expect("payload").insert(
+        "timing_breakdown".to_string(),
+        serde_json::json!({
+            "t_preparation_ms": 1.0,
+            "t_encoding_ms": 0.5,
+            "t_execution_ms": 2.0,
+            "t_mitigation_ms": 0.0,
+            "t_postprocessing_ms": 0.25,
+            "t_total_ms": 3.76
+        }),
+    );
+    let err = parse_and_validate_quantum_envelope(bad_sum.to_string().as_bytes())
+        .expect_err("soma inconsistente em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 2. Valor negativo em parcela.
+    let mut negative: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    negative["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "timing_breakdown".to_string(),
+            serde_json::json!({
+                "t_preparation_ms": -0.1,
+                "t_encoding_ms": 0.0,
+                "t_execution_ms": 0.5,
+                "t_mitigation_ms": 0.0,
+                "t_postprocessing_ms": 0.0,
+                "t_total_ms": 0.4
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(negative.to_string().as_bytes())
+        .expect_err("valor negativo em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 3. Campo extra (additionalProperties=false).
+    let mut extra: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    extra["payload"].as_object_mut().expect("payload").insert(
+        "timing_breakdown".to_string(),
+        serde_json::json!({
+            "t_preparation_ms": 0.0,
+            "t_encoding_ms": 0.0,
+            "t_execution_ms": 1.0,
+            "t_mitigation_ms": 0.0,
+            "t_postprocessing_ms": 0.0,
+            "t_total_ms": 1.0,
+            "t_extra_ms": 0.0
+        }),
+    );
+    let err = parse_and_validate_quantum_envelope(extra.to_string().as_bytes())
+        .expect_err("campo extra em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+}
+
+#[test]
+fn rejects_invalid_codesign_budget_fail_closed() {
+    // 1. physical_qubits < logical_qubits.
+    let mut bad_qubits: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    bad_qubits["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "codesign_budget".to_string(),
+            serde_json::json!({
+                "physical_qubits": 3,
+                "logical_qubits": 5,
+                "code_distance": 3,
+                "logical_cycle_time_us": null,
+                "decoder_latency_us": null,
+                "physical_error_rate": 0.0,
+                "erasure_rate": 0.0,
+                "realtime_decode_feasible": false
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(bad_qubits.to_string().as_bytes())
+        .expect_err("physical_qubits < logical_qubits deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 2. decoder_latency_us > logical_cycle_time_us com realtime_decode_feasible=true.
+    let mut false_claim: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    false_claim["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "codesign_budget".to_string(),
+            serde_json::json!({
+                "physical_qubits": 5,
+                "logical_qubits": 1,
+                "code_distance": 3,
+                "logical_cycle_time_us": 10.0,
+                "decoder_latency_us": 15.0,
+                "physical_error_rate": 0.001,
+                "erasure_rate": 0.0,
+                "realtime_decode_feasible": true
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(false_claim.to_string().as_bytes())
+        .expect_err("decoder_latency_us > logical_cycle_time_us com realtime_decode_feasible=true deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 3. realtime_decode_feasible=true sem decoder_latency_us e logical_cycle_time_us explícitos.
+    let mut missing_latencies: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    missing_latencies["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "codesign_budget".to_string(),
+            serde_json::json!({
+                "physical_qubits": 5,
+                "logical_qubits": 1,
+                "code_distance": 3,
+                "logical_cycle_time_us": null,
+                "decoder_latency_us": null,
+                "physical_error_rate": 0.0,
+                "erasure_rate": 0.0,
+                "realtime_decode_feasible": true
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(missing_latencies.to_string().as_bytes())
+        .expect_err("realtime_decode_feasible=true sem tempos explícitos deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 4. logical_qubits >= 1 e code_distance >= 3 com realtime_decode_feasible=null.
+    let mut null_feasible: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    null_feasible["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "codesign_budget".to_string(),
+            serde_json::json!({
+                "physical_qubits": 5,
+                "logical_qubits": 1,
+                "code_distance": 3,
+                "logical_cycle_time_us": null,
+                "decoder_latency_us": null,
+                "physical_error_rate": 0.0,
+                "erasure_rate": 0.0,
+                "realtime_decode_feasible": null
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(null_feasible.to_string().as_bytes())
+        .expect_err("realtime_decode_feasible=null com logical_qubits>=1 e code_distance>=3 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 5. Campo extra em codesign_budget.
+    let mut extra_budget: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    extra_budget["payload"]
+        .as_object_mut()
+        .expect("payload")
+        .insert(
+            "codesign_budget".to_string(),
+            serde_json::json!({
+                "physical_qubits": 4,
+                "logical_qubits": 0,
+                "code_distance": 1,
+                "logical_cycle_time_us": null,
+                "decoder_latency_us": null,
+                "physical_error_rate": 0.0,
+                "erasure_rate": 0.0,
+                "realtime_decode_feasible": null,
+                "forged_ft_claim": true
+            }),
+        );
+    let err = parse_and_validate_quantum_envelope(extra_budget.to_string().as_bytes())
+        .expect_err("campo extra em codesign_budget deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+}

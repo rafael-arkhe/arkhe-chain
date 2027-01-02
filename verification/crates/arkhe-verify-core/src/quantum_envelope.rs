@@ -182,10 +182,258 @@ pub enum QuantumEnvelopeError {
     PlasmaNoiseRegimeMismatch(String),
     #[error("FAIL_CLOSED: integridade de envelope histórico violada: {0}")]
     HistoricalCircuitHashMismatch(String),
+    #[error("FAIL_CLOSED: payload.timing_breakdown inválido: {0}")]
+    InvalidTimingBreakdown(String),
+    #[error("FAIL_CLOSED: payload.codesign_budget inválido: {0}")]
+    InvalidCodesignBudget(String),
     #[error(
         "FAIL_CLOSED: resultado quântico não pode ser aceito como prova de autoridade sem verificação independente"
     )]
     AuthorityProofDeniedWithoutIndependentVerification,
+}
+
+/// Tolerância máxima (ms) para a soma das parcelas de `payload.timing_breakdown`.
+pub const TIMING_BREAKDOWN_SUM_TOLERANCE_MS: f64 = 1e-6;
+
+const TIMING_COMPONENT_KEYS: [&str; 5] = [
+    "t_preparation_ms",
+    "t_encoding_ms",
+    "t_execution_ms",
+    "t_mitigation_ms",
+    "t_postprocessing_ms",
+];
+
+const REQUIRED_TIMING_KEYS: [&str; 6] = [
+    "t_preparation_ms",
+    "t_encoding_ms",
+    "t_execution_ms",
+    "t_mitigation_ms",
+    "t_postprocessing_ms",
+    "t_total_ms",
+];
+
+const REQUIRED_CODESIGN_KEYS: [&str; 8] = [
+    "physical_qubits",
+    "logical_qubits",
+    "code_distance",
+    "logical_cycle_time_us",
+    "decoder_latency_us",
+    "physical_error_rate",
+    "erasure_rate",
+    "realtime_decode_feasible",
+];
+
+fn parse_finite_non_negative_f64(
+    value: &serde_json::Value,
+    field_name: &str,
+) -> Result<f64, String> {
+    let serde_json::Value::Number(num) = value else {
+        return Err(format!(
+            "{field_name} deve ser numérico finito >= 0.0, obtido {value}"
+        ));
+    };
+    let Some(f) = num.as_f64().filter(|v| v.is_finite() && *v >= 0.0) else {
+        return Err(format!(
+            "{field_name} deve ser numérico finito >= 0.0, obtido {num}"
+        ));
+    };
+    Ok(f)
+}
+
+fn validate_timing_breakdown(value: &serde_json::Value) -> Result<(), QuantumEnvelopeError> {
+    let Some(obj) = value.as_object() else {
+        return Err(QuantumEnvelopeError::InvalidTimingBreakdown(
+            "deve ser um objeto JSON".to_string(),
+        ));
+    };
+
+    for key in REQUIRED_TIMING_KEYS {
+        if !obj.contains_key(key) {
+            return Err(QuantumEnvelopeError::InvalidTimingBreakdown(format!(
+                "campo obrigatório ausente: {key}"
+            )));
+        }
+    }
+    for key in obj.keys() {
+        if !REQUIRED_TIMING_KEYS.contains(&key.as_str()) {
+            return Err(QuantumEnvelopeError::InvalidTimingBreakdown(format!(
+                "campo desconhecido rejeitado (additionalProperties=false): {key}"
+            )));
+        }
+    }
+
+    let mut parts_sum = 0.0_f64;
+    for key in TIMING_COMPONENT_KEYS {
+        let v = parse_finite_non_negative_f64(&obj[key], key)
+            .map_err(QuantumEnvelopeError::InvalidTimingBreakdown)?;
+        parts_sum += v;
+    }
+    let t_total_ms = parse_finite_non_negative_f64(&obj["t_total_ms"], "t_total_ms")
+        .map_err(QuantumEnvelopeError::InvalidTimingBreakdown)?;
+
+    if (parts_sum - t_total_ms).abs() > TIMING_BREAKDOWN_SUM_TOLERANCE_MS {
+        return Err(QuantumEnvelopeError::InvalidTimingBreakdown(format!(
+            "soma das parcelas ({parts_sum:.9} ms) diverge de t_total_ms ({t_total_ms:.9} ms) acima da tolerância {TIMING_BREAKDOWN_SUM_TOLERANCE_MS} ms"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_codesign_budget(value: &serde_json::Value) -> Result<(), QuantumEnvelopeError> {
+    let Some(obj) = value.as_object() else {
+        return Err(QuantumEnvelopeError::InvalidCodesignBudget(
+            "deve ser um objeto JSON".to_string(),
+        ));
+    };
+
+    for key in REQUIRED_CODESIGN_KEYS {
+        if !obj.contains_key(key) {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "campo obrigatório ausente: {key}"
+            )));
+        }
+    }
+    for key in obj.keys() {
+        if !REQUIRED_CODESIGN_KEYS.contains(&key.as_str()) {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "campo desconhecido rejeitado (additionalProperties=false): {key}"
+            )));
+        }
+    }
+
+    let physical_qubits = match &obj["physical_qubits"] {
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(v) if v >= 1 => v,
+            _ => {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                    "physical_qubits deve ser inteiro >= 1, obtido {n}"
+                )));
+            }
+        },
+        other => {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "physical_qubits deve ser inteiro >= 1, obtido {other}"
+            )));
+        }
+    };
+
+    let logical_qubits = match &obj["logical_qubits"] {
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(v) => v,
+            None => {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                    "logical_qubits deve ser inteiro >= 0, obtido {n}"
+                )));
+            }
+        },
+        other => {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "logical_qubits deve ser inteiro >= 0, obtido {other}"
+            )));
+        }
+    };
+
+    if physical_qubits < logical_qubits {
+        return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+            "exige physical_qubits >= logical_qubits (obtido physical_qubits={physical_qubits}, logical_qubits={logical_qubits})"
+        )));
+    }
+
+    let code_distance = match &obj["code_distance"] {
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(v) if v >= 1 => v,
+            _ => {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                    "code_distance deve ser inteiro >= 1, obtido {n}"
+                )));
+            }
+        },
+        other => {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "code_distance deve ser inteiro >= 1, obtido {other}"
+            )));
+        }
+    };
+
+    let logical_cycle_time_us = match &obj["logical_cycle_time_us"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => match n.as_f64() {
+            Some(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                    "logical_cycle_time_us deve ser número finito > 0 ou null, obtido {n}"
+                )));
+            }
+        },
+        other => {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "logical_cycle_time_us deve ser número finito > 0 ou null, obtido {other}"
+            )));
+        }
+    };
+
+    let decoder_latency_us = match &obj["decoder_latency_us"] {
+        serde_json::Value::Null => None,
+        other => Some(
+            parse_finite_non_negative_f64(other, "decoder_latency_us")
+                .map_err(QuantumEnvelopeError::InvalidCodesignBudget)?,
+        ),
+    };
+
+    let physical_error_rate =
+        parse_finite_non_negative_f64(&obj["physical_error_rate"], "physical_error_rate")
+            .map_err(QuantumEnvelopeError::InvalidCodesignBudget)?;
+    if physical_error_rate > 1.0 {
+        return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+            "physical_error_rate deve estar em [0.0, 1.0], obtido {physical_error_rate}"
+        )));
+    }
+
+    let erasure_rate = parse_finite_non_negative_f64(&obj["erasure_rate"], "erasure_rate")
+        .map_err(QuantumEnvelopeError::InvalidCodesignBudget)?;
+    if erasure_rate > 1.0 {
+        return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+            "erasure_rate deve estar em [0.0, 1.0], obtido {erasure_rate}"
+        )));
+    }
+
+    let realtime_decode_feasible = match &obj["realtime_decode_feasible"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(*b),
+        other => {
+            return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                "realtime_decode_feasible deve ser booleano ou null, obtido {other}"
+            )));
+        }
+    };
+
+    if logical_qubits >= 1 && code_distance >= 3 && realtime_decode_feasible.is_none() {
+        return Err(QuantumEnvelopeError::InvalidCodesignBudget(
+            "realtime_decode_feasible é obrigatório (booleano) quando logical_qubits >= 1 e code_distance >= 3"
+                .to_string(),
+        ));
+    }
+
+    match (decoder_latency_us, logical_cycle_time_us) {
+        (Some(dec), Some(cyc)) => {
+            let expected = dec <= cyc;
+            if realtime_decode_feasible != Some(expected) {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(format!(
+                    "realtime_decode_feasible ({realtime_decode_feasible:?}) deve coincidir exatamente com decoder_latency_us <= logical_cycle_time_us ({dec} <= {cyc} => {expected})"
+                )));
+            }
+        }
+        _ => {
+            if realtime_decode_feasible == Some(true) {
+                return Err(QuantumEnvelopeError::InvalidCodesignBudget(
+                    "realtime_decode_feasible=true exige decoder_latency_us e logical_cycle_time_us explícitos (não nulos)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn is_valid_non_placeholder_sha256(hex_digest: &str) -> bool {
@@ -648,6 +896,14 @@ pub fn validate_quantum_execution_envelope(
                 ));
             }
         }
+    }
+
+    if let Some(timing_val) = envelope.payload.get("timing_breakdown") {
+        validate_timing_breakdown(timing_val)?;
+    }
+
+    if let Some(budget_val) = envelope.payload.get("codesign_budget") {
+        validate_codesign_budget(budget_val)?;
     }
 
     let expected_payload_sha256 = compute_provenance_payload_sha256(envelope);

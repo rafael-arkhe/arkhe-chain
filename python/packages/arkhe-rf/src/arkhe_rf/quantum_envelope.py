@@ -99,6 +99,31 @@ _REQUIRED_SIG_KEYS = frozenset(
     }
 )
 
+TIMING_BREAKDOWN_SUM_TOLERANCE_MS = 1e-6
+
+_TIMING_COMPONENT_KEYS = (
+    "t_preparation_ms",
+    "t_encoding_ms",
+    "t_execution_ms",
+    "t_mitigation_ms",
+    "t_postprocessing_ms",
+)
+
+_REQUIRED_TIMING_BREAKDOWN_KEYS = frozenset((*_TIMING_COMPONENT_KEYS, "t_total_ms"))
+
+_REQUIRED_CODESIGN_BUDGET_KEYS = frozenset(
+    {
+        "physical_qubits",
+        "logical_qubits",
+        "code_distance",
+        "logical_cycle_time_us",
+        "decoder_latency_us",
+        "physical_error_rate",
+        "erasure_rate",
+        "realtime_decode_feasible",
+    }
+)
+
 SCHEMA_PATH = Path(__file__).resolve().parents[5] / "schemas" / "quantum-execution-envelope.schema.json"
 
 
@@ -251,6 +276,242 @@ def compute_payload_canonical_sha256(payload: Mapping[str, Any]) -> str:
         raise QuantumEnvelopeError("FAIL_CLOSED: payload deve ser um objeto JSON/dict.")
     canonical = _canonicalize_json_value(payload).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _require_finite_non_negative_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: {field_name} deve ser numérico finito >= 0.0, obtido {value!r}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: {field_name} deve ser numérico finito >= 0.0, obtido {value!r}"
+        )
+    return fval
+
+
+def _validate_timing_breakdown(raw: Any) -> dict[str, float]:
+    """Valida `payload.timing_breakdown` em modo fail-closed (compatível com `python -O`)."""
+    if not isinstance(raw, Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload.timing_breakdown deve ser um objeto JSON/dict.")
+    keys = set(raw.keys())
+    missing = _REQUIRED_TIMING_BREAKDOWN_KEYS - keys
+    extra = keys - _REQUIRED_TIMING_BREAKDOWN_KEYS
+    if missing:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: campos obrigatórios ausentes em payload.timing_breakdown: {sorted(missing)}"
+        )
+    if extra:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: campos desconhecidos rejeitados em payload.timing_breakdown "
+            f"(additionalProperties=false): {sorted(extra)}"
+        )
+
+    validated: dict[str, float] = {}
+    for field in _TIMING_COMPONENT_KEYS:
+        validated[field] = _require_finite_non_negative_float(raw[field], f"payload.timing_breakdown.{field}")
+    t_total_ms = _require_finite_non_negative_float(raw["t_total_ms"], "payload.timing_breakdown.t_total_ms")
+    validated["t_total_ms"] = t_total_ms
+
+    parts_sum = sum(validated[field] for field in _TIMING_COMPONENT_KEYS)
+    if abs(parts_sum - t_total_ms) > TIMING_BREAKDOWN_SUM_TOLERANCE_MS:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: soma das parcelas de payload.timing_breakdown "
+            f"({parts_sum:.9f} ms) diverge de t_total_ms ({t_total_ms:.9f} ms) "
+            f"acima da tolerância {TIMING_BREAKDOWN_SUM_TOLERANCE_MS} ms."
+        )
+    return validated
+
+
+def _validate_codesign_budget(raw: Any) -> dict[str, Any]:
+    """Valida `payload.codesign_budget` em modo fail-closed (compatível com `python -O`)."""
+    if not isinstance(raw, Mapping):
+        raise QuantumEnvelopeError("FAIL_CLOSED: payload.codesign_budget deve ser um objeto JSON/dict.")
+    keys = set(raw.keys())
+    missing = _REQUIRED_CODESIGN_BUDGET_KEYS - keys
+    extra = keys - _REQUIRED_CODESIGN_BUDGET_KEYS
+    if missing:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: campos obrigatórios ausentes em payload.codesign_budget: {sorted(missing)}"
+        )
+    if extra:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: campos desconhecidos rejeitados em payload.codesign_budget "
+            f"(additionalProperties=false): {sorted(extra)}"
+        )
+
+    phys = raw["physical_qubits"]
+    if isinstance(phys, bool) or not isinstance(phys, int) or phys < 1:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: payload.codesign_budget.physical_qubits deve ser inteiro >= 1, obtido {phys!r}"
+        )
+
+    logical = raw["logical_qubits"]
+    if isinstance(logical, bool) or not isinstance(logical, int) or logical < 0:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: payload.codesign_budget.logical_qubits deve ser inteiro >= 0, obtido {logical!r}"
+        )
+
+    if phys < logical:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget exige physical_qubits >= logical_qubits "
+            f"(obtido physical_qubits={phys}, logical_qubits={logical})."
+        )
+
+    dist = raw["code_distance"]
+    if isinstance(dist, bool) or not isinstance(dist, int) or dist < 1:
+        raise QuantumEnvelopeError(
+            f"FAIL_CLOSED: payload.codesign_budget.code_distance deve ser inteiro >= 1, obtido {dist!r}"
+        )
+
+    cycle_raw = raw["logical_cycle_time_us"]
+    cycle_us: float | None
+    if cycle_raw is None:
+        cycle_us = None
+    else:
+        if isinstance(cycle_raw, bool) or not isinstance(cycle_raw, int | float):
+            raise QuantumEnvelopeError(
+                "FAIL_CLOSED: payload.codesign_budget.logical_cycle_time_us deve ser número > 0 ou null, "
+                f"obtido {cycle_raw!r}"
+            )
+        cycle_us = float(cycle_raw)
+        if not math.isfinite(cycle_us) or cycle_us <= 0.0:
+            raise QuantumEnvelopeError(
+                "FAIL_CLOSED: payload.codesign_budget.logical_cycle_time_us deve ser número finito > 0, "
+                f"obtido {cycle_raw!r}"
+            )
+
+    decoder_raw = raw["decoder_latency_us"]
+    decoder_us: float | None
+    if decoder_raw is None:
+        decoder_us = None
+    else:
+        decoder_us = _require_finite_non_negative_float(
+            decoder_raw, "payload.codesign_budget.decoder_latency_us"
+        )
+
+    phys_err = _require_finite_non_negative_float(
+        raw["physical_error_rate"], "payload.codesign_budget.physical_error_rate"
+    )
+    if phys_err > 1.0:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget.physical_error_rate deve estar em [0.0, 1.0], "
+            f"obtido {raw['physical_error_rate']!r}"
+        )
+
+    erasure_rate = _require_finite_non_negative_float(
+        raw["erasure_rate"], "payload.codesign_budget.erasure_rate"
+    )
+    if erasure_rate > 1.0:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget.erasure_rate deve estar em [0.0, 1.0], "
+            f"obtido {raw['erasure_rate']!r}"
+        )
+
+    rt_feasible = raw["realtime_decode_feasible"]
+    if rt_feasible is not None and not isinstance(rt_feasible, bool):
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget.realtime_decode_feasible deve ser booleano ou null, "
+            f"obtido {rt_feasible!r}"
+        )
+
+    if logical >= 1 and dist >= 3 and rt_feasible is None:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget.realtime_decode_feasible é obrigatório (booleano) "
+            "quando logical_qubits >= 1 e code_distance >= 3."
+        )
+
+    if decoder_us is not None and cycle_us is not None:
+        expected_feasible = decoder_us <= cycle_us
+        if rt_feasible is not expected_feasible:
+            raise QuantumEnvelopeError(
+                "FAIL_CLOSED: payload.codesign_budget.realtime_decode_feasible "
+                f"({rt_feasible!r}) deve coincidir exatamente com decoder_latency_us <= "
+                f"logical_cycle_time_us ({decoder_us} <= {cycle_us} => {expected_feasible})."
+            )
+    elif rt_feasible is True:
+        raise QuantumEnvelopeError(
+            "FAIL_CLOSED: payload.codesign_budget.realtime_decode_feasible=True exige "
+            "decoder_latency_us e logical_cycle_time_us explícitos (não nulos)."
+        )
+
+    return {
+        "physical_qubits": phys,
+        "logical_qubits": logical,
+        "code_distance": dist,
+        "logical_cycle_time_us": cycle_us,
+        "decoder_latency_us": decoder_us,
+        "physical_error_rate": phys_err,
+        "erasure_rate": erasure_rate,
+        "realtime_decode_feasible": rt_feasible,
+    }
+
+
+def build_timing_breakdown(
+    *,
+    t_preparation_ms: float = 0.0,
+    t_encoding_ms: float = 0.0,
+    t_execution_ms: float = 0.0,
+    t_mitigation_ms: float = 0.0,
+    t_postprocessing_ms: float = 0.0,
+) -> dict[str, float]:
+    """Constrói e valida fail-closed o bloco `payload.timing_breakdown` (QG-2 / QNT-08)."""
+    prep = _require_finite_non_negative_float(t_preparation_ms, "t_preparation_ms")
+    enc = _require_finite_non_negative_float(t_encoding_ms, "t_encoding_ms")
+    exe = _require_finite_non_negative_float(t_execution_ms, "t_execution_ms")
+    mit = _require_finite_non_negative_float(t_mitigation_ms, "t_mitigation_ms")
+    post = _require_finite_non_negative_float(t_postprocessing_ms, "t_postprocessing_ms")
+    total = prep + enc + exe + mit + post
+    return _validate_timing_breakdown(
+        {
+            "t_preparation_ms": prep,
+            "t_encoding_ms": enc,
+            "t_execution_ms": exe,
+            "t_mitigation_ms": mit,
+            "t_postprocessing_ms": post,
+            "t_total_ms": total,
+        }
+    )
+
+
+def build_codesign_budget(
+    *,
+    physical_qubits: int,
+    logical_qubits: int = 0,
+    code_distance: int = 1,
+    logical_cycle_time_us: float | None = None,
+    decoder_latency_us: float | None = None,
+    physical_error_rate: float = 0.0,
+    erasure_rate: float = 0.0,
+    realtime_decode_feasible: bool | None = None,
+) -> dict[str, Any]:
+    """Constrói e valida fail-closed o bloco `payload.codesign_budget` (QG-2 / QNT-08)."""
+    resolved_feasible = realtime_decode_feasible
+    if resolved_feasible is None:
+        if decoder_latency_us is not None and logical_cycle_time_us is not None:
+            resolved_feasible = float(decoder_latency_us) <= float(logical_cycle_time_us)
+        elif (
+            not isinstance(logical_qubits, bool)
+            and isinstance(logical_qubits, int)
+            and logical_qubits >= 1
+            and not isinstance(code_distance, bool)
+            and isinstance(code_distance, int)
+            and code_distance >= 3
+        ):
+            resolved_feasible = False
+    return _validate_codesign_budget(
+        {
+            "physical_qubits": physical_qubits,
+            "logical_qubits": logical_qubits,
+            "code_distance": code_distance,
+            "logical_cycle_time_us": logical_cycle_time_us,
+            "decoder_latency_us": decoder_latency_us,
+            "physical_error_rate": physical_error_rate,
+            "erasure_rate": erasure_rate,
+            "realtime_decode_feasible": resolved_feasible,
+        }
+    )
 
 
 def compute_provenance_payload_sha256(envelope: Mapping[str, Any]) -> str:
@@ -433,6 +694,12 @@ def validate_quantum_execution_envelope(
                 )
             _check_forbidden_historical_patterns(_canonicalize_json_value(envelope))
 
+    if "timing_breakdown" in payload_obj:
+        _validate_timing_breakdown(payload_obj["timing_breakdown"])
+
+    if "codesign_budget" in payload_obj:
+        _validate_codesign_budget(payload_obj["codesign_budget"])
+
     expected_digest = compute_provenance_payload_sha256(envelope)
     if sig["payload_sha256"] != expected_digest:
         raise QuantumEnvelopeError(
@@ -553,6 +820,8 @@ def build_quantum_execution_envelope(
     payload: Mapping[str, Any] | None = None,
     plasma_noise: bool | None = None,
     density_perturb: float | None = None,
+    timing_breakdown: Mapping[str, Any] | None = None,
+    codesign_budget: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Constrói, assina e valida fail-closed um envelope de execução quântica."""
     if authority_eligible is not False:
@@ -569,6 +838,10 @@ def build_quantum_execution_envelope(
         merged_payload["plasma_noise"] = plasma_noise
     if density_perturb is not None:
         merged_payload["density_perturb"] = density_perturb
+    if timing_breakdown is not None:
+        merged_payload["timing_breakdown"] = _validate_timing_breakdown(timing_breakdown)
+    if codesign_budget is not None:
+        merged_payload["codesign_budget"] = _validate_codesign_budget(codesign_budget)
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
@@ -902,10 +1175,13 @@ __all__ = [
     "QuantumProviderUnavailableError",
     "SCHEMA_PATH",
     "StatevectorSamplerAdapter",
+    "TIMING_BREAKDOWN_SUM_TOLERANCE_MS",
     "VALID_CIRCUIT_IR_FORMATS",
     "VALID_EXECUTION_REGIMES",
     "VALID_PROVIDERS",
+    "build_codesign_budget",
     "build_quantum_execution_envelope",
+    "build_timing_breakdown",
     "compute_circuit_ir_hash",
     "compute_payload_canonical_sha256",
     "compute_provenance_payload_sha256",
