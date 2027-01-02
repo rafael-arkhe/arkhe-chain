@@ -473,8 +473,8 @@ pub fn max_browser_ws_connections_from_policy(policy: &P2pGuardPolicy) -> usize 
 }
 
 /// Inicia o servidor WebSocket do handshake autenticado do Browser Node na rota
-/// `/p2p/browser-handshake` com configuração derivada do [`P2pGuardPolicy`] e da
-/// política PQC de transporte do servidor.
+/// `/p2p/browser-handshake` com configuração derivada de [`P2pGuardPolicy`] e da
+/// política PQC de transporte vigente no servidor.
 pub async fn spawn_browser_handshake_ws_server(
     server: &OmniNodeServer,
     bind_addr: SocketAddr,
