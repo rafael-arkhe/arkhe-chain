@@ -3508,6 +3508,126 @@ impl ChecksummedBloomFilter {
     }
 }
 
+/// Código normativo fail-closed emitido ao detectar regressão de época, lag acima do
+/// contrato ou divergência de prefixo/digest de log em réplica síncrona (`DB-T25` / `DB-ASI-I11` / `TM-DB-16`).
+pub const ERR_DB_ASI_EPOCH_REGRESSION: &str = "ERR_DB_ASI_EPOCH_REGRESSION";
+
+/// Estado autoritativo do líder primário no ponto de confirmação síncrona (`DB-T25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryLogState {
+    pub protocol_epoch: u64,
+    pub commit_seq: u64,
+    /// Digest criptográfico canônico do prefixo do log WAL no primário.
+    pub log_prefix_digest: Digest32,
+}
+
+/// Estado reportado por uma réplica candidata ao quórum síncrono (`DB-T25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncReplicaStatus {
+    pub replica_id: String,
+    pub protocol_epoch: u64,
+    pub commit_seq: u64,
+    /// Digest criptográfico do prefixo de log confirmado pela réplica.
+    pub log_prefix_digest: Digest32,
+}
+
+/// Motivo determinístico de exclusão fail-closed de uma réplica do quórum síncrono (`DB-T25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncReplicaExclusionReason {
+    /// Época da réplica difere da época autoritativa do primário (regressão ou bifurcação).
+    EpochMismatch {
+        primary_epoch: u64,
+        replica_epoch: u64,
+    },
+    /// Sequência da réplica está à frente do primário (histórico divergente).
+    ReplicaAheadOfPrimary { primary_seq: u64, replica_seq: u64 },
+    /// Lag `primary_seq - replica_seq` excede o limite contratual `max_allowed_lag`.
+    LagExceedsContract { lag: u64, max_allowed_lag: u64 },
+    /// Digest do prefixo de log da réplica diverge do prefixo autoritativo do primário.
+    LogPrefixDivergence {
+        expected_digest: Digest32,
+        actual_digest: Digest32,
+    },
+}
+
+/// Registro de réplica excluída da confirmação síncrona fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedSyncReplica {
+    pub replica_id: String,
+    pub reason: SyncReplicaExclusionReason,
+}
+
+/// Relatório determinístico de confirmação de quórum síncrono (`DB-T25` / `DB-ASI-I11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReplicaQuorumReport {
+    pub accepted_replicas: Vec<String>,
+    pub excluded_replicas: Vec<ExcludedSyncReplica>,
+    pub required_quorum: usize,
+}
+
+/// Erro fail-closed de verificação de réplicas e quórum síncrono (`DB-T25` / `TM-DB-16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncReplicaQuorumError {
+    /// Contrato de entrada inválido (`protocol_epoch == 0`, `required_quorum == 0`,
+    /// `replica_id` vazio ou duplicado).
+    InvalidContract(String),
+    /// Quórum síncrono não atingido após exclusão fail-closed de réplicas defasadas ou divergentes.
+    QuorumNotMet {
+        required_quorum: usize,
+        accepted_replicas: Vec<String>,
+        excluded_replicas: Vec<ExcludedSyncReplica>,
+    },
+}
+
+impl std::fmt::Display for SyncReplicaQuorumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidContract(reason) => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_EPOCH_REGRESSION}: contrato de quórum síncrono inválido: {reason}"
+            ),
+            Self::QuorumNotMet {
+                required_quorum,
+                accepted_replicas,
+                excluded_replicas,
+            } => write!(
+                f,
+                "FAIL_CLOSED: {ERR_DB_ASI_EPOCH_REGRESSION}: quórum síncrono insuficiente ({}/{required_quorum}) após exclusão fail-closed de {} réplica(s) defasada(s)/divergente(s)",
+                accepted_replicas.len(),
+                excluded_replicas.len()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SyncReplicaQuorumError {}
+
+/// Avalia se uma réplica síncrona atende ao contrato de época, lag máximo e igualdade
+/// de prefixo/digest de log contra o primário (`DB-T25` / `DB-ASI-I11` / `TM-DB-16`).
+pub fn verify_sync_replica_eligibility(
+    primary: &PrimaryLogState,
+    replica: &SyncReplicaStatus,
+    max_allowed_lag: u64,
+) -> Result<(), SyncReplicaExclusionReason> {
+    let _ = (primary, replica, max_allowed_lag);
+    unimplemented!("DB-T25: verificação de elegibilidade de réplica síncrona pendente (Commit 2)")
+}
+
+/// Valida um conjunto de réplicas candidatas contra o estado autoritativo do primário,
+/// excluindo fail-closed toda réplica defasada ou com prefixo de log divergente e exigindo
+/// ao menos `required_quorum` réplicas válidas distintas (`DB-T25` / `DB-ASI-I11` / `TM-DB-16`).
+pub fn verify_sync_replica_quorum(
+    primary: &PrimaryLogState,
+    replicas: &[SyncReplicaStatus],
+    max_allowed_lag: u64,
+    required_quorum: usize,
+) -> Result<SyncReplicaQuorumReport, SyncReplicaQuorumError> {
+    let _ = (primary, replicas, max_allowed_lag, required_quorum);
+    unimplemented!("DB-T25: verificação de quórum síncrono fail-closed pendente (Commit 2)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
