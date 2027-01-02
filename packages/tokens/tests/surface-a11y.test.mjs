@@ -15,7 +15,7 @@ function readFromTarball(memberPath) {
 
 test('vendored @arkhe/ui tokens and stylesheets replace #f0f5ff with --arkhe-accent-tint, adopt dual-ring focus, and enforce --arkhe-outline borders', () => {
   const uiTokens = readFromTarball('package/dist/tokens.css');
-  assert.match(uiTokens, /@import\s+"@arkhe\/tokens\/tokens\.css";/);
+  assert.match(uiTokens, /@import\s+["']@arkhe\/tokens\/tokens\.css["'];/);
 
   const canonicalTokens = readFileSync(join(root, 'dist', 'tokens.css'), 'utf8');
   assert.match(canonicalTokens, /--palette-tint-blue-dark:\s*#162442;/);
