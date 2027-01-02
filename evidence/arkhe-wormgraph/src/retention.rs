@@ -296,8 +296,26 @@ impl SafeReclaimWatermark {
         older_level_horizon: Option<LogicalCommitPosition>,
         active_snapshots: &[LogicalCommitPosition],
     ) -> Result<LogicalCommitPosition, WatermarkError> {
-        let _ = (self, older_level_horizon, active_snapshots);
-        Ok(tombstone_pos)
+        let tombstone =
+            LogicalCommitPosition::new(tombstone_pos.protocol_epoch, tombstone_pos.commit_seq)?;
+        let mut safe_horizon = self.position();
+        if let Some(older) = older_level_horizon {
+            let validated_older =
+                LogicalCommitPosition::new(older.protocol_epoch, older.commit_seq)?;
+            safe_horizon = safe_horizon.min(validated_older);
+        }
+        for snapshot in active_snapshots {
+            let validated_snap =
+                LogicalCommitPosition::new(snapshot.protocol_epoch, snapshot.commit_seq)?;
+            safe_horizon = safe_horizon.min(validated_snap);
+        }
+        if tombstone > safe_horizon {
+            return Err(WatermarkError::UnsafeTombstoneReclaim {
+                tombstone,
+                safe_horizon,
+            });
+        }
+        Ok(safe_horizon)
     }
 }
 
