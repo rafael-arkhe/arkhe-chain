@@ -1033,6 +1033,43 @@ def test_ag8_f6_neural_and_f7_rl_conformal_shift_fail_closed() -> None:
     assert "AACA-I11" in v_a23_eroded.invariants_checked
 
 
+def test_ag8_gate_fail_closed_none_and_invalid_state_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed sob python -O: rejeita None/tipo inválido nos antigos pontos de assert."""
+    from arkhe_runtime import ag8_neural_rl_gate as ag8_mod
+
+    gate = Ag8NeuralRlGate()
+
+    # 1) `_verify_formal_proof`: mesmo que `_is_non_zero_sha256_hex` seja contornado,
+    #    `formal_proof_ref=None` ou tipo inválido deve falhar fechado com `ValueError` sob `python -O`.
+    cnn_sub = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        model_id="cnn-opt-neg-1",
+        is_robust_model=True,
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.92"),
+            robust_metric=Decimal("0.84"),
+            vanilla_gap=Decimal("-0.08"),
+        ),
+    )
+    monkeypatch.setattr(ag8_mod, "_is_non_zero_sha256_hex", lambda _val: True)
+    with pytest.raises(ValueError):
+        gate._verify_formal_proof(cnn_sub, None)
+    with pytest.raises(ValueError):
+        gate._verify_formal_proof(cnn_sub, 12345)  # type: ignore[arg-type]
+
+    # 2) `evaluate`: se `_validate_ag8_vanilla_gap_report` retornar `v_gap=None`,
+    #    deve falhar fechado com `ValueError` mesmo sob `python -O`.
+    monkeypatch.setattr(
+        ag8_mod,
+        "_validate_ag8_vanilla_gap_report",
+        lambda _rep: (Decimal("0.92"), Decimal("0.84"), None),
+    )
+    with pytest.raises(ValueError):
+        gate.evaluate(cnn_sub)
+
+
 def test_ag8_verify_formal_proof_rejects_none_ref_under_python_optimize(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

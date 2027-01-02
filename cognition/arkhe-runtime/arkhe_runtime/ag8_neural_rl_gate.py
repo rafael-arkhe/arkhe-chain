@@ -912,9 +912,9 @@ class Ag8NeuralRlGate:
                 ("REJECTED_UNVERIFIED_FORMAL_PROOF_REF", "AACA-I9", "invalid_formal_proof_digest"),
                 "formal_proof_ref deve ser um digest SHA-256 hexadecimal não nulo de 64 caracteres.",
             )
-        if formal_proof_ref is None:
+        if not isinstance(formal_proof_ref, str):
             raise ValueError(
-                "formal_proof_ref não pode ser None após validação de digest SHA-256 (AACA-I9)."
+                "formal_proof_ref deve ser string SHA-256 não nula após validação (AACA-I9)."
             )
         normalized_ref = formal_proof_ref.strip().lower()
 

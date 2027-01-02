@@ -934,12 +934,7 @@ class NCA001LedgerAdapter:
         write_atomic_replace(
             report_path,
             (
-                json.dumps(
-                    signed_report.to_dict(),
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
+                json.dumps(signed_report.to_dict(), indent=2, sort_keys=True, allow_nan=False)
                 + "\n"
             ).encode("utf-8"),
         )
@@ -1280,6 +1275,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
                         "adversarial_results_path": args.adversarial_results,
                     },
                     sort_keys=True,
+                    allow_nan=False,
                 ),
                 file=sys.stderr,
             )
@@ -1421,7 +1417,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         "gates": {k: v.value for k, v in signed_report.gates.items()},
         "platform_matrix": platform_matrix,
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

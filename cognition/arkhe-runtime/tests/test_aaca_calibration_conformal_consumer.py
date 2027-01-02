@@ -617,6 +617,25 @@ def test_canonical_ece_and_conformal_shift_covers_all_seven_aaca_families_f1_to_
         assert conf.nonconformity_mode is expected_mode
 
 
+def test_evaluate_conformal_shift_rejects_none_mode_under_python_optimize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão fail-closed sob python -O: `resolved_mode=None` ou inválido levanta ValueError."""
+    from arkhe_runtime import aaca_calibration_conformal as cal_mod
+
+    monkeypatch.setattr(cal_mod, "_resolve_nonconformity_mode", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError):
+        cal_mod.evaluate_conformal_shift(
+            calibration_scores=(0.10, 0.12, 0.14, 0.16, 0.18),
+            eval_scores=(0.11, 0.13, 0.15, 0.17, 0.19),
+            spec=ConformalShiftSpec(
+                method=ConformalMethod.SPLIT,
+                alpha=0.10,
+                require_comparable_baseline=False,
+            ),
+        )
+
+
 def test_evaluate_conformal_shift_rejects_none_resolved_mode_under_python_optimize(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

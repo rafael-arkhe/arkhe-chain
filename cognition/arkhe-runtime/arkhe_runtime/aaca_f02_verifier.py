@@ -1257,14 +1257,14 @@ class _RefStrictJsonParser:
 def _ref_format_es_number(val: int | float) -> str:
     if isinstance(val, int):
         return str(val)
+    if not math.isfinite(val):
+        raise ValueError("ERR_B22_P06_NON_FINITE")
     if val == 0.0:
         return "0"
     sign = "-" if val < 0.0 else ""
     _, digit_tuple, exp = decimal.Decimal(repr(abs(val))).as_tuple()
     if not isinstance(exp, int):
-        raise ValueError(
-            f"Expoente decimal inválido para formatação JCS (número não finito): {val!r}"
-        )
+        raise ValueError("ERR_B22_P06_NON_FINITE")
     raw = "".join(str(d) for d in digit_tuple)
     digits = raw.rstrip("0")
     exp += len(raw) - len(digits)
@@ -1289,7 +1289,7 @@ def _ref_encode_jcs(val: Any) -> str:
     if isinstance(val, (int, float)):
         return _ref_format_es_number(val)
     if isinstance(val, str):
-        return json.dumps(val, ensure_ascii=False)
+        return json.dumps(val, ensure_ascii=False, allow_nan=False)
     if isinstance(val, list):
         return "[" + ",".join(_ref_encode_jcs(x) for x in val) + "]"
     if isinstance(val, dict):
@@ -1297,7 +1297,8 @@ def _ref_encode_jcs(val: Any) -> str:
         return (
             "{"
             + ",".join(
-                f"{json.dumps(k, ensure_ascii=False)}:{_ref_encode_jcs(val[k])}" for k in keys
+                f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_ref_encode_jcs(val[k])}"
+                for k in keys
             )
             + "}"
         )
@@ -1311,7 +1312,7 @@ def _ref_get_f00_validator() -> Draft202012Validator:
     """Carrega e armazena em cache o validador Draft 2020-12 de `schemas/aaca/aaca-f0.v1.schema.json`."""
     global _REF_F00_VALIDATOR_CACHE
     if _REF_F00_VALIDATOR_CACHE is None:
-        bundle = json.loads(AACA_F00_SCHEMA_PATH.read_text(encoding="utf-8"))
+        bundle = strict_json_loads(AACA_F00_SCHEMA_PATH.read_text(encoding="utf-8"))
         checker = FormatChecker()
 
         @checker.checks("date-time", ValueError)
@@ -2786,7 +2787,7 @@ class IsolatedCleanRoomF02Verifier:
                     return False
                 if "source_uri" in item and not _is_https(item["source_uri"]):
                     return False
-                sig = json.dumps(item, sort_keys=True, separators=(",", ":"))
+                sig = json.dumps(item, sort_keys=True, separators=(",", ":"), allow_nan=False)
                 if sig in seen_arts:
                     return False
                 seen_arts.add(sig)
@@ -3116,15 +3117,15 @@ class IsolatedCleanRoomF02Verifier:
         if isinstance(node, int):
             return str(node)
         if isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError("ERR_B22_P06_NON_FINITE")
             if node == 0.0:
                 return "0"
             sign = "-" if node < 0 else ""
             d = decimal.Decimal(repr(abs(node))).normalize()
             _, digs, exp = d.as_tuple()
             if not isinstance(exp, int):
-                raise ValueError(
-                    f"Expoente decimal inválido para formatação JCS clean-room (número não finito): {node!r}"
-                )
+                raise ValueError("ERR_B22_P06_NON_FINITE")
             s_digs = "".join(map(str, digs))
             k = len(s_digs)
             n = k + exp
@@ -3138,7 +3139,7 @@ class IsolatedCleanRoomF02Verifier:
             body = s_digs if k == 1 else f"{s_digs[0]}.{s_digs[1:]}"
             return f"{sign}{body}e{'+' if e > 0 else '-'}{abs(e)}"
         if isinstance(node, str):
-            return json.dumps(node, ensure_ascii=False)
+            return json.dumps(node, ensure_ascii=False, allow_nan=False)
         if isinstance(node, list):
             return "[" + ",".join(self._cleanroom_jcs_dump(x) for x in node) + "]"
         if isinstance(node, dict):
@@ -3146,7 +3147,7 @@ class IsolatedCleanRoomF02Verifier:
             return (
                 "{"
                 + ",".join(
-                    f"{json.dumps(k, ensure_ascii=False)}:{self._cleanroom_jcs_dump(v)}"
+                    f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{self._cleanroom_jcs_dump(v)}"
                     for k, v in ordered
                 )
                 + "}"
@@ -3388,9 +3389,9 @@ def _has_distinct_runtimes(
 def serialize_matrix_canonical_bytes(cases: Sequence[VerificationCaseResult]) -> bytes:
     """Serializa uma lista de resultados `TC-*` em bytes UTF-8 determinísticos para comparação."""
     payload = [case.to_canonical_dict() for case in cases]
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
 
 
 class CrossVerifierComparator:
