@@ -59,8 +59,8 @@ O05_SIGNATURE_ALGORITHM_ED25519 = "Ed25519"
 O05_SIGNATURE_DOMAIN_SEP = b"ARKHE-O05-EXTERNAL-REPRODUCTION-V1\x00"
 
 JSON_SAFE_INT_MAX = (1 << 53) - 1
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SHA256_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
 
 FORBIDDEN_RUNTIME_MODULE_PREFIXES: tuple[str, ...] = (
     "arkhe_runtime",

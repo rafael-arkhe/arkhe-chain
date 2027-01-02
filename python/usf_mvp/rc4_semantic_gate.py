@@ -245,7 +245,7 @@ class UsfRc4SemanticGateVerifier:
                 and len(val.strip()) > 0
             ):
                 if fspec.digest_constraint == "OCI_SHA256_PREFIXED_LOWER_HEX_STRING":
-                    m = OCI_SHA256_RE.match(val)
+                    m = OCI_SHA256_RE.fullmatch(val)
                     if m is None or m.group(1) == "0" * 64:
                         raise Rc4ValidationError(
                             "INVALID_DIGEST_FORMAT",
@@ -394,7 +394,9 @@ class UsfRc4SemanticGateVerifier:
             elif origin == "ROOT_PIN_ORIGIN_TPM_NV_INDEX":
                 nv = str(data.get("nv_index_hex", ""))
                 require_rc4(
-                    nv.startswith("0x") and len(nv) >= 4 and HEX_LOWER_RE.match(nv[2:]) is not None,
+                    nv.startswith("0x")
+                    and len(nv) >= 4
+                    and HEX_LOWER_RE.fullmatch(nv[2:]) is not None,
                     "INVALID_TPM_NV_INDEX",
                     "nv_index_hex deve ser hexadecimal minúsculo prefixado por 0x",
                     f"{path}.nv_index_hex",
@@ -632,7 +634,7 @@ class UsfRc4SemanticGateVerifier:
             "ARTIFACT_DIGEST_MISMATCH",
             "artifact_digest diverge entre ExecutionManifest e ExecutionObservation",
         )
-        m = OCI_SHA256_RE.match(manifest["runtime_image_digest"])
+        m = OCI_SHA256_RE.fullmatch(manifest["runtime_image_digest"])
         require_rc4(
             m is not None,
             "INVALID_DIGEST_FORMAT",

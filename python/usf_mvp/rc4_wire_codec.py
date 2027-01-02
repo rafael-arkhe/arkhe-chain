@@ -31,8 +31,8 @@ JSON_SAFE_UINT_MAX = (1 << 53) - 1
 SCALAR_TYPES = frozenset({"string", "bytes", "uint64", "uint32", "bool"})
 VARINT_SCALAR_TYPES = frozenset({"uint64", "uint32", "bool"})
 
-OCI_SHA256_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
-HEX_LOWER_RE = re.compile(r"^[0-9a-f]+$")
+OCI_SHA256_RE = re.compile(r"\Asha256:([0-9a-f]{64})\Z", re.ASCII)
+HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
 
 IDENTIFIER_SET_REPEATED_FIELDS: frozenset[tuple[str, str]] = frozenset(
     {
