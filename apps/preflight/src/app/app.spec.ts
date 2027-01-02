@@ -2210,4 +2210,85 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(closeBtn!.classList.contains('min-h-6')).toBe(true);
     expect(closeBtn!.classList.contains('preflight-target-min')).toBe(true);
   });
+
+  it('renders audit feedback when agiActionSubmitted is emitted from cockpit-tab and handles evidenceCopied', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const agiModal = el.querySelector<HTMLElement>('[data-testid="preflight-agi-fail-closed-modal"]');
+    const agiInspector = el.querySelector<HTMLElement>('[data-testid="preflight-agi-evidence-inspector"]');
+    expect(agiModal, 'Modal AGI fail-closed deve estar presente no Cockpit').toBeTruthy();
+    expect(agiInspector, 'Inspetor de evidências AGI deve estar presente no Cockpit').toBeTruthy();
+
+    // Emite arkhe-submit pelo Custom Element dentro do AgiPrimitivesPanel -> CockpitTab -> App
+    agiModal!.dispatchEvent(
+      new CustomEvent('arkhe-submit', {
+        detail: {
+          modalKind: 'agi-dispatch-action',
+          verdict: 'ALLOWED',
+          summaryPtBr: 'Pré-condições ActionGate G0–G5 verificadas.',
+          payload: {tau: 'VERIFIED'},
+        },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    const intakeRegion = el.querySelector<HTMLElement>('[data-testid="cockpit-intake-messages"]');
+    expect(intakeRegion?.textContent).toContain('agi-dispatch-action');
+    expect(intakeRegion?.textContent).toContain('ALLOWED');
+    expect(intakeRegion?.textContent).toContain('Pré-condições ActionGate G0–G5 verificadas.');
+    expect(
+      app.notifications.toasts().some(t => t.message.includes('agi-dispatch-action') && t.message.includes('ALLOWED')),
+    ).toBe(true);
+
+    // Emite arkhe-copy (sucesso) pelo inspetor de evidências AGI
+    agiInspector!.dispatchEvent(
+      new CustomEvent('arkhe-copy', {
+        detail: {
+          jcsSha256: 'sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+          copied: true,
+        },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    const updatedIntakeText = el.querySelector<HTMLElement>('[data-testid="cockpit-intake-messages"]')?.textContent ?? '';
+    expect(updatedIntakeText).toContain('Evidência AGI JCS copiada');
+    expect(
+      app.notifications.toasts().some(t => t.message.includes('Evidência AGI JCS copiada')),
+    ).toBe(true);
+
+    // Emite arkhe-copy (falha) para garantir que falhas de cópia também geram feedback acessível
+    agiInspector!.dispatchEvent(
+      new CustomEvent('arkhe-copy', {
+        detail: {
+          jcsSha256: '',
+          copied: false,
+        },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    const failureIntakeText = el.querySelector<HTMLElement>('[data-testid="cockpit-intake-messages"]')?.textContent ?? '';
+    expect(failureIntakeText).toContain('Falha ao copiar evidência AGI JCS');
+    expect(
+      app.notifications.toasts().some(t => t.severity === 'warning' && t.message.includes('evidência AGI JCS')),
+    ).toBe(true);
+  });
 });
