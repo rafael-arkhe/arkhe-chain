@@ -46,6 +46,18 @@ EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
 
 _HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z", flags=re.ASCII)
+
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
 _DIGEST_PREFIXES: tuple[str, ...] = ("sha256:", "blake3:", "0x")
 _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
     {
@@ -2706,26 +2718,17 @@ class Wave1DynamicBackend:
         holdout_evidence = payload.get("holdout_evidence", payload.get("metrics"))
         raw_verification_threshold = payload.get("verification_rmse_threshold", 0.50)
         raw_falsification_threshold = payload.get("falsification_rmse_threshold", 1.00)
-        if (
-            isinstance(raw_verification_threshold, bool)
-            or not isinstance(raw_verification_threshold, (int, float))
-            or isinstance(raw_falsification_threshold, bool)
-            or not isinstance(raw_falsification_threshold, (int, float))
-        ):
+        if not _is_finite_non_negative_number(
+            raw_verification_threshold
+        ) or not _is_finite_non_negative_number(raw_falsification_threshold):
             raise InvalidPayloadError(
                 "Limiares inválidos: verification_rmse_threshold e falsification_rmse_threshold "
-                "devem ser números finitos não negativos (rejeita bool/não-numérico)."
+                "devem ser números finitos não negativos (rejeita bool/NaN/Inf/não-numérico)."
             )
         verification_threshold = float(raw_verification_threshold)
         falsification_threshold = float(raw_falsification_threshold)
 
-        if (
-            not math.isfinite(verification_threshold)
-            or not math.isfinite(falsification_threshold)
-            or verification_threshold < 0.0
-            or falsification_threshold < 0.0
-            or falsification_threshold < verification_threshold
-        ):
+        if falsification_threshold < verification_threshold:
             raise InvalidPayloadError(
                 "Limiares inválidos: exige 0 <= verification_rmse_threshold <= falsification_rmse_threshold "
                 "(finitos, sem NaN/Inf)."
@@ -2748,22 +2751,18 @@ class Wave1DynamicBackend:
 
         sample_count = holdout_evidence.get("sample_count", 0)
         rmse = holdout_evidence.get("rmse")
-        max_abs_error = holdout_evidence.get("max_abs_error", rmse)
-        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256", "")
-        audit_token_hash = holdout_evidence.get("audit_token_hash", "")
+        raw_max_abs_error = (
+            holdout_evidence["max_abs_error"] if "max_abs_error" in holdout_evidence else rmse
+        )
+        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256")
+        audit_token_hash = holdout_evidence.get("audit_token_hash")
 
         if (
             not isinstance(sample_count, int)
             or isinstance(sample_count, bool)
             or sample_count <= 0
-            or not isinstance(rmse, (int, float))
-            or isinstance(rmse, bool)
-            or not math.isfinite(float(rmse))
-            or float(rmse) < 0.0
-            or not isinstance(max_abs_error, (int, float))
-            or isinstance(max_abs_error, bool)
-            or not math.isfinite(float(max_abs_error))
-            or float(max_abs_error) < 0.0
+            or not _is_finite_non_negative_number(rmse)
+            or not _is_finite_non_negative_number(raw_max_abs_error)
         ):
             raise EpistemicRejectionError(
                 "FAIL_CLOSED: evidência empírica de holdout inválida "
@@ -2794,7 +2793,7 @@ class Wave1DynamicBackend:
             ) from exc
 
         rmse_val = float(rmse)
-        max_err_val = float(max_abs_error)
+        max_err_val = float(raw_max_abs_error)
 
         if (
             self._eval_mod is not None

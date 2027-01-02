@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import socket
 import subprocess
@@ -42,6 +43,7 @@ from reality_compiler.service_cli import (  # noqa: E402
     GATE_EVIDENCE_SCHEMA_VERSION,
     WAVE1_SUBSYSTEM_SPECS,
     ComplianceStatus,
+    EpistemicRejectionError,
     EvidenceBundleInput,
     ExternalReviewEvidence,
     InvalidPayloadError,
@@ -2876,6 +2878,84 @@ def test_reality_compiler_ast_requires_allow_nan_false_on_json_dumps() -> None:
         "Chamadas json.dumps sem allow_nan=False detectadas em python/reality_compiler/:\n"
         + "\n".join(violations)
     )
+
+
+def test_wave1_backend_evaluate_theory_blocks_empirical_promotion_bypass_vectors() -> None:
+    """Rejeita fail-closed vetores de bypass em Wave1DynamicBackend.evaluate_theory (modo Wave 1 e fallback)."""
+    valid_commitment = "a" * 64
+    valid_token = "b" * 64
+
+    def _base_payload() -> dict[str, Any]:
+        return {
+            "hypothesis_id": "hyp-eval-bypass-guard",
+            "software_formal_proof": "LEAN_OR_WASM_PROVED",
+            "requested_status": "VERIFIED_IN_SCOPE",
+            "verification_rmse_threshold": 0.5,
+            "falsification_rmse_threshold": 1.0,
+            "holdout_evidence": {
+                "sample_count": 12,
+                "rmse": 0.1,
+                "max_abs_error": 0.2,
+                "holdout_commitment_sha256": valid_commitment,
+                "audit_token_hash": valid_token,
+            },
+        }
+
+    wave1_backend = Wave1DynamicBackend()
+    fallback_backend = Wave1DynamicBackend()
+    fallback_backend._eval_mod = None
+    fallback_backend._revision_engine = None
+
+    for backend in (wave1_backend, fallback_backend):
+        # 1. rmse negativo, booleano ou não finito deve ser bloqueado
+        for bad_rmse in (-0.01, -1.0, False, True, math.nan, math.inf, -math.inf):
+            payload = _base_payload()
+            payload["holdout_evidence"]["rmse"] = bad_rmse
+            with pytest.raises(EpistemicRejectionError) as exc_info:
+                backend.evaluate_theory(payload)
+            assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
+
+        # 2. max_abs_error como NaN, Inf, negativo, booleano ou não numérico deve ser bloqueado
+        for bad_max_err in (math.nan, math.inf, -math.inf, -0.5, True, False, "invalid", None):
+            payload = _base_payload()
+            payload["holdout_evidence"]["max_abs_error"] = bad_max_err
+            with pytest.raises(EpistemicRejectionError) as exc_info:
+                backend.evaluate_theory(payload)
+            assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
+
+        # 3. Limiares Inf, NaN, bool ou string devem ser rejeitados com InvalidPayloadError
+        for ver_thr, fals_thr in (
+            (math.inf, math.inf),
+            (0.5, math.inf),
+            (math.nan, 1.0),
+            (0.5, math.nan),
+            (True, 1.0),
+            (0.5, True),
+            (False, 1.0),
+            ("inf", "inf"),
+        ):
+            payload = _base_payload()
+            payload["verification_rmse_threshold"] = ver_thr
+            payload["falsification_rmse_threshold"] = fals_thr
+            with pytest.raises(InvalidPayloadError):
+                backend.evaluate_theory(payload)
+
+        # 4. Hashes não-hex, nulos, maiúsculos, prefixados ou com whitespace devem ser bloqueados
+        for bad_hash in (
+            "not-a-hex-hash",
+            "z" * 64,
+            "0" * 64,
+            "A" * 64,
+            "0x" + "a" * 64,
+            " " + "a" * 64,
+            "a" * 64 + "\n",
+        ):
+            for hash_field in ("holdout_commitment_sha256", "audit_token_hash"):
+                payload = _base_payload()
+                payload["holdout_evidence"][hash_field] = bad_hash
+                with pytest.raises(EpistemicRejectionError) as exc_info:
+                    backend.evaluate_theory(payload)
+                assert exc_info.value.error_code == "EMPIRICAL_CONFLATION_BLOCKED"
 
 
 def test_wave1_evaluate_theory_and_evidence_bundle_reject_invalid_metrics_and_whitespace_digests() -> (
