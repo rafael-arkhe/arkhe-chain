@@ -94,7 +94,6 @@ function resolveAssistantTau(result: AssistantResponse): { tauStatus: Tau; degra
 export default function Assistant() {
   const promptInput = useRef<HTMLTextAreaElement>(null);
   const clearButtonRef = useRef<HTMLButtonElement | null>(null);
-  const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const turnCounter = useRef(0);
 
@@ -569,7 +568,6 @@ export default function Assistant() {
                     {message.citations.map(citation => (
                       <button
                         key={`${citation.jcs_sha256}-${citation.source_uri}`}
-                        ref={evidenceTriggerRef}
                         type="button"
                         className="button secondary"
                         data-testid="composer-citation-badge"
@@ -828,7 +826,6 @@ export default function Assistant() {
         eyebrow="RFC 8785 JCS · CITAÇÃO VERIFICÁVEL"
         title="Inspetor de Evidência AGI"
         description="Inspeção determinística da citação JCS emitida no fluxo CognitiveStreamEventV1."
-        returnFocusTo={evidenceTriggerRef}
       >
         {activeEvidence ? (
           <div style={{ display: 'grid', gap: 12 }}>
