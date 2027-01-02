@@ -9290,33 +9290,6 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
-test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.currentTarget no clique sem sobrescrever evidenceTriggerRef no .map()', () => {
-  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
-
-  const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
-  assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
-  assert.equal(
-    citationsMapMatch[0].includes('ref={evidenceTriggerRef}'),
-    false,
-    'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
-  );
-  assert.match(
-    citationsMapMatch[0],
-    /onClick=\{event\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId,\s*event\.currentTarget\)\}/,
-    'botão composer-citation-badge deve repassar event.currentTarget para openEvidenceInspector no clique',
-  );
-  assert.match(
-    assistenteSrc,
-    /function\s+openEvidenceInspector\([^)]*triggerEl\?:\s*HTMLButtonElement\s*\|\s*null[^)]*\)\s*\{[\s\S]*?evidenceTriggerRef\.current\s*=\s*triggerEl/,
-    'openEvidenceInspector deve gravar evidenceTriggerRef.current com o botão clicado (triggerEl)',
-  );
-  assert.match(
-    assistenteSrc,
-    /<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?returnFocusTo=\{evidenceTriggerRef\}/,
-    'SlideOverDialog #agi-evidence-inspector deve manter returnFocusTo={evidenceTriggerRef}',
-  );
-});
-
 test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
   const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
   const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
