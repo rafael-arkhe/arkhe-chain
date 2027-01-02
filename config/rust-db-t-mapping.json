@@ -343,13 +343,14 @@
         "DB-ASI-I15"
       ],
       "threat_id": "TM-DB-14",
-      "description": "Barreira fail-closed SafeReclaimWatermark::validate_tombstone_compaction_horizon (ERR_UNSAFE_RECLAIM_SEQ) impedindo descarte de tombstone acima de min(older_level_seq, active_snapshot_min_seq, replication_ack_seq, acir_anchor_seq) e prevenindo ressurreição de chaves entre níveis de compactação LSM (evidence/arkhe-wormgraph/src/retention.rs).",
+      "description": "Barreira fail-closed de horizonte de tombstone (SafeReclaimWatermark::validate_tombstone_drop e SafeReclaimWatermark::validate_tombstone_compaction_horizon / ERR_UNSAFE_RECLAIM_SEQ) preservando tombstones sob compactação parcial, snapshots ativos, replicação, âncora ACIR e limites de watermark em evidence/arkhe-wormgraph/src/retention.rs.",
       "cargo_test": {
         "package": "arkhe-wormgraph",
         "test_kind": "lib",
         "test_target": null,
         "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
         "test_functions": [
+          "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
           "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels"
         ],
         "requires_ignored": false,

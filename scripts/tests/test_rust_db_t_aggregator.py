@@ -483,11 +483,26 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             [t["name"] for t in by_id["DB-T16"]["tests"]],
             [
-                "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels"
+                "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels",
             ],
         )
         self.assertEqual(
             by_id["DB-T16"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-wormgraph",
+                "--lib",
+                "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T16"]["tests"][1]["command"],
             [
                 "cargo",
                 "test",
@@ -944,6 +959,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T15",),
             ),
             (
+                "evidence/arkhe-wormgraph/src/retention.rs",
+                "tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                ("DB-T16",),
+            ),
+            (
                 "evidence/arkhe-wormgraph/src/detection.rs",
                 "offline_export_rejects_mutation_removal_reordering_and_wrong_signer",
                 ("DB-T17",),
@@ -1078,9 +1098,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_default["not_run_protocols"], 2)
             self.assertEqual(summary_default["mapped_coverage"], round(30 / 32, 6))
             self.assertEqual(summary_default["failure_injection_coverage"], round(30 / 32, 6))
-            self.assertEqual(len(cmds_default), 39)
+            self.assertEqual(len(cmds_default), 40)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 11)
+            self.assertEqual(len(lib_cmds), 12)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn(cmd[4], {"arkhe-wormgraph", "arkhe-runtime", "arkhe-verify-core"})
@@ -1455,12 +1475,12 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (frozenset({"DB-ASI-I14", "DB-ASI-I10"}), "TM-DB-10"),
         )
         self.assertEqual(
-            expectations["DB-T17"],
-            (frozenset({"DB-ASI-I01", "DB-ASI-I11"}), "TM-DB-20"),
-        )
-        self.assertEqual(
             expectations["DB-T16"],
             (frozenset({"DB-ASI-I02", "DB-ASI-I15"}), "TM-DB-14"),
+        )
+        self.assertEqual(
+            expectations["DB-T17"],
+            (frozenset({"DB-ASI-I01", "DB-ASI-I11"}), "TM-DB-20"),
         )
         self.assertEqual(
             expectations["DB-T18"],

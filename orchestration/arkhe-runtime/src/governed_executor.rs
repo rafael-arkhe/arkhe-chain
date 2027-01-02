@@ -349,7 +349,7 @@ mod tests {
     fn capabilities_config_from_file_rejects_unknown_target_fields_and_duplicate_keys() {
         let dir = std::env::temp_dir().join(format!(
             "arkhe-gov-exec-strict-json-{}",
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).unwrap();
 

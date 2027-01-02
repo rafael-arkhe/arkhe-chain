@@ -27,6 +27,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Enforce UUIDv7 in Rust persistence modules
+        run: python3 -O scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4
+
       - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
