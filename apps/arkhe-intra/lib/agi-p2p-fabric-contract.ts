@@ -17,6 +17,10 @@ import {
   isPlaceholderSha256Digest,
   isValidCanonicalSha256Digest,
 } from './sha256-digest-guard.mjs';
+import {
+  isAllowedLoopbackHost,
+  isForbiddenCanvasProxyPath,
+} from './loopback-origin.mjs';
 
 const USF_AGI_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
 const USF_AGI_POLICY_ENGINE_ID = 'USF-FND-003' as const;
@@ -502,9 +506,17 @@ export function evaluateP2TransportAndNat(input: {
     }
 
     const host = parsed.hostname.toLowerCase();
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const isLoopback = isAllowedLoopbackHost(parsed.hostname);
     const isHttpsOrWss = parsed.protocol === 'wss:' || parsed.protocol === 'https:';
     const isAllowedLoopback = Boolean(input.allowLoopbackWs) && isLoopback && parsed.protocol === 'ws:';
+
+    if (isForbiddenCanvasProxyPath(parsed.pathname)) {
+      rejectedRelays.push({
+        url: trimmed,
+        reasonPtBr: 'Rota de proxy de superfície terceira proibida na mesma origem do Canvas (SA-I13 / OpenHands#16492).',
+      });
+      continue;
+    }
 
     if (!isHttpsOrWss && !isAllowedLoopback) {
       rejectedRelays.push({
