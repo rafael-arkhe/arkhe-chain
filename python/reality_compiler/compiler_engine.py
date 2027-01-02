@@ -152,6 +152,20 @@ class EpistemicCategory(Enum):
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", flags=re.ASCII)
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z", flags=re.ASCII)
+_LINE_BREAK_OR_NUL_CHARS = frozenset("\r\n\x00\u0085\u2028\u2029")
+
+
+def _is_finite_real(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _is_strict_int(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int)
+
+
+def _has_line_break_or_nul(value: str) -> bool:
+    return any(ch in _LINE_BREAK_OR_NUL_CHARS for ch in value)
+
 
 _SAFE_MATH_FUNCS: Mapping[str, Callable[[float], float]] = {
     "abs": abs,
@@ -2021,6 +2035,7 @@ class DifferentiablePhysicsDiscoveryEngine:
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,
+                allow_nan=False,
             )
         )
         return CounterfactualMechanismAttribution(
@@ -2088,40 +2103,81 @@ class VerifiedCompiler:
 
     @staticmethod
     def _validate_model_spec(model_spec: ModelSpec, target: CompilationTarget) -> None:
-        if not isinstance(model_spec.model_id, str) or not model_spec.model_id.strip():
-            raise CompilationVerificationError("model_id deve ser não vazio.")
+        if (
+            not isinstance(model_spec.model_id, str)
+            or not model_spec.model_id.strip()
+            or _has_line_break_or_nul(model_spec.model_id)
+        ):
+            raise CompilationVerificationError(
+                "model_id deve ser não vazio e não pode conter quebras de linha ou NUL."
+            )
+        if (
+            not isinstance(model_spec.expression, str)
+            or not model_spec.expression.strip()
+            or _has_line_break_or_nul(model_spec.expression)
+        ):
+            raise CompilationVerificationError(
+                "expression deve ser não vazia e não pode conter quebras de linha ou NUL."
+            )
         if not isinstance(model_spec.name, str) or not _IDENT_RE.fullmatch(model_spec.name):
             raise CompilationVerificationError(
                 f"Nome de modelo inválido '{model_spec.name}': use identificador válido."
             )
-        if not _IDENT_RE.fullmatch(model_spec.input_var) or not _IDENT_RE.fullmatch(
-            model_spec.output_var
+        if (
+            not isinstance(model_spec.input_var, str)
+            or not isinstance(model_spec.output_var, str)
+            or not _IDENT_RE.fullmatch(model_spec.input_var)
+            or not _IDENT_RE.fullmatch(model_spec.output_var)
         ):
             raise CompilationVerificationError("input_var e output_var devem ser identificadores.")
         if model_spec.input_var == model_spec.output_var:
             raise CompilationVerificationError("input_var e output_var devem ser distintos.")
-        if not math.isfinite(model_spec.domain_min) or not math.isfinite(model_spec.domain_max):
-            raise CompilationVerificationError("Limites de domínio devem ser finitos.")
+        if not _is_finite_real(model_spec.domain_min) or not _is_finite_real(model_spec.domain_max):
+            raise CompilationVerificationError(
+                "Limites de domínio devem ser números reais finitos (bool proibido)."
+            )
         if model_spec.domain_min >= model_spec.domain_max:
             raise CompilationVerificationError(
                 "domain_min deve ser estritamente menor que domain_max."
             )
-        if model_spec.max_verification_error < 0.0 or not math.isfinite(
-            model_spec.max_verification_error
+        if (
+            not _is_finite_real(model_spec.max_verification_error)
+            or model_spec.max_verification_error < 0.0
         ):
-            raise CompilationVerificationError("max_verification_error deve ser finito e >= 0.")
-        if not (0.0 <= model_spec.min_validation_coverage <= 1.0):
-            raise CompilationVerificationError("min_validation_coverage deve estar em [0.0, 1.0].")
-        if model_spec.uncertainty_band < 0.0 or not math.isfinite(model_spec.uncertainty_band):
-            raise CompilationVerificationError("uncertainty_band deve ser finito e >= 0.")
+            raise CompilationVerificationError(
+                "max_verification_error deve ser número real finito >= 0 (bool proibido)."
+            )
+        if not _is_finite_real(model_spec.min_validation_coverage) or not (
+            0.0 <= model_spec.min_validation_coverage <= 1.0
+        ):
+            raise CompilationVerificationError(
+                "min_validation_coverage deve ser número real em [0.0, 1.0] (bool proibido)."
+            )
+        if not _is_finite_real(model_spec.uncertainty_band) or model_spec.uncertainty_band < 0.0:
+            raise CompilationVerificationError(
+                "uncertainty_band deve ser número real finito >= 0 (bool proibido)."
+            )
+        if not _is_strict_int(model_spec.qubits) or model_spec.qubits < 0:
+            raise CompilationVerificationError("qubits deve ser inteiro >= 0 (bool proibido).")
         if (
             target in {CompilationTarget.OPENQASM_3, CompilationTarget.QIR}
             and model_spec.qubits < 1
         ):
             raise CompilationVerificationError("Alvos quânticos exigem qubits >= 1.")
         for pname, pval in model_spec.parameters:
-            if not _IDENT_RE.fullmatch(pname) or not math.isfinite(pval):
+            if (
+                not isinstance(pname, str)
+                or not _IDENT_RE.fullmatch(pname)
+                or not _is_finite_real(pval)
+            ):
                 raise CompilationVerificationError(f"Parâmetro inválido: {pname!r}={pval!r}.")
+        for x_ref, y_ref in model_spec.reference_samples:
+            if not _is_finite_real(x_ref) or not _is_finite_real(y_ref):
+                raise CompilationVerificationError(
+                    "Amostra de referência contém valor inválido ou não finito (bool proibido)."
+                )
+        if not isinstance(model_spec.uses_approximation, bool):
+            raise CompilationVerificationError("uses_approximation deve ser booleano.")
         if any(
             not isinstance(item, str) or not item.strip()
             for item in model_spec.declared_approximations
@@ -2270,9 +2326,12 @@ class VerifiedCompiler:
                 "min_validation_coverage": model_spec.min_validation_coverage,
                 "uncertainty_band": model_spec.uncertainty_band,
                 "qubits": model_spec.qubits,
+                "uses_approximation": model_spec.uses_approximation,
+                "declared_approximations": list(model_spec.declared_approximations),
             },
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         )
         return _sha256_text(canonical)
 
@@ -2509,7 +2568,18 @@ class ExecutionEngine:
         signing_secret: str | None = None,
     ) -> str:
         """Gera assinatura SHA-256 (ou HMAC-SHA256) determinística para ActionGateAuthorization."""
-        canonical = f"{token_id}|{scope}|{expires_at_utc}|{approved_by}".encode()
+        canonical = json.dumps(
+            {
+                "approved_by": approved_by,
+                "expires_at_utc": expires_at_utc,
+                "scope": scope,
+                "token_id": token_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
         if signing_secret is not None:
             return hmac.new(signing_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
         return hashlib.sha256(canonical).hexdigest()
