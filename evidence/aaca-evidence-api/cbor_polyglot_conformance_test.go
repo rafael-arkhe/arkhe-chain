@@ -50,17 +50,7 @@ const (
 	polyglotGoldenIPC153BDigest    = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
 	polyglotUCD18NormBaseVersion   = "15.0.0"
 	polyglotUCD18ScalarTableSHA256 = "5760e05e245a7f8e776477895af94f3db2c668f1c74f2ddae9b070158debf558"
-)
-
-// Fixture sintético local de compatibilidade int_only (289B, SHA-256 644ca4e8...):
-// NÃO é um golden vector oficial do SSOT (GV-ARKHE-CBOR-C14N-1-289B-001 foi
-// consolidado exclusivamente em 01cb27e2... em rafael-arkhe/arkhe-os#981 /
-// arkhe-os@4ab6eee). Mantido apenas para regressão local de round-trip canônico
-// no subperfil estrito AOS-CBOR-C14N-1 (chaves inteiras) e no superconjunto
-// ARKHE-CBOR-C14N-1.
-const (
-	localSyntheticAOSIntOnly289BHex    = "ad0001017141524b48452d43424f522d4331344e2d31026f414f532d43424f522d4331344e2d31036631382e302e3004782352454a4543545f4e4f4e5f4e46435f4e455645525f4155544f5f4e4f524d414c495a4505500194b1a0000170008000000000000001065820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9075820256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a081b0000019b6c8df000098365636166c3a96661c3a7c3a36f6d7665726966696361c3a7c3a36f0aa3017541524b48452d414f532d415554482d3030312d763102f503f520781b4144522d41524b48452d504f4c59474c4f542d4331344e2d3030312770454432353531395f505552455f414144"
-	localSyntheticAOSIntOnly289BSHA256 = "644ca4e8f0b91efa53e2f14f89a414f4e327eef6707f6b775fb04526aea53015"
+	revokedGolden289BSHA256        = "644ca4e8f0b91efa53e2f14f89a414f4e327eef6707f6b775fb04526aea53015"
 )
 
 type cborProfile uint8
@@ -1338,6 +1328,103 @@ func validatePolyglotCorpusDir(corpusDir string) error {
 	return nil
 }
 
+func validateCanonicalGolden289B(rawHex, expectedSHA256 string) error {
+	if expectedSHA256 == revokedGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_REVOKED", "digest revogado %s não é golden vector oficial (consolidado em arkhe-os#981)", expectedSHA256)
+	}
+	if expectedSHA256 != polyglotGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_DRIFT", "digest esperado=%s diverge do golden vector único %s", expectedSHA256, polyglotGolden289BSHA256)
+	}
+	raw, err := hex.DecodeString(rawHex)
+	if err != nil {
+		return fmt.Errorf("hex inválido em GOLDEN-ARKHE-CBOR-C14N-1-289B: %w", err)
+	}
+	if len(raw) != 289 {
+		return fmt.Errorf("tamanho esperado=289 obtido=%d", len(raw))
+	}
+	sum := sha256.Sum256(raw)
+	gotSHA := hex.EncodeToString(sum[:])
+	if gotSHA == revokedGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_REVOKED", "payload 289B possui digest revogado %s", gotSHA)
+	}
+	if gotSHA != expectedSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_DRIFT", "SHA-256 divergente em GOLDEN-ARKHE-CBOR-C14N-1-289B: obtido=%s esperado=%s", gotSHA, expectedSHA256)
+	}
+	decoded, err := decodeDeterministicCBOR(raw, cborProfileArkhe)
+	if err != nil {
+		return fmt.Errorf("GOLDEN-ARKHE-CBOR-C14N-1-289B falhou em ARKHE-CBOR-C14N-1: %w", err)
+	}
+	reenc, err := encodeDeterministicCBOR(decoded, cborProfileArkhe, 0)
+	if err != nil || !bytes.Equal(reenc, raw) {
+		return fmt.Errorf("Encode_Go(x) diverge em GOLDEN-ARKHE-CBOR-C14N-1-289B: %v", err)
+	}
+	// Em AOS-CBOR-C14N-1 (int_only), GOLDEN-ARKHE-CBOR-C14N-1-289B deve falhar com ERR_CBOR_NON_INTEGER_MAP_KEY.
+	_, err = decodeDeterministicCBOR(raw, cborProfileAOS)
+	var ce *cborError
+	if !errors.As(err, &ce) || ce.code != "ERR_CBOR_NON_INTEGER_MAP_KEY" {
+		return fmt.Errorf("GOLDEN-289B deveria falhar com ERR_CBOR_NON_INTEGER_MAP_KEY em AOS-CBOR-C14N-1, obtido %v", err)
+	}
+	return nil
+}
+
+func verifyGolden289BAndArkheIPC153B(t *testing.T) {
+	t.Helper()
+
+	if polyglotGolden289BSHA256 == revokedGolden289BSHA256 {
+		t.Fatalf("polyglotGolden289BSHA256 não pode apontar para digest revogado %s", revokedGolden289BSHA256)
+	}
+	if err := validateCanonicalGolden289B(polyglotGolden289BHex, polyglotGolden289BSHA256); err != nil {
+		t.Fatalf("validação do golden vector 289B canônico falhou: %v", err)
+	}
+
+	// Negativo (espelho do teste negativo 6 em arkhe-os:aos_terminology_and_epistemic_guard_test.rs:8738):
+	// o digest revogado 644ca4e8... não pode ser aceito nem declarado como golden vector oficial de 289B.
+	if err := validateCanonicalGolden289B(polyglotGolden289BHex, revokedGolden289BSHA256); err == nil {
+		t.Fatalf("digest revogado %s deveria falhar fechado em validateCanonicalGolden289B", revokedGolden289BSHA256)
+	} else {
+		var ce *cborError
+		if !errors.As(err, &ce) || ce.code != "ERR_GOLDEN_289B_REVOKED" {
+			t.Fatalf("esperado ERR_GOLDEN_289B_REVOKED para digest revogado, obtido %v", err)
+		}
+	}
+	srcBytes, err := os.ReadFile("cbor_polyglot_conformance_test.go")
+	if err != nil {
+		t.Fatalf("falha ao auditar cbor_polyglot_conformance_test.go: %v", err)
+	}
+	srcText := string(srcBytes)
+	for _, forbiddenConst := range []string{
+		"polyglotGoldenAOSIntOnly289B" + "Hex",
+		"polyglotGoldenAOSIntOnly289B" + "SHA256",
+	} {
+		if strings.Contains(srcText, forbiddenConst) {
+			t.Fatalf("constante revogada %s não deve permanecer declarada em cbor_polyglot_conformance_test.go", forbiddenConst)
+		}
+	}
+
+	gIPCRaw, err := hex.DecodeString(polyglotGoldenIPC153BHex)
+	if err != nil {
+		t.Fatalf("hex inválido em GOLDEN-ARKHEIPC-153B: %v", err)
+	}
+	if len(gIPCRaw) != 153 {
+		t.Fatalf("tamanho esperado=153 obtido=%d", len(gIPCRaw))
+	}
+	gIPCSum := sha256.Sum256(gIPCRaw)
+	if hex.EncodeToString(gIPCSum[:]) != polyglotGoldenIPC153BSHA256 {
+		t.Fatalf("frame_sha256 divergente em GOLDEN-ARKHEIPC-153B")
+	}
+	_, digest, err := verifyArkheIPCFrame(gIPCRaw)
+	if err != nil {
+		t.Fatalf("GOLDEN-ARKHEIPC-153B rejeitado: %v", err)
+	}
+	if hex.EncodeToString(digest[:]) != polyglotGoldenIPC153BDigest {
+		t.Fatalf("frame_digest_sha256 divergente em GOLDEN-ARKHEIPC-153B")
+	}
+}
+
+func TestGolden289BAndArkheIPC153B(t *testing.T) {
+	verifyGolden289BAndArkheIPC153B(t)
+}
+
 func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 	corpusDir := filepath.Join("..", "..", "docs", "contracts", "vectors", "arkhe-polyglot-cbor-corpus-v0.1")
 
@@ -1371,86 +1458,7 @@ func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 		}
 	})
 
-	t.Run("Golden289BAndArkheIPC153B", func(t *testing.T) {
-		g289Raw, err := hex.DecodeString(polyglotGolden289BHex)
-		if err != nil {
-			t.Fatalf("hex inválido em GOLDEN-ARKHE-CBOR-C14N-1-289B: %v", err)
-		}
-		if len(g289Raw) != 289 {
-			t.Fatalf("tamanho esperado=289 obtido=%d", len(g289Raw))
-		}
-		g289Sum := sha256.Sum256(g289Raw)
-		if hex.EncodeToString(g289Sum[:]) != polyglotGolden289BSHA256 {
-			t.Fatalf("SHA-256 divergente em GOLDEN-ARKHE-CBOR-C14N-1-289B")
-		}
-		decoded289, err := decodeDeterministicCBOR(g289Raw, cborProfileArkhe)
-		if err != nil {
-			t.Fatalf("GOLDEN-ARKHE-CBOR-C14N-1-289B falhou em ARKHE-CBOR-C14N-1: %v", err)
-		}
-		reenc289, err := encodeDeterministicCBOR(decoded289, cborProfileArkhe, 0)
-		if err != nil || !bytes.Equal(reenc289, g289Raw) {
-			t.Fatalf("Encode_Go(x) diverge em GOLDEN-ARKHE-CBOR-C14N-1-289B: %v", err)
-		}
-		// Em AOS-CBOR-C14N-1 (int_only), GOLDEN-ARKHE-CBOR-C14N-1-289B deve falhar com ERR_CBOR_NON_INTEGER_MAP_KEY.
-		_, err = decodeDeterministicCBOR(g289Raw, cborProfileAOS)
-		var ce *cborError
-		if !errors.As(err, &ce) || ce.code != "ERR_CBOR_NON_INTEGER_MAP_KEY" {
-			t.Fatalf("GOLDEN-289B deveria falhar com ERR_CBOR_NON_INTEGER_MAP_KEY em AOS-CBOR-C14N-1, obtido %v", err)
-		}
-
-		// Fixture sintético local de compatibilidade int_only (289B, 644ca4e8...):
-		// não reivindica o ID oficial GV-ARKHE-CBOR-C14N-1-289B-001 (consolidado em 01cb27e2...);
-		// deve validar com round-trip canônico em cborProfileAOS e no superconjunto cborProfileArkhe.
-		if localSyntheticAOSIntOnly289BSHA256 == polyglotGolden289BSHA256 {
-			t.Fatalf("fixture sintético local int_only 289B não pode colidir com o golden vector oficial 01cb27e2")
-		}
-		synth289AOSRaw, err := hex.DecodeString(localSyntheticAOSIntOnly289BHex)
-		if err != nil {
-			t.Fatalf("hex inválido no fixture sintético local int_only 289B: %v", err)
-		}
-		if len(synth289AOSRaw) != 289 {
-			t.Fatalf("tamanho esperado=289 no fixture sintético local int_only 289B, obtido=%d", len(synth289AOSRaw))
-		}
-		synth289AOSSum := sha256.Sum256(synth289AOSRaw)
-		if hex.EncodeToString(synth289AOSSum[:]) != localSyntheticAOSIntOnly289BSHA256 {
-			t.Fatalf("SHA-256 divergente no fixture sintético local int_only 289B")
-		}
-		decodedSynth289AOS, err := decodeDeterministicCBOR(synth289AOSRaw, cborProfileAOS)
-		if err != nil {
-			t.Fatalf("fixture sintético local int_only 289B falhou em AOS-CBOR-C14N-1: %v", err)
-		}
-		reencSynth289AOS, err := encodeDeterministicCBOR(decodedSynth289AOS, cborProfileAOS, 0)
-		if err != nil || !bytes.Equal(reencSynth289AOS, synth289AOSRaw) {
-			t.Fatalf("Encode_Go(x) diverge no fixture sintético local int_only 289B (AOS-CBOR-C14N-1): %v", err)
-		}
-		decodedSynth289Arkhe, err := decodeDeterministicCBOR(synth289AOSRaw, cborProfileArkhe)
-		if err != nil {
-			t.Fatalf("fixture sintético local int_only 289B falhou no superconjunto ARKHE-CBOR-C14N-1: %v", err)
-		}
-		reencSynth289Arkhe, err := encodeDeterministicCBOR(decodedSynth289Arkhe, cborProfileArkhe, 0)
-		if err != nil || !bytes.Equal(reencSynth289Arkhe, synth289AOSRaw) {
-			t.Fatalf("Encode_Go(x) diverge no fixture sintético local int_only 289B (ARKHE-CBOR-C14N-1): %v", err)
-		}
-
-		gIPCRaw, err := hex.DecodeString(polyglotGoldenIPC153BHex)
-		if err != nil {
-			t.Fatalf("hex inválido em GOLDEN-ARKHEIPC-153B: %v", err)
-		}
-		if len(gIPCRaw) != 153 {
-			t.Fatalf("tamanho esperado=153 obtido=%d", len(gIPCRaw))
-		}
-		gIPCSum := sha256.Sum256(gIPCRaw)
-		if hex.EncodeToString(gIPCSum[:]) != polyglotGoldenIPC153BSHA256 {
-			t.Fatalf("frame_sha256 divergente em GOLDEN-ARKHEIPC-153B")
-		}
-		_, digest, err := verifyArkheIPCFrame(gIPCRaw)
-		if err != nil {
-			t.Fatalf("GOLDEN-ARKHEIPC-153B rejeitado: %v", err)
-		}
-		if hex.EncodeToString(digest[:]) != polyglotGoldenIPC153BDigest {
-			t.Fatalf("frame_digest_sha256 divergente em GOLDEN-ARKHEIPC-153B")
-		}
-	})
+	t.Run("Golden289BAndArkheIPC153B", verifyGolden289BAndArkheIPC153B)
 
 	t.Run("PolyglotNegativeVectorsPLNEG001To016", func(t *testing.T) {
 		if len(ssotPLNegVectors) != 16 {
