@@ -27,6 +27,8 @@ from typing import Any, Protocol, runtime_checkable
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
+
 EVIDENCE_GRAPH_F04_SCHEMA_VERSION = "arkhe.f0_4.evidence-graph.v1"
 EVIDENCE_GRAPH_EXPORTERS_SCHEMA_VERSION = "arkhe.f0_4.evidence-graph-exporters.v1"
 EVIDENCE_GRAPH_DIGEST_DOMAIN = "ARKHE:F0.4:EVIDENCE-GRAPH:v1"
@@ -36,7 +38,6 @@ OG_FORMAT_VERSION = "arkhe.og.v1"
 GRAPHML_NAMESPACE = "http://graphml.graphdrawing.org/xmlns"
 MAX_EXPORT_PAYLOAD_BYTES = 16 * 1024 * 1024
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _GAI_ENVELOPE_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -224,13 +225,12 @@ def _validate_optional_sha256(value: object, *, field_name: str) -> str | None:
             f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal ou None.",
             code=EvidenceGraphRejectionCode.INVALID_DIGEST,
         )
-    normalized = value.strip().lower()
-    if not _SHA256_HEX_RE.match(normalized):
+    if not is_strict_sha256_hex(value, lowercase_only=False):
         raise EvidenceGraphExportError(
             f"Campo '{field_name}' não é um SHA-256 hexadecimal válido de 64 caracteres.",
             code=EvidenceGraphRejectionCode.INVALID_DIGEST,
         )
-    return normalized
+    return value.lower()
 
 
 def _normalize_kv_pairs(

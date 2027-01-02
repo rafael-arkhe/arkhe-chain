@@ -12367,3 +12367,97 @@ def test_operational_governance_hex_validators_reject_whitespace_bypass(
             )
             is False
         )
+
+
+def test_constitutional_receipt_strict_hex_rejects_trailing_newline_and_whitespace() -> None:
+    """Fail-closed: `ConstitutionalReceipt.is_valid_pass` e `verify_constitutional_receipt_digest` rejeitam `\\n` e whitespace."""
+    import arkhe_runtime.operational_governance as og_mod
+    from arkhe_runtime.operational_governance import (
+        ConstitutionalReceipt,
+        PhiCBoundaryVerdict,
+        issue_constitutional_receipt,
+        verify_constitutional_receipt_digest,
+    )
+
+    assert not hasattr(og_mod, "_CONSTITUTIONAL_RECEIPT_DIGEST_RE")
+    assert not hasattr(og_mod, "_CONSTITUTION_SHA256_RE")
+
+    anchor = Camada0ConstitutionAnchor.load_canonical()
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        anchor=anchor,
+    )
+    assert receipt.is_valid_pass is True
+    assert (
+        verify_constitutional_receipt_digest(
+            receipt.receipt_digest,
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+            anchor=anchor,
+        )
+        is True
+    )
+
+    # Trailing newline, espaços nas bordas ou ausência do prefixo sha256: devem falhar fechado.
+    bad_digests = (
+        f"{receipt.receipt_digest}\n",
+        f" {receipt.receipt_digest}",
+        f"{receipt.receipt_digest} ",
+        receipt.receipt_digest.removeprefix("sha256:"),
+        receipt.receipt_digest.upper(),
+    )
+    for bad_digest in bad_digests:
+        forged_receipt = ConstitutionalReceipt(
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_policy_id=receipt.constitution_policy_id,
+            constitution_sha256=receipt.constitution_sha256,
+            declared_effect=receipt.declared_effect,
+            target_scope=receipt.target_scope,
+            receipt_digest=bad_digest,
+            phi_c=receipt.phi_c,
+        )
+        assert forged_receipt.is_valid_pass is False
+        assert (
+            verify_constitutional_receipt_digest(
+                bad_digest,
+                phi_c=0.85,
+                declared_effect="simulate",
+                constitution_sha256=receipt.constitution_sha256,
+                target_scope=receipt.target_scope,
+                anchor=anchor,
+            )
+            is False
+        )
+
+    for bad_sha in (
+        f"{receipt.constitution_sha256}\n",
+        f" {receipt.constitution_sha256}",
+        f"{receipt.constitution_sha256} ",
+        receipt.constitution_sha256.upper(),
+    ):
+        forged_sha_receipt = ConstitutionalReceipt(
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_policy_id=receipt.constitution_policy_id,
+            constitution_sha256=bad_sha,
+            declared_effect=receipt.declared_effect,
+            target_scope=receipt.target_scope,
+            receipt_digest=receipt.receipt_digest,
+            phi_c=receipt.phi_c,
+        )
+        assert forged_sha_receipt.is_valid_pass is False
+        assert (
+            verify_constitutional_receipt_digest(
+                receipt.receipt_digest,
+                phi_c=0.85,
+                declared_effect="simulate",
+                constitution_sha256=bad_sha,
+                target_scope=receipt.target_scope,
+                anchor=anchor,
+            )
+            is False
+        )

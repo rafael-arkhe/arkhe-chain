@@ -720,6 +720,80 @@ def test_transfer_contract_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> Non
     assert exc_key.value.reason == "invalid_jcs_object_key"
 
 
+def test_transfer_contract_strict_hex_rejects_trailing_newline_and_whitespace() -> None:
+    """Fail-closed: `_require_sha256_hex` e `ExternalTransferAttestation` rejeitam `\\n`, whitespace e maiúsculas."""
+    import arkhe_runtime.transfer_contract as transfer_mod
+
+    assert not hasattr(transfer_mod, "_HEX_64_RE")
+    assert not hasattr(transfer_mod, "_HEX_128_RE")
+
+    valid_hex = "a" * 64
+    assert transfer_mod._require_sha256_hex(valid_hex, "prompt_digest") == valid_hex
+
+    for bad_hex in (
+        f"{valid_hex}\n",
+        f"\n{valid_hex}",
+        f" {valid_hex}",
+        f"{valid_hex} ",
+        f" {valid_hex}\n",
+        f"{valid_hex[:32]} {valid_hex[32:]}",
+        f"0x{valid_hex}",
+        valid_hex.upper(),
+    ):
+        with pytest.raises(TransferContractError) as exc_info:
+            transfer_mod._require_sha256_hex(bad_hex, "prompt_digest")
+        assert exc_info.value.reason == "invalid_prompt_digest"
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=(pub_hex,))
+    valid_attestation = _sign_transfer_attestation(
+        attestation_id="ext-strict-hex-01",
+        auditor_org="independent-audit-lab",
+        verdict_digest=valid_hex,
+        private_key_hex=priv_hex,
+        pubkey_hex=pub_hex,
+    )
+    assert valid_attestation.verify_with_registry(valid_hex, registry) is True
+
+    # Trailing newline em verdict_digest deve ser rejeitado mesmo com igualdade exata.
+    newline_digest = f"{valid_hex}\n"
+    newline_verdict_att = _sign_transfer_attestation(
+        attestation_id="ext-strict-hex-02",
+        auditor_org="independent-audit-lab",
+        verdict_digest=newline_digest,
+        private_key_hex=priv_hex,
+        pubkey_hex=pub_hex,
+    )
+    assert newline_verdict_att.verify_with_registry(newline_digest, registry) is False
+
+    # Whitespace/newline nas bordas em auditor_pubkey_hex ou signature_hex não pode sofrer .strip().
+    for bad_pub in (f"{pub_hex}\n", f" {pub_hex} ", f" {pub_hex}\n"):
+        bad_pub_att = ExternalTransferAttestation(
+            attestation_id=valid_attestation.attestation_id,
+            auditor_org=valid_attestation.auditor_org,
+            auditor_pubkey_hex=bad_pub,
+            signature_hex=valid_attestation.signature_hex,
+            verdict_digest=valid_attestation.verdict_digest,
+            verified_by_external_quorum=True,
+        )
+        assert bad_pub_att.verify_with_registry(valid_hex, registry) is False
+
+    for bad_sig in (
+        f"{valid_attestation.signature_hex}\n",
+        f" {valid_attestation.signature_hex} ",
+        f" {valid_attestation.signature_hex}\n",
+    ):
+        bad_sig_att = ExternalTransferAttestation(
+            attestation_id=valid_attestation.attestation_id,
+            auditor_org=valid_attestation.auditor_org,
+            auditor_pubkey_hex=valid_attestation.auditor_pubkey_hex,
+            signature_hex=bad_sig,
+            verdict_digest=valid_attestation.verdict_digest,
+            verified_by_external_quorum=True,
+        )
+        assert bad_sig_att.verify_with_registry(valid_hex, registry) is False
+
+
 def test_transfer_contract_rejects_trailing_newline_and_uppercase_hex() -> None:
     """Fail-closed: validadores hex de transfer_contract rejeitam '\\n' final, whitespace e maiúsculas."""
     from arkhe_runtime.transfer_contract import _require_sha256_hex
