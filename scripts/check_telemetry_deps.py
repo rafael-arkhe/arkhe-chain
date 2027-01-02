@@ -519,7 +519,7 @@ TARGET_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:(\d{1,5})$")
 RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("apps/arkhe-ask", True),
     ("apps/arkhe-custody", True),
-    ("integration/arkhe-anchor-gateway", True),
+    ("integrations/arkhe-anchor-gateway", True),
     ("orchestration/arkhe-runtime", True),
     ("orchestration/arkhe-attestation-daemon", False),
     ("orchestration/arkhe-broker-daemon", False),

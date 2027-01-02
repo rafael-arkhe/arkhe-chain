@@ -84,7 +84,7 @@
       ]
     },
     "salesforce-crm-bridge": {
-      "diagram_ref": "integration/arkhe-crm-bridge/README.md#fluxo-e2e-salesforce-crm-bridge",
+      "diagram_ref": "integrations/arkhe-crm-bridge/README.md#fluxo-e2e-salesforce-crm-bridge",
       "sla": {
         "p95_ms": 1200,
         "p99_ms": 2500,
@@ -103,10 +103,10 @@
         "ERR_ROLLBACK_DETECTED"
       ],
       "integration_test_refs": [
-        "integration/arkhe-crm-bridge/tests/protocol_v2.rs",
-        "integration/arkhe-crm-bridge/receipt-receiver/tests/test_receiver.py",
-        "integration/arkhe-crm-bridge/salesforce/scripts/test_delivery.py",
-        "integration/arkhe-crm-bridge/salesforce/scripts/test_receipt_receiver.py"
+        "integrations/arkhe-crm-bridge/tests/protocol_v2.rs",
+        "integrations/arkhe-crm-bridge/receipt-receiver/tests/test_receiver.py",
+        "integrations/arkhe-crm-bridge/salesforce/scripts/test_delivery.py",
+        "integrations/arkhe-crm-bridge/salesforce/scripts/test_receipt_receiver.py"
       ]
     },
     "mcp": {

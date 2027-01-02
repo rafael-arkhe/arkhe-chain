@@ -3,7 +3,7 @@
 
 Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 ``storage/sql/migrations/``, ``apps/arkhe-custody/migrations/``,
-``integration/arkhe-ritual/migrations/``,
+``integrations/arkhe-ritual/migrations/``,
 ``packaging/core/deploy/cloud/migrations/`` e
 ``evidence/aaca-evidence-api/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
@@ -83,7 +83,7 @@ DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "apps/arkhe-ask/migrations",
     "storage/sql/migrations",
     "apps/arkhe-custody/migrations",
-    "integration/arkhe-ritual/migrations",
+    "integrations/arkhe-ritual/migrations",
     "packaging/core/deploy/cloud/migrations",
     "evidence/aaca-evidence-api/migrations",
 )
@@ -93,8 +93,8 @@ DEFAULT_RUST_PERSISTENCE_DIRS: tuple[str, ...] = (
     "storage/sql/crates/arkhe-sql/src",
     "orchestration/arkhe-broker-daemon/src",
     "orchestration/arkhe-runtime/src",
-    "integration/arkhe-bugbounty/src",
-    "integration/arkhe-ritual/src",
+    "integrations/arkhe-bugbounty/src",
+    "integrations/arkhe-ritual/src",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -178,12 +178,12 @@ HISTORICAL_ARKHE_CUSTODY_MIGRATIONS: frozenset[str] = frozenset(
     }
 )
 
-# Allowlist explícita para as migrações históricas de integration/arkhe-ritual já aplicadas.
+# Allowlist explícita para as migrações históricas de integrations/arkhe-ritual já aplicadas.
 HISTORICAL_ARKHE_RITUAL_MIGRATIONS: frozenset[str] = frozenset(
     {
-        "integration/arkhe-ritual/migrations/20261201000001_ritual.sql",
-        "integration/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
-        "integration/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
+        "integrations/arkhe-ritual/migrations/20261201000001_ritual.sql",
+        "integrations/arkhe-ritual/migrations/20261201000002_stripe_test.sql",
+        "integrations/arkhe-ritual/migrations/20261219000003_tenant_mmr_state.sql",
     }
 )
 
@@ -2449,7 +2449,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
             "Padrão: apps/arkhe-ask/migrations, storage/sql/migrations, "
-            "apps/arkhe-custody/migrations, integration/arkhe-ritual/migrations, "
+            "apps/arkhe-custody/migrations, integrations/arkhe-ritual/migrations, "
             "packaging/core/deploy/cloud/migrations e "
             "evidence/aaca-evidence-api/migrations."
         ),
@@ -2488,8 +2488,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Diretório Rust de persistência a auditar quando --check-rust-uuid-v4 está ativo "
             "(pode ser repetido; padrão: apps/arkhe-ask/src, apps/arkhe-custody/src, "
             "storage/sql/crates/arkhe-sql/src, orchestration/arkhe-broker-daemon/src, "
-            "orchestration/arkhe-runtime/src, integration/arkhe-bugbounty/src, "
-            "integration/arkhe-ritual/src)."
+            "orchestration/arkhe-runtime/src, integrations/arkhe-bugbounty/src, "
+            "integrations/arkhe-ritual/src)."
         ),
     )
     parser.add_argument(

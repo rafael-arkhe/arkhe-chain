@@ -31,7 +31,7 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
         with:
           manifests: |
-            integration/arkhe-ollama/Cargo.toml
+            integrations/arkhe-ollama/Cargo.toml
             verification/crates/arkhe-verify-cli/Cargo.toml
             verification/crates/arkhe-verify-wasm/Cargo.toml
           extra-paths: |

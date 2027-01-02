@@ -29,9 +29,9 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
         with:
           manifests: |
-            integration/arkhe-p2p/Cargo.toml
+            integrations/arkhe-p2p/Cargo.toml
           extra-paths: |
-            integration/arkhe-p2p/deny.toml
+            integrations/arkhe-p2p/deny.toml
             .github/workflows/arkhe-p2p-dependencies.yml
 
   dependency-policy:
@@ -48,7 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           toolchain: "1.100.1"
-          workspaces: integration/arkhe-p2p
+          workspaces: integrations/arkhe-p2p
       - name: Install pinned dependency policy tool
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
@@ -56,4 +56,4 @@ jobs:
       - name: Check advisories, licenses, bans and sources
         # Maintenance advisories remain visible warnings; vulnerabilities,
         # unsoundness, license and source violations still fail the job.
-        run: cargo deny --manifest-path integration/arkhe-p2p/Cargo.toml --config integration/arkhe-p2p/deny.toml --locked check --warn unmaintained
+        run: cargo deny --manifest-path integrations/arkhe-p2p/Cargo.toml --config integrations/arkhe-p2p/deny.toml --locked check --warn unmaintained

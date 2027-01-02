@@ -44,7 +44,7 @@ jobs:
     timeout-minutes: 100
     defaults:
       run:
-        working-directory: integration/arkhe-crm-bridge/salesforce
+        working-directory: integrations/arkhe-crm-bridge/salesforce
     concurrency:
       group: salesforce-${{ inputs.environment == 'integration-qa' && 'qa-org' || 'production-org' }}
       cancel-in-progress: false
@@ -81,7 +81,7 @@ jobs:
         if: always()
         with:
           name: promotion-${{ inputs.environment }}-${{ github.sha }}-${{ github.run_id }}
-          path: integration/arkhe-crm-bridge/salesforce/evidence/
+          path: integrations/arkhe-crm-bridge/salesforce/evidence/
           if-no-files-found: warn
           retention-days: 30
       - name: Remove session

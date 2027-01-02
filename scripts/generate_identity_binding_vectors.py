@@ -2,7 +2,7 @@
 
 Stdlib only. Signatures are out of scope here: Rust signs with fixed test keys
 (`evidence/arkhe-wormgraph/examples/idbind-vectors.rs`) and the `nostr` crate in
-`integration/arkhe-p2p` re-verifies the Nostr events independently.
+`integrations/arkhe-p2p` re-verifies the Nostr events independently.
 """
 
 import hashlib

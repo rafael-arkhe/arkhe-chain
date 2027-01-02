@@ -39,7 +39,7 @@ jobs:
             verification/crates/arkhe-policy-verify-wasm/Cargo.toml
           extra-paths: |
             verification/**
-            integration/auth-md/**
+            integrations/auth-md/**
             .github/workflows/build-verify-wasm.yml
 
   build-and-test:

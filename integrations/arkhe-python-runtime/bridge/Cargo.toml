@@ -31,7 +31,7 @@ arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core", d
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-kernel = { path = "../../../kernel/arkhe-kernel", optional = true }
 arkhe-governance = { path = "../../../governance/arkhe-governance", optional = true }
-arkhe-ethercat-types = { path = "../../../integration/arkhe-ethercat-types", optional = true }
+arkhe-ethercat-types = { path = "../../../integrations/arkhe-ethercat-types", optional = true }
 arkhe-barrier = { path = "../../../barrier/arkhe-barrier", optional = true }
 arkhe-perception = { path = "../../../cognition/arkhe-perception", optional = true }
 ed25519-dalek = { workspace = true, optional = true }
@@ -40,5 +40,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-arkhe-ethercat-bus = { path = "../../../integration/arkhe-ethercat-bus", default-features = false, features = ["sim-test-only"] }
+arkhe-ethercat-bus = { path = "../../../integrations/arkhe-ethercat-bus", default-features = false, features = ["sim-test-only"] }
 ed25519-dalek.workspace = true

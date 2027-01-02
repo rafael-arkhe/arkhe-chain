@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { mkdirSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-const root=fileURLToPath(new URL('..',import.meta.url)),output=join(root,'arkhe-enterprise/validation/2026-10-23/infrastructure');mkdirSync(output,{recursive:true});
+const root=fileURLToPath(new URL('..',import.meta.url)),output=join(root,'apps/arkhe-enterprise/docs/validation/2026-10-23/infrastructure');mkdirSync(output,{recursive:true});
 const engine='podman',prefix=['--connection','arkhe-runtime'];
 const cmd=args=>execFileSync(engine,[...prefix,...args],{encoding:'utf8',windowsHide:true,maxBuffer:2*1024*1024}).trim();
 const id=Date.now(),app=`arkhe-infra-app-${id}`,proxy=`arkhe-infra-proxy-${id}`,network=`arkhe-infra-net-${id}`,volume=`arkhe-infra-data-${id}`;

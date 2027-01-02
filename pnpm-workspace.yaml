@@ -3,6 +3,8 @@ packages:
   - "!packages/i18n-kit"
   - "apps/*"
   - "integrations/*"
+  - "!integrations/arkhe-kya"
+  - "!integrations/arkhe-rbb"
 
 overrides:
   "@arkhe/ui>@arkhe/tokens": "workspace:*"

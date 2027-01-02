@@ -355,7 +355,7 @@ RUFF_UP017_CMD: list[str] = [
     "*.ipynb",
     "scripts",
     "python",
-    "integration",
+    "integrations",
     "verification",
     "apps",
     "eval",

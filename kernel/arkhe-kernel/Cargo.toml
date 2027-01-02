@@ -15,7 +15,7 @@ arkhe-core = { path = "../arkhe-core" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-agi-lean-bridge.workspace = true
-arkhe-ethercat-types = { path = "../../integration/arkhe-ethercat-types", optional = true }
+arkhe-ethercat-types = { path = "../../integrations/arkhe-ethercat-types", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
 arkhe-safety-lease-core.workspace = true
@@ -58,7 +58,7 @@ serde_json.workspace = true
 libc = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
+arkhe-ethercat-bus = { path = "../../integrations/arkhe-ethercat-bus", features = ["sim-test-only"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

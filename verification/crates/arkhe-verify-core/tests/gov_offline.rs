@@ -2,7 +2,7 @@ use arkhe_verify_core::gov::{self, Bundle};
 use serde_json::Value;
 fn fixture() -> (Vec<String>, Vec<Bundle>, [u8; 32]) {
     let data: Value = serde_json::from_str(include_str!(
-        "../../../../integration/arkhe-gov/fixtures/cin-synthetic.json"
+        "../../../../integrations/arkhe-gov/fixtures/cin-synthetic.json"
     ))
     .unwrap();
     let credentials = serde_json::from_value(data["credentialPayloads"].clone()).unwrap();

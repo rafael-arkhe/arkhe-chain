@@ -50,7 +50,7 @@ def main():
         ):
             copy(path, target / relative)
     for relative in [
-        "integration/arkhe-crm-bridge",
+        "integrations/arkhe-crm-bridge",
         "verification/crates/arkhe-verify-core",
         "kernel/arkhe-core",
     ]:
@@ -67,7 +67,7 @@ def main():
     native = (
         """[workspace]
 resolver = "2"
-members = ["integration/arkhe-crm-bridge", "verification/crates/arkhe-verify-core", "kernel/arkhe-core"]
+members = ["integrations/arkhe-crm-bridge", "verification/crates/arkhe-verify-core", "kernel/arkhe-core"]
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0 OR MIT"

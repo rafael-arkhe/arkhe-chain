@@ -147,7 +147,7 @@
       "id": "A08",
       "priority": "P1",
       "finding": "Existem assinaturas Ed25519 e quórum em perfis específicos, mas isso não demonstra ML-DSA, HSM/PKCS#11, TEE ou uma ConstitutionStore universal.",
-      "evidence_and_acceptance": "`integration/auth-md/src/token.rs`, `integration/arkhe-bugbounty/src/governance.rs`, `provenance.rs`, `governance/arkhe-governance/src/lib.rs`. Preservar a capacidade existente; especificar escopo, rotação/revogação, anti-replay e custódia por integração.",
+      "evidence_and_acceptance": "`integrations/auth-md/src/token.rs`, `integrations/arkhe-bugbounty/src/governance.rs`, `provenance.rs`, `governance/arkhe-governance/src/lib.rs`. Preservar a capacidade existente; especificar escopo, rotação/revogação, anti-replay e custódia por integração.",
       "state": "OPEN",
       "next_step": "Definir custódia/rotação/revogação por perfil e implementar apenas o mecanismo selecionado; não anunciar HSM/TEE/ML-DSA sem evidência.",
       "execution_authority": false,
@@ -167,7 +167,7 @@
         "OperationJournal rejects a blank actor, a wrong owner, a second dispatch, a mismatched execution id, and a second complete"
       ],
       "validation": [
-        "integration/arkhe-bugbounty/src/journal.rs actor_parameter_conflict_and_replay_stay_isolated"
+        "integrations/arkhe-bugbounty/src/journal.rs actor_parameter_conflict_and_replay_stay_isolated"
       ],
       "limitations": [
         "The in-memory journal has no tenant column; PgOperations scopes tenant on the connection",
