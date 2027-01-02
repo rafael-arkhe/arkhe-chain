@@ -1,4 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import {
+  FORBIDDEN_SAME_ORIGIN_THIRD_PARTY_PROXY_PREFIXES,
+  isForbiddenCanvasProxyPath,
+} from './lib/loopback-origin.mjs';
 
 const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -19,13 +23,8 @@ export const SA_I13_OS_CLI_RESOLVER_CAVEAT_PT_BR =
  * proxying de IDE/extensões/code-server na mesma origem do Canvas expõe `localStorage`
  * e chaves de sessão a scripts de superfícies auxiliares.
  */
-export const FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES: readonly string[] = Object.freeze([
-  '/vscode',
-  '/code-server',
-  '/ide-proxy',
-  '/proxy',
-  '/_proxy',
-]);
+export const FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES: readonly string[] =
+  FORBIDDEN_SAME_ORIGIN_THIRD_PARTY_PROXY_PREFIXES;
 
 export function isLocalhostHostname(hostname: string | undefined): boolean {
   if (!hostname) return false;
@@ -40,10 +39,7 @@ export function isWorkspaceSubdomainHost(hostname: string | undefined): boolean 
 
 export function isForbiddenSameOriginProxyPath(pathname: string | undefined): boolean {
   if (!pathname) return false;
-  const normalized = pathname.trim().toLowerCase();
-  return FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES.some(
-    prefix => normalized === prefix || normalized.startsWith(`${prefix}/`),
-  );
+  return isForbiddenCanvasProxyPath(pathname);
 }
 
 export interface WorkspaceOriginScope {

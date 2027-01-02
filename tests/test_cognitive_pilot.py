@@ -192,6 +192,184 @@ class PilotTests(unittest.TestCase):
                     )
                 )
 
+    def test_validate_structured_answer_and_infer_reject_duplicate_keys_and_nan_f01(self):
+        duplicate_and_non_finite_answers = (
+            '{"answer": 99, "answer": 11, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": 1000, "confidence_bps": 9000}',
+            '{"answer": 999, "answer": 11, "confidence_bps": 0, "confidence_bps": 9000}',
+            '{"answer": NaN, "confidence_bps": 9000}',
+            '{"answer": 11, "confidence_bps": NaN}',
+            '{"answer": 11, "confidence_bps": Infinity}',
+            '{"answer": 11, "confidence_bps": -Infinity}',
+        )
+        for forged in duplicate_and_non_finite_answers:
+            with self.subTest(structured_answer=forged):
+                self.assertEqual(pilot.validate_structured_answer(forged), (False, None, None))
+                self.assertFalse(
+                    pilot.correct_answer(forged, "stop", "11", grammar_constrained=True)
+                )
+
+        class _FakeResponse:
+            def __init__(self, payload_bytes: bytes):
+                self._payload = payload_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._payload
+
+        class _FakeOpener:
+            def __init__(self, payload_bytes: bytes):
+                self._payload = payload_bytes
+
+            def open(self, _req, timeout=60):
+                return _FakeResponse(self._payload)
+
+        bad_infer_payloads = (
+            (
+                b'{"choices": [{"message": {"content": "999"}, "finish_reason": "stop"}], '
+                b'"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}]}'
+            ),
+            b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}], "score": NaN}',
+            (
+                b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}], '
+                b'"score": Infinity}'
+            ),
+        )
+        for raw_payload in bad_infer_payloads:
+            with (
+                self.subTest(infer_payload=raw_payload),
+                patch.object(
+                    pilot.urllib.request,
+                    "build_opener",
+                    return_value=_FakeOpener(raw_payload),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.infer("http://127.0.0.1:8087/v1", {"model": "unit-fixture"})
+
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with (
+                self.subTest(bad_request_float=bad_float),
+                patch.object(
+                    pilot.urllib.request,
+                    "build_opener",
+                    return_value=_FakeOpener(
+                        b'{"choices": [{"message": {"content": "11"}, "finish_reason": "stop"}]}'
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.infer("http://127.0.0.1:8087/v1", {"temperature": bad_float})
+
+        sample_case = next(pilot.cases())
+        bad_worker_outputs = (
+            '{"ready": true}\n{"response": {"verified": false}, "response": {"verified": true}}\n',
+            '{"ready": true}\n{"response": {"verified": true, "score": NaN}}\n',
+        )
+        for worker_stdout in bad_worker_outputs:
+            with (
+                self.subTest(worker_stdout=worker_stdout),
+                patch.object(
+                    pilot.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(stdout=worker_stdout),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                pilot.verify_with_rust_worker(
+                    Path("/bin/true"),
+                    sample_case,
+                    '{"answer": 11, "confidence_bps": 9000}',
+                    "unit-fixture",
+                    "rev-1",
+                )
+
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            weights = root / "weights"
+            binary = root / "server"
+            weights.write_bytes(b"synthetic unit fixture")
+            binary.write_bytes(b"synthetic server fixture")
+
+            def _make_args(out_name, *, grammar_constrained=False):
+                return SimpleNamespace(
+                    endpoint="http://127.0.0.1:8087/v1",
+                    allow_remote_endpoint=False,
+                    grammar_constrained=grammar_constrained,
+                    model="unit-fixture",
+                    model_revision="rev-1",
+                    output=root / out_name,
+                    weights=weights,
+                    weights_sha256=pilot.digest(weights),
+                    server_binary=binary,
+                    server_sha256=pilot.digest(binary),
+                    verifier_bin=None,
+                )
+
+            # 1. manifest.json rejeita NaN
+            with (
+                patch.object(
+                    pilot,
+                    "identity",
+                    return_value={"commit": float("nan"), "tree": "fixture"},
+                ),
+                patch("builtins.print"),
+                self.assertRaises(ValueError),
+            ):
+                pilot.run(_make_args("out-manifest-nan"))
+
+            # 2. attempts.jsonl rejeita Infinity
+            with (
+                patch.object(
+                    pilot,
+                    "identity",
+                    return_value={"commit": "fixture", "tree": "fixture"},
+                ),
+                patch.object(
+                    pilot,
+                    "infer",
+                    return_value=({"score": float("inf")}, "11", "stop"),
+                ),
+                patch("builtins.print"),
+                self.assertRaises(ValueError),
+            ):
+                pilot.run(_make_args("out-attempts-inf"))
+
+            # 3. summary.json rejeita NaN/Infinity
+            with (
+                patch.object(
+                    pilot,
+                    "identity",
+                    return_value={"commit": "fixture", "tree": "fixture"},
+                ),
+                patch.object(
+                    pilot,
+                    "infer",
+                    return_value=(
+                        {
+                            "choices": [
+                                {"message": {"content": '{"answer": 11, "confidence_bps": 9000}'}}
+                            ]
+                        },
+                        '{"answer": 11, "confidence_bps": 9000}',
+                        "stop",
+                    ),
+                ),
+                patch.object(
+                    pilot,
+                    "compute_calibration",
+                    return_value={"samples": 18, "brier_score_ppm": float("nan"), "ece_bps": 0},
+                ),
+                patch("builtins.print"),
+                self.assertRaises(ValueError),
+            ):
+                pilot.run(_make_args("out-summary-nan", grammar_constrained=True))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -847,3 +847,34 @@ def test_baseline_manifest_schema_rejects_pipeline_tool_manifest_mismatch() -> N
     assert list(validator.iter_errors(mismatched_gatk)), (
         "GATK com manifesto de ferramentas DV deveria falhar validação."
     )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "valid_value"),
+    [
+        ("timestamp_utc_start", "2026-12-31T12:00:00Z"),
+        ("timestamp_utc_end", "2026-12-31T12:00:00Z"),
+        ("run_id", "draft-qgen-classical-dv-001-001"),
+    ],
+)
+@pytest.mark.parametrize("newline_suffix", ["\n", "\r\n"])
+def test_baseline_manifest_schema_rejects_trailing_newline_bypass(
+    field_name: str,
+    valid_value: str,
+    newline_suffix: str,
+) -> None:
+    """Schema bloqueia bypass por quebra de linha final (\\n / \\r\\n) em campos com pattern."""
+    validator = Draft202012Validator(_load_baseline_manifest_schema())
+
+    clean_payload = _build_valid_baseline_manifest()
+    clean_payload[field_name] = valid_value
+    assert not list(validator.iter_errors(clean_payload)), (
+        f"Valor limpo {field_name}={valid_value!r} deveria passar validação."
+    )
+
+    bypass_payload = copy.deepcopy(clean_payload)
+    bypass_payload[field_name] = f"{valid_value}{newline_suffix}"
+    errors = list(validator.iter_errors(bypass_payload))
+    assert errors, (
+        f"Sufixo {newline_suffix!r} em {field_name} deveria ser bloqueado em Draft 2020-12."
+    )

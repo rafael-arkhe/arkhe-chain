@@ -34,6 +34,7 @@ from verify_federation_contract import (  # noqa: E402
     STRICT_JSON_REASON_NON_FINITE,
     StrictJsonF01Error,
     loads_strict_json,
+    validate_strict_repo_relative_path,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -293,50 +294,42 @@ def _validate_repo_relative_path(
     repo_root: Path,
     violations: list[MatrixViolation],
 ) -> None:
-    if not _is_non_empty_str(raw_path):
-        violations.append(
-            MatrixViolation(
-                code=ERR_MATRIX_SCHEMA_VIOLATION,
-                path=field_path,
-                message="Caminho de artefato local deve ser string não vazia.",
+    ok, detail = validate_strict_repo_relative_path(raw_path, repo_root)
+    if not ok:
+        if detail == "empty":
+            violations.append(
+                MatrixViolation(
+                    code=ERR_MATRIX_SCHEMA_VIOLATION,
+                    path=field_path,
+                    message="Caminho de artefato local deve ser string não vazia.",
+                )
             )
-        )
+        elif detail == "whitespace_or_newline":
+            violations.append(
+                MatrixViolation(
+                    code=ERR_MATRIX_SCHEMA_VIOLATION,
+                    path=field_path,
+                    message=(
+                        "Caminho de artefato local não pode conter espaços iniciais/finais "
+                        f"ou quebras de linha: {raw_path!r}."
+                    ),
+                )
+            )
+        else:
+            violations.append(
+                MatrixViolation(
+                    code=ERR_PATH_TRAVERSAL,
+                    path=field_path,
+                    message=(
+                        f"Caminho não relativo ou path traversal rejeitado (fail-closed): "
+                        f"'{raw_path}'."
+                    ),
+                )
+            )
         return
 
-    path_str = raw_path.strip()
-    if "\\" in path_str or path_str.startswith("/") or ":" in path_str.split("/", 1)[0]:
-        violations.append(
-            MatrixViolation(
-                code=ERR_PATH_TRAVERSAL,
-                path=field_path,
-                message=f"Caminho não relativo ou inválido rejeitado (fail-closed): '{path_str}'.",
-            )
-        )
-        return
-
-    rel = Path(path_str)
-    if rel.is_absolute() or ".." in rel.parts:
-        violations.append(
-            MatrixViolation(
-                code=ERR_PATH_TRAVERSAL,
-                path=field_path,
-                message=f"Tentativa de path traversal bloqueada (fail-closed): '{path_str}'.",
-            )
-        )
-        return
-
-    root_resolved = repo_root.resolve()
-    candidate = (root_resolved / rel).resolve()
-    if not candidate.is_relative_to(root_resolved):
-        violations.append(
-            MatrixViolation(
-                code=ERR_PATH_TRAVERSAL,
-                path=field_path,
-                message=f"Caminho escapa da raiz do repositório após resolução: '{path_str}'.",
-            )
-        )
-        return
-
+    path_str = detail
+    candidate = (repo_root.resolve() / path_str).resolve()
     if not candidate.exists():
         violations.append(
             MatrixViolation(

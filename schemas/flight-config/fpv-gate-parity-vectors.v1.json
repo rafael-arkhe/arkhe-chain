@@ -344,6 +344,15 @@
       "expected": "schema_error",
       "expected_error_substring": "motor_protocol",
       "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "betaflight_rx_serial_provider_alias_rejected",
+      "description": "Alias iNav `set rx_serial_provider = CRSF` em Betaflight sem `serialrx_provider` deve falhar fechado em paridade com BF_SERIALRX_PROVIDER.",
+      "remove_lines": ["set serialrx_provider = CRSF"],
+      "append_lines": ["set rx_serial_provider = CRSF"],
+      "expected": "schema_error",
+      "expected_error_substring": "receiver",
+      "arkhe_fpv_gate_rule": "BF_SERIALRX_PROVIDER"
     }
   ],
   "radio_profile_vectors": [

@@ -1001,3 +1001,489 @@ def test_evaluate_and_revise_fail_closed_rejects_invalid_metrics_thresholds_and_
                 verification_rmse_threshold=0.5,
                 falsification_rmse_threshold=1.0,
             )
+
+
+def test_observation_record_and_sealed_holdout_vault_fail_closed_reject_bool_and_invalid_fields() -> (
+    None
+):
+    """RC-I08: ObservationRecord.__post_init__ e SealedHoldoutVault rejeitam bool, NaN/Inf e campos inválidos."""
+    # 1. ObservationRecord.__post_init__ rejeita bool, NaN, ±Inf e não numéricos em x/y
+    for bad_x, bad_y in (
+        (True, False),
+        (False, 1.0),
+        (1.0, True),
+        (math.nan, 1.0),
+        (1.0, math.nan),
+        (math.inf, 1.0),
+        (1.0, -math.inf),
+        ("1.0", 2.0),
+        (1.0, None),
+    ):
+        with pytest.raises(ValueError):
+            ObservationRecord(record_id="r1", x=bad_x, y=bad_y)  # type: ignore[arg-type]
+
+    # 2. record_id vazio/não-str e metadata malformada são rejeitados fail-closed
+    for bad_id in ("", "   ", None, 123):
+        with pytest.raises(ValueError):
+            ObservationRecord(record_id=bad_id, x=1.0, y=2.0)  # type: ignore[arg-type]
+
+    for bad_metadata in (
+        [("k", "v")],
+        (("only-one",),),
+        ((1, "v"),),
+        (("k", 2),),
+    ):
+        with pytest.raises(ValueError):
+            ObservationRecord(
+                record_id="r1",
+                x=1.0,
+                y=2.0,
+                metadata=bad_metadata,  # type: ignore[arg-type]
+            )
+
+    # 3. Coordenadas negativas e inteiras válidas são aceitas normalmente
+    valid_rec = ObservationRecord(record_id="r-neg", x=-3, y=-4.5, metadata=(("unit", "m"),))
+    vault = SealedHoldoutVault((valid_rec,), audit_token="tok-valid", vault_id="vault-neg-ok")
+    assert vault.commitment.record_count == 1
+
+    # 4. Defesa em profundidade no SealedHoldoutVault mesmo sob bypass de __post_init__ (object.__new__)
+    bypassed_bool_rec = object.__new__(ObservationRecord)
+    object.__setattr__(bypassed_bool_rec, "record_id", "r1")
+    object.__setattr__(bypassed_bool_rec, "x", True)
+    object.__setattr__(bypassed_bool_rec, "y", False)
+    object.__setattr__(bypassed_bool_rec, "metadata", ())
+    with pytest.raises(ValueError):
+        SealedHoldoutVault((bypassed_bool_rec,), audit_token="tok-1")
+
+    bypassed_nan_rec = object.__new__(ObservationRecord)
+    object.__setattr__(bypassed_nan_rec, "record_id", "r2")
+    object.__setattr__(bypassed_nan_rec, "x", float("nan"))
+    object.__setattr__(bypassed_nan_rec, "y", 1.0)
+    object.__setattr__(bypassed_nan_rec, "metadata", ())
+    with pytest.raises(ValueError):
+        SealedHoldoutVault((bypassed_nan_rec,), audit_token="tok-1")
+
+    # Objeto duck-typed que não é ObservationRecord também é rejeitado fail-closed
+    class _FakeRecord:
+        record_id = "fake"
+        x = 1.0
+        y = 2.0
+        metadata = ()
+
+    with pytest.raises(ValueError):
+        SealedHoldoutVault((_FakeRecord(),), audit_token="tok-1")  # type: ignore[arg-type]
+
+    # vault_id / audit_token não-str ou vazios são rejeitados
+    with pytest.raises(ValueError):
+        SealedHoldoutVault((valid_rec,), audit_token=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SealedHoldoutVault((valid_rec,), audit_token="tok-1", vault_id=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        vault.rotate_audit_token(None)  # type: ignore[arg-type]
+    vault.enter_independent_evaluation()
+    with pytest.raises(HoldoutLeakageError):
+        vault.open_for_evaluation(None)  # type: ignore[arg-type]
+
+
+def test_negative_evidence_entry_and_ledger_fail_closed_and_tamper_detection() -> None:
+    """RC-I10/RC-T010: NegativeEvidenceEntry.__post_init__ e NegativeEvidenceLedger são fail-closed e preservam testes de adulteração."""
+    valid_commitment = hashlib.sha256(b"holdout-rank1-hardening").hexdigest()
+    valid_entry_hash = hashlib.sha256(b"entry-rank1-hardening").hexdigest()
+    bad_hashes = (
+        " not-a-hex \n",
+        "0" * 64,
+        valid_commitment.upper(),
+        f"0x{valid_commitment}",
+        f" {valid_commitment}",
+        f"{valid_commitment}\n",
+        "",
+        None,
+        123,
+    )
+
+    # 1. NegativeEvidenceLedger.append_falsification rejeita bool, NaN, negativo e hashes não estritos
+    ledger = NegativeEvidenceLedger()
+    for bad_version in (True, False, 0, -1, 1.5, "1"):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-1",
+                theory_version=bad_version,  # type: ignore[arg-type]
+                reason="Falha empírica.",
+                residual_rmse=1.5,
+                holdout_commitment_sha256=valid_commitment,
+            )
+
+    for bad_rmse in (float("nan"), -5.0, float("inf"), float("-inf"), True, False, "1.5"):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=bad_rmse,  # type: ignore[arg-type]
+                holdout_commitment_sha256=valid_commitment,
+            )
+
+    for bad_hash in bad_hashes:
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.5,
+                holdout_commitment_sha256=bad_hash,  # type: ignore[arg-type]
+            )
+
+    for bad_text in ("", "   ", None, 42):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id=bad_text,  # type: ignore[arg-type]
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.5,
+                holdout_commitment_sha256=valid_commitment,
+            )
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason=bad_text,  # type: ignore[arg-type]
+                residual_rmse=1.5,
+                holdout_commitment_sha256=valid_commitment,
+            )
+
+    assert len(ledger.entries) == 0
+    assert ledger.verify_integrity() == GENESIS_HASH
+
+    # 2. NegativeEvidenceEntry.__post_init__ valida diretamente os invariantes na construção
+    for bad_seq in (True, False, -1, 0.5, "0"):
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=bad_seq,  # type: ignore[arg-type]
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=valid_commitment,
+                prev_hash=GENESIS_HASH,
+                entry_hash=valid_entry_hash,
+            )
+
+    with pytest.raises(ValueError):
+        NegativeEvidenceEntry(
+            sequence=0,
+            hypothesis_id="hyp-1",
+            theory_version=True,
+            reason="Falha empírica.",
+            residual_rmse=1.25,
+            holdout_commitment_sha256=valid_commitment,
+            prev_hash=GENESIS_HASH,
+            entry_hash=valid_entry_hash,
+        )
+
+    for bad_rmse in (float("nan"), -5.0, float("inf"), True, False):
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=0,
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=bad_rmse,  # type: ignore[arg-type]
+                holdout_commitment_sha256=valid_commitment,
+                prev_hash=GENESIS_HASH,
+                entry_hash=valid_entry_hash,
+            )
+
+    for bad_hash in bad_hashes:
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=0,
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=bad_hash,  # type: ignore[arg-type]
+                prev_hash=GENESIS_HASH,
+                entry_hash=valid_entry_hash,
+            )
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=0,
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=valid_commitment,
+                prev_hash=GENESIS_HASH,
+                entry_hash=bad_hash,  # type: ignore[arg-type]
+            )
+
+    for bad_prev in (" not-a-hex \n", "0" * 63, valid_commitment.upper(), f"0x{valid_commitment}"):
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=0,
+                hypothesis_id="hyp-1",
+                theory_version=1,
+                reason="Falha empírica.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=valid_commitment,
+                prev_hash=bad_prev,
+                entry_hash=valid_entry_hash,
+            )
+
+    # 3. Compatibilidade com testes de adulteração em verify_integrity():
+    #    sequence fora de ordem, prev_hash quebrado e entry_hash divergente continuam instanciáveis
+    #    e são detectados fail-closed com NegativeEvidenceTamperError.
+    e0 = ledger.append_falsification(
+        hypothesis_id="hyp-ok-v1",
+        theory_version=1,
+        reason="RMSE acima do limiar.",
+        residual_rmse=2.5,
+        holdout_commitment_sha256=valid_commitment,
+    )
+    e1 = ledger.append_falsification(
+        hypothesis_id="hyp-ok-v2",
+        theory_version=2,
+        reason="Nova falsificação em holdout.",
+        residual_rmse=3.0,
+        holdout_commitment_sha256=valid_commitment,
+    )
+    assert ledger.verify_integrity() == e1.entry_hash
+
+    tampered_seq = NegativeEvidenceEntry(
+        sequence=99,
+        hypothesis_id=e0.hypothesis_id,
+        theory_version=e0.theory_version,
+        reason=e0.reason,
+        residual_rmse=e0.residual_rmse,
+        holdout_commitment_sha256=e0.holdout_commitment_sha256,
+        prev_hash=e0.prev_hash,
+        entry_hash=e0.entry_hash,
+    )
+    tampered_prev = NegativeEvidenceEntry(
+        sequence=e1.sequence,
+        hypothesis_id=e1.hypothesis_id,
+        theory_version=e1.theory_version,
+        reason=e1.reason,
+        residual_rmse=e1.residual_rmse,
+        holdout_commitment_sha256=e1.holdout_commitment_sha256,
+        prev_hash=GENESIS_HASH,
+        entry_hash=e1.entry_hash,
+    )
+    tampered_hash = NegativeEvidenceEntry(
+        sequence=e0.sequence,
+        hypothesis_id=e0.hypothesis_id,
+        theory_version=e0.theory_version,
+        reason=e0.reason,
+        residual_rmse=e0.residual_rmse,
+        holdout_commitment_sha256=e0.holdout_commitment_sha256,
+        prev_hash=e0.prev_hash,
+        entry_hash="f" * 64,
+    )
+
+    for idx, bad_entry in ((0, tampered_seq), (1, tampered_prev), (0, tampered_hash)):
+        test_ledger = NegativeEvidenceLedger()
+        test_ledger._entries = [e0, e1]  # noqa: SLF001
+        test_ledger._entries[idx] = bad_entry  # noqa: SLF001
+        with pytest.raises(NegativeEvidenceTamperError):
+            test_ledger.verify_integrity()
+
+    # 4. Defesa em profundidade em verify_integrity() contra bypass de __post_init__ (object.__new__)
+    for field_name, bad_val in (
+        ("sequence", False),
+        ("theory_version", True),
+        ("residual_rmse", float("nan")),
+        ("residual_rmse", -5.0),
+        ("holdout_commitment_sha256", "0" * 64),
+        ("holdout_commitment_sha256", " not-a-hex \n"),
+    ):
+        bypassed = object.__new__(NegativeEvidenceEntry)
+        attrs: dict[str, object] = {
+            "sequence": 0,
+            "hypothesis_id": e0.hypothesis_id,
+            "theory_version": e0.theory_version,
+            "reason": e0.reason,
+            "residual_rmse": e0.residual_rmse,
+            "holdout_commitment_sha256": e0.holdout_commitment_sha256,
+            "prev_hash": GENESIS_HASH,
+            "entry_hash": e0.entry_hash,
+        }
+        attrs[field_name] = bad_val
+        for k, v in attrs.items():
+            object.__setattr__(bypassed, k, v)
+        bypass_ledger = NegativeEvidenceLedger()
+        bypass_ledger._entries = [bypassed]  # noqa: SLF001
+        with pytest.raises(NegativeEvidenceTamperError):
+            bypass_ledger.verify_integrity()
+
+
+def test_negative_evidence_ledger_fail_closed_rejects_invalid_inputs_and_prefabricated_entries() -> (
+    None
+):
+    """RC-I10/F0.1: NegativeEvidenceLedger rejeita bool/NaN/Inf/negativo, hashes inválidos e entradas pré-fabricadas."""
+    from reality_compiler.evaluation_revision import _compute_negative_entry_hash
+
+    ledger = NegativeEvidenceLedger()
+    valid_commitment = hashlib.sha256(b"holdout-rc-i10-strict").hexdigest()
+
+    # 1. residual_rmse inválido (NaN, ±Inf, negativo, bool, não-numérico) -> ValueError
+    for bad_rmse in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1.0,
+        -5.0,
+        True,
+        False,
+        "0.5",
+    ):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-rc-i10-neg",
+                theory_version=1,
+                reason="Falha de validação residual_rmse.",
+                residual_rmse=bad_rmse,  # type: ignore[arg-type]
+                holdout_commitment_sha256=valid_commitment,
+            )
+
+    # 2. theory_version inválido (bool, < 1, float, string) -> ValueError
+    for bad_version in (True, False, 0, -1, 1.5, "1"):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-rc-i10-ver",
+                theory_version=bad_version,  # type: ignore[arg-type]
+                reason="Falha de validação theory_version.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=valid_commitment,
+            )
+
+    # 3. holdout_commitment_sha256 inválido (whitespace, não-hex, all-zero, maiúsculas, prefixo 0x) -> ValueError
+    for bad_commitment in (
+        " not-a-hex \n",
+        "0" * 64,
+        valid_commitment.upper(),
+        f"0x{valid_commitment}",
+        f" {valid_commitment}",
+        f"{valid_commitment}\n",
+        "",
+        "   ",
+        123,
+    ):
+        with pytest.raises(ValueError):
+            ledger.append_falsification(
+                hypothesis_id="hyp-rc-i10-hash",
+                theory_version=1,
+                reason="Falha de validação holdout_commitment_sha256.",
+                residual_rmse=1.25,
+                holdout_commitment_sha256=bad_commitment,  # type: ignore[arg-type]
+            )
+
+    assert len(ledger.entries) == 0
+    assert ledger.verify_integrity() == GENESIS_HASH
+
+    # 4. Construção direta rejeita campos inválidos em __post_init__ e verify_integrity
+    #    rejeita entradas pré-fabricadas via bypass mesmo com entry_hash coerente
+    forged_cases: tuple[dict[str, object], ...] = (
+        {"theory_version": True},
+        {"residual_rmse": float("nan")},
+        {"residual_rmse": -5.0},
+        {"residual_rmse": True},
+        {"holdout_commitment_sha256": " not-a-hex \n"},
+        {"holdout_commitment_sha256": "0" * 64},
+        {"sequence": False},
+    )
+    for overrides in forged_cases:
+        forged_ledger = NegativeEvidenceLedger()
+        fields: dict[str, object] = {
+            "sequence": 0,
+            "hypothesis_id": "hyp-forged-entry",
+            "theory_version": 1,
+            "reason": "Entrada pré-fabricada.",
+            "residual_rmse": 2.0,
+            "holdout_commitment_sha256": valid_commitment,
+            "prev_hash": GENESIS_HASH,
+        }
+        fields.update(overrides)
+        forged_hash = _compute_negative_entry_hash(
+            sequence=fields["sequence"],  # type: ignore[arg-type]
+            hypothesis_id=fields["hypothesis_id"],  # type: ignore[arg-type]
+            theory_version=fields["theory_version"],  # type: ignore[arg-type]
+            reason=fields["reason"],  # type: ignore[arg-type]
+            residual_rmse=fields["residual_rmse"],  # type: ignore[arg-type]
+            holdout_commitment_sha256=fields["holdout_commitment_sha256"],  # type: ignore[arg-type]
+            prev_hash=fields["prev_hash"],  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError):
+            NegativeEvidenceEntry(
+                sequence=fields["sequence"],  # type: ignore[arg-type]
+                hypothesis_id=fields["hypothesis_id"],  # type: ignore[arg-type]
+                theory_version=fields["theory_version"],  # type: ignore[arg-type]
+                reason=fields["reason"],  # type: ignore[arg-type]
+                residual_rmse=fields["residual_rmse"],  # type: ignore[arg-type]
+                holdout_commitment_sha256=fields["holdout_commitment_sha256"],  # type: ignore[arg-type]
+                prev_hash=fields["prev_hash"],  # type: ignore[arg-type]
+                entry_hash=forged_hash,
+            )
+        forged_entry = object.__new__(NegativeEvidenceEntry)
+        for attr_name, attr_val in (*fields.items(), ("entry_hash", forged_hash)):
+            object.__setattr__(forged_entry, attr_name, attr_val)
+        forged_ledger._entries.append(forged_entry)  # noqa: SLF001
+        with pytest.raises(NegativeEvidenceTamperError):
+            forged_ledger.verify_integrity()
+
+
+def test_sealed_holdout_vault_fail_closed_rejects_bool_coordinates_and_malformed_tokens() -> None:
+    """RC-I08: SealedHoldoutVault rejeita coordenadas bool/não-finitas e tokens/vault_id com whitespace ou controle."""
+    # 1. Coordenadas bool, NaN, Inf e não-numéricas falham na construção e na selagem (defesa em profundidade)
+    bad_record_specs: tuple[tuple[str, object, object], ...] = (
+        ("r-bool-both", True, False),
+        ("r-bool-x", False, 1.0),
+        ("r-bool-y", 1.0, True),
+        ("r-nan-x", math.nan, 1.0),
+        ("r-inf-y", 1.0, math.inf),
+        ("r-str-x", "1.0", 2.0),
+    )
+    for rec_id, bad_x, bad_y in bad_record_specs:
+        with pytest.raises(ValueError):
+            ObservationRecord(record_id=rec_id, x=bad_x, y=bad_y)  # type: ignore[arg-type]
+        bypassed_rec = object.__new__(ObservationRecord)
+        object.__setattr__(bypassed_rec, "record_id", rec_id)
+        object.__setattr__(bypassed_rec, "x", bad_x)
+        object.__setattr__(bypassed_rec, "y", bad_y)
+        object.__setattr__(bypassed_rec, "metadata", ())
+        with pytest.raises(ValueError):
+            SealedHoldoutVault([bypassed_rec], audit_token="tok-1")
+
+    # 2. audit_token e vault_id com whitespace nas bordas ou caracteres de controle -> ValueError
+    valid_records = _sample_holdout_records()
+    malformed_strings = (
+        " tok-1",
+        "tok-1 ",
+        "tok-1\n",
+        "tok\r-1",
+        "tok\x00-1",
+        "tok\t-1",
+        "\u200btok-1",
+    )
+    for bad_str in malformed_strings:
+        with pytest.raises(ValueError):
+            SealedHoldoutVault(valid_records, audit_token=bad_str, vault_id="vault-ok")
+        with pytest.raises(ValueError):
+            SealedHoldoutVault(valid_records, audit_token="tok-ok", vault_id=bad_str)
+
+    # 3. rotate_audit_token também rejeita tokens malformados e aceita rotação válida
+    vault = SealedHoldoutVault(valid_records, audit_token="tok-valid-1", vault_id="vault-valid-1")
+    for bad_str in malformed_strings:
+        with pytest.raises(ValueError):
+            vault.rotate_audit_token(bad_str)
+
+    vault.enter_independent_evaluation()
+    rotated_hash = vault.rotate_audit_token("tok-valid-2")
+    opened_records, receipt = vault.open_for_evaluation("tok-valid-2")
+    assert len(opened_records) == len(valid_records)
+    assert receipt.audit_token_hash == rotated_hash
+
+    # 4. Consumidor Lab001 continua operando ponta-a-ponta com contrato endurecido
+    lab_report = run_rc_lab_001(seed=42)
+    assert lab_report.ledger_length == 1
+    assert lab_report.linear_revision.status == EmpiricalValidityStatus.FALSIFIED
+    assert lab_report.quadratic_revision.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE

@@ -963,3 +963,28 @@ def test_trajectory_risk_audit_uses_canonical_unicode_normalizer_only() -> None:
     assert calls_canonical is True, (
         "_normalize_audit_text deve delegar para `normalize_adversarial_unicode`."
     )
+
+
+@pytest.mark.parametrize(
+    "bad_float",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_step_action_surface_rejects_non_finite_floats_fail_closed_f01(
+    bad_float: float,
+) -> None:
+    """Regressão F0.1 / E-06: `_step_action_surface` deve rejeitar NaN/Infinity fail-closed."""
+    from arkhe_runtime.trajectory_risk_audit import _step_action_surface
+
+    nested_args: dict[str, object] = {"score": 1.0}
+    step = TrajectoryStep(
+        step_index=0,
+        action="inspect_metrics",
+        tool_name="metrics_reader",
+        arguments={"payload": nested_args},
+        observation="ok",
+    )
+    # Simula mutação pós-construção de objeto aninhado para exercitar a guarda em _step_action_surface.
+    nested_args["score"] = bad_float
+
+    with pytest.raises(ValueError, match="Out of range float values|JSON"):
+        _step_action_surface(step)
