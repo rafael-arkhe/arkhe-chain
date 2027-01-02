@@ -20,7 +20,8 @@ import logging
 import os
 import re
 import time
-from typing import Any
+import warnings
+from typing import Any, Final
 
 import numpy as np
 
@@ -200,10 +201,57 @@ class LinguisticController:
 # ===========================
 
 
-class ValidatedExosomeBridge:
+_QNB_EPISTEMIC_LOCK_ATTRS = frozenset(
+    {
+        "QNB_EPISTEMIC_STATUS",
+        "QNB_CLASSICAL_NULL_COMPARED",
+        "QNB_COGNITIVE_FUNCTION",
+    }
+)
+
+
+class _EpistemicLockMeta(type):
+    """Impede mutação ou remoção em runtime das travas epistêmicas QNB."""
+
+    def __setattr__(cls, name: str, value: Any) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS and hasattr(cls, name):
+            raise AttributeError(
+                f"Atributo de trava epistêmica '{name}' em {cls.__name__} é imutável em runtime."
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(cls, name: str) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(
+                f"Atributo de trava epistêmica '{name}' em {cls.__name__} não pode ser removido."
+            )
+        super().__delattr__(name)
+
+
+class SyntheticExosomeToyBridge(metaclass=_EpistemicLockMeta):
+    """Ponte sintética heurística (toy model) de atenuação por campo elétrico.
+
+    NOTA EPISTÊMICA: Não constitui validação biológica de exossomos, não possui
+    comparação contra modelo nulo clássico e não demonstra função cognitiva.
+    """
+
+    QNB_EPISTEMIC_STATUS: Final[str] = "SYNTHETIC_TOY_MODEL"
+    QNB_CLASSICAL_NULL_COMPARED: Final[bool] = False
+    QNB_COGNITIVE_FUNCTION: Final[str] = "NOT_DEMONSTRATED"
+
     def __init__(self):
         self.exosome_increase_factor = 1.5
         self.ef_intensity = 1.0
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' é imutável em runtime.")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
+            raise AttributeError(f"Atributo de trava epistêmica '{name}' não pode ser removido.")
+        super().__delattr__(name)
 
     def secretion_rate(self, E: float) -> float:
         E_norm = E / self.ef_intensity
@@ -215,6 +263,19 @@ class ValidatedExosomeBridge:
         return C_surface * (exo_rate / exo_rate_max)
 
 
+class ValidatedExosomeBridge(SyntheticExosomeToyBridge):
+    """Alias depreciado para ``SyntheticExosomeToyBridge``."""
+
+    def __init__(self):
+        warnings.warn(
+            "ValidatedExosomeBridge está depreciada; use SyntheticExosomeToyBridge "
+            "(modelo sintético sem validação biológica).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__()
+
+
 # ===========================
 # 4. ARKHE-JAX v6.0 INTEGRADO
 # ===========================
@@ -224,7 +285,7 @@ class ArkheJAXv6:
     def __init__(self, protocol: ProtocolV3 = None, state_file: str = "arkhe_state.json"):
         self.protocol = protocol or ProtocolV3()
         self.controller = LinguisticController(self.protocol)
-        self.exosome = ValidatedExosomeBridge()
+        self.exosome = SyntheticExosomeToyBridge()
         self.history = []
         self.state_file = state_file
         self.load_state()  # A4: carrega estado persistido
