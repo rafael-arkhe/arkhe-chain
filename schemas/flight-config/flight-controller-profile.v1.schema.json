@@ -245,7 +245,10 @@
         "mode_name": {
           "type": "string",
           "minLength": 1,
-          "description": "Nome do modo auxiliar configurado."
+          "not": {
+            "pattern": "^\\s*[Aa][Rr][Mm]\\s*$"
+          },
+          "description": "Nome do modo auxiliar configurado (ARM é proibido em additional_modes)."
         },
         "aux_channel": {
           "type": "string",
