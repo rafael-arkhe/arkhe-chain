@@ -20,7 +20,7 @@ import (
 
 // Verificador independente somente de testes (test-only) para o corpus
 // ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1 sincronizado com
-// rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0.
+// rafael-arkhe/arkhe-os@4ab6eee (pós-#981/#982).
 //
 // Disciplina epistêmica e de governança:
 //   - Não adiciona nem autoriza nenhuma biblioteca/parser CBOR de produção;
@@ -30,7 +30,7 @@ const (
 	polyglotCborPackageID              = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
 	polyglotCborDraftStatus            = "FIXTURE_PACKAGE_DRAFT"
 	polyglotCborSSOTRepo               = "rafael-arkhe/arkhe-os"
-	polyglotCborSSOTRef                = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+	polyglotCborSSOTRef                = "rafael-arkhe/arkhe-os@4ab6eee"
 	polyglotCborMaxProfileDepth        = 32
 	polyglotCborMaxSyntaxDepth         = 64
 	polyglotCborMaxTimestampMS         = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
@@ -50,6 +50,7 @@ const (
 	polyglotGoldenIPC153BDigest        = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
 	polyglotUCD18NormBaseVersion       = "15.0.0"
 	polyglotUCD18ScalarTableSHA256     = "5760e05e245a7f8e776477895af94f3db2c668f1c74f2ddae9b070158debf558"
+	revokedGolden289BSHA256            = "644ca4e8f0b91efa53e2f14f89a414f4e327eef6707f6b775fb04526aea53015"
 )
 
 type cborProfile uint8
@@ -997,7 +998,7 @@ type plNegVector struct {
 }
 
 // ssotPLNegVectors fixa os 16 vetores negativos ARKHEIPC PL-NEG-001..016 de
-// rafael-arkhe/arkhe-os@075fb29 (docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1.json).
+// rafael-arkhe/arkhe-os@4ab6eee (docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1.json).
 var ssotPLNegVectors = []plNegVector{
 	{
 		ID:            "PL-NEG-001",
@@ -1325,6 +1326,90 @@ func validatePolyglotCorpusDir(corpusDir string) error {
 		return fmt.Errorf("cobertura incompleta de fixtures: pos=%d neg=%d", posCount, negCount)
 	}
 	return nil
+}
+
+func validateCanonicalGolden289B(rawHex, expectedSHA256 string) error {
+	if expectedSHA256 == revokedGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_REVOKED", "digest revogado %s não é golden vector oficial (consolidado em arkhe-os#981)", expectedSHA256)
+	}
+	if expectedSHA256 != polyglotGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_DRIFT", "digest esperado=%s diverge do golden vector único %s", expectedSHA256, polyglotGolden289BSHA256)
+	}
+	raw, err := hex.DecodeString(rawHex)
+	if err != nil {
+		return fmt.Errorf("hex inválido em GOLDEN-ARKHE-CBOR-C14N-1-289B: %w", err)
+	}
+	if len(raw) != 289 {
+		return fmt.Errorf("tamanho esperado=289 obtido=%d", len(raw))
+	}
+	sum := sha256.Sum256(raw)
+	gotSHA := hex.EncodeToString(sum[:])
+	if gotSHA == revokedGolden289BSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_REVOKED", "payload 289B possui digest revogado %s", gotSHA)
+	}
+	if gotSHA != expectedSHA256 {
+		return newCBORError("ERR_GOLDEN_289B_DRIFT", "SHA-256 divergente em GOLDEN-ARKHE-CBOR-C14N-1-289B: obtido=%s esperado=%s", gotSHA, expectedSHA256)
+	}
+	decoded, err := decodeDeterministicCBOR(raw, cborProfileArkhe)
+	if err != nil {
+		return fmt.Errorf("GOLDEN-ARKHE-CBOR-C14N-1-289B falhou em ARKHE-CBOR-C14N-1: %w", err)
+	}
+	reenc, err := encodeDeterministicCBOR(decoded, cborProfileArkhe, 0)
+	if err != nil || !bytes.Equal(reenc, raw) {
+		return fmt.Errorf("Encode_Go(x) diverge em GOLDEN-ARKHE-CBOR-C14N-1-289B: %v", err)
+	}
+	// Em AOS-CBOR-C14N-1 (int_only), GOLDEN-ARKHE-CBOR-C14N-1-289B deve falhar com ERR_CBOR_NON_INTEGER_MAP_KEY.
+	_, err = decodeDeterministicCBOR(raw, cborProfileAOS)
+	var ce *cborError
+	if !errors.As(err, &ce) || ce.code != "ERR_CBOR_NON_INTEGER_MAP_KEY" {
+		return fmt.Errorf("GOLDEN-289B deveria falhar com ERR_CBOR_NON_INTEGER_MAP_KEY em AOS-CBOR-C14N-1, obtido %v", err)
+	}
+	return nil
+}
+
+func verifyGolden289BAndArkheIPC153B(t *testing.T) {
+	t.Helper()
+
+	if polyglotGolden289BSHA256 == revokedGolden289BSHA256 {
+		t.Fatalf("polyglotGolden289BSHA256 não pode apontar para digest revogado %s", revokedGolden289BSHA256)
+	}
+	if err := validateCanonicalGolden289B(polyglotGolden289BHex, polyglotGolden289BSHA256); err != nil {
+		t.Fatalf("validação do golden vector 289B canônico falhou: %v", err)
+	}
+
+	// Negativo (espelho do teste negativo 6 em arkhe-os:aos_terminology_and_epistemic_guard_test.rs:8738):
+	// o digest revogado 644ca4e8... não pode ser aceito como golden vector oficial de 289B.
+	if err := validateCanonicalGolden289B(polyglotGolden289BHex, revokedGolden289BSHA256); err == nil {
+		t.Fatalf("digest revogado %s deveria falhar fechado em validateCanonicalGolden289B", revokedGolden289BSHA256)
+	} else {
+		var ce *cborError
+		if !errors.As(err, &ce) || ce.code != "ERR_GOLDEN_289B_REVOKED" {
+			t.Fatalf("esperado ERR_GOLDEN_289B_REVOKED para digest revogado, obtido %v", err)
+		}
+	}
+
+	gIPCRaw, err := hex.DecodeString(polyglotGoldenIPC153BHex)
+	if err != nil {
+		t.Fatalf("hex inválido em GOLDEN-ARKHEIPC-153B: %v", err)
+	}
+	if len(gIPCRaw) != 153 {
+		t.Fatalf("tamanho esperado=153 obtido=%d", len(gIPCRaw))
+	}
+	gIPCSum := sha256.Sum256(gIPCRaw)
+	if hex.EncodeToString(gIPCSum[:]) != polyglotGoldenIPC153BSHA256 {
+		t.Fatalf("frame_sha256 divergente em GOLDEN-ARKHEIPC-153B")
+	}
+	_, digest, err := verifyArkheIPCFrame(gIPCRaw)
+	if err != nil {
+		t.Fatalf("GOLDEN-ARKHEIPC-153B rejeitado: %v", err)
+	}
+	if hex.EncodeToString(digest[:]) != polyglotGoldenIPC153BDigest {
+		t.Fatalf("frame_digest_sha256 divergente em GOLDEN-ARKHEIPC-153B")
+	}
+}
+
+func TestGolden289BAndArkheIPC153B(t *testing.T) {
+	verifyGolden289BAndArkheIPC153B(t)
 }
 
 func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
