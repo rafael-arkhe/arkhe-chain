@@ -320,6 +320,30 @@
       "expected": "schema_error",
       "expected_error_substring": "modes.additional_modes",
       "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot150",
+      "description": "Protocolo motor DSHOT150 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT150"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot300",
+      "description": "Protocolo motor DSHOT300 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT300"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_bypass_motor_protocol_dshot1200",
+      "description": "Protocolo motor DSHOT1200 em perfil Betaflight deve falhar fechado em paridade com BF_MOTOR_PWM_PROTOCOL (exige DSHOT600).",
+      "append_lines": ["set motor_pwm_protocol = DSHOT1200"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
     }
   ],
   "radio_profile_vectors": [
