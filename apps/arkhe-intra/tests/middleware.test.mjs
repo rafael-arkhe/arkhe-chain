@@ -15,13 +15,16 @@ async function loadMiddlewareModule() {
   const nextServerUrl = pathToFileURL(
     require.resolve('next/server.js', { paths: [APP_ROOT, path.resolve(APP_ROOT, '..', '..')] }),
   ).href;
+  const loopbackOriginUrl = pathToFileURL(path.join(APP_ROOT, 'lib', 'loopback-origin.mjs')).href;
   const transpiled = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.ESNext,
       target: ts.ScriptTarget.ES2022,
     },
     fileName: 'middleware.ts',
-  }).outputText.replace(/from\s+['"]next\/server['"]/g, `from '${nextServerUrl}'`);
+  }).outputText
+    .replace(/from\s+['"]next\/server['"]/g, `from '${nextServerUrl}'`)
+    .replace(/from\s+['"]\.\/lib\/loopback-origin\.mjs['"]/g, `from '${loopbackOriginUrl}'`);
   const dataUrl = `data:text/javascript;base64,${Buffer.from(transpiled, 'utf8').toString('base64')}`;
   return { mod: await import(dataUrl), nextServerUrl };
 }
@@ -91,6 +94,48 @@ test('SA-I13 / OpenHands#16492: middleware rejeita rotas de proxy same-origin nÃ
     assert.match(res.headers.get('cache-control') || '', /\bno-store\b/i);
     assert.match(res.headers.get('content-security-policy') || '', /frame-src 'none'/);
   }
+});
+
+test('bloqueia /jupyter, /rstudio, /ide, /third-party, /%76scode e //code-server com 403 fail-closed', async () => {
+  const { mod, nextServerUrl } = await loadMiddlewareModule();
+  const { NextRequest } = await import(nextServerUrl);
+
+  assert.equal(mod.FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES.length, 9);
+
+  const bypassPaths = [
+    '/jupyter',
+    '/jupyter/lab',
+    '/rstudio',
+    '/rstudio/session',
+    '/ide',
+    '/ide/workspace',
+    '/third-party',
+    '/third-party/ext',
+    '/%76scode',
+    '/%76scode/static/workbench.js',
+    '//code-server',
+    '//code-server/proxy/8080',
+  ];
+
+  for (const pathname of bypassPaths) {
+    assert.equal(
+      mod.isForbiddenSameOriginProxyPath(pathname),
+      true,
+      `isForbiddenSameOriginProxyPath deve bloquear ${pathname}`,
+    );
+    const res = mod.middleware(new NextRequest(`http://studio.localhost:3003${pathname}`));
+    assert.equal(res.status, 403, `caminho ${pathname} deve retornar 403 fail-closed`);
+    const body = await res.json();
+    assert.equal(body.error, 'FORBIDDEN_SAME_ORIGIN_PROXY');
+    assert.equal(body.invariant, 'SA-I13');
+  }
+
+  assert.equal(
+    mod.isForbiddenSameOriginProxyPath('/%E0%A4%A'),
+    true,
+    'URI malformada deve falhar em modo fail-closed',
+  );
+  assert.equal(mod.isForbiddenSameOriginProxyPath('/usf'), false);
 });
 
 test('SA-I13: isLocalhostHostname e isWorkspaceSubdomainHost validam RFC 6761 e rejeitam hosts malformados', async () => {
