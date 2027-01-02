@@ -350,7 +350,7 @@ export function ApiKeysTab() {
           width: '1px',
           height: '1px',
           padding: 0,
-          margin: '-1px',
+          margin: 0,
           overflow: 'hidden',
           clip: 'rect(0, 0, 0, 0)',
           whiteSpace: 'nowrap',
@@ -428,7 +428,7 @@ export function ApiKeysTab() {
                 flexWrap: 'wrap',
               }}
             >
-              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--arkhe-pass)' }}>
+              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--arkhe-pass)' }}>
                 Exemplo rápido para POST /v1/verify
               </span>
               <button
@@ -444,13 +444,13 @@ export function ApiKeysTab() {
               className="mono"
               style={{
                 margin: 0,
-                padding: '12px 14px',
+                padding: '12px 16px',
                 borderRadius: '8px',
                 background: 'var(--arkhe-surface-lowest)',
                 border: '1px solid var(--arkhe-pass-border)',
                 color: 'var(--arkhe-on-surface)',
                 overflowX: 'auto',
-                fontSize: '12px',
+                fontSize: '13px',
                 lineHeight: 1.6,
               }}
             >
@@ -565,7 +565,7 @@ export function ApiKeysTab() {
           <div>
             <h2>Chaves de API do tenant</h2>
             {secretProvider ? (
-              <p className="api-key-col-muted" style={{ margin: '4px 0 0', fontSize: '12px' }}>
+              <p className="api-key-col-muted" style={{ margin: '4px 0 0', fontSize: '13px' }}>
                 {secretProvider.provider === 'infisical' && secretProvider.enabled
                   ? secretProvider.ready
                     ? `Cofre Infisical ativo (${secretProvider.environment ?? 'produção'} · ${secretProvider.secretPath ?? '/arkhe/api-keys'})`
@@ -823,15 +823,15 @@ export function ApiKeysTab() {
         {pendingAction ? (
           <>
             <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '8px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
                 <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Nome</dt>
                 <dd style={{ margin: 0, fontWeight: 600 }}>{pendingAction.item.name}</dd>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '8px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
                 <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Prefixo</dt>
                 <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.keyPrefix}...</dd>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '8px 0' }}>
                 <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Assento</dt>
                 <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.seat}</dd>
               </div>
@@ -842,8 +842,8 @@ export function ApiKeysTab() {
                 <p
                   role="alert"
                   style={{
-                    margin: '0 0 18px',
-                    padding: '12px 14px',
+                    margin: '0 0 16px',
+                    padding: '12px 16px',
                     borderRadius: '8px',
                     background: 'var(--arkhe-fail-bg)',
                     color: 'var(--arkhe-fail)',
@@ -875,7 +875,7 @@ export function ApiKeysTab() {
               </>
             ) : (
               <>
-                <p style={{ margin: '0 0 14px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
+                <p style={{ margin: '0 0 16px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
                   Uma nova chave ativa será emitida imediatamente. Escolha por quanto tempo a chave
                   anterior permanecerá válida durante a migração.
                 </p>
@@ -890,7 +890,7 @@ export function ApiKeysTab() {
                     value={String(rotateGraceSeconds)}
                     disabled={busy}
                     onChange={event => setRotateGraceSeconds(Number(event.target.value))}
-                    style={{ display: 'block', width: '100%', marginTop: '6px' }}
+                    style={{ display: 'block', width: '100%', marginTop: '8px' }}
                   >
                     {ROTATE_GRACE_OPTIONS.map(option => (
                       <option key={option.value} value={String(option.value)}>

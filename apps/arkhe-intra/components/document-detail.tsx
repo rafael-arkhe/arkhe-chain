@@ -621,7 +621,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
                         <span>Revisão v{cycle.revision}</span>
                         <span
                           className="archived-cycle-digest"
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
                         >
                           <span className="mono" title={cycle.digest}>
                             {cycle.digest.slice(0, 10)}…

@@ -23,6 +23,10 @@ export const FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES: readonly string[] = Object.fr
   '/vscode',
   '/code-server',
   '/ide-proxy',
+  '/jupyter',
+  '/rstudio',
+  '/ide',
+  '/third-party',
   '/proxy',
   '/_proxy',
 ]);
@@ -39,8 +43,14 @@ export function isWorkspaceSubdomainHost(hostname: string | undefined): boolean 
 }
 
 export function isForbiddenSameOriginProxyPath(pathname: string | undefined): boolean {
-  if (!pathname) return false;
-  const normalized = pathname.trim().toLowerCase();
+  if (typeof pathname !== 'string' || pathname.trim().length === 0) return false;
+  let decoded = pathname.trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    return true;
+  }
+  const normalized = `/${decoded.replace(/^\/+/, '').replace(/\/+/g, '/').toLowerCase()}`;
   return FORBIDDEN_SAME_ORIGIN_PROXY_PREFIXES.some(
     prefix => normalized === prefix || normalized.startsWith(`${prefix}/`),
   );
