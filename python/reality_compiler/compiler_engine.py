@@ -152,6 +152,8 @@ class EpistemicCategory(Enum):
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", flags=re.ASCII)
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z", flags=re.ASCII)
+_UNICODE_LINE_BREAK_CHARS = frozenset("\u0085\u2028\u2029")
+
 
 _SAFE_MATH_FUNCS: Mapping[str, Callable[[float], float]] = {
     "abs": abs,
@@ -184,7 +186,7 @@ def _sha256_text(text: str) -> str:
 
 
 def _contains_ascii_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _UNICODE_LINE_BREAK_CHARS for ch in value)
 
 
 def _is_finite_real_number(value: object) -> bool:
@@ -2105,7 +2107,7 @@ class VerifiedCompiler:
             raise CompilationVerificationError("model_id deve ser não vazio.")
         if _contains_ascii_control_chars(model_spec.model_id):
             raise CompilationVerificationError(
-                "model_id não pode conter caracteres de controle ASCII."
+                "model_id não pode conter caracteres de controle ASCII ou quebras de linha."
             )
         if not isinstance(model_spec.name, str) or not _IDENT_RE.fullmatch(model_spec.name):
             raise CompilationVerificationError(
@@ -2115,7 +2117,7 @@ class VerifiedCompiler:
             raise CompilationVerificationError("expression deve ser não vazia.")
         if _contains_ascii_control_chars(model_spec.expression):
             raise CompilationVerificationError(
-                "expression não pode conter caracteres de controle ASCII."
+                "expression não pode conter caracteres de controle ASCII ou quebras de linha."
             )
         if (
             not isinstance(model_spec.input_var, str)
@@ -2156,8 +2158,10 @@ class VerifiedCompiler:
             raise CompilationVerificationError(
                 "uncertainty_band deve ser numérico real finito (bool proibido) e >= 0."
             )
-        if not _is_strict_int(model_spec.qubits):
-            raise CompilationVerificationError("qubits deve ser inteiro estrito (bool proibido).")
+        if not _is_strict_int(model_spec.qubits) or model_spec.qubits < 0:
+            raise CompilationVerificationError(
+                "qubits deve ser inteiro estrito >= 0 (bool proibido)."
+            )
         if (
             target in {CompilationTarget.OPENQASM_3, CompilationTarget.QIR}
             and model_spec.qubits < 1
@@ -2175,6 +2179,8 @@ class VerifiedCompiler:
                 raise CompilationVerificationError(
                     "Amostra de referência deve conter valores numéricos reais finitos (bool proibido)."
                 )
+        if not isinstance(model_spec.uses_approximation, bool):
+            raise CompilationVerificationError("uses_approximation deve ser booleano.")
         if any(
             not isinstance(item, str) or not item.strip() or _contains_ascii_control_chars(item)
             for item in model_spec.declared_approximations

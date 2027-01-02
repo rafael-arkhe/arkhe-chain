@@ -1020,3 +1020,66 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
     assert proc.returncode == 0, (
         f"Falha na ponte Eixo 4 Bloco B -> Bloco A sem numpy (-O): {proc.stderr or proc.stdout}"
     )
+
+
+def test_action_gate_reality_adapter_blocks_hmac_pipe_delimiter_collision() -> None:
+    """Consumidor da fronteira ActionGate -> Reality Compiler rejeita forjamento por colisão de delimitador '|'."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionMode,
+        ModelSpec,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        action_scope="a|b",
+    )
+    adapter = ActionGateRealityCompilerAdapter(
+        action_gate_client=client,
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    legit_sig = adapter.engine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="action_gate:0x11",
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=legit_sig,
+        approved_by="action_gate:0x11",
+    )
+    spec = ModelSpec(
+        model_id="thermal-chamber-v1",
+        name="ThermalChamber",
+        expression="2.0 * x",
+    )
+    actuator_calls = 0
+
+    def physical_executor(_spec: object, xs: list[float]) -> list[tuple[float, float]]:
+        nonlocal actuator_calls
+        actuator_calls += 1
+        return [(float(x), float(x) * 2.0) for x in xs]
+
+    with pytest.raises(UnauthorizedPhysicalExecutionError, match="assinatura"):
+        adapter.engine.execute(
+            spec,
+            [1.0],
+            ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+            authorization=forged_auth,
+            required_scope="b",
+            now_utc=fixed_now,
+            physical_executor=physical_executor,
+        )
+    assert actuator_calls == 0
