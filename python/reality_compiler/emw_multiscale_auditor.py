@@ -1056,26 +1056,6 @@ class EmwMultiscaleAuditor:
 
         is_synthetic = origin in SYNTHETIC_ORIGINS
 
-        # Trava fail-closed EMW-I05 (sem assert): impede promoção de compósito disperso em
-        # parafina de bancada (paraffin_lab_composite) ou simulação a qualificação operacional
-        # (qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA).
-        if (
-            spec.specimen_matrix is SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and spec.operational_qualification_claimed
-        ):
-            raise EpistemicLaunderingError(
-                "Bloqueio fail-closed EMW-I05: medição VNA em compósito disperso em parafina "
-                "de bancada (specimen_matrix='paraffin_lab_composite') não pode ser promovida "
-                "a revestimento ou componente estrutural qualificado em ambiente operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-        if is_synthetic and spec.operational_qualification_claimed:
-            raise EpistemicLaunderingError(
-                f"Bloqueio fail-closed EMW-I05: evidência sintética/simulada "
-                f"(origin={origin.value!r}) não pode reivindicar qualificação operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-
         samples: list[SParameterSample] = []
         violations: list[str] = []
         max_passivity_sum = 0.0
@@ -1183,7 +1163,7 @@ class EmwMultiscaleAuditor:
                     raise OperationalQualificationError(" ".join(emw_i05_violations))
                 violations.extend(emw_i05_violations)
 
-        authorized_by_test_matrix = bool(
+        operational_qualification_authorized = bool(
             spec.claim_operational_qualification
             and not emw_i05_violations
             and not is_synthetic
@@ -1192,13 +1172,6 @@ class EmwMultiscaleAuditor:
             and spec.is_structurally_qualified_matrix
             and spec.environmental_qualification.is_fully_qualified
             and not paraffin_hint
-        )
-        authorized_by_specimen_matrix = bool(
-            spec.operational_qualification_claimed
-            and not is_synthetic
-            and spec.specimen_matrix is not SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and passive
-            and rozanov.compliant
         )
 
         epistemic_category = (
@@ -1209,16 +1182,6 @@ class EmwMultiscaleAuditor:
             if (passive and rozanov.compliant and not emw_i05_violations)
             else EpistemicMaturity.FALSIFIED
         )
-        if spec.claim_operational_qualification and spec.operational_qualification_claimed:
-            operational_qualification_authorized = (
-                authorized_by_test_matrix and authorized_by_specimen_matrix
-            )
-        elif spec.claim_operational_qualification:
-            operational_qualification_authorized = authorized_by_test_matrix
-        elif spec.operational_qualification_claimed:
-            operational_qualification_authorized = authorized_by_specimen_matrix
-        else:
-            operational_qualification_authorized = False
 
         timestamp_utc = observed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         envelope_payload: dict[str, Any] = {
@@ -1229,8 +1192,6 @@ class EmwMultiscaleAuditor:
             "is_synthetic": is_synthetic,
             "epistemic_governance": {
                 "invariant_id": "EMW-I05",
-                "specimen_matrix": spec.specimen_matrix.value,
-                "operational_qualification_claimed": spec.operational_qualification_claimed,
                 "test_matrix_type": spec.test_matrix_type.value,
                 "claim_operational_qualification": spec.claim_operational_qualification,
                 "operational_qualification_authorized": operational_qualification_authorized,
@@ -1255,7 +1216,7 @@ class EmwMultiscaleAuditor:
                     "thickness_mm": spec.thickness_mm,
                     "static_permeability": spec.static_permeability,
                     "pec_backed": spec.pec_backed,
-                    "specimen_matrix": spec.specimen_matrix.value,
+                    "test_matrix_type": spec.test_matrix_type.value,
                 },
             },
             "uncertainty_propagation": {
@@ -1291,9 +1252,7 @@ class EmwMultiscaleAuditor:
             "source_format": source_format.value,
             "parser_metadata": parser_metadata,
             "emw_invariant": "EMW-I05",
-            "specimen_matrix": spec.specimen_matrix.value,
             "test_matrix_type": spec.test_matrix_type.value,
-            "operational_qualification_claimed": spec.operational_qualification_claimed,
             "claim_operational_qualification": spec.claim_operational_qualification,
             "operational_qualification_authorized": operational_qualification_authorized,
             "industrial_qualification_boundary": "MT50apLf6HA",
