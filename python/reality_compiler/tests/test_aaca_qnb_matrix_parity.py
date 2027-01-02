@@ -498,6 +498,38 @@ def test_validate_matrix_rejects_missing_or_invalid_experiment_subdomain_id() ->
         validator.validate_matrix(wrong_namespace)
 
 
+def test_validate_matrix_rejects_experiment_subdomain_id_and_namespace_collision() -> None:
+    """Falha fail-closed para `subdomain_id` ausente/inválido ou colisão semântica `QNB-01` em `experiments`."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. subdomain_id fora da matriz fechada QNB-01..QNB-08
+    invalid_subdomain = copy.deepcopy(matrix)
+    invalid_subdomain["experiments"][0]["subdomain_id"] = "QNB-99"
+    with pytest.raises(QnbMatrixValidationError, match=r"experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(invalid_subdomain)
+
+    # 2. subdomain_id ausente
+    missing_subdomain = copy.deepcopy(matrix)
+    del missing_subdomain["experiments"][0]["subdomain_id"]
+    with pytest.raises(QnbMatrixValidationError, match=r"experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(missing_subdomain)
+
+    # 3. Colisão semântica: experiment_id reutilizando namespace de subdomains (QNB-01)
+    namespace_collision = copy.deepcopy(matrix)
+    namespace_collision["experiments"][0]["experiment_id"] = "QNB-01"
+    with pytest.raises(QnbMatrixValidationError, match=r"colisão semântica proibida"):
+        validator.validate_matrix(namespace_collision)
+
+    # 4. Perfil D02 submetido com experiment_id legado (QNB-01) rejeitado fail-closed
+    valid_profile = _build_valid_d02_profile(matrix, "QNB-BENCH-01")
+    legacy_id_profile = D02PhysicalStatisticalProfile(
+        **{**valid_profile.__dict__, "experiment_id": "QNB-01"}
+    )
+    with pytest.raises(QnbMatrixValidationError, match=r"QNB-BENCH-01\.\.QNB-BENCH-08"):
+        validator.cross_validate_d02_profile(matrix, legacy_id_profile)
+
+
 def test_validate_matrix_rejects_canonical_subdomain_name_and_experiment_subdomain_id_mutations() -> (
     None
 ):

@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sign } from 'node:crypto';
 const root = fileURLToPath(new URL('..', import.meta.url));
-const output = join(root, 'arkhe-enterprise/validation/2026-10-23/resilience-standalone');
+const output = join(root, 'apps/arkhe-enterprise/docs/validation/2026-10-23/resilience-standalone');
 mkdirSync(output, { recursive: true });
 const engine = process.env.ARKHE_CONTAINER_ENGINE || 'podman';
 const prefix = engine === 'podman' ? ['--connection', 'arkhe-runtime'] : [];

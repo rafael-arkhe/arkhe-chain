@@ -387,6 +387,11 @@ class AacaQnbMatrixValidator:
             exp_path = f"$.experiments[{idx}]"
             exp = _require_mapping(raw_exp, exp_path)
             exp_id = _require_non_empty_str(exp.get("experiment_id"), f"{exp_path}.experiment_id")
+            if exp_id in valid_subdomains:
+                _fail_matrix(
+                    f"colisão semântica proibida: {exp_path}.experiment_id ({exp_id!r}) não pode "
+                    "reutilizar namespace de subdomains (QNB-01..QNB-08)."
+                )
             seen_ids.append(exp_id)
             exp_subdomain_id = _require_non_empty_str(
                 exp.get("subdomain_id"), f"{exp_path}.subdomain_id"

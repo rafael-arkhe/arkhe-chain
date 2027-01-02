@@ -616,9 +616,9 @@ def inspect_salesforce_bridge(root: Path) -> dict[str, Any]:
         (root / rel).is_file()
         for rel in (
             SALESFORCE_ROOT_WORKFLOW_REL,
-            "integration/arkhe-crm-bridge/salesforce/package.json",
-            "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
-            "integration/arkhe-crm-bridge/Cargo.toml",
+            "integrations/arkhe-crm-bridge/salesforce/package.json",
+            "integrations/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
+            "integrations/arkhe-crm-bridge/Cargo.toml",
         )
     )
 

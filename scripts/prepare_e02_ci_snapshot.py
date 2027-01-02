@@ -22,7 +22,7 @@ def copy(relative):
 
 for crate in [
     "kernel/arkhe-core",
-    "integration/auth-md",
+    "integrations/auth-md",
     "verification/crates/arkhe-verify-core",
     "verification/crates/arkhe-verify-wasm",
 ]:
@@ -85,7 +85,7 @@ start = cargo.index("members = [")
 end = cargo.index("]", start) + 1
 cargo = (
     cargo[:start]
-    + 'members = ["kernel/arkhe-core", "integration/auth-md", "verification/crates/arkhe-verify-core", "verification/crates/arkhe-verify-wasm"]'
+    + 'members = ["kernel/arkhe-core", "integrations/auth-md", "verification/crates/arkhe-verify-core", "verification/crates/arkhe-verify-wasm"]'
     + cargo[end:]
 )
 (OUT / "Cargo.toml").write_text(cargo, encoding="utf-8")

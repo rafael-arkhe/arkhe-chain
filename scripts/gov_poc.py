@@ -47,7 +47,7 @@ def main():
             ]
             + suffix,
         )
-        expected = (ROOT / "integration/arkhe-gov/fixtures" / filename).read_text()
+        expected = (ROOT / "integrations/arkhe-gov/fixtures" / filename).read_text()
         if (
             actual.strip() != expected.strip()
             if name == "trust"
@@ -67,7 +67,7 @@ def main():
         ],
     )
     if json.loads(lifecycle) != json.loads(
-        (ROOT / "integration/arkhe-gov/fixtures/lifecycle-synthetic.json").read_text()
+        (ROOT / "integrations/arkhe-gov/fixtures/lifecycle-synthetic.json").read_text()
     ):
         raise SystemExit("FAIL lifecycle fixture drift")
     run("native-release-policy", [sys.executable, "scripts/check_gov_release.py"])
@@ -83,9 +83,9 @@ def main():
         [
             "node",
             "--test",
-            "integration/arkhe-gov/offline.test.mjs",
-            "integration/arkhe-gov/lifecycle.test.mjs",
-            "integration/arkhe-gov/rekor.test.mjs",
+            "integrations/arkhe-gov/offline.test.mjs",
+            "integrations/arkhe-gov/lifecycle.test.mjs",
+            "integrations/arkhe-gov/rekor.test.mjs",
         ],
     )
     paths = [
@@ -93,13 +93,13 @@ def main():
         "verification/crates/arkhe-verify-core/src/gov_lifecycle.rs",
         "verification/crates/arkhe-verify-core/tests/gov_lifecycle.rs",
         "scripts/check_gov_release.py",
-        "integration/arkhe-gov/prepare-rekor.mjs",
-        "integration/arkhe-gov/lifecycle.test.mjs",
-        "integration/arkhe-gov/rekor.test.mjs",
+        "integrations/arkhe-gov/prepare-rekor.mjs",
+        "integrations/arkhe-gov/lifecycle.test.mjs",
+        "integrations/arkhe-gov/rekor.test.mjs",
         "verification/crates/arkhe-verify-core/src/gov.rs",
         "verification/crates/arkhe-verify-core/examples/gov_fixture.rs",
         "verification/crates/arkhe-verify-wasm/src/lib.rs",
-        "integration/arkhe-gov/offline.test.mjs",
+        "integrations/arkhe-gov/offline.test.mjs",
         "verification/crates/arkhe-verify-core/tests/gov_offline.rs",
         "scripts/gov_poc.py",
     ]
@@ -109,7 +109,7 @@ def main():
         "docs/evidence/gov/2026-10-21/besu-chain-snapshot.json",
     ]
     paths += [
-        p.relative_to(ROOT).as_posix() for p in (ROOT / "integration/arkhe-gov/fixtures").glob("*")
+        p.relative_to(ROOT).as_posix() for p in (ROOT / "integrations/arkhe-gov/fixtures").glob("*")
     ]
     result = {
         "scope": "synthetic credential evidence; not CIN identity verification",

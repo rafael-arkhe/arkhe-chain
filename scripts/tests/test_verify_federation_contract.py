@@ -25,8 +25,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 import verify_federation_contract as contract  # noqa: E402
 import verify_photonic_receipt_v1_h5 as photonic_wrapper  # noqa: E402
 
-PROTO_REL = Path("integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto")
-LIB_RS_REL = Path("integration/arkhe-federation-proto/src/lib.rs")
+PROTO_REL = Path("integrations/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto")
+LIB_RS_REL = Path("integrations/arkhe-federation-proto/src/lib.rs")
 COMPOSE_REL = Path("deploy/federation/docker-compose.yml")
 
 _OOD_HOLD_MESSAGES = {
@@ -123,7 +123,7 @@ def _init_chain_fixture(
 
     _write_file(
         chain_dir,
-        "integration/arkhe-federation-proto/Cargo.toml",
+        "integrations/arkhe-federation-proto/Cargo.toml",
         '[package]\nname = "arkhe-federation-proto"\nversion = "0.1.0"\n',
     )
     _git(chain_dir, "add", ".")
@@ -1946,7 +1946,7 @@ class VerifyFederationContractTests(unittest.TestCase):
             _write_file(chain_dir, str(LIB_RS_REL), "pub use pb::{OodHoldState};\n")
             _write_file(
                 chain_dir,
-                "integration/arkhe-federation-proto/Cargo.toml",
+                "integrations/arkhe-federation-proto/Cargo.toml",
                 '[package]\nname = "arkhe-federation-proto"\nversion = "0.1.0"\n',
             )
             _write_file(chain_dir, str(COMPOSE_REL), "services: {}\n")
@@ -1967,13 +1967,13 @@ class VerifyFederationContractTests(unittest.TestCase):
             _git(chain_dir, "commit", "-m", "feat: update canonical proto contract")
             contract_sha = _git(chain_dir, "rev-parse", "HEAD")
 
-            # Commit 3 altera apenas `integration/arkhe-federation-proto/Cargo.toml` (Dependabot).
+            # Commit 3 altera apenas `integrations/arkhe-federation-proto/Cargo.toml` (Dependabot).
             _write_file(
                 chain_dir,
-                "integration/arkhe-federation-proto/Cargo.toml",
+                "integrations/arkhe-federation-proto/Cargo.toml",
                 '[package]\nname = "arkhe-federation-proto"\nversion = "0.1.1"\n',
             )
-            _git(chain_dir, "add", "integration/arkhe-federation-proto/Cargo.toml")
+            _git(chain_dir, "add", "integrations/arkhe-federation-proto/Cargo.toml")
             _git(chain_dir, "commit", "-m", "chore(deps): bump x509-parser in Cargo.toml")
             manifest_sha = _git(chain_dir, "rev-parse", "HEAD")
 

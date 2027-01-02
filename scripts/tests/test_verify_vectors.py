@@ -1496,7 +1496,7 @@ class VerifyVectorsContractTests(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "Violações fail-closed detectadas via AST em integration/arkhe-rbb/python/reference_vectors.py:\n"
+            "Violações fail-closed detectadas via AST em integrations/arkhe-rbb/python/reference_vectors.py:\n"
             + "\n".join(violations),
         )
 

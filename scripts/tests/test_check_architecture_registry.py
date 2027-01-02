@@ -2175,7 +2175,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertIn("arkhe-federation-proto", registry["reserved_crates"])
         spec = registry["reserved_crates"]["arkhe-federation-proto"]
         self.assertEqual(spec["owner_repo"], "rafael-arkhe/arkhe-chain")
-        self.assertEqual(spec["canonical_path"], "integration/arkhe-federation-proto")
+        self.assertEqual(spec["canonical_path"], "integrations/arkhe-federation-proto")
         self.assertEqual(spec["min_rev"], canonical_rev)
         self.assertEqual(spec["layer"], "integration")
 

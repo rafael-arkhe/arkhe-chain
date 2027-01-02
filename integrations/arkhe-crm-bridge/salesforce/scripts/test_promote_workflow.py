@@ -33,11 +33,11 @@ class SalesforcePromoteWorkflowTests(unittest.TestCase):
     def test_workflow_sets_working_directory_and_root_evidence_upload_path(self) -> None:
         text = ROOT_PROMOTE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn(
-            "working-directory: integration/arkhe-crm-bridge/salesforce",
+            "working-directory: integrations/arkhe-crm-bridge/salesforce",
             text,
         )
         self.assertIn(
-            "path: integration/arkhe-crm-bridge/salesforce/evidence/",
+            "path: integrations/arkhe-crm-bridge/salesforce/evidence/",
             text,
         )
         self.assertIn("if-no-files-found: warn", text)
