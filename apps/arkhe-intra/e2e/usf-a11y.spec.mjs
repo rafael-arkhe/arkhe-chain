@@ -510,14 +510,16 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     }
   });
 
-  test('EpistemicTopBar fail-closed (BitLLM: UNPROBED_OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
+  test('EpistemicTopBar fail-closed (BitLLM: OFFLINE) e CommandPalette (Ctrl+K) cumprem WCAG 2.2 AA', async ({ page }) => {
     await loginAs(page, 'owner', '/usf');
 
     const topBar = page.getByTestId('epistemic-topbar');
     await expect(topBar).toBeVisible();
-    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'OFFLINE');
     await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
-    await expect(topBar).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-operational-profile', 'DEGRADED');
+    await expect(topBar).toContainText('BitLLM: OFFLINE');
+    await expect(topBar).toContainText('Perfil: DEGRADED');
     await expect(topBar).toContainText('Freeze Gate: NOT_AUTHORIZED');
     await expect(topBar).toContainText('Sem autoridade de segurança');
 
@@ -536,7 +538,7 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Enter');
     const blockedAlert = page.getByTestId('command-palette-blocked-alert');
     await expect(blockedAlert).toBeVisible();
-    await expect(blockedAlert).toContainText('BitLLM: UNPROBED_OFFLINE');
+    await expect(blockedAlert).toContainText('BitLLM: OFFLINE');
 
     await assertNoWcag22AaViolations(page, '/usf EpistemicTopBar + CommandPalette aberta');
 
@@ -565,7 +567,8 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     const topBar = page.getByTestId('epistemic-topbar');
     await expect(topBar).toBeVisible();
     await expect(topBar).toHaveAttribute('data-freeze-gate', 'NOT_AUTHORIZED');
-    await expect(topBar).toHaveAttribute('data-bitllm-status', 'UNPROBED_OFFLINE');
+    await expect(topBar).toHaveAttribute('data-bitllm-status', 'OFFLINE');
+    await expect(topBar).toHaveAttribute('data-operational-profile', 'DEGRADED');
     await expect(page.getByTestId('epistemic-workspace-id')).toHaveAttribute(
       'data-workspace-id',
       'ws-local-default',

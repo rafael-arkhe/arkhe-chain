@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
@@ -878,13 +879,9 @@ def test_codesign_budget_negative_vectors_fail_closed(
 @pytest.mark.quantum
 def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() -> None:
     """Teste consumidor: adaptadores, QPE e pipeline QML em arkhe-rf emitem QG-2/QNT-08 válido."""
-    import numpy as np
-
     qiskit = pytest.importorskip("qiskit")
     qiskit_aer_noise = pytest.importorskip("qiskit_aer.noise")
-    QuantumCircuit = qiskit.QuantumCircuit
-    NoiseModel = qiskit_aer_noise.NoiseModel
-    depolarizing_error = qiskit_aer_noise.depolarizing_error
+    import numpy as np
 
     from arkhe_rf.qpe_estimator import run_qpe, run_qpe_with_plasma_noise
     from arkhe_rf.quantum_envelope import (
@@ -896,13 +893,13 @@ def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() 
     from arkhe_rf.quantum_pipeline import QuantumSVMPipeline, VQClassifier
 
     schema_validator = jsonschema.Draft202012Validator(_load_schema())
-    qc = QuantumCircuit(2, 2)
+    qc = qiskit.QuantumCircuit(2, 2)
     qc.h(0)
     qc.cx(0, 1)
     qc.measure([0, 1], [0, 1])
 
-    noise = NoiseModel()
-    noise.add_all_qubit_quantum_error(depolarizing_error(0.01, 1), ["h", "x"])
+    noise = qiskit_aer_noise.NoiseModel()
+    noise.add_all_qubit_quantum_error(qiskit_aer_noise.depolarizing_error(0.01, 1), ["h", "x"])
 
     _, env_sv = StatevectorSamplerAdapter().run(qc, shots=64, seed=7)
     _, env_aer = AerSimulatorAdapter(noise_model=noise, calibration_timestamp="2026-12-30T12:00:00Z").run(
@@ -934,3 +931,21 @@ def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() 
         assert env["payload"]["timing_breakdown"]["T_total"] >= 0.0
         assert env["payload"]["codesign_budget"]["physical_qubits"] >= 1
         assert env["payload"]["codesign_budget"]["logical_qubits"] >= 1
+
+
+def test_optional_qiskit_imports_use_importorskip() -> None:
+    """Contrato do perfil leve (`arkhe-rf-tests`): `qiskit`/`qiskit_aer` só via `pytest.importorskip`."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    direct_imports: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".", 1)[0] in {"qiskit", "qiskit_aer"}:
+                    direct_imports.append(f"linha {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".", 1)[0] in {"qiskit", "qiskit_aer"}:
+                direct_imports.append(f"linha {node.lineno}: from {node.module} import ...")
+    assert not direct_imports, (
+        "Imports diretos de qiskit/qiskit_aer quebram o perfil leve `arkhe-rf-tests`; "
+        f"use `pytest.importorskip(...)`: {direct_imports}"
+    )

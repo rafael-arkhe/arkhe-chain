@@ -328,6 +328,112 @@ class PreregCiGuardTests(unittest.TestCase):
     def test_ci_fails_when_signature_tampered_or_base_ref_invalid(self) -> None:
         test_ci_fails_when_signature_tampered_or_base_ref_invalid()
 
+    def test_rejects_duplicate_json_keys_nfc_collision_and_nonfinite_constants(self) -> None:
+        """Rejeita fail-closed (F0.1) chaves duplicadas, colisão NFC e constantes não-finitas."""
+        protocol_rel = "docs/preregistration/protocol.json"
+        signing_key = _create_signing_key()
+        manifest = _build_signed_manifest(
+            protocol_id="f01-strict-json-test",
+            locked_files={protocol_rel: _sha256_bytes(b'{"seeds": 20}\n')},
+            signing_key=signing_key,
+        )
+        valid_json = json.dumps(manifest)
+        manifest_path = "docs/preregistration/f01.prereg.manifest.json"
+
+        # 1. Chave duplicada ("status": "draft", ..., "status": "locked")
+        dup_key_json = '{"status":"draft",' + valid_json[1:]
+        parsed_dup, dup_violations = guard.parse_prereg_protocol_manifest(
+            dup_key_json, manifest_path
+        )
+        self.assertIsNone(parsed_dup)
+        self.assertIn(guard.PREREG_MANIFEST_INVALID_JSON, {v.code for v in dup_violations})
+
+        # 2. Colisão Unicode NFC em chaves JSON
+        nfc_json = '{"caf\\u00e9":1,"cafe\\u0301":2,' + valid_json[1:]
+        parsed_nfc, nfc_violations = guard.parse_prereg_protocol_manifest(nfc_json, manifest_path)
+        self.assertIsNone(parsed_nfc)
+        self.assertIn(guard.PREREG_MANIFEST_INVALID_JSON, {v.code for v in nfc_violations})
+
+        # 3. Constante não-finita (NaN / Infinity)
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                nonfinite_json = f'{{"extra_metric":{token},' + valid_json[1:]
+                parsed_nf, nf_violations = guard.parse_prereg_protocol_manifest(
+                    nonfinite_json, manifest_path
+                )
+                self.assertIsNone(parsed_nf)
+                self.assertIn(guard.PREREG_MANIFEST_INVALID_JSON, {v.code for v in nf_violations})
+
+    def test_rejects_trailing_newline_in_signed_commit_sha_and_locked_file_digest(self) -> None:
+        """Rejeita fail-closed (V-01) quebra de linha final em signed_commit_sha e locked_files."""
+        protocol_rel = "docs/preregistration/protocol.json"
+        valid_digest = _sha256_bytes(b'{"seeds": 20}\n')
+        signing_key = _create_signing_key()
+        manifest_path = "docs/preregistration/newline.prereg.manifest.json"
+
+        # 1. signed_commit_sha terminado em \n
+        manifest_bad_commit = _build_signed_manifest(
+            protocol_id="v01-newline-commit",
+            locked_files={protocol_rel: valid_digest},
+            signing_key=signing_key,
+            signed_commit_sha=("a" * 40) + "\n",
+        )
+        parsed_commit, commit_violations = guard.parse_prereg_protocol_manifest(
+            json.dumps(manifest_bad_commit), manifest_path
+        )
+        self.assertIsNone(parsed_commit)
+        self.assertIn(guard.PREREG_MANIFEST_SCHEMA_INVALID, {v.code for v in commit_violations})
+
+        # 2. locked_files[path] terminado em \n
+        manifest_bad_locked = _build_signed_manifest(
+            protocol_id="v01-newline-locked",
+            locked_files={protocol_rel: valid_digest + "\n"},
+            signing_key=signing_key,
+        )
+        parsed_locked, locked_violations = guard.parse_prereg_protocol_manifest(
+            json.dumps(manifest_bad_locked), manifest_path
+        )
+        self.assertIsNone(parsed_locked)
+        self.assertIn(guard.PREREG_MANIFEST_SCHEMA_INVALID, {v.code for v in locked_violations})
+
+    def test_rejects_ed25519_hex_with_whitespace_or_uppercase(self) -> None:
+        """Rejeita fail-closed (V-01) signer_pubkey_hex/signature_hex com whitespace ou hex A-F."""
+        protocol_rel = "docs/preregistration/protocol.json"
+        signing_key = _create_signing_key()
+        manifest = _build_signed_manifest(
+            protocol_id="v01-hex-strict",
+            locked_files={protocol_rel: _sha256_bytes(b'{"seeds": 20}\n')},
+            signing_key=signing_key,
+        )
+        digest = manifest["manifest_sha256"]
+        pubkey_hex = manifest["signature"]["signer_pubkey_hex"]
+        sig_hex = manifest["signature"]["signature_hex"]
+        manifest_path = "docs/preregistration/hex.prereg.manifest.json"
+
+        bad_pairs = [
+            ("pubkey_whitespace", f"{pubkey_hex[:32]} {pubkey_hex[32:]}", sig_hex),
+            ("sig_whitespace", pubkey_hex, f"{sig_hex[:64]} {sig_hex[64:]}"),
+            ("pubkey_uppercase", pubkey_hex.upper(), sig_hex),
+            ("sig_uppercase", pubkey_hex, sig_hex.upper()),
+            ("pubkey_trailing_newline", pubkey_hex + "\n", sig_hex),
+            ("sig_trailing_newline", pubkey_hex, sig_hex + "\n"),
+        ]
+        for label, bad_pub, bad_sig in bad_pairs:
+            with self.subTest(case=label):
+                self.assertIs(
+                    guard._verify_prereg_ed25519_signature(bad_pub, bad_sig, digest),
+                    False,
+                    msg=f"_verify_prereg_ed25519_signature deveria rejeitar {label}",
+                )
+                tampered = json.loads(json.dumps(manifest))
+                tampered["signature"]["signer_pubkey_hex"] = bad_pub
+                tampered["signature"]["signature_hex"] = bad_sig
+                parsed, violations = guard.parse_prereg_protocol_manifest(
+                    json.dumps(tampered), manifest_path
+                )
+                self.assertIsNone(parsed)
+                self.assertIn(guard.PREREG_SIGNATURE_INVALID, {v.code for v in violations})
+
 
 if __name__ == "__main__":
     unittest.main()

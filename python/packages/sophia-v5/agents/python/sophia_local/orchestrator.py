@@ -1,6 +1,6 @@
 """Orquestrador central de agentes locais (Python).
 
-Executa os patches #19–22 em loop (thread), faz a ancoragem na TemporalChain,
+Executa os patches #19–21 em loop (thread), faz a ancoragem na TemporalChain,
 aciona o agente linguístico e expõe um snapshot de estado consumido pelo
 dashboard via socket local.
 """
