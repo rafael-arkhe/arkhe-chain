@@ -2210,4 +2210,77 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(closeBtn!.classList.contains('min-h-6')).toBe(true);
     expect(closeBtn!.classList.contains('preflight-target-min')).toBe(true);
   });
+
+  it('wires (agiActionSubmitted) and (evidenceCopied) from CockpitTabComponent to visible toast feedback', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const openDispatchBtn = el.querySelector<HTMLButtonElement>('[data-testid="agi-open-dispatch-modal-btn"]');
+    expect(openDispatchBtn, 'Botão de despacho AGI deve existir no Cockpit').toBeTruthy();
+    openDispatchBtn!.click();
+    fixture.detectChanges();
+
+    const modal = el.querySelector<HTMLElement>('arkhe-agi-fail-closed-modal');
+    expect(modal, 'Modal AGI fail-closed deve existir no Cockpit').toBeTruthy();
+
+    modal!.setAttribute('tau', 'VERIFIED');
+    modal!.setAttribute('freeze-gate', 'AUTHORIZED');
+    modal!.setAttribute('action-scope', 'usf://agi/preflight/verify');
+    modal!.setAttribute('consent-scope', 'lgpd:auditoria-preflight');
+    modal!.setAttribute('budget-cost', '5');
+    modal!.setAttribute('budget-remaining', '20');
+    modal!.setAttribute('pii-detected', 'false');
+    modal!.setAttribute('safety-veto', 'false');
+    modal!.setAttribute('gates-passed', 'G0,G1,G2,G3,G4,G5');
+
+    const submitBtn = modal!.shadowRoot?.querySelector<HTMLButtonElement>('[data-testid="agi-modal-submit-btn"]');
+    expect(submitBtn, 'Botão de submissão no modal AGI deve existir').toBeTruthy();
+    submitBtn!.click();
+    fixture.detectChanges();
+
+    const toastHost = el.querySelector<HTMLElement>('[data-testid="preflight-toast-host"]');
+    expect(toastHost, 'Toast host deve exibir feedback visível após submissão AGI').toBeTruthy();
+    expect(toastHost!.textContent).toContain('agi-dispatch-action');
+
+    // Testa propagação de (evidenceCopied) com sucesso e com falha
+    const inspector = el.querySelector<HTMLElement>('arkhe-agi-evidence-inspector');
+    expect(inspector, 'Inspetor de evidências AGI deve existir no Cockpit').toBeTruthy();
+
+    const sampleDigest = 'sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+    inspector!.dispatchEvent(
+      new CustomEvent('arkhe-copy', {
+        detail: {jcsSha256: sampleDigest, copied: true},
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    const successToasts = Array.from(el.querySelectorAll<HTMLElement>('[data-testid="toast-item-success"]'));
+    expect(
+      successToasts.some(node => node.textContent?.includes(sampleDigest)),
+      'Toast de sucesso deve exibir o digest JCS copiado',
+    ).toBe(true);
+
+    inspector!.dispatchEvent(
+      new CustomEvent('arkhe-copy', {
+        detail: {jcsSha256: sampleDigest, copied: false},
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    fixture.detectChanges();
+
+    const warningToasts = Array.from(el.querySelectorAll<HTMLElement>('[data-testid="toast-item-warning"]'));
+    expect(
+      warningToasts.some(node => node.textContent?.includes(sampleDigest)),
+      'Toast de aviso deve informar falha na cópia da evidência JCS',
+    ).toBe(true);
+  });
 });
