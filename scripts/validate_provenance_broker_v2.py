@@ -13,7 +13,7 @@ import jsonschema
 from compare_provenance_broker import host_input, node_decisions
 from provenance_broker_decision import decide, digest
 from provenance_broker_host import FrozenHost
-from validate_provenance_broker import _require, load, ordered_unique
+from validate_provenance_broker import _require, decode_strict_hex, load, ordered_unique
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "tests/provenance-broker/v3.1"
@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     manifest = load(DATA / "manifest.json")
+    decode_strict_hex(manifest["v1_manifest_sha256"], expected_bytes=32, label="v1_manifest_sha256")
     _require(
         hashlib.sha256((BASE / "manifest.json").read_bytes()).hexdigest()
         == manifest["v1_manifest_sha256"],
@@ -32,12 +33,10 @@ def main():
     )
     for inventory in [load(BASE / "manifest.json"), manifest]:
         for rel, sha in inventory["files"].items():
+            decode_strict_hex(sha, expected_bytes=32, label=f"manifest sha256 ({rel})")
             path = ROOT / rel
-            _require(
-                path.resolve().is_relative_to(ROOT.resolve()),
-                f"manifest path outside ROOT: {rel}",
-            )
-            _require(hashlib.sha256(path.read_bytes()).hexdigest() == sha, f"manifest: {rel}")
+            _require(path.resolve().is_relative_to(ROOT.resolve()), f"path escapes ROOT: {rel}")
+            _require(hashlib.sha256(path.read_bytes()).hexdigest() == sha, rel)
     profile = load(ROOT / "schemas/provenance-broker/profile-v2.json")
     schema = load(ROOT / "schemas/provenance-broker/fixture-v2.schema.json")
     jsonschema.Draft202012Validator.check_schema(schema)
@@ -58,7 +57,7 @@ def main():
         )
         _require(
             len(json.dumps(f).encode()) <= profile["limits"]["fixture_bytes"],
-            f"{f['fixture_id']}: exceeds fixture_bytes limit",
+            f"{f['fixture_id']}: fixture_bytes limit exceeded",
         )
         ordered_unique(f["chunks"], lambda c: c["chunk_id"])
         body = f["observations"]["bundle"]["body"]
@@ -74,7 +73,7 @@ def main():
         )
         _require(
             sem["support_set_digest"] == digest("SUPPORT", refs) and sem["support_refs"] == refs,
-            f"{f['fixture_id']}: support set mismatch",
+            f"{f['fixture_id']}: support_set mismatch",
         )
         expected = {k: v for k, v in f["expected_output"].items() if k != "material_errors"}
         data = host_input(f)
@@ -86,12 +85,12 @@ def main():
         if expected["delivery"]["outcome"] == "Release":
             _require(
                 host["agent_payload"] == expected["released_payload"],
-                f"{f['fixture_id']}: agent_payload mismatch",
+                f"{f['fixture_id']}: released agent_payload mismatch",
             )
         else:
             _require(
                 host["agent_payload"]["chunks"] == [] and "claim" not in host["agent_payload"],
-                f"{f['fixture_id']}: blocked delivery must omit chunks and claim",
+                f"{f['fixture_id']}: blocked delivery must not release chunks or claim",
             )
         if f["fixture_id"] == "V2-ROLLBACK-VALID-OLD-PROOF":
             # Crypto proof is valid. Only removal of the independent freshness pin changes admission.
@@ -100,11 +99,11 @@ def main():
             unpinned = FrozenHost(relaxed, profile).evaluate_and_release(relaxed["candidate"])
             _require(
                 unpinned["host_audit"]["decision"] == "Admit",
-                "unpinned rollback fixture must admit without freshness pin",
+                "V2-ROLLBACK-VALID-OLD-PROOF: unpinned control must admit",
             )
             _require(
                 actual["applied_rule"] == "STATE_UNAVAILABLE",
-                "pinned rollback fixture must fail with STATE_UNAVAILABLE",
+                "V2-ROLLBACK-VALID-OLD-PROOF: pinned rule must be STATE_UNAVAILABLE",
             )
         rows.append(
             {

@@ -10,6 +10,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import unicodedata
 from copy import deepcopy
 from pathlib import Path
 
@@ -37,8 +38,51 @@ def host_input(fixture):
     return deepcopy({k: fixture[k] for k in HOST_FIELDS if k in fixture})
 
 
+def _ensure_nfc(value, path="$"):
+    if isinstance(value, str):
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError(f"non-NFC Unicode string at {path}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _ensure_nfc(item, f"{path}[{idx}]")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str) or not unicodedata.is_normalized("NFC", k):
+                raise ValueError(f"non-NFC JSON key at {path}: {k!r}")
+            _ensure_nfc(v, f"{path}.{k}")
+
+
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw_text = path.read_text(encoding="utf-8")
+    if raw_text.startswith("\ufeff"):
+        raise ValueError(f"UTF-8 BOM rejected: {path}")
+
+    def pairs(items):
+        out = {}
+        seen_nfc = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError(f"duplicate JSON key in {path}: {k}")
+            if not unicodedata.is_normalized("NFC", k):
+                raise ValueError(f"non-NFC JSON key in {path}: {k!r}")
+            nfc_k = unicodedata.normalize("NFC", k)
+            if nfc_k in seen_nfc:
+                raise ValueError(f"NFC-colliding JSON key in {path}: {k}")
+            seen_nfc[nfc_k] = k
+            out[k] = v
+        return out
+
+    def bad(v):
+        raise ValueError(f"non-integer number in {path}: {v}")
+
+    data = json.loads(
+        raw_text,
+        object_pairs_hook=pairs,
+        parse_float=bad,
+        parse_constant=bad,
+    )
+    _ensure_nfc(data)
+    return data
 
 
 def node_decisions(inputs):
@@ -248,10 +292,13 @@ def main():
         if delivery and actual["delivery"] != {"outcome": delivery[0], "code": delivery[1]}:
             raise AssertionError("delivery: " + name)
         if decision in ("Reject", "Exclude"):
-            assert actual["released_payload"]["chunks"] == []
-            assert "claim" not in actual["released_payload"]
+            if actual["released_payload"]["chunks"] != []:
+                raise AssertionError(f"matrix {name}: negative decision released chunks")
+            if "claim" in actual["released_payload"]:
+                raise AssertionError(f"matrix {name}: negative decision released claim")
         if name == "analysis-changed-claim":
-            assert "semantic" not in actual["released_payload"]
+            if "semantic" in actual["released_payload"]:
+                raise AssertionError(f"matrix {name}: changed claim must omit semantic")
         tests.append({"case": name, "match": True})
     test_run = None
     if args.local_tests:

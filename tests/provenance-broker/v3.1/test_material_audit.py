@@ -3,6 +3,9 @@
 import ast
 import copy
 import importlib.util
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,10 +17,11 @@ spec = importlib.util.spec_from_file_location(
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
-VALIDATOR_SCRIPTS = (
-    ROOT / "scripts/validate_provenance_broker.py",
-    ROOT / "scripts/validate_provenance_broker_v2.py",
-    ROOT / "scripts/validate_provenance_extraction_run.py",
+PROVENANCE_SCRIPTS = (
+    "scripts/validate_provenance_broker.py",
+    "scripts/validate_provenance_broker_v2.py",
+    "scripts/validate_provenance_extraction_run.py",
+    "scripts/compare_provenance_broker.py",
 )
 
 
@@ -99,18 +103,116 @@ class MaterialAuditMutations(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.audit(f, self.profile)
 
-    def test_no_bare_assert_statements_in_provenance_validators(self):
-        for script_path in VALIDATOR_SCRIPTS:
-            with self.subTest(script=script_path.name):
-                tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
-                assert_lines = [
+
+class ProvenanceScriptsAstGuard(unittest.TestCase):
+    def test_no_assert_statements_in_provenance_scripts(self):
+        for rel in PROVENANCE_SCRIPTS:
+            with self.subTest(script=rel):
+                source = (ROOT / rel).read_text(encoding="utf-8")
+                tree = ast.parse(source, filename=rel)
+                assert_lines = sorted(
                     node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)
-                ]
+                )
                 self.assertEqual(
                     assert_lines,
                     [],
-                    f"{script_path.name} ainda contém ast.Assert nas linhas: {assert_lines}",
+                    f"{rel} contém instruções `assert` proibidas sob python -O nas linhas: {assert_lines}",
                 )
+
+
+class MaterialAuditHardening(unittest.TestCase):
+    def setUp(self):
+        self.profile = audit.load(ROOT / "schemas/provenance-broker/profile-v1.json")
+        self.fixture = audit.load(Path(__file__).parent / "fixtures/P-02.json")
+
+    def _load_json_text(self, raw_text: str):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "sample.json"
+            path.write_text(raw_text, encoding="utf-8")
+            return audit.load(path)
+
+    def test_python_optimize_flag_still_rejects_mutated_fixture(self):
+        probe = (
+            "import copy, importlib.util, sys; from pathlib import Path; "
+            "root = Path(sys.argv[1]); "
+            "spec = importlib.util.spec_from_file_location('m', root / 'scripts/validate_provenance_broker.py'); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "profile = mod.load(root / 'schemas/provenance-broker/profile-v1.json'); "
+            "fixture = mod.load(root / 'tests/provenance-broker/v3.1/fixtures/P-02.json'); "
+            "fixture['expected_output']['snapshot']['valid_until'] += 1; "
+            "mod.audit(fixture, profile)"
+        )
+        run = subprocess.run(
+            [sys.executable, "-O", "-c", probe, str(ROOT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(
+            run.returncode,
+            0,
+            "audit() deve rejeitar fixture mutado mesmo sob python -O",
+        )
+        self.assertIn("ValueError", run.stderr)
+
+    def test_load_rejects_utf8_bom(self):
+        with self.assertRaises(ValueError):
+            self._load_json_text("\ufeff" + json.dumps({"ok": 1}))
+
+    def test_load_rejects_non_nfc_unicode_string(self):
+        with self.assertRaises(ValueError):
+            self._load_json_text(json.dumps({"label": "cafe\u0301"}, ensure_ascii=False))
+
+    def test_load_rejects_escaped_non_nfc_unicode_string(self):
+        with self.assertRaises(ValueError):
+            self._load_json_text('{"label":"cafe\\u0301"}')
+
+    def test_load_rejects_non_nfc_json_key(self):
+        with self.assertRaises(ValueError):
+            self._load_json_text('{"cafe\\u0301":1}')
+
+    def test_load_rejects_nfc_colliding_json_keys(self):
+        with self.assertRaises(ValueError):
+            self._load_json_text('{"caf\\u00e9":1,"cafe\\u0301":2}')
+
+    def test_audit_rejects_uppercase_hex_in_source_bytes(self):
+        f = copy.deepcopy(self.fixture)
+        f["chunks"][0]["source_bytes_hex"] = f["chunks"][0]["source_bytes_hex"].upper()
+        self.assertNotEqual(
+            f["chunks"][0]["source_bytes_hex"], self.fixture["chunks"][0]["source_bytes_hex"]
+        )
+        with self.assertRaises(ValueError):
+            audit.audit(f, self.profile)
+
+    def test_audit_rejects_whitespace_in_hex(self):
+        f = copy.deepcopy(self.fixture)
+        f["chunks"][0]["source_bytes_hex"] = " " + f["chunks"][0]["source_bytes_hex"] + "\n"
+        with self.assertRaises(ValueError):
+            audit.audit(f, self.profile)
+
+    def test_audit_rejects_uppercase_hex_in_signature(self):
+        f = copy.deepcopy(self.fixture)
+        f["observations"]["bundle"]["signature_hex"] = f["observations"]["bundle"][
+            "signature_hex"
+        ].upper()
+        self.assertNotEqual(
+            f["observations"]["bundle"]["signature_hex"],
+            self.fixture["observations"]["bundle"]["signature_hex"],
+        )
+        with self.assertRaises(ValueError):
+            audit.audit(f, self.profile)
+
+    def test_audit_rejects_uppercase_hex_in_proof_sibling(self):
+        f = copy.deepcopy(self.fixture)
+        f["chunks"][0]["proof"]["steps"][0]["hash"] = f["chunks"][0]["proof"]["steps"][0][
+            "hash"
+        ].upper()
+        self.assertNotEqual(
+            f["chunks"][0]["proof"]["steps"][0]["hash"],
+            self.fixture["chunks"][0]["proof"]["steps"][0]["hash"],
+        )
+        with self.assertRaises(ValueError):
+            audit.audit(f, self.profile)
 
 
 if __name__ == "__main__":
