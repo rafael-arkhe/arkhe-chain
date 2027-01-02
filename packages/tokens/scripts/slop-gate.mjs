@@ -144,6 +144,7 @@ const IGNORED_DIRS = new Set([
   'e2e',
   'tests',
   '__tests__',
+  'docs',
 ]);
 const TEST_FILE_RE = /\.(?:spec|test)\.(?:tsx?|html)$/i;
 const ANY_TEST_FILE_RE = /\.(?:spec|test)\.(?:[cm]?[jt]sx?|html|py|rs)$/i;

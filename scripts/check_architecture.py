@@ -3462,7 +3462,10 @@ def check_apps_runtime_mediation_boundary(root: Path) -> list[str]:
             if not scan_dir.is_dir():
                 continue
             for file_path in sorted(scan_dir.rglob("*")):
-                if file_path.suffix not in (".js", ".mjs", ".ts", ".tsx") or not file_path.is_file():
+                if (
+                    file_path.suffix not in (".js", ".mjs", ".ts", ".tsx")
+                    or not file_path.is_file()
+                ):
                     continue
                 rel = file_path.relative_to(root).as_posix()
                 for line_no, raw_line in enumerate(
