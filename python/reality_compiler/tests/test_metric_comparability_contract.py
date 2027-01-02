@@ -1491,3 +1491,29 @@ def test_require_literature_controls_enforces_all_six_controls_single_pass(
     assert partial_receipt.passed is False
     assert REASON_APP16042024_RUNTIME_INCOMPLETE in partial_receipt.reasons
     assert REASON_S25123762_SUBGROUP_METRICS_MISSING in partial_receipt.reasons
+
+
+def test_comparability_rejects_non_canonical_sha256_whitespace_uppercase_and_0x() -> None:
+    """Contrato F0.1 estrito: rejeita SHA-256 com whitespace, maiúsculas, prefixo 0x ou all-zeros."""
+    base = _baseline_profile()
+    cand = _valid_candidate_profile()
+    non_canonical_digests = (
+        " " + "A" * 64 + "\n",
+        "A" * 64,
+        "0x" + "a" * 64,
+        "0" * 64,
+    )
+    for bad_digest in non_canonical_digests:
+        bad_dataset_cand = replace(
+            cand,
+            protocol=replace(cand.protocol, dataset_digest_sha256=bad_digest),
+        )
+        with pytest.raises(MetricComparabilityError):
+            audit_metric_comparability(base, bad_dataset_cand)
+
+        bad_harness_cand = replace(
+            cand,
+            protocol=replace(cand.protocol, harness_digest_sha256=bad_digest),
+        )
+        with pytest.raises(MetricComparabilityError):
+            audit_metric_comparability(base, bad_harness_cand)

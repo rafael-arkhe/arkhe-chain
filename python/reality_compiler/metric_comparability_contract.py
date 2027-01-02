@@ -994,6 +994,11 @@ def _require_finite_number(
 
 
 def _require_non_zero_sha256(value: Any, field_name: str) -> str:
+    """Valida digest SHA-256 canônico F0.1 (exatamente 64 dígitos hex ASCII minúsculos, não-nulo).
+
+    Contrato estrito (sem mutação): exige ``[0-9a-f]{64}``, sem ``.strip()``,
+    sem ``.lower()``, sem prefixo ``0x`` e rejeita explicitamente o digest nulo ``"0" * 64``.
+    """
     if not isinstance(value, str):
         raise MetricComparabilityError(
             f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal.",

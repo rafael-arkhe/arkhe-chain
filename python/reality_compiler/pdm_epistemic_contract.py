@@ -329,6 +329,11 @@ def _require_bool(value: Any, field_name: str) -> bool:
 
 
 def _require_sha256_hex(value: Any, field_name: str) -> str:
+    """Valida digest SHA-256 canônico F0.1 (exatamente 64 dígitos hex ASCII minúsculos, não-nulo).
+
+    Contrato estrito (sem mutação): exige ``[0-9a-f]{64}``, sem ``.strip()``,
+    sem ``.lower()``, sem prefixo ``0x`` e rejeita explicitamente o digest nulo ``"0" * 64``.
+    """
     raw = _require_non_empty_str(value, field_name)
     if len(raw) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in raw):
         raise PdmSchemaValidationError(
