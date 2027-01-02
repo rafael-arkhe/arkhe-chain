@@ -23,6 +23,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from placeholder_markers import is_degenerate_text, is_placeholder_text  # noqa: E402
+
 ADR_DIR_REL_PATH = "docs/adr"
 ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
 STUB_BYTE_THRESHOLD = 800
@@ -39,6 +45,8 @@ ADR_ID_RE = re.compile(r"^(ADR-\d+)\b", re.IGNORECASE)
 MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
 ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MARKDOWN_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]+|\d+[.)])\s+")
+_MARKDOWN_BOLD_LABEL_RE = re.compile(r"^(?:\*\*[^*]+:\*\*|__[^_]+:__)\s*")
 ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:strategic_scope|escopo[\s_-]+estrat[eé]gico)(?:\*\*)?\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -257,16 +265,35 @@ def _parse_markdown_sections(text: str, *, max_level: int = 3) -> list[tuple[str
     return [(heading, "\n".join(body_lines)) for heading, body_lines in sections]
 
 
+def _extract_substantive_line(raw_line: str) -> str:
+    """Extrai o conteúdo útil de uma linha Markdown, descartando marcadores e placeholders."""
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    candidate = _MARKDOWN_LIST_PREFIX_RE.sub("", stripped)
+    candidate = _MARKDOWN_BOLD_LABEL_RE.sub("", candidate)
+    candidate = candidate.strip(" -*>\t`")
+    if not candidate:
+        return ""
+    if is_placeholder_text(candidate, allow_portuguese_todo=True):
+        return ""
+    return candidate
+
+
 def _has_substantive_content(body: str) -> bool:
-    """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio."""
+    """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio e sem placeholders."""
     cleaned = HTML_COMMENT_RE.sub("", body)
-    substantive_chars = [
-        line.strip(" -*>\t`")
-        for line in cleaned.splitlines()
-        if line.strip() and not line.strip().startswith("#")
+    substantive_lines = [
+        extracted for line in cleaned.splitlines() if (extracted := _extract_substantive_line(line))
     ]
-    joined = " ".join(part for part in substantive_chars if part)
-    return len(joined) >= 10
+    joined = " ".join(substantive_lines)
+    if len(joined) < 10:
+        return False
+    if is_degenerate_text(joined):
+        return False
+    if is_placeholder_text(joined, allow_portuguese_todo=True):
+        return False
+    return True
 
 
 def has_institutional_strategic_scope(text: str) -> bool:

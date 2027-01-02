@@ -24,6 +24,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_identifier as _is_placeholder_identifier,
+)
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_text as _is_placeholder_text,
+)
+
 # Códigos determinísticos de rejeição fail-closed.
 E01_INVALID_SCHEMA = "E01_INVALID_SCHEMA"
 E01_MISSING_REQUIRED_FIELDS = "E01_MISSING_REQUIRED_FIELDS"
@@ -99,42 +110,6 @@ MIN_OBSERVATIONS_LENGTH = 20
 
 _SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 _SHA256_SENTINEL_PREFIXES: tuple[str, ...] = ("deadbeef", "cafebabe", "feedface", "baadf00d")
-_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
-    {
-        "todo",
-        "tbd",
-        "tba",
-        "wip",
-        "n/a",
-        "na",
-        "ok",
-        "lgtm",
-        "none",
-        "null",
-        "nil",
-        "unknown",
-        "desconhecido",
-        "desconhecida",
-        "indefinido",
-        "indefinida",
-        "placeholder",
-        "sem observações",
-        "sem observacoes",
-        "nenhuma",
-        "nenhum",
-        "a definir",
-        "pendente",
-        "pending",
-        "teste",
-        "test",
-        "...",
-        "---",
-    }
-)
-_PLACEHOLDER_PREFIX_RE = re.compile(
-    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
-    re.IGNORECASE,
-)
 _FAVORABLE_SUBTEXT_RE = re.compile(
     r"\b(?:"
     r"favor[áa]vel|parece\s+(?:bom|[óo]timo|correto|adequado)|"
@@ -214,36 +189,6 @@ def is_placeholder_sha256_hex(value: Any) -> bool:
     if normalized.startswith(_SHA256_SENTINEL_PREFIXES) and (
         len(set(normalized[8:])) <= 2 or normalized.endswith(_SHA256_SENTINEL_PREFIXES)
     ):
-        return True
-    return False
-
-
-def _is_placeholder_identifier(value: str) -> bool:
-    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
-    if not stripped:
-        return True
-    if stripped in _PLACEHOLDER_EXACT:
-        return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
-    compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
-        return True
-    if re.fullmatch(r"[^0-9a-zA-Z]+", compact):
-        return True
-    return False
-
-
-def _is_placeholder_text(value: str) -> bool:
-    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
-    if not stripped:
-        return True
-    if stripped in _PLACEHOLDER_EXACT:
-        return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
-    compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) == 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
     return False
 
