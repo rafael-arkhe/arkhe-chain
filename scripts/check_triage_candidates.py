@@ -26,15 +26,23 @@ def verify_triage_candidates(root: Path = ROOT, binary: Path | None = None) -> N
             text=True,
             cwd=root,
         )
-        assert json.loads(result.stdout)[field] == (directory / identity_file).read_text().strip()
-    assert not (profile / "profile.sig").exists(), (
-        "Candidate unexpectedly contains a real approval file"
-    )
-    assert not (registry / "public-keys.sig").exists(), (
-        "Administrative signature must be reviewed separately"
-    )
-    candidate = json.loads((registry / "public-keys.json").read_text())
-    assert candidate["keys"] == [] and candidate["threshold"] >= 2
+        actual_digest = json.loads(result.stdout)[field]
+        expected_digest = (directory / identity_file).read_text(encoding="utf-8").strip()
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"{field} mismatch for {directory / filename}: "
+                f"expected={expected_digest!r}, actual={actual_digest!r}"
+            )
+    if (profile / "profile.sig").exists():
+        raise ValueError("Candidate unexpectedly contains a real approval file")
+    if (registry / "public-keys.sig").exists():
+        raise ValueError("Administrative signature must be reviewed separately")
+    candidate = json.loads((registry / "public-keys.json").read_text(encoding="utf-8"))
+    if candidate["keys"] != [] or candidate["threshold"] < 2:
+        raise ValueError(
+            "Candidate trust registry must have empty keys and threshold >= 2; "
+            f"got keys={candidate['keys']!r}, threshold={candidate['threshold']!r}"
+        )
     result = subprocess.run(
         [
             str(resolved_binary),
@@ -42,13 +50,14 @@ def verify_triage_candidates(root: Path = ROOT, binary: Path | None = None) -> N
             str(profile / "profile.json"),
             str(profile / "profile.sig.example.json"),
             str(registry / "public-keys.json"),
-            (registry / "REGISTRY-DIGEST.txt").read_text().strip(),
+            (registry / "REGISTRY-DIGEST.txt").read_text(encoding="utf-8").strip(),
         ],
         cwd=root,
         capture_output=True,
         text=True,
     )
-    assert result.returncode != 0, "Unsigned/unprovisioned candidate was accepted"
+    if result.returncode == 0:
+        raise ValueError("Unsigned/unprovisioned candidate was accepted")
 
 
 def main():

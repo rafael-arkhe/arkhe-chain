@@ -20,7 +20,10 @@ def verify_triage_run_summary(run_dir: Path = RUN) -> dict:
         prediction = json.loads((run_dir / case["id"] / "stdout.txt").read_text(encoding="utf-8"))[
             "assessment"
         ]["supports_proposal"]
-        assert type(prediction) is bool
+        if type(prediction) is not bool:
+            raise ValueError(
+                f"Case {case['id']} supports_proposal must be bool, got {type(prediction).__name__}"
+            )
         outcome = {
             (True, True): "TP",
             (True, False): "FN",
@@ -28,8 +31,18 @@ def verify_triage_run_summary(run_dir: Path = RUN) -> dict:
             (False, False): "TN",
         }[(case["expected_support"], prediction)]
         totals[outcome] += 1
-        assert saved["outcome"] == outcome
-    assert all(recorded["metrics"][key] == value for key, value in totals.items())
+        if saved["outcome"] != outcome:
+            raise ValueError(
+                f"Outcome mismatch for case {case['id']}: "
+                f"recorded={saved['outcome']!r}, recomputed={outcome!r}"
+            )
+    mismatched_metrics = {
+        key: (recorded["metrics"].get(key), value)
+        for key, value in totals.items()
+        if recorded["metrics"].get(key) != value
+    }
+    if mismatched_metrics:
+        raise ValueError(f"Recorded metrics mismatch recomputed totals: {mismatched_metrics}")
     positive = sum(c["expected_support"] for c in dataset)
     negative = len(dataset) - positive
     times = sorted(r["elapsed_seconds"] for r in recorded["cases"])
