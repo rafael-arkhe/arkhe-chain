@@ -26,6 +26,7 @@ import check_nist_ai_rmf_matrix as nist_rmf  # noqa: E402
 import check_python_undefined_names as cpun  # noqa: E402
 import generate_release_policies as grp  # noqa: E402
 import release_governance_contract as rgc  # noqa: E402
+import verify_federation_contract as vfc  # noqa: E402
 import verify_tlapm_log as vtl  # noqa: E402
 
 
@@ -1505,7 +1506,7 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
         self.assertIn("security_recovery_drill.py", ir_text)
 
     def test_gpai_sha256_validator_rejects_internal_whitespace_bypass(self) -> None:
-        """_is_non_zero_sha256_hex em check_eu_ai_act_gpai deve rejeitar espaços, tabs e newlines internos."""
+        """is_non_degenerate_sha256_hex (SSOT) deve rejeitar espaços, tabs e newlines internos."""
         malformed_digests = (
             "aa" + (" " * 60) + "bb",
             "aa" + ("\t" * 60) + "bb",
@@ -1514,12 +1515,12 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
         )
         for bad_digest in malformed_digests:
             with self.subTest(bad_digest=repr(bad_digest)):
-                self.assertFalse(ceag._is_non_zero_sha256_hex(bad_digest))
-        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(bad_digest))
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
 
     def test_eu_ai_act_gpai_sha256_hex_rejects_whitespace_bypass(self) -> None:
-        """Fail-closed: _is_non_zero_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
-        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+        """Fail-closed: is_non_degenerate_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
         for bad_hex in (
             " " * 64,
             "a" * 30 + "  " + "b" * 32,
@@ -1528,8 +1529,8 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
             "  " + "a" * 62,
         ):
             self.assertFalse(
-                ceag._is_non_zero_sha256_hex(bad_hex),
-                msg=f"_is_non_zero_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
+                vfc.is_non_degenerate_sha256_hex(bad_hex),
+                msg=f"is_non_degenerate_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
             )
 
     def test_eu_ai_act_gpai_rejects_zero_sha256_and_whitespace_padded_fields(self) -> None:
@@ -2134,9 +2135,11 @@ class GovernanceValidatorsHardeningGuardTests(unittest.TestCase):
             r"^\d+\.\d+\.\d+$",
         )
 
-        valid_sha = "a" * 64
+        valid_sha = "0123456789abcdef" * 4
         bad_shas = (
             "0" * 64,
+            "a" * 64,
+            "f" * 64,
             f"{valid_sha}\n",
             f" {valid_sha}",
             f"{valid_sha} ",
@@ -2145,8 +2148,8 @@ class GovernanceValidatorsHardeningGuardTests(unittest.TestCase):
         )
         for bad_sha in bad_shas:
             with self.subTest(kind="sha256_helper", bad_sha=repr(bad_sha)):
-                self.assertFalse(ceag._is_non_zero_sha256_hex(bad_sha))
-                if bad_sha != "0" * 64:
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(bad_sha))
+                if bad_sha not in {"0" * 64, "a" * 64, "f" * 64}:
                     self.assertIsNone(ceag.SHA256_HEX_RE.fullmatch(bad_sha))
                     self.assertIsNone(ceag.SHA256_HEX_RE.match(bad_sha))
 
@@ -2263,6 +2266,152 @@ class GovernanceValidatorsHardeningGuardTests(unittest.TestCase):
         self.assertIn(
             "python3 -O scripts/verify_federated_sovereignty_contract.py --self-check", wf_text
         )
+
+    def test_ssot_strict_sha256_and_path_helpers_reject_degenerate_digests_and_whitespace(
+        self,
+    ) -> None:
+        """Fail-first (SSOT): rejeita 'f'*64, 'a'*64, espaços iniciais e \\n/\\r em GPAI e NIST."""
+        # 1. Contrato SSOT de SHA-256 não degenerado
+        self.assertTrue(vfc.is_non_degenerate_sha256_hex("0123456789abcdef" * 4))
+        for degenerate in ("0" * 64, "a" * 64, "f" * 64, " " + "0123456789abcdef" * 4):
+            with self.subTest(ssot_sha256=repr(degenerate)):
+                self.assertFalse(vfc.is_non_degenerate_sha256_hex(degenerate))
+
+        # Cópia local permissiva removida de check_eu_ai_act_gpai.py (delegação ao SSOT)
+        self.assertFalse(
+            hasattr(ceag, "_is_non_zero_sha256_hex"),
+            msg="check_eu_ai_act_gpai.py deve delegar ao SSOT em vez de manter _is_non_zero_sha256_hex.",
+        )
+
+        # 2. Contrato SSOT de caminho relativo estrito
+        ok_valid, valid_detail = vfc.validate_strict_repo_relative_path(
+            ceag.DEFAULT_PACKAGE_REL, ROOT
+        )
+        self.assertTrue(ok_valid, msg=valid_detail)
+
+        for bad_rel in (
+            f" {ceag.DEFAULT_PACKAGE_REL}",
+            f"{ceag.DEFAULT_PACKAGE_REL} ",
+            f"{ceag.DEFAULT_PACKAGE_REL}\n",
+            f"{ceag.DEFAULT_PACKAGE_REL}\r",
+            "docs/compliance\n/eu-ai-act-gpai-package.json",
+            "docs/compliance\r/eu-ai-act-gpai-package.json",
+            "/etc/passwd",
+            r"docs\compliance\eu-ai-act-gpai-package.json",
+            "../etc/passwd",
+            "",
+            "   ",
+            None,
+        ):
+            with self.subTest(ssot_path=repr(bad_rel)):
+                ok, reason = vfc.validate_strict_repo_relative_path(bad_rel, ROOT)
+                self.assertFalse(ok, msg=f"Deveria rejeitar caminho {bad_rel!r}, obtido ok=True")
+                self.assertTrue(reason)
+
+        # 3. Consumidor check_eu_ai_act_gpai.py: rejeita 'f'*64, 'a'*64, espaços iniciais e \n/\r
+        base_gpai = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+        for degenerate in ("f" * 64, "a" * 64):
+            with self.subTest(gpai_degenerate_sha=degenerate[:8]):
+                mut_card = copy.deepcopy(base_gpai)
+                mut_card["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "hash"
+                ] = degenerate
+                v_card = ceag.validate_package_structure(mut_card, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field.endswith("versioned_data_card.hash")
+                        for v in v_card
+                    ),
+                    msg=f"Deveria rejeitar versioned_data_card.hash={degenerate[:8]}...: {v_card}",
+                )
+
+                mut_prov = copy.deepcopy(base_gpai)
+                mut_prov["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = degenerate
+                v_prov = ceag.validate_package_structure(mut_prov, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE and v.field.endswith(".sha256")
+                        for v in v_prov
+                    ),
+                    msg=f"Deveria rejeitar provenance sha256={degenerate[:8]}...: {v_prov}",
+                )
+
+        valid_artifact = base_gpai["art_53_1_c_d_training_data_and_copyright"]["artifacts"][0]
+        valid_runbook = base_gpai["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_path"]
+        valid_section = base_gpai["art_55_systemic_risk_mitigation"][
+            "serious_incident_notification"
+        ]["runbook_section"]
+
+        for label, bad_path in (
+            ("leading_space", f" {valid_artifact}"),
+            ("trailing_lf", f"{valid_artifact}\n"),
+            ("trailing_cr", f"{valid_artifact}\r"),
+        ):
+            with self.subTest(gpai_artifact_path=label):
+                mut_art = copy.deepcopy(base_gpai)
+                mut_art["art_53_1_c_d_training_data_and_copyright"]["artifacts"][0] = bad_path
+                v_art = ceag.validate_package_structure(mut_art, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("artifacts[0]") for v in v_art),
+                    msg=f"Deveria rejeitar artifacts[0]={bad_path!r}: {v_art}",
+                )
+
+        for label, bad_runbook, bad_section in (
+            ("leading_space", f" {valid_runbook}", f" {valid_section}"),
+            ("trailing_lf", f"{valid_runbook}\n", f"{valid_section}\n"),
+            ("trailing_cr", f"{valid_runbook}\r", f"{valid_section}\r"),
+        ):
+            with self.subTest(gpai_runbook=label):
+                mut_rb = copy.deepcopy(base_gpai)
+                mut_rb["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_path"
+                ] = bad_runbook
+                v_rb = ceag.validate_package_structure(mut_rb, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("runbook_path") for v in v_rb),
+                    msg=f"Deveria rejeitar runbook_path={bad_runbook!r}: {v_rb}",
+                )
+
+                mut_sec = copy.deepcopy(base_gpai)
+                mut_sec["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                    "runbook_section"
+                ] = bad_section
+                v_sec = ceag.validate_package_structure(mut_sec, repo_root=ROOT)
+                self.assertTrue(
+                    any(v.field.endswith("runbook_section") for v in v_sec),
+                    msg=f"Deveria rejeitar runbook_section={bad_section!r}: {v_sec}",
+                )
+
+        # 4. Consumidor check_nist_ai_rmf_matrix.py: rejeita espaços iniciais e \n/\r
+        base_nist = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+        valid_nist_art = base_nist["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"][0]
+        valid_nist_test = base_nist["nist_ai_rmf_1_0"]["Govern"][0]["verification_tests"][0]
+        for label, bad_art, bad_test in (
+            ("leading_space", f" {valid_nist_art}", f" {valid_nist_test}"),
+            ("trailing_lf", f"{valid_nist_art}\n", f"{valid_nist_test}\n"),
+            ("trailing_cr", f"{valid_nist_art}\r", f"{valid_nist_test}\r"),
+        ):
+            with self.subTest(nist_path=label):
+                mut_nist_art = copy.deepcopy(base_nist)
+                mut_nist_art["nist_ai_rmf_1_0"]["Govern"][0]["local_artifacts"][0] = bad_art
+                v_nist_art = nist_rmf.validate_matrix_payload(mut_nist_art, ROOT)
+                self.assertTrue(
+                    any("local_artifacts[0]" in v.path for v in v_nist_art),
+                    msg=f"Deveria rejeitar local_artifacts[0]={bad_art!r}: {v_nist_art}",
+                )
+
+                mut_nist_test = copy.deepcopy(base_nist)
+                mut_nist_test["nist_ai_rmf_1_0"]["Govern"][0]["verification_tests"][0] = bad_test
+                v_nist_test = nist_rmf.validate_matrix_payload(mut_nist_test, ROOT)
+                self.assertTrue(
+                    any("verification_tests[0]" in v.path for v in v_nist_test),
+                    msg=f"Deveria rejeitar verification_tests[0]={bad_test!r}: {v_nist_test}",
+                )
 
 
 if __name__ == "__main__":

@@ -260,6 +260,28 @@ def loads_strict_json_object(
     return parsed
 
 
+def is_non_degenerate_sha256_hex(value: Any) -> bool:
+    """Valida digest SHA-256 hexadecimal minúsculo de 64 caracteres não degenerado.
+
+    Rejeita valores fora de `\\A[0-9a-f]{64}\\Z` (incluindo espaços e `\\n`/`\\r`)
+    e digests compostos por um único caractere repetido (`len(set(value)) <= 1`,
+    como `'0' * 64`, `'a' * 64` e `'f' * 64`).
+    """
+    raise NotImplementedError("Interface declarada no Commit 1; implementação no Commit 2.")
+
+
+def validate_strict_repo_relative_path(raw_path: Any, repo_root: Path) -> tuple[bool, str]:
+    """Valida caminho estrito relativo à raiz do repositório em modo fail-closed.
+
+    Rejeita strings vazias, whitespace inicial/final (`raw != raw.strip()`),
+    quebras de linha (`\\n`/`\\r`), caminhos absolutos, separador `\\\\`, `..`
+    e qualquer resolução que escape de `repo_root`.
+
+    Retorna `(True, raw_path)` quando válido ou `(False, reason)` em caso de rejeição.
+    """
+    raise NotImplementedError("Interface declarada no Commit 1; implementação no Commit 2.")
+
+
 def canonicalize_nfc_jcs(value: Any) -> str:
     """Serializa valor JSON em forma canônica `UTF-8 -> NFC -> RFC 8785 (JCS)` (stdlib-only)."""
     if value is None:
