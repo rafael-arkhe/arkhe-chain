@@ -1,0 +1,1159 @@
+{
+  "contract_id": "AACA-QNB-EXPERIMENT-MATRIX-v0.1",
+  "schema_version": "arkhe.aaca.qnb_experiment_matrix.v0.1",
+  "version": "0.1.0",
+  "status": "NORMATIVE_CLOSED_MATRIX",
+  "domain": "aaca-quantum-neurobiology",
+  "domain_profile_ref": "D02",
+  "title": "AACA-QNB-EXPERIMENT-MATRIX-v0.1 — Matriz Experimental Normativa Fechada QNB-01..QNB-08 e Protocolos Experimentais Obrigatórios",
+  "description": "Catálogo e matriz experimental normativa fechada e fail-closed para auditoria epistêmica do domínio AACA-QNB (Neurobiologia Quântica Falsificável). Define os 8 subdomínios fechados (QNB-01 Myelin Electrodynamics até QNB-08 Cognitive Causality) inicializados estritamente em E1: NOT_TESTED, E2: NOT_PROPOSED e E3: NOT_PROPOSED, os 5 protocolos experimentais obrigatórios (QNB-EXP-01..QNB-EXP-05) e os 8 experimentos normativos D02 (QNB-01..QNB-08), impondo modelos nulos clássicos obrigatórios (QNB-I03), critérios de não-equivalência a emaranhamento (QNB-I04), controles fisiológicos e envelope D02 (QNB-I05), identificação causal (QNB-I06), replicação multi-laboratório independente >= 2 (QNB-I07), fronteira de não-duplicação e travas normativas IMPLEMENTATION=NOT_APPLICABLE, SPECIFICATION=NOT_FROZEN e ARCHITECTURE_FREEZE=NOT_AUTHORIZED.",
+  "source_artifact": "artifacts/584c4091-462d-486b-bed9-0610170e3abc/aaca-qnb-baseline-audit.md",
+  "baseline_reference_commit": "rafael-arkhe/arkhe-os@c051346",
+  "parent_evidence_contract_id": "AACA-QNB-EVIDENCE-001",
+  "parent_evidence_schema_rel_path": "docs/contracts/AACA-QNB-EVIDENCE-001.schema.json",
+  "immutable_contract_refs": {
+    "aaca_qnb_evidence_contract_id": "https://arkhe.computer/schemas/aaca-qnb/v1/AACA-QNB-EVIDENCE-001.schema.json",
+    "provenance_contract_id": "https://arkhe.computer/schemas/aos/v1/AOS-PROVENANCE-001.schema.json"
+  },
+  "normative_state": {
+    "IMPLEMENTATION": "NOT_APPLICABLE",
+    "SPECIFICATION": "NOT_FROZEN"
+  },
+  "epistemic_locks": {
+    "closed_experiment_count": 8,
+    "authority_eligible": false,
+    "simulation_equals_hardware": false,
+    "implicit_promotion_allowed": false,
+    "classical_null_model_bypass_allowed": false,
+    "coherence_implies_entanglement": false,
+    "classical_correlation_implies_entanglement": false,
+    "single_lab_claim_sufficient": false,
+    "forbidden_promotion_flags": [
+      "compiled_in_reality_ir",
+      "authority_eligible",
+      "entanglement_established",
+      "production_promoted"
+    ],
+    "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+    "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+    "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED",
+    "single_lab_replication_allowed": false,
+    "classical_correlation_equals_entanglement": false,
+    "agi_mandatory_dependency_allowed": false,
+    "closed_subdomain_count": 8,
+    "closed_protocol_count": 5,
+    "multi_lab_replication_min_labs": 2
+  },
+  "evidence_tier_baseline_policy": {
+    "initial_levels": {
+      "E1": "NOT_TESTED",
+      "E2": "NOT_PROPOSED",
+      "E3": "NOT_PROPOSED"
+    },
+    "allowed_initial_e1": [
+      "NOT_TESTED"
+    ],
+    "allowed_initial_e2": [
+      "NOT_PROPOSED"
+    ],
+    "allowed_initial_e3": [
+      "NOT_PROPOSED"
+    ],
+    "implicit_promotion_allowed": false,
+    "description": "Nenhum subdomínio QNB-01..QNB-08 pode ser promovido implicitamente acima da linha de base E1: NOT_TESTED, E2: NOT_PROPOSED e E3: NOT_PROPOSED sem evidência experimental auditada em AACA-QNB-EVIDENCE-001 e replicação independente multi-laboratório."
+  },
+  "invariants": {
+    "QNB-I01": {
+      "title": "Separação Epistêmica Estrita",
+      "rule": "Hipóteses analíticas e simulações numéricas nunca podem ser promovidas silenciosamente a observação ou evidência experimental medida.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I02": {
+      "title": "Travas de Estado Normativo",
+      "rule": "Enquanto a matriz permanecer em auditoria de linha de base, IMPLEMENTATION=NOT_APPLICABLE, SPECIFICATION=NOT_FROZEN e authority_eligible=false são invioláveis.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I03": {
+      "title": "Modelos Nulos Clássicos Obrigatórios",
+      "rule": "Todo experimento QNB-01..QNB-08 deve declarar e confrontar explicitamente modelos nulos clássicos obrigatórios (térmico, eletroquímico/difusivo, instrumental ou ruído clássico correlacionado); nenhuma afirmação quântica não-trivial é admissível sem falsificação pré-registrada de todos os modelos nulos clássicos.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I04": {
+      "title": "Critérios de Não-Equivalência a Emaranhamento",
+      "rule": "Coerência espectroscópica, batimentos vibrônicos, superradiância, tunelamento local ou dependência isotópica/magnética não equivalem a emaranhamento quântico bipartido ou multipartido; qualquer afirmação de emaranhamento exige testemunha formal verificada ou critério PPT/Bell explícito livre de brechas clássicas.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I05": {
+      "title": "Envelope Físico e Estatístico D02",
+      "rule": "Todo protocolo deve satisfazer os limites físicos, termodinâmicos e estatísticos D02 declarados (faixa térmica em K, escalas de decoerência e janela de observação, SNR mínima, tamanho amostral mínimo, alfa máximo e poder estatístico mínimo).",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I06": {
+      "title": "Controles Cegos e Anti-Vazamento",
+      "rule": "Controles isotópicos, controles sham, cegamento experimental e pré-registro estatístico são obrigatórios para bloquear viés de confirmação e vazamento de análise.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I07": {
+      "title": "Replicação Multi-Laboratório Independente",
+      "rule": "Evidência em escopo exige replicação independente em no mínimo 2 laboratórios distintos (min_independent_labs >= 2), com protocolo cego, pré-registro, pipeline de análise independente e auditoria aberta de dados brutos; relato de laboratório único jamais é suficiente.",
+      "enforcement": "FAIL_CLOSED"
+    },
+    "QNB-I08": {
+      "title": "Fronteira de Não-Duplicação e Governança pt-BR",
+      "rule": "A matriz não substitui nem duplica contratos do Reality Compiler (yCnepnbMC1c), Nanofotônica Quântica Experimental (DSqVlhPf-uU), Computação Quântica (iY9itmBSEs0) ou Biomédico (KznDTqcAhNc), e mantém documentação normativa em pt-BR.",
+      "enforcement": "FAIL_CLOSED"
+    }
+  },
+  "invariants_registry": {
+    "QNB-I03": "Modelos nulos clássicos obrigatórios (classical_null_models_required) devem ser avaliados e explicitamente excluídos antes de qualquer atribuição de assinatura quântica.",
+    "QNB-I04": "Conflações proibidas (forbidden_conflations): correlação clássica, emissão óptica espontânea, ressonância dielétrica clássica ou oscilação térmica não equivalem a emaranhamento quântico.",
+    "QNB-I05": "Controles fisiológicos, térmicos, bioquímicos e instrumentais (physiological_controls) são obrigatórios em condições biologicamente relevantes.",
+    "QNB-I06": "Identificação causal rigorosa (causal_identification_requirements) exige perturbação seletiva sem efeitos inespecíficos e integração experimental multiescala.",
+    "QNB-I07": "Replicação independente multi-laboratório obrigatória com mínimo estrito de 2 laboratórios independentes (multi_lab_replication_min_labs >= 2); replicação mono-laboratório é rejeitada."
+  },
+  "d02_profile_schema_contract": {
+    "domain_code": "D02",
+    "required_numeric_fields": [
+      "temperature_min_k",
+      "temperature_max_k",
+      "expected_decoherence_max_s",
+      "observation_window_min_s",
+      "min_snr_db",
+      "min_sample_size",
+      "alpha_max",
+      "min_statistical_power"
+    ],
+    "alpha_upper_bound": 0.05,
+    "min_statistical_power_lower_bound": 0.8
+  },
+  "aaca_integration_mapping": {
+    "D02": {
+      "domain_code": "D02",
+      "title": "Observação Física e Telemetria Bioeletromagnética",
+      "coupling_mode": "READ_ONLY_OBSERVATIONAL_INTERFACE",
+      "mandatory_agi_dependency": false,
+      "boundary_rule": "D02 consome apenas registros observacionais brutos e metadados de controle instrumental sem promover hipóteses QNB a estado operacional."
+    },
+    "D03": {
+      "domain_code": "D03",
+      "title": "Modelagem Física, Nulos Clássicos e Falsificação Experimental",
+      "coupling_mode": "FALSIFIABLE_EXPERIMENTAL_CONSTRAINTS",
+      "mandatory_agi_dependency": false,
+      "boundary_rule": "D03 formaliza modelos nulos clássicos (QNB-I03) e critérios de falsificação para os protocolos QNB-EXP-01..QNB-EXP-05."
+    },
+    "D04": {
+      "domain_code": "D04",
+      "title": "Arquitetura Cognitiva e Núcleo AGI",
+      "coupling_mode": "OPTIONAL_HYPOTHESIS_ONLY_NO_AGI_DEPENDENCY",
+      "mandatory_agi_dependency": false,
+      "agi_core_depends_on_qnb": false,
+      "boundary_rule": "O núcleo AGI em D04 não possui dependência obrigatória de hipóteses ou resultados de AACA-QNB; qualquer adoção futura exige evidência E3 replicada em >= 2 laboratórios e revisão explícita de arquitetura."
+    },
+    "D11": {
+      "domain_code": "D11",
+      "title": "Governança Epistêmica, Auditoria e Evidence Ledger",
+      "coupling_mode": "GOVERNANCE_AND_EVIDENCE_LEDGER_AUDIT",
+      "mandatory_agi_dependency": false,
+      "boundary_rule": "D11 audita conformidade com AACA-QNB-EVIDENCE-001.schema.json, proveniência AOS-PROVENANCE-001 e travas ARCHITECTURE_FREEZE: NOT_AUTHORIZED."
+    }
+  },
+  "boundary_non_duplication": {
+    "reality_compiler": {
+      "loop_id": "yCnepnbMC1c",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não substitui nem duplica contratos governados pelo loop yCnepnbMC1c."
+    },
+    "exp_qnp": {
+      "loop_id": "DSqVlhPf-uU",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não substitui nem duplica contratos governados pelo loop DSqVlhPf-uU."
+    },
+    "computacao_quantica": {
+      "loop_id": "iY9itmBSEs0",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não substitui nem duplica contratos governados pelo loop iY9itmBSEs0."
+    },
+    "biomedical": {
+      "loop_id": "KznDTqcAhNc",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não substitui nem duplica contratos governados pelo loop KznDTqcAhNc."
+    },
+    "arkhe_qgen": {
+      "loop_id": "5AbRU8ztsm4",
+      "domain": "ARKHE-QGEN — Genômica Quântica e Observatório Molecular",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não duplica pipelines genômicos, simulação molecular genômica ou governança de dados de 5AbRU8ztsm4."
+    },
+    "biomedical_evidence": {
+      "loop_id": "KznDTqcAhNc",
+      "domain": "Arkhe Biomedical AI & Digital Biomarkers",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não substitui contratos biomédicos clínicos, COU ou biomarcadores digitais governados por KznDTqcAhNc."
+    },
+    "experimental_quantum_nanophotonics": {
+      "loop_id": "DSqVlhPf-uU",
+      "domain": "Experimental Quantum Nanophotonics",
+      "replaces_loop": false,
+      "boundary_rule": "AACA-QNB não duplica o catálogo de dispositivos fotônicos fabricados ou caracterização de bancada de nanofotônica quântica governados por DSqVlhPf-uU."
+    }
+  },
+  "subdomains": [
+    {
+      "subdomain_id": "QNB-01",
+      "name": "Myelin Electrodynamics",
+      "title_pt_br": "Eletrodinâmica da Mielina",
+      "scope_summary": "Caracterização eletrodinâmica e óptica da bainha de mielina como cavidade ou guia dielétrico sob condições fisiológicas reais.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-01"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-02",
+      "name": "Myelin Photon Entanglement",
+      "title_pt_br": "Emaranhamento de Fótons na Mielina",
+      "scope_summary": "Verificação experimental de estados emaranhados de fótons em mielina com tomografia e testemunhas quânticas excluindo correlações clássicas e viés de seleção.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-02"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-03",
+      "name": "Microtubule Oscillations",
+      "title_pt_br": "Oscilações em Microtúbulos",
+      "scope_summary": "Espectroscopia e medições elétricas de modos oscilatórios em microtúbulos com separação rigorosa de ruído térmico e artefatos instrumentais.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-03"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-04",
+      "name": "Tubulin Entanglement",
+      "title_pt_br": "Emaranhamento entre Tubulinas",
+      "scope_summary": "Medições quânticas diretas de emaranhamento entre dímeros de tubulina sob controles de decoerência fisiológica e eliminação de artefatos.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-04"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-05",
+      "name": "Decoherence & Physiological Noise",
+      "title_pt_br": "Decoerência e Ruído Fisiológico",
+      "scope_summary": "Quantificação empírica de tempos de decoerência, dissipação térmica a 310 K e ruído eletroquímico em meio aquoso fisiológico.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-01",
+        "QNB-EXP-02",
+        "QNB-EXP-03",
+        "QNB-EXP-04"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-06",
+      "name": "Bio-Electromagnetic & Optical Coupling",
+      "title_pt_br": "Acoplamento Bioeletromagnético e Óptico",
+      "scope_summary": "Acoplamento físico mensurável entre modos fotônicos ou vibracionais subcelulares e a eletrofisiologia axonal e sináptica.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-01",
+        "QNB-EXP-03"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-07",
+      "name": "Memory & Synaptic-Circuit Integration",
+      "title_pt_br": "Integração em Memória e Circuitos Sinápticos",
+      "scope_summary": "Avaliação experimental multiescala (celular e de circuito) de eventual participação de mecanismos subcelulares na consolidação de memória.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-05"
+      ]
+    },
+    {
+      "subdomain_id": "QNB-08",
+      "name": "Cognitive Causality",
+      "title_pt_br": "Causalidade Cognitiva",
+      "scope_summary": "Identificação causal falsificável ligando perturbações seletivas subcelulares a desfechos cognitivos e comportamentais sem efeitos inespecíficos.",
+      "evidence_levels": {
+        "E1": "NOT_TESTED",
+        "E2": "NOT_PROPOSED",
+        "E3": "NOT_PROPOSED"
+      },
+      "implicit_promotion_allowed": false,
+      "promotion_blocked": true,
+      "authority_eligible": false,
+      "covered_by_protocols": [
+        "QNB-EXP-05"
+      ]
+    }
+  ],
+  "experimental_protocols": [
+    {
+      "protocol_id": "QNB-EXP-01",
+      "protocol_key": "myelin_photonic_cavity",
+      "title": "Protocolo 1 — Mielina como cavidade fotônica",
+      "target_subdomains": [
+        "QNB-01",
+        "QNB-05",
+        "QNB-06"
+      ],
+      "modality": "Espectroscopia óptica e detecção de modos guiados ou ressonantes em bainhas de mielina sob condições fisiológicas.",
+      "status": "NOT_ESTABLISHED",
+      "classical_null_models_required": [
+        "Propagação eletromagnética clássica de Maxwell em guia dielétrico estratificado com perdas aquosas e espalhamento Rayleigh/Mie.",
+        "Autofluorescência lipídica clássica, quimioluminescência oxidativa de fundo e ruído térmico de corpo negro a 310 K.",
+        "Artefatos de acoplamento de fibra óptica, reflexão especular de substrato e fluorescência de reagentes de perfusão."
+      ],
+      "forbidden_conflations": [
+        "Confinamento óptico clássico ou modo guiado dielétrico em mielina não equivale a cavidade eletrodinâmica quântica (QED) ou emaranhamento.",
+        "Emissão ultrafraca de fótons (biophotons) não implica coerência quântica de longa duração nem transporte quântico funcional."
+      ],
+      "physiological_controls": [
+        "Temperatura fisiológica estabilizada (37 C / 310 K), pH 7,4, osmolaridade controlada e oxigenação contínua em líquido cefalorraquidiano artificial.",
+        "Controles pareados com axônios desmielinizados, tecido fixado/inativado e solução tampão sem tecido.",
+        "Calibração cega de eficiência quântica do detector, taxa de contagem escura e blindagem contra vazamento óptico ambiente."
+      ],
+      "causal_identification_requirements": [
+        "Desmielinização controlada e reversível ou modulação geométrica calibrada com resposta espectral pré-registrada.",
+        "Análise cega comparando previsão quantitativa do modelo nulo clássico de Maxwell contra o espectro medido."
+      ],
+      "multi_lab_replication_min_labs": 2,
+      "epistemic_locks": {
+        "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+        "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+        "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED"
+      },
+      "invariants_enforced": [
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07"
+      ]
+    },
+    {
+      "protocol_id": "QNB-EXP-02",
+      "protocol_key": "myelin_photon_entanglement",
+      "title": "Protocolo 2 — Emaranhamento de fótons na mielina",
+      "target_subdomains": [
+        "QNB-02",
+        "QNB-05"
+      ],
+      "modality": "Tomografia de estado quântico e testemunha de emaranhamento em pares de fótons gerados ou transmitidos na mielina, excluindo modelos clássicos, artefatos e viés de seleção.",
+      "status": "NOT_ESTABLISHED",
+      "classical_null_models_required": [
+        "Modelo clássico de coincidências acidentais de Poisson/super-Poisson com fontes térmicas ou quimioluminescentes correlacionadas classicamente.",
+        "Modelo de variáveis ocultas locais e correlações clássicas induzidas por modulação temporal comum ou flutuações metabólicas.",
+        "Modelo nulo de pós-seleção, janela de coincidência enviesada, afterpulsing e crosstalk óptico/elétrico entre detectores SPAD/SNSPD."
+      ],
+      "forbidden_conflations": [
+        "Correlação temporal de coincidências ou intensidade correlacionada clássica não equivale a emaranhamento quântico.",
+        "Resultados dependentes de pós-seleção sem fechamento da brecha de detecção ou subtração arbitrária de fundo não provam violação de Bell."
+      ],
+      "physiological_controls": [
+        "Preparação em condições fisiológicas mantidas (310 K, perfusão tamponada) com monitoramento contínuo de viabilidade celular.",
+        "Controles negativos com fontes clássicas térmicas atenuadas de mesma taxa de contagem, amostras desmielinizadas e bloqueio óptico do caminho de sinal.",
+        "Caracterização independente de dead-time, jitter, afterpulsing e crosstalk intercanal nos detectores antes e após cada sessão."
+      ],
+      "causal_identification_requirements": [
+        "Estimativa da matriz densidade e testemunha de emaranhamento com protocolo estatístico pré-registrado sem ajuste ad hoc de janelas de coincidência.",
+        "Extinção verificável da testemunha sob introdução controlada de decoerência óptica ou degradação estrutural da mielina."
+      ],
+      "multi_lab_replication_min_labs": 2,
+      "epistemic_locks": {
+        "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+        "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+        "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED"
+      },
+      "invariants_enforced": [
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07"
+      ]
+    },
+    {
+      "protocol_id": "QNB-EXP-03",
+      "protocol_key": "microtubule_oscillations",
+      "title": "Protocolo 3 — Oscilações em microtúbulos",
+      "target_subdomains": [
+        "QNB-03",
+        "QNB-05",
+        "QNB-06"
+      ],
+      "modality": "Espectroscopia óptica/THz/Raman e medições elétricas de oscilações em microtúbulos com controles térmicos e instrumentais rigorosos.",
+      "status": "NOT_ESTABLISHED",
+      "classical_null_models_required": [
+        "Ruído térmico clássico de Johnson-Nyquist, movimento browniano em fluido viscoso e amortecimento hidrodinâmico de Langevin a 310 K.",
+        "Modos mecânicos elásticos clássicos, vibrações de polímero superamortecido e acoplamento capacitivo/indutivo parasita da sonda.",
+        "Interferência eletromagnética ambiental (EMI), harmônicos de rede elétrica, deriva térmica de amplificadores e ressonâncias de substrato."
+      ],
+      "forbidden_conflations": [
+        "Pico espectral clássico, oscilação mecânica ou condutância não linear em microtúbulos não equivale a condensação de Fröhlich nem a coerência quântica.",
+        "Medições em amostras secas, criogênicas ou fora de tampão fisiológico não autorizam inferência de coerência quântica in vivo."
+      ],
+      "physiological_controls": [
+        "Solução tampão fisiológica (força iônica, Mg2+, GTP, pH e temperatura de 310 K controlados) com monitoramento térmico local.",
+        "Controles pareados com tubulina despolimerizada, solução tampão sem proteína e sondas cegas em câmara com blindagem de Faraday.",
+        "Calibração independente de piso de ruído instrumental, função de transferência dos eletrodos e checagem de aquecimento induzido por laser/corrente."
+      ],
+      "causal_identification_requirements": [
+        "Polimerização e despolimerização controlada de microtúbulos com desaparecimento e retorno reversível do sinal acima do modelo nulo térmico.",
+        "Verificação cruzada por duas modalidades independentes de medição (espectroscópica e elétrica) com análise cega."
+      ],
+      "multi_lab_replication_min_labs": 2,
+      "epistemic_locks": {
+        "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+        "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+        "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED"
+      },
+      "invariants_enforced": [
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07"
+      ]
+    },
+    {
+      "protocol_id": "QNB-EXP-04",
+      "protocol_key": "tubulin_entanglement",
+      "title": "Protocolo 4 — Emaranhamento entre tubulinas",
+      "target_subdomains": [
+        "QNB-04",
+        "QNB-05"
+      ],
+      "modality": "Medições quânticas diretas de emaranhamento entre sítios ou dímeros de tubulina com controles de decoerência e artefatos.",
+      "status": "NOT_ESTABLISHED",
+      "classical_null_models_required": [
+        "Transferência clássica de energia de dipolo-dipolo (FRET incoerente de Förster) e acoplamento eletrostático clássico entre cromóforos de triptofano.",
+        "Dinâmica estocástica clássica acoplada a banho térmico de 310 K com taxas de decoerência calculadas por equações mestras abertas.",
+        "Artefatos de fotoexcitação pulsada intensa, fotodegradação, espalhamento Raman da água e resposta impulsiva do instrumento."
+      ],
+      "forbidden_conflations": [
+        "Batimentos espectrais em espectroscopia 2D, acoplamento excitônico vibrônico clássico ou transferência eficiente de energia não equivalem a emaranhamento quântico entre tubulinas.",
+        "Efeito observado sob bombeamento óptico não fisiológico ou baixa temperatura não implica emaranhamento sustentado em condições neurais fisiológicas."
+      ],
+      "physiological_controls": [
+        "Controles de decoerência em temperatura fisiológica (310 K) e meio aquoso iônico comparados a controles mutantes/desnaturados de tubulina.",
+        "Varredura controlada de fluência de excitação para descartar efeitos não lineares artificiais induzidos pelo feixe de sonda.",
+        "Controles negativos com triptofano livre em solução, proteínas controle não poliméricas e tampão puro sob idêntica sequência de pulsos."
+      ],
+      "causal_identification_requirements": [
+        "Demonstração de testemunha formal de emaranhamento que viole estritamente o limite separável clássico com orçamento completo de incerteza.",
+        "Separação quantitativa entre contribuição vibrônica clássica e coerência eletrônica/quântica por substituição isotópica ou mutagênese sítio-dirigida."
+      ],
+      "multi_lab_replication_min_labs": 2,
+      "epistemic_locks": {
+        "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+        "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+        "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED"
+      },
+      "invariants_enforced": [
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07"
+      ]
+    },
+    {
+      "protocol_id": "QNB-EXP-05",
+      "protocol_key": "memory_cognitive_integration",
+      "title": "Protocolo 5 — Participação na memória e integração cognitiva",
+      "target_subdomains": [
+        "QNB-07",
+        "QNB-08"
+      ],
+      "modality": "Perturbação seletiva sem efeitos inespecíficos combinada com experimentos multiescala celulares, de circuito e comportamentais.",
+      "status": "NOT_ESTABLISHED",
+      "classical_null_models_required": [
+        "Modelos clássicos de plasticidade sináptica (LTP/LTD, sinalização de cálcio, síntese proteica e consolidação de circuitos recorrentes).",
+        "Efeitos farmacológicos, térmicos, metabólicos ou citotóxicos inespecíficos sobre excitabilidade axonal, transporte vesicular e canais iônicos.",
+        "Confundidores comportamentais de atenção, motivação, fadiga motora, estresse ou aprendizado basal não específico."
+      ],
+      "forbidden_conflations": [
+        "Alteração comportamental induzida por fármacos que estabilizam ou desestabilizam microtúbulos não prova mecanismo quântico na memória ou cognição.",
+        "Correlação entre atividade neural de circuito e tarefa cognitiva não estabelece causalidade quântica subcelular."
+      ],
+      "physiological_controls": [
+        "Controles pareados com perturbação sham, veículo inerte e agentes controle que igualam efeitos metabólicos ou citotóxicos clássicos.",
+        "Monitoramento simultâneo de viabilidade celular, temperatura local, eletrofisiologia basal e integridade estrutural de sinapses e axônios.",
+        "Randomização, cegamento duplo na coleta e análise comportamental e pré-registro integral de critérios de exclusão e tamanho amostral."
+      ],
+      "causal_identification_requirements": [
+        "Perturbação seletiva e reversível com dissociação verificada entre alvo específico e efeitos inespecíficos em canais iônicos ou transporte axonal.",
+        "Cadeia causal multiescala coerente conectando medição celular, dinâmica de circuito e desfecho comportamental/cognitivo no mesmo protocolo pré-registrado.",
+        "Exclusão explícita de explicações sinápticas e eletrofisiológicas clássicas por intervenções ortogonais de controle negativo."
+      ],
+      "multi_lab_replication_min_labs": 2,
+      "epistemic_locks": {
+        "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+        "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+        "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED"
+      },
+      "invariants_enforced": [
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "experiment_id": "QNB-01",
+      "entry_key": "qnb_01_radical_pair_magnetoreception",
+      "title": "QNB-01 — Magnetorrecepção por Pares Radicais em Criptocromo",
+      "physical_domain": "radical_pair_spin_chemistry",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 275.0,
+        "temperature_max_k": 315.0,
+        "expected_decoherence_max_s": 1e-05,
+        "observation_window_min_s": 1e-06,
+        "min_snr_db": 10.0,
+        "min_sample_size": 120,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.85,
+        "primary_observable": "singlet_triplet_yield_anisotropy"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-01-NULL-THERMAL-DIFFUSION",
+          "mechanism": "Difusão térmica clássica e recombinação geminada sem coerência de spin singleto-tripleto",
+          "falsification_criterion": "Anisotropia dependente da inclinação do campo geomagnético e supressão seletiva por RF ressonante com p < alpha_max e BF10 >= 10",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-01-NULL-MAGNETITE-CONTAMINATION",
+          "mechanism": "Torque clássico de partículas ferromagnéticas/magnetita ou aquecimento ôhmico de bobinas de RF",
+          "falsification_criterion": "Controle térmico pareado (delta_T < 0.05 K) e controle sham de bobina antiparalela mantendo efeito estatisticamente distinguível",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "magnetic_field_sensitivity_without_bell_or_ppt_witness",
+          "rf_disruption_without_state_tomography"
+        ],
+        "rationale": "Sensibilidade a campo magnético fraco ou supressão por RF em pares radicais não equivale a emaranhamento quântico funcional certificado sem testemunha formal."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-01 permanece em auditoria normativa (IMPLEMENTATION=NOT_APPLICABLE, SPECIFICATION=NOT_FROZEN); sensibilidade magnética em criptocromo exige falsificação de modelos nulos térmicos/ferromagnéticos (QNB-I03), não equivale a emaranhamento (QNB-I04) e exige replicação independente em 3 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-02",
+      "entry_key": "qnb_02_excitonic_transport_2des",
+      "title": "QNB-02 — Transporte Excitônico Coerente em Complexos Pigmento-Proteína (2DES)",
+      "physical_domain": "ultrafast_excitonic_spectroscopy",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 77.0,
+        "temperature_max_k": 310.0,
+        "expected_decoherence_max_s": 5e-13,
+        "observation_window_min_s": 1e-14,
+        "min_snr_db": 12.0,
+        "min_sample_size": 100,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.85,
+        "primary_observable": "2des_cross_peak_beating_lifetime_fs"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-02-NULL-FORSTER-INCOHERENT",
+          "mechanism": "Transferência incoerente clássica de Förster (FRET) com acoplamento vibracional térmico",
+          "falsification_criterion": "Separação espectroscópica controlada por polarização entre batimentos eletrônicos e modos vibracionais no estado fundamental",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-02-NULL-LASER-COHERENCE-ARTIFACT",
+          "mechanism": "Coerência induzida pelo pulso laser coerente de excitação (não presente sob iluminação térmica incoerente solar)",
+          "falsification_criterion": "Demonstração de relevância funcional sob excitação incoerente ou limite de baixa fluência sem artefato de pulso",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "ground_state_vibrational_beating",
+          "classical_coupled_oscillator_phase_locking"
+        ],
+        "rationale": "Batimentos espectrais em 2DES e coerência vibrônica podem ser reproduzidos por osciladores acoplados clássicos e não implicam emaranhamento quântico funcional."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 2,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-02 exige separação estrita entre batimento vibracional/artefato de laser coerente e transporte excitônico não-clássico (QNB-I03), bloqueando equivalência a emaranhamento (QNB-I04) e exigindo replicação em 2 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-03",
+      "entry_key": "qnb_03_enzymatic_tunneling_kie",
+      "title": "QNB-03 — Tunelamento Quântico em Catálise Enzimática e Efeito Isotópico Cinético (KIE)",
+      "physical_domain": "enzymatic_proton_hydride_tunneling",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 273.0,
+        "temperature_max_k": 325.0,
+        "expected_decoherence_max_s": 1e-12,
+        "observation_window_min_s": 0.001,
+        "min_snr_db": 15.0,
+        "min_sample_size": 90,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.9,
+        "primary_observable": "kinetic_isotope_effect_h_d_t_temperature_dependence"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-03-NULL-CLASSICAL-TST-ZPE",
+          "mechanism": "Teoria clássica do estado de transição (TST) com correção semiclassica de energia de ponto zero (ZPE) sem tunelamento profundo",
+          "falsification_criterion": "Desvio sistemático de Arrhenius em KIE primário/secundário fora do intervalo de predição TST+ZPE com controle de viscosidade do solvente",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-03-NULL-CONFORMATIONAL-GATING",
+          "mechanism": "Flutuação conformacional térmica clássica e mudança de etapa limitante dependente de temperatura",
+          "falsification_criterion": "Análise pré-estacionária (stopped-flow) isolando etapa química e descartando variação de etapa limitante",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "local_single_particle_tunneling_misclassified_as_entanglement",
+          "zpe_kinetic_isotope_shift"
+        ],
+        "rationale": "Tunelamento local de próton ou hidreto é fenômeno de partícula única em escala molecular e não implica emaranhamento quântico nem computação quântica neural."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 2,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-03 isola tunelamento enzimático local frente a TST clássica e gating conformacional (QNB-I03), proibindo extrapolações para emaranhamento quântico (QNB-I04) e exigindo replicação em 2 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-04",
+      "entry_key": "qnb_04_nuclear_spin_isotope_neuropharmacology",
+      "title": "QNB-04 — Efeitos Isotópicos de Spin Nuclear em Canais Iônicos e Neurofarmacologia",
+      "physical_domain": "nuclear_spin_isotope_biophysics",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 290.0,
+        "temperature_max_k": 312.0,
+        "expected_decoherence_max_s": 1.0,
+        "observation_window_min_s": 0.01,
+        "min_snr_db": 10.0,
+        "min_sample_size": 160,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.9,
+        "primary_observable": "isotope_differential_potency_or_conductance"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-04-NULL-MASS-DIFFUSION-EFFECT",
+          "mechanism": "Efeito isotópico puramente clássico de massa na mobilidade iônica, solvatação e cinética de difusão",
+          "falsification_criterion": "Separação entre dependência monotônica de massa e assinatura específica de spin nuclear com pureza isotópica certificada por ICP-MS",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-04-NULL-TRACE-IMPURITY-CONFOUNDING",
+          "mechanism": "Impurezas químicas residuais ou variação de pH/osmolaridade entre lotes isotópicos",
+          "falsification_criterion": "Análise química cega pré-ensaio por lote e randomização pareada de preparações isotópicas",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "isotope_mass_effect_on_pharmacokinetics",
+          "spin_dependent_recombination_without_entanglement_witness"
+        ],
+        "rationale": "Diferenças farmacológicas ou eletrofisiológicas entre isótopos (ex.: 6Li/7Li ou isótopos de Xe) não provam emaranhamento quântico macroscópico em redes neurais."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-04 bloqueia atribuição quântica de efeitos isotópicos sem falsificação de massa/impurezas (QNB-I03), mantém não-equivalência a emaranhamento (QNB-I04) e exige replicação tripla independente e cega (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-05",
+      "entry_key": "qnb_05_ultraweak_biophoton_statistics",
+      "title": "QNB-05 — Estatística de Contagem de Biofótons (UPE) em Tecido Neural",
+      "physical_domain": "quantum_optics_biophotonics",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 293.0,
+        "temperature_max_k": 312.0,
+        "expected_decoherence_max_s": 1e-09,
+        "observation_window_min_s": 1e-09,
+        "min_snr_db": 10.0,
+        "min_sample_size": 200,
+        "alpha_max": 0.005,
+        "min_statistical_power": 0.9,
+        "primary_observable": "second_order_correlation_g2_zero_delay"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-05-NULL-POISSON-THERMAL-ROS",
+          "mechanism": "Quimiluminescência oxidativa clássica (ROS) com estatística poissoniana ou super-poissoniana (g2(0) >= 1)",
+          "falsification_criterion": "Violação sub-poissoniana estatisticamente significativa (g2(0) < 1 com >= 5 sigma) após subtração calibrada de contagens escuras",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-05-NULL-DETECTOR-DEADTIME-AFTERPULSE",
+          "mechanism": "Tempo morto (dead-time), afterpulsing ou crosstalk óptico em detectores SPAD/PMT simulando antibunching aparente",
+          "falsification_criterion": "Configuração Hanbury Brown–Twiss (HBT) com dois detectores independentes, calibração de dead-time e fonte térmica de controle",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "intensity_correlation_from_metabolic_fluctuation",
+          "detector_deadtime_antibunching_artifact"
+        ],
+        "rationale": "Emissão ultrafraca de fótons ou correlações de intensidade metabólicas não equivalem a canais ópticos quânticos emaranhados no sistema nervoso."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-05 exige falsificação de quimiluminescência ROS e artefatos de detector HBT (QNB-I03), rejeita equivalência a emaranhamento sem testemunha quântica (QNB-I04) e impõe replicação em 3 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-06",
+      "entry_key": "qnb_06_microtubule_tryptophan_superradiance",
+      "title": "QNB-06 — Coerência Vibracional e Superradiância em Microtúbulos e Redes de Triptofano",
+      "physical_domain": "supramolecular_photophysics",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 277.0,
+        "temperature_max_k": 312.0,
+        "expected_decoherence_max_s": 1e-11,
+        "observation_window_min_s": 1e-12,
+        "min_snr_db": 12.0,
+        "min_sample_size": 120,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.85,
+        "primary_observable": "quantum_yield_and_radiative_decay_scaling"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-06-NULL-CLASSICAL-DIPOLE-AGGREGATE",
+          "mechanism": "Acoplamento dipolar clássico de agregados J/H, mudança de microambiente hidrofóbico e redução de quenching colisional",
+          "falsification_criterion": "Escala superradiante controlada contra despolimerização, tampão de polaridade equivalente e controles de triptofano livre",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-06-NULL-SCATTERING-REABSORPTION",
+          "mechanism": "Espalhamento óptico (Rayleigh/Mie) e reabsorção interna (inner-filter effect) em suspensões polimerizadas",
+          "falsification_criterion": "Correção verificada de turbidez/espalhamento em múltiplas concentrações e trajetos ópticos",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "sub_picosecond_superradiance_extrapolated_to_millisecond_neural_time",
+          "hydrophobic_quantum_yield_enhancement"
+        ],
+        "rationale": "Superradiância UV em redes de triptofano em escala sub-picossegundo não equivale a emaranhamento quântico sustentado nem a computação consciente em escala neural (ms)."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-06 separa fotofísica UV de agregados de microtúbulos de modelos clássicos de microambiente/espalhamento (QNB-I03), proíbe equivalência a emaranhamento ou escala cognitiva (QNB-I04) e exige replicação em 3 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-07",
+      "entry_key": "qnb_07_posner_phosphate_nuclear_spin_coherence",
+      "title": "QNB-07 — Coerência de Spin Nuclear 31P em Moléculas de Posner em Meio Fisiológico",
+      "physical_domain": "nmr_nuclear_spin_relaxation",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 295.0,
+        "temperature_max_k": 312.0,
+        "expected_decoherence_max_s": 100.0,
+        "observation_window_min_s": 0.1,
+        "min_snr_db": 14.0,
+        "min_sample_size": 80,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.85,
+        "primary_observable": "p31_singlet_lifetime_and_t2_relaxation_s"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-07-NULL-FAST-DIPOLAR-RELAXATION",
+          "mechanism": "Relaxação dipolar rápida 31P-1H e anisotropia de deslocamento químico (CSA) destruindo coerência em segundos ou menos",
+          "falsification_criterion": "Medição direta por RMN 31P em solução aquosa fisiológica com concentração de Ca2+/PO4 controlada demonstrando persistência acima do limite dipolar",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-07-NULL-CLUSTER-INSTABILITY",
+          "mechanism": "Instabilidade termodinâmica ou troca química rápida de clusters Ca9(PO4)6 impedindo preservação de estado de spin",
+          "falsification_criterion": "Caracterização estrutural independente confirmando estequiometria, tempo de residência e ausência de precipitação amorfa",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "long_t1_or_singlet_lifetime_without_bipartite_entanglement_witness",
+          "pseudo_pure_nmr_ensemble_state"
+        ],
+        "rationale": "Estados de spin nuclear de longa duração em RMN de conjunto térmico (pseudo-puros) são separáveis e não equivalem a emaranhamento quântico bipartido."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-07 exige falsificação de relaxação dipolar/instabilidade de clusters em meio fisiológico (QNB-I03), bloqueia confusão entre estado RMN pseudo-puro e emaranhamento (QNB-I04) e impõe replicação em 3 laboratórios (QNB-I07)."
+    },
+    {
+      "experiment_id": "QNB-08",
+      "entry_key": "qnb_08_vibrational_olfaction_isotope_discrimination",
+      "title": "QNB-08 — Olfação Vibracional e Discriminação Isotópica em Receptores Sensoriais",
+      "physical_domain": "sensory_inelastic_electron_tunneling",
+      "domain_profile_ref": "D02",
+      "target_reality_extensions": [
+        "RealityIR.Physical",
+        "RealityIR.Quantum"
+      ],
+      "regime": "EXPERIMENTAL_HYPOTHESIS_UNDER_AUDIT",
+      "evidence_status": "NOT_ESTABLISHED",
+      "epistemic_locks": {
+        "authority_eligible": false,
+        "compiled_in_reality_ir": false,
+        "entanglement_established": false,
+        "production_promoted": false,
+        "promotion_blocked": true
+      },
+      "d02_physical_statistical_profile": {
+        "domain_code": "D02",
+        "temperature_min_k": 290.0,
+        "temperature_max_k": 312.0,
+        "expected_decoherence_max_s": 1e-12,
+        "observation_window_min_s": 0.1,
+        "min_snr_db": 10.0,
+        "min_sample_size": 150,
+        "alpha_max": 0.01,
+        "min_statistical_power": 0.9,
+        "primary_observable": "double_blind_isotope_discrimination_d_prime"
+      },
+      "classical_null_models": [
+        {
+          "null_model_id": "QNB-08-NULL-GC-IMPURITY-TRACE",
+          "mechanism": "Impurezas olfativas em traço (sub-ppm) geradas na síntese deuterada detectadas por receptores clássicos de forma (docking)",
+          "falsification_criterion": "Purificação preparativa por cromatografia gasosa (GC) imediatamente antes do ensaio com verificação analítica de pureza > 99.99%",
+          "mandatory": true
+        },
+        {
+          "null_model_id": "QNB-08-NULL-CLASSICAL-BINDING-AFFINITY",
+          "mechanism": "Pequenas diferenças clássicas de volatilidade, adsorção em muco ou afinidade estérica/ZPE de ligação no receptor",
+          "falsification_criterion": "Normalização de pressão de vapor em fase gasosa e ensaio eletrofisiológico em receptor heterólogo expresso in vitro",
+          "mandatory": true
+        }
+      ],
+      "non_equivalence_to_entanglement": {
+        "coherence_implies_entanglement": false,
+        "classical_correlation_implies_entanglement": false,
+        "entanglement_witness_required": true,
+        "confounding_signatures": [
+          "inelastic_tunneling_misclassified_as_entanglement",
+          "trace_contaminant_olfactory_cue"
+        ],
+        "rationale": "Mesmo se tunelamento inelástico de elétron fosse confirmado em receptor olfativo, trata-se de transferência local e não equivale a emaranhamento quântico."
+      },
+      "multi_lab_replication": {
+        "min_independent_labs": 3,
+        "blinded_protocol_required": true,
+        "preregistration_required": true,
+        "independent_analysis_pipeline_required": true,
+        "raw_data_open_audit_required": true,
+        "single_lab_sufficient": false
+      },
+      "invariant_refs": [
+        "QNB-I01",
+        "QNB-I02",
+        "QNB-I03",
+        "QNB-I04",
+        "QNB-I05",
+        "QNB-I06",
+        "QNB-I07",
+        "QNB-I08"
+      ],
+      "epistemic_boundary": "QNB-08 impõe falsificação rigorosa de impurezas GC e afinidade clássica de ligação (QNB-I03), mantém não-equivalência a emaranhamento (QNB-I04) e exige replicação duplo-cega em 3 laboratórios (QNB-I07)."
+    }
+  ]
+}

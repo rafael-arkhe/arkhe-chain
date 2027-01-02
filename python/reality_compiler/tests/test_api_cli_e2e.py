@@ -54,6 +54,7 @@ from reality_compiler.service_cli import (  # noqa: E402
     SubsystemBinding,
     TestExecutionEvidence,
     Wave1DynamicBackend,
+    _is_valid_sha256_digest,
     _load_cli_payload,
     _load_evidence_file,
     _read_chunked_body,
@@ -2674,3 +2675,204 @@ def test_http_server_rejects_chunked_wire_amplification_and_ctl_bytes() -> None:
                 max_body_bytes=64,
                 max_wire_bytes=invalid_wire,  # type: ignore[arg-type]
             )
+
+
+def test_service_cli_sha256_validator_rejects_trailing_newline() -> None:
+    """Rejeita fail-closed digests SHA-256 com '\\n' ou whitespace externo em `_is_valid_sha256_digest`."""
+    assert _is_valid_sha256_digest("a" * 64) is True
+    assert _is_valid_sha256_digest("sha256:" + "a" * 64) is True
+    assert _is_valid_sha256_digest("blake3:" + "A" * 64) is True
+    assert _is_valid_sha256_digest("0x" + "1" * 64) is True
+
+    malformed_digests = (
+        "sha256:" + "a" * 64 + "\n",
+        "a" * 64 + "\n",
+        "\n" + "a" * 64,
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        "sha256: " + "a" * 64,
+        "blake3:" + "a" * 64 + "\r\n",
+        "0x" + "a" * 64 + "\n",
+        "a" * 63 + "\n",
+    )
+    for bad_digest in malformed_digests:
+        assert _is_valid_sha256_digest(bad_digest) is False, (
+            f"Digest malformado aceito indevidamente: {bad_digest!r}"
+        )
+
+
+def _has_unescaped_dollar_anchor(pattern: str) -> bool:
+    """Retorna True se o padrão regex contém âncora `$` não escapada fora de classe `[...]`."""
+    in_char_class = False
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+        elif ch == "]" and in_char_class:
+            in_char_class = False
+        elif ch == "$" and not in_char_class:
+            return True
+        i += 1
+    return False
+
+
+def _flags_include_multiline(flags_node: ast.AST | None) -> bool:
+    """Retorna True se a expressão de flags da chamada `re.compile` inclui `re.MULTILINE`/`re.M`."""
+    if flags_node is None:
+        return False
+    for subnode in ast.walk(flags_node):
+        if (
+            isinstance(subnode, ast.Attribute)
+            and isinstance(subnode.value, ast.Name)
+            and subnode.value.id == "re"
+            and subnode.attr in {"MULTILINE", "M"}
+        ):
+            return True
+        if isinstance(subnode, ast.Name) and subnode.id in {"MULTILINE", "M"}:
+            return True
+    return False
+
+
+def test_reality_compiler_ast_forbids_dollar_anchor_regexes() -> None:
+    """Invariante AST: nenhum módulo de produção em `python/reality_compiler/` usa `$` em `re.compile` ou `.match()` em validadores."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    prod_modules = sorted(pkg_root.glob("*.py"))
+    expected_modules = {"rir_v0_c14n2.py", "compiler_engine.py", "service_cli.py"}
+    found_names = {p.name for p in prod_modules}
+    assert expected_modules.issubset(found_names), (
+        f"Módulos esperados ausentes em {pkg_root}: {expected_modules - found_names}"
+    )
+
+    violations: list[str] = []
+    for module_path in prod_modules:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        compiled_regex_vars: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                if (
+                    isinstance(node.value.func, ast.Attribute)
+                    and isinstance(node.value.func.value, ast.Name)
+                    and node.value.func.value.id == "re"
+                    and node.value.func.attr == "compile"
+                ):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            compiled_regex_vars.add(target.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
+                if (
+                    isinstance(node.value.func, ast.Attribute)
+                    and isinstance(node.value.func.value, ast.Name)
+                    and node.value.func.value.id == "re"
+                    and node.value.func.attr == "compile"
+                ) and isinstance(node.target, ast.Name):
+                    compiled_regex_vars.add(node.target.id)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "re"
+                and node.func.attr == "compile"
+            ):
+                pattern_node: ast.AST | None = node.args[0] if node.args else None
+                flags_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+                for kw in node.keywords:
+                    if kw.arg == "pattern":
+                        pattern_node = kw.value
+                    elif kw.arg == "flags":
+                        flags_node = kw.value
+
+                if isinstance(pattern_node, ast.Constant):
+                    if isinstance(pattern_node.value, str):
+                        pattern_str = pattern_node.value
+                    elif isinstance(pattern_node.value, bytes):
+                        pattern_str = pattern_node.value.decode("latin-1")
+                    else:
+                        pattern_str = ""
+                    if _has_unescaped_dollar_anchor(pattern_str) and not _flags_include_multiline(
+                        flags_node
+                    ):
+                        violations.append(
+                            f"{module_path.name}:{node.lineno}: re.compile({pattern_str!r}) usa '$' sem "
+                            "re.MULTILINE (use '\\A...\\Z' com flags=re.ASCII e .fullmatch())."
+                        )
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "match"
+                and isinstance(node.func.value, ast.Name)
+                and (node.func.value.id == "re" or node.func.value.id in compiled_regex_vars)
+            ):
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: {node.func.value.id}.match(...) proibido "
+                    "em validadores (use .fullmatch() com âncoras '\\A...\\Z')."
+                )
+
+    assert violations == [], (
+        "Violações de âncora '$' ou '.match()' detectadas em python/reality_compiler/:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_reality_compiler_ast_requires_allow_nan_false_on_json_dumps() -> None:
+    """Invariante AST: todo módulo de produção em `python/reality_compiler/` exige `allow_nan=False` em `json.dumps`."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    prod_modules = sorted(pkg_root.glob("*.py"))
+    expected_modules = {
+        "compiler_engine.py",
+        "diff_physics_backend.py",
+        "ir_contracts.py",
+        "service_cli.py",
+    }
+    found_names = {p.name for p in prod_modules}
+    assert expected_modules.issubset(found_names), (
+        f"Módulos esperados ausentes em {pkg_root}: {expected_modules - found_names}"
+    )
+
+    violations: list[str] = []
+    for module_path in prod_modules:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        json_module_aliases: set[str] = {"json"}
+        json_dumps_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "dumps":
+                        json_dumps_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            is_json_dumps = (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in json_module_aliases
+            ) or (isinstance(node.func, ast.Name) and node.func.id in json_dumps_aliases)
+            if not is_json_dumps:
+                continue
+
+            has_allow_nan_false = any(
+                kw.arg == "allow_nan"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in node.keywords
+            )
+            if not has_allow_nan_false:
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada json.dumps(...) sem allow_nan=False explícito."
+                )
+
+    assert violations == [], (
+        "Chamadas json.dumps sem allow_nan=False detectadas em python/reality_compiler/:\n"
+        + "\n".join(violations)
+    )

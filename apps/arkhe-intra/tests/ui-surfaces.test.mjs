@@ -375,13 +375,47 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   const canonicalTokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const uiTokensCss = readFromUiTarball('package/dist/tokens.css');
   assert.ok(canonicalTokensCss.includes('--arkhe-border-strong: var(--border-control);'), '@arkhe/tokens must bind --arkhe-border-strong to --border-control');
+  assert.ok(canonicalTokensCss.includes('--arkhe-text-muted: var(--text-muted);'), '@arkhe/tokens must bind --arkhe-text-muted to --text-muted');
+  assert.ok(canonicalTokensCss.includes('--arkhe-input-border: var(--border-control);'), '@arkhe/tokens must bind --arkhe-input-border to --border-control');
   assert.ok(uiTokensCss.includes('--color-border-strong: var(--arkhe-border-strong);'), '@arkhe/ui tokens.css must bind --color-border-strong to --arkhe-border-strong');
   assert.ok(uiTokensCss.includes('--color-border: var(--arkhe-border);'), '@arkhe/ui tokens.css must preserve decorative --color-border');
 
+  const extractTokenHex = (tokenName) => {
+    const match = canonicalTokensCss.match(new RegExp(`${tokenName}:\\s*(#[0-9a-fA-F]{6});`));
+    assert.ok(match, `canonical tokens.css must define ${tokenName} as a 6-digit hex color`);
+    return match[1];
+  };
+  const relativeLuminance = (hex) => {
+    const channels = [1, 3, 5].map((idx) => {
+      const value = parseInt(hex.slice(idx, idx + 2), 16) / 255;
+      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrastRatio = (hexA, hexB) => {
+    const lumA = relativeLuminance(hexA);
+    const lumB = relativeLuminance(hexB);
+    return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+  };
+  const darkSurfaceHex = extractTokenHex('--palette-arkhe-canvas');
+  const lightSurfaceHex = extractTokenHex('--palette-neutral-50');
+  const darkTextMutedHex = extractTokenHex('--palette-neutral-450');
+  const lightTextMutedHex = extractTokenHex('--palette-neutral-600');
+  const borderControlHex = extractTokenHex('--palette-neutral-500');
+  assert.match(canonicalTokensCss, /--text-muted:\s*var\(--palette-neutral-450\);/);
+  assert.match(canonicalTokensCss, /--text-muted:\s*var\(--palette-neutral-600\);/);
+  assert.match(canonicalTokensCss, /--border-control:\s*var\(--palette-neutral-500\);/);
+  assert.ok(contrastRatio(darkTextMutedHex, darkSurfaceHex) >= 3.0, '--arkhe-text-muted dark must preserve >= 3:1 contrast');
+  assert.ok(contrastRatio(lightTextMutedHex, lightSurfaceHex) >= 3.0, '--arkhe-text-muted light must preserve >= 3:1 contrast on light surface');
+  assert.ok(contrastRatio(lightTextMutedHex, '#ffffff') >= 3.0, '--arkhe-text-muted light must preserve >= 3:1 contrast on white');
+  assert.ok(contrastRatio(borderControlHex, darkSurfaceHex) >= 3.0, '--border-control must preserve >= 3:1 contrast on dark surface');
+  assert.ok(contrastRatio(borderControlHex, lightSurfaceHex) >= 3.0, '--border-control must preserve >= 3:1 contrast on light surface');
+  assert.ok(contrastRatio(borderControlHex, '#ffffff') >= 3.0, '--border-control must preserve >= 3:1 contrast on white');
+
   const baseCss = readFromUiTarball('package/dist/styles/base.css');
-  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
   assert.equal(
     /\.global-search input:focus-visible,\s*\.filter input:focus-visible\s*\{\s*outline:\s*0\s*\}/.test(baseCss),
     false,
@@ -392,10 +426,10 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
     /\.global-search:focus-within,\s*\.filter:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
     'base.css must render a dual-ring focus-within outline on search and filter wrappers',
   );
-  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
 
   const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(
@@ -9149,6 +9183,12 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   // 1. Loopback estrito e default fail-closed do seletor de runtime
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:7778/v1/cognitive/stream'), true);
+  assert.equal(isLocalLoopbackUrl('http://audit.localhost:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://[::1]:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://.localhost:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost.evil.com:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:3003/vscode'), false);
   assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
   assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
   assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
@@ -9247,6 +9287,33 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   assert.ok(
     assistenteSrc.includes('WormGraph (NEG) + Timeline Causal JCS (RFC 8785)'),
     '/assistente deve expor aba/gaveta WormGraph (NEG) + Timeline Causal JCS (RFC 8785)',
+  );
+});
+
+test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.currentTarget no clique sem sobrescrever evidenceTriggerRef no .map()', () => {
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+
+  const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
+  assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
+  assert.equal(
+    citationsMapMatch[0].includes('ref={evidenceTriggerRef}'),
+    false,
+    'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
+  );
+  assert.match(
+    citationsMapMatch[0],
+    /onClick=\{event\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId,\s*event\.currentTarget\)\}/,
+    'botão composer-citation-badge deve repassar event.currentTarget para openEvidenceInspector no clique',
+  );
+  assert.match(
+    assistenteSrc,
+    /function\s+openEvidenceInspector\([^)]*triggerEl\?:\s*HTMLButtonElement\s*\|\s*null[^)]*\)\s*\{[\s\S]*?evidenceTriggerRef\.current\s*=\s*triggerEl/,
+    'openEvidenceInspector deve gravar evidenceTriggerRef.current com o botão clicado (triggerEl)',
+  );
+  assert.match(
+    assistenteSrc,
+    /<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?returnFocusTo=\{evidenceTriggerRef\}/,
+    'SlideOverDialog #agi-evidence-inspector deve manter returnFocusTo={evidenceTriggerRef}',
   );
 });
 
@@ -9653,6 +9720,23 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.equal(natEval.natWarningCode, p2p.SYMMETRIC_NAT_HOLE_PUNCH_LIMIT);
   assert.equal(natEval.rejectedRelays.length, 1);
 
+  // SA-I13: subdominios *.localhost aceitos em loopback quando allowLoopbackWs=true; malformados rejeitados
+  const loopbackSubdomainEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://node1.p2p.localhost:9001/relay', 'ws://[::1]:9002/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(loopbackSubdomainEval.allowed, true);
+  assert.equal(loopbackSubdomainEval.validRelays.length, 2);
+
+  const malformedLoopbackEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://.localhost:9001/relay', 'ws://node1.localhost.evil.com:9001/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(malformedLoopbackEval.allowed, false);
+  assert.equal(malformedLoopbackEval.rejectedRelays.length, 2);
+
   const keyPair = await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const pubKeyRaw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey));
   const pubKeyHex = Buffer.from(pubKeyRaw).toString('hex');
@@ -9819,5 +9903,131 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.ok(panelSrc.includes('ACK != STOPPED'));
   assert.ok(studioSrc.includes('<AgiP2pFabricPanel'));
   assert.ok(studioSrc.includes('handleP2pContainmentRequest'));
+});
+
+test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile) e bloqueia mutações em RECOVERY/DEGRADED', async () => {
+  const topbar = await import('../lib/epistemic-topbar.ts');
+
+  // 1. LOCAL_ONLINE
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_ONLINE',
+  );
+
+  // 2. LOCAL_OFFLINE (fallback fail-closed sem BitLLM nem P2P)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'OFFLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'NOT_AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_OFFLINE',
+  );
+
+  // 3. DISTRIBUTED_CONNECTED
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DISTRIBUTED_CONNECTED',
+  );
+
+  // 4. DEGRADED (tau != VERIFIED, BitLLM DEGRADED ou Freeze Gate FROZEN)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'HOLD',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'DEGRADED',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'FROZEN',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+
+  // 5. RECOVERY (precedência máxima, bloqueia mutações mesmo com tau VERIFIED)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: true,
+    }),
+    'RECOVERY',
+  );
+
+  const recoveryState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: true,
+    recoveryMode: true,
+  });
+  assert.equal(recoveryState.operationalProfile, 'RECOVERY');
+  assert.equal(recoveryState.mutatingActionsLocked, true);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      recoveryState,
+    ),
+    false,
+  );
+
+  const onlineState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: false,
+    recoveryMode: false,
+  });
+  assert.equal(onlineState.operationalProfile, 'LOCAL_ONLINE');
+  assert.equal(onlineState.mutatingActionsLocked, false);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      onlineState,
+    ),
+    true,
+  );
+
+  // Garante remoção de comentários obsoletos sobre diferimento de Tauri IPC
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const libSrc = readFileSync(join(root, 'lib/epistemic-topbar.ts'), 'utf8');
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(libSrc.includes('ficam adiados para etapa posterior'), false);
+  assert.equal(shellSrc.includes('Sonda Rust adiada'), false);
+  assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
 });
 

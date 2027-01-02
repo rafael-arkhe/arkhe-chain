@@ -601,7 +601,7 @@ pub const ECON_ISOLATION_REQUIRED_VOTE_WEIGHT: u64 = 0;
 
 /// Código de erro canônico retornado em modo fail-closed diante de qualquer
 /// violação de isolamento econômico (`ECON -.-> V4`).
-pub const ECON_ISOLATION_VIOLATION_CODE: &str = "ECON_ISOLATION_VIOLATION";
+pub const ECON_ISOLATION_VIOLATION_CODE: &str = crate::P2_CODE_ECON_ISOLATION_VIOLATION;
 
 /// Identificador canônico do loop de billing/economia cuja origem nunca pode
 /// atribuir peso de voto em governança (`L7`, `L10 Quórum`) ou `ModelRegistry`.
@@ -711,6 +711,16 @@ impl EconomicIsolationError {
                 effective_vote_weight,
                 ..
             } => *effective_vote_weight,
+        }
+    }
+}
+
+impl crate::P2CanonicalError for EconomicIsolationError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::EconIsolationViolation { .. } => {
+                crate::P2CanonicalErrorCode::EconIsolationViolation
+            }
         }
     }
 }

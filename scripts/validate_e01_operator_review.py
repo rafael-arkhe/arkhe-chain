@@ -16,13 +16,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_identifier as _is_placeholder_identifier,
+)
+from placeholder_markers import (  # noqa: E402
+    is_placeholder_text as _is_placeholder_text,
+)
 
 # Códigos determinísticos de rejeição fail-closed.
 E01_INVALID_SCHEMA = "E01_INVALID_SCHEMA"
@@ -99,42 +112,6 @@ MIN_OBSERVATIONS_LENGTH = 20
 
 _SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 _SHA256_SENTINEL_PREFIXES: tuple[str, ...] = ("deadbeef", "cafebabe", "feedface", "baadf00d")
-_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
-    {
-        "todo",
-        "tbd",
-        "tba",
-        "wip",
-        "n/a",
-        "na",
-        "ok",
-        "lgtm",
-        "none",
-        "null",
-        "nil",
-        "unknown",
-        "desconhecido",
-        "desconhecida",
-        "indefinido",
-        "indefinida",
-        "placeholder",
-        "sem observações",
-        "sem observacoes",
-        "nenhuma",
-        "nenhum",
-        "a definir",
-        "pendente",
-        "pending",
-        "teste",
-        "test",
-        "...",
-        "---",
-    }
-)
-_PLACEHOLDER_PREFIX_RE = re.compile(
-    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
-    re.IGNORECASE,
-)
 _FAVORABLE_SUBTEXT_RE = re.compile(
     r"\b(?:"
     r"favor[áa]vel|parece\s+(?:bom|[óo]timo|correto|adequado)|"
@@ -214,36 +191,6 @@ def is_placeholder_sha256_hex(value: Any) -> bool:
     if normalized.startswith(_SHA256_SENTINEL_PREFIXES) and (
         len(set(normalized[8:])) <= 2 or normalized.endswith(_SHA256_SENTINEL_PREFIXES)
     ):
-        return True
-    return False
-
-
-def _is_placeholder_identifier(value: str) -> bool:
-    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
-    if not stripped:
-        return True
-    if stripped in _PLACEHOLDER_EXACT:
-        return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
-    compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) <= 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
-        return True
-    if re.fullmatch(r"[^0-9a-zA-Z]+", compact):
-        return True
-    return False
-
-
-def _is_placeholder_text(value: str) -> bool:
-    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
-    if not stripped:
-        return True
-    if stripped in _PLACEHOLDER_EXACT:
-        return True
-    if _PLACEHOLDER_PREFIX_RE.search(stripped):
-        return True
-    compact = re.sub(r"\s+", "", stripped)
-    if len(set(compact)) == 1 or (len(compact) >= 8 and len(set(compact)) <= 3):
         return True
     return False
 
@@ -648,6 +595,68 @@ def validate_operator_review(
     )
 
 
+def parse_strict_json_object(raw_text: str) -> dict[str, Any]:
+    """Interpreta JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC, não-finitos ou surrogates)."""
+    if not isinstance(raw_text, str):
+        raise ValueError("A entrada JSON deve ser uma string UTF-8 válida.")
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("A entrada JSON contém surrogates UTF-8 inválidos.") from exc
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("Chave de objeto JSON contém surrogate UTF-8 inválido.") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"Chave JSON duplicada detectada: {key!r}.")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"Colisão Unicode NFC de chave JSON detectada: {key!r}.")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def _reject_nonfinite_constant(token: str) -> Any:
+        raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Número de ponto flutuante JSON não-finito: {token!r}.")
+        return value
+
+    parsed = json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonfinite_constant,
+        parse_float=_parse_finite_float,
+    )
+
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "String JSON decodificada contém surrogate UTF-8 inválido."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+    if not isinstance(parsed, dict):
+        raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
+    return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -684,8 +693,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         raw_text = args.review_path.read_text(encoding="utf-8")
-        payload = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = parse_strict_json_object(raw_text)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         result = ReviewValidationResult(
             valid=False,
             status=None,
@@ -698,7 +707,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = validate_operator_review(payload, allow_pending=args.allow_pending)
 
     if args.as_json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
     elif result.valid:
         state_label = "PENDENTE (permitido por --allow-pending)" if result.is_pending else "VÁLIDO"
         print(

@@ -49,7 +49,9 @@ EXPECTED_MAPPED_PROTOCOLS: list[str] = [
     "DB-T03",
     "DB-T04",
     "DB-T05",
+    "DB-T06",
     "DB-T07",
+    "DB-T08",
     "DB-T09",
     "DB-T10",
     "DB-T11",
@@ -58,6 +60,7 @@ EXPECTED_MAPPED_PROTOCOLS: list[str] = [
     "DB-T14",
     "DB-T14b",
     "DB-T15",
+    "DB-T16",
     "DB-T17",
     "DB-T18",
     "DB-T19",
@@ -66,6 +69,7 @@ EXPECTED_MAPPED_PROTOCOLS: list[str] = [
     "DB-T22",
     "DB-T23",
     "DB-T24",
+    "DB-T25",
     "DB-T26",
     "DB-T27",
     "DB-T28",
@@ -213,9 +217,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
             entry["protocol_id"] for entry in doc["protocols"] if entry["status"] == "NOT_RUN"
         ]
         self.assertEqual(mapped_ids, EXPECTED_MAPPED_PROTOCOLS)
-        self.assertEqual(len(not_run_ids), 4)
-        for unmapped_id in ("DB-T08", "DB-T25"):
-            self.assertIn(unmapped_id, not_run_ids)
+        self.assertEqual(len(not_run_ids), 0)
+        self.assertEqual(not_run_ids, [])
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -226,9 +229,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["schema_version"], "1.3")
         self.assertEqual(report["summary"]["total_protocols"], 32)
-        self.assertEqual(report["summary"]["mapped_protocols"], 28)
-        self.assertEqual(report["summary"]["unmapped_protocols"], 4)
-        self.assertEqual(report["summary"]["mapped_coverage"], round(28 / 32, 6))
+        self.assertEqual(report["summary"]["mapped_protocols"], 32)
+        self.assertEqual(report["summary"]["unmapped_protocols"], 0)
+        self.assertEqual(report["summary"]["mapped_coverage"], round(32 / 32, 6))
         self.assertEqual(report["summary"]["failure_injection_coverage"], 0.0)
 
         by_id = {entry["protocol_id"]: entry for entry in report["protocols"]}
@@ -270,6 +273,30 @@ class RustDbTAggregatorTests(unittest.TestCase):
             [t["name"] for t in by_id["DB-T05"]["tests"]],
             ["ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads"],
         )
+        self.assertEqual(by_id["DB-T06"]["manifest_status"], "MAPPED")
+        self.assertEqual(by_id["DB-T06"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T06"]["invariant_ids"], ["DB-ASI-I04", "DB-ASI-I08"])
+        self.assertEqual(by_id["DB-T06"]["threat_id"], "TM-DB-04")
+        self.assertEqual(by_id["DB-T06"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T06"]["tests"]],
+            ["ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed"],
+        )
+        self.assertEqual(
+            by_id["DB-T06"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-attestation-daemon",
+                "--test",
+                "wal_durability_recovery",
+                "--",
+                "--exact",
+                "ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed",
+            ],
+        )
         self.assertEqual(by_id["DB-T07"]["manifest_status"], "MAPPED")
         self.assertEqual(by_id["DB-T07"]["test_kind"], "integration")
         self.assertEqual(by_id["DB-T07"]["invariant_ids"], ["DB-ASI-I04", "DB-ASI-I08"])
@@ -278,6 +305,15 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             [t["name"] for t in by_id["DB-T07"]["tests"]],
             ["ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries"],
+        )
+        self.assertEqual(by_id["DB-T08"]["manifest_status"], "MAPPED")
+        self.assertEqual(by_id["DB-T08"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T08"]["invariant_ids"], ["DB-ASI-I08", "DB-ASI-I09"])
+        self.assertEqual(by_id["DB-T08"]["threat_id"], "TM-DB-19")
+        self.assertEqual(by_id["DB-T08"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T08"]["tests"]],
+            ["ledger_wait_for_graph_detects_deadlock_cycle_and_aborts_fail_closed"],
         )
         self.assertEqual(by_id["DB-T09"]["test_kind"], "lib")
         self.assertEqual(by_id["DB-T09"]["invariant_ids"], ["DB-ASI-I06", "DB-ASI-I07"])
@@ -473,6 +509,46 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "--exact",
             ],
         )
+        self.assertEqual(by_id["DB-T16"]["manifest_status"], "MAPPED")
+        self.assertEqual(by_id["DB-T16"]["test_kind"], "lib")
+        self.assertEqual(by_id["DB-T16"]["invariant_ids"], ["DB-ASI-I02", "DB-ASI-I15"])
+        self.assertEqual(by_id["DB-T16"]["threat_id"], "TM-DB-14")
+        self.assertEqual(by_id["DB-T16"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T16"]["tests"]],
+            [
+                "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T16"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-wormgraph",
+                "--lib",
+                "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T16"]["tests"][1]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-wormgraph",
+                "--lib",
+                "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels",
+                "--",
+                "--exact",
+            ],
+        )
         self.assertEqual(by_id["DB-T17"]["test_kind"], "lib")
         self.assertEqual(by_id["DB-T17"]["invariant_ids"], ["DB-ASI-I01", "DB-ASI-I11"])
         self.assertEqual(by_id["DB-T17"]["threat_id"], "TM-DB-20")
@@ -602,6 +678,30 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "anchor::tests::signed_checkpoint_accepts_exact_binding",
                 "--",
                 "--exact",
+            ],
+        )
+        self.assertEqual(by_id["DB-T25"]["manifest_status"], "MAPPED")
+        self.assertEqual(by_id["DB-T25"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T25"]["invariant_ids"], ["DB-ASI-I11"])
+        self.assertEqual(by_id["DB-T25"]["threat_id"], "TM-DB-16")
+        self.assertEqual(by_id["DB-T25"]["external_dependencies"], [])
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T25"]["tests"]],
+            ["sync_replica_lag_and_log_prefix_divergence_excluded_from_quorum_fail_closed"],
+        )
+        self.assertEqual(
+            by_id["DB-T25"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-runtime",
+                "--test",
+                "exec_dispatch_outbox_reconciliation",
+                "--",
+                "--exact",
+                "sync_replica_lag_and_log_prefix_divergence_excluded_from_quorum_fail_closed",
             ],
         )
         self.assertEqual(by_id["DB-T28"]["test_kind"], "integration")
@@ -834,8 +934,18 @@ class RustDbTAggregatorTests(unittest.TestCase):
             ),
             (
                 "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+                "ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed",
+                ("DB-T06",),
+            ),
+            (
+                "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
                 "ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries",
                 ("DB-T07",),
+            ),
+            (
+                "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+                "ledger_wait_for_graph_detects_deadlock_cycle_and_aborts_fail_closed",
+                ("DB-T08",),
             ),
             (
                 "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
@@ -893,6 +1003,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T15",),
             ),
             (
+                "evidence/arkhe-wormgraph/src/retention.rs",
+                "tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+                ("DB-T16",),
+            ),
+            (
                 "evidence/arkhe-wormgraph/src/detection.rs",
                 "offline_export_rejects_mutation_removal_reordering_and_wrong_signer",
                 ("DB-T17",),
@@ -936,6 +1051,16 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "evidence/arkhe-wormgraph/src/regenerate.rs",
                 "pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup",
                 ("DB-T24",),
+            ),
+            (
+                "evidence/arkhe-wormgraph/src/retention.rs",
+                "tombstone_compaction_horizon_prevents_key_resurrection_across_levels",
+                ("DB-T16",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "sync_replica_lag_and_log_prefix_divergence_excluded_from_quorum_fail_closed",
+                ("DB-T25",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -998,7 +1123,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_real_fixture_repo(Path(td))
 
-            # Execução padrão no manifesto reconciliado: 28 protocolos passam (28/32 = 87.5%)
+            # Execução padrão no manifesto reconciliado: todos os 32 protocolos passam (32/32 = 100%)
             cmds_default: list[list[str]] = []
             report_default = agg.collect_results(
                 repo,
@@ -1009,17 +1134,17 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(report_default["status"], "PASS")
             summary_default = report_default["summary"]
             self.assertEqual(summary_default["total_protocols"], 32)
-            self.assertEqual(summary_default["mapped_protocols"], 28)
-            self.assertEqual(summary_default["unmapped_protocols"], 4)
-            self.assertEqual(summary_default["passed_protocols"], 28)
+            self.assertEqual(summary_default["mapped_protocols"], 32)
+            self.assertEqual(summary_default["unmapped_protocols"], 0)
+            self.assertEqual(summary_default["passed_protocols"], 32)
             self.assertEqual(summary_default["failed_protocols"], 0)
             self.assertEqual(summary_default["ignored_protocols"], 0)
-            self.assertEqual(summary_default["not_run_protocols"], 4)
-            self.assertEqual(summary_default["mapped_coverage"], round(28 / 32, 6))
-            self.assertEqual(summary_default["failure_injection_coverage"], round(28 / 32, 6))
-            self.assertEqual(len(cmds_default), 37)
+            self.assertEqual(summary_default["not_run_protocols"], 0)
+            self.assertEqual(summary_default["mapped_coverage"], round(32 / 32, 6))
+            self.assertEqual(summary_default["failure_injection_coverage"], round(32 / 32, 6))
+            self.assertEqual(len(cmds_default), 42)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 10)
+            self.assertEqual(len(lib_cmds), 12)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:4], ["cargo", "test", "--locked", "-p"])
                 self.assertIn(cmd[4], {"arkhe-wormgraph", "arkhe-runtime", "arkhe-verify-core"})
@@ -1036,10 +1161,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ),
             )
             self.assertEqual(report_fail["status"], "FAIL")
-            self.assertEqual(report_fail["summary"]["passed_protocols"], 27)
+            self.assertEqual(report_fail["summary"]["passed_protocols"], 31)
             self.assertEqual(report_fail["summary"]["failed_protocols"], 1)
             self.assertEqual(
-                report_fail["summary"]["failure_injection_coverage"], round(27 / 32, 6)
+                report_fail["summary"]["failure_injection_coverage"], round(31 / 32, 6)
             )
 
             # Cenário com teste #[ignore] sintético (DB-T12): IGNORED sem --include-ignored e
@@ -1068,7 +1193,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 runner=_stub_cargo_runner(),
             )
             self.assertEqual(report_ignored["status"], "PASS")
-            self.assertEqual(report_ignored["summary"]["passed_protocols"], 27)
+            self.assertEqual(report_ignored["summary"]["passed_protocols"], 31)
             self.assertEqual(report_ignored["summary"]["ignored_protocols"], 1)
             by_id_ignored = {entry["protocol_id"]: entry for entry in report_ignored["protocols"]}
             self.assertEqual(by_id_ignored["DB-T12"]["execution_status"], "IGNORED")
@@ -1081,7 +1206,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 runner=_stub_cargo_runner(recorded_commands=cmds_all),
             )
             self.assertEqual(report_all["status"], "PASS")
-            self.assertEqual(report_all["summary"]["passed_protocols"], 28)
+            self.assertEqual(report_all["summary"]["passed_protocols"], 32)
             self.assertEqual(report_all["summary"]["ignored_protocols"], 0)
             auth_cmds = [cmd for cmd in cmds_all if "http_auth_fencing_replay" in cmd]
             self.assertEqual(len(auth_cmds), 1)
@@ -1106,11 +1231,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertTrue(report["exclude_external_deps"])
             self.assertEqual(report["github_sha"], fake_sha)
             summary = report["summary"]
-            self.assertEqual(summary["mapped_protocols"], 28)
-            self.assertGreaterEqual(summary["passed_protocols"], 27)
-            self.assertEqual(summary["passed_protocols"], 27)
+            self.assertEqual(summary["mapped_protocols"], 32)
+            self.assertGreaterEqual(summary["passed_protocols"], 31)
+            self.assertEqual(summary["passed_protocols"], 31)
             self.assertEqual(summary["failed_protocols"], 0)
-            self.assertEqual(summary["not_run_protocols"], 5)
+            self.assertEqual(summary["not_run_protocols"], 1)
 
             by_id = {entry["protocol_id"]: entry for entry in report["protocols"]}
             self.assertEqual(by_id["DB-T11"]["execution_status"], "NOT_RUN")
@@ -1378,8 +1503,16 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (frozenset({"DB-ASI-I04", "DB-ASI-I05"}), "TM-DB-05"),
         )
         self.assertEqual(
+            expectations["DB-T06"],
+            (frozenset({"DB-ASI-I04", "DB-ASI-I08"}), "TM-DB-04"),
+        )
+        self.assertEqual(
             expectations["DB-T07"],
             (frozenset({"DB-ASI-I04", "DB-ASI-I08"}), "TM-DB-04"),
+        )
+        self.assertEqual(
+            expectations["DB-T08"],
+            (frozenset({"DB-ASI-I08", "DB-ASI-I09"}), "TM-DB-19"),
         )
         self.assertEqual(
             expectations["DB-T09"],
@@ -1392,6 +1525,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             expectations["DB-T14"],
             (frozenset({"DB-ASI-I14", "DB-ASI-I10"}), "TM-DB-10"),
+        )
+        self.assertEqual(
+            expectations["DB-T16"],
+            (frozenset({"DB-ASI-I02", "DB-ASI-I15"}), "TM-DB-14"),
         )
         self.assertEqual(
             expectations["DB-T17"],
@@ -1416,6 +1553,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(
             expectations["DB-T23"],
             (frozenset({"DB-ASI-I13", "DB-ASI-I15"}), "TM-DB-18"),
+        )
+        self.assertEqual(
+            expectations["DB-T25"],
+            (frozenset({"DB-ASI-I11"}), "TM-DB-16"),
         )
         self.assertEqual(
             expectations["DB-T28"],
@@ -1484,8 +1625,12 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T04", "invariant_ids", ["DB-ASI-I01"]),
                 ("DB-T05", "invariant_ids", ["DB-ASI-I04"]),
                 ("DB-T05", "threat_id", "TM-DB-01"),
+                ("DB-T06", "invariant_ids", ["DB-ASI-I04"]),
+                ("DB-T06", "threat_id", "TM-DB-01"),
                 ("DB-T07", "invariant_ids", ["DB-ASI-I04"]),
                 ("DB-T07", "threat_id", "TM-DB-01"),
+                ("DB-T08", "invariant_ids", ["DB-ASI-I08"]),
+                ("DB-T08", "threat_id", "TM-DB-01"),
                 ("DB-T09", "invariant_ids", ["DB-ASI-I06"]),
                 ("DB-T09", "threat_id", "TM-DB-01"),
                 ("DB-T10", "invariant_ids", ["DB-ASI-I07"]),
@@ -1494,6 +1639,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T11", "threat_id", "TM-DB-01"),
                 ("DB-T14", "invariant_ids", ["DB-ASI-I14"]),
                 ("DB-T14", "threat_id", "TM-DB-11"),
+                ("DB-T16", "invariant_ids", ["DB-ASI-I02"]),
+                ("DB-T16", "threat_id", "TM-DB-01"),
                 ("DB-T17", "invariant_ids", ["DB-ASI-I01"]),
                 ("DB-T17", "threat_id", "TM-DB-01"),
                 ("DB-T18", "invariant_ids", ["DB-ASI-I09"]),
@@ -1504,6 +1651,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T22", "invariant_ids", ["DB-ASI-I03"]),
                 ("DB-T22", "threat_id", "TM-DB-01"),
                 ("DB-T23", "invariant_ids", ["DB-ASI-I13"]),
+                ("DB-T25", "invariant_ids", ["DB-ASI-I12"]),
+                ("DB-T25", "threat_id", "TM-DB-01"),
                 ("DB-T28", "invariant_ids", ["DB-ASI-I11"]),
                 ("DB-T28", "threat_id", "TM-DB-01"),
                 ("DB-T29", "threat_id", "TM-DB-01"),

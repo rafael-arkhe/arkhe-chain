@@ -5,8 +5,9 @@
 use arkhe_core::{
     hash_domain, AddressCheckEvidence, AddressChecker, CallToken, CallTokenSigner, JobDescriptor,
     JobProtocolEngine, JobProtocolError, JobReceipt, JobReceiptVerifier, RevokedTokenRecord,
-    WardenGate, WorkerTerminationProof,
+    WardenGate, WorkerTerminationProof, ERR_REVOKED_AT_USE,
 };
+use arkhe_kya_status::{AtomicStatusListRevalidator, AtomicStatusRevalidationError};
 use arkhe_warden::{
     decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
     InitialWardenMode, SqliteWardenStore, WardenCommand, WardenError, WardenResponse,
@@ -348,6 +349,35 @@ fn map_warden_error(err: WardenError) -> JobProtocolError {
     }
 }
 
+/// Mapeia de forma exaustiva e fail-closed uma decisão `W1` (`GrantCheckDecision`) do
+/// `arkhe-warden` para o erro canônico do protocolo de jobs (sem wildcard `_`).
+fn map_check_grant_decision(
+    decision: GrantCheckDecision,
+    grant_id: &str,
+    principal: &str,
+) -> Result<(), JobProtocolError> {
+    match decision {
+        GrantCheckDecision::Allow { .. } => Ok(()),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::WardenHalted,
+            detail,
+            ..
+        } => Err(JobProtocolError::WardenHalted { reason: detail }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::GrantRevoked,
+            ..
+        } => Err(JobProtocolError::TokenRevoked {
+            token_id: grant_id.to_owned(),
+        }),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        } => Err(JobProtocolError::ProviderQuarantined {
+            provider_did: principal.to_owned(),
+        }),
+    }
+}
+
 impl WardenGate for SqliteWardenJobGate {
     fn check_warden_allowance(
         &self,
@@ -371,20 +401,7 @@ impl WardenGate for SqliteWardenJobGate {
             now_unix: i64::try_from(now_unix).unwrap_or(i64::MAX),
         };
         let decision = store.check_grant(&req).map_err(map_warden_error)?;
-        match decision {
-            GrantCheckDecision::Allow { .. } => Ok(()),
-            GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            } => Err(JobProtocolError::WardenHalted { reason: detail }),
-            GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            } => Err(JobProtocolError::TokenRevoked {
-                token_id: grant_id.to_owned(),
-            }),
-        }
+        map_check_grant_decision(decision, grant_id, principal)
     }
 
     fn persist_token_revocation(
@@ -541,23 +558,12 @@ impl WardenGate for WardenIpcJobGate {
                     .unwrap_or_else(|| format!("erro W1 do arkhe-warden: {}", resp.code)),
             });
         }
-        match resp.decision {
-            Some(GrantCheckDecision::Allow { .. }) => Ok(()),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            }) => Err(JobProtocolError::TokenRevoked {
-                token_id: grant_id.to_owned(),
-            }),
-            None => Err(JobProtocolError::WardenUnavailable {
+        let decision = resp
+            .decision
+            .ok_or_else(|| JobProtocolError::WardenUnavailable {
                 reason: "resposta W1 do arkhe-warden sem campo decision (fail-closed)".to_string(),
-            }),
-        }
+            })?;
+        map_check_grant_decision(decision, grant_id, principal)
     }
 
     fn persist_token_revocation(
@@ -608,20 +614,15 @@ impl WardenGate for WardenIpcJobGate {
                     .unwrap_or_else(|| format!("erro W1 ao consultar revogação: {}", resp.code)),
             });
         }
-        match resp.decision {
-            Some(GrantCheckDecision::Allow { .. }) => Ok(false),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::GrantRevoked,
-                ..
-            }) => Ok(true),
-            Some(GrantCheckDecision::Deny {
-                reason: GrantDenyReason::WardenHalted,
-                detail,
-                ..
-            }) => Err(JobProtocolError::WardenHalted { reason: detail }),
-            None => Err(JobProtocolError::WardenUnavailable {
+        let decision = resp
+            .decision
+            .ok_or_else(|| JobProtocolError::WardenUnavailable {
                 reason: "resposta W1 sem decision ao verificar revogação".to_string(),
-            }),
+            })?;
+        match map_check_grant_decision(decision, token_id, "governance-sidecar:verifier") {
+            Ok(()) => Ok(false),
+            Err(JobProtocolError::TokenRevoked { .. }) => Ok(true),
+            Err(err) => Err(err),
         }
     }
 
@@ -637,6 +638,100 @@ impl WardenGate for WardenIpcJobGate {
             });
         }
         Ok(())
+    }
+}
+
+/// Adaptador [`WardenGate`] que compõe o portão de governança (`SqliteWardenJobGate` ou
+/// `WardenIpcJobGate`) com revalidação atômica obrigatória da W3C Bitstring Status List
+/// (`arkhe-kya-status`) no momento exato do aceite (`ADV-SA-04` / `P4-R2`).
+///
+/// Qualquer mutação concorrente de bit (`0 -> 1`) publicada antes do aceite de despacho ou
+/// emissão de token provoca rejeição fail-closed imediata com [`JobProtocolError::RevokedAtUse`]
+/// (`REVOKED_AT_USE`), eliminando a janela TOCTOU entre checagem prévia e uso.
+pub struct BitstringStatusWardenGate<W, R> {
+    inner: W,
+    status_revalidator: R,
+}
+
+impl<W, R> BitstringStatusWardenGate<W, R>
+where
+    W: WardenGate,
+    R: AtomicStatusListRevalidator,
+{
+    /// Envolve um `WardenGate` existente com revalidação atômica de W3C Bitstring Status List.
+    pub fn new(inner: W, status_revalidator: R) -> Self {
+        Self {
+            inner,
+            status_revalidator,
+        }
+    }
+
+    /// Retorna referência ao `WardenGate` interno.
+    pub fn inner(&self) -> &W {
+        &self.inner
+    }
+
+    /// Retorna referência ao revalidador atômico de W3C Bitstring Status List.
+    pub fn status_revalidator(&self) -> &R {
+        &self.status_revalidator
+    }
+}
+
+impl<W, R> WardenGate for BitstringStatusWardenGate<W, R>
+where
+    W: WardenGate,
+    R: AtomicStatusListRevalidator,
+{
+    fn check_warden_allowance(
+        &self,
+        grant_id: &str,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now_unix: u64,
+    ) -> Result<(), JobProtocolError> {
+        self.inner
+            .check_warden_allowance(grant_id, principal, action, scope, now_unix)?;
+        match self
+            .status_revalidator
+            .revalidate_at_use(principal, now_unix)
+        {
+            Ok(_observation) => Ok(()),
+            Err(AtomicStatusRevalidationError::RevokedAtUse {
+                subject,
+                reason,
+                sequence,
+            }) => Err(JobProtocolError::RevokedAtUse {
+                subject,
+                reason: format!("{reason} (sequence={sequence}, action={action})"),
+            }),
+            Err(AtomicStatusRevalidationError::UnavailableOrInvalid { subject, reason }) => {
+                Err(JobProtocolError::WardenUnavailable {
+                    reason: format!(
+                        "{ERR_REVOKED_AT_USE}: falha fail-closed na revalidação W3C Bitstring Status List para '{subject}' em '{action}': {reason}"
+                    ),
+                })
+            }
+        }
+    }
+
+    fn persist_token_revocation(
+        &self,
+        token_id: &str,
+        principal: &str,
+        reason: &str,
+        now_unix: u64,
+    ) -> Result<RevokedTokenRecord, JobProtocolError> {
+        self.inner
+            .persist_token_revocation(token_id, principal, reason, now_unix)
+    }
+
+    fn is_token_revoked(&self, token_id: &str) -> Result<bool, JobProtocolError> {
+        self.inner.is_token_revoked(token_id)
+    }
+
+    fn engage_warden_halt(&self, reason: &str) -> Result<(), JobProtocolError> {
+        self.inner.engage_warden_halt(reason)
     }
 }
 

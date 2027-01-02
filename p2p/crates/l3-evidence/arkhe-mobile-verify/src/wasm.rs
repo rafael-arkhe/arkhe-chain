@@ -417,7 +417,7 @@ mod tests {
         let err = verify_afir_receipt_json(&nfc_dup_receipt_json, &trusted_keys_json)
             .expect_err("verify_afir_receipt_json deve rejeitar colisão Unicode NFC no recibo");
         assert!(
-            err.contains("chave JSON duplicada rejeitada em modo estrito"),
+            err.contains("colisão Unicode NFC rejeitada em modo estrito: caf\u{00e9}"),
             "erro esperado de colisão NFC em modo estrito no recibo: {err}"
         );
     }

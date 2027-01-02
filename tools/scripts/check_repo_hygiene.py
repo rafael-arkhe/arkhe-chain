@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import ast
 import configparser
+import hashlib
 import subprocess
 import sys
 import tomllib
@@ -101,6 +102,13 @@ _UNSAFE_DESERIALIZATION_FAST_TOKENS: tuple[str, ...] = (
     "torch",
     "dill",
 )
+
+RULE_REGEX_DOLLAR_MATCH = "regex-dollar-match"
+REGEX_DOLLAR_GUARD_DIR_NAMES: frozenset[str] = frozenset({"ledger_v0616", "aaca_ledger"})
+REGEX_DOLLAR_GUARD_RECOVERY_PREFIX = "orch_m1_m4_recovery_"
+SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+SOFTSPACE2_RESEAL_COMMAND = "python3 scripts/source_manifest.py --scope softspace2 --write"
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 CANONICAL_LANGUAGE_INVENTORY: dict[str, tuple[str, frozenset[str]]] = {
     "LANG-001": ("Rust", frozenset({".rs"})),
@@ -579,6 +587,313 @@ def find_unsafe_pickle_calls(
     return violations
 
 
+def is_regex_dollar_guard_target(rel_posix: str) -> bool:
+    """Return True if ``rel_posix`` is in the ledger/verification AST regex guard scope."""
+    if not rel_posix.endswith(".py"):
+        return False
+    parts = tuple(p for p in rel_posix.split("/") if p)
+    if not parts:
+        return False
+    filename = parts[-1]
+    if filename.startswith("test_") or filename.endswith("_test.py"):
+        return False
+    if any(part in REGEX_DOLLAR_GUARD_DIR_NAMES for part in parts[:-1]):
+        return True
+    if len(parts) == 2 and parts[0] == "scripts" and filename.startswith("verify_"):
+        return True
+    if filename.startswith(REGEX_DOLLAR_GUARD_RECOVERY_PREFIX):
+        return True
+    return False
+
+
+def _ends_with_unescaped_dollar(pattern: str) -> bool:
+    if not pattern.endswith("$"):
+        return False
+    backslashes = 0
+    idx = len(pattern) - 2
+    while idx >= 0 and pattern[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return (backslashes % 2) == 0
+
+
+def _expr_has_multiline_flag(node: ast.AST | None, re_aliases: set[str]) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _expr_has_multiline_flag(node.left, re_aliases) or _expr_has_multiline_flag(
+            node.right, re_aliases
+        )
+    if isinstance(node, ast.Attribute):
+        return (
+            isinstance(node.value, ast.Name)
+            and node.value.id in re_aliases
+            and node.attr in {"MULTILINE", "M"}
+        )
+    if isinstance(node, ast.Name):
+        return node.id in {"MULTILINE", "M"}
+    return False
+
+
+def _extract_anchored_dollar_pattern(arg: ast.AST) -> str | None:
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        pat = arg.value
+        if pat.startswith("^") and _ends_with_unescaped_dollar(pat):
+            return pat
+        return None
+    if isinstance(arg, ast.JoinedStr) and arg.values:
+        first = arg.values[0]
+        last = arg.values[-1]
+        if (
+            isinstance(first, ast.Constant)
+            and isinstance(first.value, str)
+            and first.value.startswith("^")
+            and isinstance(last, ast.Constant)
+            and isinstance(last.value, str)
+            and _ends_with_unescaped_dollar(last.value)
+        ):
+            return f"{first.value}...{last.value}"
+    return None
+
+
+def _is_re_compile_call(
+    call: ast.Call,
+    re_aliases: set[str],
+    compile_aliases: set[str],
+) -> bool:
+    if isinstance(call.func, ast.Attribute):
+        return (
+            isinstance(call.func.value, ast.Name)
+            and call.func.value.id in re_aliases
+            and call.func.attr == "compile"
+        )
+    if isinstance(call.func, ast.Name):
+        return call.func.id in compile_aliases
+    return False
+
+
+def _extract_vulnerable_compile_pattern(
+    call: ast.Call,
+    re_aliases: set[str],
+    compile_aliases: set[str],
+) -> str | None:
+    if not _is_re_compile_call(call, re_aliases, compile_aliases):
+        return None
+    pattern_arg: ast.AST | None = call.args[0] if call.args else None
+    flags_arg: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
+    for kw in call.keywords:
+        if kw.arg == "pattern" and pattern_arg is None:
+            pattern_arg = kw.value
+        elif kw.arg == "flags":
+            flags_arg = kw.value
+    if pattern_arg is None:
+        return None
+    if _expr_has_multiline_flag(flags_arg, re_aliases):
+        return None
+    return _extract_anchored_dollar_pattern(pattern_arg)
+
+
+def find_unsafe_regex_dollar_match_in_source(
+    source: str,
+    *,
+    filename: str = "<unknown>",
+) -> list[tuple[int, str]]:
+    """Return ``(lineno, rule)`` violations for ``re.compile(r\"^...$\")`` combined with ``.match()``."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        return [(exc.lineno or 1, f"{RULE_REGEX_DOLLAR_MATCH}:syntax-error")]
+
+    re_aliases: set[str] = {"re"}
+    compile_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "re":
+                    re_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "re":
+            for alias in node.names:
+                if alias.name == "compile":
+                    compile_aliases.add(alias.asname or alias.name)
+
+    anchored_vars: dict[str, tuple[int, str]] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
+            pat = _extract_vulnerable_compile_pattern(node.value, re_aliases, compile_aliases)
+            if pat is not None:
+                anchored_vars[node.targets[0].id] = (node.lineno, pat)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
+            pat = _extract_vulnerable_compile_pattern(node.value, re_aliases, compile_aliases)
+            if pat is not None:
+                anchored_vars[node.target.id] = (node.lineno, pat)
+
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "match"
+        ):
+            continue
+        target = node.func.value
+        if isinstance(target, ast.Name) and target.id in anchored_vars:
+            def_line, _pat = anchored_vars[target.id]
+            hits.append((node.lineno, f"{RULE_REGEX_DOLLAR_MATCH}:{target.id}@L{def_line}"))
+        elif isinstance(target, ast.Call):
+            pat = _extract_vulnerable_compile_pattern(target, re_aliases, compile_aliases)
+            if pat is not None:
+                hits.append((node.lineno, f"{RULE_REGEX_DOLLAR_MATCH}:inline"))
+
+    hits.sort()
+    return hits
+
+
+def find_unsafe_regex_dollar_match(
+    root: Path,
+    files: list[str],
+) -> list[tuple[str, int, str]]:
+    """Return ``(rel_path, lineno, rule)`` violations for scoped Python ledger/verification files."""
+    violations: list[tuple[str, int, str]] = []
+    for rel in files:
+        if not is_regex_dollar_guard_target(rel):
+            continue
+        full = root / rel
+        if full.is_symlink() or not full.is_file():
+            continue
+        try:
+            source = full.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            violations.append((rel, 1, f"{RULE_REGEX_DOLLAR_MATCH}:read-error"))
+            continue
+        for lineno, rule in find_unsafe_regex_dollar_match_in_source(source, filename=rel):
+            violations.append((rel, lineno, rule))
+    return violations
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_softspace2_manifest_integrity(repo_root: Path) -> list[tuple[str, str]]:
+    """Validate SHA-256 digests recorded in ``docs/contracts/SOFTSPACE2-MANIFEST.sha256``.
+
+    Returns an empty list when the manifest file is not present in ``repo_root``.
+    """
+    root_resolved = repo_root.resolve()
+    manifest_path = (root_resolved / SOFTSPACE2_MANIFEST_REL_PATH).resolve()
+    if not manifest_path.is_file():
+        return []
+    if not manifest_path.is_relative_to(root_resolved):
+        return [
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                "FAIL_CLOSED: caminho do manifesto Softspace2 escapa da raiz do repositório",
+            )
+        ]
+
+    try:
+        lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return [
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                f"FAIL_CLOSED: erro ao ler manifesto Softspace2 ({exc})",
+            )
+        ]
+
+    violations: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    entries = 0
+    for lineno, raw_line in enumerate(lines, start=1):
+        if not raw_line.strip():
+            continue
+        if "  " not in raw_line:
+            violations.append(
+                (
+                    SOFTSPACE2_MANIFEST_REL_PATH,
+                    f"FAIL_CLOSED: linha malformada no manifesto Softspace2 (linha {lineno})",
+                )
+            )
+            continue
+        expected_sha256, rel_path = raw_line.split("  ", 1)
+        if len(expected_sha256) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in expected_sha256):
+            violations.append(
+                (
+                    SOFTSPACE2_MANIFEST_REL_PATH,
+                    f"FAIL_CLOSED: digest SHA-256 inválido no manifesto Softspace2 (linha {lineno})",
+                )
+            )
+            continue
+        if rel_path in seen:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: entrada duplicada em {SOFTSPACE2_MANIFEST_REL_PATH}",
+                )
+            )
+            continue
+        seen.add(rel_path)
+        entries += 1
+
+        target = (root_resolved / rel_path).resolve()
+        if not target.is_relative_to(root_resolved):
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: caminho selado escapa da raiz do repositório ({rel_path})",
+                )
+            )
+            continue
+        if not target.is_file():
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: arquivo selado ausente em disco ({rel_path})",
+                )
+            )
+            continue
+        try:
+            actual_sha256 = _sha256_file(target)
+        except OSError as exc:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: erro ao calcular SHA-256 de {rel_path} ({exc})",
+                )
+            )
+            continue
+        if actual_sha256 != expected_sha256:
+            violations.append(
+                (
+                    rel_path,
+                    f"FAIL_CLOSED: drift SHA-256 em {rel_path} "
+                    f"(esperado {expected_sha256[:12]}..., atual {actual_sha256[:12]}...)",
+                )
+            )
+
+    if entries == 0 and not violations:
+        violations.append(
+            (
+                SOFTSPACE2_MANIFEST_REL_PATH,
+                f"FAIL_CLOSED: {SOFTSPACE2_MANIFEST_REL_PATH} não contém entradas válidas",
+            )
+        )
+    return violations
+
+
 def check_repo(
     root: Path,
     allowlist_file: Path | None = None,
@@ -661,6 +976,8 @@ def main(argv: list[str] | None = None) -> int:
         total_files,
         total_allowlisted,
     ) = check_repo(root, allowlist_path)
+    unsafe_regex_dollar_matches = find_unsafe_regex_dollar_match(root, list_tracked_files(root))
+    softspace2_manifest_drift = check_softspace2_manifest_integrity(root)
 
     if (
         not zero_offending
@@ -671,6 +988,8 @@ def main(argv: list[str] | None = None) -> int:
         and not unsafe_pickle_calls
         and not missing_go_sums
         and not polyglot_inventory_drift
+        and not unsafe_regex_dollar_matches
+        and not softspace2_manifest_drift
     ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
@@ -765,6 +1084,35 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {rel}: {reason}")
         if len(polyglot_inventory_drift) > 20:
             print(f"  ... and {len(polyglot_inventory_drift) - 20} more.")
+
+    if unsafe_regex_dollar_matches:
+        print(
+            f"repo hygiene FAILED: found {len(unsafe_regex_dollar_matches)} unsafe "
+            "regex `$` + `.match()` violation(s) in ledger/verification scope:"
+        )
+        for rel, lineno, rule in unsafe_regex_dollar_matches[:20]:
+            print(
+                f"::error file={rel},line={lineno}::FAIL_CLOSED: [{rule}] "
+                "re.compile(r\"^...$\") with .match() accepts trailing '\\n'; "
+                "use \\A...\\Z and .fullmatch()."
+            )
+            print(f"  - {rel}:{lineno}: {rule}")
+        if len(unsafe_regex_dollar_matches) > 20:
+            print(f"  ... and {len(unsafe_regex_dollar_matches) - 20} more.")
+
+    if softspace2_manifest_drift:
+        print(
+            f"repo hygiene FAILED: found {len(softspace2_manifest_drift)} "
+            f"Softspace2 manifest integrity violation(s) in {SOFTSPACE2_MANIFEST_REL_PATH} "
+            f"(execute `{SOFTSPACE2_RESEAL_COMMAND}` para resselar):"
+        )
+        for rel, reason in softspace2_manifest_drift[:20]:
+            print(
+                f"::error file={rel}::{reason} (ressele executando `{SOFTSPACE2_RESEAL_COMMAND}`)"
+            )
+            print(f"  - {rel}: {reason}")
+        if len(softspace2_manifest_drift) > 20:
+            print(f"  ... and {len(softspace2_manifest_drift) - 20} more.")
 
     return 1
 

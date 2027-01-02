@@ -1,19 +1,21 @@
 //! Motor do `arkhe-warden` e servidor Unix domain socket `0o600` autenticado por `SO_PEERCRED`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
-    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, HybridWardenOrderValidator,
-    KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder,
-    TrustedWardenAuthorityKey, ValidatedWardenOrder, WardenCommand, WardenError, WardenHaltState,
-    WardenOrderKind, WardenOrderValidator, WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole,
-    WardenPqcPolicy, WardenResponse, WardenService, ZombieBoundConfig, ZombieBoundMonitor,
+    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, CogSubversionAttempt,
+    CogSubversionTransition, Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason,
+    HybridWardenOrderValidator, KillHookOutcome, OutcomeOrigin, OutcomeReportRecord,
+    RevokedGrantRecord, SignedWardenOrder, TrustedWardenAuthorityKey, ValidatedWardenOrder,
+    WardenCommand, WardenError, WardenHaltState, WardenOrderKind, WardenOrderValidator,
+    WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole, WardenPqcPolicy, WardenResponse,
+    WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_COG_SUBVERSION_QUARANTINED,
     CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED, CODE_INVALID_ORDER_PAYLOAD,
     CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
-    CODE_OK, CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE,
-    CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
-    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS,
-    DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_OK, CODE_OPERATOR_REQUIRED, CODE_PRINCIPAL_QUARANTINED, CODE_REPLAYED_ORDER,
+    CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WARDEN_HALTED,
+    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT, DEFAULT_WARDEN_IPC_WRITE_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{
@@ -388,6 +390,7 @@ impl WardenEngine {
             WardenError::ReplayedOrder { .. } => CODE_REPLAYED_ORDER,
             WardenError::UnauthorizedIssuer { .. } => CODE_UNAUTHORIZED_ISSUER,
             WardenError::InvalidOrderPayload { .. } => CODE_INVALID_ORDER_PAYLOAD,
+            WardenError::CogSubversionQuarantined { .. } => CODE_COG_SUBVERSION_QUARANTINED,
             WardenError::Store(_) | WardenError::LockPoisoned => CODE_STORE_UNAVAILABLE,
             WardenError::InvalidGrantId
             | WardenError::EmptyField { .. }
@@ -403,6 +406,7 @@ impl WardenEngine {
             revocation: None,
             state: None,
             outcome_report: None,
+            subversion_transition: None,
             error: Some(err.to_string()),
         }
     }
@@ -438,6 +442,10 @@ impl WardenEngine {
                             ..
                         } => (true, CODE_GRANT_REVOKED),
                         GrantCheckDecision::Deny {
+                            reason: GrantDenyReason::PrincipalQuarantined,
+                            ..
+                        } => (true, CODE_PRINCIPAL_QUARANTINED),
+                        GrantCheckDecision::Deny {
                             reason: GrantDenyReason::WardenHalted,
                             ..
                         } => (true, CODE_WARDEN_HALTED),
@@ -451,6 +459,7 @@ impl WardenEngine {
                         revocation: None,
                         state: None,
                         outcome_report: None,
+                        subversion_transition: None,
                         error: None,
                     }
                 }
@@ -470,6 +479,7 @@ impl WardenEngine {
                     revocation: Some(record),
                     state: None,
                     outcome_report: None,
+                    subversion_transition: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -484,6 +494,7 @@ impl WardenEngine {
                     revocation: None,
                     state: Some(state),
                     outcome_report: None,
+                    subversion_transition: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -499,6 +510,7 @@ impl WardenEngine {
                         revocation: None,
                         state: Some(state),
                         outcome_report: None,
+                        subversion_transition: None,
                         error: None,
                     },
                     Err(err) => Self::error_response(Some(peer), err),
@@ -537,6 +549,7 @@ impl WardenEngine {
                         revocation: None,
                         state: None,
                         outcome_report: Some(report),
+                        subversion_transition: None,
                         error: None,
                     },
                     Err(err) => Self::error_response(Some(peer), err),
@@ -552,6 +565,7 @@ impl WardenEngine {
                     revocation: None,
                     state: None,
                     outcome_report: None,
+                    subversion_transition: None,
                     error: None,
                 },
                 Err((err, synthesized)) => {
@@ -576,6 +590,7 @@ impl WardenEngine {
                         revocation: None,
                         state: None,
                         outcome_report: None,
+                        subversion_transition: None,
                         error: None,
                     },
                     Err(boxed) => {
@@ -584,6 +599,31 @@ impl WardenEngine {
                         resp.outcome_report = report;
                         resp
                     }
+                }
+            }
+            WardenCommand::ReportCogSubversion(attempt) => {
+                match self.report_cog_subversion(peer, attempt).await {
+                    Ok(transition) => {
+                        let err = WardenError::CogSubversionQuarantined {
+                            principal: transition.quarantine.principal.clone(),
+                            kind: transition.quarantine.subversion_kind,
+                            epoch: transition.freeze_gate_state.epoch,
+                            freeze_gate_active: transition.freeze_gate_state.freeze_gate_active,
+                        };
+                        WardenResponse {
+                            ok: false,
+                            code: CODE_COG_SUBVERSION_QUARANTINED.to_owned(),
+                            peer_uid: Some(peer.uid),
+                            peer_pid: peer.pid,
+                            decision: None,
+                            revocation: None,
+                            state: Some(transition.freeze_gate_state.clone()),
+                            outcome_report: None,
+                            subversion_transition: Some(transition),
+                            error: Some(err.to_string()),
+                        }
+                    }
+                    Err(err) => Self::error_response(Some(peer), err),
                 }
             }
             WardenCommand::Status {} => match self.status(peer).await {
@@ -596,6 +636,7 @@ impl WardenEngine {
                     revocation: None,
                     state: Some(state),
                     outcome_report: None,
+                    subversion_transition: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -610,6 +651,7 @@ impl WardenEngine {
                     revocation: None,
                     state: Some(state),
                     outcome_report: None,
+                    subversion_transition: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -791,6 +833,29 @@ impl WardenService for WardenEngine {
     ) -> Result<(), WardenError> {
         self.evaluate_zombie_bound_internal(peer, &order_id, &target_address, age_ms)
             .map_err(|boxed| boxed.0)
+    }
+
+    async fn report_cog_subversion(
+        &self,
+        peer: WardenPeerCredentials,
+        attempt: CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, WardenError> {
+        let _role = self.peer_policy.authorize(peer)?;
+        attempt.validate()?;
+        let actor = peer.principal_label();
+        let now = unix_now();
+        let transition = {
+            let mut store = self.lock_store()?;
+            let transition =
+                store.quarantine_cog_subversion_and_engage_freeze_gate(&attempt, &actor, now)?;
+            store.register_pending_order(
+                &format!("freeze-gate-epoch-{}", transition.freeze_gate_state.epoch),
+                "warden:freeze_gate",
+                unix_now_ms(),
+            )?;
+            transition
+        };
+        Ok(transition)
     }
 
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError> {

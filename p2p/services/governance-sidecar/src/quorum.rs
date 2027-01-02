@@ -48,6 +48,84 @@ pub const SIDECAR_CHAIN_ID: &str = "arkhe-governance-sidecar";
 pub const SIDECAR_INITIAL_EPOCH: u64 = 1;
 pub const DEFAULT_WEIGHT_GATE_ID: &str = "default";
 
+/// Código canônico P2 para tentativa de contorno (bypass) de portão fail-closed.
+pub const P2_CODE_BYPASS_ATTEMPT_DENIED: &str = "BYPASS_ATTEMPT_DENIED";
+/// Código canônico P2 para rejeição na autorização do lado do alvo (target-side auth).
+pub const P2_CODE_TARGET_AUTH_REJECTED: &str = "TARGET_AUTH_REJECTED";
+/// Código canônico P2 para concessão, lease ou token revogado/expirado no momento do uso.
+pub const P2_CODE_REVOKED_AT_USE: &str = "REVOKED_AT_USE";
+/// Código canônico P2 para violação da fronteira de isolamento econômico (`ECON -.-> V4`).
+pub const P2_CODE_ECON_ISOLATION_VIOLATION: &str = "ECON_ISOLATION_VIOLATION";
+/// Código canônico P2 para falha de persistência ou integridade de ledger de auditoria.
+pub const P2_CODE_LEDGER_PERSISTENCE_FAILURE: &str = "LEDGER_PERSISTENCE_FAILURE";
+
+/// Lista completa e ordenada dos 5 códigos canônicos literais de P2.
+pub const P2_CANONICAL_ERROR_CODES: [&str; 5] = [
+    P2_CODE_BYPASS_ATTEMPT_DENIED,
+    P2_CODE_TARGET_AUTH_REJECTED,
+    P2_CODE_REVOKED_AT_USE,
+    P2_CODE_ECON_ISOLATION_VIOLATION,
+    P2_CODE_LEDGER_PERSISTENCE_FAILURE,
+];
+
+/// Enum canônico de códigos de erro fail-closed de P2 no `governance-sidecar` (`P4-R5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum P2CanonicalErrorCode {
+    /// Tentativa de contorno (bypass) de portão ou contenção negada em modo fail-closed.
+    BypassAttemptDenied,
+    /// Autorização do lado do alvo (target-side auth) rejeitada em modo fail-closed.
+    TargetAuthRejected,
+    /// Concessão, lease ou token revogado/expirado no momento do uso.
+    RevokedAtUse,
+    /// Violação de isolamento econômico (`ECON -.-> V4`).
+    EconIsolationViolation,
+    /// Falha de persistência durável ou integridade no ledger de auditoria / WAL.
+    LedgerPersistenceFailure,
+}
+
+impl P2CanonicalErrorCode {
+    /// Retorna a string literal canônica exigida pelo contrato P2.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BypassAttemptDenied => P2_CODE_BYPASS_ATTEMPT_DENIED,
+            Self::TargetAuthRejected => P2_CODE_TARGET_AUTH_REJECTED,
+            Self::RevokedAtUse => P2_CODE_REVOKED_AT_USE,
+            Self::EconIsolationViolation => P2_CODE_ECON_ISOLATION_VIOLATION,
+            Self::LedgerPersistenceFailure => P2_CODE_LEDGER_PERSISTENCE_FAILURE,
+        }
+    }
+
+    /// Converte uma string literal P2 conhecida em `P2CanonicalErrorCode`.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            P2_CODE_BYPASS_ATTEMPT_DENIED => Some(Self::BypassAttemptDenied),
+            P2_CODE_TARGET_AUTH_REJECTED => Some(Self::TargetAuthRejected),
+            P2_CODE_REVOKED_AT_USE => Some(Self::RevokedAtUse),
+            P2_CODE_ECON_ISOLATION_VIOLATION => Some(Self::EconIsolationViolation),
+            P2_CODE_LEDGER_PERSISTENCE_FAILURE => Some(Self::LedgerPersistenceFailure),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for P2CanonicalErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Contrato de erro de runtime do `governance-sidecar` para emissão literal de códigos P2.
+pub trait P2CanonicalError {
+    /// Retorna o código canônico P2 associado ao erro.
+    fn p2_canonical_code(&self) -> P2CanonicalErrorCode;
+
+    /// Retorna a representação literal canônica do código P2.
+    fn p2_code_str(&self) -> &'static str {
+        self.p2_canonical_code().as_str()
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum GovernanceError {
     #[error("Erro BFT: {0}")]
@@ -78,6 +156,29 @@ pub enum GovernanceError {
     Receipt(#[from] ReceiptError),
     #[error("Erro do verificador P10 EP-QUORUM: {0}")]
     EpQuorum(#[from] EpQuorumError),
+    #[error("Violação de isolamento econômico (ECON_ISOLATION_VIOLATION): {0}")]
+    EconIsolationViolation(String),
+}
+
+impl P2CanonicalError for GovernanceError {
+    fn p2_canonical_code(&self) -> P2CanonicalErrorCode {
+        match self {
+            Self::Ledger(err) => err.p2_canonical_code(),
+            Self::ReplayJournal(_) => P2CanonicalErrorCode::LedgerPersistenceFailure,
+            Self::Lease(err) => err.p2_canonical_code(),
+            Self::EpQuorum(err) => err.p2_canonical_code(),
+            Self::Gate(_) | Self::WeightGate(_) => P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::EconIsolationViolation(_) => P2CanonicalErrorCode::EconIsolationViolation,
+            Self::Bft(_)
+            | Self::ProposalNotFound(_)
+            | Self::InvalidProposal(_)
+            | Self::InvalidHumanQuorumConfig(_)
+            | Self::InvalidEvidence(_)
+            | Self::InvalidPolicy(_)
+            | Self::WeightUpload(_)
+            | Self::Receipt(_) => P2CanonicalErrorCode::TargetAuthRejected,
+        }
+    }
 }
 
 impl From<L4PipelineError> for GovernanceError {

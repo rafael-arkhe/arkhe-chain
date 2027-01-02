@@ -110,6 +110,61 @@ def test_action_gate_boundary_uses_canonical_reality_compiler() -> None:
     assert bridge_result.execution_result.outputs == ((1.0, 2.0), (2.0, 4.0))
 
 
+def test_action_gate_authorization_rejects_pipe_delimiter_collision_and_control_chars() -> None:
+    """Teste consumidor (RC-I11/RC-AC20): assinatura HMAC rejeita colisão por '|' e caracteres de controle."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionEngine,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    secret = "canonical-rc-hmac-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    # Assinatura legitimamente emitida para (token_id="t1", scope="a|b")
+    original_sig = ExecutionEngine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+
+    # Reapresentação maliciosa deslocando o delimitador '|' para (token_id="t1|a", scope="b")
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=original_sig,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(
+            forged_auth,
+            required_scope="b",
+            now_utc=fixed_now,
+        )
+
+    # Controle negativo: caracteres de controle (\r, \n, \x00) devem ser rejeitados fail-closed
+    for bad_token, bad_scope, bad_approver in (
+        ("tok\nid", "scope:ok", "operator-1"),
+        ("tok-1", "scope\r:bad", "operator-1"),
+        ("tok-1", "scope:ok", "op\x00erator"),
+    ):
+        with pytest.raises(UnauthorizedPhysicalExecutionError):
+            ExecutionEngine.compute_authorization_signature(
+                token_id=bad_token,
+                scope=bad_scope,
+                expires_at_utc=expires_at,
+                approved_by=bad_approver,
+                signing_secret=secret,
+            )
+
+
 def test_eval_receipt_ed25519_fails_closed_without_cryptography(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -754,8 +809,8 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "    evaluate_drift_envelope,",
             ")",
             "from reality_compiler.metric_comparability_contract import (",
-            "    REASON_LIT_ALARM_RELIABILITY_7729,",
-            "    REASON_LIT_GRANULARITY_HOLDOUT_7718,",
+            "    REASON_7718_GRANULARITY_PARITY_MISSING,",
+            "    REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR,",
             "    MetricComparabilityError,",
             "    audit_metric_comparability_payload,",
             ")",
@@ -828,9 +883,10 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "            {'stratum_id': 'minority', 'score': 0.86, 'support': 50, 'is_minority_or_protected': True},",
             "        ],",
             "    },",
+            "    'policy': {'require_literature_controls': True},",
             "}",
-            "valid_lit = {",
-            "    'granularity': {",
+            "valid_inflation = {",
+            "    'granularity_holdout': {",
             "        'evaluation_id': 'c-7718',",
             "        'baseline_granularity': 'whole_frames',",
             "        'candidate_granularity': 'whole_frames',",
@@ -839,7 +895,7 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "        'baseline_score': 0.81,",
             "        'candidate_score': 0.86,",
             "    },",
-            "    'domain_split': {",
+            "    'domain_barrier_split': {",
             "        'evaluation_id': 'c-7733-7734',",
             "        'generalization_claim': 'composite_domain_transfer',",
             "        'domain_barriers': ['sensor_shift', 'weather_shift'],",
@@ -856,7 +912,7 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "        'baseline_false_alarms_per_hour': 0.3,",
             "        'max_false_alarms_per_hour': 0.5,",
             "    },",
-            "    'sync_ground_truth': {",
+            "    'sync_subset_ground_truth': {",
             "        'evaluation_id': 'c-7444',",
             "        'baseline_evaluated_subset_hash': 'sha256:1111',",
             "        'candidate_evaluated_subset_hash': 'sha256:1111',",
@@ -889,11 +945,11 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "        'minority_class_confusion_matrix': {'tp': 20, 'fp': 2, 'tn': 400, 'fn': 3},",
             "    },",
             "}",
-            "# 1. Caminho válido: Bloco B + 6 auditores do Bloco A aprovados e aceitos pelo DriftEnvelope",
-            "ok_receipt = audit_metric_comparability_payload({**base_payload, 'literature_controls': valid_lit})",
+            "# 1. Caminho válido: 6 controles da literatura via evaluation_inflation aceitos pelo DriftEnvelope",
+            "ok_receipt = audit_metric_comparability_payload({**base_payload, 'evaluation_inflation': valid_inflation})",
             "if not isinstance(ok_receipt, MetricComparabilityVerdict):",
             "    raise SystemExit('MetricComparabilityReceipt nao implementa MetricComparabilityVerdict')",
-            "if ok_receipt.passed is not True or len(ok_receipt.literature_receipts) != 6:",
+            "if ok_receipt.passed is not True or ok_receipt.reasons != ():",
             "    raise SystemExit(f'caminho valido falhou: {ok_receipt!r}')",
             "env_ok = DriftEnvelope(comparability_audit_receipt_digest=ok_receipt.receipt_digest)",
             "rec_ok = EvalRunRecord(",
@@ -904,7 +960,7 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "    model_version='v1.0.0',",
             "    dataset_manifest_blake3='9' * 64,",
             "    weights_sha256='7' * 64,",
-            "    params={'bridge': 'block_b_to_block_a'},",
+            "    params={'bridge': 'evaluation_inflation_ssot'},",
             "    metrics={'latency_p99_ms': 40.0, 'embedding_drift_psi': 0.05, 'comparability_audit_passed': 1.0},",
             "    recorded_at=1760300000,",
             "    comparability_audit_receipt_digest=ok_receipt.receipt_digest,",
@@ -912,18 +968,18 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "v_ok = evaluate_drift_envelope(rec_ok, env_ok, checked_at=1760300010, comparability_verdict=ok_receipt)",
             "if v_ok.passed is not True or v_ok.status is not DriftVerdictStatus.PASS:",
             "    raise SystemExit(f'DriftEnvelope rejeitou recibo valido: {v_ok!r}')",
-            "# 2. Violação nos auditores do Bloco A (7718 + 7729) -> falha fechado no recibo e no DriftEnvelope",
-            "bad_lit = {",
-            "    **valid_lit,",
-            "    'granularity': {**valid_lit['granularity'], 'candidate_granularity': 'tiles', 'spatial_parity_verified': False},",
-            "    'alarm_reliability': {**valid_lit['alarm_reliability'], 'false_alarms_per_hour': None},",
+            "# 2. Violação nos controles da literatura (7718 + 7729) -> falha fechado no recibo e no DriftEnvelope",
+            "bad_inflation = {",
+            "    **valid_inflation,",
+            "    'granularity_holdout': {**valid_inflation['granularity_holdout'], 'candidate_granularity': 'tiles', 'spatial_parity_verified': False},",
+            "    'alarm_reliability': {**valid_inflation['alarm_reliability'], 'false_alarms_per_hour': None},",
             "}",
-            "bad_receipt = audit_metric_comparability_payload({**base_payload, 'literature_controls': bad_lit})",
+            "bad_receipt = audit_metric_comparability_payload({**base_payload, 'evaluation_inflation': bad_inflation})",
             "if bad_receipt.passed is not False:",
             "    raise SystemExit(f'inflacao Bloco A nao bloqueada: {bad_receipt!r}')",
-            "if REASON_LIT_GRANULARITY_HOLDOUT_7718 not in bad_receipt.literature_rejection_reasons:",
-            "    raise SystemExit(f'motivo 7718 ausente: {bad_receipt.literature_rejection_reasons!r}')",
-            "if REASON_LIT_ALARM_RELIABILITY_7729 not in bad_receipt.reasons:",
+            "if REASON_7718_GRANULARITY_PARITY_MISSING not in bad_receipt.reasons:",
+            "    raise SystemExit(f'motivo 7718 ausente em reasons: {bad_receipt.reasons!r}')",
+            "if REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR not in bad_receipt.reasons:",
             "    raise SystemExit(f'motivo 7729 ausente em reasons: {bad_receipt.reasons!r}')",
             "env_bad = DriftEnvelope(comparability_audit_receipt_digest=bad_receipt.receipt_digest)",
             "rec_bad = EvalRunRecord(",
@@ -934,7 +990,7 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "    model_version='v1.0.0',",
             "    dataset_manifest_blake3='9' * 64,",
             "    weights_sha256='7' * 64,",
-            "    params={'bridge': 'block_b_to_block_a'},",
+            "    params={'bridge': 'evaluation_inflation_ssot'},",
             "    metrics={'latency_p99_ms': 40.0, 'embedding_drift_psi': 0.05, 'comparability_audit_passed': 0.0},",
             "    recorded_at=1760300020,",
             "    comparability_audit_receipt_digest=bad_receipt.receipt_digest,",
@@ -942,15 +998,16 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
             "v_bad = evaluate_drift_envelope(rec_bad, env_bad, checked_at=1760300030, comparability_verdict=bad_receipt)",
             "if v_bad.passed is not False or v_bad.status is not DriftVerdictStatus.REJECTED_COMPARABILITY_VIOLATION:",
             "    raise SystemExit(f'DriftEnvelope nao bloqueou violacao Bloco A: {v_bad!r}')",
-            "if REASON_LIT_GRANULARITY_HOLDOUT_7718 not in v_bad.reasons or REASON_LIT_ALARM_RELIABILITY_7729 not in v_bad.reasons:",
+            "if REASON_7718_GRANULARITY_PARITY_MISSING not in v_bad.reasons or REASON_7729_MISSING_FALSE_ALARMS_PER_HOUR not in v_bad.reasons:",
             "    raise SystemExit(f'motivos Bloco A nao propagados ao DriftEnvelope: {v_bad.reasons!r}')",
-            "# 3. Schema fechado rejeita chave desconhecida em literature_controls",
+            "# 3. Schema fechado rejeita chave removida literature_controls",
             "try:",
-            "    audit_metric_comparability_payload({**base_payload, 'literature_controls': {'unknown': {}}})",
-            "except MetricComparabilityError:",
-            "    pass",
+            "    audit_metric_comparability_payload({**base_payload, 'literature_controls': {}})",
+            "except MetricComparabilityError as exc:",
+            "    if exc.reason != 'unknown_comparability_payload_fields':",
+            "        raise SystemExit(f'motivo inesperado para literature_controls: {exc.reason!r}')",
             "else:",
-            "    raise SystemExit('chave desconhecida em literature_controls nao foi rejeitada')",
+            "    raise SystemExit('chave removida literature_controls nao foi rejeitada')",
         ]
     )
     proc = subprocess.run(
@@ -963,3 +1020,66 @@ def test_axis4_payload_delegates_to_literature_auditors_without_numpy() -> None:
     assert proc.returncode == 0, (
         f"Falha na ponte Eixo 4 Bloco B -> Bloco A sem numpy (-O): {proc.stderr or proc.stdout}"
     )
+
+
+def test_action_gate_reality_adapter_blocks_hmac_pipe_delimiter_collision() -> None:
+    """Consumidor da fronteira ActionGate -> Reality Compiler rejeita forjamento por colisão de delimitador '|'."""
+    from datetime import UTC, datetime, timedelta
+
+    from reality_compiler.compiler_engine import (
+        ActionGateAuthorization,
+        ExecutionMode,
+        ModelSpec,
+        UnauthorizedPhysicalExecutionError,
+    )
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        action_scope="a|b",
+    )
+    adapter = ActionGateRealityCompilerAdapter(
+        action_gate_client=client,
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    legit_sig = adapter.engine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="action_gate:0x11",
+        signing_secret="consumer-hmac-pipe-secret",
+    )
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=legit_sig,
+        approved_by="action_gate:0x11",
+    )
+    spec = ModelSpec(
+        model_id="thermal-chamber-v1",
+        name="ThermalChamber",
+        expression="2.0 * x",
+    )
+    actuator_calls = 0
+
+    def physical_executor(_spec: object, xs: list[float]) -> list[tuple[float, float]]:
+        nonlocal actuator_calls
+        actuator_calls += 1
+        return [(float(x), float(x) * 2.0) for x in xs]
+
+    with pytest.raises(UnauthorizedPhysicalExecutionError, match="assinatura"):
+        adapter.engine.execute(
+            spec,
+            [1.0],
+            ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+            authorization=forged_auth,
+            required_scope="b",
+            now_utc=fixed_now,
+            physical_executor=physical_executor,
+        )
+    assert actuator_calls == 0

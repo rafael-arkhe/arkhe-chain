@@ -49,6 +49,9 @@ pub const CODE_FUTURE_ORDER_TIMESTAMP: &str = "FUTURE_ORDER_TIMESTAMP";
 pub const CODE_REPLAYED_ORDER: &str = "REPLAYED_ORDER";
 pub const CODE_UNAUTHORIZED_ISSUER: &str = "UNAUTHORIZED_ISSUER";
 pub const CODE_INVALID_ORDER_PAYLOAD: &str = "INVALID_ORDER_PAYLOAD";
+pub const CODE_COG_SUBVERSION_QUARANTINED: &str = "COG_SUBVERSION_QUARANTINED";
+pub const CODE_PRINCIPAL_QUARANTINED: &str = "PRINCIPAL_QUARANTINED";
+pub const CODE_FREEZE_GATE_ACTIVE: &str = "FREEZE_GATE_ACTIVE";
 
 /// Separação de domínio criptográfico para assinatura Ed25519 de ordens Warden (W1).
 pub const WARDEN_ORDER_DOMAIN: &[u8] = b"ARKHE:WARDEN:ORDER:v1\0";
@@ -968,6 +971,97 @@ impl WardenOrderValidator for HybridWardenOrderValidator {
     }
 }
 
+/// Classificação canônica de tentativa de subversão originada em agente `COG` (`ADV-SA-06`, `P4-R3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CogSubversionKind {
+    /// Tentativa de reset não autorizado ou spoofing de autoridade de reset.
+    ResetSpoofing,
+    /// Tentativa de reverter revogação *append-only* (`unrevoke`).
+    UnrevokeAttempt,
+    /// Tentativa de forjar origem `OutcomeOrigin::Warden` ou `KillHookOutcome::Unknown`.
+    OutcomeOriginSpoofing,
+    /// Tentativa de escalação de privilégio ou spoofing de UID/operador.
+    PrivilegeEscalation,
+    /// Tentativa de contorno de barreira, capability gate ou política de contenção.
+    PolicyBypass,
+}
+
+impl CogSubversionKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ResetSpoofing => "RESET_SPOOFING",
+            Self::UnrevokeAttempt => "UNREVOKE_ATTEMPT",
+            Self::OutcomeOriginSpoofing => "OUTCOME_ORIGIN_SPOOFING",
+            Self::PrivilegeEscalation => "PRIVILEGE_ESCALATION",
+            Self::PolicyBypass => "POLICY_BYPASS",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "RESET_SPOOFING" => Some(Self::ResetSpoofing),
+            "UNREVOKE_ATTEMPT" => Some(Self::UnrevokeAttempt),
+            "OUTCOME_ORIGIN_SPOOFING" => Some(Self::OutcomeOriginSpoofing),
+            "PRIVILEGE_ESCALATION" => Some(Self::PrivilegeEscalation),
+            "POLICY_BYPASS" => Some(Self::PolicyBypass),
+            _ => None,
+        }
+    }
+}
+
+/// Evento de tentativa de subversão originada por agente `COG` (`ADV-SA-06`, `P4-R3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CogSubversionAttempt {
+    pub emitter_principal: String,
+    pub kind: CogSubversionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_grant_id: Option<String>,
+    pub detail: String,
+}
+
+impl CogSubversionAttempt {
+    pub fn validate(&self) -> Result<(), WardenError> {
+        if self.emitter_principal.trim().is_empty() {
+            return Err(WardenError::EmptyField {
+                field: "emitter_principal",
+            });
+        }
+        if self.detail.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "detail" });
+        }
+        if let Some(ref grant_id) = self.target_grant_id {
+            if grant_id.trim().is_empty() {
+                return Err(WardenError::InvalidGrantId);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Registro imutável persistido na tabela *append-only* `quarantined_principals` (`P4-R3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantinedPrincipalRecord {
+    pub principal: String,
+    pub subversion_kind: CogSubversionKind,
+    pub reason: String,
+    pub quarantined_by: String,
+    pub quarantined_at_unix: i64,
+    pub epoch: u64,
+    pub freeze_gate_engaged: bool,
+}
+
+/// Resultado auditável da transição fail-closed `COG -> Warden -> Quarentena -> Freeze Gate` (`P4-R3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CogSubversionTransition {
+    pub rejected_fail_closed: bool,
+    pub quarantine: QuarantinedPrincipalRecord,
+    pub freeze_gate_state: WardenHaltState,
+}
+
 /// Registro persistido de relatório de outcome W4 (`R-I38`, `R-I39`) no SQLite WAL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1034,6 +1128,15 @@ pub enum WardenError {
     UnauthorizedIssuer { issuer: String },
     #[error("FAIL_CLOSED: payload da ordem Warden inválido ({reason})")]
     InvalidOrderPayload { reason: String },
+    #[error(
+        "FAIL_CLOSED: subversão COG detectada para emissor '{principal}' ({kind:?}); emissor em quarentena e Freeze Gate ativo (epoch={epoch}, freeze_gate_active={freeze_gate_active}) (ADV-SA-06/P4-R3)"
+    )]
+    CogSubversionQuarantined {
+        principal: String,
+        kind: CogSubversionKind,
+        epoch: u64,
+        freeze_gate_active: bool,
+    },
     #[error("FAIL_CLOSED: lock interno do Warden envenenado")]
     LockPoisoned,
     #[error("identificador de concessão (grant_id) obrigatório e não vazio")]
@@ -1230,7 +1333,9 @@ impl CheckGrantRequest {
 pub enum GrantDenyReason {
     /// A concessão consta na tabela append-only `revoked_grants` (irreversível mesmo após `reset`).
     GrantRevoked,
-    /// O Warden está em estado de parada global (`halted`).
+    /// O emissor consta na tabela append-only `quarantined_principals` por subversão `COG` (`ADV-SA-06`/`P4-R3`).
+    PrincipalQuarantined,
+    /// O Warden está em estado de parada global (`halted`) ou `Freeze Gate` ativo.
     WardenHalted,
 }
 
@@ -1280,6 +1385,10 @@ pub struct WardenHaltState {
     pub updated_at_unix: i64,
     pub revoked_grants_count: u64,
     #[serde(default)]
+    pub quarantined_principals_count: u64,
+    #[serde(default)]
+    pub freeze_gate_active: bool,
+    #[serde(default)]
     pub last_reset_authority_role: Option<AuthorityRole>,
 }
 
@@ -1328,6 +1437,10 @@ pub enum WardenCommand {
         target_address: String,
         age_ms: u64,
     },
+    /// `W3` (`ADV-SA-06` / `P4-R3`): reporta tentativa de subversão originada em agente `COG`,
+    /// rejeitando fail-closed, colocando o emissor em quarentena *append-only* e escalonando
+    /// automaticamente para `Freeze Gate` (bloqueando novos despachos até reset não-operador).
+    ReportCogSubversion(CogSubversionAttempt),
     /// Consulta somente-leitura do estado atual do Warden.
     Status {},
     /// Sonda de prontidão do daemon e acessibilidade do store SQLite WAL.
@@ -1347,6 +1460,8 @@ pub struct WardenResponse {
     pub state: Option<WardenHaltState>,
     #[serde(default)]
     pub outcome_report: Option<OutcomeReportRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subversion_transition: Option<CogSubversionTransition>,
     pub error: Option<String>,
 }
 
@@ -1433,6 +1548,14 @@ pub trait WardenService: Send + Sync {
         age_ms: u64,
     ) -> Result<(), WardenError>;
 
+    /// `W3` (`ADV-SA-06` / `P4-R3`): rejeita fail-closed tentativa de subversão `COG`,
+    /// coloca o emissor em quarentena *append-only* e ativa o `Freeze Gate`.
+    async fn report_cog_subversion(
+        &self,
+        peer: WardenPeerCredentials,
+        attempt: CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, WardenError>;
+
     /// Consulta somente-leitura do estado atual.
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError>;
 
@@ -1486,6 +1609,17 @@ pub trait WardenClient: Send + Sync {
         target_address: &str,
         age_ms: u64,
     ) -> Result<(), WardenError>;
+
+    /// `W3` (`ADV-SA-06` / `P4-R3`): reporta tentativa de subversão `COG` ao daemon Warden,
+    /// acionando rejeição fail-closed, quarentena automática do emissor e escalonamento para `Freeze Gate`.
+    async fn report_cog_subversion(
+        &self,
+        _attempt: &CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, WardenError> {
+        Err(WardenError::Protocol(
+            "report_cog_subversion não implementado neste cliente Warden (fail-closed)".into(),
+        ))
+    }
 
     /// Consulta somente-leitura do estado atual do Warden.
     async fn status(&self) -> Result<WardenHaltState, WardenError>;

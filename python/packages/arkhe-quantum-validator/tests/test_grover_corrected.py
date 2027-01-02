@@ -7,6 +7,7 @@ import importlib
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
@@ -41,15 +42,34 @@ def test_import_has_no_filesystem_side_effects(
     assert list(tmp_path.iterdir()) == []
 
 
+def _strip_volatile_timing_from_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove apenas timing_breakdown real e assinatura dependente dele para comparar determinismo."""
+    cleaned = copy.deepcopy(result)
+    for key in ("quantum_execution_envelope", "execution_envelope"):
+        env = cleaned.get(key)
+        if isinstance(env, dict):
+            payload = env.get("payload")
+            if isinstance(payload, dict):
+                payload.pop("timing_breakdown", None)
+            env.pop("provenance_signature", None)
+    return cleaned
+
+
 def test_run_grover_is_deterministic_with_seed() -> None:
-    """Execuções repetidas com a mesma seed produzem contagens e QASM idênticos."""
+    """Execuções repetidas com a mesma seed produzem contagens, QASM e codesign_budget idênticos."""
     fixed_ts = "2026-12-30T00:00:00Z"
     first = grover_corrected.run_grover(shots=2048, seed=42, signed_at=fixed_ts)
     second = grover_corrected.run_grover(shots=2048, seed=42, signed_at=fixed_ts)
 
     assert first["marked"] == "011001"
     assert first["fidelity"] > 0.9
-    assert first == second
+    assert "timing_breakdown" in first["quantum_execution_envelope"]["payload"]
+    assert "timing_breakdown" in second["quantum_execution_envelope"]["payload"]
+    assert (
+        first["quantum_execution_envelope"]["payload"]["codesign_budget"]
+        == second["quantum_execution_envelope"]["payload"]["codesign_budget"]
+    )
+    assert _strip_volatile_timing_from_result(first) == _strip_volatile_timing_from_result(second)
 
 
 def test_run_grover_writes_qasm_only_when_requested(tmp_path: Path) -> None:

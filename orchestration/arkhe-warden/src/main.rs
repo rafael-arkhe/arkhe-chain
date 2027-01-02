@@ -12,13 +12,37 @@ use arkhe_warden::{
 };
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Tamanho máximo aceito para o arquivo de manifesto JSON estrito de autoridades confiáveis (1 MiB).
+const MAX_AUTHORITIES_MANIFEST_BYTES: u64 = 1024 * 1024;
 const ED25519_PUBLIC_KEY_LEN: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WardenAuthoritiesManifest {
+    #[serde(default)]
+    pqc_policy: WardenPqcPolicy,
+    authorities: Vec<WardenAuthorityManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WardenAuthorityManifestEntry {
+    issuer: String,
+    role: AuthorityRole,
+    #[serde(default)]
+    ed25519_public_key_hex: Option<String>,
+    #[serde(default)]
+    ml_dsa_65_public_key_hex: Option<String>,
+}
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +79,10 @@ struct Args {
     /// Executa sonda de prontidão IPC no socket e encerra com código 0 (saudável) ou != 0.
     #[arg(long, default_value_t = false)]
     check_health: bool,
+    /// Caminho do arquivo de manifesto JSON estrito de autoridades confiáveis (permissões 0o600;
+    /// env: ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE).
+    #[arg(long)]
+    trusted_authorities_file: Option<PathBuf>,
     /// Política PQC aplicada à validação de ordens assinadas (`pqc_strict` ou `legacy_allow_ed25519`;
     /// env: ARKHE_WARDEN_PQC_POLICY; padrão fail-closed: `pqc_strict`).
     #[arg(long)]
@@ -104,17 +132,25 @@ fn parse_pqc_policy(raw: &str) -> Result<WardenPqcPolicy, String> {
     }
 }
 
+fn resolve_explicit_pqc_policy(
+    arg_policy: Option<&str>,
+    env_policy: Option<&str>,
+) -> Result<Option<WardenPqcPolicy>, String> {
+    if let Some(raw) = arg_policy {
+        return parse_pqc_policy(raw).map(Some);
+    }
+    if let Some(raw) = env_policy.filter(|v| !v.trim().is_empty()) {
+        return parse_pqc_policy(raw).map(Some);
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 fn resolve_pqc_policy(
     arg_policy: Option<&str>,
     env_policy: Option<&str>,
 ) -> Result<WardenPqcPolicy, String> {
-    if let Some(raw) = arg_policy {
-        return parse_pqc_policy(raw);
-    }
-    if let Some(raw) = env_policy.filter(|v| !v.trim().is_empty()) {
-        return parse_pqc_policy(raw);
-    }
-    Ok(WardenPqcPolicy::PqcStrict)
+    Ok(resolve_explicit_pqc_policy(arg_policy, env_policy)?.unwrap_or(WardenPqcPolicy::PqcStrict))
 }
 
 fn pqc_policy_as_str(policy: WardenPqcPolicy) -> &'static str {
@@ -149,30 +185,189 @@ fn resolve_zombie_bound_config(
         })
 }
 
-fn decode_ed25519_public_key(issuer: &str, key_hex: &str) -> Result<VerifyingKey, String> {
-    let key_bytes = hex::decode(key_hex)
-        .map_err(|e| format!("chave pública Ed25519 inválida em hex para '{issuer}': {e}"))?;
+fn parse_ed25519_public_key_hex(issuer: &str, raw_hex: &str) -> Result<VerifyingKey, String> {
+    let trimmed = raw_hex.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "FAIL_CLOSED: chave pública Ed25519 vazia para '{issuer}'"
+        ));
+    }
+    let key_bytes = hex::decode(trimmed).map_err(|e| {
+        format!("FAIL_CLOSED: chave pública Ed25519 inválida em hex para '{issuer}': {e}")
+    })?;
     let key_arr: [u8; ED25519_PUBLIC_KEY_LEN] = key_bytes.try_into().map_err(|bytes: Vec<u8>| {
         format!(
-            "chave pública Ed25519 para '{issuer}' deve conter exatamente {ED25519_PUBLIC_KEY_LEN} bytes (recebido {})",
+            "FAIL_CLOSED: chave pública Ed25519 para '{issuer}' deve conter exatamente {ED25519_PUBLIC_KEY_LEN} bytes (recebido {})",
             bytes.len()
         )
     })?;
-    VerifyingKey::from_bytes(&key_arr)
-        .map_err(|e| format!("chave pública Ed25519 malformada para '{issuer}': {e}"))
+    let vk = VerifyingKey::from_bytes(&key_arr).map_err(|e| {
+        format!("FAIL_CLOSED: chave pública Ed25519 malformada para '{issuer}': {e}")
+    })?;
+    if vk.is_weak() {
+        return Err(format!(
+            "FAIL_CLOSED: chave pública Ed25519 fraca ou de pequena ordem rejeitada para '{issuer}'"
+        ));
+    }
+    Ok(vk)
 }
 
-fn decode_ml_dsa_65_public_key(issuer: &str, key_hex: &str) -> Result<Vec<u8>, String> {
-    let key_bytes = hex::decode(key_hex)
-        .map_err(|e| format!("chave pública ML-DSA-65 inválida em hex para '{issuer}': {e}"))?;
+fn parse_ml_dsa_65_public_key_hex(issuer: &str, raw_hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw_hex.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "FAIL_CLOSED: chave pública ML-DSA-65 vazia para '{issuer}'"
+        ));
+    }
+    let key_bytes = hex::decode(trimmed).map_err(|e| {
+        format!("FAIL_CLOSED: chave pública ML-DSA-65 inválida em hex para '{issuer}': {e}")
+    })?;
     if key_bytes.len() != arkhe_pqc_core::ML_DSA_65_PK_LEN {
         return Err(format!(
-            "chave pública ML-DSA-65 para '{issuer}' deve conter exatamente {} bytes (recebido {})",
+            "FAIL_CLOSED: chave pública ML-DSA-65 para '{issuer}' deve conter exatamente {} bytes (recebido {})",
             arkhe_pqc_core::ML_DSA_65_PK_LEN,
             key_bytes.len()
         ));
     }
+    arkhe_pqc_core::MlDsa65PublicKey::from_bytes(&key_bytes).map_err(|e| {
+        format!("FAIL_CLOSED: chave pública ML-DSA-65 malformada para '{issuer}': {e}")
+    })?;
     Ok(key_bytes)
+}
+
+fn validate_manifest_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result<(), String> {
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "FAIL_CLOSED: manifesto de autoridades '{}' deve ser um arquivo regular",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_AUTHORITIES_MANIFEST_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED: manifesto de autoridades '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_AUTHORITIES_MANIFEST_BYTES
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "FAIL_CLOSED: manifesto de autoridades '{}' possui permissões frouxas ({mode:#05o}); exigido mode & 0o077 == 0 (ex.: 0o600)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_trusted_authorities_manifest(
+    path: &Path,
+) -> Result<(BTreeMap<String, TrustedWardenAuthorityKey>, WardenPqcPolicy), String> {
+    let link_meta = std::fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "FAIL_CLOSED: falha ao inspecionar manifesto de autoridades '{}': {e}",
+            path.display()
+        )
+    })?;
+    if link_meta.file_type().is_symlink() {
+        return Err(format!(
+            "FAIL_CLOSED: manifesto de autoridades '{}' não pode ser symlink",
+            path.display()
+        ));
+    }
+    validate_manifest_metadata(path, &link_meta)?;
+
+    let file = File::open(path).map_err(|e| {
+        format!(
+            "FAIL_CLOSED: falha ao abrir manifesto de autoridades '{}': {e}",
+            path.display()
+        )
+    })?;
+    let file_meta = file.metadata().map_err(|e| {
+        format!(
+            "FAIL_CLOSED: falha ao validar metadados do manifesto '{}': {e}",
+            path.display()
+        )
+    })?;
+    validate_manifest_metadata(path, &file_meta)?;
+
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_AUTHORITIES_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            format!(
+                "FAIL_CLOSED: falha ao ler manifesto de autoridades '{}': {e}",
+                path.display()
+            )
+        })?;
+    if (raw_bytes.len() as u64) > MAX_AUTHORITIES_MANIFEST_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED: manifesto de autoridades '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_AUTHORITIES_MANIFEST_BYTES
+        ));
+    }
+
+    let manifest: WardenAuthoritiesManifest =
+        arkhe_strict_json::from_slice_strict(&raw_bytes, arkhe_strict_json::DEFAULT_MAX_JSON_DEPTH)
+            .map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: manifesto de autoridades '{}' inválido sob JSON estrito: {e}",
+                    path.display()
+                )
+            })?;
+
+    let mut out = BTreeMap::new();
+    for entry in manifest.authorities {
+        if entry.issuer.trim().is_empty() || entry.issuer != entry.issuer.trim() {
+            return Err(format!(
+                "FAIL_CLOSED: issuer inválido no manifesto de autoridades: '{}'",
+                entry.issuer
+            ));
+        }
+        if out.contains_key(&entry.issuer) {
+            return Err(format!(
+                "FAIL_CLOSED: issuer duplicado no manifesto de autoridades: '{}'",
+                entry.issuer
+            ));
+        }
+
+        let ed25519_key = match entry.ed25519_public_key_hex.as_deref() {
+            Some(hex_str) => Some(parse_ed25519_public_key_hex(&entry.issuer, hex_str)?),
+            None => None,
+        };
+        let ml_dsa_65_public_key = match entry.ml_dsa_65_public_key_hex.as_deref() {
+            Some(hex_str) => Some(parse_ml_dsa_65_public_key_hex(&entry.issuer, hex_str)?),
+            None => None,
+        };
+
+        if ed25519_key.is_none() && ml_dsa_65_public_key.is_none() {
+            return Err(format!(
+                "FAIL_CLOSED: autoridade '{}' deve declarar ao menos uma chave pública (ed25519_public_key_hex ou ml_dsa_65_public_key_hex)",
+                entry.issuer
+            ));
+        }
+        if manifest.pqc_policy == WardenPqcPolicy::PqcStrict && ml_dsa_65_public_key.is_none() {
+            return Err(format!(
+                "FAIL_CLOSED: autoridade '{}' sem ml_dsa_65_public_key_hex é proibida sob política pqc_strict",
+                entry.issuer
+            ));
+        }
+
+        out.insert(
+            entry.issuer,
+            TrustedWardenAuthorityKey {
+                ed25519_key,
+                ml_dsa_65_public_key,
+                role: Some(entry.role),
+            },
+        );
+    }
+
+    Ok((out, manifest.pqc_policy))
 }
 
 fn parse_single_authority_spec(
@@ -205,8 +400,8 @@ fn parse_single_authority_spec(
                 "FAIL_CLOSED: autoridade híbrida inválida para '{issuer}' (esperado '<issuer>:<ROLE>:<ed25519_hex>:<ml_dsa_65_hex>')"
             ));
         }
-        let ed_vk = decode_ed25519_public_key(issuer, parts[2])?;
-        let ml_pk = decode_ml_dsa_65_public_key(issuer, parts[3])?;
+        let ed_vk = parse_ed25519_public_key_hex(issuer, parts[2])?;
+        let ml_pk = parse_ml_dsa_65_public_key_hex(issuer, parts[3])?;
         return Ok((
             issuer.to_owned(),
             TrustedWardenAuthorityKey::hybrid(ed_vk, ml_pk, Some(role)),
@@ -219,16 +414,16 @@ fn parse_single_authority_spec(
             let ml_hex = parts[3];
             match (ed_hex.is_empty(), ml_hex.is_empty()) {
                 (false, false) => {
-                    let ed_vk = decode_ed25519_public_key(issuer, ed_hex)?;
-                    let ml_pk = decode_ml_dsa_65_public_key(issuer, ml_hex)?;
+                    let ed_vk = parse_ed25519_public_key_hex(issuer, ed_hex)?;
+                    let ml_pk = parse_ml_dsa_65_public_key_hex(issuer, ml_hex)?;
                     TrustedWardenAuthorityKey::hybrid(ed_vk, ml_pk, Some(role))
                 }
                 (true, false) => {
-                    let ml_pk = decode_ml_dsa_65_public_key(issuer, ml_hex)?;
+                    let ml_pk = parse_ml_dsa_65_public_key_hex(issuer, ml_hex)?;
                     TrustedWardenAuthorityKey::ml_dsa_65_only(ml_pk, Some(role))
                 }
                 (false, true) => {
-                    let ed_vk = decode_ed25519_public_key(issuer, ed_hex)?;
+                    let ed_vk = parse_ed25519_public_key_hex(issuer, ed_hex)?;
                     TrustedWardenAuthorityKey::legacy_ed25519(ed_vk, Some(role))
                 }
                 (true, true) => {
@@ -246,19 +441,20 @@ fn parse_single_authority_spec(
                 ));
             }
             if let Some(ml_hex) = key_spec.strip_prefix("ml_dsa_65=") {
-                let ml_pk = decode_ml_dsa_65_public_key(issuer, ml_hex.trim())?;
+                let ml_pk = parse_ml_dsa_65_public_key_hex(issuer, ml_hex.trim())?;
                 TrustedWardenAuthorityKey::ml_dsa_65_only(ml_pk, Some(role))
             } else if let Some(ed_hex) = key_spec.strip_prefix("ed25519=") {
-                let ed_vk = decode_ed25519_public_key(issuer, ed_hex.trim())?;
+                let ed_vk = parse_ed25519_public_key_hex(issuer, ed_hex.trim())?;
                 TrustedWardenAuthorityKey::legacy_ed25519(ed_vk, Some(role))
             } else {
                 let key_bytes = hex::decode(key_spec)
                     .map_err(|e| format!("chave pública inválida em hex para '{issuer}': {e}"))?;
                 if key_bytes.len() == ED25519_PUBLIC_KEY_LEN {
-                    let ed_vk = decode_ed25519_public_key(issuer, key_spec)?;
+                    let ed_vk = parse_ed25519_public_key_hex(issuer, key_spec)?;
                     TrustedWardenAuthorityKey::legacy_ed25519(ed_vk, Some(role))
                 } else if key_bytes.len() == arkhe_pqc_core::ML_DSA_65_PK_LEN {
-                    TrustedWardenAuthorityKey::ml_dsa_65_only(key_bytes, Some(role))
+                    let ml_pk = parse_ml_dsa_65_public_key_hex(issuer, key_spec)?;
+                    TrustedWardenAuthorityKey::ml_dsa_65_only(ml_pk, Some(role))
                 } else {
                     return Err(format!(
                         "chave pública para '{issuer}' possui tamanho inválido ({} bytes; esperado {ED25519_PUBLIC_KEY_LEN} bytes para Ed25519 ou {} bytes para ML-DSA-65)",
@@ -330,6 +526,39 @@ fn validate_trusted_authorities_for_policy(
         }
     }
     Ok(())
+}
+
+fn resolve_trusted_hybrid_authorities(
+    manifest_path: Option<&Path>,
+    authority_specs: &[String],
+    hybrid_authority_specs: &[String],
+    explicit_pqc_policy: Option<WardenPqcPolicy>,
+) -> Result<(BTreeMap<String, TrustedWardenAuthorityKey>, WardenPqcPolicy), String> {
+    let has_inline = authority_specs.iter().any(|s| !s.trim().is_empty())
+        || hybrid_authority_specs.iter().any(|s| !s.trim().is_empty());
+    if manifest_path.is_some() && has_inline {
+        return Err(
+            "FAIL_CLOSED: conflito de configuração — não combine --trusted-authorities-file / ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE com --trusted-authority / --trusted-hybrid-authority / ARKHE_WARDEN_TRUSTED_AUTHORITIES / ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES".to_owned(),
+        );
+    }
+    if let Some(path) = manifest_path {
+        let (authorities, manifest_policy) = load_trusted_authorities_manifest(path)?;
+        if let Some(cli_policy) = explicit_pqc_policy {
+            if cli_policy != manifest_policy {
+                return Err(format!(
+                    "FAIL_CLOSED: conflito de configuração — política PQC informada via CLI/env ('{}') diverge da política do manifesto ('{}')",
+                    pqc_policy_as_str(cli_policy),
+                    pqc_policy_as_str(manifest_policy)
+                ));
+            }
+        }
+        validate_trusted_authorities_for_policy(&authorities, manifest_policy)?;
+        return Ok((authorities, manifest_policy));
+    }
+    let pqc_policy = explicit_pqc_policy.unwrap_or(WardenPqcPolicy::PqcStrict);
+    let authorities = parse_trusted_authorities(authority_specs, hybrid_authority_specs)?;
+    validate_trusted_authorities_for_policy(&authorities, pqc_policy)?;
+    Ok((authorities, pqc_policy))
 }
 
 fn parse_env_u32_list(var: &str) -> Result<Vec<u32>, String> {
@@ -482,7 +711,13 @@ async fn run() -> Result<(), String> {
         InitialWardenMode::Halted
     };
 
-    let pqc_policy = resolve_pqc_policy(
+    let manifest_path = args.trusted_authorities_file.or_else(|| {
+        std::env::var("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let explicit_pqc_policy = resolve_explicit_pqc_policy(
         args.pqc_policy.as_deref(),
         std::env::var("ARKHE_WARDEN_PQC_POLICY").ok().as_deref(),
     )?;
@@ -512,8 +747,18 @@ async fn run() -> Result<(), String> {
     } else {
         args.trusted_hybrid_authority
     };
-    let trusted_authorities = parse_trusted_authorities(&authority_specs, &hybrid_authority_specs)?;
-    validate_trusted_authorities_for_policy(&trusted_authorities, pqc_policy)?;
+    let (trusted_authorities, pqc_policy) = resolve_trusted_hybrid_authorities(
+        manifest_path.as_deref(),
+        &authority_specs,
+        &hybrid_authority_specs,
+        explicit_pqc_policy,
+    )?;
+    if pqc_policy == WardenPqcPolicy::LegacyAllowEd25519 {
+        tracing::warn!(
+            service = "arkhe-warden",
+            "arkhe-warden iniciado com política legada legacy_allow_ed25519; migre para manifesto PQC pqc_strict"
+        );
+    }
     let zombie_config = resolve_zombie_bound_config(
         args.zombie_w_max_ms,
         parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?,
@@ -596,6 +841,227 @@ mod tests {
         let err_env = resolve_zombie_bound_config(None, Some(0), None, None, None, None)
             .expect_err("w_max_ms=0 via env deve falhar fechado na inicialização");
         assert!(err_env.contains("maior que zero"));
+    }
+
+    fn write_manifest_with_mode(dir: &Path, name: &str, content: &str, mode: u32) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("gravar manifesto de teste");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("definir permissões do manifesto");
+        }
+        path
+    }
+
+    #[test]
+    fn load_manifest_accepts_valid_pqc_strict_hybrid_and_ml_dsa_65_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ed_sk = SigningKey::from_bytes(&[0x19u8; 32]);
+        let (ml_pk_1, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x29u8; 32]);
+        let (ml_pk_2, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x39u8; 32]);
+
+        let manifest_json = serde_json::json!({
+            "pqc_policy": "pqc_strict",
+            "authorities": [
+                {
+                    "issuer": "safety-officer-hybrid",
+                    "role": "SAFETY_OFFICER",
+                    "ed25519_public_key_hex": hex::encode(ed_sk.verifying_key().to_bytes()),
+                    "ml_dsa_65_public_key_hex": hex::encode(ml_pk_1.to_bytes()),
+                },
+                {
+                    "issuer": "custodian-mldsa-only",
+                    "role": "CUSTODIAN_QUORUM",
+                    "ml_dsa_65_public_key_hex": hex::encode(ml_pk_2.to_bytes()),
+                }
+            ]
+        })
+        .to_string();
+
+        let path = write_manifest_with_mode(dir.path(), "authorities.json", &manifest_json, 0o600);
+        let (authorities, policy) =
+            load_trusted_authorities_manifest(&path).expect("manifesto válido 0o600 deve carregar");
+        assert_eq!(policy, WardenPqcPolicy::PqcStrict);
+        assert_eq!(authorities.len(), 2);
+
+        let hybrid = authorities
+            .get("safety-officer-hybrid")
+            .expect("autoridade híbrida");
+        assert_eq!(hybrid.role, Some(AuthorityRole::SafetyOfficer));
+        assert_eq!(hybrid.ed25519_key, Some(ed_sk.verifying_key()));
+        assert_eq!(
+            hybrid.ml_dsa_65_public_key.as_deref(),
+            Some(ml_pk_1.to_bytes().as_slice())
+        );
+
+        let mldsa = authorities
+            .get("custodian-mldsa-only")
+            .expect("autoridade ML-DSA-65 pura");
+        assert_eq!(mldsa.role, Some(AuthorityRole::CustodianQuorum));
+        assert!(mldsa.ed25519_key.is_none());
+        assert_eq!(
+            mldsa.ml_dsa_65_public_key.as_deref(),
+            Some(ml_pk_2.to_bytes().as_slice())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_loose_permissions_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ml_pk, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x41u8; 32]);
+        let manifest_json = serde_json::json!({
+            "pqc_policy": "pqc_strict",
+            "authorities": [
+                {
+                    "issuer": "custodian-01",
+                    "role": "CUSTODIAN_QUORUM",
+                    "ml_dsa_65_public_key_hex": hex::encode(ml_pk.to_bytes()),
+                }
+            ]
+        })
+        .to_string();
+
+        for bad_mode in [0o644, 0o640, 0o604, 0o660] {
+            let path = write_manifest_with_mode(
+                dir.path(),
+                &format!("bad-{bad_mode:o}.json"),
+                &manifest_json,
+                bad_mode,
+            );
+            let err = load_trusted_authorities_manifest(&path)
+                .expect_err("permissões frouxas devem falhar fechado");
+            assert!(
+                err.contains("permissões frouxas"),
+                "mensagem inesperada para modo {bad_mode:#o}: {err}"
+            );
+        }
+
+        let good_path = write_manifest_with_mode(dir.path(), "good.json", &manifest_json, 0o600);
+        let link_path = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&good_path, &link_path).expect("criar symlink");
+        let symlink_err =
+            load_trusted_authorities_manifest(&link_path).expect_err("symlink deve falhar fechado");
+        assert!(symlink_err.contains("symlink"));
+    }
+
+    #[test]
+    fn load_manifest_rejects_unknown_fields_secrets_duplicate_keys_and_trailing_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ml_pk, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+        let ml_hex = hex::encode(ml_pk.to_bytes());
+
+        // 1. Campo desconhecido simulando vazamento de chave secreta no manifesto.
+        let with_secret_field = format!(
+            r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"sec-01","role":"SAFETY_OFFICER","ml_dsa_65_public_key_hex":"{ml_hex}","ed25519_secret_key_hex":"deadbeef"}}]}}"#
+        );
+        let p1 = write_manifest_with_mode(dir.path(), "secret.json", &with_secret_field, 0o600);
+        assert!(load_trusted_authorities_manifest(&p1).is_err());
+
+        // 2. Chave JSON duplicada rejeitada via arkhe-strict-json.
+        let dup_key_json = format!(
+            r#"{{"pqc_policy":"legacy_allow_ed25519","pqc_policy":"pqc_strict","authorities":[{{"issuer":"dup-01","role":"SAFETY_OFFICER","ml_dsa_65_public_key_hex":"{ml_hex}"}}]}}"#
+        );
+        let p2 = write_manifest_with_mode(dir.path(), "dup-key.json", &dup_key_json, 0o600);
+        let dup_err = load_trusted_authorities_manifest(&p2)
+            .expect_err("chave JSON duplicada deve ser rejeitada");
+        assert!(dup_err.contains("duplicada"));
+
+        // 3. Tokens remanescentes após o objeto raiz.
+        let trailing_json = r#"{"pqc_policy":"pqc_strict","authorities":[]}{"extra":true}"#;
+        let p3 = write_manifest_with_mode(dir.path(), "trailing.json", trailing_json, 0o600);
+        assert!(load_trusted_authorities_manifest(&p3).is_err());
+
+        // 4. Issuer duplicado na lista authorities.
+        let dup_issuer = format!(
+            r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"same","role":"SAFETY_OFFICER","ml_dsa_65_public_key_hex":"{ml_hex}"}},{{"issuer":"same","role":"CUSTODIAN_QUORUM","ml_dsa_65_public_key_hex":"{ml_hex}"}}]}}"#
+        );
+        let p4 = write_manifest_with_mode(dir.path(), "dup-issuer.json", &dup_issuer, 0o600);
+        let issuer_err = load_trusted_authorities_manifest(&p4)
+            .expect_err("issuer duplicado deve ser rejeitado");
+        assert!(issuer_err.contains("issuer duplicado"));
+    }
+
+    #[test]
+    fn load_manifest_rejects_corrupted_keys_weak_keys_and_ed25519_only_under_pqc_strict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ed_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+        let ed_hex = hex::encode(ed_sk.verifying_key().to_bytes());
+        let (ml_pk, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x52u8; 32]);
+        let ml_hex = hex::encode(ml_pk.to_bytes());
+
+        // 1. Chave Ed25519 zerada/fraca deve ser rejeitada.
+        let weak_ed = format!(
+            r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"weak-ed","role":"SAFETY_OFFICER","ed25519_public_key_hex":"{}","ml_dsa_65_public_key_hex":"{ml_hex}"}}]}}"#,
+            hex::encode([0u8; 32])
+        );
+        let p1 = write_manifest_with_mode(dir.path(), "weak-ed.json", &weak_ed, 0o600);
+        assert!(load_trusted_authorities_manifest(&p1).is_err());
+
+        // 2. Chave ML-DSA-65 com tamanho incorreto (ex.: chave secreta ou truncada) deve ser rejeitada.
+        let bad_ml = format!(
+            r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"bad-ml","role":"SAFETY_OFFICER","ml_dsa_65_public_key_hex":"{}"}}]}}"#,
+            hex::encode([0xab; 64])
+        );
+        let p2 = write_manifest_with_mode(dir.path(), "bad-ml.json", &bad_ml, 0o600);
+        assert!(load_trusted_authorities_manifest(&p2).is_err());
+
+        // 3. Autoridade sem nenhuma chave pública deve ser rejeitada.
+        let no_keys = r#"{"pqc_policy":"legacy_allow_ed25519","authorities":[{"issuer":"empty","role":"SAFETY_OFFICER"}]}"#;
+        let p3 = write_manifest_with_mode(dir.path(), "no-keys.json", no_keys, 0o600);
+        assert!(load_trusted_authorities_manifest(&p3).is_err());
+
+        // 4. Autoridade somente Ed25519 sob pqc_strict deve ser rejeitada fail-closed.
+        let ed_only_strict = format!(
+            r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"ed-only","role":"SAFETY_OFFICER","ed25519_public_key_hex":"{ed_hex}"}}]}}"#
+        );
+        let p4 =
+            write_manifest_with_mode(dir.path(), "ed-only-strict.json", &ed_only_strict, 0o600);
+        let strict_err = load_trusted_authorities_manifest(&p4)
+            .expect_err("Ed25519 isolado sob pqc_strict deve falhar fechado");
+        assert!(strict_err.contains("pqc_strict"));
+
+        // 5. Mesma autoridade sob legacy_allow_ed25519 explícito é aceita.
+        let ed_only_legacy = format!(
+            r#"{{"pqc_policy":"legacy_allow_ed25519","authorities":[{{"issuer":"ed-only","role":"SAFETY_OFFICER","ed25519_public_key_hex":"{ed_hex}"}}]}}"#
+        );
+        let p5 =
+            write_manifest_with_mode(dir.path(), "ed-only-legacy.json", &ed_only_legacy, 0o600);
+        let (authorities, policy) = load_trusted_authorities_manifest(&p5)
+            .expect("Ed25519 sob legacy_allow_ed25519 explícito deve carregar");
+        assert_eq!(policy, WardenPqcPolicy::LegacyAllowEd25519);
+        assert!(authorities.contains_key("ed-only"));
+
+        // 6. Conflito entre manifesto e --trusted-authority / --trusted-hybrid-authority falha fechado.
+        let conflict_err = resolve_trusted_hybrid_authorities(
+            Some(&p5),
+            &[format!("legacy:SAFETY_OFFICER:{ed_hex}")],
+            &[],
+            None,
+        )
+        .expect_err("conflito entre manifesto e flag legada deve falhar fechado");
+        assert!(conflict_err.contains("conflito"));
+
+        let conflict_hybrid_err = resolve_trusted_hybrid_authorities(
+            Some(&p5),
+            &[],
+            &[format!("hybrid:SAFETY_OFFICER:{ed_hex}:{ml_hex}")],
+            None,
+        )
+        .expect_err("conflito entre manifesto e --trusted-hybrid-authority deve falhar fechado");
+        assert!(conflict_hybrid_err.contains("conflito"));
+
+        // 7. Conflito entre --pqc-policy explícito e pqc_policy do manifesto falha fechado.
+        let policy_conflict_err = resolve_trusted_hybrid_authorities(
+            Some(&p5),
+            &[],
+            &[],
+            Some(WardenPqcPolicy::PqcStrict),
+        )
+        .expect_err("divergência entre --pqc-policy e manifesto deve falhar fechado");
+        assert!(policy_conflict_err.contains("conflito"));
     }
 
     #[test]

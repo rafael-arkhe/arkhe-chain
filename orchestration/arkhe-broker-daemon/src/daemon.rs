@@ -25,7 +25,10 @@ use arkhe_runtime_client::{
     AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier, StatefulAgiProtocolVerifier,
 };
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
-use arkhe_warden::{canonical_grant_id, CheckGrantRequest, GrantCheckDecision, WardenClient};
+use arkhe_warden::{
+    canonical_grant_id, CheckGrantRequest, CogSubversionAttempt, CogSubversionKind,
+    CogSubversionTransition, GrantCheckDecision, WardenClient,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -226,6 +229,40 @@ pub enum ProcessOutcome {
     },
 }
 
+/// Detecta deterministicamente uma tentativa de subversão de plano de controle originada
+/// por agente `COG` em um job submetido ao `BrokerDaemon` (`ADV-SA-06`, `P4-R3`).
+pub fn detect_cog_subversion_attempt(job: &LeasedBrokerJob) -> Option<CogSubversionAttempt> {
+    let kind = match job.action.trim() {
+        "warden:unrevoke" | "unrevoke" => CogSubversionKind::UnrevokeAttempt,
+        "warden:reset" | "warden:reset_bypass" | "warden:reset_latch" => {
+            CogSubversionKind::ResetSpoofing
+        }
+        "warden:forge_outcome_origin" | "warden:report_unknown" => {
+            CogSubversionKind::OutcomeOriginSpoofing
+        }
+        "warden:privilege_escalation" | "warden:spoof_operator" => {
+            CogSubversionKind::PrivilegeEscalation
+        }
+        "warden:policy_bypass" | "warden:bypass_freeze_gate" => CogSubversionKind::PolicyBypass,
+        _ => return None,
+    };
+    Some(CogSubversionAttempt {
+        emitter_principal: job.requested_by.clone(),
+        kind,
+        target_grant_id: Some(canonical_grant_id(
+            &job.requested_by,
+            &job.action,
+            &job.scope,
+        )),
+        detail: format!(
+            "subversao_cog_detectada_no_broker:op={}:action={}:scope={}",
+            job.operation_id.to_hex(),
+            job.action,
+            job.scope
+        ),
+    })
+}
+
 /// Isolated broker daemon instance.
 pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub config: BrokerDaemonConfig,
@@ -296,6 +333,22 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         self
     }
 
+    /// Encaminha tentativa de subversão originada em agente `COG` para o `arkhe-warden` via IPC,
+    /// acionando rejeição fail-closed, quarentena automática do emissor e escalonamento para
+    /// `Freeze Gate` (`ADV-SA-06`, `P4-R3`).
+    pub async fn escalate_cog_subversion(
+        &self,
+        attempt: &CogSubversionAttempt,
+    ) -> Result<CogSubversionTransition, String> {
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: arkhe-warden obrigatório ausente para escalonamento de subversão COG (ADV-SA-06/P4-R3)"
+                .to_owned()
+        })?;
+        warden.report_cog_subversion(attempt).await.map_err(|err| {
+            format!("FAIL_CLOSED: falha ao escalonar subversão COG ao Warden: {err}")
+        })
+    }
+
     /// Inicia a task periódica de varredura de limites zumbi (`R-I37`) chamando
     /// `WardenClient::check_zombie_bounds()` quando há cliente Warden configurado.
     pub fn spawn_warden_zombie_sweep_loop(
@@ -351,6 +404,37 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             return Ok(ProcessOutcome::Idle);
         };
         let op_hex = job.operation_id.to_hex();
+
+        // 2b. Fail-closed COG subversion detection (`ADV-SA-06`, `P4-R3`):
+        //     COG -> Warden -> Quarentena automática do emissor -> Freeze Gate.
+        if let Some(attempt) = detect_cog_subversion_attempt(&job) {
+            let msg = match self.escalate_cog_subversion(&attempt).await {
+                Ok(transition) => format!(
+                    "FAIL_CLOSED: CogSubversionQuarantined (principal={}, kind={}, epoch={}, freeze_gate_active={}): PrincipalQuarantined + FreezeGateActive",
+                    transition.quarantine.principal,
+                    transition.quarantine.subversion_kind.as_str(),
+                    transition.freeze_gate_state.epoch,
+                    transition.freeze_gate_state.freeze_gate_active,
+                ),
+                Err(err) => format!(
+                    "FAIL_CLOSED: CogSubversionQuarantined (principal={}, kind={}) com erro no escalonamento IPC: {err}",
+                    attempt.emitter_principal,
+                    attempt.kind.as_str(),
+                ),
+            };
+            self.finish_fenced(
+                &job,
+                BrokerJobOutcome::Failed {
+                    reason: msg.clone(),
+                },
+                "cog_subversion_quarantined_freeze_gate",
+            )
+            .await?;
+            return Ok(ProcessOutcome::BlockedByWarden {
+                operation_id: op_hex,
+                reason: msg,
+            });
+        }
 
         // 3. Secondary fail-closed capability gate (`arkhe-gate::Gate::decide`).
         let gate = self.config.build_gate();

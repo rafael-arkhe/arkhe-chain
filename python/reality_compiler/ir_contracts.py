@@ -738,7 +738,7 @@ def _encode_jcs_value(value: Any) -> str:
             raise CanonicalizationError(
                 f"String contém sequência Unicode inválida para UTF-8 estrito: {value!r}."
             ) from exc
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_encode_jcs_value(item) for item in value) + "]"
     if isinstance(value, Mapping):
@@ -770,6 +770,37 @@ def sha256_jcs_digest(value: Any) -> str:
     """Calcula o digest SHA-256 hexadecimal do JSON canônico RFC 8785 de ``value``."""
     canonical = canonicalize_jcs(value)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_ZERO_SHA256_HEX: str = "0" * 64
+
+
+def require_strict_non_zero_sha256(
+    value: Any,
+    field_name: str,
+    *,
+    exc_cls: type[Exception] = CanonicalizationError,
+) -> str:
+    """Valida em modo fail-closed (F0.1) um digest SHA-256 hexadecimal minúsculo estrito e não nulo.
+
+    Rejeita valores não-string, espaços/quebras de linha, letras maiúsculas, prefixo ``0x``,
+    comprimento diferente de 64 caracteres hexadecimais minúsculos e o digest nulo (``"0" * 64``).
+    Stdlib-only e sem ``assert`` (seguro sob ``python -O``).
+    """
+    if not isinstance(value, str):
+        raise exc_cls(
+            f"FAIL_CLOSED: campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo "
+            f"estrito de 64 caracteres (sem espaços/prefixos); recebido tipo {type(value).__name__}."
+        )
+    if len(value) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in value):
+        raise exc_cls(
+            f"FAIL_CLOSED: campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo "
+            f"estrito de 64 caracteres (sem espaços, maiúsculas ou prefixo '0x'); recebido {value!r}."
+        )
+    if value == _ZERO_SHA256_HEX:
+        raise exc_cls(f"FAIL_CLOSED: campo {field_name!r} rejeita digest SHA-256 nulo (all-zeros).")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -2770,12 +2801,25 @@ EXPERIMENTAL_NANOPHOTONICS_RAY_TRACING_TOKENS: frozenset[str] = frozenset(
         "zemax",
     }
 )
+EXPERIMENTAL_NANOPHOTONICS_JOINT_PRODUCT_AXES: tuple[str, ...] = (
+    "rate",
+    "fidelity",
+    "coupling",
+)
+EXPERIMENTAL_NANOPHOTONICS_QUBIT_SOURCE_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {
+        "physical_photonic_qubit_source",
+        "physical_qubit_source",
+        "photonic_qubit_source",
+    }
+)
 EXPERIMENTAL_NANOPHOTONICS_REGIME_INVARIANTS: frozenset[str] = frozenset(
     {
         "post_selected_regime_forbids_deterministic_scalable_generation",
         "optical_bench_only_forbids_quantum_gate_fidelity_measured",
         "ray_tracing_ideal_not_equal_bench_prism_dichroic",
         "hardware_rd_h03_boundary_requires_mt50aplf6ha_without_pv_qualification",
+        "qubit_source_requires_simultaneous_rate_fidelity_coupling_joint_product",
     }
 )
 
@@ -2793,6 +2837,11 @@ class ExperimentalRegimeLocks:
     hardware_rd_loop_id: str | None = None
     hardware_rd_domain: str | None = None
     h03_pv_module_qualified: bool = False
+    physical_photonic_qubit_source: bool = False
+    joint_product_rate: float | None = None
+    joint_product_fidelity: float | None = None
+    joint_product_coupling: float | None = None
+    single_axis_optimization_claimed: bool = False
 
 
 class ExperimentalEvidenceTier(str, Enum):
@@ -3001,6 +3050,146 @@ def _coerce_optional_str(value: Any, field_name: str) -> str | None:
     return value.strip()
 
 
+def _coerce_optional_float(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EpistemicLaunderingError(
+            f"Eixo numérico {field_name!r} inválido: esperado número finito ou None, "
+            f"recebido {type(value).__name__}."
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise EpistemicLaunderingError(
+            f"Eixo numérico {field_name!r} não-finito inválido: {value!r}."
+        )
+    return numeric
+
+
+def _merge_float_axis(
+    explicit: float | None,
+    metadata: Mapping[str, Any] | None,
+    payload: Mapping[str, Any] | None,
+    *keys: str,
+    axis_name: str,
+    field_name: str,
+) -> float | None:
+    resolved_explicit = _coerce_optional_float(explicit, field_name)
+    candidates: list[float] = []
+    if resolved_explicit is not None:
+        candidates.append(resolved_explicit)
+
+    for container_name, container in (("metadata", metadata), ("payload", payload)):
+        if container is None:
+            continue
+        for key in keys:
+            if key in container and container[key] is not None:
+                candidates.append(
+                    _coerce_optional_float(container[key], f"{container_name}[{key!r}]")  # type: ignore[arg-type]
+                )
+        nested = container.get("joint_product")
+        if nested is not None:
+            if not isinstance(nested, Mapping):
+                raise EpistemicLaunderingError(
+                    f"{container_name}['joint_product'] deve ser um mapeamento; "
+                    f"recebido {type(nested).__name__}."
+                )
+            if axis_name in nested and nested[axis_name] is not None:
+                candidates.append(
+                    _coerce_optional_float(
+                        nested[axis_name], f"{container_name}['joint_product'][{axis_name!r}]"
+                    )  # type: ignore[arg-type]
+                )
+
+    if not candidates:
+        return None
+    first = candidates[0]
+    for other in candidates[1:]:
+        if not math.isclose(first, other, rel_tol=0.0, abs_tol=1e-12):
+            raise EpistemicLaunderingError(
+                f"Conflito de valores para eixo de produto conjunto {field_name!r}: "
+                f"{first!r} vs {other!r}."
+            )
+    return first
+
+
+def _detect_qubit_source_classification(
+    explicit: bool | None,
+    metadata: Mapping[str, Any] | None,
+    payload: Mapping[str, Any] | None,
+) -> bool:
+    resolved_explicit = _coerce_optional_bool(explicit, "physical_photonic_qubit_source")
+    inferred_true = False
+    for container_name, container in (("metadata", metadata), ("payload", payload)):
+        if container is None:
+            continue
+        if "physical_photonic_qubit_source" in container:
+            flag = _coerce_optional_bool(
+                container["physical_photonic_qubit_source"],
+                f"{container_name}['physical_photonic_qubit_source']",
+            )
+            if flag is True:
+                inferred_true = True
+            elif flag is False and resolved_explicit is True:
+                raise EpistemicLaunderingError(
+                    f"Conflito entre physical_photonic_qubit_source=True e "
+                    f"{container_name}['physical_photonic_qubit_source']=False."
+                )
+        for cls_key in ("qubit_source_classification", "source_class", "device_class"):
+            cls_val = container.get(cls_key)
+            if isinstance(cls_val, str) and (
+                cls_val.strip().lower() in EXPERIMENTAL_NANOPHOTONICS_QUBIT_SOURCE_CLASSIFICATIONS
+            ):
+                inferred_true = True
+
+    if resolved_explicit is False and inferred_true:
+        raise EpistemicLaunderingError(
+            "Conflito de classificação: physical_photonic_qubit_source=False mas payload/metadata "
+            "declara fonte de qubit físico/fotônico."
+        )
+    return bool(resolved_explicit) or inferred_true
+
+
+def _detect_single_axis_optimization(
+    explicit: bool | None,
+    metadata: Mapping[str, Any] | None,
+    payload: Mapping[str, Any] | None,
+) -> bool:
+    resolved_explicit = _coerce_optional_bool(explicit, "single_axis_optimization_claimed")
+    inferred_true = False
+    for container_name, container in (("metadata", metadata), ("payload", payload)):
+        if container is None:
+            continue
+        for key in (
+            "single_axis_optimization_claimed",
+            "single_axis_optimization",
+            "unidimensional_optimization",
+        ):
+            if key in container:
+                flag = _coerce_optional_bool(container[key], f"{container_name}[{key!r}]")
+                if flag is True:
+                    inferred_true = True
+                elif flag is False and resolved_explicit is True:
+                    raise EpistemicLaunderingError(
+                        f"Conflito entre single_axis_optimization_claimed=True e "
+                        f"{container_name}[{key!r}]=False."
+                    )
+        opt_mode = container.get("optimization_mode")
+        if isinstance(opt_mode, str) and opt_mode.strip().lower() in {
+            "single_axis",
+            "unidimensional",
+            "one_axis",
+        }:
+            inferred_true = True
+
+    if resolved_explicit is False and inferred_true:
+        raise EpistemicLaunderingError(
+            "Conflito: single_axis_optimization_claimed=False mas payload/metadata declara "
+            "otimização unidimensional."
+        )
+    return bool(resolved_explicit) or inferred_true
+
+
 def _mapping_indicates_ray_tracing_ideal(value: Any) -> bool:
     if isinstance(value, Mapping):
         for key, item in value.items():
@@ -3084,6 +3273,11 @@ def _extract_regime_locks(
     hardware_rd_loop_id: str | None = None,
     hardware_rd_domain: str | None = None,
     h03_pv_module_qualified: bool | None = None,
+    physical_photonic_qubit_source: bool | None = None,
+    joint_product_rate: float | None = None,
+    joint_product_fidelity: float | None = None,
+    joint_product_coupling: float | None = None,
+    single_axis_optimization_claimed: bool | None = None,
 ) -> ExperimentalRegimeLocks:
     post_selected = _merge_bool_lock(
         post_selected_regime,
@@ -3143,6 +3337,47 @@ def _extract_regime_locks(
         "h03_pv_module_qualified",
         field_name="h03_pv_module_qualified",
     )
+    is_qubit_source = _detect_qubit_source_classification(
+        physical_photonic_qubit_source,
+        metadata,
+        payload,
+    )
+    resolved_rate = _merge_float_axis(
+        joint_product_rate,
+        metadata,
+        payload,
+        "joint_product_rate",
+        "rate",
+        "emission_rate_hz",
+        "generation_rate_hz",
+        axis_name="rate",
+        field_name="joint_product_rate",
+    )
+    resolved_fidelity = _merge_float_axis(
+        joint_product_fidelity,
+        metadata,
+        payload,
+        "joint_product_fidelity",
+        "fidelity",
+        "state_fidelity",
+        axis_name="fidelity",
+        field_name="joint_product_fidelity",
+    )
+    resolved_coupling = _merge_float_axis(
+        joint_product_coupling,
+        metadata,
+        payload,
+        "joint_product_coupling",
+        "coupling",
+        "coupling_efficiency",
+        axis_name="coupling",
+        field_name="joint_product_coupling",
+    )
+    single_axis_claimed = _detect_single_axis_optimization(
+        single_axis_optimization_claimed,
+        metadata,
+        payload,
+    )
 
     inferred_ray_tracing = _mapping_indicates_ray_tracing_ideal(
         payload
@@ -3171,6 +3406,11 @@ def _extract_regime_locks(
         hardware_rd_loop_id=loop_id,
         hardware_rd_domain=domain,
         h03_pv_module_qualified=bool(h03_qualified),
+        physical_photonic_qubit_source=is_qubit_source,
+        joint_product_rate=resolved_rate,
+        joint_product_fidelity=resolved_fidelity,
+        joint_product_coupling=resolved_coupling,
+        single_axis_optimization_claimed=single_axis_claimed,
     )
 
 
@@ -3178,6 +3418,23 @@ def _build_nanophotonics_ontology_catalog() -> tuple[
     dict[RealityExtension, tuple[str, ...]],
     dict[RealityExtension, tuple[ShaclNodeShape, ...]],
 ]:
+    joint_product_optional_properties: tuple[ShaclPropertyConstraint, ...] = (
+        ShaclPropertyConstraint(
+            path="qubit_source_classification", expected_type="str", min_count=0, max_count=1
+        ),
+        ShaclPropertyConstraint(
+            path="physical_photonic_qubit_source", expected_type="bool", min_count=0, max_count=1
+        ),
+        ShaclPropertyConstraint(path="rate", expected_type="number", min_count=0, max_count=1),
+        ShaclPropertyConstraint(path="fidelity", expected_type="number", min_count=0, max_count=1),
+        ShaclPropertyConstraint(path="coupling", expected_type="number", min_count=0, max_count=1),
+        ShaclPropertyConstraint(
+            path="joint_product", expected_type="dict", min_count=0, max_count=1
+        ),
+        ShaclPropertyConstraint(
+            path="single_axis_optimization", expected_type="bool", min_count=0, max_count=1
+        ),
+    )
     symbols: dict[RealityExtension, tuple[str, ...]] = {
         RealityExtension.PHYSICAL: (
             "NanophotonicLiteratureClaim",
@@ -3290,6 +3547,7 @@ def _build_nanophotonics_ontology_catalog() -> tuple[
                     ShaclPropertyConstraint(
                         path="unit", expected_type="str", min_count=1, max_count=1
                     ),
+                    *joint_product_optional_properties,
                 ),
                 closed=True,
             ),
@@ -3366,6 +3624,7 @@ def _build_nanophotonics_ontology_catalog() -> tuple[
                     ShaclPropertyConstraint(
                         path="unit", expected_type="str", min_count=1, max_count=1
                     ),
+                    *joint_product_optional_properties,
                 ),
                 closed=True,
             ),
@@ -3427,6 +3686,11 @@ class ExperimentalNanophotonicsProfileProtocol(Protocol):
         hardware_rd_loop_id: str | None = None,
         hardware_rd_domain: str | None = None,
         h03_pv_module_qualified: bool | None = None,
+        physical_photonic_qubit_source: bool | None = None,
+        joint_product_rate: float | None = None,
+        joint_product_fidelity: float | None = None,
+        joint_product_coupling: float | None = None,
+        single_axis_optimization_claimed: bool | None = None,
     ) -> EpistemicNode: ...
 
     def promote_node(
@@ -3492,8 +3756,58 @@ class ExperimentalNanophotonicsProfile:
             "ray_tracing_ideal",
             "bench_measurement_claimed",
             "h03_pv_module_qualified",
+            "physical_photonic_qubit_source",
+            "single_axis_optimization_claimed",
         ):
             _coerce_optional_bool(getattr(locks, bool_field), bool_field)
+
+        validated_rate = _coerce_optional_float(locks.joint_product_rate, "joint_product_rate")
+        validated_fidelity = _coerce_optional_float(
+            locks.joint_product_fidelity, "joint_product_fidelity"
+        )
+        validated_coupling = _coerce_optional_float(
+            locks.joint_product_coupling, "joint_product_coupling"
+        )
+
+        if validated_rate is not None and validated_rate <= 0.0:
+            raise EpistemicLaunderingError(
+                f"Bloqueio de produto conjunto: joint_product_rate deve ser > 0; recebido {validated_rate!r}."
+            )
+        if validated_fidelity is not None and not (0.0 < validated_fidelity <= 1.0):
+            raise EpistemicLaunderingError(
+                "Bloqueio de produto conjunto: joint_product_fidelity deve estar em (0, 1]; "
+                f"recebido {validated_fidelity!r}."
+            )
+        if validated_coupling is not None and not (0.0 < validated_coupling <= 1.0):
+            raise EpistemicLaunderingError(
+                "Bloqueio de produto conjunto: joint_product_coupling deve estar em (0, 1]; "
+                f"recebido {validated_coupling!r}."
+            )
+
+        if locks.single_axis_optimization_claimed:
+            raise EpistemicLaunderingError(
+                "Bloqueio anti-laundering (Rodada 6): otimização unidimensional é proibida; "
+                "fonte de qubit físico/fotônico exige produto conjunto simultâneo "
+                "(taxa, fidelidade e acoplamento)."
+            )
+
+        if locks.physical_photonic_qubit_source:
+            missing_axes = [
+                axis_name
+                for axis_name, axis_val in (
+                    ("rate", validated_rate),
+                    ("fidelity", validated_fidelity),
+                    ("coupling", validated_coupling),
+                )
+                if axis_val is None
+            ]
+            if missing_axes:
+                raise EpistemicLaunderingError(
+                    "Bloqueio anti-laundering (Rodada 6 — produto conjunto incompleto): "
+                    "payload classificado como fonte de qubit físico/fotônico exige declaração "
+                    f"simultânea de taxa (rate), fidelidade (fidelity) e acoplamento (coupling); "
+                    f"eixo(s) ausente(s): {missing_axes}."
+                )
 
         if locks.post_selected_regime and locks.deterministic_scalable_generation:
             raise EpistemicLaunderingError(
@@ -3610,6 +3924,11 @@ class ExperimentalNanophotonicsProfile:
         hardware_rd_loop_id: str | None = None,
         hardware_rd_domain: str | None = None,
         h03_pv_module_qualified: bool | None = None,
+        physical_photonic_qubit_source: bool | None = None,
+        joint_product_rate: float | None = None,
+        joint_product_fidelity: float | None = None,
+        joint_product_coupling: float | None = None,
+        single_axis_optimization_claimed: bool | None = None,
     ) -> EpistemicNode:
         """Valida o contrato fail-closed da camada experimental e delega a criação ao ``EpistemicParser``."""
         resolved_tier = _coerce_experimental_tier(tier)
@@ -3641,6 +3960,11 @@ class ExperimentalNanophotonicsProfile:
             hardware_rd_loop_id=hardware_rd_loop_id,
             hardware_rd_domain=hardware_rd_domain,
             h03_pv_module_qualified=h03_pv_module_qualified,
+            physical_photonic_qubit_source=physical_photonic_qubit_source,
+            joint_product_rate=joint_product_rate,
+            joint_product_fidelity=joint_product_fidelity,
+            joint_product_coupling=joint_product_coupling,
+            single_axis_optimization_claimed=single_axis_optimization_claimed,
         )
         self.validate_regime_locks(
             regime_locks,
@@ -3752,6 +4076,26 @@ class ExperimentalNanophotonicsProfile:
             enriched_metadata["hardware_rd_domain"] = regime_locks.hardware_rd_domain
         if h03_pv_module_qualified is not None:
             enriched_metadata["h03_pv_module_qualified"] = regime_locks.h03_pv_module_qualified
+        if (
+            physical_photonic_qubit_source is not None
+            or regime_locks.physical_photonic_qubit_source
+        ):
+            enriched_metadata["physical_photonic_qubit_source"] = (
+                regime_locks.physical_photonic_qubit_source
+            )
+            enriched_metadata["single_axis_optimization_claimed"] = (
+                regime_locks.single_axis_optimization_claimed
+            )
+        if regime_locks.joint_product_rate is not None:
+            enriched_metadata["joint_product_rate"] = regime_locks.joint_product_rate
+        if regime_locks.joint_product_fidelity is not None:
+            enriched_metadata["joint_product_fidelity"] = regime_locks.joint_product_fidelity
+        if regime_locks.joint_product_coupling is not None:
+            enriched_metadata["joint_product_coupling"] = regime_locks.joint_product_coupling
+        if single_axis_optimization_claimed is not None:
+            enriched_metadata["single_axis_optimization_claimed"] = (
+                regime_locks.single_axis_optimization_claimed
+            )
 
         return self._parser.parse_node(
             node_id=node_id,

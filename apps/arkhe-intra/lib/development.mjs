@@ -1178,11 +1178,36 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   };
 }
 
+export const P2_CANONICAL_ERROR_CODES = Object.freeze({
+  BYPASS_ATTEMPT_DENIED: 'BYPASS_ATTEMPT_DENIED',
+  TARGET_AUTH_REJECTED: 'TARGET_AUTH_REJECTED',
+  REVOKED_AT_USE: 'REVOKED_AT_USE',
+  ECON_ISOLATION_VIOLATION: 'ECON_ISOLATION_VIOLATION',
+  LEDGER_PERSISTENCE_FAILURE: 'LEDGER_PERSISTENCE_FAILURE',
+});
+
+export function classifyUsfFailClosedP2Code(kind) {
+  switch (kind) {
+    case 'bypass_attempt':
+      return P2_CANONICAL_ERROR_CODES.BYPASS_ATTEMPT_DENIED;
+    case 'target_auth_rejected':
+      return P2_CANONICAL_ERROR_CODES.TARGET_AUTH_REJECTED;
+    case 'revoked_at_use':
+      return P2_CANONICAL_ERROR_CODES.REVOKED_AT_USE;
+    case 'econ_isolation_violation':
+      return P2_CANONICAL_ERROR_CODES.ECON_ISOLATION_VIOLATION;
+    case 'ledger_persistence_failure':
+      return P2_CANONICAL_ERROR_CODES.LEDGER_PERSISTENCE_FAILURE;
+    default:
+      return P2_CANONICAL_ERROR_CODES.BYPASS_ATTEMPT_DENIED;
+  }
+}
+
 const USF_SUBMISSION_SCHEMA_VERSION = 'usf.execution-submission.v1';
 const USF_TAU_ATTESTATION_VERSION = 'usf.backend-tau.v1';
 const USF_TAU_ATTESTATION_ALGORITHM = 'HMAC-SHA256';
 const USF_TAU_DOMAIN_SEPARATOR = 'arkhe-intra/usf/backend-tau/v1';
-const USF_TAU_TARGET_AUTH_REJECTED_CODE = 'TARGET_AUTH_REJECTED';
+const USF_TAU_TARGET_AUTH_REJECTED_CODE = P2_CANONICAL_ERROR_CODES.TARGET_AUTH_REJECTED;
 const USF_TAU_DEFAULT_TTL_SECONDS = 300;
 const USF_TAU_MAX_TTL_SECONDS = 900;
 const USF_TAU_MAX_CLOCK_SKEW_MS = 30_000;

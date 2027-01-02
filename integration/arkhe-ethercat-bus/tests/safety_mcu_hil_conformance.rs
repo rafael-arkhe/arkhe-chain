@@ -25,8 +25,8 @@ use arkhe_core::{
 };
 use arkhe_ethercat_bus::InMemoryRedundantRing;
 use arkhe_ethercat_bus::{
-    ActuatorGroup, EtherCatMaster, JointCommand, OperationMode, RingHealth, SafetyMcuBusError,
-    SafetyMcuEtherCatBridge, DOF_COUNT,
+    ActuatorGroup, EtherCatMaster, JointCommand, LocalSimMcuAuditSigner, OperationMode, RingHealth,
+    SafetyMcuBusError, SafetyMcuEtherCatBridge, DOF_COUNT,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
@@ -107,10 +107,11 @@ fn valid_33dof_samples(now_us: u64) -> [DualChannelTorqueSample; DOF_COUNT] {
 
 #[test]
 fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
-    let mcu_key = SigningKey::from_bytes(&[0x11; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x11; 32]));
     let gov_key = SigningKey::from_bytes(&[0x22; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     assert_eq!(bridge.mcu().stage(), WatchdogStage::DeEnergized);
     assert!(!bridge.mcu().is_contactor_energized());
     bridge.mcu_mut().physical_key_reset_estop();
@@ -166,10 +167,11 @@ fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
 #[test]
 fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor()
 {
-    let mcu_key = SigningKey::from_bytes(&[0x12; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x12; 32]));
     let gov_key = SigningKey::from_bytes(&[0x23; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     bridge.mcu_mut().physical_key_reset_estop();
 
     let nominal_cmd = [JointCommand {
@@ -207,10 +209,11 @@ fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_a
 
 #[test]
 fn hil_verified_1khz_cycle_watchdog_escalation_and_double_link_loss() {
-    let mcu_key = SigningKey::from_bytes(&[0x14; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x14; 32]));
     let gov_key = SigningKey::from_bytes(&[0x25; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     bridge.reset_after_operator_reconciliation();
 
     // Injeta ruptura dupla no anel superior para disparar MasterError::DoubleLinkLoss.
@@ -297,10 +300,11 @@ fn hil_verified_1khz_cycle_watchdog_escalation_and_double_link_loss() {
 
 #[test]
 fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
-    let mcu_key = SigningKey::from_bytes(&[0x13; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x13; 32]));
     let gov_key = SigningKey::from_bytes(&[0x24; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     bridge.mcu_mut().physical_key_reset_estop();
 
     // Trip physical hardware E-stop EXTI line.
@@ -644,11 +648,12 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_fa
 fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
     use arkhe_ethercat_bus::AuthorizedStepRequest;
 
-    let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x51; 32]));
     let gov_key = SigningKey::from_bytes(&[0x52; 32]);
     let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     bridge.reset_after_operator_reconciliation();
 
     let extreme_cmds = [JointCommand {
@@ -761,10 +766,11 @@ fn hil_verified_cycle_propagates_watchdog_stage_and_handles_double_link_loss() {
     use arkhe_ethercat_bus::{ActuatorGroup, RingHealth};
     use arkhe_safety_core::{BrakeState, DualChannelTorqueSample, UPPER_DOF_COUNT};
 
-    let mcu_key = SigningKey::from_bytes(&[0x71; 32]);
+    let mcu_signer = LocalSimMcuAuditSigner::new(SigningKey::from_bytes(&[0x71; 32]));
     let gov_key = SigningKey::from_bytes(&[0x72; 32]);
     let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, &mcu_signer, gov_key.verifying_key())
+        .expect("LocalSimMcuAuditSigner must construct HIL bridge");
     bridge.reset_after_operator_reconciliation();
 
     let requested = [JointCommand {

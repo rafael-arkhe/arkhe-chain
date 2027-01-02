@@ -15,7 +15,8 @@ clássico (numpy puro) fica disponível.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+import time
+from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
 import numpy as np
@@ -23,7 +24,9 @@ import numpy as np
 from .quantum_envelope import (
     AerSimulatorAdapter,
     StatevectorSamplerAdapter,
+    build_codesign_budget,
     build_quantum_execution_envelope,
+    build_timing_breakdown,
 )
 
 ExecutionRegime = Literal["ideal_statevector", "noisy_simulator", "qpu_hardware"]
@@ -246,18 +249,32 @@ def run_qpe(
     p2 = _validate_probability("depolarizing_2q", depolarizing_2q, upper=1.0)
     ro = _validate_probability("readout_error", readout_error, upper=0.5)
 
+    t_prep0 = time.perf_counter()
     phase = float(unitary_phase) % 1.0
     qc = _build_qpe_circuit(phase, n_est_int)
+    t_prep1 = time.perf_counter()
+    t_prep_s = max(0.0, t_prep1 - t_prep0)
+    physical_qubits = int(qc.num_qubits)
 
     noise_metadata: Literal["none", "classical_postprocess"] | dict[str, float] = "none"
     if regime == "ideal_statevector":
+        codesign_budget = build_codesign_budget(
+            physical_qubits=physical_qubits,
+            logical_qubits=physical_qubits,
+            code_distance=1,
+        )
         adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
         raw_counts, signed_envelope = adapter.run(
             qc,
             shots=shots_int,
             seed=seed_int,
             classical_register="c",
-            payload={"n_est": n_est_int, "unitary_phase": phase, "simulation_mode": regime},
+            payload={
+                "n_est": n_est_int,
+                "unitary_phase": phase,
+                "simulation_mode": regime,
+                "codesign_budget": codesign_budget,
+            },
         )
         backend_name = "qiskit.primitives.StatevectorSampler"
     else:
@@ -266,9 +283,18 @@ def run_qpe(
                 "qiskit-aer necessário para simulation_mode='noisy_simulator'. "
                 "`pip install 'arkhe-rf[quantum]'`"
             )
+        t_enc0 = time.perf_counter()
         noise_model = _build_aer_noise_model(p1, p2, ro)
         simulator = AerSimulator(noise_model=noise_model, seed_simulator=seed_int)
         transpiled = transpile(qc, simulator, optimization_level=0)
+        t_enc1 = time.perf_counter()
+        t_prep_s += max(0.0, t_enc1 - t_enc0)
+        transpiled_qubits = max(1, int(transpiled.num_qubits))
+        codesign_budget = build_codesign_budget(
+            physical_qubits=transpiled_qubits,
+            logical_qubits=transpiled_qubits,
+            code_distance=1,
+        )
         aer_adapter = AerSimulatorAdapter(
             noise_model=noise_model,
             signer_id="arkhe-rf-qpe-estimator",
@@ -284,6 +310,7 @@ def run_qpe(
                 "depolarizing_1q": p1,
                 "depolarizing_2q": p2,
                 "readout_error": ro,
+                "codesign_budget": codesign_budget,
             },
         )
         backend_name = "qiskit_aer.AerSimulator"
@@ -293,6 +320,7 @@ def run_qpe(
             "readout_error": ro,
         }
 
+    t_post0 = time.perf_counter()
     counts = {str(bitstring): int(count) for bitstring, count in raw_counts.items()}
     total_shots = sum(counts.values())
     if total_shots <= 0:
@@ -302,6 +330,35 @@ def run_qpe(
     k_decimal = int(top_bitstring, 2)
     phi_estimated = k_decimal / (2**n_est_int)
     empirical_confidence = float(counts[top_bitstring] / total_shots)
+    t_post1 = time.perf_counter()
+
+    # Atualiza timing_breakdown incluindo preparação do circuito e pós-processamento QPE.
+    adapter_timing = signed_envelope["payload"]["timing_breakdown"]
+    updated_timing = build_timing_breakdown(
+        t_preparation_s=t_prep_s + float(adapter_timing["T_preparação"]),
+        t_encoding_s=float(adapter_timing["T_codificação"]),
+        t_execution_s=float(adapter_timing["T_execução"]),
+        t_mitigation_s=float(adapter_timing["T_mitigação"]),
+        t_postprocessing_s=float(adapter_timing["T_pós-processamento"]) + max(0.0, t_post1 - t_post0),
+    )
+    updated_payload = dict(signed_envelope["payload"])
+    updated_payload["timing_breakdown"] = updated_timing
+    signed_envelope = build_quantum_execution_envelope(
+        execution_regime=str(signed_envelope["execution_regime"]),
+        provider=str(signed_envelope["provider"]),
+        backend_name=str(signed_envelope["backend_name"]),
+        sdk_version=str(signed_envelope["sdk_version"]),
+        circuit_ir_format=str(signed_envelope["circuit_ir_format"]),
+        circuit_hash=str(signed_envelope["circuit_hash"]),
+        seed=signed_envelope["seed"],
+        shots=int(signed_envelope["shots"]),
+        calibration_timestamp=signed_envelope["calibration_timestamp"],
+        noise_model_applied=bool(signed_envelope["noise_model_applied"]),
+        authority_eligible=False,
+        signer_id=str(signed_envelope["provenance_signature"]["signer_id"]),
+        signed_at=str(signed_envelope["provenance_signature"]["signed_at"]),
+        payload=updated_payload,
+    )
 
     result: QPEResult = {
         "phi_estimated": float(phi_estimated),
@@ -357,6 +414,7 @@ def run_qpe_with_plasma_noise(
     )
 
     if float(density_perturb) > 0.0:
+        t_plasma0 = time.perf_counter()
         dp = float(density_perturb)
         noise = add_plasma_phase_noise(result["phi_estimated"], dp, n_est)
         result["phi_estimated"] = noise["phi_noisy"]
@@ -366,6 +424,7 @@ def run_qpe_with_plasma_noise(
             result["noise_model"] = "classical_postprocess"
         result["plasma_noise"] = noise["phase_noise"]
         result["density_perturb"] = dp
+        t_plasma1 = time.perf_counter()
 
         base_env = result["quantum_execution_envelope"]
         base_payload = dict(base_env.get("payload", {}))
@@ -376,10 +435,16 @@ def run_qpe_with_plasma_noise(
         base_payload["noise_model"] = result["noise_model"]
         base_payload["plasma_noise"] = True
         base_payload["plasma_phase_noise"] = float(noise["phase_noise"])
-
-        cal_ts = base_env.get("calibration_timestamp") or datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+        prev_timing = base_payload["timing_breakdown"]
+        base_payload["timing_breakdown"] = build_timing_breakdown(
+            t_preparation_s=float(prev_timing["T_preparação"]),
+            t_encoding_s=float(prev_timing["T_codificação"]),
+            t_execution_s=float(prev_timing["T_execução"]),
+            t_mitigation_s=float(prev_timing["T_mitigação"]),
+            t_postprocessing_s=float(prev_timing["T_pós-processamento"]) + max(0.0, t_plasma1 - t_plasma0),
         )
+
+        cal_ts = base_env.get("calibration_timestamp") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         noisy_envelope = build_quantum_execution_envelope(
             execution_regime="local_aer_noisy",
             provider="qiskit_aer_simulator",

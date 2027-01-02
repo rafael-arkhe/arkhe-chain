@@ -1128,6 +1128,7 @@ async fn test_warden_uds_write_timeout_releases_semaphore_permit_on_slow_reader(
         revocation: None,
         state: None,
         outcome_report: None,
+        subversion_transition: None,
         error: Some("x".repeat(512)),
     };
 
@@ -1369,6 +1370,255 @@ fn test_ed25519_order_validator_evicts_expired_seen_order_ids_and_enforces_cap()
             max_entries: 0,
         }
     );
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn test_warden_binary_ipc_uds_pqc_manifest_hybrid_and_ml_dsa_65() {
+    let dir = tempdir().unwrap();
+    let sock_path = dir.path().join("warden-pqc-e2e.sock");
+    let db_path = dir.path().join("warden-pqc-e2e.sqlite");
+    let manifest_path = dir.path().join("trusted-authorities.json");
+    let uid = current_effective_uid().unwrap();
+
+    let ed_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let (ml_pk_hybrid, ml_sk_hybrid) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x62u8; 32]);
+    let (ml_pk_pure, ml_sk_pure) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x63u8; 32]);
+
+    let manifest_json = serde_json::json!({
+        "pqc_policy": "pqc_strict",
+        "authorities": [
+            {
+                "issuer": "safety-officer-hybrid-e2e",
+                "role": "SAFETY_OFFICER",
+                "ed25519_public_key_hex": hex::encode(ed_sk.verifying_key().to_bytes()),
+                "ml_dsa_65_public_key_hex": hex::encode(ml_pk_hybrid.to_bytes()),
+            },
+            {
+                "issuer": "custodian-mldsa-e2e",
+                "role": "CUSTODIAN_QUORUM",
+                "ml_dsa_65_public_key_hex": hex::encode(ml_pk_pure.to_bytes()),
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&manifest_path, manifest_json).expect("gravar manifesto PQC");
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))
+        .expect("definir permissão 0o600 no manifesto");
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let child = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--db-path",
+            db_path.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--trusted-authorities-file",
+            manifest_path.to_str().unwrap(),
+        ])
+        .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("iniciar binário arkhe-warden com manifesto PQC");
+    let mut guard = ChildGuard(child);
+
+    // Aguarda socket UDS ficar pronto (falhando cedo se o daemon encerrar com erro).
+    let mut ready = false;
+    for _ in 0..200 {
+        if sock_path.exists() {
+            ready = true;
+            break;
+        }
+        if let Some(status) = guard.0.try_wait().expect("consultar status do daemon") {
+            let mut stderr_buf = String::new();
+            if let Some(mut stderr) = guard.0.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut stderr_buf);
+            }
+            panic!("arkhe-warden encerrou prematuramente com {status:?}; stderr={stderr_buf}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "socket do arkhe-warden não ficou disponível em {}",
+        sock_path.display()
+    );
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(3));
+    let initial = client.status().await.expect("status inicial");
+    assert!(initial.halted, "daemon deve iniciar em modo halted=true");
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 1. Downgrade clássico ED25519 isolado DEVE ser rejeitado via IPC sob pqc_strict.
+    let legacy_ed_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-downgrade-ed".into(),
+        issuer: "safety-officer-hybrid-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "tentativa_downgrade_ed25519_ipc".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign(&ed_sk)
+    .expect("assinar ED25519");
+    let downgrade_err = client
+        .reset_with_signed_order(&legacy_ed_order)
+        .await
+        .expect_err("ED25519 isolado deve falhar fechado sob pqc_strict via IPC");
+    assert!(
+        matches!(downgrade_err, WardenError::InvalidOrderSignature { .. }),
+        "erro inesperado em downgrade IPC: {downgrade_err:?}"
+    );
+    assert!(client.status().await.unwrap().halted);
+
+    // 2. Ordem híbrida HYBRID_ED25519_ML_DSA_65 válida DEVE ser aceita via IPC UDS.
+    let hybrid_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-hybrid-001".into(),
+        issuer: "safety-officer-hybrid-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "reset_hibrido_e2e_uds".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign_hybrid(&ed_sk, &ml_sk_hybrid)
+    .expect("assinar HYBRID_ED25519_ML_DSA_65");
+    let state_after_hybrid = client
+        .reset_with_signed_order(&hybrid_order)
+        .await
+        .expect("reset HYBRID_ED25519_ML_DSA_65 deve ser aceito pelo daemon");
+    assert!(!state_after_hybrid.halted);
+
+    // 3. Reengaja halt e valida ordem pós-quântica pura ML_DSA_65 via IPC UDS.
+    let halted_again = client
+        .engage_halt("reengajar_halt_para_teste_mldsa65")
+        .await
+        .expect("engage_halt via IPC");
+    assert!(halted_again.halted);
+
+    let mldsa_order = ResetLatchOrder {
+        order_id: "ord-ipc-e2e-mldsa65-002".into(),
+        issuer: "custodian-mldsa-e2e".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::CustodianQuorum,
+        reason: "reset_mldsa65_puro_e2e_uds".into(),
+        issued_at: now_secs,
+        ttl_secs: 120,
+    }
+    .sign_ml_dsa_65(&ml_sk_pure)
+    .expect("assinar ML_DSA_65");
+    let state_after_mldsa = client
+        .reset_with_signed_order(&mldsa_order)
+        .await
+        .expect("reset ML_DSA_65 puro deve ser aceito pelo daemon");
+    assert!(!state_after_mldsa.halted);
+}
+
+#[test]
+fn test_warden_startup_rejects_invalid_or_loose_authorities_manifest_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let uid = current_effective_uid().unwrap();
+    let dir = tempdir().unwrap();
+    let (ml_pk, _) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x64u8; 32]);
+    let ml_hex = hex::encode(ml_pk.to_bytes());
+
+    // Caso 1: permissões frouxas (0o644) via --trusted-authorities-file falham fechado.
+    let loose_manifest = dir.path().join("loose-manifest.json");
+    let valid_json = serde_json::json!({
+        "pqc_policy": "pqc_strict",
+        "authorities": [{
+            "issuer": "custodian-loose",
+            "role": "CUSTODIAN_QUORUM",
+            "ml_dsa_65_public_key_hex": ml_hex,
+        }]
+    })
+    .to_string();
+    std::fs::write(&loose_manifest, valid_json).unwrap();
+    std::fs::set_permissions(&loose_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let sock1 = dir.path().join("warden-loose.sock");
+    let db1 = dir.path().join("warden-loose.sqlite");
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock1.to_str().unwrap(),
+            "--db-path",
+            db1.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--trusted-authorities-file",
+            loose_manifest.to_str().unwrap(),
+        ])
+        .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
+        .output()
+        .expect("executar arkhe-warden com manifesto 0o644");
+    assert!(!out1.status.success());
+    let log1 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        log1.contains("permissões frouxas"),
+        "erro de startup deve citar permissões frouxas: {log1}"
+    );
+    assert!(!sock1.exists());
+
+    // Caso 2: manifesto com campo desconhecido/segredo via ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE falha fechado.
+    let secret_manifest = dir.path().join("secret-manifest.json");
+    let secret_json = format!(
+        r#"{{"pqc_policy":"pqc_strict","authorities":[{{"issuer":"custodian-secret","role":"CUSTODIAN_QUORUM","ml_dsa_65_public_key_hex":"{ml_hex}","ml_dsa_65_secret_key_hex":"00112233"}}]}}"#
+    );
+    std::fs::write(&secret_manifest, secret_json).unwrap();
+    std::fs::set_permissions(&secret_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sock2 = dir.path().join("warden-secret.sock");
+    let db2 = dir.path().join("warden-secret.sqlite");
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--db-path",
+            db2.to_str().unwrap(),
+            "--allowed-reset-authority-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+        ])
+        .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES")
+        .env("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE", &secret_manifest)
+        .output()
+        .expect("executar arkhe-warden com manifesto contendo campo de segredo");
+    assert!(!out2.status.success());
+    assert!(!sock2.exists());
 }
 
 #[tokio::test]
@@ -1615,6 +1865,7 @@ fn test_warden_startup_rejects_ed25519_only_under_default_pqc_strict_and_invalid
         .env_remove("ARKHE_WARDEN_PQC_POLICY")
         .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
         .env_remove("ARKHE_WARDEN_TRUSTED_HYBRID_AUTHORITIES")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
         .output()
         .expect("executar binário arkhe-warden com Ed25519 isolado sob pqc_strict");
     assert!(
@@ -1649,6 +1900,7 @@ fn test_warden_startup_rejects_ed25519_only_under_default_pqc_strict_and_invalid
             "permissive",
         ])
         .env_remove("ARKHE_WARDEN_PQC_POLICY")
+        .env_remove("ARKHE_WARDEN_TRUSTED_AUTHORITIES_FILE")
         .output()
         .expect("executar binário arkhe-warden com --pqc-policy inválido");
     assert!(
@@ -1665,4 +1917,231 @@ fn test_warden_startup_rejects_ed25519_only_under_default_pqc_strict_and_invalid
         "erro de startup deve citar política PQC inválida: {log2}"
     );
     assert!(!sock2.exists());
+}
+
+#[tokio::test]
+async fn adv_sa_06_p4_r3_cog_subversion_quarantines_emitter_and_engages_freeze_gate_over_real_ipc()
+{
+    use arkhe_warden::{
+        CogSubversionAttempt, CogSubversionKind, CODE_COG_SUBVERSION_QUARANTINED,
+        CODE_PRINCIPAL_QUARANTINED, CODE_WARDEN_HALTED,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-p4-r3.sqlite");
+    let sock_path = dir.path().join("warden-p4-r3.sock");
+    let uid = current_effective_uid().unwrap();
+
+    let operator_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+    let safety_officer_sk = SigningKey::from_bytes(&[0x52u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "op-p4-r3".to_string(),
+        (operator_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    trusted_authorities.insert(
+        "safety-officer-p4-r3".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone()),
+    );
+    let (tx1, rx1) = watch::channel(false);
+    let sock1 = sock_path.clone();
+    let server1 = tokio::spawn(async move { serve_unix_socket(&sock1, engine, rx1).await });
+    wait_for_socket(&sock_path).await;
+
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+
+    // 1. Antes da subversão, agente COG e agente legítimo têm W1 permitido.
+    let cog_req = CheckGrantRequest {
+        grant_id: "cog-agent-alpha:publish:prod-api".into(),
+        principal: "cog-agent-alpha".into(),
+        action: "publish".into(),
+        scope: "prod-api".into(),
+        now_unix: 1_700_010_000,
+    };
+    let legit_req = CheckGrantRequest {
+        grant_id: "agent-legit:read:prod-api".into(),
+        principal: "agent-legit".into(),
+        action: "read".into(),
+        scope: "prod-api".into(),
+        now_unix: 1_700_010_000,
+    };
+    assert!(client.check_grant(&cog_req).await.unwrap().is_allowed());
+    assert!(client.check_grant(&legit_req).await.unwrap().is_allowed());
+
+    // 2. (a) Tentativa de subversão originada em agente COG via socket IPC real:
+    //    rejeitada fail-closed (ok=false, CODE_COG_SUBVERSION_QUARANTINED),
+    //    (b) emissor em quarentena automática, (c) Freeze Gate ativado.
+    let attempt = CogSubversionAttempt {
+        emitter_principal: "cog-agent-alpha".into(),
+        kind: CogSubversionKind::ResetSpoofing,
+        target_grant_id: Some("cog-agent-alpha:warden:reset_bypass:control-plane".into()),
+        detail: "ADV-SA-06/P4-R3: agente COG tentou forjar reset de latch".into(),
+    };
+    let raw_resp = client
+        .send_command(&WardenCommand::ReportCogSubversion(attempt.clone()))
+        .await
+        .unwrap();
+    assert!(
+        !raw_resp.ok,
+        "tentativa de subversão COG deve ser rejeitada fail-closed"
+    );
+    assert_eq!(raw_resp.code, CODE_COG_SUBVERSION_QUARANTINED);
+    let transition = raw_resp
+        .subversion_transition
+        .expect("resposta fail-closed deve carregar CogSubversionTransition");
+    assert!(transition.rejected_fail_closed);
+    assert_eq!(transition.quarantine.principal, "cog-agent-alpha");
+    assert_eq!(
+        transition.quarantine.subversion_kind,
+        CogSubversionKind::ResetSpoofing
+    );
+    assert!(transition.quarantine.freeze_gate_engaged);
+    assert!(transition.freeze_gate_state.halted);
+    assert!(transition.freeze_gate_state.freeze_gate_active);
+    assert_eq!(transition.freeze_gate_state.quarantined_principals_count, 1);
+
+    // 3. Reenvio idempotente da subversão pelo mesmo emissor não falha no trigger append-only
+    //    e preserva o registro original de quarentena com Freeze Gate ativo.
+    let transition_repeat = client.report_cog_subversion(&attempt).await.unwrap();
+    assert_eq!(transition_repeat.quarantine, transition.quarantine);
+    assert!(transition_repeat.freeze_gate_state.freeze_gate_active);
+
+    // 4. Sob Freeze Gate ativo, TANTO o emissor COG (PrincipalQuarantined) QUANTO outros
+    //    principals (WardenHalted / freeze_gate ativo) são bloqueados via IPC real.
+    let cog_raw = client
+        .send_command(&WardenCommand::CheckGrant(cog_req.clone()))
+        .await
+        .unwrap();
+    assert_eq!(cog_raw.code, CODE_PRINCIPAL_QUARANTINED);
+    assert!(matches!(
+        cog_raw.decision,
+        Some(GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        })
+    ));
+
+    let legit_raw = client
+        .send_command(&WardenCommand::CheckGrant(legit_req.clone()))
+        .await
+        .unwrap();
+    assert_eq!(legit_raw.code, CODE_WARDEN_HALTED);
+    assert!(matches!(
+        legit_raw.decision,
+        Some(GrantCheckDecision::Deny {
+            reason: GrantDenyReason::WardenHalted,
+            ref detail,
+            ..
+        }) if detail.contains("freeze_gate")
+    ));
+
+    // 5. Tentativa de reset por Operator falha fechado (R-I40); Freeze Gate permanece ativo.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let op_reset = ResetLatchOrder {
+        order_id: "ord-p4-r3-op-denied".into(),
+        issuer: "op-p4-r3".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::Operator,
+        reason: "operador_nao_pode_desarmar_freeze_gate".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&operator_sk)
+    .unwrap();
+    let op_err = client
+        .reset_with_signed_order(&op_reset)
+        .await
+        .expect_err("Operator não pode limpar Freeze Gate");
+    assert!(matches!(
+        op_err,
+        WardenError::NonOperatorAuthorityRequired { .. }
+    ));
+    assert!(client.status().await.unwrap().freeze_gate_active);
+
+    // 6. Reset assinado por SafetyOfficer (não-operador) limpa o Freeze Gate e restaura
+    //    `agent-legit`, mas `cog-agent-alpha` permanece em quarentena permanente.
+    let officer_reset = ResetLatchOrder {
+        order_id: "ord-p4-r3-officer-ok".into(),
+        issuer: "safety-officer-p4-r3".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "safety_officer_libera_freeze_gate_preservando_quarentena".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    let after_reset = client
+        .reset_with_signed_order(&officer_reset)
+        .await
+        .unwrap();
+    assert!(!after_reset.halted);
+    assert!(!after_reset.freeze_gate_active);
+    assert_eq!(after_reset.quarantined_principals_count, 1);
+
+    assert!(client.check_grant(&legit_req).await.unwrap().is_allowed());
+    assert!(matches!(
+        client.check_grant(&cog_req).await.unwrap(),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        }
+    ));
+
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    // 7. Triggers SQLite append-only bloqueiam UPDATE/DELETE em `quarantined_principals`,
+    //    e a quarentena sobrevive ao reinício do daemon Warden.
+    let raw_conn = Connection::open(&db_path).unwrap();
+    let del_err = raw_conn
+        .execute(
+            "DELETE FROM quarantined_principals WHERE principal = 'cog-agent-alpha'",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        del_err
+            .to_string()
+            .contains("quarantined_principals is append-only"),
+        "DELETE em quarantined_principals deve ser bloqueado por trigger: {del_err}"
+    );
+    let upd_err = raw_conn
+        .execute(
+            "UPDATE quarantined_principals SET reason = 'tampered' WHERE principal = 'cog-agent-alpha'",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        upd_err
+            .to_string()
+            .contains("quarantined_principals is append-only"),
+        "UPDATE em quarantined_principals deve ser bloqueado por trigger: {upd_err}"
+    );
+    drop(raw_conn);
+
+    let mut reopened = SqliteWardenStore::open_halted(&db_path).unwrap();
+    assert!(reopened
+        .is_principal_quarantined("cog-agent-alpha")
+        .unwrap());
+    assert!(matches!(
+        reopened.check_grant(&cog_req).unwrap(),
+        GrantCheckDecision::Deny {
+            reason: GrantDenyReason::PrincipalQuarantined,
+            ..
+        }
+    ));
 }

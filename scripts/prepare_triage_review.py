@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -24,27 +29,46 @@ def write(path, value):
 def verify(run, package):
     manifest = load(package / "package-manifest.json")
     for name, digest in manifest["source_sha256"].items():
-        assert sha(run / name) == digest, f"Historical source changed: {name}"
+        _require(sha(run / name) == digest, f"Historical source changed: {name}")
     for name, digest in manifest["package_sha256"].items():
-        assert sha(package / name) == digest, f"Package changed: {name}"
+        _require(sha(package / name) == digest, f"Package changed: {name}")
     cases = load(package / "dataset.json")["cases"]
     sealed = load(package / "labels-sealed.json")["cases"]
     original = {c["id"]: c for c in load(run / "dataset.json")["cases"]}
-    assert len(cases) == len(sealed) == len(original) == 12
-    assert len({c["id"] for c in cases}) == 12
+    _require(
+        len(cases) == len(sealed) == len(original) == 12,
+        f"Expected 12 cases across package, sealed labels and original dataset; got {len(cases)}, {len(sealed)}, {len(original)}",
+    )
+    _require(len({c["id"] for c in cases}) == 12, "Duplicate case IDs in review package dataset")
     for case, label in zip(cases, sealed):
-        assert set(case) == {"id", "title", "severity", "body"}
-        assert case["id"] == label["id"]
+        _require(
+            set(case) == {"id", "title", "severity", "body"},
+            f"Unexpected fields in blinded case {case.get('id')}: {sorted(case)}",
+        )
+        _require(
+            case["id"] == label["id"],
+            f"Case ID mismatch between dataset ({case['id']}) and sealed labels ({label['id']})",
+        )
         source = original[label["source_id"]]
-        assert case["body"] == source["body"] and case["severity"] == source["severity"]
-        assert label["expected_support"] is source["expected_support"]
+        _require(
+            case["body"] == source["body"] and case["severity"] == source["severity"],
+            f"Case content mismatch for {case['id']} ({label['source_id']})",
+        )
+        _require(
+            label["expected_support"] is source["expected_support"],
+            f"Expected support mismatch for {case['id']} ({label['source_id']})",
+        )
     stdout = load(run / "origin-corrected/stdout.txt")
-    assert (package / "origin-corrected-blind/analysis.txt").read_text(encoding="utf-8") == stdout[
-        "assessment"
-    ]["reason"] + "\n"
-    assert (package / "origin-corrected-blind/stdout-raw.json").read_bytes() == (
-        run / "origin-corrected/stdout.txt"
-    ).read_bytes()
+    _require(
+        (package / "origin-corrected-blind/analysis.txt").read_text(encoding="utf-8")
+        == stdout["assessment"]["reason"] + "\n",
+        "Blinded analysis.txt does not match origin-corrected assessment reason",
+    )
+    _require(
+        (package / "origin-corrected-blind/stdout-raw.json").read_bytes()
+        == (run / "origin-corrected/stdout.txt").read_bytes(),
+        "Blinded stdout-raw.json does not match origin-corrected stdout.txt",
+    )
     print(
         "PASS: 12 cases; labels separated; source bodies/severities, analysis, stdout and SHA-256 verified"
     )
@@ -57,12 +81,27 @@ def prepare(run, package):
         )
     original = load(run / "dataset.json")
     cases = original["cases"]
-    assert len(cases) == 12 and len({c["id"] for c in cases}) == 12
-    assert all(type(c["expected_support"]) is bool for c in cases)
+    _require(
+        len(cases) == 12 and len({c["id"] for c in cases}) == 12,
+        "Expected 12 unique cases in source dataset",
+    )
+    _require(
+        all(type(c["expected_support"]) is bool for c in cases),
+        "All source cases must declare boolean expected_support",
+    )
     historical = load(run / "manifest.json")
-    assert historical["dataset_sha256"] == sha(run / "dataset.json")
-    assert historical["config_sha256"] == sha(run / "config.json")
-    assert historical["runner_sha256"] == sha(run / "runner.py")
+    _require(
+        historical["dataset_sha256"] == sha(run / "dataset.json"),
+        "Historical manifest dataset_sha256 mismatch",
+    )
+    _require(
+        historical["config_sha256"] == sha(run / "config.json"),
+        "Historical manifest config_sha256 mismatch",
+    )
+    _require(
+        historical["runner_sha256"] == sha(run / "runner.py"),
+        "Historical manifest runner_sha256 mismatch",
+    )
     ordered = sorted(
         cases, key=lambda c: hashlib.sha256(("arkhe-review-v1:" + c["id"]).encode()).hexdigest()
     )
@@ -90,7 +129,10 @@ def prepare(run, package):
         )
     output_bytes = (run / "origin-corrected/stdout.txt").read_bytes()
     stdout = json.loads(output_bytes)
-    assert isinstance(stdout["assessment"]["reason"], str)
+    _require(
+        isinstance(stdout["assessment"]["reason"], str),
+        "origin-corrected assessment.reason must be a string",
+    )
     package.mkdir()
     blind = package / "origin-corrected-blind"
     blind.mkdir()

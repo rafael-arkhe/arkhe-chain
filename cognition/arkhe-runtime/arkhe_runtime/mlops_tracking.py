@@ -263,27 +263,18 @@ def _require_non_zero_hex(
             f"Campo '{field_name}' deve ser string hexadecimal.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x"):
-        cleaned = cleaned[2:]
-    if len(cleaned) not in allowed_lengths:
+    if not is_strict_hex(value, allowed_lengths=allowed_lengths, lowercase_only=True):
         expected = "/".join(str(n) for n in sorted(allowed_lengths))
         raise MlopsTrackingError(
-            f"Campo '{field_name}' deve ter {expected} dígitos hexadecimais; "
-            f"recebido {len(cleaned)}.",
+            f"Campo '{field_name}' deve ter {expected} dígitos hexadecimais minúsculos estritos.",
             reason=f"invalid_{field_name}",
         )
-    if not is_strict_hex(cleaned, allowed_lengths=allowed_lengths, lowercase_only=True):
-        raise MlopsTrackingError(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-        )
-    if cleaned == "0" * len(cleaned):
+    if value == "0" * len(value):
         raise MlopsTrackingError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
             reason=f"zero_{field_name}",
         )
-    return cleaned
+    return value
 
 
 def _require_strict_pos_int(value: Any, field_name: str) -> int:
@@ -2345,8 +2336,7 @@ REQUIRED_MLFLOW_TAG_KEYS: tuple[str, ...] = (
     "arkhe.eval_gate_status",
 )
 
-_HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
-_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_S3_BUCKET_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
 
 
 class MlopsConfigError(ValueError):
@@ -2360,15 +2350,56 @@ class MlflowTrackingError(RuntimeError):
 def _validate_hex_digest(value: str, *, length: int, field_name: str) -> str:
     if not isinstance(value, str):
         raise MlopsConfigError(f"Campo '{field_name}' deve ser string hexadecimal.")
-    cleaned = value.strip().lower()
-    pattern = _HEX_64_RE if length == 64 else _HEX_40_RE
-    if not pattern.fullmatch(cleaned):
+    if not is_strict_hex(value, expected_len=length, lowercase_only=True):
         raise MlopsConfigError(
-            f"Campo '{field_name}' deve ter exatamente {length} dígitos hexadecimais minúsculos."
+            f"Campo '{field_name}' deve ter exatamente {length} dígitos hexadecimais minúsculos estritos."
         )
-    if cleaned == "0" * length:
+    if value == "0" * length:
         raise MlopsConfigError(f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).")
-    return cleaned
+    return value
+
+
+def _validate_s3_bucket_url(url: str, field_name: str) -> str:
+    """Valida URL de bucket S3 (`s3://<bucket>[/<prefix>]`) em modo fail-closed."""
+    if not isinstance(url, str) or not url:
+        raise MlopsConfigError(f"Campo '{field_name}' deve ser uma URL S3 não vazia.")
+    if any(c.isspace() or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in url):
+        raise MlopsConfigError(
+            f"Campo '{field_name}' não pode conter espaços ou caracteres de controle: {url!r}."
+        )
+    if not url.startswith("s3://") or "?" in url or "#" in url:
+        raise MlopsConfigError(
+            f"Campo '{field_name}' deve usar esquema estrito 's3://' sem query nem fragmento: {url!r}."
+        )
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise MlopsConfigError(
+            f"Campo '{field_name}' contém URL S3 malformada: {url!r} ({exc})."
+        ) from exc
+    if (
+        parsed.scheme != "s3"
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or ":" in parsed.netloc
+        or parsed.query != ""
+        or parsed.fragment != ""
+    ):
+        raise MlopsConfigError(
+            f"Campo '{field_name}' contém URL S3 malformada (credenciais, porta, query ou fragmento proibidos): {url!r}."
+        )
+    bucket = parsed.netloc
+    if (
+        not bucket
+        or parsed.hostname != bucket
+        or ".." in bucket
+        or _S3_BUCKET_NAME_RE.fullmatch(bucket) is None
+    ):
+        raise MlopsConfigError(
+            f"Campo '{field_name}' contém nome de bucket S3 inválido: {bucket!r}."
+        )
+    return url
 
 
 @dataclass(frozen=True)
@@ -2429,14 +2460,11 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
         )
 
     section = parser[remote_section]
-    url = section.get("url", "").strip()
+    raw_url = section.get("url", "")
     raw_endpoint_url = section.get("endpointurl", "")
     region = section.get("region", "us-east-1").strip() or "us-east-1"
 
-    if not url.startswith("s3://") or len(url) <= len("s3://"):
-        raise MlopsConfigError(
-            f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
-        )
+    url = _validate_s3_bucket_url(raw_url, field_name=f"remote.{remote_name}.url")
     try:
         endpoint_url = validate_http_url_syntax(raw_endpoint_url)
     except HttpEgressError as exc:
@@ -2513,10 +2541,7 @@ class MlflowTagSchema:
         )
         if not isinstance(self.dvc_remote, str) or not self.dvc_remote.strip():
             raise MlopsConfigError("Campo 'dvc_remote' é obrigatório no schema de tags MLflow.")
-        if not isinstance(self.dvc_bucket_url, str) or not self.dvc_bucket_url.startswith("s3://"):
-            raise MlopsConfigError(
-                "Campo 'dvc_bucket_url' deve iniciar com 's3://' no schema de tags MLflow."
-            )
+        _validate_s3_bucket_url(self.dvc_bucket_url, field_name="dvc_bucket_url")
         if self.eval_gate_status not in ALLOWED_EVAL_GATE_STATUSES:
             raise MlopsConfigError(
                 f"Status de portão de avaliação inválido: {self.eval_gate_status!r}. "

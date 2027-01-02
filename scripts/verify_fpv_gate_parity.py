@@ -250,6 +250,17 @@ def run_differential_binary_audit(
         for vec in vectors_doc["diff_all_vectors"]:
             vec_id = vec["id"]
             raw_diff = base_diff
+            if "remove_lines" in vec:
+                to_remove = {line.strip() for line in vec["remove_lines"]}
+                lines = raw_diff.splitlines()
+                filtered = [line for line in lines if line.strip() not in to_remove]
+                if len(filtered) == len(lines):
+                    errors.append(
+                        f"differential:diff_all[{vec_id}]: remove_lines não removeu nenhuma linha "
+                        f"de base_valid_diff_all: {vec['remove_lines']}"
+                    )
+                    continue
+                raw_diff = "\n".join(filtered) + "\n"
             if "prefix" in vec:
                 raw_diff = vec["prefix"] + raw_diff
             if "append_lines" in vec:

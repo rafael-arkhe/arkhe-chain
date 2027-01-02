@@ -3178,3 +3178,215 @@ async fn outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_
     let _ = fs::remove_file(&outbox_path);
     let _ = fs::remove_file(&anchor_path);
 }
+
+#[tokio::test]
+async fn sync_replica_lag_and_log_prefix_divergence_excluded_from_quorum_fail_closed() {
+    use arkhe_core::Digest32;
+    use arkhe_runtime::exec_dispatch::{
+        verify_sync_replica_quorum, ExcludedSyncReplica, OutboxWalTailAnchor, PrimaryLogState,
+        SyncReplicaExclusionReason, SyncReplicaQuorumError, SyncReplicaStatus,
+        ERR_DB_ASI_EPOCH_REGRESSION,
+    };
+
+    let outbox_path = temp_outbox_path("db-t25-sync-replica-quorum");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t25-21";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("abertura do outbox durável deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    // Efetiva operações reais para derivar commit_seq e tail_chain_digest autoritativos do WAL.
+    let intent_1 = local_intent("db-t25-primary-1", b"req-db-t25-1");
+    let intent_2 = local_intent("db-t25-primary-2", b"req-db-t25-2");
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser efetivado no outbox");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve ser efetivado no outbox");
+
+    let loaded = load_outbox_file(&outbox_path).expect("carregar WAL autoritativo do primário");
+    assert_eq!(loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert!(loaded.wal_record_count >= 4);
+
+    let primary = PrimaryLogState {
+        protocol_epoch: 5,
+        commit_seq: loaded.wal_record_count as u64,
+        log_prefix_digest: loaded.tail_chain_digest,
+    };
+
+    // Produz digest divergente invertendo 1 bit do prefixo autoritativo do WAL.
+    let mut tampered_bytes = primary.log_prefix_digest.0;
+    tampered_bytes[0] ^= 0x01;
+    let divergent_digest = Digest32(tampered_bytes);
+
+    // 1. Injeção combinada: 1 réplica saudável, 1 réplica com lag acima do contrato (lag=2 > max=0),
+    // 1 réplica com prefixo de log divergente e 1 réplica com regressão de época (epoch=4 < 5).
+    // Com required_quorum=2, o quórum DEVE falhar fechado com ERR_DB_ASI_EPOCH_REGRESSION.
+    let degraded_replicas = vec![
+        SyncReplicaStatus {
+            replica_id: "replica-healthy-a".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-lagging".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq - 2,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-divergent".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: divergent_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-stale-epoch".into(),
+            protocol_epoch: primary.protocol_epoch - 1,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+    ];
+
+    let quorum_err = verify_sync_replica_quorum(&primary, &degraded_replicas, 0, 2)
+        .expect_err("réplicas defasadas/divergentes não podem satisfazer quórum síncrono");
+    let err_msg = quorum_err.to_string();
+    assert!(
+        err_msg.contains("FAIL_CLOSED") && err_msg.contains(ERR_DB_ASI_EPOCH_REGRESSION),
+        "erro deve conter FAIL_CLOSED e {ERR_DB_ASI_EPOCH_REGRESSION}, recebido: {err_msg}"
+    );
+    assert_eq!(
+        quorum_err,
+        SyncReplicaQuorumError::QuorumNotMet {
+            required_quorum: 2,
+            accepted_replicas: vec!["replica-healthy-a".into()],
+            excluded_replicas: vec![
+                ExcludedSyncReplica {
+                    replica_id: "replica-lagging".into(),
+                    reason: SyncReplicaExclusionReason::LagExceedsContract {
+                        lag: 2,
+                        max_allowed_lag: 0,
+                    },
+                },
+                ExcludedSyncReplica {
+                    replica_id: "replica-divergent".into(),
+                    reason: SyncReplicaExclusionReason::LogPrefixDivergence {
+                        expected_digest: primary.log_prefix_digest,
+                        actual_digest: divergent_digest,
+                    },
+                },
+                ExcludedSyncReplica {
+                    replica_id: "replica-stale-epoch".into(),
+                    reason: SyncReplicaExclusionReason::EpochMismatch {
+                        primary_epoch: 5,
+                        replica_epoch: 4,
+                    },
+                },
+            ],
+        }
+    );
+
+    // 2. Réplica à frente do primário (split-brain) e replica_id duplicado (Sybil) também falham fechado.
+    let ahead_replicas = vec![SyncReplicaStatus {
+        replica_id: "replica-ahead".into(),
+        protocol_epoch: primary.protocol_epoch,
+        commit_seq: primary.commit_seq + 1,
+        log_prefix_digest: primary.log_prefix_digest,
+    }];
+    let ahead_err = verify_sync_replica_quorum(&primary, &ahead_replicas, 0, 1)
+        .expect_err("réplica à frente do primário deve ser excluída fail-closed");
+    assert!(matches!(
+        ahead_err,
+        SyncReplicaQuorumError::QuorumNotMet {
+            ref excluded_replicas,
+            ..
+        } if excluded_replicas.len() == 1
+            && matches!(
+                excluded_replicas[0].reason,
+                SyncReplicaExclusionReason::ReplicaAheadOfPrimary { .. }
+            )
+    ));
+    assert!(ahead_err.to_string().contains(ERR_DB_ASI_EPOCH_REGRESSION));
+
+    let duplicate_replicas = vec![
+        SyncReplicaStatus {
+            replica_id: "replica-dup".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-dup".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+    ];
+    let dup_err = verify_sync_replica_quorum(&primary, &duplicate_replicas, 0, 2)
+        .expect_err("replica_id duplicado não pode inflar quórum síncrono");
+    assert!(matches!(
+        dup_err,
+        SyncReplicaQuorumError::InvalidContract(_)
+    ));
+    assert!(dup_err.to_string().contains(ERR_DB_ASI_EPOCH_REGRESSION));
+
+    // 3. Controle positivo: 2 réplicas saudáveis atingem quórum enquanto a réplica divergente
+    // permanece excluída (nunca contabilizada no quórum síncrono).
+    let recovered_replicas = vec![
+        SyncReplicaStatus {
+            replica_id: "replica-healthy-a".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-healthy-b".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: primary.log_prefix_digest,
+        },
+        SyncReplicaStatus {
+            replica_id: "replica-divergent".into(),
+            protocol_epoch: primary.protocol_epoch,
+            commit_seq: primary.commit_seq,
+            log_prefix_digest: divergent_digest,
+        },
+    ];
+    let report = verify_sync_replica_quorum(&primary, &recovered_replicas, 0, 2)
+        .expect("quórum de 2 réplicas saudáveis deve suceder excluindo a réplica divergente");
+    assert_eq!(report.required_quorum, 2);
+    assert_eq!(
+        report.accepted_replicas,
+        vec![
+            "replica-healthy-a".to_string(),
+            "replica-healthy-b".to_string()
+        ]
+    );
+    assert_eq!(
+        report.excluded_replicas,
+        vec![ExcludedSyncReplica {
+            replica_id: "replica-divergent".into(),
+            reason: SyncReplicaExclusionReason::LogPrefixDivergence {
+                expected_digest: primary.log_prefix_digest,
+                actual_digest: divergent_digest,
+            },
+        }]
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}

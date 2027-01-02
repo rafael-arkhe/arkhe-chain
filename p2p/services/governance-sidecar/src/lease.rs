@@ -56,6 +56,30 @@ pub enum LeaseError {
     InsufficientHumanQuorum { required: usize, actual: usize },
 }
 
+impl crate::P2CanonicalError for LeaseError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::LeaseExpired { .. } => crate::P2CanonicalErrorCode::RevokedAtUse,
+            Self::LeaseDenied { .. }
+            | Self::MissingHumanQuorumCertificate
+            | Self::ProtectedUpdateRequiresHumanQuorum
+            | Self::DuplicateHumanOperator(_) => crate::P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::Serialization(_)
+            | Self::InvalidPublicKey(_)
+            | Self::MalformedSignature(_)
+            | Self::InvalidSignature
+            | Self::UntrustedSidecarKey
+            | Self::InvalidLeaseWindow { .. }
+            | Self::CheckpointMismatch
+            | Self::QuorumProposalMismatch
+            | Self::UnregisteredHumanOperator(_)
+            | Self::InsufficientHumanQuorum { .. } => {
+                crate::P2CanonicalErrorCode::TargetAuthRejected
+            }
+        }
+    }
+}
+
 /// Canonical lexicographically-ordered payload signed by the sidecar for a `GateDecisionLease`.
 ///
 /// Field declaration order MUST remain strictly lexicographical so `serde_json::to_vec`
