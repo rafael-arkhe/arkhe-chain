@@ -37,36 +37,37 @@ def verify(run, package):
     original = {c["id"]: c for c in load(run / "dataset.json")["cases"]}
     _require(
         len(cases) == len(sealed) == len(original) == 12,
-        "Expected 12 cases across dataset, labels-sealed, and historical source",
+        f"Expected 12 cases across package, sealed labels and original dataset; got {len(cases)}, {len(sealed)}, {len(original)}",
     )
-    _require(len({c["id"] for c in cases}) == 12, "Duplicate case IDs in review dataset")
+    _require(len({c["id"] for c in cases}) == 12, "Duplicate case IDs in review package dataset")
     for case, label in zip(cases, sealed):
         _require(
             set(case) == {"id", "title", "severity", "body"},
-            f"Unexpected keys in review case {case.get('id')}",
+            f"Unexpected fields in blinded case {case.get('id')}: {sorted(case)}",
         )
         _require(
-            case["id"] == label["id"], f"Case/label ID mismatch: {case['id']} != {label['id']}"
+            case["id"] == label["id"],
+            f"Case ID mismatch between dataset ({case['id']}) and sealed labels ({label['id']})",
         )
         source = original[label["source_id"]]
         _require(
             case["body"] == source["body"] and case["severity"] == source["severity"],
-            f"Case body or severity mismatch for {case['id']}",
+            f"Case content mismatch for {case['id']} ({label['source_id']})",
         )
         _require(
             label["expected_support"] is source["expected_support"],
-            f"Sealed expected_support mismatch for {case['id']}",
+            f"Expected support mismatch for {case['id']} ({label['source_id']})",
         )
     stdout = load(run / "origin-corrected/stdout.txt")
     _require(
         (package / "origin-corrected-blind/analysis.txt").read_text(encoding="utf-8")
         == stdout["assessment"]["reason"] + "\n",
-        "Blind analysis.txt does not match historical assessment.reason",
+        "Blinded analysis.txt does not match origin-corrected assessment reason",
     )
     _require(
         (package / "origin-corrected-blind/stdout-raw.json").read_bytes()
         == (run / "origin-corrected/stdout.txt").read_bytes(),
-        "Blind stdout-raw.json does not match historical origin-corrected/stdout.txt",
+        "Blinded stdout-raw.json does not match origin-corrected stdout.txt",
     )
     print(
         "PASS: 12 cases; labels separated; source bodies/severities, analysis, stdout and SHA-256 verified"
@@ -82,11 +83,11 @@ def prepare(run, package):
     cases = original["cases"]
     _require(
         len(cases) == 12 and len({c["id"] for c in cases}) == 12,
-        "Expected 12 unique cases in historical dataset",
+        "Expected 12 unique cases in source dataset",
     )
     _require(
         all(type(c["expected_support"]) is bool for c in cases),
-        "All historical cases must declare boolean expected_support",
+        "All source cases must declare boolean expected_support",
     )
     historical = load(run / "manifest.json")
     _require(
@@ -130,7 +131,7 @@ def prepare(run, package):
     stdout = json.loads(output_bytes)
     _require(
         isinstance(stdout["assessment"]["reason"], str),
-        "Historical assessment.reason must be a string",
+        "origin-corrected assessment.reason must be a string",
     )
     package.mkdir()
     blind = package / "origin-corrected-blind"
