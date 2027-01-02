@@ -5,9 +5,13 @@
  * Disciplina epistêmica:
  * - Default fail-closed: nenhum runtime é selecionado automaticamente; o envio
  *   só é habilitado após seleção explícita + health check local bem-sucedido.
- * - Loopback estrito (RFC 6761 / SA-I13): apenas `127.0.0.1`, `localhost`, `::1` ou subdomínios `*.localhost` nas portas autorizadas.
+ * - Loopback estrito (RFC 6761 + SA-I13): apenas `127.0.0.1`, `::1`, `localhost`
+ *   ou subdomínios válidos `*.localhost` nas portas autorizadas, sem proxy terceiro
+ *   na mesma origem.
  * - Qualquer evento malformado ou fora do esquema é rejeitado em modo fail-closed.
  */
+
+import { isAllowedLoopbackHost, isForbiddenCanvasProxyPath } from './loopback-origin.mjs';
 
 export const COGNITIVE_STREAM_SCHEMA_VERSION = 'arkhe.cognitive_stream.v1' as const;
 
@@ -158,23 +162,11 @@ export function isValidJcsSha256(value: unknown): value is string {
   return typeof value === 'string' && SHA256_RE.test(value.trim());
 }
 
-const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const RFC6761_LOCALHOST_SUBDOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
-
-/**
- * Valida em modo fail-closed se o hostname é loopback local conforme RFC 6761
- * (`127.0.0.1`, `localhost`, `::1`, `[::1]` ou subdomínio `*.localhost` válido).
- */
-export function isLocalhostHostname(hostname: string | undefined): boolean {
-  if (!hostname) return false;
-  const normalized = hostname.trim().toLowerCase();
-  return LOCALHOST_HOSTNAMES.has(normalized) || RFC6761_LOCALHOST_SUBDOMAIN_RE.test(normalized);
-}
-
 /**
  * Valida em modo fail-closed se uma URL aponta exclusivamente para loopback local
- * RFC 6761 (`127.0.0.1`, `localhost`, `::1` ou subdomínios `*.localhost` por workspace)
- * sobre HTTP nas portas autorizadas (`7778` ou `11434`), sem saída para a rede externa.
+ * (`127.0.0.1`, `::1`, `localhost` ou subdomínios válidos `*.localhost` — RFC 6761)
+ * sobre HTTP nas portas autorizadas (`7778` ou `11434`), sem saída para a rede externa
+ * e sem proxy terceiro na mesma origem.
  */
 export function isLocalLoopbackUrl(rawUrl: string): boolean {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -186,7 +178,8 @@ export function isLocalLoopbackUrl(rawUrl: string): boolean {
   }
   if (parsed.protocol !== 'http:') return false;
   if (parsed.username || parsed.password) return false;
-  if (!isLocalhostHostname(parsed.hostname)) return false;
+  if (!isAllowedLoopbackHost(parsed.hostname)) return false;
+  if (isForbiddenCanvasProxyPath(parsed.pathname)) return false;
   if (parsed.port !== '7778' && parsed.port !== '11434') return false;
   return true;
 }
@@ -194,7 +187,7 @@ export function isLocalLoopbackUrl(rawUrl: string): boolean {
 export function assertLocalLoopbackUrl(rawUrl: string): string {
   if (!isLocalLoopbackUrl(rawUrl)) {
     throw new Error(
-      `Endpoint bloqueado em modo fail-closed: apenas loopback local autorizado (127.0.0.1:7778 ou 127.0.0.1:11434). Recebido: ${String(rawUrl)}`,
+      `Endpoint bloqueado em modo fail-closed: apenas loopback local autorizado (127.0.0.1 / ::1 / localhost / *.localhost nas portas 7778 ou 11434, sem proxy terceiro na mesma origem). Recebido: ${String(rawUrl)}`,
     );
   }
   return rawUrl;
