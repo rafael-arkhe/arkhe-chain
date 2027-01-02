@@ -1,13 +1,22 @@
 #pragma once
 // Patch #22 — Microtubule QED Cavity (dinâmica de cavidade, decoerência).
-#include <vector>
+// NOTA NORMATIVA (QNB-I04 / QNB-I05): MicrotubuleQEDCavity e
+// QuantumEntanglementCoefficient são modelos heurísticos sintéticos (toy models),
+// sem controle térmico fisiológico (~310 K) e sem evidência de emaranhamento
+// quântico biológico ou função cognitiva demonstrada.
 #include <cmath>
 #include <cstddef>
+#include <string_view>
+#include <vector>
 
 namespace Sophia::Local {
 
 class MicrotubuleQEDCavity {
 public:
+    static constexpr std::string_view QNB_EPISTEMIC_STATUS = "SYNTHETIC_TOY_MODEL";
+    static constexpr bool QNB_PHYSIOLOGICAL_VALIDATED = false;
+    static constexpr std::string_view QNB_COGNITIVE_FUNCTION = "NOT_DEMONSTRATED";
+
     explicit MicrotubuleQEDCavity(double kappa = 1e5, double temperature = 5.0)
         : kappa_(kappa), temperature_(temperature) {}
 
