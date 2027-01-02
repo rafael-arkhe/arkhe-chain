@@ -15,6 +15,7 @@ Os perfis executáveis e validadores fail-closed das Frentes 1–7 estão implem
 | Frentes 1–2 | Auditor multiescala EMW (`.s2p` / CST/FEM, passividade, RL, RAB, Rozanov) e metamateriais THz PCM AIST (`emw_thz_pcm_aist`) | `emw_multiscale_auditor.py`, `emw_thz_contracts.py` | `tests/test_emw_multiscale_auditor.py`, `tests/test_emw_thz_pcm_aist_vvuq.py` |
 | Frentes 3–4 | Spintrônica e magnônica (`emw_spintronics_magnonics` — MSP/EOSP, SAF/SFM, FMR/VVUQ) | `emw_spintronics_contracts.py` | `tests/test_emw_spintronics_vvuq.py` |
 | Frentes 5–7 | Antena MTM banda Ka (`ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`, Frente 5), altermagnetos C4 sem planos de espelho e CDW histerética em grafeno romboédrico hexacamada (`ARKHE-EMW-CORRELATED-PHASES-v0.1`, Frentes 6–7) — perfil `emw_kaband_correlated_phases` | `emw_kaband_correlated_contracts.py` | `tests/test_emw_kaband_correlated_vvuq.py` |
+| Frentes 9–11 | Tomografia THz por metassuperfícies (`ARKHE-EMW-THZ-TOMOGRAPHY-v0.1`, Frente 9), guias/anéis poliméricos THz (`abstract-only`, Frente 10) e QCL THz monomodo sintonizado por `VO2` (`ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1`, Frentes 10–11) — perfil `emw_thz_tomography_photonics` | `emw_thz_tomography_photonics_contracts.py` | `tests/test_emw_thz_tomography_photonics_vvuq.py` |
 
 Comando canônico de verificação local e em CI (fail-closed com `assert` desativado):
 
