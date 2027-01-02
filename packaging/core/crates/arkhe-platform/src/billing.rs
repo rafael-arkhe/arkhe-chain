@@ -1020,8 +1020,52 @@ pub struct ParsedStripeSignatureHeader {
 impl ParsedStripeSignatureHeader {
     /// Analisa e valida um cabeçalho `Stripe-Signature` aplicando teto de bytes,
     /// unicidade de `t=`, validação estrita de 32 bytes para `v1=` e limite de entradas.
-    pub fn parse(_header: &str) -> anyhow::Result<Self> {
-        anyhow::bail!("ParsedStripeSignatureHeader::parse ainda não implementado")
+    pub fn parse(header: &str) -> anyhow::Result<Self> {
+        if header.len() > MAX_STRIPE_SIGNATURE_HEADER_BYTES {
+            anyhow::bail!(
+                "cabeçalho Stripe-Signature excede o limite máximo de {MAX_STRIPE_SIGNATURE_HEADER_BYTES} bytes"
+            );
+        }
+        let mut timestamp: Option<i64> = None;
+        let mut v1_signatures: Vec<[u8; 32]> = Vec::new();
+        for part in header.split(',') {
+            let part = part.trim();
+            if let Some(t) = part.strip_prefix("t=") {
+                if timestamp.is_some() {
+                    anyhow::bail!("cabeçalho Stripe-Signature contém múltiplos campos t=");
+                }
+                let parsed_ts = t.parse::<i64>().map_err(|_| {
+                    anyhow::anyhow!("timestamp t= inválido no cabeçalho Stripe-Signature")
+                })?;
+                timestamp = Some(parsed_ts);
+            } else if let Some(v1) = part.strip_prefix("v1=") {
+                if v1_signatures.len() >= MAX_STRIPE_SIGNATURE_V1_ENTRIES {
+                    anyhow::bail!(
+                        "cabeçalho Stripe-Signature excede o limite máximo de {MAX_STRIPE_SIGNATURE_V1_ENTRIES} entradas v1="
+                    );
+                }
+                let decoded = hex::decode(v1).map_err(|_| {
+                    anyhow::anyhow!(
+                        "assinatura v1= com codificação hexadecimal inválida no cabeçalho Stripe-Signature"
+                    )
+                })?;
+                let sig: [u8; 32] = decoded.try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "assinatura v1= deve possuir exatamente 32 bytes no cabeçalho Stripe-Signature"
+                    )
+                })?;
+                v1_signatures.push(sig);
+            }
+        }
+        let timestamp =
+            timestamp.ok_or_else(|| anyhow::anyhow!("Stripe-Signature missing timestamp"))?;
+        if v1_signatures.is_empty() {
+            anyhow::bail!("Stripe-Signature missing v1 signature");
+        }
+        Ok(Self {
+            timestamp,
+            v1_signatures,
+        })
     }
 }
 
@@ -1045,30 +1089,17 @@ pub fn verify_stripe_webhook_signature(
     if webhook_secret.is_empty() {
         anyhow::bail!("webhook_secret must be non-empty");
     }
-    let mut timestamp: Option<i64> = None;
-    let mut signatures: Vec<Vec<u8>> = Vec::new();
-    for part in header.split(',') {
-        let part = part.trim();
-        if let Some(t) = part.strip_prefix("t=") {
-            timestamp = Some(t.parse::<i64>()?);
-        } else if let Some(v1) = part.strip_prefix("v1=") {
-            if let Ok(decoded) = hex::decode(v1) {
-                signatures.push(decoded);
-            }
-        }
-    }
-    let ts = timestamp.ok_or_else(|| anyhow::anyhow!("Stripe-Signature missing timestamp"))?;
-    if signatures.is_empty() {
-        anyhow::bail!("Stripe-Signature missing v1 signature");
-    }
-    if (now_unix - ts).abs() > tolerance_seconds {
+    let tolerance = u64::try_from(tolerance_seconds)
+        .map_err(|_| anyhow::anyhow!("tolerance_seconds deve ser não negativo"))?;
+    let parsed = ParsedStripeSignatureHeader::parse(header)?;
+    if now_unix.abs_diff(parsed.timestamp) > tolerance {
         anyhow::bail!("Stripe-Signature timestamp outside tolerance window");
     }
-    let mut signed = format!("{ts}.").into_bytes();
+    let mut signed = format!("{}.", parsed.timestamp).into_bytes();
     signed.extend_from_slice(payload);
     let expected = hmac_sha256(webhook_secret.as_bytes(), &signed);
-    if signatures.iter().any(|sig| ct_eq(sig, &expected)) {
-        Ok(ts)
+    if parsed.v1_signatures.iter().any(|sig| ct_eq(sig, &expected)) {
+        Ok(parsed.timestamp)
     } else {
         anyhow::bail!("Stripe-Signature verification failed")
     }
