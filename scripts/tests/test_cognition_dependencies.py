@@ -1,3 +1,4 @@
+import ast
 import copy
 import io
 import json
@@ -268,6 +269,21 @@ class CognitionDependenciesTests(unittest.TestCase):
             self.assertTrue(
                 any("strict-json-f01" in err and "jcs_duplicate_key" in err for err in meta_errors),
                 f"expected strict-json-f01 cargo metadata failure, got: {meta_errors!r}",
+            )
+
+            # 4. Non-finite Infinity constant in cargo metadata JSON must also fail-closed.
+            inf_metadata_json = valid_metadata_json[:-1] + ', "x_non_finite": Infinity}'
+            inf_meta_errors = run_with_payloads(inf_metadata_json, clean_allowlist)
+            self.assertTrue(
+                inf_meta_errors,
+                "check_boundaries() must fail-closed on non-finite Infinity in cargo metadata output",
+            )
+            self.assertTrue(
+                any(
+                    "strict-json-f01" in err and "invalid_jcs_non_finite_number" in err
+                    for err in inf_meta_errors
+                ),
+                f"expected strict-json-f01 non-finite cargo metadata failure, got: {inf_meta_errors!r}",
             )
 
     def test_ignores_non_cognition_dev_dependencies(self):
@@ -806,4 +822,55 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertIsNotNone(
             re.search(files_pattern, "verification/crates/arkhe-verify-core/Cargo.toml"),
             "check-boundaries pre-commit hook files regex must match verification/crates/ crates",
+        )
+
+    def test_cognition_boundary_scripts_forbid_bare_json_loads(self):
+        """Guarda AST: scripts de fronteira cognitiva não podem chamar json.loads/json.load nu."""
+        target_scripts = [
+            self.root / "scripts/check_boundaries.py",
+            self.root / "scripts/cognition_dependencies.py",
+        ]
+        violations: list[str] = []
+
+        for script_path in target_scripts:
+            source = script_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(script_path))
+            rel = script_path.relative_to(self.root).as_posix()
+
+            json_module_aliases: set[str] = {"json"}
+            bare_loader_aliases: set[str] = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "json":
+                            json_module_aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        if alias.name in {"loads", "load", "JSONDecoder"}:
+                            bare_loader_aliases.add(alias.asname or alias.name)
+                        elif alias.name == "*":
+                            violations.append(f"{rel}:{node.lineno}: wildcard import from json")
+
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in {"loads", "load", "JSONDecoder"}
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in json_module_aliases
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: chamada nua {func.value.id}.{func.attr}()"
+                    )
+                elif isinstance(func, ast.Name) and func.id in bare_loader_aliases:
+                    violations.append(f"{rel}:{node.lineno}: chamada nua {func.id}()")
+
+        self.assertEqual(
+            violations,
+            [],
+            "scripts de fronteira cognitiva devem usar loads_strict_json_object em vez de "
+            f"json.loads/json.load nu: {violations}",
         )
