@@ -506,10 +506,42 @@ jobs:
           EOF
           )"
           printf '%s\n' "$axioms_out"
-          if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
-            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel, AacaA3LogisticConvexity)"
-            exit 1
-          fi
+          printf '%s\n' "$axioms_out" | python3 - <<'PY'
+          import re
+          import sys
+
+          ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+          FORBIDDEN_AXIOMS = ("sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler")
+          AXIOM_LINE_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
+
+          text = sys.stdin.read()
+          errors = []
+          matched_lines = 0
+          for line in text.splitlines():
+              match = AXIOM_LINE_RE.search(line)
+              if match:
+                  matched_lines += 1
+                  axioms = [ax.strip() for ax in match.group(1).split(",") if ax.strip()]
+                  disallowed = [ax for ax in axioms if ax not in ALLOWED_AXIOMS]
+                  if disallowed:
+                      errors.append(
+                          f"Axioma(s) fora da allowlist {sorted(ALLOWED_AXIOMS)}: {disallowed} em: {line.strip()}"
+                      )
+              else:
+                  for forbidden in FORBIDDEN_AXIOMS:
+                      if forbidden in line:
+                          errors.append(f"Axioma proibido '{forbidden}' detectado em: {line.strip()}")
+
+          if matched_lines == 0:
+              errors.append(
+                  "Nenhuma linha 'depends on axioms: [...]' emitida por #print axioms (fail-closed)."
+              )
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          PY
 
   python-runtime:
     name: Python — Scripts
