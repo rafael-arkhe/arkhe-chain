@@ -10031,3 +10031,20 @@ test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile
   assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
 });
 
+test('vendor/arkhe-ui-0.1.0.tgz: frescor do bundle @arkhe/ui/elements (showModal, p2p-connected, recovery-mode e deriveArkheAgiOperationalProfile)', () => {
+  const elementsJs = readFromUiTarball('package/dist/elements.js');
+  for (const symbol of [
+    'deriveArkheAgiOperationalProfile',
+    'ARKHE_AGI_OPERATIONAL_PROFILES',
+    'p2p-connected',
+    'recovery-mode',
+    'showModal',
+  ]) {
+    assert.ok(
+      elementsJs.includes(symbol),
+      `vendor/arkhe-ui-0.1.0.tgz (package/dist/elements.js) desatualizado: símbolo ausente "${symbol}" (reempacotar a partir de rafael-arkhe/arkhe@541b47e2 ou superior)`,
+    );
+  }
+});
+
+
