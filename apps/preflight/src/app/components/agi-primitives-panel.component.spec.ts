@@ -1,9 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import type {
-  ArkheAgiFailClosedModalElement,
-  ArkheAgiOperationalProfile,
-  ArkheAgiTopBarElement,
+import {
+  ARKHE_AGI_OPERATIONAL_PROFILES,
+  type ArkheAgiFailClosedModalElement,
+  type ArkheAgiOperationalProfile,
+  type ArkheAgiTopBarElement,
+  deriveArkheAgiOperationalProfile,
 } from '@arkhe/ui/elements';
 import { AgiPrimitivesPanelComponent } from './agi-primitives-panel.component';
 import { buildSampleScenarios } from '../services/sample-ledgers';
@@ -270,5 +272,54 @@ describe('AgiPrimitivesPanelComponent', () => {
       HTMLDialogElement.prototype.showModal = originalShowModal;
       HTMLDialogElement.prototype.close = originalClose;
     }
+  });
+
+  it('consome deriveArkheAgiOperationalProfile, ARKHE_AGI_OPERATIONAL_PROFILES e atributos p2p-connected/recovery-mode de @arkhe/ui/elements', () => {
+    expect(ARKHE_AGI_OPERATIONAL_PROFILES).toEqual([
+      'LOCAL_ONLINE',
+      'LOCAL_OFFLINE',
+      'DISTRIBUTED_CONNECTED',
+      'DEGRADED',
+      'RECOVERY',
+    ]);
+
+    expect(
+      deriveArkheAgiOperationalProfile({
+        tau: 'VERIFIED',
+        freezeGate: 'AUTHORIZED',
+        bitllmHealth: 'ONLINE',
+        p2pConnected: true,
+        recoveryMode: false,
+      }),
+    ).toBe('DISTRIBUTED_CONNECTED');
+
+    expect(
+      deriveArkheAgiOperationalProfile({
+        tau: 'VERIFIED',
+        freezeGate: 'AUTHORIZED',
+        bitllmHealth: 'ONLINE',
+        p2pConnected: true,
+        recoveryMode: true,
+      }),
+    ).toBe('RECOVERY');
+
+    const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
+    fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+    fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
+    fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
+    fixture.componentRef.setInput('bitllmHealth', 'ONLINE');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const topBar = el.querySelector('arkhe-agi-top-bar') as ArkheAgiTopBarElement;
+    topBar.removeAttribute('operational-profile');
+
+    topBar.setAttribute('p2p-connected', 'true');
+    expect(topBar.operationalProfile).toBe('DISTRIBUTED_CONNECTED');
+    expect(topBar.isAuthorityLocked).toBe(false);
+
+    topBar.setAttribute('recovery-mode', 'true');
+    expect(topBar.operationalProfile).toBe('RECOVERY');
+    expect(topBar.isAuthorityLocked).toBe(true);
   });
 });

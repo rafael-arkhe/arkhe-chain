@@ -849,5 +849,354 @@ class CheckTriageCandidatesExplicitChecksTests(unittest.TestCase):
                 self.assertIn("ValueError", proc.stderr)
 
 
+class StrictJsonF01GuardTests(unittest.TestCase):
+    TRIAGE_SCRIPTS = (
+        "prepare_triage_review.py",
+        "evaluate_triage.py",
+        "summarize_triage_run.py",
+        "check_triage_candidates.py",
+    )
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tmp_root = Path(self.temp.name)
+
+    def _copy_run_fresh(self) -> tuple[Path, Path]:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        run_copy = Path(temp.name) / "run-01"
+        shutil.copytree(prepare_triage_review.RUN, run_copy)
+        return run_copy, run_copy / "review-package"
+
+    def _run_verify_optimized(
+        self, run_dir: Path, package_dir: Path
+    ) -> subprocess.CompletedProcess[str]:
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+            "import prepare_triage_review as m; "
+            f"m.verify(Path({str(run_dir)!r}), Path({str(package_dir)!r}))"
+        )
+        return _run_python_optimize(code)
+
+    def _run_summary_optimized(self, run_dir: Path) -> subprocess.CompletedProcess[str]:
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+            "import summarize_triage_run as m; "
+            f"m.verify_triage_run_summary(Path({str(run_dir)!r}))"
+        )
+        return _run_python_optimize(code)
+
+    def test_parse_strict_json_rejects_duplicate_nfc_nonfinite_and_surrogates(self) -> None:
+        self.assertEqual(
+            prepare_triage_review.parse_strict_json('{"ok": [1, true, null]}'),
+            {"ok": [1, True, None]},
+        )
+        self.assertEqual(prepare_triage_review.parse_strict_json("[1, 2, 3]"), [1, 2, 3])
+
+        invalid_payloads = [
+            ("duplicate_key", '{"expected_support": false, "expected_support": true}'),
+            ("nfc_collision_literal", '{"revis\u00e3o": 1, "revisa\u0303o": 2}'),
+            ("nfc_collision_escaped", r'{"revis\u00e3o": 1, "revisa\u0303o": 2}'),
+            ("nan_constant", '{"score": NaN}'),
+            ("pos_infinity_constant", '{"score": Infinity}'),
+            ("neg_infinity_constant", '{"score": -Infinity}'),
+            ("float_overflow", '{"score": 1e500}'),
+            ("surrogate_value", r'{"bad": "\ud800"}'),
+        ]
+        for label, payload in invalid_payloads:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    prepare_triage_review.parse_strict_json(payload)
+
+    def test_verify_rejects_duplicate_key_in_labels_sealed_json_under_opt(self) -> None:
+        run_copy, package_copy = self._copy_run_fresh()
+        labels_path = package_copy / "labels-sealed.json"
+        raw = labels_path.read_text(encoding="utf-8-sig")
+        target = '"expected_support": true'
+        self.assertIn(target, raw)
+        mutated = raw.replace(target, '"expected_support": false, "expected_support": true', 1)
+        labels_path.write_text(mutated, encoding="utf-8")
+        _rehash_package_manifest(package_copy)
+
+        with self.assertRaises(ValueError):
+            prepare_triage_review.verify(run_copy, package_copy)
+
+        proc = self._run_verify_optimized(run_copy, package_copy)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ValueError", proc.stderr)
+
+    def test_verify_rejects_duplicate_key_in_package_manifest_json_under_opt(self) -> None:
+        run_copy, package_copy = self._copy_run_fresh()
+        manifest_path = package_copy / "package-manifest.json"
+        raw = manifest_path.read_text(encoding="utf-8-sig")
+        target = '"version": 1'
+        self.assertIn(target, raw)
+        mutated = raw.replace(target, '"version": 999, "version": 1', 1)
+        manifest_path.write_text(mutated, encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            prepare_triage_review.verify(run_copy, package_copy)
+
+        proc = self._run_verify_optimized(run_copy, package_copy)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ValueError", proc.stderr)
+
+    def test_verify_rejects_nfc_collision_and_nonfinite_in_package_manifest_under_opt(self) -> None:
+        injections = [
+            ("nfc_collision", '"version": 1, "revis\u00e3o": 1, "revisa\u0303o": 2'),
+            ("nan_input", '"version": 1, "metric": NaN'),
+            ("infinity_input", '"version": 1, "metric": Infinity'),
+        ]
+        for label, replacement in injections:
+            with self.subTest(case=label):
+                run_copy, package_copy = self._copy_run_fresh()
+                manifest_path = package_copy / "package-manifest.json"
+                raw = manifest_path.read_text(encoding="utf-8-sig")
+                self.assertIn('"version": 1', raw)
+                manifest_path.write_text(
+                    raw.replace('"version": 1', replacement, 1), encoding="utf-8"
+                )
+
+                with self.assertRaises(ValueError):
+                    prepare_triage_review.verify(run_copy, package_copy)
+
+                proc = self._run_verify_optimized(run_copy, package_copy)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ValueError", proc.stderr)
+
+    def test_summarize_rejects_duplicate_outcome_and_nonfinite_in_results_json_under_opt(
+        self,
+    ) -> None:
+        cases = [
+            (
+                "duplicate_outcome",
+                '"outcome": "TP"',
+                '"outcome": "FP", "outcome": "TP"',
+            ),
+            (
+                "nan_elapsed_seconds",
+                '"outcome": "TP"',
+                '"outcome": "TP", "extra_nan": NaN',
+            ),
+            (
+                "infinity_elapsed_seconds",
+                '"outcome": "TP"',
+                '"outcome": "TP", "extra_inf": Infinity',
+            ),
+        ]
+        for label, target, replacement in cases:
+            with self.subTest(case=label):
+                run_copy, _ = self._copy_run_fresh()
+                results_path = run_copy / "results.json"
+                raw = results_path.read_text(encoding="utf-8")
+                self.assertIn(target, raw)
+                results_path.write_text(raw.replace(target, replacement, 1), encoding="utf-8")
+
+                with self.assertRaises(ValueError):
+                    summarize_triage_run.verify_triage_run_summary(run_copy)
+
+                proc = self._run_summary_optimized(run_copy)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ValueError", proc.stderr)
+
+    def test_evaluate_triage_marks_error_on_duplicate_or_nan_cli_stdout(self) -> None:
+        bad_raw_payloads = [
+            (
+                "duplicate_supports_proposal",
+                '{"status": "UNTRUSTED_PROPOSAL", "provider": {"model_digest": "sha256:expected"}, '
+                '"assessment": {"supports_proposal": false, "supports_proposal": true, '
+                '"reason": "ok", "confidence_bps": 9000}}',
+            ),
+            (
+                "nan_confidence",
+                '{"status": "UNTRUSTED_PROPOSAL", "provider": {"model_digest": "sha256:expected"}, '
+                '"assessment": {"supports_proposal": true, "reason": "ok", "confidence_bps": NaN}}',
+            ),
+        ]
+        for label, raw_stdout in bad_raw_payloads:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    bin_rel = (
+                        "target/debug/ollama_triage.exe"
+                        if os.name == "nt"
+                        else "target/debug/ollama_triage"
+                    )
+                    fake_bin = root / bin_rel
+                    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+                    fake_bin.write_bytes(b"fake-binary")
+
+                    dataset_path = root / "dataset.json"
+                    dataset_path.write_text(
+                        json.dumps(
+                            {
+                                "cases": [
+                                    {
+                                        "id": "case-1",
+                                        "severity": "High",
+                                        "title": "T",
+                                        "body": "B",
+                                        "family": "F",
+                                        "rationale": "R",
+                                        "expected_support": True,
+                                    }
+                                ]
+                            },
+                            allow_nan=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    config_path = root / "config.json"
+                    config_path.write_text(
+                        json.dumps(
+                            {
+                                "model": "test-model",
+                                "model_digest": "sha256:expected",
+                                "timeout_seconds": 5,
+                            },
+                            allow_nan=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    output_dir = root / "out"
+                    argv = [
+                        "evaluate_triage.py",
+                        "--dataset",
+                        str(dataset_path),
+                        "--config",
+                        str(config_path),
+                        "--output",
+                        str(output_dir),
+                    ]
+                    fake_completed = subprocess.CompletedProcess(
+                        args=[str(fake_bin)],
+                        returncode=0,
+                        stdout=raw_stdout,
+                        stderr="",
+                    )
+                    with (
+                        mock.patch.object(evaluate_triage, "ROOT", root),
+                        mock.patch.object(sys, "argv", argv),
+                        mock.patch.object(subprocess, "run", return_value=fake_completed),
+                    ):
+                        evaluate_triage.main()
+
+                    results = prepare_triage_review.parse_strict_json(
+                        (output_dir / "results.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(results["cases"][0]["outcome"], "ERROR")
+                    self.assertIn("error", results["cases"][0])
+
+    def test_check_triage_candidates_rejects_duplicate_and_nan_registry_json(self) -> None:
+        helper = CheckTriageCandidatesExplicitChecksTests()
+        helper.setUp()
+        self.addCleanup(helper.temp.cleanup)
+        mutations = [
+            ("duplicate_threshold", '{"keys": [], "threshold": 1, "threshold": 2}'),
+            ("nan_extra", '{"keys": [], "threshold": 2, "score": NaN}'),
+            (
+                "nfc_collision",
+                '{"keys": [], "threshold": 2, "revis\u00e3o": 1, "revisa\u0303o": 2}',
+            ),
+        ]
+        for label, content in mutations:
+            with self.subTest(case=label):
+                root = helper._build_fake_workspace()
+                registry_json = root / "governance/trust-registry/public-keys.json"
+                registry_json.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    check_triage_candidates.verify_triage_candidates(root)
+
+    def test_output_serialization_rejects_nan_and_infinity(self) -> None:
+        for label, bad_value in (
+            ("nan", float("nan")),
+            ("pos_inf", float("inf")),
+            ("neg_inf", float("-inf")),
+        ):
+            with self.subTest(case=label):
+                out_path = self.tmp_root / f"bad-{label}.json"
+                with self.assertRaises(ValueError):
+                    prepare_triage_review.write(out_path, {"metric": bad_value})
+
+        fake_run = self.tmp_root / "fake-run" / "run-01"
+        fake_run.mkdir(parents=True)
+        with (
+            mock.patch.object(summarize_triage_run, "RUN", fake_run),
+            mock.patch.object(
+                summarize_triage_run,
+                "verify_triage_run_summary",
+                return_value={"metric": float("nan")},
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                summarize_triage_run.main()
+
+    def test_ast_guard_forbids_bare_json_loads_and_unbounded_json_dumps(self) -> None:
+        required_loads_hooks = {"object_pairs_hook", "parse_constant", "parse_float"}
+
+        for script_name in self.TRIAGE_SCRIPTS:
+            script_path = SCRIPTS_DIR / script_name
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+
+            # Track parent function name for every node so json.loads is only permitted
+            # inside prepare_triage_review.py::parse_strict_json with all strict hooks.
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "json":
+                    imported = [alias.name for alias in node.names]
+                    self.fail(
+                        f"{script_name}:{node.lineno} imports directly from json ({imported}); "
+                        "use parse_strict_json / json.dumps(..., allow_nan=False)."
+                    )
+
+            def _check_calls(node: ast.AST, enclosing_func: str | None) -> None:
+                current_func = (
+                    node.name
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    else enclosing_func
+                )
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    if (
+                        isinstance(func, ast.Attribute)
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id == "json"
+                    ):
+                        if func.attr in {"loads", "load"}:
+                            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                            is_allowed = (
+                                script_name == "prepare_triage_review.py"
+                                and current_func == "parse_strict_json"
+                                and func.attr == "loads"
+                                and required_loads_hooks.issubset(kw_names)
+                            )
+                            if not is_allowed:
+                                self.fail(
+                                    f"{script_name}:{node.lineno} calls bare json.{func.attr}; "
+                                    "must use parse_strict_json."
+                                )
+                        elif func.attr in {"dumps", "dump"}:
+                            allow_nan_kw = next(
+                                (kw for kw in node.keywords if kw.arg == "allow_nan"),
+                                None,
+                            )
+                            is_strict = (
+                                allow_nan_kw is not None
+                                and isinstance(allow_nan_kw.value, ast.Constant)
+                                and allow_nan_kw.value.value is False
+                            )
+                            if not is_strict:
+                                self.fail(
+                                    f"{script_name}:{node.lineno} calls json.{func.attr} "
+                                    "without allow_nan=False."
+                                )
+                for child in ast.iter_child_nodes(node):
+                    _check_calls(child, current_func)
+
+            _check_calls(tree, None)
+
+
 if __name__ == "__main__":
     unittest.main()

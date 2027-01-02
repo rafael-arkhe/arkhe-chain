@@ -8,10 +8,17 @@ import hashlib
 import json
 import platform
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 AFFINE_RESPONSE_SCHEMA = {
     "type": "object",
@@ -129,7 +136,7 @@ def payload(case, model, grammar_constrained=False):
 def validate_structured_answer(answer):
     """Strict local schema validator matching AFFINE_RESPONSE_SCHEMA."""
     try:
-        obj = json.loads(answer)
+        obj = loads_strict_json_object(answer, context="structured answer")
     except Exception:
         return False, None, None
     if not isinstance(obj, dict) or set(obj.keys()) != {"answer", "confidence_bps"}:
@@ -196,7 +203,7 @@ def verify_with_rust_worker(verifier_bin, case, raw_answer, model, model_revisio
     }
     proc = subprocess.run(
         [str(verifier_bin)],
-        input=json.dumps(req) + "\n",
+        input=json.dumps(req, allow_nan=False) + "\n",
         text=True,
         capture_output=True,
         timeout=15,
@@ -205,11 +212,11 @@ def verify_with_rust_worker(verifier_bin, case, raw_answer, model, model_revisio
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     if len(lines) < 2:
         raise ValueError("arkhe-eval-worker returned incomplete output")
-    return json.loads(lines[-1])["response"]
+    return loads_strict_json_object(lines[-1], context="arkhe-eval-worker output")["response"]
 
 
 def infer(endpoint, request):
-    body = json.dumps(request).encode()
+    body = json.dumps(request, allow_nan=False).encode()
     req = urllib.request.Request(
         endpoint + "/chat/completions", data=body, headers={"Content-Type": "application/json"}
     )
@@ -224,7 +231,10 @@ def infer(endpoint, request):
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError("response exceeds 1 MiB")
-    data = json.loads(raw)
+    data = loads_strict_json_object(
+        raw.decode("utf-8", errors="strict"),
+        context="inference response",
+    )
     choice = data["choices"][0]
     content = choice["message"]["content"]
     if not isinstance(content, str):
@@ -273,14 +283,14 @@ def run(args):
             "not an AGI evaluation",
         ],
     }
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
     records = []
     with (output / "attempts.jsonl").open("x") as log:
         for case in cases():
             request = payload(case, args.model, grammar_constrained=grammar_constrained)
             record = {**case, "request": request, "correct": False}
             start = time.monotonic()
-            log.write(json.dumps({"event": "started", "id": case["id"]}) + "\n")
+            log.write(json.dumps({"event": "started", "id": case["id"]}, allow_nan=False) + "\n")
             log.flush()
             try:
                 response, answer, finish = infer(endpoint, request)
@@ -310,7 +320,7 @@ def run(args):
                     record["format_valid"] = False
             record["seconds"] = time.monotonic() - start
             records.append(record)
-            log.write(json.dumps({"event": "finished", **record}) + "\n")
+            log.write(json.dumps({"event": "finished", **record}, allow_nan=False) + "\n")
             log.flush()
 
     summary = {
@@ -344,8 +354,8 @@ def run(args):
         }
     summary["attempts_sha256"] = digest(output / "attempts.jsonl")
     summary["manifest_sha256"] = digest(output / "manifest.json")
-    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2))
+    (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return (
         0
         if all(

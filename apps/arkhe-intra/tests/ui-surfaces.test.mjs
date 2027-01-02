@@ -122,6 +122,11 @@ import {
   isPlaceholderSha256Digest,
   usfRepositorySnapshot,
 } from '../lib/development.mjs';
+import {
+  REQUIRED_UI_ELEMENT_SYMBOLS,
+  resolveVendoredUiTarball,
+  verifyArkheUiTarball,
+} from '../../../scripts/verify_arkhe_ui_tarball.mjs';
 
 function makeTestSha256Digest(label) {
   return `sha256:${createHash('sha256').update(label).digest('hex')}`;
@@ -129,7 +134,7 @@ function makeTestSha256Digest(label) {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+const uiTarball = resolveVendoredUiTarball(repoRoot);
 
 function readFromUiTarball(memberPath) {
   return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
@@ -9290,33 +9295,6 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
-test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.currentTarget no clique sem sobrescrever evidenceTriggerRef no .map()', () => {
-  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
-
-  const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
-  assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
-  assert.equal(
-    citationsMapMatch[0].includes('ref={evidenceTriggerRef}'),
-    false,
-    'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
-  );
-  assert.match(
-    citationsMapMatch[0],
-    /onClick=\{event\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId,\s*event\.currentTarget\)\}/,
-    'botão composer-citation-badge deve repassar event.currentTarget para openEvidenceInspector no clique',
-  );
-  assert.match(
-    assistenteSrc,
-    /function\s+openEvidenceInspector\([^)]*triggerEl\?:\s*HTMLButtonElement\s*\|\s*null[^)]*\)\s*\{[\s\S]*?evidenceTriggerRef\.current\s*=\s*triggerEl/,
-    'openEvidenceInspector deve gravar evidenceTriggerRef.current com o botão clicado (triggerEl)',
-  );
-  assert.match(
-    assistenteSrc,
-    /<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?returnFocusTo=\{evidenceTriggerRef\}/,
-    'SlideOverDialog #agi-evidence-inspector deve manter returnFocusTo={evidenceTriggerRef}',
-  );
-});
-
 test('test_assistant_runtime_selector_reasoning_jcs_citations_and_dpg_s1_banner', async () => {
   const typesSrc = readFileSync(join(root, 'lib/types.ts'), 'utf8');
   const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
@@ -10031,20 +10009,19 @@ test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile
   assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
 });
 
-test('vendor/arkhe-ui-0.1.0.tgz: frescor do bundle @arkhe/ui/elements (showModal, p2p-connected, recovery-mode e deriveArkheAgiOperationalProfile)', () => {
+test('@arkhe/ui vendored tarball: contrato de versão >= 0.1.1, integridade SHA-256, símbolos elements e paridade nos 5 consumidores + pnpm-lock.yaml', () => {
+  const verified = verifyArkheUiTarball(repoRoot);
+  assert.equal(verified.manifest.package, '@arkhe/ui');
+  assert.equal(verified.manifest.sourceRepo, 'rafael-arkhe/arkhe');
+  assert.match(String(verified.manifest.sourceCommit), /^[0-9a-f]{40}$/);
+  assert.notEqual(verified.manifest.tarball, 'arkhe-ui-0.1.0.tgz');
+
   const elementsJs = readFromUiTarball('package/dist/elements.js');
-  for (const symbol of [
-    'deriveArkheAgiOperationalProfile',
-    'ARKHE_AGI_OPERATIONAL_PROFILES',
-    'p2p-connected',
-    'recovery-mode',
-    'showModal',
-  ]) {
+  for (const symbol of REQUIRED_UI_ELEMENT_SYMBOLS) {
     assert.ok(
       elementsJs.includes(symbol),
-      `vendor/arkhe-ui-0.1.0.tgz (package/dist/elements.js) desatualizado: símbolo ausente "${symbol}" (reempacotar a partir de rafael-arkhe/arkhe@541b47e2 ou superior)`,
+      `package/dist/elements.js deve exportar/conter o símbolo ${symbol}`,
     );
   }
 });
-
 

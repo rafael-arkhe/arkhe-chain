@@ -60,6 +60,9 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9._:-]+$",
+      "not": {
+        "pattern": "[\\r\\n]"
+      },
       "description": "M-05: Identificador único do registro de execução ou rascunho."
     },
     "execution_status": {
@@ -415,7 +418,12 @@
           "const": "NOT_PERFORMED"
         },
         {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          "minLength": 20,
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
         }
       ]
     },

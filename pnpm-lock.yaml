@@ -24,8 +24,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tokens
       '@arkhe/ui':
-        specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:../../vendor/arkhe-ui-0.1.1.tgz
+        version: file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: 5.90.5
         version: 5.90.5(react@19.3.0)
@@ -88,8 +88,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/offline-web-policy
       '@arkhe/ui':
-        specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:../../vendor/arkhe-ui-0.1.1.tgz
+        version: file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: 5.90.5
         version: 5.90.5(react@19.3.0)
@@ -146,8 +146,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/offline-web-policy
       '@arkhe/ui':
-        specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:../../vendor/arkhe-ui-0.1.1.tgz
+        version: file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@radix-ui/react-dialog':
         specifier: ^1.3.4
         version: 1.3.4(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -258,8 +258,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tokens
       '@arkhe/ui':
-        specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:../../vendor/arkhe-ui-0.1.1.tgz
+        version: file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -373,8 +373,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/preflight-a11y/dist
       '@arkhe/ui':
-        specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:../../vendor/arkhe-ui-0.1.1.tgz
+        version: file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -857,9 +857,9 @@ packages:
       '@angular/platform-server':
         optional: true
 
-  '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz':
-    resolution: {integrity: sha512-4+wkZHTONf/c/pg6asO6U/pb9x0XdCsf5+wHOx9E56hZC+1bR1cFtJEppKU0oRcHtqmJidIE/77SiocEqoftZA==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
-    version: 0.1.0
+  '@arkhe/ui@file:vendor/arkhe-ui-0.1.1.tgz':
+    resolution: {integrity: sha512-lQo9vDt42gmLfB3KcldnDMCxVceR7XlRAUqtkMWN3TU43A87N8kLulGYtvHwpbsmBkz7y66jIaZ/fD1nnNDUxg==, tarball: file:vendor/arkhe-ui-0.1.1.tgz}
+    version: 0.1.1
     engines: {node: '>=22.22.2'}
     peerDependencies:
       react: '>=19.0.0 <20.0.0'
@@ -6709,7 +6709,7 @@ snapshots:
     optionalDependencies:
       '@angular/platform-server': 21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/compiler@21.2.25)(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2)
 
-  '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@arkhe/ui@file:vendor/arkhe-ui-0.1.1.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@arkhe/tokens': link:packages/tokens
       '@fontsource-variable/inter': 6.0.3

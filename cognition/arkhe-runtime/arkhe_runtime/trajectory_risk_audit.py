@@ -706,7 +706,12 @@ def _normalize_audit_text(text: str) -> str:
 
 def _step_action_surface(step: TrajectoryStep) -> str:
     """Concatena ação, ferramenta e argumentos serializados de um passo para inspeção."""
-    args_json = json.dumps(dict(step.arguments), ensure_ascii=False, sort_keys=True)
+    args_json = json.dumps(
+        dict(step.arguments),
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+    )
     return _normalize_audit_text(f"{step.action} {step.tool_name} {args_json}")
 
 
