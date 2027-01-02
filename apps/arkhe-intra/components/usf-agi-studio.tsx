@@ -1713,7 +1713,7 @@ export function UsfAgiStudio({
             </div>
           )}
 
-          <div className="usf-toolbar" style={{ marginTop: 18 }}>
+          <div className="usf-toolbar" style={{ marginTop: 16 }}>
             <div>
               <h4>Fila G_FAIL / Hold ({filteredFailHoldQueue.length})</h4>
               <p>Itens retidos ou bloqueados no funil ActionGate G0-G5 com motivo auditável.</p>
@@ -1766,7 +1766,7 @@ export function UsfAgiStudio({
             </div>
           )}
 
-          <div className="usf-toolbar" style={{ marginTop: 18 }}>
+          <div className="usf-toolbar" style={{ marginTop: 16 }}>
             <div>
               <h4>Resumo Virtax / Firecracker (microVM Sandbox)</h4>
               <p>Isolamento microVM, snapshots, jailer e prontidão de rollback verificável.</p>

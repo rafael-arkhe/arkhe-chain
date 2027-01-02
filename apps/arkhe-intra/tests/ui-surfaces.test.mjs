@@ -122,6 +122,11 @@ import {
   isPlaceholderSha256Digest,
   usfRepositorySnapshot,
 } from '../lib/development.mjs';
+import {
+  REQUIRED_UI_ELEMENT_SYMBOLS,
+  resolveVendoredUiTarball,
+  verifyArkheUiTarball,
+} from '../../../scripts/verify_arkhe_ui_tarball.mjs';
 
 function makeTestSha256Digest(label) {
   return `sha256:${createHash('sha256').update(label).digest('hex')}`;
@@ -129,7 +134,7 @@ function makeTestSha256Digest(label) {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+const uiTarball = resolveVendoredUiTarball(repoRoot);
 
 function readFromUiTarball(memberPath) {
   return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
@@ -9290,30 +9295,36 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
-test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.currentTarget no clique sem sobrescrever evidenceTriggerRef no .map()', () => {
+test('Cognitive Composer (/assistente): agi-evidence-inspector remove evidenceTriggerRef e delega retorno de foco à captura automática de document.activeElement em SlideOverDialog', () => {
   const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  const slideOverSrc = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
 
+  assert.equal(
+    assistenteSrc.includes('evidenceTriggerRef'),
+    false,
+    'app/assistente/page.tsx não deve declarar nem passar evidenceTriggerRef',
+  );
   const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
   assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
-  assert.equal(
-    citationsMapMatch[0].includes('ref={evidenceTriggerRef}'),
-    false,
-    'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
-  );
   assert.match(
     citationsMapMatch[0],
-    /onClick=\{event\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId,\s*event\.currentTarget\)\}/,
-    'botão composer-citation-badge deve repassar event.currentTarget para openEvidenceInspector no clique',
+    /onClick=\{\(\)\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId\)\}/,
+    'botão composer-citation-badge deve acionar openEvidenceInspector(citation, message.requestId) sem ref manual',
   );
   assert.match(
     assistenteSrc,
-    /function\s+openEvidenceInspector\([^)]*triggerEl\?:\s*HTMLButtonElement\s*\|\s*null[^)]*\)\s*\{[\s\S]*?evidenceTriggerRef\.current\s*=\s*triggerEl/,
-    'openEvidenceInspector deve gravar evidenceTriggerRef.current com o botão clicado (triggerEl)',
+    /<SlideOverDialog\b[\s\S]*?id="agi-evidence-inspector"[\s\S]*?>/,
+    'app/assistente/page.tsx deve renderizar <SlideOverDialog id="agi-evidence-inspector" ...>',
   );
   assert.match(
-    assistenteSrc,
-    /<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?returnFocusTo=\{evidenceTriggerRef\}/,
-    'SlideOverDialog #agi-evidence-inspector deve manter returnFocusTo={evidenceTriggerRef}',
+    slideOverSrc,
+    /onOpenAutoFocus=\{[\s\S]*?document\.activeElement[\s\S]*?capturedTriggerRef\.current\s*=/,
+    'components/slide-over-dialog.tsx deve capturar automaticamente document.activeElement em onOpenAutoFocus',
+  );
+  assert.match(
+    slideOverSrc,
+    /onCloseAutoFocus=\{[\s\S]*?capturedTriggerRef\.current[\s\S]*?target\.focus\(\)/,
+    'components/slide-over-dialog.tsx deve restaurar o foco ao elemento capturado em onCloseAutoFocus',
   );
 });
 
@@ -10029,5 +10040,21 @@ test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile
   assert.equal(libSrc.includes('ficam adiados para etapa posterior'), false);
   assert.equal(shellSrc.includes('Sonda Rust adiada'), false);
   assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
+});
+
+test('@arkhe/ui vendored tarball: contrato de versão >= 0.1.1, integridade SHA-256, símbolos elements e paridade nos 5 consumidores + pnpm-lock.yaml', () => {
+  const verified = verifyArkheUiTarball(repoRoot);
+  assert.equal(verified.manifest.package, '@arkhe/ui');
+  assert.equal(verified.manifest.sourceRepo, 'rafael-arkhe/arkhe');
+  assert.match(String(verified.manifest.sourceCommit), /^[0-9a-f]{40}$/);
+  assert.notEqual(verified.manifest.tarball, 'arkhe-ui-0.1.0.tgz');
+
+  const elementsJs = readFromUiTarball('package/dist/elements.js');
+  for (const symbol of REQUIRED_UI_ELEMENT_SYMBOLS) {
+    assert.ok(
+      elementsJs.includes(symbol),
+      `package/dist/elements.js deve exportar/conter o símbolo ${symbol}`,
+    );
+  }
 });
 

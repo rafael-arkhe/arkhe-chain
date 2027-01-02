@@ -773,6 +773,21 @@ def test_detect_native_filesystem_type_darwin_uses_df_posix_and_mount(
     assert ["mount"] in seen_cmds
 
 
+def test_df_posix_line_re_uses_strict_anchors_and_rejects_trailing_newline() -> None:
+    """Garante que ``_DF_POSIX_LINE_RE`` usa ``\\A...\\Z`` e rejeita ``\\n`` final em ``fullmatch()``."""
+    pattern = bp_mod._DF_POSIX_LINE_RE.pattern
+    assert pattern.startswith(r"\A")
+    assert pattern.endswith(r"\Z")
+
+    line = "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data"
+    assert bp_mod._DF_POSIX_LINE_RE.fullmatch(f"{line}\n") is None
+
+    matched = bp_mod._DF_POSIX_LINE_RE.fullmatch(line)
+    assert matched is not None
+    assert matched.group("device") == "/dev/disk3s5"
+    assert matched.group("mount") == "/System/Volumes/Data"
+
+
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:
     """Garante ausência total de ``assert`` em ``homologation.py`` e ``benchmarks_and_platform_j.py``."""
     for mod in (hom_mod, bp_mod):
