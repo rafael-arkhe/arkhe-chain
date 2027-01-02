@@ -66,7 +66,7 @@ class RozanovViolationError(EmwAuditError):
     """Lançada quando a integral de reflexão viola o limite físico de Rozanov."""
 
 
-class OperationalQualificationError(EmwAuditError):
+class OperationalQualificationError(EmwAuditError, EpistemicLaunderingError):
     """Lançada quando amostra de bancada (ex.: parafina FCN@CAs) ou sem qualificação ambiental completa tenta promoção operacional (EMW-I05)."""
 
 
@@ -145,14 +145,6 @@ class EnvironmentalQualificationStatus:
         return tuple(missing)
 
 
-class SpecimenMatrix(str, Enum):
-    """Matriz física do corpo de prova EMW (invariante EMW-I05)."""
-
-    PARAFFIN_LAB_COMPOSITE = "paraffin_lab_composite"
-    FREE_STANDING_COUPON = "free_standing_coupon"
-    STRUCTURAL_PANEL = "structural_panel"
-
-
 @dataclass(frozen=True)
 class MultiscaleEmwSpec:
     """Especificação multiescala em 3 camadas de um absorvedor EMW com incertezas explícitas.
@@ -161,7 +153,7 @@ class MultiscaleEmwSpec:
     1. Atômica / eletrônica (ex.: perda dielétrica/dipolar, condutividade eletrônica);
     2. Microestrutural (ex.: porosidade, interfaces heterogêneas, inclusões);
     3. Macroscópica (ex.: espessura física ``thickness_mm``, permeabilidade estática ``static_permeability``,
-       terminação PEC, matriz do corpo de prova ``specimen_matrix`` e banda de operação).
+       terminação PEC, matriz de ensaio ``test_matrix_type`` e banda de operação).
     """
 
     design_id: str
@@ -181,8 +173,6 @@ class MultiscaleEmwSpec:
         EnvironmentalQualificationStatus()
     )
     claim_operational_qualification: bool = False
-    specimen_matrix: SpecimenMatrix | str = SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-    operational_qualification_claimed: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.design_id, str) or not self.design_id.strip():
@@ -224,27 +214,6 @@ class MultiscaleEmwSpec:
             if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) < 0.0:
                 raise EmwAuditError(f"{name} deve ser finito e >= 0; recebido {val!r}.")
 
-        if isinstance(self.specimen_matrix, SpecimenMatrix):
-            coerced_matrix = self.specimen_matrix
-        elif isinstance(self.specimen_matrix, str):
-            try:
-                coerced_matrix = SpecimenMatrix(self.specimen_matrix.strip())
-            except ValueError as exc:
-                raise EmwAuditError(
-                    f"specimen_matrix inválido: {self.specimen_matrix!r}; "
-                    f"valores permitidos: {[m.value for m in SpecimenMatrix]}."
-                ) from exc
-        else:
-            raise EmwAuditError(
-                f"specimen_matrix deve ser SpecimenMatrix ou str; recebido {type(self.specimen_matrix).__name__}."
-            )
-
-        if not isinstance(self.operational_qualification_claimed, bool):
-            raise EmwAuditError(
-                "operational_qualification_claimed deve ser booleano; "
-                f"recebido {self.operational_qualification_claimed!r}."
-            )
-
         object.__setattr__(self, "thickness_mm", float(self.thickness_mm))
         object.__setattr__(self, "static_permeability", float(self.static_permeability))
         object.__setattr__(self, "rl_threshold_db", float(self.rl_threshold_db))
@@ -255,7 +224,6 @@ class MultiscaleEmwSpec:
             self, "uncertainty_microstructural", float(self.uncertainty_microstructural)
         )
         object.__setattr__(self, "uncertainty_macroscopic", float(self.uncertainty_macroscopic))
-        object.__setattr__(self, "specimen_matrix", coerced_matrix)
 
         if isinstance(self.test_matrix_type, TestMatrixType):
             resolved_matrix = self.test_matrix_type
@@ -1088,26 +1056,6 @@ class EmwMultiscaleAuditor:
 
         is_synthetic = origin in SYNTHETIC_ORIGINS
 
-        # Trava fail-closed EMW-I05 (sem assert): impede promoção de compósito disperso em
-        # parafina de bancada (paraffin_lab_composite) ou simulação a qualificação operacional
-        # (qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA).
-        if (
-            spec.specimen_matrix is SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and spec.operational_qualification_claimed
-        ):
-            raise EpistemicLaunderingError(
-                "Bloqueio fail-closed EMW-I05: medição VNA em compósito disperso em parafina "
-                "de bancada (specimen_matrix='paraffin_lab_composite') não pode ser promovida "
-                "a revestimento ou componente estrutural qualificado em ambiente operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-        if is_synthetic and spec.operational_qualification_claimed:
-            raise EpistemicLaunderingError(
-                f"Bloqueio fail-closed EMW-I05: evidência sintética/simulada "
-                f"(origin={origin.value!r}) não pode reivindicar qualificação operacional; "
-                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
-            )
-
         samples: list[SParameterSample] = []
         violations: list[str] = []
         max_passivity_sum = 0.0
@@ -1179,35 +1127,41 @@ class EmwMultiscaleAuditor:
         paraffin_hint = bool(parser_metadata.get("paraffin_bench_hint_in_comments"))
         emw_i05_violations: list[str] = []
 
-        # EMW-I05: VNA em parafina de bancada != revestimento estrutural qualificado em ambiente operacional
+        # EMW-I05 (gate único fail-closed, sem assert): VNA em parafina de bancada != revestimento
+        # estrutural qualificado em ambiente operacional (qualificação industrial H05/HW-I01..I20
+        # remetida à fronteira MT50apLf6HA).
         if spec.claim_operational_qualification:
             if is_synthetic:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): origem sintética/simulação "
-                    f"({origin.value!r}) não pode ser promovida a qualificação operacional."
+                    f"({origin.value!r}) não pode ser promovida a qualificação operacional "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not spec.is_structurally_qualified_matrix:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): matriz de ensaio "
                     f"{spec.test_matrix_type.value!r} (amostra de bancada/parafina ou simulação) "
-                    "bloqueia promoção a revestimento estrutural qualificado."
+                    "bloqueia promoção a revestimento estrutural qualificado "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if paraffin_hint:
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): metadados/comentários do "
                     "arquivo indicam amostra de bancada em parafina (ex.: FCN@CAs), bloqueando "
-                    "promoção a qualificação operacional."
+                    "promoção a qualificação operacional (fronteira industrial MT50apLf6HA)."
                 )
             if not spec.environmental_qualification.is_fully_qualified:
                 missing_env = ", ".join(spec.environmental_qualification.missing_qualifications)
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação ambiental/"
-                    f"industrial incompleta; requisitos ausentes: {missing_env}."
+                    f"industrial incompleta; requisitos ausentes: {missing_env} "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
             if not passive or (spec.pec_backed and not rozanov.compliant):
                 emw_i05_violations.append(
                     "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação operacional "
-                    "bloqueada por violação física de passividade ou limite de Rozanov."
+                    "bloqueada por violação física de passividade ou limite de Rozanov "
+                    "(fronteira industrial MT50apLf6HA)."
                 )
 
             if emw_i05_violations:
@@ -1215,22 +1169,15 @@ class EmwMultiscaleAuditor:
                     raise OperationalQualificationError(" ".join(emw_i05_violations))
                 violations.extend(emw_i05_violations)
 
-        authorized_by_test_matrix = bool(
+        operational_qualification_authorized = bool(
             spec.claim_operational_qualification
             and not emw_i05_violations
             and not is_synthetic
             and passive
             and (not spec.pec_backed or rozanov.compliant)
-            and spec.is_structurally_qualified_matrix
+            and spec.test_matrix_type is TestMatrixType.STRUCTURAL_COATING_QUALIFIED
             and spec.environmental_qualification.is_fully_qualified
             and not paraffin_hint
-        )
-        authorized_by_specimen_matrix = bool(
-            spec.operational_qualification_claimed
-            and not is_synthetic
-            and spec.specimen_matrix is not SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
-            and passive
-            and rozanov.compliant
         )
 
         epistemic_category = (
@@ -1241,16 +1188,6 @@ class EmwMultiscaleAuditor:
             if (passive and rozanov.compliant and not emw_i05_violations)
             else EpistemicMaturity.FALSIFIED
         )
-        if spec.claim_operational_qualification and spec.operational_qualification_claimed:
-            operational_qualification_authorized = (
-                authorized_by_test_matrix and authorized_by_specimen_matrix
-            )
-        elif spec.claim_operational_qualification:
-            operational_qualification_authorized = authorized_by_test_matrix
-        elif spec.operational_qualification_claimed:
-            operational_qualification_authorized = authorized_by_specimen_matrix
-        else:
-            operational_qualification_authorized = False
 
         timestamp_utc = observed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         envelope_payload: dict[str, Any] = {
@@ -1261,8 +1198,6 @@ class EmwMultiscaleAuditor:
             "is_synthetic": is_synthetic,
             "epistemic_governance": {
                 "invariant_id": "EMW-I05",
-                "specimen_matrix": spec.specimen_matrix.value,
-                "operational_qualification_claimed": spec.operational_qualification_claimed,
                 "test_matrix_type": spec.test_matrix_type.value,
                 "claim_operational_qualification": spec.claim_operational_qualification,
                 "operational_qualification_authorized": operational_qualification_authorized,
@@ -1287,7 +1222,7 @@ class EmwMultiscaleAuditor:
                     "thickness_mm": spec.thickness_mm,
                     "static_permeability": spec.static_permeability,
                     "pec_backed": spec.pec_backed,
-                    "specimen_matrix": spec.specimen_matrix.value,
+                    "test_matrix_type": spec.test_matrix_type.value,
                 },
             },
             "uncertainty_propagation": {
@@ -1323,9 +1258,7 @@ class EmwMultiscaleAuditor:
             "source_format": source_format.value,
             "parser_metadata": parser_metadata,
             "emw_invariant": "EMW-I05",
-            "specimen_matrix": spec.specimen_matrix.value,
             "test_matrix_type": spec.test_matrix_type.value,
-            "operational_qualification_claimed": spec.operational_qualification_claimed,
             "claim_operational_qualification": spec.claim_operational_qualification,
             "operational_qualification_authorized": operational_qualification_authorized,
             "industrial_qualification_boundary": "MT50apLf6HA",
@@ -1421,7 +1354,6 @@ __all__ = [
     "RozanovCheckResult",
     "RozanovViolationError",
     "SParameterSample",
-    "SpecimenMatrix",
     "TestMatrixType",
     "TouchstoneAuditResult",
     "TouchstoneParseError",

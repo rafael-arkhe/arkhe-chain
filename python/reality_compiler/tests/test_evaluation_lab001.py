@@ -9,6 +9,7 @@ com casos positivos e negativos fail-closed.
 from __future__ import annotations
 
 import hashlib
+import math
 import sys
 from pathlib import Path
 
@@ -786,6 +787,117 @@ def test_rc_m11_rc_i15_blocks_3d_prediction_from_2d_restricted_model_and_scale_e
         requested_scale=3.0,
     )
     assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+
+
+def test_evaluate_and_revise_blocks_empirical_promotion_bypass_vectors() -> None:
+    """Rejeita fail-closed vetores de bypass de VERIFIED_IN_SCOPE (rmse < 0, bool, NaN/Inf, hashes não-hex)."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+
+    hypothesis = TheoryHypothesis(
+        hypothesis_id="hyp-bypass-guard-v1",
+        model_family="empirical_candidate",
+        version=1,
+        parameters=(("a", 1.0),),
+        scope_domain="physical_domain_beta",
+        software_formal_proof=SoftwareFormalProofStatus.LEAN_OR_WASM_PROVED,
+    )
+    valid_commitment = "a" * 64
+    valid_token = "b" * 64
+
+    def _make_metrics(**overrides: object) -> EmpiricalEvaluationMetrics:
+        kwargs: dict[str, object] = {
+            "hypothesis_id": hypothesis.hypothesis_id,
+            "theory_version": hypothesis.version,
+            "rmse": 0.1,
+            "max_abs_error": 0.2,
+            "sample_count": 12,
+            "holdout_commitment_sha256": valid_commitment,
+            "audit_token_hash": valid_token,
+        }
+        kwargs.update(overrides)
+        return EmpiricalEvaluationMetrics(**kwargs)  # type: ignore[arg-type]
+
+    # 1. rmse negativo, booleano ou não finito nunca pode promover para VERIFIED_IN_SCOPE
+    for bad_rmse in (-0.01, -1.0, False, True, math.nan, math.inf, -math.inf):
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(rmse=bad_rmse),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+                requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+            )
+
+    # 2. max_abs_error como NaN, Inf, negativo ou booleano deve falhar fail-closed
+    for bad_max_err in (math.nan, math.inf, -math.inf, -0.5, True, False):
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(max_abs_error=bad_max_err),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+                requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+            )
+
+    # 3. sample_count booleano deve falhar fail-closed
+    with pytest.raises(EmpiricalConflationError):
+        engine.evaluate_and_revise(
+            hypothesis=hypothesis,
+            metrics=_make_metrics(sample_count=True),
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+        )
+
+    # 4. Limiares Inf, NaN ou bool devem ser rejeitados com ValueError
+    valid_metrics = _make_metrics()
+    for ver_thr, fals_thr in (
+        (math.inf, math.inf),
+        (0.5, math.inf),
+        (math.nan, 1.0),
+        (0.5, math.nan),
+        (math.nan, math.nan),
+        (True, 1.0),
+        (0.5, True),
+        (False, 1.0),
+    ):
+        with pytest.raises(ValueError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=valid_metrics,
+                verification_rmse_threshold=ver_thr,  # type: ignore[arg-type]
+                falsification_rmse_threshold=fals_thr,  # type: ignore[arg-type]
+                requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+            )
+
+    # 5. Hashes não-hex, nulos, maiúsculos, prefixados ou com whitespace falham fail-closed
+    bad_hashes = (
+        "not-a-hex-hash",
+        "z" * 64,
+        "0" * 64,
+        "A" * 64,
+        "0x" + "a" * 64,
+        " " + "a" * 64,
+        "a" * 64 + "\n",
+    )
+    for bad_hash in bad_hashes:
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(holdout_commitment_sha256=bad_hash),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+                requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+            )
+        with pytest.raises(EmpiricalConflationError):
+            engine.evaluate_and_revise(
+                hypothesis=hypothesis,
+                metrics=_make_metrics(audit_token_hash=bad_hash),
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+                requested_status=EmpiricalValidityStatus.VERIFIED_IN_SCOPE,
+            )
 
 
 def test_evaluate_and_revise_fail_closed_rejects_invalid_metrics_thresholds_and_hashes() -> None:

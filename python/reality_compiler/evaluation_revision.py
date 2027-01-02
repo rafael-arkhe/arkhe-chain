@@ -22,6 +22,17 @@ from reality_compiler.ir_contracts import require_strict_non_zero_sha256
 
 GENESIS_HASH: str = "0" * 64
 
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
 _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
     "".join(("qua", "lia")),
     " ".join(("experiência", "subjetiva")),
@@ -1075,20 +1086,13 @@ class TheoryRevisionEngine:
         requested_scale: float | None = None,
         require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord:
-        if (
-            isinstance(verification_rmse_threshold, bool)
-            or not isinstance(verification_rmse_threshold, (int, float))
-            or isinstance(falsification_rmse_threshold, bool)
-            or not isinstance(falsification_rmse_threshold, (int, float))
-            or not math.isfinite(verification_rmse_threshold)
-            or not math.isfinite(falsification_rmse_threshold)
-            or verification_rmse_threshold < 0.0
-            or falsification_rmse_threshold < 0.0
-        ):
+        if not _is_finite_non_negative_number(
+            verification_rmse_threshold
+        ) or not _is_finite_non_negative_number(falsification_rmse_threshold):
             raise ValueError(
                 "Limiares de RMSE devem ser números finitos não negativos (rejeita bool/NaN/Inf)."
             )
-        if falsification_rmse_threshold < verification_rmse_threshold:
+        if float(falsification_rmse_threshold) < float(verification_rmse_threshold):
             raise ValueError(
                 "Limiar de falsificação deve ser maior ou igual ao limiar de verificação."
             )
@@ -1143,14 +1147,8 @@ class TheoryRevisionEngine:
             isinstance(metrics.sample_count, bool)
             or not isinstance(metrics.sample_count, int)
             or metrics.sample_count <= 0
-            or isinstance(metrics.rmse, bool)
-            or not isinstance(metrics.rmse, (int, float))
-            or not math.isfinite(metrics.rmse)
-            or metrics.rmse < 0.0
-            or isinstance(metrics.max_abs_error, bool)
-            or not isinstance(metrics.max_abs_error, (int, float))
-            or not math.isfinite(metrics.max_abs_error)
-            or metrics.max_abs_error < 0.0
+            or not _is_finite_non_negative_number(metrics.rmse)
+            or not _is_finite_non_negative_number(metrics.max_abs_error)
         ):
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: métricas empíricas inválidas (sample_count deve ser int > 0; "
