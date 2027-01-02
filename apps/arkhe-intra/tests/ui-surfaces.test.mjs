@@ -9290,8 +9290,9 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   );
 });
 
-test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.currentTarget no clique sem sobrescrever evidenceTriggerRef no .map()', () => {
+test('Cognitive Composer (/assistente): agi-evidence-inspector delega retorno de foco ao SlideOverDialog sem evidenceTriggerRef no .map()', () => {
   const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  const slideOverSrc = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
 
   const citationsMapMatch = assistenteSrc.match(/message\.citations\.map\([\s\S]*?<\/button>/);
   assert.ok(citationsMapMatch, 'app/assistente/page.tsx deve renderizar botões dentro de message.citations.map(...)');
@@ -9300,20 +9301,30 @@ test('Cognitive Composer (/assistente): agi-evidence-inspector captura event.cur
     false,
     'message.citations.map(...) não deve atribuir ref={evidenceTriggerRef} (sobrescreve .current com a última citação)',
   );
-  assert.match(
-    citationsMapMatch[0],
-    /onClick=\{event\s*=>\s*openEvidenceInspector\(citation,\s*message\.requestId,\s*event\.currentTarget\)\}/,
-    'botão composer-citation-badge deve repassar event.currentTarget para openEvidenceInspector no clique',
+  assert.equal(
+    assistenteSrc.includes('evidenceTriggerRef'),
+    false,
+    'app/assistente/page.tsx não deve reintroduzir evidenceTriggerRef ao delegar retorno de foco ao SlideOverDialog',
+  );
+  const evidenceDialogMatch = assistenteSrc.match(/<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?>/);
+  assert.ok(
+    evidenceDialogMatch,
+    'app/assistente/page.tsx deve renderizar <SlideOverDialog id="agi-evidence-inspector" ...>',
+  );
+  assert.equal(
+    evidenceDialogMatch[0].includes('returnFocusTo={evidenceTriggerRef}'),
+    false,
+    'SlideOverDialog #agi-evidence-inspector deve delegar o retorno de foco ao SlideOverDialog sem returnFocusTo={evidenceTriggerRef}',
   );
   assert.match(
-    assistenteSrc,
-    /function\s+openEvidenceInspector\([^)]*triggerEl\?:\s*HTMLButtonElement\s*\|\s*null[^)]*\)\s*\{[\s\S]*?evidenceTriggerRef\.current\s*=\s*triggerEl/,
-    'openEvidenceInspector deve gravar evidenceTriggerRef.current com o botão clicado (triggerEl)',
+    slideOverSrc,
+    /onOpenAutoFocus=\{[\s\S]*?document\.activeElement[\s\S]*?capturedTriggerRef\.current\s*=/,
+    'components/slide-over-dialog.tsx deve capturar document.activeElement em capturedTriggerRef dentro de onOpenAutoFocus',
   );
   assert.match(
-    assistenteSrc,
-    /<SlideOverDialog[\s\S]*?id="agi-evidence-inspector"[\s\S]*?returnFocusTo=\{evidenceTriggerRef\}/,
-    'SlideOverDialog #agi-evidence-inspector deve manter returnFocusTo={evidenceTriggerRef}',
+    slideOverSrc,
+    /onCloseAutoFocus=\{[\s\S]*?capturedTriggerRef\.current[\s\S]*?returnFocusTo\?\.current[\s\S]*?target\.focus\(\)/,
+    'components/slide-over-dialog.tsx deve restaurar foco em onCloseAutoFocus usando capturedTriggerRef com returnFocusTo como fallback',
   );
 });
 
