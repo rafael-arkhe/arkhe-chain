@@ -1326,7 +1326,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="dims">
-                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -1359,7 +1359,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="trace">
-                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -1459,7 +1459,7 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </Tabs.List>
 
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <div className="usf-split" style={{ marginTop: 16 }}>
                   <div>
                     <Tabs.Content value="hierarchy">
                       <div className="usf-table-wrap">
@@ -1909,7 +1909,7 @@ function UsfUnifiedStudioContent() {
                   </Tabs.Trigger>
                 </Tabs.List>
 
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <div className="usf-split" style={{ marginTop: 16 }}>
                   <div className="usf-table-wrap">
                     <Tabs.Content value="artifacts">
                       <table className="usf-table">
@@ -2196,7 +2196,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="fs">
-                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                  <div className="usf-form-stack" style={{ marginTop: 16 }}>
                   <div className="usf-filters" role="group" aria-label="Filtrar testes FS por categoria">
                     {FS_CAT_FILTERS.map(([cat, label]) => (
                       <button
@@ -2266,7 +2266,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="neg">
-                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                  <div className="usf-form-stack" style={{ marginTop: 16 }}>
                   <div className="usf-toolbar">
                     <div className="usf-filters" role="group" aria-label="Filtrar vetores NEG por grupo">
                       {NEG_BUCKET_FILTERS.map(([bucket, label]) => (
@@ -2388,7 +2388,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="profiles">
-                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2673,7 +2673,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="principals">
-                  <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div className="usf-split" style={{ marginTop: 16 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2713,7 +2713,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="roots">
-                  <div className="development-grid" style={{ marginTop: 14 }}>
+                  <div className="development-grid" style={{ marginTop: 16 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2760,7 +2760,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="tests">
-                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2868,7 +2868,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="envelope">
-                  <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div className="usf-split" style={{ marginTop: 16 }}>
                   <div className="usf-form-stack">
                     <div className="usf-toolbar">
                       <label htmlFor="usf-rpc-preset">
@@ -2979,7 +2979,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="transfer">
-                  <div className="development-grid" style={{ marginTop: 14 }}>
+                  <div className="development-grid" style={{ marginTop: 16 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -3024,7 +3024,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="limits">
-                  <div className="development-grid" style={{ marginTop: 14 }}>
+                  <div className="development-grid" style={{ marginTop: 16 }}>
                   <div
                     className="usf-table-wrap"
                     tabIndex={0}

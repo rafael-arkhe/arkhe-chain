@@ -352,15 +352,15 @@ export default function Assistant() {
             style={{
               border: '1px solid var(--arkhe-border-strong, #64748b)',
               borderRadius: 8,
-              padding: '12px 14px',
+              padding: '12px 16px',
               marginBottom: 16,
               background: 'var(--surface)',
             }}
           >
-            <legend style={{ fontSize: 12, fontWeight: 700, padding: '0 6px' }}>
+            <legend style={{ fontSize: 13, fontWeight: 700, padding: '0 8px' }}>
               Runtime local obrigatório (fail-closed · somente loopback)
             </legend>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
               {COGNITIVE_RUNTIME_IDS.map(runtimeId => {
                 const descriptor = COGNITIVE_RUNTIMES[runtimeId];
                 const health = runtimeHealth[runtimeId];
@@ -372,7 +372,7 @@ export default function Assistant() {
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 8,
-                      padding: '6px 10px',
+                      padding: '8px 12px',
                       borderRadius: 6,
                       border: isSelected
                         ? '2px solid var(--accent, var(--arkhe-primary))'
@@ -392,7 +392,7 @@ export default function Assistant() {
                     </button>
                     <span
                       data-testid={`runtime-health-${runtimeId}`}
-                      style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}
+                      style={{ fontSize: 13, fontVariantNumeric: 'tabular-nums' }}
                     >
                       {health.status === 'healthy'
                         ? 'Saudável'
@@ -418,7 +418,7 @@ export default function Assistant() {
                 </button>
               ) : null}
             </div>
-            <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--text-secondary)' }} role="status" aria-live="polite">
+            <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--text-secondary)' }} role="status" aria-live="polite">
               {selectedRuntime
                 ? runtimeHealth[selectedRuntime].detailPtBr
                 : 'Nenhum runtime selecionado. Escolha BitLLM (127.0.0.1:7778) ou Ollama local e aguarde o health check para habilitar o envio.'}
@@ -477,9 +477,9 @@ export default function Assistant() {
                     role="alert"
                     data-testid="dpg-s1-reject-banner"
                     style={{
-                      marginTop: 10,
-                      marginBottom: 10,
-                      padding: '10px 12px',
+                      marginTop: 12,
+                      marginBottom: 12,
+                      padding: 12,
                       borderRadius: 6,
                       border: '1px solid var(--danger)',
                       background: 'var(--status-error-bg)',
@@ -490,7 +490,7 @@ export default function Assistant() {
                       <AlertOctagon size={16} aria-hidden="true" />
                       <span>DPG · S1 {message.dpgReject.code}</span>
                     </div>
-                    <p style={{ margin: '6px 0 0', color: 'var(--status-error-fg)' }}>{message.dpgReject.reason_pt_br}</p>
+                    <p style={{ margin: '8px 0 0', color: 'var(--status-error-fg)' }}>{message.dpgReject.reason_pt_br}</p>
                   </div>
                 ) : null}
 
@@ -512,9 +512,9 @@ export default function Assistant() {
                   <details
                     data-testid="composer-reasoning-details"
                     style={{
-                      marginTop: 10,
-                      marginBottom: 10,
-                      padding: '8px 10px',
+                      marginTop: 12,
+                      marginBottom: 12,
+                      padding: '8px 12px',
                       borderRadius: 6,
                       border: '1px solid var(--arkhe-border-strong, #64748b)',
                       background: 'var(--surface)',
@@ -533,19 +533,19 @@ export default function Assistant() {
                 {message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0 ? (
                   <ul
                     data-testid="composer-tool-calls"
-                    style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 6 }}
+                    style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 8 }}
                   >
                     {message.toolCalls.map(tc => (
                       <li
                         key={tc.call_id}
                         style={{
-                          fontSize: 12,
-                          padding: '3px 8px',
+                          fontSize: 13,
+                          padding: '4px 8px',
                           borderRadius: 4,
                           border: '1px solid var(--arkhe-border-strong, #64748b)',
                           display: 'inline-flex',
                           alignItems: 'center',
-                          gap: 6,
+                          gap: 8,
                         }}
                       >
                         <Wrench size={12} aria-hidden="true" />
@@ -563,7 +563,7 @@ export default function Assistant() {
                 {message.role === 'assistant' && message.citations && message.citations.length > 0 ? (
                   <div
                     data-testid="composer-citations-list"
-                    style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}
+                    style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}
                   >
                     {message.citations.map(citation => (
                       <button
@@ -572,7 +572,7 @@ export default function Assistant() {
                         className="button secondary"
                         data-testid="composer-citation-badge"
                         onClick={() => openEvidenceInspector(citation, message.requestId)}
-                        style={{ fontSize: 12, padding: '4px 10px' }}
+                        style={{ fontSize: 13, padding: '4px 12px' }}
                       >
                         <Link2 size={13} aria-hidden="true" />
                         <span>
@@ -591,7 +591,7 @@ export default function Assistant() {
                       flexWrap: 'wrap',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      gap: 10,
+                      gap: 12,
                       marginTop: 12,
                     }}
                   >
@@ -648,7 +648,7 @@ export default function Assistant() {
                 <span
                   id="prompt-shortcut-hint"
                   style={{
-                    fontSize: 12,
+                    fontSize: 13,
                     color: 'var(--text-secondary)',
                     display: 'inline-flex',
                     flexWrap: 'wrap',
@@ -660,9 +660,9 @@ export default function Assistant() {
                   <kbd
                     style={{
                       fontFamily: 'inherit',
-                      fontSize: 11,
+                      fontSize: 13,
                       fontWeight: 600,
-                      padding: '1px 5px',
+                      padding: '0 4px',
                       borderRadius: 4,
                       border: '1px solid var(--border-control)',
                       background: 'var(--surface)',
@@ -675,9 +675,9 @@ export default function Assistant() {
                   <kbd
                     style={{
                       fontFamily: 'inherit',
-                      fontSize: 11,
+                      fontSize: 13,
                       fontWeight: 600,
-                      padding: '1px 5px',
+                      padding: '0 4px',
                       borderRadius: 4,
                       border: '1px solid var(--border-control)',
                       background: 'var(--surface)',
@@ -712,7 +712,7 @@ export default function Assistant() {
               <h2 style={{ margin: 0, fontSize: 16 }}>WormGraph (NEG) + Timeline Causal JCS (RFC 8785)</h2>
             </div>
 
-            <div role="tablist" aria-label="Abas de auditoria causal" style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+            <div role="tablist" aria-label="Abas de auditoria causal" style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
               <button
                 type="button"
                 role="tab"
@@ -739,7 +739,7 @@ export default function Assistant() {
 
             {causalDrawerTab === 'wormgraph' ? (
               <div id="panel-wormgraph-neg" role="tabpanel" aria-labelledby="tab-wormgraph-neg">
-                <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
                   {(['NEG', 'POS', 'ALL'] as const).map(pol => (
                     <button
                       key={pol}
@@ -748,7 +748,7 @@ export default function Assistant() {
                       aria-pressed={wormPolarityFilter === pol}
                       data-testid={`wormgraph-filter-${pol}`}
                       onClick={() => setWormPolarityFilter(pol)}
-                      style={{ fontSize: 12, padding: '4px 8px' }}
+                      style={{ fontSize: 13, padding: '4px 8px' }}
                     >
                       {pol === 'ALL' ? 'Todos' : pol}
                     </button>
@@ -765,10 +765,10 @@ export default function Assistant() {
                         key={`${edge.node_id}-${edge.parent_jcs_sha256}`}
                         data-testid={`wormgraph-edge-${edge.polarity}`}
                         style={{
-                          padding: '8px 10px',
+                          padding: '8px 12px',
                           borderRadius: 6,
                           border: edge.polarity === 'NEG' ? '1px solid var(--danger)' : '1px solid var(--arkhe-border-strong, #64748b)',
-                          fontSize: 12,
+                          fontSize: 13,
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
@@ -791,9 +791,9 @@ export default function Assistant() {
                     Nenhuma evidência RFC 8785 JCS registrada nesta sessão.
                   </p>
                 ) : (
-                  <ol style={{ paddingLeft: 18, margin: 0, display: 'grid', gap: 8 }}>
+                  <ol style={{ paddingLeft: 16, margin: 0, display: 'grid', gap: 8 }}>
                     {allCitations.map(citation => (
-                      <li key={`${citation.jcs_sha256}-${citation.source_uri}`} style={{ fontSize: 12 }}>
+                      <li key={`${citation.jcs_sha256}-${citation.source_uri}`} style={{ fontSize: 13 }}>
                         <div>
                           <strong>{citation.source_uri}</strong> · {citation.signature_status}
                         </div>
@@ -868,11 +868,11 @@ export default function Assistant() {
             ) : null}
             <pre
               style={{
-                padding: 10,
+                padding: 12,
                 borderRadius: 6,
                 background: 'var(--surface)',
                 border: '1px solid var(--arkhe-border-strong, #64748b)',
-                fontSize: 12,
+                fontSize: 13,
                 overflowX: 'auto',
               }}
             >
