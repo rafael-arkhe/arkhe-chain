@@ -416,7 +416,7 @@ class RepoHygieneGuardTests(unittest.TestCase):
             )
         )
         self.assertTrue(crh.is_regex_dollar_guard_target("scripts/verify_example.py"))
-        self.assertTrue(crh.is_regex_dollar_guard_target("orch_m1_m4_recovery_v0617.py"))
+        self.assertTrue(crh.is_regex_dollar_guard_target("scripts/orch_m1_m4_recovery_v0617.py"))
         self.assertFalse(crh.is_regex_dollar_guard_target("scripts/other_helper.py"))
 
         hits = crh.find_unsafe_regex_dollar_match_in_source(

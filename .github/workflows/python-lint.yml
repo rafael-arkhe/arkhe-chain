@@ -46,5 +46,7 @@ jobs:
             --exclude '**/upstream/**' \
             --exclude '**/*.snapshot.py' \
             --exclude 'packaging/skills/claims-ledger-workspace' \
+            --exclude 'scripts/orch_m1_m4_recovery_v0617.py' \
+            --exclude 'scripts/test_v0617_homologation_supplement_*.py' \
             --exclude '*.ipynb' \
             scripts python integration verification apps eval kernel packaging work

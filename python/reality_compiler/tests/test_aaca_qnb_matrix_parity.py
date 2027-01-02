@@ -468,6 +468,36 @@ def test_validate_matrix_rejects_integration_mapping_and_d04_agi_dependency_muta
         validator.validate_matrix(missing_domain)
 
 
+def test_validate_matrix_rejects_missing_or_invalid_experiment_subdomain_id() -> None:
+    """Falha fail-closed quando `$.experiments[*].subdomain_id` está ausente, vazio ou fora de QNB-01..QNB-08."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. subdomain_id ausente
+    missing_subdomain = copy.deepcopy(matrix)
+    del missing_subdomain["experiments"][0]["subdomain_id"]
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(missing_subdomain)
+
+    # 2. subdomain_id vazio
+    empty_subdomain = copy.deepcopy(matrix)
+    empty_subdomain["experiments"][0]["subdomain_id"] = "   "
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(empty_subdomain)
+
+    # 3. subdomain_id fora da matriz fechada QNB-01..QNB-08
+    out_of_matrix = copy.deepcopy(matrix)
+    out_of_matrix["experiments"][0]["subdomain_id"] = "QNB-99"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(out_of_matrix)
+
+    # 4. subdomain_id contaminado com namespace de experimento (QNB-BENCH-01)
+    wrong_namespace = copy.deepcopy(matrix)
+    wrong_namespace["experiments"][0]["subdomain_id"] = "QNB-BENCH-01"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(wrong_namespace)
+
+
 def test_validate_matrix_rejects_experiment_subdomain_id_and_namespace_collision() -> None:
     """Falha fail-closed para `subdomain_id` ausente/inválido ou colisão semântica `QNB-01` em `experiments`."""
     validator = AacaQnbMatrixValidator()

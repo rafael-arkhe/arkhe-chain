@@ -3,7 +3,7 @@
 Implementação estritamente ``stdlib-only`` e sem usos de ``assert`` (100% segura sob ``python -O``)
 no Reality Compiler (``yCnepnbMC1c``), cruzando perfis físicos/estatísticos do domínio ``D02`` com
 a matriz normativa fechada ``AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` (subdomínios ``QNB-01..QNB-08``
-e bancadas experimentais ``QNB-BENCH-01..QNB-BENCH-08``):
+e experimentos ``QNB-BENCH-01..QNB-BENCH-08``):
 
 - Preserva as travas normativas ``IMPLEMENTATION = NOT_APPLICABLE``, ``SPECIFICATION = NOT_FROZEN``
   e ``authority_eligible = False`` (``QNB-I02``);
