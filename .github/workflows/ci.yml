@@ -120,7 +120,7 @@ jobs:
       - run: python scripts/record_gate.py sensitive-port-exposure -- python scripts/check_sensitive_port_exposure.py
       - run: python scripts/record_gate.py sensitive-port-exposure-tests -- uv run --frozen --no-sync pytest tests/test_sensitive_port_exposure.py -v
       - run: python scripts/record_gate.py static -- make verify-static
-      - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
+      - run: python scripts/record_gate.py artifact-vectors -- python -O verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py agi-params-sync -- python scripts/sync_agi_params.py --check
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
@@ -819,7 +819,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - name: Run repository hygiene guard
-        run: python3 tools/scripts/check_repo_hygiene.py
+        run: python3 -O tools/scripts/check_repo_hygiene.py
 
   postgres-wormgraph-runtime:
     runs-on: ubuntu-latest

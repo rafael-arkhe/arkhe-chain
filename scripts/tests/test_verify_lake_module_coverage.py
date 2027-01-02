@@ -295,6 +295,30 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
             r'printf\s+\'%s\\n\'\s+"\$axioms_out"\s*\|\s*python3\s+-\s+<<\'PY\'\n(.*?)\n\s*PY\b',
             re.DOTALL,
         )
+        valid_axioms_output = (
+            "'Boundary.BoundarySystem.cycle_reduces_stress' depends on axioms: "
+            "[propext, Classical.choice, Quot.sound]\n"
+            "'Boundary.agi_kernel_safety_margin_and_utility_drop_bounds' depends on axioms:\n"
+            "  [propext,\n"
+            "   Classical.choice,\n"
+            "   Quot.sound]\n"
+            "'LLM.cosine_self' does not depend on any axioms\n"
+        )
+        rejected_samples = {
+            "sorryAx": "'AGI.demo' depends on axioms: [propext, sorryAx]\n",
+            "Lean.ofReduceBool": (
+                "'AGI.demo' depends on axioms: [propext, Lean.ofReduceBool]\n"
+            ),
+            "Lean.trustCompiler": (
+                "'AGI.demo' depends on axioms: [propext, Lean.trustCompiler]\n"
+            ),
+            "non-standard": (
+                "'AGI.demo' depends on axioms: [propext, Custom.uncheckedAxiom]\n"
+            ),
+            "empty": "",
+            "unexpected-line": "warning: declaration uses 'sorry'\n",
+        }
+
         for workflow_name, workflow_text in (
             ("formal.yml", formal_yml),
             ("monorepo-ci.yml", monorepo_yml),
@@ -335,7 +359,11 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
                     "Lean.ofReduceBool",
                     "Lean.trustCompiler",
                 ):
-                    self.assertIn(required_token, workflow_text)
+                    self.assertIn(
+                        required_token,
+                        workflow_text,
+                        msg=f"{workflow_name} deve referenciar {required_token} no filtro de #print axioms",
+                    )
 
                 match = inline_py_re.search(workflow_text)
                 self.assertIsNotNone(
@@ -345,29 +373,20 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
                 assert match is not None
                 checker_script = textwrap.dedent(match.group(1))
 
-                valid_out = (
-                    "'AGI.validateState_refines_agi_invariant' depends on axioms: "
-                    "[propext, Classical.choice, Quot.sound]\n"
-                    "'AGIKernel.validateStateC_sound' does not depend on any axioms\n"
-                )
                 ok_proc = subprocess.run(
                     [sys.executable, "-c", checker_script],
-                    input=valid_out,
+                    input=valid_axioms_output,
                     text=True,
                     capture_output=True,
                     check=False,
                 )
-                self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr or ok_proc.stdout)
+                self.assertEqual(
+                    ok_proc.returncode,
+                    0,
+                    msg=f"{workflow_name} rejeitou axiomas padrão válidos: {ok_proc.stderr or ok_proc.stdout}",
+                )
 
-                bad_inputs = {
-                    "sorryAx": "'T.a' depends on axioms: [propext, sorryAx]\n",
-                    "Lean.ofReduceBool": "'T.a' depends on axioms: [propext, Lean.ofReduceBool]\n",
-                    "Lean.trustCompiler": "'T.a' depends on axioms: [Lean.trustCompiler]\n",
-                    "custom_axiom": "'T.a' depends on axioms: [propext, Custom.untrustedAxiom]\n",
-                    "empty_output": "",
-                    "no_axiom_lines": "'T.a' does not depend on any axioms\n",
-                }
-                for case_name, bad_payload in bad_inputs.items():
+                for case_name, bad_payload in rejected_samples.items():
                     bad_proc = subprocess.run(
                         [sys.executable, "-c", checker_script],
                         input=bad_payload,
@@ -380,6 +399,19 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
                         0,
                         msg=f"{workflow_name} deveria falhar fechado para o caso '{case_name}'",
                     )
+
+        check_re = re.compile(r"^\s*#check\b", re.MULTILINE)
+        lean_dir = ROOT / "formal" / "lean-llm-agi"
+        offending_checks: list[str] = []
+        for lean_file in sorted(lean_dir.glob("*.lean")):
+            content = lean_file.read_text(encoding="utf-8")
+            if check_re.search(content):
+                offending_checks.append(lean_file.name)
+        self.assertEqual(
+            offending_checks,
+            [],
+            msg=f"Diretivas #check proibidas encontradas em formal/lean-llm-agi: {offending_checks}",
+        )
 
 
 if __name__ == "__main__":

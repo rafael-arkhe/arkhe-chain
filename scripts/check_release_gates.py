@@ -76,6 +76,7 @@ from release_governance_contract import (  # noqa: E402
     WINDOWS_RELEASE_WORKFLOW_REL,
 )
 from verify_federation_contract import loads_strict_json_object  # noqa: E402
+from verify_release_evidence import HEX64_RE  # noqa: E402
 
 STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
@@ -133,7 +134,6 @@ FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS: tuple[str, ...] = (
 )
 MIN_LANDLOCK_ABI_VERSION = 4
 ZERO_SHA256 = "0" * 64
-HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 REQUIRED_SANDBOX_QUALIFICATION_FIELDS: tuple[str, ...] = (
     "schema",
@@ -1573,14 +1573,14 @@ def _parse_workflow_jobs(workflow_text: str) -> dict[str, str]:
     for raw_line in workflow_text.splitlines():
         stripped = raw_line.strip()
         if not in_jobs:
-            if re.match(r"^jobs:\s*(?:#.*)?$", raw_line):
+            if re.fullmatch(r"\Ajobs:\s*(?:#.*)?\Z", raw_line):
                 in_jobs = True
             continue
 
         if raw_line and not raw_line[0].isspace() and not stripped.startswith("#"):
             break
 
-        job_match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", raw_line)
+        job_match = re.fullmatch(r"\A  ([A-Za-z0-9_-]+):\s*(?:#.*)?\Z", raw_line)
         if job_match:
             current_job = job_match.group(1)
             jobs[current_job] = []
@@ -1596,24 +1596,24 @@ def _extract_job_needs(job_block: str) -> list[str]:
     """Extrai a lista de dependências `needs:` declaradas em um bloco de job YAML."""
     lines = job_block.splitlines()
     for idx, line in enumerate(lines):
-        inline_list = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
+        inline_list = re.fullmatch(r"\A    needs:\s*\[([^\]]*)\]\s*(?:#.*)?\Z", line)
         if inline_list:
             return [
                 item.strip().strip("'\"")
                 for item in inline_list.group(1).split(",")
                 if item.strip().strip("'\"")
             ]
-        inline_scalar = re.match(r"^    needs:\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?$", line)
+        inline_scalar = re.fullmatch(r"\A    needs:\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?\Z", line)
         if inline_scalar:
             val = inline_scalar.group(1).strip("'\"")
             return [val] if val else []
-        if re.match(r"^    needs:\s*(?:#.*)?$", line):
+        if re.fullmatch(r"\A    needs:\s*(?:#.*)?\Z", line):
             needs: list[str] = []
             for subline in lines[idx + 1 :]:
                 stripped = subline.strip()
                 if not stripped or stripped.startswith("#"):
                     continue
-                item_match = re.match(r"^      -\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?$", subline)
+                item_match = re.fullmatch(r"\A      -\s*([A-Za-z0-9_'\".-]+)\s*(?:#.*)?\Z", subline)
                 if item_match:
                     needs.append(item_match.group(1).strip("'\""))
                     continue
@@ -1654,7 +1654,7 @@ def _job_invokes_release_publish(job_block: str) -> bool:
 
 def _job_targets_production(job_block: str, workflow_text: str) -> bool:
     for raw_line in job_block.splitlines():
-        env_match = re.match(r"^    environment:\s*(.+?)\s*(?:#.*)?$", raw_line)
+        env_match = re.fullmatch(r"\A    environment:\s*(.+?)\s*(?:#.*)?\Z", raw_line)
         if not env_match:
             continue
         env_val = env_match.group(1).strip().strip("'\"")

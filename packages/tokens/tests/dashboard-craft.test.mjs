@@ -2649,3 +2649,103 @@ test('slop-gate.mjs --strict falha fechado ao detectar hex não contratado em st
     rmSync(goodFixtureDir, { recursive: true, force: true });
   }
 });
+
+test('slop-gate.mjs bloqueia travessão (—) em texto JSX/string de UI, mas ignora — dentro de comentários /* ... */ e // ...', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const commentsOnlyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-comments-'));
+  try {
+    writeFileSync(
+      join(commentsOnlyDir, 'LoopbackHelper.ts'),
+      [
+        '/**',
+        ' * Valida loopback local (`*.localhost` — RFC 6761) em modo fail-closed.',
+        ' */',
+        'export function formatHost(host: string): string {',
+        '  // Comentário inline com travessão — não é copy de UI',
+        "  /* Comentário de bloco — também não é copy de UI */",
+        "  const quoted = \"https://arkhe.local/ok\"; // sufixo — ignorado",
+        '  return `${host}:${quoted}`;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const commentsRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${commentsOnlyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      commentsRes.status,
+      0,
+      `slop-gate --strict deve ignorar travessão dentro de comentários /* ... */ e // ...; stdout=${commentsRes.stdout} stderr=${commentsRes.stderr}`,
+    );
+    assert.match(
+      commentsRes.stdout,
+      /em_dashes:\s*0\b/,
+      'comentários JSDoc/bloco/linha com travessão não devem incrementar em_dashes',
+    );
+  } finally {
+    rmSync(commentsOnlyDir, { recursive: true, force: true });
+  }
+
+  const jsxUiCopyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-jsx-'));
+  try {
+    writeFileSync(
+      join(jsxUiCopyDir, 'StatusNotice.tsx'),
+      [
+        'export function StatusNotice() {',
+        '  return <p>Verificação concluída — pronta para auditoria</p>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const jsxRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--report-only', '--skip-build', `--target=${jsxUiCopyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(jsxRes.status, 0, `report-only deve gerar relatório: ${jsxRes.stderr}`);
+    assert.match(
+      jsxRes.stdout,
+      /em_dashes:\s*1\b/,
+      'travessão em texto JSX de UI deve continuar sendo contabilizado em em_dashes',
+    );
+  } finally {
+    rmSync(jsxUiCopyDir, { recursive: true, force: true });
+  }
+
+  const stringUiCopyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-string-'));
+  try {
+    writeFileSync(
+      join(stringUiCopyDir, 'CopyBanner.tsx'),
+      [
+        'export function CopyBanner() {',
+        '  const label = "https://arkhe.local — aviso de interface";',
+        '  return <p>{label}</p>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const stringRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--report-only', '--skip-build', `--target=${stringUiCopyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(stringRes.status, 0, `report-only deve gerar relatório: ${stringRes.stderr}`);
+    assert.match(
+      stringRes.stdout,
+      /em_dashes:\s*1\b/,
+      'travessão em string de UI (mesmo após https://) deve continuar sendo contabilizado em em_dashes',
+    );
+  } finally {
+    rmSync(stringUiCopyDir, { recursive: true, force: true });
+  }
+});

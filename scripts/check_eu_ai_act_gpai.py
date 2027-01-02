@@ -682,7 +682,7 @@ def _validate_repo_relative_ref_with_anchor(
     content = target_file.read_text(encoding="utf-8", errors="replace")
     heading_slugs: set[str] = set()
     for line in content.splitlines():
-        match = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        match = re.fullmatch(r"\A\s{0,3}#{1,6}\s+(.+?)\s*#*\s*\Z", line)
         if not match:
             continue
         slug = _github_heading_slug(match.group(1))
@@ -1151,11 +1151,9 @@ _STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
 def _is_non_zero_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
+    if not isinstance(value, str) or SHA256_HEX_RE.fullmatch(value) is None:
         return False
-    if value == "0" * 64:
-        return False
-    return all(ch in _STRICT_HEX_LOWER_CHARS for ch in value)
+    return value != "0" * 64
 
 
 def _validate_training_data_provenance_and_datacard(

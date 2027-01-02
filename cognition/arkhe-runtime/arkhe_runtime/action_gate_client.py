@@ -985,9 +985,20 @@ def validate_inference_envelope(
     envelope assinado (`seed`, `quantization_profile`, `workload_id`, `hardware_quote` e
     `envelope_sig`).
     """
-    proposal_hash = normalize_bytes32_strict(envelope.proposal_hash)
-    model_id = normalize_bytes32_strict(envelope.model_id)
-    seed = normalize_bytes32_strict(envelope.seed)
+
+    def _normalize_bytes32_no_whitespace(value: str | None) -> str | None:
+        if not isinstance(value, str) or any(ch.isspace() for ch in value):
+            return None
+        return normalize_bytes32_strict(value)
+
+    def _normalize_evm_address_no_whitespace(value: str | None) -> str | None:
+        if not isinstance(value, str) or any(ch.isspace() for ch in value):
+            return None
+        return normalize_evm_address_strict(value)
+
+    proposal_hash = _normalize_bytes32_no_whitespace(envelope.proposal_hash)
+    model_id = _normalize_bytes32_no_whitespace(envelope.model_id)
+    seed = _normalize_bytes32_no_whitespace(envelope.seed)
     if (
         proposal_hash is None
         or proposal_hash == ZERO_BYTES32_HEX
@@ -1003,7 +1014,7 @@ def validate_inference_envelope(
         )
 
     if expected_proposal_hash is not None:
-        norm_expected_prop = normalize_bytes32_strict(expected_proposal_hash)
+        norm_expected_prop = _normalize_bytes32_no_whitespace(expected_proposal_hash)
         if norm_expected_prop is None or proposal_hash != norm_expected_prop:
             return EnvelopeValidationResult(
                 valid=False,
@@ -1012,7 +1023,7 @@ def validate_inference_envelope(
             )
 
     if expected_model_id is not None:
-        norm_expected_mid = normalize_bytes32_strict(expected_model_id)
+        norm_expected_mid = _normalize_bytes32_no_whitespace(expected_model_id)
         if norm_expected_mid is None or model_id != norm_expected_mid:
             return EnvelopeValidationResult(
                 valid=False,
@@ -1094,8 +1105,8 @@ def validate_inference_envelope(
         )
 
     receipt = envelope.receipt
-    weights_hex = normalize_bytes32_strict(envelope.weights_sha256)
-    receipt_weights_hex = normalize_bytes32_strict(receipt.weights)
+    weights_hex = _normalize_bytes32_no_whitespace(envelope.weights_sha256)
+    receipt_weights_hex = _normalize_bytes32_no_whitespace(receipt.weights)
     if (
         weights_hex is None
         or weights_hex == ZERO_BYTES32_HEX
@@ -1109,7 +1120,7 @@ def validate_inference_envelope(
             detail="weights_sha256 ausente, zerado ou divergente entre envelope e recibo",
         )
 
-    response_sha = normalize_bytes32_strict(receipt.response_sha256)
+    response_sha = _normalize_bytes32_no_whitespace(receipt.response_sha256)
     if (
         not isinstance(receipt.response_bytes, (bytes, bytearray))
         or len(receipt.response_bytes) == 0
@@ -1150,9 +1161,9 @@ def validate_inference_envelope(
             detail="accounted_tokens diverge da fórmula canônica prompt_tokens // 4 + completion_tokens",
         )
 
-    client_signer = normalize_evm_address_strict(receipt.client_signer)
-    server_signer = normalize_evm_address_strict(receipt.server_signer)
-    envelope_signer = normalize_evm_address_strict(envelope.envelope_signer)
+    client_signer = _normalize_evm_address_no_whitespace(receipt.client_signer)
+    server_signer = _normalize_evm_address_no_whitespace(receipt.server_signer)
+    envelope_signer = _normalize_evm_address_no_whitespace(envelope.envelope_signer)
     if (
         client_signer is None
         or server_signer is None
@@ -1176,7 +1187,7 @@ def validate_inference_envelope(
         client_signer=client_signer,
         server_signer=server_signer,
     )
-    if normalize_bytes32_strict(envelope.receipt_digest) != expected_receipt_digest:
+    if _normalize_bytes32_no_whitespace(envelope.receipt_digest) != expected_receipt_digest:
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1206,7 +1217,7 @@ def validate_inference_envelope(
         hardware_quote=envelope.hardware_quote,
         receipt_digest=expected_receipt_digest,
     )
-    if normalize_bytes32_strict(envelope.envelope_digest) != expected_envelope_digest:
+    if _normalize_bytes32_no_whitespace(envelope.envelope_digest) != expected_envelope_digest:
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1235,7 +1246,7 @@ def validate_inference_envelope(
             detail="falha ao consultar ModelRegistry.modelWeightsHash",
         )
 
-    registered_weights = normalize_bytes32_strict(registered_raw)
+    registered_weights = _normalize_bytes32_no_whitespace(registered_raw)
     if (
         registered_weights is None
         or registered_weights == ZERO_BYTES32_HEX

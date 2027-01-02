@@ -83,7 +83,7 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     ): "Manual concurrent routing and chain status benchmark, not a PostgreSQL integration test",
 }
 
-IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
+IGNORE_ATTR_RE = re.compile(r"\A\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*\Z")
 FN_DECL_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 CARGO_TEST_RE = re.compile(r"\bcargo\s+test\b[^\n]*")
 PACKAGE_NAME_RE = re.compile(
@@ -242,7 +242,7 @@ def discover_ignored_tests(
         for target, path in rs_files:
             lines = path.read_text(encoding="utf-8").splitlines()
             for idx, line in enumerate(lines):
-                if not IGNORE_ATTR_RE.match(line):
+                if not IGNORE_ATTR_RE.fullmatch(line):
                     continue
                 fn_name = None
                 for lookahead in range(idx + 1, min(idx + 12, len(lines))):

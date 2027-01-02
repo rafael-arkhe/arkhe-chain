@@ -110,41 +110,68 @@ SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
 SOFTSPACE2_RESEAL_COMMAND = "python3 scripts/source_manifest.py --scope softspace2 --write"
 _HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
+# SSOT: rafael-arkhe/arkhe-os:docs/contracts/ARKHE-POLYGLOT-BASELINE-STATUS.json
+# Classes A-D (LANG-001..015); IMPLEMENTATION = NOT_AUTHORIZED, PARSERS = NOT_AUTHORIZED, FREEZE = NOT_AUTHORIZED.
 CANONICAL_LANGUAGE_INVENTORY: dict[str, tuple[str, frozenset[str]]] = {
-    "LANG-001": ("Rust", frozenset({".rs"})),
-    "LANG-002": ("Python", frozenset({".py", ".pyi"})),
-    "LANG-003": (
-        "TypeScript/JavaScript",
-        frozenset({".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"}),
-    ),
-    "LANG-004": ("Solidity", frozenset({".sol"})),
-    "LANG-005": ("Go", frozenset({".go"})),
-    "LANG-006": ("C/C++/CUDA/Arduino", frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".ino"})),
-    "LANG-007": ("Lean 4", frozenset({".lean"})),
-    "LANG-008": ("TLA+", frozenset({".tla"})),
-    "LANG-009": ("Shell/PowerShell/Batch", frozenset({".sh", ".ps1", ".bat"})),
-    "LANG-010": ("SQL", frozenset({".sql"})),
-    "LANG-011": ("C#", frozenset({".cs"})),
-    "LANG-012": ("Nix/IaC/Policy", frozenset({".nix", ".tf", ".hcl", ".rego"})),
-    "LANG-013": ("Web/Protobuf", frozenset({".html", ".css", ".proto"})),
-    "LANG-014": (
-        "Hardware/Quantum/Formal-DSL",
-        frozenset(
-            {".qasm", ".v", ".sv", ".vhd", ".cairo", ".pl", ".pro", ".prolog", ".scad", ".tcl"}
-        ),
-    ),
-    "LANG-015": (
-        "Integration/Domain-DSL",
-        frozenset({".cls", ".trigger", ".php", ".gd", ".shader", ".rhai", ".gradle", ".kts"}),
-    ),
+    "LANG-001": ("Go", frozenset({".go"})),
+    "LANG-002": ("Rust", frozenset({".rs"})),
+    "LANG-003": ("Python", frozenset({".py", ".pyi"})),
+    "LANG-004": ("Lean 4", frozenset({".lean"})),
+    "LANG-005": ("C", frozenset({".c", ".h"})),
+    "LANG-006": ("C++", frozenset({".cpp", ".hpp", ".cc", ".cxx", ".hh", ".hxx"})),
+    "LANG-007": ("TypeScript", frozenset({".ts", ".tsx", ".mts", ".cts"})),
+    "LANG-008": ("SQL", frozenset({".sql"})),
+    "LANG-009": ("SystemVerilog", frozenset({".sv", ".svh"})),
+    "LANG-010": ("Solidity", frozenset({".sol"})),
+    "LANG-011": ("Assembly", frozenset({".s", ".asm"})),
+    "LANG-012": ("Nix", frozenset({".nix"})),
+    "LANG-013": ("HCL", frozenset({".hcl", ".tf", ".tfvars"})),
+    "LANG-014": ("Bash", frozenset({".sh", ".bash"})),
+    "LANG-015": ("CUDA C++", frozenset({".cu", ".cuh"})),
 }
 
 CANONICAL_LANGUAGE_EXTENSIONS: frozenset[str] = frozenset(
     ext for _, exts in CANONICAL_LANGUAGE_INVENTORY.values() for ext in exts
 )
 
+# Legitimate auxiliary/domain DSL extensions present in the repository outside LANG-001..015.
+# Must never include any of the 9 excluded languages (e.g. Kotlin .kt/.kts).
+AUXILIARY_NON_BASELINE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".bat",
+        ".cairo",
+        ".cjs",
+        ".cls",
+        ".cs",
+        ".css",
+        ".gd",
+        ".gradle",
+        ".html",
+        ".ino",
+        ".js",
+        ".mjs",
+        ".php",
+        ".pl",
+        ".pro",
+        ".prolog",
+        ".proto",
+        ".ps1",
+        ".qasm",
+        ".rego",
+        ".rhai",
+        ".scad",
+        ".shader",
+        ".tcl",
+        ".tla",
+        ".trigger",
+        ".v",
+        ".vhd",
+    }
+)
+
 MONITORED_OUT_OF_INVENTORY_EXTENSIONS: frozenset[str] = frozenset(
     {
+        ".R",
         ".ada",
         ".clj",
         ".cob",
@@ -156,15 +183,22 @@ MONITORED_OUT_OF_INVENTORY_EXTENSIONS: frozenset[str] = frozenset(
         ".f90",
         ".fs",
         ".groovy",
+        ".hrl",
         ".hs",
         ".java",
         ".jl",
         ".kt",
+        ".kts",
+        ".lhs",
         ".lua",
         ".ml",
+        ".mli",
         ".nim",
         ".pas",
+        ".r",
         ".rb",
+        ".rmd",
+        ".sc",
         ".scala",
         ".swift",
         ".vb",

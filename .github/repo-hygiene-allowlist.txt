@@ -71,11 +71,13 @@ unsafe-pickle:cognition/arkhe-main/DeepInfer-main/tests/test_model_digest_boot.p
 # Stdlib-only Go module (zero external dependencies; versioned go.sum required by LANG-I06)
 zero-byte:evidence/aaca-evidence-api/go.sum
 
-# Reconciliação auditada do baseline poliglota (LANG-001..015): 5 arquivos Kotlin/Android
-# legítimos (Expo React Native em mobile/arkhe-field e ponte JNI em p2p/mobile/app).
-# Novos arquivos .kt ou extensões fora de LANG-001..015 falham fail-closed no CI.
+# Reconciliação auditada do baseline poliglota (LANG-001..015): 5 arquivos Kotlin/Android (.kt)
+# legítimos (Expo React Native em mobile/arkhe-field e ponte JNI em p2p/mobile/app) e
+# 1 script Gradle Kotlin (.kts) como exceção auditável provisória sob ADR-033.
+# Novos arquivos .kt/.kts ou extensões fora de LANG-001..015 falham fail-closed no CI.
 lang-inventory:mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainActivity.kt
 lang-inventory:mobile/arkhe-field/android/app/src/main/java/space/safecore/arkhe/field/MainApplication.kt
+lang-inventory:p2p/mobile/app/build.gradle.kts
 lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/attestation/StrongBoxAttestation.kt
 lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/mmr/LocalMmr.kt
 lang-inventory:p2p/mobile/app/src/main/java/space/arkhe/mobile/wer/MobileWerManager.kt

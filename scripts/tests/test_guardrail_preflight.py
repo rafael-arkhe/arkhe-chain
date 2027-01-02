@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -457,6 +458,113 @@ class GuardrailPreflightCiParityTests(unittest.TestCase):
             msg="guardrail_preflight.main deve executar scripts/check_boundaries.py.",
         )
         self.assertIn("cognition-boundaries", stderr.getvalue())
+
+    def test_ruff_up017_step_is_registered_matches_workflow_and_fail_closed(self) -> None:
+        workflow_path = ROOT / ".github" / "workflows" / "python-lint.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        workflow_cmds = [
+            shlex.split(cmd_line)
+            for _line_no, cmd_line in gp._join_continued_lines(workflow_text)
+            if cmd_line.startswith("ruff check ") and "UP017" in cmd_line
+        ]
+        self.assertEqual(
+            len(workflow_cmds),
+            1,
+            msg=(
+                "Esperado exatamente um comando `ruff check ... UP017` em "
+                f".github/workflows/python-lint.yml, encontrado: {workflow_cmds!r}"
+            ),
+        )
+        expected_cmd = workflow_cmds[0]
+
+        steps = dict(gp.PREFLIGHT_STEPS)
+        self.assertIn(
+            "ruff-up017",
+            steps,
+            msg=(
+                "guardrail_preflight.PREFLIGHT_STEPS deve registrar o passo 'ruff-up017' "
+                "espelhando .github/workflows/python-lint.yml."
+            ),
+        )
+        self.assertEqual(
+            steps["ruff-up017"],
+            expected_cmd,
+            msg=(
+                "Passo 'ruff-up017' em guardrail_preflight.PREFLIGHT_STEPS deve ter paridade "
+                "exata de flags, excludes e diretórios com .github/workflows/python-lint.yml."
+            ),
+        )
+
+        governance_wf_text = (
+            ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "ruff==0.17.6",
+            governance_wf_text,
+            msg=(
+                "governance-meta-gate.yml deve instalar ruff==0.17.6 antes de executar "
+                "tools/scripts/guardrail_preflight.py."
+            ),
+        )
+
+        invoked_cmds: list[list[str]] = []
+
+        def _fake_run_fail(
+            cmd: list[str], *, cwd: Path, check: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            invoked_cmds.append(list(cmd))
+            rc = 1 if cmd[:2] == ["ruff", "check"] else 0
+            return subprocess.CompletedProcess(args=cmd, returncode=rc)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(gp, "validate_cargo_tomls", return_value=0),
+            mock.patch.object(gp, "validate_ci_guardrail_parity", return_value=0),
+            mock.patch.object(gp, "validate_harness_manifest", return_value=0),
+            mock.patch.object(gp.subprocess, "run", side_effect=_fake_run_fail),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = gp.main(["--root", str(ROOT)])
+
+        self.assertEqual(
+            rc,
+            1,
+            msg="guardrail_preflight.py deve falhar em modo fail-closed quando ruff-up017 retornar erro.",
+        )
+        self.assertIn(
+            expected_cmd,
+            invoked_cmds,
+            msg="guardrail_preflight.main deve executar o comando ruff-up017.",
+        )
+        self.assertIn("ruff-up017", stderr.getvalue())
+
+        def _fake_run_missing(
+            cmd: list[str], *, cwd: Path, check: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["ruff", "check"]:
+                raise FileNotFoundError("ruff")
+            return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+        stdout_missing = io.StringIO()
+        stderr_missing = io.StringIO()
+        with (
+            mock.patch.object(gp, "validate_cargo_tomls", return_value=0),
+            mock.patch.object(gp, "validate_ci_guardrail_parity", return_value=0),
+            mock.patch.object(gp, "validate_harness_manifest", return_value=0),
+            mock.patch.object(gp.subprocess, "run", side_effect=_fake_run_missing),
+            contextlib.redirect_stdout(stdout_missing),
+            contextlib.redirect_stderr(stderr_missing),
+        ):
+            rc_missing = gp.main(["--root", str(ROOT)])
+
+        self.assertEqual(
+            rc_missing,
+            1,
+            msg="guardrail_preflight.py deve falhar em modo fail-closed quando executável ruff estiver ausente.",
+        )
+        self.assertIn("ruff-up017", stderr_missing.getvalue())
 
 
 if __name__ == "__main__":
