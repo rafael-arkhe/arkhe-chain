@@ -595,7 +595,7 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"Campo '{field_name}' deve ser string hexadecimal de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if len(cleaned) != length or cleaned == "0" * length:

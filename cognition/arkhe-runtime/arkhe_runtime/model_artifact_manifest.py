@@ -472,7 +472,11 @@ class NegativeBenchmarkReport:
             ) from exc
 
         parsed_class = parse_expressivity_class(self.expressivity_class, required=True)
-        assert parsed_class is not None
+        if parsed_class is None:
+            raise ModelArtifactManifestError(
+                "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+                reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+            )
 
         measured_accuracy = _require_unit_interval_float(
             self.measured_accuracy, "measured_accuracy"
@@ -660,7 +664,11 @@ def evaluate_permutation_composition_gate(
       `claims_permutation_composition=True` sob `TC0` (sem estado explícito) bloqueia a promoção.
     """
     parsed_class = parse_expressivity_class(expressivity_class, required=True)
-    assert parsed_class is not None
+    if parsed_class is None:
+        raise ModelArtifactManifestError(
+            "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+            reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+        )
 
     if negative_benchmark_report is None:
         raise ModelArtifactManifestError(
@@ -889,7 +897,7 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"Campo '{field_name}' deve ser string hexadecimal de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     if cleaned.startswith("0x") and length == 64:
         cleaned = cleaned[2:]
     if len(cleaned) != length:
@@ -1494,7 +1502,11 @@ class ModelArtifactManifest:
             payload["open_weight_bundle"] = bundle_dict
         if self.expressivity_class is not None:
             parsed_expr = parse_expressivity_class(self.expressivity_class, required=True)
-            assert parsed_expr is not None
+            if parsed_expr is None:
+                raise ModelArtifactManifestError(
+                    "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+                    reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+                )
             payload["expressivity_class"] = parsed_expr.value
         return payload
 
