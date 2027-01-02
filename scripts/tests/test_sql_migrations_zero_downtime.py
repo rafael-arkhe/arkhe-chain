@@ -498,6 +498,16 @@ $$ LANGUAGE plpgsql;
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
+        self.assertIn("ops/multicloud/evidence/requirements.txt", wf)
+        evidence_reqs = (ROOT / "ops/multicloud/evidence/requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        pglast_match = re.search(r"(?m)^pglast==(?P<major>\d+)\.(?P<minor>\d+)", evidence_reqs)
+        if pglast_match is None:
+            self.fail(
+                "ops/multicloud/evidence/requirements.txt deve fixar pglast>=7.0 para o job local-contracts"
+            )
+        self.assertGreaterEqual(int(pglast_match.group("major")), 7)
 
         pr_paths = set(self._extract_multicloud_pr_paths(wf))
 
@@ -2763,13 +2773,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.RULE_ENUM)
         self.assertEqual(linter.RULE_SQL_AST_BACKEND_REQUIRED, "SQL_AST_BACKEND_REQUIRED")
         self.assertEqual(linter.ENV_REQUIRE_SQL_AST, "ARKHE_REQUIRE_SQL_AST")
-        self.assertIn(linter.sql_ast_backend(), {"pglast", "fallback"})
-        if linter.require_sql_ast_enabled():
-            self.assertEqual(
-                linter.sql_ast_backend(),
-                "pglast",
-                "ARKHE_REQUIRE_SQL_AST=1 exige backend AST `pglast` ativo nos testes.",
-            )
+        self.assertEqual(linter.sql_ast_backend(), "pglast")
+        self.assertFalse(hasattr(linter, "_inspect_relational_ddl_fallback"))
 
         allow_sql = (
             "-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade legada documentada)\n"
@@ -2783,6 +2788,29 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, allowed)
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, allowed)
 
+    def test_fails_closed_when_pglast_is_unavailable(self) -> None:
+        probe = (
+            "import importlib.abc, sys\n"
+            "class _BlockPglast(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        if fullname == 'pglast' or fullname.startswith('pglast.'):\n"
+            "            raise ModuleNotFoundError(\"No module named 'pglast'\")\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockPglast())\n"
+            f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+            "import check_sql_migrations_zero_downtime\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0, "Import sem pglast deve falhar fechado (exit != 0)")
+        self.assertIn("ImportError", res.stderr)
+        self.assertIn("FAIL_CLOSED", res.stderr)
+        self.assertIn("pglast>=7.0", res.stderr)
+
     def test_rejects_timestamp_without_tz_and_fk_missing_on_delete(self) -> None:
         unsafe_sql = """
         -- zero-downtime-allow: BLOCKING_ALTER_COLUMN_TYPE (teste isolado de TIMESTAMP_WITHOUT_TZ)
@@ -2793,6 +2821,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             occurred_at timestamp NOT NULL,
             recorded_at timestamp(6) WITHOUT TIME ZONE,
             exported_at pg_catalog.timestamp,
+            quoted_ts "timestamp" NOT NULL,
+            pg_quoted_ts pg_catalog."timestamp",
+            both_quoted_ts "pg_catalog"."timestamp",
             account_id uuid NOT NULL REFERENCES accounts(id),
             parent_id uuid REFERENCES ledger_events_bad(id) ON UPDATE CASCADE,
             batch_id uuid NOT NULL,
@@ -2877,8 +2908,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             )
             self.assertEqual(
                 len(ts_findings),
-                6,
-                f"[{mode_label}] esperadas 6 violações TIMESTAMP_WITHOUT_TZ, obtidas: {ts_findings}",
+                9,
+                f"[{mode_label}] esperadas 9 violações TIMESTAMP_WITHOUT_TZ, obtidas: {ts_findings}",
             )
             self.assertEqual(
                 len(fk_findings),
@@ -2889,6 +2920,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             self.assertIn("`ledger_events_bad.occurred_at`", joined_ts)
             self.assertIn("`ledger_events_bad.recorded_at`", joined_ts)
             self.assertIn("`ledger_events_bad.exported_at`", joined_ts)
+            self.assertIn("`ledger_events_bad.quoted_ts`", joined_ts)
+            self.assertIn("`ledger_events_bad.pg_quoted_ts`", joined_ts)
+            self.assertIn("`ledger_events_bad.both_quoted_ts`", joined_ts)
             self.assertIn("`ledger_events_bad.settled_at`", joined_ts)
             self.assertIn("`do_bad_rel.seen_at`", joined_ts)
 
@@ -2917,13 +2951,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 f"[{mode_label}] opt-out explícito deve ser respeitado",
             )
 
-        # 1. Valida o backend ativo (pglast AST quando instalado, ou fallback).
-        _assert_contract(linter.sql_ast_backend())
-
-        # 2. Força o caminho fallback fail-closed para garantir proteção mesmo sem pglast.
-        with mock.patch.object(linter, "_pglast", None):
-            self.assertEqual(linter.sql_ast_backend(), "fallback")
-            _assert_contract("forced_fallback")
+        # Valida exclusivamente o backend AST pglast obrigatório.
+        self.assertEqual(linter.sql_ast_backend(), "pglast")
+        _assert_contract("pglast")
 
 
 class TestSqlMigrationsZeroDowntime(unittest.TestCase):
@@ -2952,10 +2982,8 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
             f"{alter_stmt}\n"
         )
 
-        # 1. Exercita diretamente `_inspect_relational_ddl_fallback` para CREATE TABLE e ALTER TABLE.
-        create_inspection = linter._inspect_relational_ddl_fallback(
-            linter._mask_string_literals(create_stmt.strip())
-        )
+        # 1. Exercita diretamente `_inspect_relational_ddl` (AST pglast) para CREATE TABLE e ALTER TABLE.
+        create_inspection = linter._inspect_relational_ddl(create_stmt.strip())
         self.assertEqual(
             create_inspection.timestamp_without_tz,
             [
@@ -2965,9 +2993,7 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
             ],
         )
 
-        alter_inspection = linter._inspect_relational_ddl_fallback(
-            linter._mask_string_literals(alter_stmt.strip())
-        )
+        alter_inspection = linter._inspect_relational_ddl(alter_stmt.strip())
         self.assertEqual(
             alter_inspection.timestamp_without_tz,
             [
@@ -3001,11 +3027,9 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
             self.assertNotIn("`quoted_ts_events.timestamp`", joined)
             self.assertNotIn("`quoted_ts_events.safe_tz`", joined)
 
-        # 2. Valida paridade entre backend ativo (`pglast` quando disponível) e `fallback` forçado.
-        _assert_lint_parity(linter.sql_ast_backend())
-        with mock.patch.object(linter, "_pglast", None):
-            self.assertEqual(linter.sql_ast_backend(), "fallback")
-            _assert_lint_parity("forced_fallback")
+        # 2. Valida exclusivamente no backend AST `pglast` obrigatório.
+        self.assertEqual(linter.sql_ast_backend(), "pglast")
+        _assert_lint_parity("pglast")
 
     def test_require_ast_fails_closed_when_pglast_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3018,11 +3042,11 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Flag `--require-ast` sem `pglast` falha fechado com exit code != 0 e JSON explícito.
+            # 1. Flag `--require-ast` falha fechado se o backend reportado não for `pglast`.
             clean_env = {k: v for k, v in os.environ.items() if k != linter.ENV_REQUIRE_SQL_AST}
             with (
                 mock.patch.dict(os.environ, clean_env, clear=True),
-                mock.patch.object(linter, "_pglast", None),
+                mock.patch.object(linter, "sql_ast_backend", return_value="fallback"),
             ):
                 stdout_buf = io.StringIO()
                 stderr_buf = io.StringIO()
@@ -3047,10 +3071,10 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
                 rules = [v["rule"] for v in payload["violations"]]
                 self.assertIn(linter.RULE_SQL_AST_BACKEND_REQUIRED, rules)
 
-            # 2. Variável `ARKHE_REQUIRE_SQL_AST=1` sem flag CLI também falha fechado sem `pglast`.
+            # 2. Variável `ARKHE_REQUIRE_SQL_AST=1` sem flag CLI também falha fechado se backend != `pglast`.
             with (
                 mock.patch.dict(os.environ, {linter.ENV_REQUIRE_SQL_AST: "1"}, clear=False),
-                mock.patch.object(linter, "_pglast", None),
+                mock.patch.object(linter, "sql_ast_backend", return_value="fallback"),
             ):
                 stderr_buf = io.StringIO()
                 with contextlib.redirect_stderr(stderr_buf):
@@ -3065,24 +3089,23 @@ class TestSqlMigrationsZeroDowntime(unittest.TestCase):
                 self.assertNotEqual(rc_env, 0)
                 self.assertIn(linter.RULE_SQL_AST_BACKEND_REQUIRED, stderr_buf.getvalue())
 
-            # 3. Quando `pglast` está disponível, `--require-ast --json` retorna status="ok" e ast_backend="pglast".
-            if linter.sql_ast_backend() == "pglast":
-                stdout_buf = io.StringIO()
-                with contextlib.redirect_stdout(stdout_buf):
-                    rc_ok = linter.main(
-                        [
-                            "--repo-root",
-                            str(repo),
-                            "--migrations-dir",
-                            "storage/sql/migrations",
-                            "--require-ast",
-                            "--json",
-                        ]
-                    )
-                self.assertEqual(rc_ok, 0)
-                payload_ok = json.loads(stdout_buf.getvalue())
-                self.assertEqual(payload_ok["status"], "ok")
-                self.assertEqual(payload_ok["ast_backend"], "pglast")
+            # 3. Com `pglast` obrigatório ativo, `--require-ast --json` retorna status="ok" e ast_backend="pglast".
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc_ok = linter.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--migrations-dir",
+                        "storage/sql/migrations",
+                        "--require-ast",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            payload_ok = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload_ok["status"], "ok")
+            self.assertEqual(payload_ok["ast_backend"], "pglast")
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
