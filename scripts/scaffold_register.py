@@ -186,10 +186,14 @@ def _insert_into_toml_array(
     array_end: int | None = None
     indent = "  "
 
-    header_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+    array_table_re = re.compile(r"^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$")
     key_re = re.compile(rf"^\s*{re.escape(array_key)}\s*=\s*\[")
 
     for idx, line in enumerate(lines):
+        if array_table_re.match(line):
+            in_section = False
+            continue
         m_header = header_re.match(line)
         if m_header:
             in_section = m_header.group(1).strip() == section_header
@@ -273,19 +277,19 @@ def _insert_into_toml_table(
 ) -> str:
     """Insere uma linha `chave = valor` ao final de uma tabela TOML existente."""
     lines = text.splitlines(keepends=True)
-    header_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+    any_header_re = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
     section_start: int | None = None
     section_end = len(lines)
 
     for idx, line in enumerate(lines):
-        m_header = header_re.match(line)
-        if m_header:
-            name = m_header.group(1).strip()
-            if section_start is None and name == section_header:
+        if section_start is None:
+            m_header = header_re.match(line)
+            if m_header and m_header.group(1).strip() == section_header:
                 section_start = idx
-            elif section_start is not None:
-                section_end = idx
-                break
+        elif any_header_re.match(line):
+            section_end = idx
+            break
 
     if section_start is None:
         raise RegistrationError(
