@@ -7,7 +7,7 @@ Valida:
   irmão ``../arkhe-os`` está presente;
 - Ausência total de instruções ``assert`` em ``aaca_qnb_matrix_validator.py`` (seguro sob ``python -O``);
 - Cruzamento positivo de perfis físicos/estatísticos ``D02`` contra todos os 8 experimentos
-  ``QNB-01..QNB-08`` e projeção em ``EpistemicNode`` + ``ObservationGateway``;
+  ``QNB-BENCH-01..QNB-BENCH-08`` e projeção em ``EpistemicNode`` + ``ObservationGateway``;
 - Rejeição fail-closed de violações de ``QNB-I01`` (epistemic laundering), ``QNB-I02`` (travas
   ``IMPLEMENTATION = NOT_APPLICABLE`` e ``SPECIFICATION = NOT_FROZEN``), ``QNB-I03`` (modelos nulos
   clássicos obrigatórios ausentes/não falsificados), ``QNB-I04`` (não-equivalência a emaranhamento),
@@ -56,7 +56,7 @@ _REALITY_COMPILER_DIR = Path(__file__).resolve().parents[1]
 _FIXTURE_PATH = _REALITY_COMPILER_DIR / "fixtures" / "aaca_qnb_experiment_matrix_v0_1.fixture.json"
 _VALIDATOR_MODULE_PATH = _REALITY_COMPILER_DIR / "aaca_qnb_matrix_validator.py"
 _EXPECTED_MATRIX_JCS_DIGEST_SHA256 = (
-    "6e1b9a9862ff83a30ad003f0076a536fef46b65e5cfca1e1d60baaa2f46e03d0"
+    "17641bece66542c099e008215034dd3db6a8f606dd88501b49808db02b74b972"
 )
 _SIBLING_ARKHE_OS_MATRIX = (
     Path(__file__).resolve().parents[4]
@@ -207,7 +207,7 @@ def test_required_ssot_env_fails_closed_when_missing(
 
 @pytest.mark.parametrize("experiment_id", AACA_QNB_EXPECTED_EXPERIMENT_IDS)
 def test_cross_validate_all_qnb_01_to_qnb_08_d02_profiles_succeeds(experiment_id: str) -> None:
-    """Cruza perfis D02 conformes contra todas as 8 entradas QNB-01..QNB-08 com authority_eligible=False."""
+    """Cruza perfis D02 conformes contra todas as 8 entradas QNB-BENCH-01..QNB-BENCH-08 com authority_eligible=False."""
     validator = AacaQnbMatrixValidator()
     matrix, matrix_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
     profile = _build_valid_d02_profile(matrix, experiment_id)
@@ -231,14 +231,14 @@ def test_map_to_epistemic_node_integrates_with_observation_gateway() -> None:
     matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
     profile = _build_valid_d02_profile(
         matrix,
-        "QNB-05",
+        "QNB-BENCH-05",
         claims_quantum_entanglement=True,
         entanglement_witness_verified=True,
         coherence_signature_only=False,
     )
     obs = gateway.ingest(
         source_id=profile.source_id,
-        payload={"experiment_id": "QNB-05", "snr_db": profile.snr_db, "unit": "dB"},
+        payload={"experiment_id": "QNB-BENCH-05", "snr_db": profile.snr_db, "unit": "dB"},
         observed_at_utc=datetime(2027, 1, 2, 12, 0, 0, tzinfo=UTC),
     )
     node, report = validator.map_to_epistemic_node(matrix, profile, observation_record=obs)
@@ -253,7 +253,7 @@ def test_qnb_i03_rejects_missing_or_unfalsified_classical_null_models() -> None:
     matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
 
     # 1. Modelo nulo clássico ausente
-    valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
+    valid_profile = _build_valid_d02_profile(matrix, "QNB-BENCH-01")
     missing_null = D02PhysicalStatisticalProfile(
         **{
             **valid_profile.__dict__,
@@ -266,7 +266,7 @@ def test_qnb_i03_rejects_missing_or_unfalsified_classical_null_models() -> None:
     # 2. Modelo nulo clássico não falsificado sob afirmação de efeito quântico não-trivial
     unfalsified = _build_valid_d02_profile(
         matrix,
-        "QNB-01",
+        "QNB-BENCH-01",
         claims_non_trivial_quantum_effect=True,
         null_falsified=False,
         null_p_value=0.25,
@@ -282,7 +282,7 @@ def test_qnb_i04_rejects_coherence_equated_to_entanglement_without_witness() -> 
 
     coherence_as_entanglement = _build_valid_d02_profile(
         matrix,
-        "QNB-02",
+        "QNB-BENCH-02",
         claims_quantum_entanglement=True,
         entanglement_witness_verified=True,
         coherence_signature_only=True,
@@ -292,7 +292,7 @@ def test_qnb_i04_rejects_coherence_equated_to_entanglement_without_witness() -> 
 
     missing_witness = _build_valid_d02_profile(
         matrix,
-        "QNB-06",
+        "QNB-BENCH-06",
         claims_quantum_entanglement=True,
         entanglement_witness_verified=False,
         coherence_signature_only=False,
@@ -308,7 +308,7 @@ def test_qnb_i07_rejects_single_lab_or_unblinded_replication() -> None:
 
     single_lab = _build_valid_d02_profile(
         matrix,
-        "QNB-04",
+        "QNB-BENCH-04",
         category=EpistemicCategory.EVIDENCE,
         maturity=EpistemicMaturity.VERIFIED_IN_SCOPE,
         lab_count=1,
@@ -318,7 +318,7 @@ def test_qnb_i07_rejects_single_lab_or_unblinded_replication() -> None:
 
     unblinded = _build_valid_d02_profile(
         matrix,
-        "QNB-08",
+        "QNB-BENCH-08",
         category=EpistemicCategory.EVIDENCE,
         blinded_protocol=False,
     )
@@ -334,7 +334,7 @@ def test_qnb_i01_i02_i05_reject_epistemic_laundering_d02_drift_and_tampered_lock
     # QNB-I01: simulação rotulada como OBSERVATION
     sim_launder = _build_valid_d02_profile(
         matrix,
-        "QNB-03",
+        "QNB-BENCH-03",
         origin=DataOrigin.SIMULATION,
         category=EpistemicCategory.OBSERVATION,
     )
@@ -342,18 +342,18 @@ def test_qnb_i01_i02_i05_reject_epistemic_laundering_d02_drift_and_tampered_lock
         validator.cross_validate_d02_profile(matrix, sim_launder)
 
     # QNB-I05: temperatura fora do envelope térmico D02 e SNR abaixo do mínimo
-    bad_temp = _build_valid_d02_profile(matrix, "QNB-07", temperature_k=4.2)
+    bad_temp = _build_valid_d02_profile(matrix, "QNB-BENCH-07", temperature_k=4.2)
     with pytest.raises(QnbMatrixValidationError, match="QNB-I05/D02"):
         validator.cross_validate_d02_profile(matrix, bad_temp)
 
-    bad_snr = _build_valid_d02_profile(matrix, "QNB-07", snr_db=2.0)
+    bad_snr = _build_valid_d02_profile(matrix, "QNB-BENCH-07", snr_db=2.0)
     with pytest.raises(QnbMatrixValidationError, match="QNB-I05/D02"):
         validator.cross_validate_d02_profile(matrix, bad_snr)
 
     # QNB-I02: matriz adulterada com SPECIFICATION=FROZEN ou IMPLEMENTATION=AUTHORIZED
     tampered_matrix = copy.deepcopy(matrix)
     tampered_matrix["normative_state"]["SPECIFICATION"] = "FROZEN"
-    valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
+    valid_profile = _build_valid_d02_profile(matrix, "QNB-BENCH-01")
     with pytest.raises(QnbMatrixValidationError, match="QNB-I02"):
         validator.cross_validate_d02_profile(tampered_matrix, valid_profile)
 
@@ -466,3 +466,33 @@ def test_validate_matrix_rejects_integration_mapping_and_d04_agi_dependency_muta
     del missing_domain["aaca_integration_mapping"]["D11"]
     with pytest.raises(QnbMatrixValidationError, match=r"\$\.aaca_integration_mapping"):
         validator.validate_matrix(missing_domain)
+
+
+def test_validate_matrix_rejects_missing_or_invalid_experiment_subdomain_id() -> None:
+    """Falha fail-closed quando `$.experiments[*].subdomain_id` está ausente, vazio ou fora de QNB-01..QNB-08."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. subdomain_id ausente
+    missing_subdomain = copy.deepcopy(matrix)
+    del missing_subdomain["experiments"][0]["subdomain_id"]
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(missing_subdomain)
+
+    # 2. subdomain_id vazio
+    empty_subdomain = copy.deepcopy(matrix)
+    empty_subdomain["experiments"][0]["subdomain_id"] = "   "
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(empty_subdomain)
+
+    # 3. subdomain_id fora da matriz fechada QNB-01..QNB-08
+    out_of_matrix = copy.deepcopy(matrix)
+    out_of_matrix["experiments"][0]["subdomain_id"] = "QNB-99"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(out_of_matrix)
+
+    # 4. subdomain_id contaminado com namespace de experimento (QNB-BENCH-01)
+    wrong_namespace = copy.deepcopy(matrix)
+    wrong_namespace["experiments"][0]["subdomain_id"] = "QNB-BENCH-01"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(wrong_namespace)
