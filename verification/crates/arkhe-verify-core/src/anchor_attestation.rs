@@ -558,4 +558,152 @@ mod tests {
         let ok = rekor_att.verify(&policy).expect("rekor allowed");
         assert_eq!(ok.verified_witnesses, 2);
     }
+
+    #[test]
+    fn rejects_malleable_hex_in_fields_timestamp_and_witnesses() {
+        let (base_att, base_policy, [w1, w2, _]) = sample_attestation_and_policy();
+
+        // 1. Maiúsculas e prefixo 0x em state_root_or_proof_digest e payload_digest.
+        let mut upper_root = base_att.clone();
+        upper_root.state_root_or_proof_digest =
+            upper_root.state_root_or_proof_digest.to_uppercase();
+        assert!(matches!(
+            upper_root.verify(&base_policy),
+            Err(AnchorAttestationError::InvalidField(
+                "state_root_or_proof_digest"
+            ))
+        ));
+
+        let mut prefixed_root = base_att.clone();
+        prefixed_root.state_root_or_proof_digest =
+            format!("0x{}", prefixed_root.state_root_or_proof_digest);
+        assert!(matches!(
+            prefixed_root.verify(&base_policy),
+            Err(AnchorAttestationError::InvalidField(
+                "state_root_or_proof_digest"
+            ))
+        ));
+
+        let mut upper_payload = base_att.clone();
+        upper_payload.payload_digest = upper_payload.payload_digest.to_uppercase();
+        assert!(matches!(
+            upper_payload.verify(&base_policy),
+            Err(AnchorAttestationError::InvalidField("payload_digest"))
+        ));
+
+        let mut prefixed_payload = base_att.clone();
+        prefixed_payload.payload_digest = format!("0x{}", prefixed_payload.payload_digest);
+        assert!(matches!(
+            prefixed_payload.verify(&base_policy),
+            Err(AnchorAttestationError::InvalidField("payload_digest"))
+        ));
+
+        // 2. Maiúsculas em token_der_hex e pinned_tsa_root_certs_der_hex (RFC 3161).
+        let mut upper_token = base_att.clone();
+        if let AnchorTimestampProof::Rfc3161Cms {
+            ref mut token_der_hex,
+            ..
+        } = upper_token.timestamp_proof
+        {
+            *token_der_hex = token_der_hex.to_uppercase();
+        }
+        assert!(matches!(
+            upper_token.verify(&base_policy),
+            Err(AnchorAttestationError::TimestampProof(_))
+        ));
+
+        let mut upper_root_policy = base_policy.clone();
+        upper_root_policy.pinned_tsa_root_certs_der_hex[0] =
+            upper_root_policy.pinned_tsa_root_certs_der_hex[0].to_uppercase();
+        assert!(matches!(
+            base_att.verify(&upper_root_policy),
+            Err(AnchorAttestationError::TimestampProof(_))
+        ));
+
+        // 3. Maiúsculas e espaços em witness public_key_hex e signature_hex.
+        let mut upper_witness_pk = base_att.clone();
+        upper_witness_pk.witness_signatures[0].public_key_hex = upper_witness_pk.witness_signatures
+            [0]
+        .public_key_hex
+        .to_uppercase();
+        assert!(matches!(
+            upper_witness_pk.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut upper_witness_sig = base_att.clone();
+        upper_witness_sig.witness_signatures[0].signature_hex = upper_witness_sig
+            .witness_signatures[0]
+            .signature_hex
+            .to_uppercase();
+        assert!(matches!(
+            upper_witness_sig.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut ws_witness_sig = base_att.clone();
+        ws_witness_sig.witness_signatures[0].signature_hex =
+            format!(" {} ", ws_witness_sig.witness_signatures[0].signature_hex);
+        assert!(matches!(
+            ws_witness_sig.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        // 4. Maiúsculas/0x em provas Rekor.
+        let mut rekor_policy = base_policy;
+        rekor_policy.allow_rekor = true;
+        let mut rekor_att = base_att;
+        rekor_att.timestamp_proof = AnchorTimestampProof::Rekor {
+            log_id: "rekor.sigstore.dev".into(),
+            log_index: 99,
+            integrated_time: 1_760_000_001,
+            inclusion_proof_digest_hex: "AA".repeat(32),
+            bundle_digest_hex: "22".repeat(32),
+        };
+        let msg = rekor_att.witness_signing_message();
+        rekor_att.witness_signatures = vec![
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w1.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w1.sign(&msg).to_bytes()),
+            },
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w2.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w2.sign(&msg).to_bytes()),
+            },
+        ];
+        assert!(matches!(
+            rekor_att.verify(&rekor_policy),
+            Err(AnchorAttestationError::InvalidField(
+                "inclusion_proof_digest_hex"
+            ))
+        ));
+    }
+
+    #[test]
+    fn attestation_digest_is_invariant_over_canonical_decoded_witness_bytes() {
+        let (att_lower, policy, _) = sample_attestation_and_policy();
+        let canonical_digest = att_lower.attestation_digest();
+
+        // Reordenação das testemunhas preserva o resumo canônico.
+        let mut att_reordered = att_lower.clone();
+        att_reordered.witness_signatures.reverse();
+        assert_eq!(att_reordered.attestation_digest(), canonical_digest);
+
+        // Representação hex em maiúsculas decodifica para os mesmos ([u8; 32], [u8; 64]),
+        // logo o resumo canônico deve ser idêntico (enquanto verify() rejeita fail-closed).
+        let mut att_upper = att_lower.clone();
+        for w in &mut att_upper.witness_signatures {
+            w.public_key_hex = w.public_key_hex.to_uppercase();
+            w.signature_hex = w.signature_hex.to_uppercase();
+        }
+        assert_eq!(
+            att_upper.attestation_digest(),
+            canonical_digest,
+            "attestation_digest deve operar sobre os bytes decodificados canônicos ([u8; 32], [u8; 64])"
+        );
+        assert!(
+            att_upper.verify(&policy).is_err(),
+            "verify() ainda deve rejeitar hex em maiúsculas fail-closed"
+        );
+    }
 }

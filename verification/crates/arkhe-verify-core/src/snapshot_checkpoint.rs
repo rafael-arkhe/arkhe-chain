@@ -228,4 +228,42 @@ mod tests {
             SnapshotCheckpointTrust::single_key("snap-k1", rogue.verifying_key().to_bytes());
         assert!(cp.verify("tenant-a", &root, Some(4), &rogue_trust).is_err());
     }
+
+    #[test]
+    fn rejects_malleable_signature_hex_whitespace_uppercase_and_prefix() {
+        let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let trust = SnapshotCheckpointTrust::single_key("snap-k1", sk.verifying_key().to_bytes());
+        let root = [0xABu8; 32];
+        let cp = SignedSnapshotCheckpoint::sign(
+            "tenant-a",
+            "snap-2026-01",
+            root,
+            4,
+            1_760_000_000,
+            "snap-k1",
+            &sk,
+        )
+        .unwrap();
+
+        let mut upper = cp.clone();
+        upper.signature_hex = upper.signature_hex.to_uppercase();
+        assert!(
+            upper.verify("tenant-a", &root, Some(4), &trust).is_err(),
+            "signature_hex em maiúsculas deve falhar fechado"
+        );
+
+        let mut padded = cp.clone();
+        padded.signature_hex = format!(" {}\n", padded.signature_hex);
+        assert!(
+            padded.verify("tenant-a", &root, Some(4), &trust).is_err(),
+            "signature_hex com espaços/quebra de linha deve falhar fechado"
+        );
+
+        let mut prefixed = cp;
+        prefixed.signature_hex = format!("0x{}", prefixed.signature_hex);
+        assert!(
+            prefixed.verify("tenant-a", &root, Some(4), &trust).is_err(),
+            "signature_hex com prefixo 0x deve falhar fechado"
+        );
+    }
 }
