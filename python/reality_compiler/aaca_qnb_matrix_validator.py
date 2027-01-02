@@ -2,12 +2,13 @@
 
 Implementação estritamente ``stdlib-only`` e sem usos de ``assert`` (100% segura sob ``python -O``)
 no Reality Compiler (``yCnepnbMC1c``), cruzando perfis físicos/estatísticos do domínio ``D02`` com
-a matriz normativa fechada ``AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` (``QNB-01..QNB-08``):
+a matriz normativa fechada ``AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` (subdomínios ``QNB-01..QNB-08``
+e experimentos ``QNB-BENCH-01..QNB-BENCH-08``):
 
 - Preserva as travas normativas ``IMPLEMENTATION = NOT_APPLICABLE``, ``SPECIFICATION = NOT_FROZEN``
   e ``authority_eligible = False`` (``QNB-I02``);
 - Exige avaliação e falsificação explícita de todos os modelos nulos clássicos obrigatórios da
-  entrada ``QNB-01..QNB-08`` correspondente (``QNB-I03``);
+  entrada ``QNB-BENCH-01..QNB-BENCH-08`` correspondente (``QNB-I03``);
 - Bloqueia fail-closed qualquer equiparação de coerência espectroscópica ou correlação clássica a
   emaranhamento quântico sem testemunha formal verificada (``QNB-I04``);
 - Valida aderência ao envelope físico/estatístico ``D02`` (temperatura, escalas de decoerência e
@@ -53,7 +54,7 @@ AACA_QNB_SCHEMA_VERSION = "arkhe.aaca.qnb_experiment_matrix.v0.1"
 AACA_QNB_EXPECTED_STATUS = "NORMATIVE_CLOSED_MATRIX"
 AACA_QNB_PROFILE_ID = "aaca_qnb_d02_statistical_cross_validator"
 AACA_QNB_DOMAIN_PROFILE_CODE = "D02"
-AACA_QNB_EXPECTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
+AACA_QNB_EXPECTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(f"QNB-BENCH-{i:02d}" for i in range(1, 9))
 AACA_QNB_EXPECTED_SUBDOMAIN_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
 AACA_QNB_EXPECTED_PROTOCOL_IDS: tuple[str, ...] = tuple(f"QNB-EXP-{i:02d}" for i in range(1, 6))
 AACA_QNB_EXPECTED_INTEGRATION_DOMAINS: tuple[str, ...] = ("D02", "D03", "D04", "D11")
@@ -133,7 +134,7 @@ class QnbMultiLabReplicationRecord:
 
 @dataclass(frozen=True)
 class D02PhysicalStatisticalProfile:
-    """Perfil físico/estatístico `D02` submetido para cruzamento contra `QNB-01..QNB-08`."""
+    """Perfil físico/estatístico `D02` submetido para cruzamento contra `QNB-BENCH-01..QNB-BENCH-08`."""
 
     profile_id: str
     experiment_id: str
@@ -284,7 +285,7 @@ class AacaQnbMatrixValidator:
         return matrix, digest
 
     def validate_matrix(self, matrix: Mapping[str, Any]) -> str:
-        """Valida integralmente a matriz QNB (`QNB-01..QNB-08`, `QNB-I01..QNB-I08`, travas)."""
+        """Valida integralmente a matriz QNB (`QNB-01..QNB-08`, `QNB-BENCH-01..QNB-BENCH-08`, `QNB-I01..QNB-I08`, travas)."""
         root = _require_mapping(matrix, "$")
         if root.get("contract_id") != AACA_QNB_CONTRACT_ID:
             _fail_matrix(f"contract_id esperado={AACA_QNB_CONTRACT_ID!r}.")
@@ -367,15 +368,24 @@ class AacaQnbMatrixValidator:
         if len(experiments) != len(AACA_QNB_EXPECTED_EXPERIMENT_IDS):
             _fail_matrix(
                 f"$.experiments deve conter exatamente {len(AACA_QNB_EXPECTED_EXPERIMENT_IDS)} "
-                f"experimentos (QNB-01..QNB-08)."
+                f"experimentos (QNB-BENCH-01..QNB-BENCH-08)."
             )
 
+        valid_subdomains = set(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)
         seen_ids: list[str] = []
         for idx, raw_exp in enumerate(experiments):
             exp_path = f"$.experiments[{idx}]"
             exp = _require_mapping(raw_exp, exp_path)
             exp_id = _require_non_empty_str(exp.get("experiment_id"), f"{exp_path}.experiment_id")
             seen_ids.append(exp_id)
+            subdomain_id = _require_non_empty_str(
+                exp.get("subdomain_id"), f"{exp_path}.subdomain_id"
+            )
+            if subdomain_id not in valid_subdomains:
+                _fail_matrix(
+                    f"{exp_path}.subdomain_id deve pertencer à matriz fechada QNB-01..QNB-08; "
+                    f"obtido {subdomain_id!r}."
+                )
             if exp.get("domain_profile_ref") != AACA_QNB_DOMAIN_PROFILE_CODE:
                 _fail_matrix(
                     f"{exp_path}.domain_profile_ref deve ser {AACA_QNB_DOMAIN_PROFILE_CODE!r}."
@@ -672,7 +682,7 @@ class AacaQnbMatrixValidator:
         matrix: Mapping[str, Any],
         profile: D02PhysicalStatisticalProfile,
     ) -> QnbMatrixCrossValidationReport:
-        """Cruza um perfil físico/estatístico `D02` com a entrada correspondente de `QNB-01..QNB-08`."""
+        """Cruza um perfil físico/estatístico `D02` com a entrada correspondente de `QNB-BENCH-01..QNB-BENCH-08`."""
         matrix_digest = self.validate_matrix(matrix)
 
         if not isinstance(profile, D02PhysicalStatisticalProfile):
@@ -704,7 +714,7 @@ class AacaQnbMatrixValidator:
                     "FAIL_CLOSED (QNB-I01): metadado sintético/teórico oculto em registro empírico."
                 )
 
-        # Localiza a entrada fechada QNB-01..QNB-08
+        # Localiza a entrada fechada QNB-BENCH-01..QNB-BENCH-08
         entry: Mapping[str, Any] | None = None
         for candidate in matrix["experiments"]:
             if candidate["experiment_id"] == profile.experiment_id:
@@ -712,7 +722,8 @@ class AacaQnbMatrixValidator:
                 break
         if entry is None:
             _fail_matrix(
-                f"experiment_id {profile.experiment_id!r} não pertence à matriz fechada QNB-01..QNB-08."
+                f"experiment_id {profile.experiment_id!r} não pertence à matriz fechada "
+                "QNB-BENCH-01..QNB-BENCH-08."
             )
 
         # QNB-I05: valida aderência estrita ao envelope físico/estatístico D02
