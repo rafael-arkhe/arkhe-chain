@@ -234,7 +234,7 @@ PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
 PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
 PODMAN_REQUIRED_VECTORS = 22
 PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
-SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+SEMVER_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\Z")
 
 REQUIRED_ONPREM_REHEARSALS = (
     "ci_postgres_tests",
@@ -259,12 +259,12 @@ SLO_ALERT_RUNBOOK_INVALID_TARGET = "SLO_ALERT_RUNBOOK_INVALID_TARGET"
 SLO_ALERT_RUNBOOK_NOT_FOUND = "SLO_ALERT_RUNBOOK_NOT_FOUND"
 SLO_ALERT_RUNBOOK_ANCHOR_MISSING = "SLO_ALERT_RUNBOOK_ANCHOR_MISSING"
 
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-DIGITS_RE = re.compile(r"^[0-9]+$")
-SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
-SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")
-ARCHIVE_RE = re.compile(r"^arkhe-verify-gate0-.+\.zip$")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+SEMVER_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\Z")
+SF_ORG_ID_RE = re.compile(r"\A00D[A-Za-z0-9]{12,15}\Z")
+ARCHIVE_RE = re.compile(r"\Aarkhe-verify-gate0-.+\.zip\Z")
 
 FORBIDDEN_INDEPENDENCE_TOKENS = (
     "rafael-arkhe",
@@ -510,7 +510,7 @@ class SignedEnvelopeProvenance:
     def validate(self) -> None:
         if (
             not isinstance(self.git_commit, str)
-            or not HEX40_RE.match(self.git_commit)
+            or not HEX40_RE.fullmatch(self.git_commit)
             or self.git_commit == ZERO_SHA1
         ):
             raise ValueError(
@@ -518,7 +518,7 @@ class SignedEnvelopeProvenance:
             )
         if (
             not isinstance(self.workload_id, str)
-            or not HEX64_RE.match(self.workload_id)
+            or not HEX64_RE.fullmatch(self.workload_id)
             or self.workload_id == ZERO_SHA256
         ):
             raise ValueError(
@@ -526,7 +526,7 @@ class SignedEnvelopeProvenance:
             )
         if (
             not isinstance(self.trusted_base_manifest_sha256, str)
-            or not HEX64_RE.match(self.trusted_base_manifest_sha256)
+            or not HEX64_RE.fullmatch(self.trusted_base_manifest_sha256)
             or self.trusted_base_manifest_sha256 == ZERO_SHA256
         ):
             raise ValueError(
@@ -554,7 +554,7 @@ def validate_envelope_provenance(
     """Valida fail-closed o vínculo de git_commit, workload_id e trusted_base_manifest_sha256."""
     git_commit = signature.get("git_commit")
     git_commit_valid = (
-        isinstance(git_commit, str) and bool(HEX40_RE.match(git_commit)) and git_commit != ZERO_SHA1
+        isinstance(git_commit, str) and bool(HEX40_RE.fullmatch(git_commit)) and git_commit != ZERO_SHA1
     )
     if not git_commit_valid:
         _add_error(
@@ -591,7 +591,7 @@ def validate_envelope_provenance(
         )
     workload_valid = (
         isinstance(workload_id, str)
-        and bool(HEX64_RE.match(workload_id))
+        and bool(HEX64_RE.fullmatch(workload_id))
         and workload_id != ZERO_SHA256
     )
     if not workload_valid:
@@ -632,7 +632,7 @@ def validate_envelope_provenance(
         )
     manifest_valid = (
         isinstance(manifest_sha, str)
-        and bool(HEX64_RE.match(manifest_sha))
+        and bool(HEX64_RE.fullmatch(manifest_sha))
         and manifest_sha != ZERO_SHA256
     )
     if not manifest_valid:
@@ -1114,7 +1114,7 @@ def validate_independent_replication_bundle(
         )
     if (
         not isinstance(artifact_sha, str)
-        or not HEX64_RE.match(artifact_sha)
+        or not HEX64_RE.fullmatch(artifact_sha)
         or artifact_sha == ZERO_SHA256
     ):
         _add_error(
@@ -1134,7 +1134,7 @@ def validate_independent_replication_bundle(
         )
     if (
         not isinstance(report_sha, str)
-        or not HEX64_RE.match(report_sha)
+        or not HEX64_RE.fullmatch(report_sha)
         or report_sha == ZERO_SHA256
     ):
         _add_error(
@@ -1383,7 +1383,7 @@ def verify_ed25519_envelope(
         return False, "Signature envelope must be a JSON object"
     if (
         not isinstance(payload_sha256, str)
-        or not HEX64_RE.match(payload_sha256)
+        or not HEX64_RE.fullmatch(payload_sha256)
         or payload_sha256 == ZERO_SHA256
     ):
         return False, "payload_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest"
@@ -1560,7 +1560,7 @@ def _verify_signature_envelope(
             f"Canonical payload serialization failed closed: {exc}",
         )
     payload_sha = sig.get("payload_sha256")
-    if not isinstance(payload_sha, str) or not HEX64_RE.match(payload_sha):
+    if not isinstance(payload_sha, str) or not HEX64_RE.fullmatch(payload_sha):
         _add_error(
             errors,
             "EVIDENCE_PAYLOAD_SHA256_INVALID",
@@ -1819,7 +1819,7 @@ def _validate_acal_epistemic_attestation(
         )
     if (
         not isinstance(ablation_sha, str)
-        or not HEX64_RE.match(ablation_sha)
+        or not HEX64_RE.fullmatch(ablation_sha)
         or ablation_sha == ZERO_SHA256
     ):
         _add_error(
@@ -1855,7 +1855,7 @@ def _validate_acal_epistemic_attestation(
     attestation_digest = attestation.get("attestation_digest")
     has_valid_digest = (
         isinstance(attestation_digest, str)
-        and bool(HEX64_RE.match(attestation_digest))
+        and bool(HEX64_RE.fullmatch(attestation_digest))
         and attestation_digest != ZERO_SHA256
     )
     if att_label == "CONFIRMADO" or top_label == "CONFIRMADO":
@@ -1931,7 +1931,7 @@ def validate_prereg_manifest_ref(
             f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
             "prereg_manifest_ref.manifest_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
         )
-    elif not isinstance(manifest_sha, str) or not HEX64_RE.match(manifest_sha):
+    elif not isinstance(manifest_sha, str) or not HEX64_RE.fullmatch(manifest_sha):
         _add_error(
             errors,
             EVIDENCE_PREREG_MANIFEST_SHA256_INVALID,
@@ -2133,7 +2133,7 @@ def validate_trusted_base_manifest(
                 f"{TRUSTED_BASE_MANIFEST_KEY}.{hash_field}",
                 f"{hash_field} deve ser SHA-256 hexadecimal minúsculo não zerado",
             )
-        elif not isinstance(val, str) or not HEX64_RE.match(val):
+        elif not isinstance(val, str) or not HEX64_RE.fullmatch(val):
             _add_error(
                 errors,
                 EVIDENCE_TCB_FIELD_INVALID,
@@ -2150,7 +2150,7 @@ def validate_trusted_base_manifest(
                 f"{TRUSTED_BASE_MANIFEST_KEY}.axioms_manifest_hash",
                 "axioms_manifest_hash não pode ser SHA-256 zerado",
             )
-        elif not isinstance(axioms_hash, str) or not HEX64_RE.match(axioms_hash):
+        elif not isinstance(axioms_hash, str) or not HEX64_RE.fullmatch(axioms_hash):
             _add_error(
                 errors,
                 EVIDENCE_TCB_FIELD_INVALID,
@@ -2254,7 +2254,7 @@ def validate_trusted_base_manifest(
                     f"{item_prefix}.public_key_sha256",
                     "public_key_sha256 deve ser SHA-256 não zerado",
                 )
-            elif not isinstance(pub_sha, str) or not HEX64_RE.match(pub_sha):
+            elif not isinstance(pub_sha, str) or not HEX64_RE.fullmatch(pub_sha):
                 _add_error(
                     errors,
                     EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
@@ -2268,7 +2268,7 @@ def validate_trusted_base_manifest(
                 and isinstance(alg, str)
                 and alg in TRUSTED_KEY_ALLOWED_ALGORITHMS
                 and isinstance(pub_sha, str)
-                and HEX64_RE.match(pub_sha)
+                and HEX64_RE.fullmatch(pub_sha)
                 and pub_sha != ZERO_SHA256
             ):
                 parsed_keys.append(
@@ -2325,7 +2325,7 @@ def validate_trusted_base_manifest(
             att_digest = att.get("attestation_digest") if isinstance(att, dict) else None
             has_valid_att = (
                 isinstance(att_digest, str)
-                and bool(HEX64_RE.match(att_digest))
+                and bool(HEX64_RE.fullmatch(att_digest))
                 and att_digest != ZERO_SHA256
             )
             if not has_valid_att:
@@ -2363,14 +2363,14 @@ def _validate_m1_bundle(
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
     if not isinstance(bundle.get("release_tag"), str) or not bundle["release_tag"].strip():
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
@@ -2397,9 +2397,9 @@ def _validate_m1_bundle(
         )
     if not isinstance(bundle.get("os_arch"), str) or len(bundle["os_arch"].strip()) < 3:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "os_arch", "os_arch is required")
-    if not isinstance(bundle.get("archive"), str) or not ARCHIVE_RE.match(bundle["archive"]):
+    if not isinstance(bundle.get("archive"), str) or not ARCHIVE_RE.fullmatch(bundle["archive"]):
         _add_error(errors, "EVIDENCE_ARCHIVE_INVALID", "archive", "Invalid Gate 0 archive filename")
-    if not isinstance(bundle.get("archive_sha256"), str) or not HEX64_RE.match(
+    if not isinstance(bundle.get("archive_sha256"), str) or not HEX64_RE.fullmatch(
         bundle["archive_sha256"]
     ):
         _add_error(
@@ -2410,7 +2410,7 @@ def _validate_m1_bundle(
         )
     if not isinstance(bundle.get("report_path"), str) or not bundle["report_path"].strip():
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "report_path", "report_path is required")
-    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.match(
+    if not isinstance(bundle.get("report_sha256"), str) or not HEX64_RE.fullmatch(
         bundle["report_sha256"]
     ):
         _add_error(
@@ -2524,7 +2524,7 @@ def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, A
             errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='salesforce_crm_bridge'"
         )
     org_id = bundle.get("sandbox_org_id")
-    if not isinstance(org_id, str) or not SF_ORG_ID_RE.match(org_id):
+    if not isinstance(org_id, str) or not SF_ORG_ID_RE.fullmatch(org_id):
         _add_error(
             errors,
             "EVIDENCE_SF_ORG_ID_INVALID",
@@ -2577,18 +2577,18 @@ def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, A
             "executed_at_utc",
             "Invalid UTC ISO-8601 timestamp",
         )
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
-    if not isinstance(bundle.get("validation_artifact_sha256"), str) or not HEX64_RE.match(
+    if not isinstance(bundle.get("validation_artifact_sha256"), str) or not HEX64_RE.fullmatch(
         bundle["validation_artifact_sha256"]
     ):
         _add_error(
@@ -2613,7 +2613,7 @@ def _validate_onprem_rehearsals_bundle(
             "profile_ref",
             f"profile_ref must be {ONPREM_PROFILE_REF!r}",
         )
-    if not isinstance(bundle.get("target_commit_sha"), str) or not HEX40_RE.match(
+    if not isinstance(bundle.get("target_commit_sha"), str) or not HEX40_RE.fullmatch(
         bundle["target_commit_sha"]
     ):
         _add_error(
@@ -2698,7 +2698,7 @@ def _validate_onprem_rehearsals_bundle(
                     f"Forbidden token {tok!r} in {prefix}.operator",
                 )
         ev_sha = entry.get("evidence_sha256")
-        if not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+        if not isinstance(ev_sha, str) or not HEX64_RE.fullmatch(ev_sha):
             _add_error(
                 errors,
                 "EVIDENCE_SHA256_INVALID",
@@ -2811,21 +2811,21 @@ def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
     version = bundle.get("version")
-    if not isinstance(version, str) or not SEMVER_RE.match(version):
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         _add_error(
             errors,
             "EVIDENCE_VERSION_INVALID",
             "version",
             "version must be semantic version (e.g. 0.2.0)",
         )
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
@@ -2857,7 +2857,7 @@ def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]
             "synthetic",
             "synthetic must be false for signed Windows release evidence",
         )
-    if not isinstance(bundle.get("sha256sums_sha256"), str) or not HEX64_RE.match(
+    if not isinstance(bundle.get("sha256sums_sha256"), str) or not HEX64_RE.fullmatch(
         bundle["sha256sums_sha256"]
     ):
         _add_error(
@@ -3029,7 +3029,7 @@ def validate_target_sandbox_ood_evidence(
             f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
             "Target sandbox OOD evidence_sha256 cannot be all-zero placeholder",
         )
-    elif not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+    elif not isinstance(ev_sha, str) or not HEX64_RE.fullmatch(ev_sha):
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
@@ -3065,14 +3065,14 @@ def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]
         )
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
@@ -3121,7 +3121,7 @@ def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]
             "synthetic",
             "synthetic must be false for Podman containment evidence",
         )
-    if not isinstance(bundle.get("verification_report_sha256"), str) or not HEX64_RE.match(
+    if not isinstance(bundle.get("verification_report_sha256"), str) or not HEX64_RE.fullmatch(
         bundle["verification_report_sha256"]
     ):
         _add_error(
@@ -3190,14 +3190,14 @@ def _validate_acal_bundle(
         )
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
@@ -3226,7 +3226,7 @@ def _validate_acal_bundle(
     attestation_sha_is_zero = attestation_sha == ZERO_SHA256
     attestation_sha_valid = (
         isinstance(attestation_sha, str)
-        and bool(HEX64_RE.match(attestation_sha))
+        and bool(HEX64_RE.fullmatch(attestation_sha))
         and not attestation_sha_is_zero
     )
     if attestation_sha_is_zero:
@@ -3350,7 +3350,7 @@ def _validate_acal_bundle(
             "ablation_report_sha256",
             "ablation_report_sha256 must not be all-zero SHA-256",
         )
-    elif not isinstance(ablation_sha, str) or not HEX64_RE.match(ablation_sha):
+    elif not isinstance(ablation_sha, str) or not HEX64_RE.fullmatch(ablation_sha):
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
@@ -3446,14 +3446,14 @@ def _validate_political_economy_regime_bundle(
         )
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors,
             "EVIDENCE_CI_RUN_ID_INVALID",
@@ -3707,7 +3707,7 @@ def _validate_political_economy_regime_bundle(
         )
     else:
         for idx, item in enumerate(source_digests):
-            if not isinstance(item, str) or not HEX64_RE.match(item) or item == ZERO_SHA256:
+            if not isinstance(item, str) or not HEX64_RE.fullmatch(item) or item == ZERO_SHA256:
                 source_digests_valid = False
                 _add_error(
                     errors,
@@ -3719,7 +3719,7 @@ def _validate_political_economy_regime_bundle(
     obs_digest = bundle.get("observation_digest")
     if (
         not isinstance(obs_digest, str)
-        or not HEX64_RE.match(obs_digest)
+        or not HEX64_RE.fullmatch(obs_digest)
         or obs_digest == ZERO_SHA256
     ):
         _add_error(
@@ -3781,14 +3781,14 @@ def _validate_aaca_bundle(
         )
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha must be 40-char lowercase hex",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
         )
@@ -4000,7 +4000,7 @@ def _validate_aaca_bundle(
                     f"{field_prefix}.artifact_sha256",
                     f"{field_prefix}.artifact_sha256 must not be all-zero SHA-256",
                 )
-            elif not isinstance(art_sha, str) or not HEX64_RE.match(art_sha):
+            elif not isinstance(art_sha, str) or not HEX64_RE.fullmatch(art_sha):
                 _add_error(
                     errors,
                     "EVIDENCE_SHA256_INVALID",
@@ -4020,7 +4020,7 @@ def _validate_aaca_bundle(
     proof_sha = bundle.get("formal_proof_sha256")
     proof_sha_is_zero = proof_sha == ZERO_SHA256
     proof_sha_valid = (
-        isinstance(proof_sha, str) and bool(HEX64_RE.match(proof_sha)) and not proof_sha_is_zero
+        isinstance(proof_sha, str) and bool(HEX64_RE.fullmatch(proof_sha)) and not proof_sha_is_zero
     )
     if proof_sha_is_zero:
         _add_error(
@@ -4104,7 +4104,7 @@ def validate_pol_g1_bundle(
             f"Placeholder proibido em release_tag: {release_tag!r}",
         )
 
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
@@ -4112,7 +4112,7 @@ def validate_pol_g1_bundle(
             "commit_sha deve ser hexadecimal minúsculo de 40 caracteres",
         )
 
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors,
             "EVIDENCE_CI_RUN_ID_INVALID",
@@ -4559,14 +4559,14 @@ def _validate_pol_g3_bundle(
         )
     if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
         _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.fullmatch(bundle["commit_sha"]):
         _add_error(
             errors,
             "EVIDENCE_COMMIT_SHA_INVALID",
             "commit_sha",
             "commit_sha deve ser SHA-1 hexadecimal minúsculo de 40 caracteres",
         )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.fullmatch(bundle["ci_run_id"]):
         _add_error(
             errors,
             "EVIDENCE_CI_RUN_ID_INVALID",
@@ -4817,7 +4817,7 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.audit_digest",
                 "human_skill_atrophy.audit_digest não pode ser SHA-256 zerado",
             )
-        elif not isinstance(atrophy_digest, str) or not HEX64_RE.match(atrophy_digest):
+        elif not isinstance(atrophy_digest, str) or not HEX64_RE.fullmatch(atrophy_digest):
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -4886,7 +4886,7 @@ def _validate_pol_g3_bundle(
                 "residual_claims.audit_digest",
                 "residual_claims.audit_digest não pode ser SHA-256 zerado",
             )
-        elif not isinstance(res_digest, str) or not HEX64_RE.match(res_digest):
+        elif not isinstance(res_digest, str) or not HEX64_RE.fullmatch(res_digest):
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
@@ -5315,10 +5315,10 @@ def _evaluate_gate_set(
     }
 
 
-_GITHUB_REPO_BLOB_RE = re.compile(r"^/rafael-arkhe/arkhe-chain/blob/[^/]+/(?P<path>.+)$")
-_ALERT_ITEM_RE = re.compile(r"^(\s*)-\s+alert\s*:\s*(.+?)\s*$")
-_YAML_KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
-_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_GITHUB_REPO_BLOB_RE = re.compile(r"\A/rafael-arkhe/arkhe-chain/blob/[^/]+/(?P<path>.+)\Z")
+_ALERT_ITEM_RE = re.compile(r"\A(\s*)-\s+alert\s*:\s*(.+?)\s*\Z")
+_YAML_KEY_RE = re.compile(r"\A(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)\Z")
+_MD_HEADING_RE = re.compile(r"\A#{1,6}\s+(.+?)\s*#*\s*\Z")
 _HTML_ANCHOR_RE = re.compile(r"""<a\b[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 
@@ -5343,7 +5343,7 @@ def _parse_slo_alert_rules(text: str) -> list[dict[str, Any]]:
     total = len(lines)
 
     while idx < total:
-        match = _ALERT_ITEM_RE.match(lines[idx])
+        match = _ALERT_ITEM_RE.fullmatch(lines[idx])
         if not match:
             idx += 1
             continue
@@ -5376,13 +5376,13 @@ def _parse_slo_alert_rules(text: str) -> list[dict[str, Any]]:
                     if annotation_child_indent is None:
                         annotation_child_indent = indent
                     if indent == annotation_child_indent:
-                        key_match = _YAML_KEY_RE.match(line)
+                        key_match = _YAML_KEY_RE.fullmatch(line)
                         if key_match:
                             annotations[key_match.group(2)] = _strip_yaml_scalar(key_match.group(3))
                     idx += 1
                     continue
 
-            key_match = _YAML_KEY_RE.match(line)
+            key_match = _YAML_KEY_RE.fullmatch(line)
             if key_match and key_match.group(2) == "annotations" and not key_match.group(3).strip():
                 in_annotations = True
                 annotations_indent = indent
@@ -5417,7 +5417,7 @@ def _extract_markdown_anchors(markdown_text: str) -> set[str]:
         for html_match in _HTML_ANCHOR_RE.finditer(line):
             anchors.add(html_match.group(1).strip().lower())
 
-        heading_match = _MD_HEADING_RE.match(stripped)
+        heading_match = _MD_HEADING_RE.fullmatch(stripped)
         if heading_match:
             base = _slugify_markdown_heading(heading_match.group(1))
             if not base:
@@ -5449,7 +5449,7 @@ def _resolve_runbook_target(
                 None,
                 f"URL externa não versionada no repositório não é permitida: {target!r}",
             )
-        blob_match = _GITHUB_REPO_BLOB_RE.match(parsed.path)
+        blob_match = _GITHUB_REPO_BLOB_RE.fullmatch(parsed.path)
         if not blob_match:
             return (
                 None,

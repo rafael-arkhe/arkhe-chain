@@ -112,3 +112,106 @@ fn pqc_strict_accepts_hybrid_and_mldsa65_and_rejects_isolated_ed25519() {
         .expect_err("Ed25519 isolado deve falhar fechado sob pqc_strict");
     assert!(err.contains("pqc_strict"));
 }
+
+#[test]
+fn rejects_duplicate_json_keys_and_trailing_data_f01() {
+    use ed25519_dalek::Signer as _;
+
+    let (k, p) = issuer();
+    let tok = entitlement::sign(&sample(&k, "prod"), &k).unwrap();
+
+    // 1. Chave duplicada no envelope externo Token JSON (AACA-F0.1).
+    let dup_outer = format!(
+        r#"{{"payload":{},"signature":"{}","signature":"{}"}}"#,
+        serde_json::to_string(&tok.payload).unwrap(),
+        tok.signature,
+        tok.signature
+    );
+    assert_eq!(
+        entitlement::verify(dup_outer.as_bytes(), &[p], 1_500, false),
+        Err("malformed entitlement token")
+    );
+
+    // 2. Dados remanescentes (trailing data) após o JSON raiz do Token.
+    let mut trailing_outer = raw(&tok);
+    trailing_outer.extend_from_slice(b"{}");
+    assert_eq!(
+        entitlement::verify(&trailing_outer, &[p], 1_500, false),
+        Err("malformed entitlement token")
+    );
+
+    // 3. Chave duplicada no payload interno Entitlement (mesmo com assinatura válida).
+    let key_id = hex::encode(p);
+    let dup_payload = format!(
+        r#"{{"profile":"{}","product":"p1","tier":"personal","tier":"commercial","mode":"prod","license_id":"lic_123","instance_id":"ins_456","issued_at":1000,"expires_at":2000,"key_id":"{}"}}"#,
+        PROFILE, key_id
+    );
+    let sig = hex::encode(
+        k.sign(&entitlement::digest(dup_payload.as_bytes()).0)
+            .to_bytes(),
+    );
+    let dup_inner_tok = Token {
+        payload: dup_payload,
+        signature: sig,
+        alg: None,
+    };
+    assert_eq!(
+        entitlement::verify(&raw(&dup_inner_tok), &[p], 1_500, false),
+        Err("malformed entitlement payload")
+    );
+}
+
+#[test]
+fn rejects_malleable_hex_in_signature_and_key_id() {
+    use ed25519_dalek::Signer as _;
+
+    let (k, p) = issuer();
+    let tok = entitlement::sign(&sample(&k, "prod"), &k).unwrap();
+
+    // 1. Assinatura em hex maiúsculo, com prefixo 0x ou com whitespace deve ser rejeitada.
+    for bad_sig in [
+        tok.signature.to_uppercase(),
+        format!("0x{}", tok.signature),
+        format!(" {} ", tok.signature),
+    ] {
+        let mut mutated = tok.clone();
+        mutated.signature = bad_sig;
+        assert_eq!(
+            entitlement::verify(&raw(&mutated), &[p], 1_500, false),
+            Err("invalid entitlement signature encoding")
+        );
+    }
+
+    // 2. key_id em hex maiúsculo ou com whitespace (mesmo com assinatura válida) deve ser rejeitado.
+    let mut upper_ent = sample(&k, "prod");
+    upper_ent.key_id = upper_ent.key_id.to_uppercase();
+    let upper_payload = serde_json::to_string(&upper_ent).unwrap();
+    let upper_key_tok = Token {
+        signature: hex::encode(
+            k.sign(&entitlement::digest(upper_payload.as_bytes()).0)
+                .to_bytes(),
+        ),
+        payload: upper_payload,
+        alg: None,
+    };
+    assert_eq!(
+        entitlement::verify(&raw(&upper_key_tok), &[p], 1_500, false),
+        Err("entitlement payload violates profile")
+    );
+
+    let mut ws_ent = sample(&k, "prod");
+    ws_ent.key_id = format!(" {} ", &ws_ent.key_id[..62]);
+    let ws_payload = serde_json::to_string(&ws_ent).unwrap();
+    let ws_key_tok = Token {
+        signature: hex::encode(
+            k.sign(&entitlement::digest(ws_payload.as_bytes()).0)
+                .to_bytes(),
+        ),
+        payload: ws_payload,
+        alg: None,
+    };
+    assert_eq!(
+        entitlement::verify(&raw(&ws_key_tok), &[p], 1_500, false),
+        Err("entitlement payload violates profile")
+    );
+}

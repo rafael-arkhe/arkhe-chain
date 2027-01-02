@@ -778,6 +778,8 @@ impl SimIpcCommandPool {
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
+    #[error("chave privada Ed25519 do MCU inválida ou ausente (esperados 32 bytes não nulos)")]
+    InvalidMcuSigningKey,
     #[error("limites do servidor IPC UDS inválidos: {0}")]
     InvalidIpcLimits(String),
     #[error(
@@ -815,6 +817,10 @@ pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
+    /// Seed privada Ed25519 (32 bytes não nulos) do MCU de segurança.
+    /// Obrigatória em modo produção (`simulate == false`); em simulação (`sim-test-only`),
+    /// `None` gera uma chave efêmera por instância.
+    pub mcu_signing_key: Option<[u8; 32]>,
     pub watchdog_timeout_ms: u64,
     pub watchdog_active_stop_ms: u64,
     pub watchdog_guided_falling_ms: u64,
@@ -858,6 +864,10 @@ impl std::fmt::Debug for DaemonConfig {
             .field("realtime", &self.realtime)
             .field("ipc_limits", &self.ipc_limits)
             .field(
+                "mcu_signing_key_configured",
+                &self.mcu_signing_key.is_some(),
+            )
+            .field(
                 "mcu_audit_signer_configured",
                 &self.mcu_audit_signer.is_some(),
             )
@@ -893,6 +903,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -917,6 +928,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -1026,6 +1038,54 @@ pub struct EtherCatDaemonHandle {
     ipc_thread: Option<JoinHandle<()>>,
 }
 
+fn resolve_mcu_audit_signer(
+    config: &DaemonConfig,
+    allow_raw_seed_in_seam: bool,
+) -> Result<Arc<dyn McuAuditSigner>, DaemonError> {
+    if config.mcu_signing_key == Some([0u8; 32]) {
+        return Err(DaemonError::InvalidMcuSigningKey);
+    }
+
+    if let Some(signer) = config.mcu_audit_signer.clone() {
+        if !config.simulate {
+            // Fail-closed: valida disponibilidade do assinador HSM/TPM ou proxy de hardware
+            // antes de abrir interfaces EtherCAT ou vincular socket IPC.
+            signer.verifying_key()?;
+        }
+        return Ok(signer);
+    }
+
+    if config.simulate {
+        #[cfg(any(test, feature = "sim-test-only"))]
+        {
+            let signer = match config.mcu_signing_key {
+                Some(seed) => LocalSimMcuAuditSigner::from_seed(seed),
+                None => LocalSimMcuAuditSigner::ephemeral_for_simulation(),
+            };
+            return Ok(Arc::new(signer));
+        }
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        {
+            return Err(DaemonError::SimulationDisabled);
+        }
+    }
+
+    #[cfg(any(test, feature = "sim-test-only"))]
+    if allow_raw_seed_in_seam {
+        if let Some(seed) = config.mcu_signing_key {
+            return Ok(Arc::new(LocalSimMcuAuditSigner::from_seed(seed)));
+        }
+    }
+    #[cfg(not(any(test, feature = "sim-test-only")))]
+    let _ = allow_raw_seed_in_seam;
+
+    let audit_signer: Arc<dyn McuAuditSigner> = Arc::new(FailClosedMcuAuditSigner);
+    // Fail-closed: sem backend HSM/TPM ou proxy de hardware injetado em produção,
+    // falha fechado imediatamente antes de abrir interfaces EtherCAT ou socket IPC.
+    audit_signer.verifying_key()?;
+    Ok(audit_signer)
+}
+
 impl EtherCatDaemonHandle {
     /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `sim-test-only`).
     pub fn spawn(config: DaemonConfig) -> Result<Self, DaemonError> {
@@ -1042,10 +1102,7 @@ impl EtherCatDaemonHandle {
         if config.simulate {
             #[cfg(any(test, feature = "sim-test-only"))]
             {
-                let audit_signer: Arc<dyn McuAuditSigner> =
-                    config.mcu_audit_signer.clone().unwrap_or_else(|| {
-                        Arc::new(LocalSimMcuAuditSigner::ephemeral_for_simulation())
-                    });
+                let audit_signer = resolve_mcu_audit_signer(&config, false)?;
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
                 Self::spawn_with_master(config, master, governance_vk, audit_signer)
             }
@@ -1055,13 +1112,7 @@ impl EtherCatDaemonHandle {
                 Err(DaemonError::SimulationDisabled)
             }
         } else {
-            let audit_signer: Arc<dyn McuAuditSigner> = config
-                .mcu_audit_signer
-                .clone()
-                .unwrap_or_else(|| Arc::new(FailClosedMcuAuditSigner));
-            // Fail-closed: valida disponibilidade do assinador HSM/TPM ou proxy de hardware
-            // antes de abrir interfaces EtherCAT ou vincular socket IPC.
-            audit_signer.verifying_key()?;
+            let audit_signer = resolve_mcu_audit_signer(&config, false)?;
             let dual_cfg = EtherCrabDualRingConfig {
                 upper: EtherCrabHardwareConfig {
                     primary_interface: config.upper_primary_interface.clone(),
@@ -1103,10 +1154,7 @@ impl EtherCatDaemonHandle {
             .ipc_limits
             .validate()
             .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
-        let audit_signer: Arc<dyn McuAuditSigner> = config
-            .mcu_audit_signer
-            .clone()
-            .unwrap_or_else(|| Arc::new(LocalSimMcuAuditSigner::ephemeral_for_simulation()));
+        let audit_signer = resolve_mcu_audit_signer(&config, true)?;
         let master = EtherCatMaster::with_transport_metadata(
             ring,
             EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
@@ -1160,6 +1208,78 @@ impl EtherCatDaemonHandle {
         let telemetry = Arc::new(TelemetrySeqlock::new(initial_telemetry));
         let rt_os_tid = Arc::new(AtomicU64::new(0));
 
+        // Vincula o socket Unix via `HardenedUnixListener` antes de iniciar as threads RT:
+        // garante diretório `0o700`, rejeição anti-symlink/arquivo regular sem remoção indevida,
+        // `0o600` e `SO_PEERCRED` dentro do runtime `current_thread` dedicado ao IPC.
+        let ipc_shutdown = Arc::clone(&shutdown);
+        let ipc_client_link = Arc::clone(&client_link);
+        let ipc_command_pool = Arc::clone(&command_pool);
+        let ipc_telemetry = Arc::clone(&telemetry);
+        let (ipc_shutdown_tx, ipc_shutdown_rx) = watch::channel(false);
+        let (ipc_ready_tx, ipc_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let ipc_socket_path = socket_path.clone();
+        let ipc_thread = thread::Builder::new()
+            .name("arkhe-ethercat-ipc".into())
+            .spawn(move || {
+                // Runtime `current_thread` dedicado exclusivamente à thread IPC (nunca `multi_thread`,
+                // evitando contenção de workers de SO com as threads `SCHED_FIFO` de 1 kHz).
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ipc_ready_tx.send(Err(DaemonError::ThreadSpawn(err)));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let hardened_listener =
+                        match HardenedUnixListener::bind(&ipc_socket_path, listener_config) {
+                            Ok(l) => l,
+                            Err(err) => {
+                                let _ = ipc_ready_tx.send(Err(DaemonError::SocketBind {
+                                    path: ipc_socket_path,
+                                    source: std::io::Error::other(err.to_string()),
+                                }));
+                                return;
+                            }
+                        };
+                    let _ = ipc_ready_tx.send(Ok(()));
+                    run_ipc_accept_loop(
+                        hardened_listener,
+                        ipc_command_pool,
+                        ipc_telemetry,
+                        transport_kind,
+                        ipc_client_link,
+                        ipc_shutdown,
+                        ipc_shutdown_rx,
+                        ipc_limits,
+                    )
+                    .await;
+                });
+                rt.shutdown_timeout(Duration::from_millis(200));
+            })
+            .map_err(DaemonError::ThreadSpawn)?;
+
+        match ipc_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
+                    "thread IPC 'arkhe-ethercat-ipc' encerrou antes do handshake de inicialização",
+                )));
+            }
+        }
+
         let rt_upper_shutdown = Arc::clone(&shutdown);
         let rt_lower_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
@@ -1173,7 +1293,7 @@ impl EtherCatDaemonHandle {
         let realtime = config.realtime;
 
         let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
-        let rt_upper_thread = thread::Builder::new()
+        let rt_upper_thread = match thread::Builder::new()
             .name("arkhe-ethercat-rt-upper".into())
             .spawn(move || {
                 rt_tid_slot.store(current_os_thread_id(), Ordering::Release);
@@ -1193,8 +1313,15 @@ impl EtherCatDaemonHandle {
                     verifying_key,
                     cycle_period_ns,
                 );
-            })
-            .map_err(DaemonError::ThreadSpawn)?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
+                return Err(DaemonError::ThreadSpawn(err));
+            }
+        };
 
         let (lower_ready_tx, lower_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
         let rt_lower_thread = match thread::Builder::new()
@@ -1212,6 +1339,8 @@ impl EtherCatDaemonHandle {
             Ok(handle) => handle,
             Err(err) => {
                 shutdown.store(true, Ordering::SeqCst);
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = ipc_thread.join();
                 let _ = rt_upper_thread.join();
                 return Err(DaemonError::ThreadSpawn(err));
             }
@@ -1225,98 +1354,22 @@ impl EtherCatDaemonHandle {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     shutdown.store(true, Ordering::SeqCst);
+                    let _ = ipc_shutdown_tx.send(true);
+                    let _ = ipc_thread.join();
                     let _ = rt_upper_thread.join();
                     let _ = rt_lower_thread.join();
                     return Err(err);
                 }
                 Err(_) => {
                     shutdown.store(true, Ordering::SeqCst);
+                    let _ = ipc_shutdown_tx.send(true);
+                    let _ = ipc_thread.join();
                     let _ = rt_upper_thread.join();
                     let _ = rt_lower_thread.join();
                     return Err(DaemonError::ThreadSpawn(std::io::Error::other(format!(
                         "thread RT '{label}' encerrou antes do handshake de inicialização"
                     ))));
                 }
-            }
-        }
-
-        let ipc_shutdown = Arc::clone(&shutdown);
-        let ipc_client_link = Arc::clone(&client_link);
-        let ipc_command_pool = Arc::clone(&command_pool);
-        let ipc_telemetry = Arc::clone(&telemetry);
-        let (ipc_shutdown_tx, ipc_shutdown_rx) = watch::channel(false);
-        let (ipc_ready_tx, ipc_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
-        let ipc_socket_path = socket_path.clone();
-        let ipc_thread = match thread::Builder::new()
-            .name("arkhe-ethercat-ipc".into())
-            .spawn(move || {
-                // Runtime `current_thread` dedicado exclusivamente à thread IPC (nunca `multi_thread`,
-                // evitando contenção de workers de SO com as threads `SCHED_FIFO` de 1 kHz).
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let _ = ipc_ready_tx.send(Err(DaemonError::ThreadSpawn(err)));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let listener =
-                        match HardenedUnixListener::bind(&ipc_socket_path, listener_config) {
-                            Ok(l) => l,
-                            Err(err) => {
-                                let _ = ipc_ready_tx.send(Err(DaemonError::SocketBind {
-                                    path: ipc_socket_path,
-                                    source: std::io::Error::other(err.to_string()),
-                                }));
-                                return;
-                            }
-                        };
-                    let _ = ipc_ready_tx.send(Ok(()));
-                    run_ipc_accept_loop(
-                        listener,
-                        ipc_command_pool,
-                        ipc_telemetry,
-                        transport_kind,
-                        ipc_client_link,
-                        ipc_shutdown,
-                        ipc_shutdown_rx,
-                        ipc_limits,
-                    )
-                    .await;
-                });
-                rt.shutdown_timeout(Duration::from_millis(200));
-            }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = rt_upper_thread.join();
-                let _ = rt_lower_thread.join();
-                return Err(DaemonError::ThreadSpawn(err));
-            }
-        };
-
-        match ipc_ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = ipc_shutdown_tx.send(true);
-                let _ = ipc_thread.join();
-                let _ = rt_upper_thread.join();
-                let _ = rt_lower_thread.join();
-                return Err(err);
-            }
-            Err(_) => {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = ipc_shutdown_tx.send(true);
-                let _ = ipc_thread.join();
-                let _ = rt_upper_thread.join();
-                let _ = rt_lower_thread.join();
-                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
-                    "thread IPC 'arkhe-ethercat-ipc' encerrou antes do handshake de inicialização",
-                )));
             }
         }
 
@@ -2475,9 +2528,43 @@ mod tests {
         cfg.realtime = false;
         cfg.cycle_period_us = 2_000;
 
+        // 0. Modo produção (`simulate == false`) deve rejeitar fail-closed chave MCU ausente ou toda zero
+        //    (nenhuma chave privada estática hardcoded pode ser usada em produção).
+        for bad_key in [None, Some([0u8; 32])] {
+            let mut missing_key_cfg = cfg.clone();
+            missing_key_cfg.mcu_signing_key = bad_key;
+            let err = match EtherCatDaemonHandle::spawn_with_hardware_seam(
+                missing_key_cfg,
+                InMemoryRedundantRing::new(),
+            ) {
+                Ok(handle) => {
+                    handle.shutdown();
+                    panic!("produção não pode aceitar chave MCU ausente ou toda zero: {bad_key:?}");
+                }
+                Err(err) => err,
+            };
+            match bad_key {
+                None => assert!(
+                    matches!(
+                        err,
+                        DaemonError::McuAuditSigner(McuAuditSignerError::BackendUnavailable)
+                    ),
+                    "esperado DaemonError::McuAuditSigner(BackendUnavailable) para None, obtido {err:?}"
+                ),
+                Some(_) => assert!(
+                    matches!(err, DaemonError::InvalidMcuSigningKey),
+                    "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
+                ),
+            }
+        }
+
+        cfg.mcu_signing_key = Some([0x5Au8; 32]);
+
         let daemon =
             EtherCatDaemonHandle::spawn_with_hardware_seam(cfg, InMemoryRedundantRing::new())
-                .expect("daemon com seam de hardware deve iniciar para teste de IPC");
+                .expect(
+                "daemon com seam de hardware e chave MCU explícita deve iniciar para teste de IPC",
+            );
         let telemetry = daemon.telemetry_seqlock();
 
         let mut client = UnixStream::connect(&sock).unwrap();
