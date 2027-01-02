@@ -410,6 +410,42 @@ class TargetSandboxQualificationGateTests(unittest.TestCase):
         self.assertFalse(valid.qualification.permissive_fallback_allowed)
         self.assertTrue(valid.qualification.enforce_fail_closed)
 
+    def test_barrier_digest_with_trailing_newline_fails_closed(self) -> None:
+        """Digest SHA-256 com '\\n' final deve falhar fechado e reutilizar ev.HEX64_RE."""
+        self.assertIs(rg.HEX64_RE, ev.HEX64_RE)
+
+        trailing_newline_digest = f"{VALID_SHA256}\n"
+        result = rg.validate_target_sandbox_qualification(
+            {
+                rg.SANDBOX_QUALIFICATION_ENVELOPE_KEY: _valid_landlock_qualification(
+                    barrier_qualification_sha256=trailing_newline_digest
+                )
+            }
+        )
+        self.assertFalse(result.ok)
+        self.assertIsNone(result.qualification)
+        self.assertIn(rg.ERR_SANDBOX_BARRIER_DIGEST_INVALID, result.error_codes)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            podman_dir = repo / rg.EVIDENCE_LEDGER_REL / "podman"
+            podman_dir.mkdir(parents=True, exist_ok=True)
+
+            bundle = _sign_podman_bundle(
+                cosign_bundle_path="trailing-newline-digest.json.sigstore.json",
+                **{
+                    rg.SANDBOX_QUALIFICATION_ENVELOPE_KEY: _valid_landlock_qualification(
+                        barrier_qualification_sha256=trailing_newline_digest
+                    )
+                },
+            )
+            _write_signed_bundle(podman_dir, "trailing-newline-digest.json", bundle)
+
+            manifest = rg.build_release_gate_manifest(repo)
+            gate = manifest["gates"]["podman_runtime_containment"]
+            self.assertEqual(gate["overall_status"], "OPEN")
+            self.assertEqual(gate["external_evidence"]["signed_evidence_bundles"], [])
+
 
 class EphemeralCodeInterpreterSandboxTests(unittest.TestCase):
     """Testes consumidores do executor REPL Python/SQL efêmero em `packaging/sandbox/`."""
