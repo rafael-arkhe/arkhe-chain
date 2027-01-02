@@ -2,12 +2,13 @@
 
 Implementação estritamente ``stdlib-only`` e sem usos de ``assert`` (100% segura sob ``python -O``)
 no Reality Compiler (``yCnepnbMC1c``), cruzando perfis físicos/estatísticos do domínio ``D02`` com
-a matriz normativa fechada ``AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` (``QNB-01..QNB-08``):
+a matriz normativa fechada ``AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` (subdomínios ``QNB-01..QNB-08``
+e experimentos ``QNB-BENCH-01..QNB-BENCH-08``):
 
 - Preserva as travas normativas ``IMPLEMENTATION = NOT_APPLICABLE``, ``SPECIFICATION = NOT_FROZEN``
   e ``authority_eligible = False`` (``QNB-I02``);
 - Exige avaliação e falsificação explícita de todos os modelos nulos clássicos obrigatórios da
-  entrada ``QNB-01..QNB-08`` correspondente (``QNB-I03``);
+  entrada ``QNB-BENCH-01..QNB-BENCH-08`` correspondente (``QNB-I03``);
 - Bloqueia fail-closed qualquer equiparação de coerência espectroscópica ou correlação clássica a
   emaranhamento quântico sem testemunha formal verificada (``QNB-I04``);
 - Valida aderência ao envelope físico/estatístico ``D02`` (temperatura, escalas de decoerência e
@@ -143,7 +144,7 @@ class QnbMultiLabReplicationRecord:
 
 @dataclass(frozen=True)
 class D02PhysicalStatisticalProfile:
-    """Perfil físico/estatístico `D02` submetido para cruzamento contra `QNB-01..QNB-08`."""
+    """Perfil físico/estatístico `D02` submetido para cruzamento contra `QNB-BENCH-01..QNB-BENCH-08`."""
 
     profile_id: str
     experiment_id: str
@@ -294,7 +295,7 @@ class AacaQnbMatrixValidator:
         return matrix, digest
 
     def validate_matrix(self, matrix: Mapping[str, Any]) -> str:
-        """Valida integralmente a matriz QNB (`QNB-01..QNB-08`, `QNB-I01..QNB-I08`, travas)."""
+        """Valida integralmente a matriz QNB (`QNB-01..QNB-08`, `QNB-BENCH-01..QNB-BENCH-08`, `QNB-I01..QNB-I08`, travas)."""
         root = _require_mapping(matrix, "$")
         if root.get("contract_id") != AACA_QNB_CONTRACT_ID:
             _fail_matrix(f"contract_id esperado={AACA_QNB_CONTRACT_ID!r}.")
@@ -697,7 +698,7 @@ class AacaQnbMatrixValidator:
         matrix: Mapping[str, Any],
         profile: D02PhysicalStatisticalProfile,
     ) -> QnbMatrixCrossValidationReport:
-        """Cruza um perfil físico/estatístico `D02` com a entrada correspondente de `QNB-01..QNB-08`."""
+        """Cruza um perfil físico/estatístico `D02` com a entrada correspondente de `QNB-BENCH-01..QNB-BENCH-08`."""
         matrix_digest = self.validate_matrix(matrix)
 
         if not isinstance(profile, D02PhysicalStatisticalProfile):
