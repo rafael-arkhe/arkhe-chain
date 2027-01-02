@@ -25,7 +25,7 @@ importers:
         version: link:../../packages/tokens
       '@arkhe/ui':
         specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: 5.90.5
         version: 5.90.5(react@19.3.0)
@@ -89,7 +89,7 @@ importers:
         version: link:../../packages/offline-web-policy
       '@arkhe/ui':
         specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: 5.90.5
         version: 5.90.5(react@19.3.0)
@@ -147,7 +147,7 @@ importers:
         version: link:../../packages/offline-web-policy
       '@arkhe/ui':
         specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@radix-ui/react-dialog':
         specifier: ^1.3.4
         version: 1.3.4(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -371,7 +371,7 @@ importers:
         version: link:../../packages/preflight-a11y/dist
       '@arkhe/ui':
         specifier: file:../../vendor/arkhe-ui-0.1.0.tgz
-        version: file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        version: file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -855,7 +855,7 @@ packages:
         optional: true
 
   '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz':
-    resolution: {integrity: sha512-nCfsehJnHqdDVKk90W9PojGoGf8G2qvQ/4wNlh2kFkOtCjG+ItVkgl0carr9PaUeydvsmzpYEmJKK5n8ORHHbw==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
+    resolution: {integrity: sha512-jZeW/VjJhIpgs33nkFZ0fGzFedjsN8wXCN6NzyhkOrjBLN6azspYmk9uE+sPOQQMomzTgpEN+t0Ht4fa5R0CQw==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.22.2'}
     peerDependencies:
@@ -1376,8 +1376,8 @@ packages:
       '@noble/hashes':
         optional: true
 
-  '@fontsource-variable/inter@5.3.2':
-    resolution: {integrity: sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==}
+  '@fontsource-variable/inter@6.0.3':
+    resolution: {integrity: sha512-QzlUocp2GxMmIfps17LnUZytDXffgL7UM+1t2h36j0am6bKF1WMsyaBspS5/J3vTF6me+IIyvO0xzKwE82dkDw==}
 
   '@fontsource/ibm-plex-mono@5.3.2':
     resolution: {integrity: sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==}
@@ -4868,6 +4868,15 @@ packages:
     peerDependencies:
       react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
 
+  lucide-react@1.96.0:
+    resolution: {integrity: sha512-ctA7nWIg+xWPGZZDZbvoQuwelmaE0jFLu4NDujKRCLvIH49gV7K/IC0ed+B45YeKo3Gxkd7cEnbups/9k07hhw==}
+    peerDependencies:
+      '@types/react': '*'
+      react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+
   magic-string@0.30.21:
     resolution: {integrity: sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ==}
 
@@ -5834,8 +5843,8 @@ packages:
     resolution: {integrity: sha512-yEFYrVhod+hdNyx7g5Bnkkb0G6si8HJurOoOEgC8B/O0uXLHlaey/65KRv6cuWBNhBgHKAROVpc7QyYqE5gFng==}
     engines: {node: '>=20'}
 
-  tailwind-merge@3.7.0:
-    resolution: {integrity: sha512-XPPUyAc+cvspz3lHTcR/QgPfW2A0lv/xQNIjX3HGhLR+Nq2lHaLq5MtTesHn8GUr3W3DguT2KT5x3NVgRtYwmA==}
+  tailwind-merge@3.7.3:
+    resolution: {integrity: sha512-mso1nJGehpi+6B8vjy21KqSBRiH07O2gTohSaf7TjbNTYRtT8CHqKJ+6IykDEhfE8e1UpKX7Cx5WjL3QI7jbrQ==}
 
   tailwindcss@4.3.3:
     resolution: {integrity: sha512-gOhV3P7ufE62QDGg1zVaTgCR+EtPv92k2nIhVcVKcLmxT1sUBsQGhnZj175j+MqRt4zLF7ic+sCYjfhxMxj7YQ==}
@@ -6697,16 +6706,18 @@ snapshots:
     optionalDependencies:
       '@angular/platform-server': 21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/compiler@21.2.25)(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2)
 
-  '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@arkhe/tokens': link:packages/tokens
-      '@fontsource-variable/inter': 5.3.2
+      '@fontsource-variable/inter': 6.0.3
       class-variance-authority: 0.7.1
       clsx: 2.1.1
-      lucide-react: 1.46.0(react@19.3.0)
+      lucide-react: 1.96.0(@types/react@19.3.0)(react@19.3.0)
       react: 19.3.0
       react-dom: 19.3.0(react@19.3.0)
-      tailwind-merge: 3.7.0
+      tailwind-merge: 3.7.3
+    transitivePeerDependencies:
+      - '@types/react'
 
   '@asamuzakjp/css-color@4.1.2':
     dependencies:
@@ -7118,7 +7129,7 @@ snapshots:
     optionalDependencies:
       '@noble/hashes': 1.8.0
 
-  '@fontsource-variable/inter@5.3.2': {}
+  '@fontsource-variable/inter@6.0.3': {}
 
   '@fontsource/ibm-plex-mono@5.3.2': {}
 
@@ -10714,6 +10725,12 @@ snapshots:
     dependencies:
       react: 19.3.0
 
+  lucide-react@1.96.0(@types/react@19.3.0)(react@19.3.0):
+    dependencies:
+      react: 19.3.0
+    optionalDependencies:
+      '@types/react': 19.3.0
+
   magic-string@0.30.21:
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
@@ -11834,7 +11851,7 @@ snapshots:
 
   tagged-tag@1.0.0: {}
 
-  tailwind-merge@3.7.0: {}
+  tailwind-merge@3.7.3: {}
 
   tailwindcss@4.3.3: {}
 
