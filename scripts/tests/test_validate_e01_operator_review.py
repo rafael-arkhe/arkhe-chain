@@ -582,7 +582,14 @@ def test_cli_under_python_optimize_rejects_f01_payloads_fail_closed() -> None:
             path = Path(td) / f"{label}.json"
             path.write_bytes(raw_bytes)
             proc = subprocess.run(
-                [sys.executable, "-O", str(VALIDATOR_SCRIPT), str(path), "--allow-pending", "--json"],
+                [
+                    sys.executable,
+                    "-O",
+                    str(VALIDATOR_SCRIPT),
+                    str(path),
+                    "--allow-pending",
+                    "--json",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,

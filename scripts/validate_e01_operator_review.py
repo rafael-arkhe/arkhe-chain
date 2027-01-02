@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -624,10 +626,70 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def parse_strict_json_object(raw: str | bytes) -> dict[str, Any]:
     """Interpreta um objeto JSON estrito (F0.1) a partir de str ou bytes UTF-8."""
-    if not isinstance(raw, (str, bytes)):
+    if isinstance(raw, bytes):
+        try:
+            decoded = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("A entrada JSON deve ser UTF-8 válido.") from exc
+    elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("A entrada JSON deve ser UTF-8 válido sem surrogates.") from exc
+        decoded = raw
+    else:
         raise ValueError("A entrada JSON deve ser str ou bytes.")
-    decoded = raw.decode("utf-8", errors="strict") if isinstance(raw, bytes) else raw
-    parsed = json.loads(decoded)
+
+    def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "Chave de objeto JSON contém UTF-8 inválido ou surrogate solitário."
+                ) from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"Chave JSON duplicada detectada: {key!r}.")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"Chave JSON duplicada após normalização NFC detectada: {key!r}.")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def _reject_nonfinite(token: str) -> Any:
+        raise ValueError(f"Constante numérica JSON não-finita não permitida: {token!r}.")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Overflow de ponto flutuante JSON não-finito: {token!r}.")
+        return value
+
+    parsed = json.loads(
+        decoded,
+        object_pairs_hook=_unique_object_pairs,
+        parse_constant=_reject_nonfinite,
+        parse_float=_parse_finite_float,
+    )
+
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "String JSON decodificada contém UTF-8 inválido ou surrogate solitário."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
     if not isinstance(parsed, dict):
         raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
     return parsed
