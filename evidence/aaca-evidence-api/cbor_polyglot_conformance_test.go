@@ -95,58 +95,242 @@ type cborValue struct {
 
 // canonicalCombiningClass retorna o Canonical Combining Class (CCC) relevante
 // para a sonda Unicode 18.0.0 NFC (U+05C8 CCC=10, U+05C9 CCC=21) e marcas
-// combinantes comuns U+0300..U+036F.
+// combinantes latinas comuns U+0300..U+036F.
 func canonicalCombiningClass(r rune) uint8 {
 	switch r {
 	case 0x05C8: // Unicode 18.0.0 HEBREW POINT (CCC=10)
 		return 10
 	case 0x05C9: // Unicode 18.0.0 HEBREW POINT (CCC=21)
 		return 21
-	case 0x0327, 0x0328: // COMBINING CEDILLA / OGONEK (CCC=202)
+	case 0x0321, 0x0322, 0x0327, 0x0328: // COMBINING HOOK / CEDILLA / OGONEK (CCC=202)
 		return 202
+	case 0x031B: // COMBINING HORN (CCC=216)
+		return 216
 	case 0x0316, 0x0317, 0x0318, 0x0319, 0x031C, 0x031D, 0x031E, 0x031F,
 		0x0320, 0x0323, 0x0324, 0x0325, 0x0326, 0x0329, 0x032A, 0x032B,
-		0x032C, 0x032D, 0x032E, 0x032F, 0x0330, 0x0331, 0x0332, 0x0333:
+		0x032C, 0x032D, 0x032E, 0x032F, 0x0330, 0x0331, 0x0332, 0x0333,
+		0x0339, 0x033A, 0x033B, 0x033C:
 		return 220
+	case 0x0315: // COMBINING COMMA ABOVE RIGHT (CCC=232)
+		return 232
+	case 0x0345: // COMBINING GREEK YPOGEGRAMMENI (CCC=240)
+		return 240
 	}
 	if r >= 0x0300 && r <= 0x0314 {
+		return 230
+	}
+	if r >= 0x0334 && r <= 0x0338 {
+		return 1
+	}
+	if r >= 0x033D && r <= 0x0344 {
 		return 230
 	}
 	return 0
 }
 
-// hasCanonicalNFCComposition indica pares (base, combining) que possuem forma
-// pré-composta canônica em Unicode NFC (ex.: 'e' + U+0301 -> 'é').
+// isForbiddenCanonicalSingleton indica codepoints com decomposição canônica
+// singleton em Unicode 18.0.0 que jamais são válidos em NFC (ex.: U+212B
+// ANGSTROM SIGN -> U+00C5, U+2126 OHM SIGN -> U+03A9, U+212A KELVIN SIGN -> 'K').
+func isForbiddenCanonicalSingleton(r rune) bool {
+	switch r {
+	case 0x0340, 0x0341, 0x0343, 0x0374, 0x037E, 0x0387,
+		0x1FBE, 0x1FEF, 0x1FFD,
+		0x2000, 0x2001,
+		0x2126, // OHM SIGN -> U+03A9
+		0x212A, // KELVIN SIGN -> U+004B
+		0x212B, // ANGSTROM SIGN -> U+00C5
+		0x2329, 0x232A:
+		return true
+	}
+	return false
+}
+
+// hasHangulJamoNFDComposition detecta sequências Hangul Jamo decompostas (NFD)
+// que compõem algoritmicamente em NFC segundo UAX #15 §12 (L+V e LV+T).
+func hasHangulJamoNFDComposition(prev, curr rune) bool {
+	const (
+		hangulSBase  = 0xAC00
+		hangulLBase  = 0x1100
+		hangulVBase  = 0x1161
+		hangulTBase  = 0x11A7
+		hangulLCount = 19
+		hangulVCount = 21
+		hangulTCount = 28
+		hangulSCount = hangulLCount * hangulVCount * hangulTCount
+	)
+	if prev >= hangulLBase && prev < hangulLBase+hangulLCount &&
+		curr >= hangulVBase && curr < hangulVBase+hangulVCount {
+		return true
+	}
+	if prev >= hangulSBase && prev < hangulSBase+hangulSCount &&
+		(prev-hangulSBase)%hangulTCount == 0 &&
+		curr > hangulTBase && curr < hangulTBase+hangulTCount {
+		return true
+	}
+	return false
+}
+
+// hasCanonicalNFCComposition indica pares (base, combining) latinos (ASCII e
+// latino estendido) que possuem forma pré-composta canônica em UCD 18.0.0 NFC.
 func hasCanonicalNFCComposition(base, comb rune) bool {
 	switch comb {
 	case 0x0300: // grave
 		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u':
+		case 'A', 'E', 'I', 'N', 'O', 'U', 'W', 'Y',
+			'a', 'e', 'i', 'n', 'o', 'u', 'w', 'y',
+			0x00C2, 0x00CA, 0x00D4, 0x00DC, 0x00E2, 0x00EA, 0x00F4, 0x00FC,
+			0x0102, 0x0103, 0x0112, 0x0113, 0x014C, 0x014D,
+			0x01A0, 0x01A1, 0x01AF, 0x01B0:
 			return true
 		}
 	case 0x0301: // acute
 		switch base {
-		case 'A', 'C', 'E', 'I', 'O', 'U', 'Y', 'a', 'c', 'e', 'i', 'o', 'u', 'y':
+		case 'A', 'C', 'E', 'G', 'I', 'K', 'L', 'M', 'N', 'O', 'P', 'R', 'S', 'U', 'W', 'Y', 'Z',
+			'a', 'c', 'e', 'g', 'i', 'k', 'l', 'm', 'n', 'o', 'p', 'r', 's', 'u', 'w', 'y', 'z',
+			0x00C2, 0x00C5, 0x00C6, 0x00C7, 0x00CA, 0x00CF, 0x00D4, 0x00D5, 0x00D8, 0x00DC,
+			0x00E2, 0x00E5, 0x00E6, 0x00E7, 0x00EA, 0x00EF, 0x00F4, 0x00F5, 0x00F8, 0x00FC,
+			0x0102, 0x0103, 0x0112, 0x0113, 0x014C, 0x014D,
+			0x0168, 0x0169, 0x01A0, 0x01A1, 0x01AF, 0x01B0:
 			return true
 		}
 	case 0x0302: // circumflex
 		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u':
+		case 'A', 'C', 'E', 'G', 'H', 'I', 'J', 'O', 'S', 'U', 'W', 'Y', 'Z',
+			'a', 'c', 'e', 'g', 'h', 'i', 'j', 'o', 's', 'u', 'w', 'y', 'z',
+			0x1EA0, 0x1EA1, 0x1EB8, 0x1EB9, 0x1ECC, 0x1ECD:
 			return true
 		}
 	case 0x0303: // tilde
 		switch base {
-		case 'A', 'N', 'O', 'a', 'n', 'o':
+		case 'A', 'E', 'I', 'N', 'O', 'U', 'V', 'Y',
+			'a', 'e', 'i', 'n', 'o', 'u', 'v', 'y',
+			0x00C2, 0x00CA, 0x00D4, 0x00E2, 0x00EA, 0x00F4,
+			0x0102, 0x0103, 0x01A0, 0x01A1, 0x01AF, 0x01B0:
+			return true
+		}
+	case 0x0304: // macron
+		switch base {
+		case 'A', 'E', 'G', 'I', 'O', 'U', 'Y',
+			'a', 'e', 'g', 'i', 'o', 'u', 'y',
+			0x00C4, 0x00C6, 0x00D5, 0x00D6, 0x00DC,
+			0x00E4, 0x00E6, 0x00F5, 0x00F6, 0x00FC,
+			0x01EA, 0x01EB, 0x0226, 0x0227, 0x022E, 0x022F,
+			0x1E36, 0x1E37, 0x1E5A, 0x1E5B:
+			return true
+		}
+	case 0x0306: // breve
+		switch base {
+		case 'A', 'E', 'G', 'I', 'O', 'U',
+			'a', 'e', 'g', 'i', 'o', 'u',
+			0x0228, 0x0229, 0x1EA0, 0x1EA1:
+			return true
+		}
+	case 0x0307: // dot above
+		switch base {
+		case 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'M', 'N', 'O', 'P', 'R', 'S', 'T', 'W', 'X', 'Y', 'Z',
+			'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'm', 'n', 'o', 'p', 'r', 's', 't', 'w', 'x', 'y', 'z',
+			0x015A, 0x015B, 0x0160, 0x0161, 0x017F, 0x1E62, 0x1E63:
 			return true
 		}
 	case 0x0308: // diaeresis
 		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'Y', 'a', 'e', 'i', 'o', 'u', 'y':
+		case 'A', 'E', 'H', 'I', 'O', 'U', 'W', 'X', 'Y',
+			'a', 'e', 'h', 'i', 'o', 't', 'u', 'w', 'x', 'y',
+			0x00D5, 0x00F5, 0x016A, 0x016B:
+			return true
+		}
+	case 0x0309: // hook above
+		switch base {
+		case 'A', 'E', 'I', 'O', 'U', 'Y',
+			'a', 'e', 'i', 'o', 'u', 'y',
+			0x00C2, 0x00CA, 0x00D4, 0x00E2, 0x00EA, 0x00F4,
+			0x0102, 0x0103, 0x01A0, 0x01A1, 0x01AF, 0x01B0:
+			return true
+		}
+	case 0x030A: // ring above
+		switch base {
+		case 'A', 'U', 'a', 'u', 'w', 'y':
+			return true
+		}
+	case 0x030B: // double acute
+		switch base {
+		case 'O', 'U', 'o', 'u':
+			return true
+		}
+	case 0x030C: // caron
+		switch base {
+		case 'A', 'C', 'D', 'E', 'G', 'H', 'I', 'K', 'L', 'N', 'O', 'R', 'S', 'T', 'U', 'Z',
+			'a', 'c', 'd', 'e', 'g', 'h', 'i', 'j', 'k', 'l', 'n', 'o', 'r', 's', 't', 'u', 'z',
+			0x00DC, 0x00FC, 0x01B7:
+			return true
+		}
+	case 0x030F: // double grave
+		switch base {
+		case 'A', 'E', 'I', 'O', 'R', 'U', 'a', 'e', 'i', 'o', 'r', 'u':
+			return true
+		}
+	case 0x0311: // inverted breve
+		switch base {
+		case 'A', 'E', 'I', 'O', 'R', 'U', 'a', 'e', 'i', 'o', 'r', 'u':
+			return true
+		}
+	case 0x031B: // horn
+		switch base {
+		case 'O', 'U', 'o', 'u':
+			return true
+		}
+	case 0x0323: // dot below
+		switch base {
+		case 'A', 'B', 'D', 'E', 'H', 'I', 'K', 'L', 'M', 'N', 'O', 'R', 'S', 'T', 'U', 'V', 'W', 'Y', 'Z',
+			'a', 'b', 'd', 'e', 'h', 'i', 'k', 'l', 'm', 'n', 'o', 'r', 's', 't', 'u', 'v', 'w', 'y', 'z',
+			0x01A0, 0x01A1, 0x01AF, 0x01B0:
+			return true
+		}
+	case 0x0324: // diaeresis below
+		switch base {
+		case 'U', 'u':
+			return true
+		}
+	case 0x0325: // ring below
+		switch base {
+		case 'A', 'a':
+			return true
+		}
+	case 0x0326: // comma below
+		switch base {
+		case 'S', 'T', 's', 't':
 			return true
 		}
 	case 0x0327: // cedilla
 		switch base {
-		case 'C', 'c':
+		case 'C', 'D', 'E', 'G', 'H', 'K', 'L', 'N', 'R', 'S', 'T',
+			'c', 'd', 'e', 'g', 'h', 'k', 'l', 'n', 'r', 's', 't':
+			return true
+		}
+	case 0x0328: // ogonek
+		switch base {
+		case 'A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u':
+			return true
+		}
+	case 0x032D: // circumflex below
+		switch base {
+		case 'D', 'E', 'L', 'N', 'T', 'U', 'd', 'e', 'l', 'n', 't', 'u':
+			return true
+		}
+	case 0x032E: // breve below
+		switch base {
+		case 'H', 'h':
+			return true
+		}
+	case 0x0330: // tilde below
+		switch base {
+		case 'E', 'I', 'U', 'e', 'i', 'u':
+			return true
+		}
+	case 0x0331: // macron below
+		switch base {
+		case 'B', 'D', 'K', 'L', 'N', 'R', 'T', 'Z',
+			'b', 'd', 'h', 'k', 'l', 'n', 'r', 't', 'z':
 			return true
 		}
 	}
@@ -154,8 +338,15 @@ func hasCanonicalNFCComposition(base, comb rune) bool {
 }
 
 // isStrictUnicode18NFC verifica se s está em UTF-8 NFC (Unicode 18.0.0) sem
-// auto-normalizar: rejeita ordem canônica de CCC invertida (ex.: U+05C9 U+05C8)
-// e sequências decompostas NFD que possuem composição NFC (ex.: 'e' + U+0301).
+// auto-normalizar: rejeita BOM UTF-8 (U+FEFF), singletons canônicos (ex.:
+// U+212B, U+2126), Hangul Jamo NFD, ordem canônica de CCC invertida (ex.:
+// U+05C9 U+05C8) e sequências decompostas latinas/latinas estendidas que
+// possuem composição NFC.
+//
+// Limitação residual explícita (APL-B04 permanece OPEN_BLOCKING): este
+// verificador em Go ainda não integra 100% da tabela UCD 18.0.0 completa
+// (ex.: composições não-latinas fora de Hangul/U+05C8..U+05C9 e singletons
+// CJK), mantendo APL-B04 aberto até a integração do motor UCD 18.0.0 completo.
 func isStrictUnicode18NFC(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
@@ -164,8 +355,17 @@ func isStrictUnicode18NFC(s string) bool {
 	var hasStarter bool
 	var prevCCC uint8
 	for _, r := range s {
+		if r == 0xFEFF {
+			return false
+		}
+		if isForbiddenCanonicalSingleton(r) {
+			return false
+		}
 		ccc := canonicalCombiningClass(r)
 		if ccc == 0 {
+			if hasStarter && prevCCC == 0 && hasHangulJamoNFDComposition(lastStarter, r) {
+				return false
+			}
 			lastStarter = r
 			hasStarter = true
 			prevCCC = 0
@@ -174,7 +374,7 @@ func isStrictUnicode18NFC(s string) bool {
 		if prevCCC > ccc {
 			return false
 		}
-		if hasStarter && prevCCC == 0 && hasCanonicalNFCComposition(lastStarter, r) {
+		if hasStarter && (prevCCC == 0 || prevCCC < ccc) && hasCanonicalNFCComposition(lastStarter, r) {
 			return false
 		}
 		prevCCC = ccc
@@ -1406,11 +1606,58 @@ func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 				id:           "PL-T004",
 				expectedCode: "ERR_CBOR_NON_NFC_UTF8",
 				run: func() error {
-					// UTF-8 inválido + forma Unicode não-NFC ('\u05c9\u05c8' UCD 18.0.0 e 'e\u0301').
+					// UTF-8 inválido + BOM UTF-8 (U+FEFF) + formas Unicode não-NFC:
+					// sonda UCD 18.0.0 ('\u05c9\u05c8'), singletons canônicos (U+212B, U+2126),
+					// Hangul Jamo NFD, diacríticos latinos estendidos e 'e\u0301'.
+					// Limitação residual explícita: APL-B04 permanece OPEN_BLOCKING enquanto
+					// o verificador Go não validar 100% da tabela UCD 18.0.0 completa.
+					t.Logf("PL-T004 [LIMITAÇÃO RESIDUAL — APL-B04 OPEN_BLOCKING]: verificador Go cobre BOM (U+FEFF), sonda UCD 18.0.0 (U+05C9/U+05C8), singletons canônicos (U+212B/U+2126), Hangul Jamo NFD e diacríticos latinos estendidos; integração do motor UCD 18.0.0 completo pendente.")
 					_, utf8Err := decodeDeterministicCBOR(mustHex("63fffe80"), cborProfileArkhe)
 					expectErrCode("PL-T004.utf8", utf8Err, "ERR_CBOR_INVALID_UTF8")
+
+					for _, bomCase := range []struct {
+						label string
+						hex   string
+					}{
+						{label: "PL-T004.bom_only", hex: "63efbbbf"},
+						{label: "PL-T004.bom_prefix", hex: "64efbbbf61"},
+						{label: "PL-T004.bom_embedded", hex: "6561efbbbf62"},
+					} {
+						_, bomErr := decodeDeterministicCBOR(mustHex(bomCase.hex), cborProfileArkhe)
+						expectErrCode(bomCase.label, bomErr, "ERR_CBOR_NON_NFC_UTF8")
+					}
+					_, bomEncErr := encodeDeterministicCBOR(cborValue{Kind: cborKindTstr, Text: "\ufeffa"}, cborProfileArkhe, 0)
+					expectErrCode("PL-T004.bom_encode", bomEncErr, "ERR_CBOR_NON_NFC_UTF8")
+
 					_, ucd18Err := decodeDeterministicCBOR(mustHex("64d789d788"), cborProfileArkhe)
 					expectErrCode("PL-T004.ucd18", ucd18Err, "ERR_CBOR_NON_NFC_UTF8")
+
+					for _, nonNFCCase := range []struct {
+						label string
+						hex   string
+					}{
+						{label: "PL-T004.singleton_angstrom", hex: "63e284ab"},
+						{label: "PL-T004.singleton_ohm", hex: "63e284a6"},
+						{label: "PL-T004.hangul_jamo_lv_nfd", hex: "66e18480e185a1"},
+						{label: "PL-T004.hangul_jamo_lvt_nfd", hex: "66eab080e186a8"},
+						{label: "PL-T004.latin_ext_caron", hex: "636ecc8c"},
+						{label: "PL-T004.latin_ext_ring", hex: "6361cc8a"},
+						{label: "PL-T004.latin_ext_ogonek", hex: "6361cca8"},
+						{label: "PL-T004.latin_ext_horn", hex: "636fcc9b"},
+						{label: "PL-T004.latin_ext_comma_below", hex: "6373cca6"},
+						{label: "PL-T004.latin_ext_dot_below", hex: "6361cca3"},
+						{label: "PL-T004.latin_ext_precomp_acute", hex: "64c3a2cc81"},
+						{label: "PL-T004.latin_ext_nonblocking_ccc", hex: "6565cc96cc81"},
+					} {
+						_, nonNFCErr := decodeDeterministicCBOR(mustHex(nonNFCCase.hex), cborProfileArkhe)
+						expectErrCode(nonNFCCase.label, nonNFCErr, "ERR_CBOR_NON_NFC_UTF8")
+					}
+					for _, validNFCHex := range []string{"62c385", "62cea9", "63eab080", "63eab081", "62c588", "62c6a1"} {
+						if _, okErr := decodeDeterministicCBOR(mustHex(validNFCHex), cborProfileArkhe); okErr != nil {
+							t.Fatalf("PL-T004.nfc_ok(%s): NFC válido deveria ser aceito, obtido: %v", validNFCHex, okErr)
+						}
+					}
+
 					_, err := decodeDeterministicCBOR(mustHex("6365cc81"), cborProfileArkhe)
 					return err
 				},
