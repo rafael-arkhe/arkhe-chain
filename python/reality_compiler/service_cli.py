@@ -34,6 +34,7 @@ from reality_compiler.canonical_ids import (
     canonical_test_ids_for_criterion,
     loads_strict_json_object,
 )
+from reality_compiler.ir_contracts import require_strict_non_zero_sha256
 
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
@@ -45,6 +46,18 @@ EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
 
 _HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z", flags=re.ASCII)
+
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
 _DIGEST_PREFIXES: tuple[str, ...] = ("sha256:", "blake3:", "0x")
 _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
     {
@@ -2687,10 +2700,20 @@ class Wave1DynamicBackend:
         software_formal_proof = str(payload.get("software_formal_proof", "UNVERIFIED"))
         requested_status = payload.get("requested_status")
         holdout_evidence = payload.get("holdout_evidence", payload.get("metrics"))
-        verification_threshold = float(payload.get("verification_rmse_threshold", 0.50))
-        falsification_threshold = float(payload.get("falsification_rmse_threshold", 1.00))
+        raw_verification_threshold = payload.get("verification_rmse_threshold", 0.50)
+        raw_falsification_threshold = payload.get("falsification_rmse_threshold", 1.00)
 
-        if verification_threshold < 0.0 or falsification_threshold < verification_threshold:
+        if not _is_finite_non_negative_number(
+            raw_verification_threshold
+        ) or not _is_finite_non_negative_number(raw_falsification_threshold):
+            raise InvalidPayloadError(
+                "Limiares inválidos: exige números finitos não negativos "
+                "0 <= verification_rmse_threshold <= falsification_rmse_threshold (sem bool/NaN/Inf)."
+            )
+        verification_threshold = float(raw_verification_threshold)
+        falsification_threshold = float(raw_falsification_threshold)
+
+        if falsification_threshold < verification_threshold:
             raise InvalidPayloadError(
                 "Limiares inválidos: exige 0 <= verification_rmse_threshold <= falsification_rmse_threshold."
             )
@@ -2712,32 +2735,48 @@ class Wave1DynamicBackend:
 
         sample_count = holdout_evidence.get("sample_count", 0)
         rmse = holdout_evidence.get("rmse")
-        max_abs_error = holdout_evidence.get("max_abs_error", rmse)
-        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256", "")
-        audit_token_hash = holdout_evidence.get("audit_token_hash", "")
+        raw_max_abs_error = (
+            holdout_evidence["max_abs_error"] if "max_abs_error" in holdout_evidence else rmse
+        )
+        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256")
+        audit_token_hash = holdout_evidence.get("audit_token_hash")
 
         if (
             not isinstance(sample_count, int)
             or isinstance(sample_count, bool)
             or sample_count <= 0
-            or not isinstance(commitment_sha256, str)
-            or not commitment_sha256.strip()
-            or not isinstance(audit_token_hash, str)
-            or not audit_token_hash.strip()
-            or not isinstance(rmse, (int, float))
-            or isinstance(rmse, bool)
-            or not math.isfinite(float(rmse))
+            or not _is_finite_non_negative_number(rmse)
+            or not _is_finite_non_negative_number(raw_max_abs_error)
         ):
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: evidência empírica de holdout incompleta ou sem ancoragem "
-                "criptográfica (sample_count, rmse, holdout_commitment_sha256, audit_token_hash) "
-                "(RC-I03/RC-I08/RC-I15/RC-AC21).",
+                "FAIL_CLOSED: evidência empírica de holdout inválida ou incompleta "
+                "(sample_count > 0 inteiro, rmse e max_abs_error finitos não negativos, "
+                "sem bool/NaN/Inf) (RC-I03/RC-I08/RC-I15/RC-AC21).",
                 error_code="EMPIRICAL_CONFLATION_BLOCKED",
                 details={"hypothesis_id": hypothesis_id},
             )
 
+        try:
+            commitment_digest = require_strict_non_zero_sha256(
+                commitment_sha256,
+                "holdout_commitment_sha256",
+                exc_cls=ValueError,
+            )
+            audit_token_digest = require_strict_non_zero_sha256(
+                audit_token_hash,
+                "audit_token_hash",
+                exc_cls=ValueError,
+            )
+        except ValueError as exc:
+            raise EpistemicRejectionError(
+                f"FAIL_CLOSED: ancoragem criptográfica inválida em holdout_evidence: {exc} "
+                "(RC-I03/RC-I08/RC-I15/RC-AC21).",
+                error_code="EMPIRICAL_CONFLATION_BLOCKED",
+                details={"hypothesis_id": hypothesis_id},
+            ) from exc
+
         rmse_val = float(rmse)
-        max_err_val = float(max_abs_error) if isinstance(max_abs_error, (int, float)) else rmse_val
+        max_err_val = float(raw_max_abs_error)
 
         if (
             self._eval_mod is not None
@@ -2775,8 +2814,8 @@ class Wave1DynamicBackend:
                 rmse=rmse_val,
                 max_abs_error=max_err_val,
                 sample_count=sample_count,
-                holdout_commitment_sha256=commitment_sha256.strip(),
-                audit_token_hash=audit_token_hash.strip(),
+                holdout_commitment_sha256=commitment_digest,
+                audit_token_hash=audit_token_digest,
             )
             try:
                 record = self._revision_engine.evaluate_and_revise(
@@ -2798,8 +2837,8 @@ class Wave1DynamicBackend:
                 "software_formal_proof": record.software_formal_proof.value,
                 "rmse": rmse_val,
                 "sample_count": sample_count,
-                "holdout_commitment_sha256": commitment_sha256.strip(),
-                "audit_token_hash": audit_token_hash.strip(),
+                "holdout_commitment_sha256": commitment_digest,
+                "audit_token_hash": audit_token_digest,
                 "negative_evidence_hash": record.negative_evidence_hash,
                 "backend_mode": "wave1_evaluation_revision",
             }
@@ -2833,8 +2872,8 @@ class Wave1DynamicBackend:
             "software_formal_proof": software_formal_proof,
             "rmse": rmse_val,
             "sample_count": sample_count,
-            "holdout_commitment_sha256": commitment_sha256.strip(),
-            "audit_token_hash": audit_token_hash.strip(),
+            "holdout_commitment_sha256": commitment_digest,
+            "audit_token_hash": audit_token_digest,
             "negative_evidence_hash": None,
             "backend_mode": "stdlib_edge_guard",
         }

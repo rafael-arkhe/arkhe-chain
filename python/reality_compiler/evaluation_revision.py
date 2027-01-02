@@ -18,7 +18,20 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NoReturn, Protocol, runtime_checkable
 
+from reality_compiler.ir_contracts import require_strict_non_zero_sha256
+
 GENESIS_HASH: str = "0" * 64
+
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
 
 _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
     "".join(("qua", "lia")),
@@ -1073,9 +1086,13 @@ class TheoryRevisionEngine:
         requested_scale: float | None = None,
         require_rc_m11_contract: bool = False,
     ) -> TheoryRevisionRecord:
-        if verification_rmse_threshold < 0.0 or falsification_rmse_threshold < 0.0:
-            raise ValueError("Limiares de RMSE devem ser não negativos.")
-        if falsification_rmse_threshold < verification_rmse_threshold:
+        if not _is_finite_non_negative_number(
+            verification_rmse_threshold
+        ) or not _is_finite_non_negative_number(falsification_rmse_threshold):
+            raise ValueError(
+                "Limiares de RMSE devem ser números finitos e não negativos (sem bool/NaN/Inf)."
+            )
+        if float(falsification_rmse_threshold) < float(verification_rmse_threshold):
             raise ValueError(
                 "Limiar de falsificação deve ser maior ou igual ao limiar de verificação."
             )
@@ -1127,14 +1144,27 @@ class TheoryRevisionEngine:
                 "não substitui validação empírica (RC-I03/RC-I15/RC-AC21)."
             )
         if (
-            metrics.sample_count <= 0
-            or not metrics.holdout_commitment_sha256.strip()
-            or not metrics.audit_token_hash.strip()
+            isinstance(metrics.sample_count, bool)
+            or not isinstance(metrics.sample_count, int)
+            or metrics.sample_count <= 0
+            or not _is_finite_non_negative_number(metrics.rmse)
+            or not _is_finite_non_negative_number(metrics.max_abs_error)
         ):
             raise EmpiricalConflationError(
-                "FAIL_CLOSED: métricas empíricas sem ancoragem válida em holdout selado "
-                "e token de auditoria (RC-I03/RC-I15/RC-AC21)."
+                "FAIL_CLOSED: métricas empíricas inválidas (sample_count > 0 inteiro e "
+                "rmse/max_abs_error finitos não negativos, sem bool/NaN/Inf) "
+                "(RC-I03/RC-I15/RC-AC21)."
             )
+        require_strict_non_zero_sha256(
+            metrics.holdout_commitment_sha256,
+            "holdout_commitment_sha256",
+            exc_cls=EmpiricalConflationError,
+        )
+        require_strict_non_zero_sha256(
+            metrics.audit_token_hash,
+            "audit_token_hash",
+            exc_cls=EmpiricalConflationError,
+        )
 
         effective_baselines = (
             baseline_comparison if baseline_comparison is not None else metrics.baseline_comparison
@@ -1156,7 +1186,7 @@ class TheoryRevisionEngine:
                     "(taxa de falha em holdout especialista vs. unificado)."
                 )
 
-        if not math.isfinite(metrics.rmse) or metrics.rmse > falsification_rmse_threshold:
+        if metrics.rmse > falsification_rmse_threshold:
             status = EmpiricalValidityStatus.FALSIFIED
         elif metrics.rmse <= verification_rmse_threshold:
             status = EmpiricalValidityStatus.VERIFIED_IN_SCOPE
