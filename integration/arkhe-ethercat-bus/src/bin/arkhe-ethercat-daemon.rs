@@ -184,6 +184,7 @@ fn main() {
         socket_path,
         expected_peer_uid,
         verifying_key,
+        mcu_signing_key: None,
         watchdog_timeout_ms,
         watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
         watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,

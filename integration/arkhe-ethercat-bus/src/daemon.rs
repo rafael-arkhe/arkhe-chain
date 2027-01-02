@@ -774,6 +774,8 @@ impl SimIpcCommandPool {
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
+    #[error("chave privada Ed25519 do MCU inválida ou ausente (esperados 32 bytes não nulos)")]
+    InvalidMcuSigningKey,
     #[error("limites do servidor IPC UDS inválidos: {0}")]
     InvalidIpcLimits(String),
     #[error(
@@ -809,6 +811,10 @@ pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
+    /// Seed privada Ed25519 (32 bytes não nulos) do MCU de segurança.
+    /// Obrigatória em modo produção (`simulate == false`); em simulação (`sim-test-only`),
+    /// `None` gera uma chave efêmera por instância.
+    pub mcu_signing_key: Option<[u8; 32]>,
     pub watchdog_timeout_ms: u64,
     pub watchdog_active_stop_ms: u64,
     pub watchdog_guided_falling_ms: u64,
@@ -846,6 +852,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -869,6 +876,7 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
+            mcu_signing_key: None,
             watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
             watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
@@ -2441,9 +2449,34 @@ mod tests {
         cfg.realtime = false;
         cfg.cycle_period_us = 2_000;
 
+        // 0. Modo produção (`simulate == false`) deve rejeitar fail-closed chave MCU ausente ou toda zero
+        //    (nenhuma chave privada estática hardcoded pode ser usada em produção).
+        for bad_key in [None, Some([0u8; 32])] {
+            let mut missing_key_cfg = cfg.clone();
+            missing_key_cfg.mcu_signing_key = bad_key;
+            let err = match EtherCatDaemonHandle::spawn_with_hardware_seam(
+                missing_key_cfg,
+                InMemoryRedundantRing::new(),
+            ) {
+                Ok(handle) => {
+                    handle.shutdown();
+                    panic!("produção não pode aceitar chave MCU ausente ou toda zero: {bad_key:?}");
+                }
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, DaemonError::InvalidMcuSigningKey),
+                "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
+            );
+        }
+
+        cfg.mcu_signing_key = Some([0x5Au8; 32]);
+
         let daemon =
             EtherCatDaemonHandle::spawn_with_hardware_seam(cfg, InMemoryRedundantRing::new())
-                .expect("daemon com seam de hardware deve iniciar para teste de IPC");
+                .expect(
+                "daemon com seam de hardware e chave MCU explícita deve iniciar para teste de IPC",
+            );
         let telemetry = daemon.telemetry_seqlock();
 
         let mut client = UnixStream::connect(&sock).unwrap();
