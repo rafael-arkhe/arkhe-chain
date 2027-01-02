@@ -8,6 +8,7 @@ import {
   signal,
 } from '@angular/core';
 import {
+  type ArkheAgiActionGateId,
   type ArkheAgiBitllmHealth,
   type ArkheAgiCopyDetail,
   type ArkheAgiFreezeGateStatus,
@@ -92,6 +93,11 @@ import {
         [attr.open]="activeModalKind() ? 'true' : null"
         [attr.tau]="agiTauState()"
         [attr.freeze-gate]="freezeGate()"
+        [attr.gates-passed]="gatesPassedAttr()"
+        [attr.pending-gates]="pendingGates()"
+        [attr.o06-passed-count]="o06PassedCount()"
+        [attr.o06-total-count]="o06TotalCount()"
+        [attr.step2-confirmed]="step2Confirmed() ? 'true' : 'false'"
         (arkhe-submit)="onModalSubmit($event)"
         (arkhe-close)="closeModal()"></arkhe-agi-fail-closed-modal>
     </section>
@@ -102,13 +108,20 @@ export class AgiPrimitivesPanelComponent {
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
   readonly currentLedger = input.required<ArkheLedger>();
   readonly freezeGate = input<ArkheAgiFreezeGateStatus>('NOT_AUTHORIZED');
-  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('ONLINE');
+  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('UNKNOWN');
   readonly pqcStatus = input<ArkheAgiPqcStatus>('HOLD');
+  readonly gatesPassed = input<readonly ArkheAgiActionGateId[]>([]);
+  readonly pendingGates = input<number>(1);
+  readonly o06PassedCount = input<number>(0);
+  readonly o06TotalCount = input<number>(48);
+  readonly step2Confirmed = input<boolean>(false);
 
   readonly activeModalKind = signal<ArkheAgiModalKind | null>(null);
 
   readonly agiActionSubmitted = output<ArkheAgiSubmitDetail>();
   readonly evidenceCopied = output<ArkheAgiCopyDetail>();
+
+  readonly gatesPassedAttr = computed<string>(() => this.gatesPassed().join(','));
 
   readonly agiTauState = computed<ArkheAgiTauState>(() => {
     const state = this.epistemicTau().state;

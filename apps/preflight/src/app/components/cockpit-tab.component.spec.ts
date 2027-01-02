@@ -548,7 +548,7 @@ describe('CockpitTabComponent', () => {
 
     expect(topBar?.getAttribute('tau')).toBe('MISSING');
     expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
-    expect(topBar?.getAttribute('bitllm-health')).toBe('ONLINE');
+    expect(topBar?.getAttribute('bitllm-health')).toBe('UNKNOWN');
     expect(inspector?.getAttribute('jcs-sha256')).toContain('sha256:');
 
     // Atualiza o signal verificationReport com verificação criptográfica aprovada -> tau reage para VERIFIED
@@ -594,7 +594,7 @@ describe('CockpitTabComponent', () => {
     modal!.setAttribute('budget-remaining', '20');
     modal!.setAttribute('pii-detected', 'false');
     modal!.setAttribute('safety-veto', 'false');
-    modal!.setAttribute('gates-passed', 'G1,G2,G3,G4');
+    modal!.setAttribute('gates-passed', 'G0,G1,G2,G3,G4,G5');
 
     const allowedSubmitBtn = modal?.shadowRoot?.querySelector(
       '[data-testid="agi-modal-submit-btn"]',
