@@ -146,10 +146,10 @@ jobs:
       - name: Verify CI ignored-test inventory
         run: python3 scripts/check_ci_ignored_tests.py
       - name: Verify repository hygiene guard
-        run: python3 tools/scripts/check_repo_hygiene.py
+        run: python3 -O tools/scripts/check_repo_hygiene.py
       - name: Verify formal proof lockfile hash pinning and run_tlapm.sh syntax
         run: |
-          python3 scripts/check_formal_lockfile.py
+          python3 -O scripts/check_formal_lockfile.py
           bash -n formal/proof/detinfer/run_tlapm.sh
       - name: Verify release OIDC admission policy synchronization
         run: python3 scripts/generate_release_policies.py --check

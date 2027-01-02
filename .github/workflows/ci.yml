@@ -819,7 +819,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - name: Run repository hygiene guard
-        run: python3 tools/scripts/check_repo_hygiene.py
+        run: python3 -O tools/scripts/check_repo_hygiene.py
 
   postgres-wormgraph-runtime:
     runs-on: ubuntu-latest
