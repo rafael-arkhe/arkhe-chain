@@ -320,6 +320,30 @@
       "expected": "schema_error",
       "expected_error_substring": "modes.additional_modes",
       "arkhe_fpv_gate_rule": "BF_AUX_ANGLE_MODE"
+    },
+    {
+      "id": "bf_dshot150_rejected",
+      "description": "Protocolo motor_pwm_protocol=DSHOT150 diverge do canônico DSHOT600 e deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["set motor_pwm_protocol = DSHOT150"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_dshot300_rejected",
+      "description": "Protocolo motor_pwm_protocol=DSHOT300 diverge do canônico DSHOT600 e deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["set motor_pwm_protocol = DSHOT300"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
+    },
+    {
+      "id": "bf_dshot1200_rejected",
+      "description": "Protocolo motor_pwm_protocol=DSHOT1200 diverge do canônico DSHOT600 e deve falhar fechado em paridade com arkhe-fpv-gate.",
+      "append_lines": ["set motor_pwm_protocol = DSHOT1200"],
+      "expected": "schema_error",
+      "expected_error_substring": "motor_protocol",
+      "arkhe_fpv_gate_rule": "BF_MOTOR_PWM_PROTOCOL"
     }
   ],
   "radio_profile_vectors": [

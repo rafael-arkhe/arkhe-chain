@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/flight-config/flight-controller-profile.v1.schema.json",
   "title": "Perfil de Controlador de Voo FPV (Betaflight / iNav)",
-  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR1234, modo ARM configurado em AUX1, modo ANGLE ativo em `modes.additional_modes` quando `source_format == \"betaflight_diff_all\"` e, para `firmware.family == \"Betaflight\"` (independentemente de `source_format`), UART Serial RX ativa e protocolo de motor DShot.",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR1234, modo ARM configurado em AUX1 e, para `firmware.family == \"Betaflight\"` (independentemente de `source_format`), UART Serial RX ativa, protocolo de motor `DSHOT600` e modo `ANGLE` ativo em `modes.additional_modes`.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -35,13 +35,8 @@
     },
     "motor_protocol": {
       "type": "string",
-      "enum": [
-        "DSHOT150",
-        "DSHOT300",
-        "DSHOT600",
-        "DSHOT1200"
-      ],
-      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5)."
+      "const": "DSHOT600",
+      "description": "Protocolo digital DShot canônico (`DSHOT600`) obrigatório para acionamento de ESC/motores Betaflight em paridade com `arkhe-fpv-gate` (`BF_MOTOR_PWM_PROTOCOL`)."
     },
     "failsafe": {
       "$ref": "#/$defs/failsafe_config"
@@ -77,6 +72,9 @@
           "motor_protocol"
         ],
         "properties": {
+          "motor_protocol": {
+            "const": "DSHOT600"
+          },
           "receiver": {
             "required": [
               "serial_rx_uarts"
@@ -86,23 +84,7 @@
                 "minItems": 1
               }
             }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "source_format": {
-            "const": "betaflight_diff_all"
-          }
-        },
-        "required": [
-          "source_format"
-        ]
-      },
-      "then": {
-        "properties": {
+          },
           "modes": {
             "required": [
               "additional_modes"
