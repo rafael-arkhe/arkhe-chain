@@ -1569,7 +1569,12 @@
       "properties": {
         "file_id": {
           "type": "string",
+          "minLength": 17,
+          "maxLength": 17,
           "pattern": "^HG002_L00[12]_(00[1-9]|01[0-7])_R[12]$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
           "description": "Identificador lógico determinístico e único da entrada FASTQ."
         },
         "sample_id": {
@@ -1586,7 +1591,12 @@
         },
         "chunk": {
           "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
           "pattern": "^(00[1-9]|01[0-7])$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
           "description": "Número do chunk de 3 dígitos de 001 até 017."
         },
         "read_direction": {
@@ -1600,11 +1610,17 @@
         "source_url": {
           "type": "string",
           "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|(https?|ftp)://[^\\s]+NIST_Illumina_2x250bps/reads/[^\\s]+)$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
           "description": "URL oficial sob NIST_Illumina_2x250bps/reads/ ou marcador PENDING_FROM_SEQUENCE_INDEX."
         },
         "file_name": {
           "type": "string",
           "pattern": "^(PENDING_FROM_SEQUENCE_INDEX|[A-Za-z0-9._-]+\\.(fastq|fq)(\\.gz)?)$",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
           "description": "Nome exato do arquivo FASTQ oficial ou marcador PENDING_FROM_SEQUENCE_INDEX."
         },
         "file_size_bytes": {
@@ -1627,7 +1643,12 @@
             },
             {
               "type": "string",
-              "pattern": "^[0-9a-f]{32}$"
+              "minLength": 32,
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
             }
           ]
         },
@@ -1639,7 +1660,12 @@
             },
             {
               "type": "string",
-              "pattern": "^[0-9a-f]{32}$"
+              "minLength": 32,
+              "maxLength": 32,
+              "pattern": "^[0-9a-f]{32}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
             }
           ]
         },
@@ -1651,7 +1677,12 @@
             },
             {
               "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
             }
           ]
         },
@@ -1663,7 +1694,12 @@
             },
             {
               "type": "string",
-              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+              "minLength": 20,
+              "maxLength": 20,
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+              "not": {
+                "pattern": "[\\r\\n]"
+              }
             }
           ]
         },
@@ -1725,7 +1761,12 @@
               },
               "acquisition_timestamp_utc": {
                 "type": "string",
-                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+                "minLength": 20,
+                "maxLength": 20,
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
               }
             }
           }
@@ -1748,11 +1789,21 @@
             "properties": {
               "source_md5": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{32}$"
+                "minLength": 32,
+                "maxLength": 32,
+                "pattern": "^[0-9a-f]{32}$",
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
               },
               "computed_md5": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{32}$"
+                "minLength": 32,
+                "maxLength": 32,
+                "pattern": "^[0-9a-f]{32}$",
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
               }
             }
           }
@@ -1775,7 +1826,12 @@
             "properties": {
               "computed_sha256": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "minLength": 64,
+                "maxLength": 64,
+                "pattern": "^[0-9a-f]{64}$",
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
               }
             }
           }

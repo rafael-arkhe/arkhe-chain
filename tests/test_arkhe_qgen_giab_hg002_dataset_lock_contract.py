@@ -1277,3 +1277,82 @@ def test_dataset_lock_schema_rejects_adversarial_mutations(
 
     errors = list(validator.iter_errors(manifest))
     assert errors, f"Mutação {path_keys}={bad_value!r} deveria falhar validação Draft 2020-12."
+
+
+@pytest.mark.parametrize(
+    ("case_name", "base_state", "field_name", "valid_value"),
+    [
+        ("file_id", "SHA256_VERIFIED", "file_id", "HG002_L001_001_R1"),
+        ("chunk", "SHA256_VERIFIED", "chunk", "001"),
+        (
+            "source_url_https",
+            "SHA256_VERIFIED",
+            "source_url",
+            (
+                "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/"
+                "HG002_NA24385_son/NIST_Illumina_2x250bps/reads/D1_S1_L001_R1_001.fastq.gz"
+            ),
+        ),
+        (
+            "source_url_pending",
+            "NOT_ACQUIRED",
+            "source_url",
+            "PENDING_FROM_SEQUENCE_INDEX",
+        ),
+        ("file_name_fastq", "SHA256_VERIFIED", "file_name", "D1_S1_L001_R1_001.fastq.gz"),
+        (
+            "file_name_pending",
+            "NOT_ACQUIRED",
+            "file_name",
+            "PENDING_FROM_SEQUENCE_INDEX",
+        ),
+        (
+            "source_md5",
+            "SOURCE_MD5_MATCH",
+            "source_md5",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "computed_md5",
+            "SOURCE_MD5_MATCH",
+            "computed_md5",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "computed_sha256",
+            "SHA256_VERIFIED",
+            "computed_sha256",
+            "0123456789abcdef" * 4,
+        ),
+        (
+            "acquisition_timestamp_utc",
+            "ACQUIRED",
+            "acquisition_timestamp_utc",
+            "2026-12-31T12:00:00Z",
+        ),
+    ],
+)
+@pytest.mark.parametrize("newline_suffix", ["\n", "\r\n"])
+def test_schema_rejects_fastq_entry_trailing_newline_bypass(
+    case_name: str,
+    base_state: str,
+    field_name: str,
+    valid_value: str,
+    newline_suffix: str,
+) -> None:
+    """Schema bloqueia bypass por quebra de linha final (\\n / \\r\\n) nos 8 campos com pattern."""
+    schema = _load_schema()
+    entry_validator = _build_def_validator(schema, "fastq_entry")
+
+    clean_entry = _build_valid_fastq_entry(base_state)
+    clean_entry[field_name] = valid_value
+    assert not list(entry_validator.iter_errors(clean_entry)), (
+        f"Entrada limpa para `{case_name}` deveria passar validação Draft 2020-12."
+    )
+
+    bypass_entry = copy.deepcopy(clean_entry)
+    bypass_entry[field_name] = f"{valid_value}{newline_suffix}"
+    errors = list(entry_validator.iter_errors(bypass_entry))
+    assert errors, (
+        f"Sufixo {newline_suffix!r} em `{case_name}` ({field_name}) deveria falhar validação."
+    )
