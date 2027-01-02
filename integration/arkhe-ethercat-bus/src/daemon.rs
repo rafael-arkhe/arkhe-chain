@@ -21,7 +21,13 @@ use crate::ring::{
     EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
     EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
-use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
+#[cfg(not(any(test, feature = "sim-test-only")))]
+use crate::safety_mcu::FailClosedMcuAuditSigner;
+#[cfg(any(test, feature = "sim-test-only"))]
+use crate::safety_mcu::LocalSimMcuAuditSigner;
+use crate::safety_mcu::{
+    McuAuditSigner, McuAuditSignerError, SafetyMcuBusError, SafetyMcuEtherCatBridge,
+};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
@@ -29,7 +35,9 @@ pub use arkhe_safety_transport::UdsServerLimits;
 use arkhe_safety_transport::{
     read_peer_credentials, read_strict_json_line_with_timeout, TransportError,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+#[cfg(any(test, feature = "sim-test-only"))]
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
 use std::cell::UnsafeCell;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -792,6 +800,8 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha no assinador de auditoria do MCU de segurança: {0}")]
+    McuAuditSigner(#[from] McuAuditSignerError),
     #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
     RealtimeSchedulingFailed {
         thread: String,
@@ -1092,11 +1102,26 @@ impl EtherCatDaemonHandle {
                 source,
             })?;
 
-        let mcu_seed = *blake3::hash(b"AKG:ETHERCAT:DAEMON:SAFETY_MCU_KEY:v1").as_bytes();
-        let mcu_signing_key = SigningKey::from_bytes(&mcu_seed);
+        #[cfg(any(test, feature = "sim-test-only"))]
+        let mcu_signer: Box<dyn McuAuditSigner> = {
+            let mcu_seed = *blake3::hash(b"AKG:ETHERCAT:DAEMON:SAFETY_MCU_KEY:v1").as_bytes();
+            Box::new(LocalSimMcuAuditSigner::new(SigningKey::from_bytes(
+                &mcu_seed,
+            )))
+        };
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let mcu_signer: Box<dyn McuAuditSigner> = Box::new(FailClosedMcuAuditSigner);
         let transport_kind: Arc<str> = Arc::from(master.transport_kind());
         let initial_telemetry = master.rt_telemetry_state();
-        let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_vk);
+        let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signer.as_ref(), governance_vk)
+            .map_err(|err| match err {
+                SafetyMcuBusError::AuditSigner(signer_err) => {
+                    DaemonError::McuAuditSigner(signer_err)
+                }
+                other => DaemonError::McuAuditSigner(McuAuditSignerError::ProvisioningFailed(
+                    other.to_string(),
+                )),
+            })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
