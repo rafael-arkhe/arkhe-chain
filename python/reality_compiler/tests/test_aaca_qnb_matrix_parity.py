@@ -7,7 +7,7 @@ Valida:
   irmão ``../arkhe-os`` está presente;
 - Ausência total de instruções ``assert`` em ``aaca_qnb_matrix_validator.py`` (seguro sob ``python -O``);
 - Cruzamento positivo de perfis físicos/estatísticos ``D02`` contra todos os 8 experimentos
-  ``QNB-01..QNB-08`` e projeção em ``EpistemicNode`` + ``ObservationGateway``;
+  ``QNB-BENCH-01..QNB-BENCH-08`` e projeção em ``EpistemicNode`` + ``ObservationGateway``;
 - Rejeição fail-closed de violações de ``QNB-I01`` (epistemic laundering), ``QNB-I02`` (travas
   ``IMPLEMENTATION = NOT_APPLICABLE`` e ``SPECIFICATION = NOT_FROZEN``), ``QNB-I03`` (modelos nulos
   clássicos obrigatórios ausentes/não falsificados), ``QNB-I04`` (não-equivalência a emaranhamento),
@@ -207,7 +207,7 @@ def test_required_ssot_env_fails_closed_when_missing(
 
 @pytest.mark.parametrize("experiment_id", AACA_QNB_EXPECTED_EXPERIMENT_IDS)
 def test_cross_validate_all_qnb_01_to_qnb_08_d02_profiles_succeeds(experiment_id: str) -> None:
-    """Cruza perfis D02 conformes contra todas as 8 entradas QNB-01..QNB-08 com authority_eligible=False."""
+    """Cruza perfis D02 conformes contra todas as 8 entradas QNB-BENCH-01..QNB-BENCH-08 com authority_eligible=False."""
     validator = AacaQnbMatrixValidator()
     matrix, matrix_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
     profile = _build_valid_d02_profile(matrix, experiment_id)
@@ -466,6 +466,36 @@ def test_validate_matrix_rejects_integration_mapping_and_d04_agi_dependency_muta
     del missing_domain["aaca_integration_mapping"]["D11"]
     with pytest.raises(QnbMatrixValidationError, match=r"\$\.aaca_integration_mapping"):
         validator.validate_matrix(missing_domain)
+
+
+def test_validate_matrix_rejects_missing_or_invalid_experiment_subdomain_id() -> None:
+    """Falha fail-closed quando `$.experiments[*].subdomain_id` está ausente, vazio ou fora de QNB-01..QNB-08."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. subdomain_id ausente
+    missing_subdomain = copy.deepcopy(matrix)
+    del missing_subdomain["experiments"][0]["subdomain_id"]
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(missing_subdomain)
+
+    # 2. subdomain_id vazio
+    empty_subdomain = copy.deepcopy(matrix)
+    empty_subdomain["experiments"][0]["subdomain_id"] = "   "
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(empty_subdomain)
+
+    # 3. subdomain_id fora da matriz fechada QNB-01..QNB-08
+    out_of_matrix = copy.deepcopy(matrix)
+    out_of_matrix["experiments"][0]["subdomain_id"] = "QNB-99"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(out_of_matrix)
+
+    # 4. subdomain_id contaminado com namespace de experimento (QNB-BENCH-01)
+    wrong_namespace = copy.deepcopy(matrix)
+    wrong_namespace["experiments"][0]["subdomain_id"] = "QNB-BENCH-01"
+    with pytest.raises(QnbMatrixValidationError, match=r"\$\.experiments\[0\]\.subdomain_id"):
+        validator.validate_matrix(wrong_namespace)
 
 
 def test_validate_matrix_rejects_canonical_subdomain_name_and_experiment_subdomain_id_mutations() -> (

@@ -738,7 +738,7 @@ class AacaQnbMatrixValidator:
         if entry is None:
             _fail_matrix(
                 f"experiment_id {profile.experiment_id!r} não pertence à matriz fechada "
-                f"QNB-BENCH-01..QNB-BENCH-08."
+                "QNB-BENCH-01..QNB-BENCH-08."
             )
 
         # QNB-I05: valida aderência estrita ao envelope físico/estatístico D02
