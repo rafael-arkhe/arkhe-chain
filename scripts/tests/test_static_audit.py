@@ -518,5 +518,187 @@ class TestStaticAudit(unittest.TestCase):
             self.assertNotIn(rel, static_audit.DIRECT_PG_CONNECTION_ALLOWLIST)
 
 
+class TestAacaV0617PlatformMatrixWorkflowContract(unittest.TestCase):
+    """Testes consumidores fail-closed para o workflow AACA v0.6.17 multiplataforma e CI `-O`."""
+
+    WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "aaca-v0617-platform-matrix.yml"
+    PYTHON_CI_PATH = REPO_ROOT / ".github" / "workflows" / "python-monorepo-ci.yml"
+    SHA40_USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^@\s]+)@([0-9a-f]{40})(?:\s+#.*)?$")
+    ANY_USES_RE = re.compile(r"^\s*-?\s*uses:\s*(\S+)")
+
+    def test_aaca_v0617_platform_matrix_workflow_contract(self) -> None:
+        """Valida SHA-40, `python -O`, `--commit-sha`, ausência de `--fs-override`, 4 plataformas e `homologation.py`."""
+        self.assertTrue(
+            self.WORKFLOW_PATH.is_file(),
+            msg=f"Workflow obrigatório ausente: {self.WORKFLOW_PATH}",
+        )
+        content = self.WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # 1. Gatilhos obrigatórios: workflow_dispatch, schedule diário e push/pull_request em ledger_v0616/**
+        for required_trigger in (
+            "workflow_dispatch:",
+            "schedule:",
+            "cron:",
+            "push:",
+            "pull_request:",
+            "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/**",
+        ):
+            self.assertIn(
+                required_trigger,
+                content,
+                msg=f"Workflow AACA v0.6.17 deve declarar `{required_trigger}`.",
+            )
+
+        # 2. Privilégio mínimo: contents: read, sem permissões de escrita
+        self.assertRegex(
+            content,
+            r"(?ms)^permissions:\s*\n\s+contents:\s*read\b",
+            msg="Workflow AACA v0.6.17 deve declarar `permissions: contents: read`.",
+        )
+        self.assertNotRegex(
+            content,
+            r"(?m)^\s*[a-z-]+:\s*write\b",
+            msg="Workflow AACA v0.6.17 não deve solicitar permissões `: write`.",
+        )
+
+        # 3. Todas as GitHub Actions externas fixadas em SHA-40
+        external_uses: list[str] = []
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            match = self.ANY_USES_RE.match(line)
+            if not match:
+                continue
+            ref = match.group(1)
+            if ref.startswith("./"):
+                continue
+            external_uses.append(ref)
+            self.assertRegex(
+                line,
+                self.SHA40_USES_RE,
+                msg=f"Linha {lineno} usa Action externa sem pin SHA-40: {line!r}",
+            )
+        self.assertGreaterEqual(
+            len(external_uses),
+            4,
+            msg="Workflow AACA v0.6.17 deve fixar checkout, setup-python, upload-artifact e download-artifact em SHA-40.",
+        )
+
+        # 4. Execução sob python -O / python3 -O com --commit-sha ${{ github.sha }} e sem --fs-override
+        self.assertRegex(
+            content,
+            r"python3?\s+-O\s+-m\s+arkhe_runtime\.ledger_v0616\.benchmarks_and_platform_j\b",
+            msg="Workflow deve executar benchmarks_and_platform_j sob `python -O` / `python3 -O`.",
+        )
+        self.assertRegex(
+            content,
+            r"--commit-sha\s+\"?\$\{\{\s*github\.sha\s*\}\}\"?",
+            msg="Workflow deve passar `--commit-sha ${{ github.sha }}`.",
+        )
+        self.assertNotIn(
+            "--fs-override",
+            content,
+            msg="Workflow nunca deve usar `--fs-override` para promoção G9.",
+        )
+
+        # 5. Cobertura real das 4 plataformas (linux_ext4, linux_xfs, macos_apfs, windows_ntfs)
+        for platform_id in ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs"):
+            self.assertIn(
+                platform_id,
+                content,
+                msg=f"Workflow deve cobrir explicitamente a plataforma `{platform_id}`.",
+            )
+        for required_job_and_runner in (
+            r"(?ms)^\s{2}linux-ext4:\s*\n(?:[^\n]*\n)*?\s{4}runs-on:\s*ubuntu-latest\b",
+            r"(?ms)^\s{2}linux-xfs:\s*\n(?:[^\n]*\n)*?\s{4}runs-on:\s*ubuntu-latest\b",
+            r"(?ms)^\s{2}macos-apfs:\s*\n(?:[^\n]*\n)*?\s{4}runs-on:\s*macos-latest\b",
+            r"(?ms)^\s{2}windows-ntfs:\s*\n(?:[^\n]*\n)*?\s{4}runs-on:\s*windows-latest\b",
+            r"(?ms)^\s{2}consolidate:\s*\n(?:[^\n]*\n)*?\s{4}needs:\s*\[.*linux-ext4.*linux-xfs.*macos-apfs.*windows-ntfs.*\]",
+        ):
+            self.assertRegex(
+                content,
+                required_job_and_runner,
+                msg=f"Estrutura de job/runner ausente no workflow: {required_job_and_runner}",
+            )
+
+        self.assertIn(
+            "--mode all",
+            content,
+            msg="Job `linux-ext4` deve executar `--mode all` (K1–K24 + J1–J12).",
+        )
+        self.assertIn(
+            "--mode platform-j",
+            content,
+            msg="Jobs `linux-xfs`, `macos-apfs` e `windows-ntfs` devem executar `--mode platform-j`.",
+        )
+        self.assertIn(
+            "mkfs.xfs",
+            content,
+            msg="Job `linux-xfs` deve formatar imagem loopback real com `mkfs.xfs`.",
+        )
+        self.assertRegex(
+            content,
+            r"mount\s+-o\s+loop\b",
+            msg="Job `linux-xfs` deve montar a imagem loopback XFS real com `mount -o loop`.",
+        )
+
+        # 6. Consolidação via homologation.py sob python -O com verificação de MANIFEST.sha256 e rótulo CI-only
+        self.assertRegex(
+            content,
+            r"python3?\s+-O\s+-m\s+arkhe_runtime\.ledger_v0616\.homologation\b",
+            msg="Job `consolidate` deve consolidar artefatos via `homologation.py` sob `python -O`.",
+        )
+        self.assertIn(
+            "MANIFEST.sha256",
+            content,
+            msg="Workflow deve verificar `MANIFEST.sha256` na consolidação.",
+        )
+        self.assertIn(
+            "verify_v0617_sha256_manifest",
+            content,
+            msg="Job `consolidate` deve executar verificação bijetiva de `MANIFEST.sha256`.",
+        )
+        for guard_marker in ("G12", "G2", "G10", "NOT_DEMONSTRATED"):
+            self.assertIn(
+                guard_marker,
+                content,
+                msg=(
+                    "Job `consolidate` deve manter rotulagem explícita de evidência de CI "
+                    f"(marcador ausente: `{guard_marker}`)."
+                ),
+            )
+
+    def test_python_monorepo_ci_runs_ledger_v0616_and_v0617_under_python_optimize(self) -> None:
+        """Valida que `python-monorepo-ci.yml` executa os 3 testes LedgerV0616/G9/K1–K24 sob `python -O`."""
+        self.assertTrue(
+            self.PYTHON_CI_PATH.is_file(),
+            msg=f"Workflow ausente: {self.PYTHON_CI_PATH}",
+        )
+        ci_text = self.PYTHON_CI_PATH.read_text(encoding="utf-8")
+
+        # Captura todos os comandos `python -O -m pytest ...` (incluindo continuações com `\`)
+        optimize_pytest_blocks = re.findall(
+            r"python3?\s+-O\s+-m\s+pytest(?:[^\n]*\\\n)*[^\n]*",
+            ci_text,
+        )
+        self.assertTrue(
+            optimize_pytest_blocks,
+            msg="Esperado ao menos um bloco `python -O -m pytest` em python-monorepo-ci.yml.",
+        )
+        combined_blocks = "\n".join(optimize_pytest_blocks)
+
+        for test_file in (
+            "cognition/arkhe-runtime/tests/test_ledger_v0616.py",
+            "cognition/arkhe-runtime/tests/test_ledger_v0617_homologation_matrix.py",
+            "cognition/arkhe-runtime/tests/test_ledger_v0617_benchmarks_k_and_platform_j.py",
+        ):
+            self.assertIn(
+                test_file,
+                combined_blocks,
+                msg=(
+                    f"`python-monorepo-ci.yml` deve executar `{test_file}` "
+                    "sob `python -O -m pytest`."
+                ),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
