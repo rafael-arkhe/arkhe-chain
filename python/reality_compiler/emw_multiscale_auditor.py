@@ -78,6 +78,14 @@ class EmwSourceFormat(str, Enum):
     CST_FEM_CSV = "cst_fem_csv"
 
 
+class SpecimenMatrix(str, Enum):
+    """Matriz física do corpo de prova EMW (invariante EMW-I05)."""
+
+    PARAFFIN_LAB_COMPOSITE = "paraffin_lab_composite"
+    FREE_STANDING_COUPON = "free_standing_coupon"
+    STRUCTURAL_PANEL = "structural_panel"
+
+
 @dataclass(frozen=True)
 class MultiscaleEmwSpec:
     """Especificação multiescala em 3 camadas de um absorvedor EMW com incertezas explícitas.
@@ -86,7 +94,7 @@ class MultiscaleEmwSpec:
     1. Atômica / eletrônica (ex.: perda dielétrica/dipolar, condutividade eletrônica);
     2. Microestrutural (ex.: porosidade, interfaces heterogêneas, inclusões);
     3. Macroscópica (ex.: espessura física ``thickness_mm``, permeabilidade estática ``static_permeability``,
-       terminação PEC e banda de operação).
+       terminação PEC, matriz do corpo de prova ``specimen_matrix`` e banda de operação).
     """
 
     design_id: str
@@ -101,6 +109,8 @@ class MultiscaleEmwSpec:
     uncertainty_atomic: float = 0.0
     uncertainty_microstructural: float = 0.0
     uncertainty_macroscopic: float = 0.0
+    specimen_matrix: SpecimenMatrix | str = SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+    operational_qualification_claimed: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.design_id, str) or not self.design_id.strip():
@@ -142,6 +152,27 @@ class MultiscaleEmwSpec:
             if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) < 0.0:
                 raise EmwAuditError(f"{name} deve ser finito e >= 0; recebido {val!r}.")
 
+        if isinstance(self.specimen_matrix, SpecimenMatrix):
+            coerced_matrix = self.specimen_matrix
+        elif isinstance(self.specimen_matrix, str):
+            try:
+                coerced_matrix = SpecimenMatrix(self.specimen_matrix.strip())
+            except ValueError as exc:
+                raise EmwAuditError(
+                    f"specimen_matrix inválido: {self.specimen_matrix!r}; "
+                    f"valores permitidos: {[m.value for m in SpecimenMatrix]}."
+                ) from exc
+        else:
+            raise EmwAuditError(
+                f"specimen_matrix deve ser SpecimenMatrix ou str; recebido {type(self.specimen_matrix).__name__}."
+            )
+
+        if not isinstance(self.operational_qualification_claimed, bool):
+            raise EmwAuditError(
+                "operational_qualification_claimed deve ser booleano; "
+                f"recebido {self.operational_qualification_claimed!r}."
+            )
+
         object.__setattr__(self, "thickness_mm", float(self.thickness_mm))
         object.__setattr__(self, "static_permeability", float(self.static_permeability))
         object.__setattr__(self, "rl_threshold_db", float(self.rl_threshold_db))
@@ -152,6 +183,7 @@ class MultiscaleEmwSpec:
             self, "uncertainty_microstructural", float(self.uncertainty_microstructural)
         )
         object.__setattr__(self, "uncertainty_macroscopic", float(self.uncertainty_macroscopic))
+        object.__setattr__(self, "specimen_matrix", coerced_matrix)
 
     @property
     def thickness_m(self) -> float:
@@ -925,6 +957,28 @@ class EmwMultiscaleAuditor:
         if not isinstance(source_id, str) or not source_id.strip():
             raise EmwAuditError("source_id não pode ser vazio.")
 
+        is_synthetic = origin in SYNTHETIC_ORIGINS
+
+        # Trava fail-closed EMW-I05 (sem assert): impede promoção de compósito disperso em
+        # parafina de bancada (paraffin_lab_composite) ou simulação a qualificação operacional
+        # (qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA).
+        if (
+            spec.specimen_matrix is SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+            and spec.operational_qualification_claimed
+        ):
+            raise EpistemicLaunderingError(
+                "Bloqueio fail-closed EMW-I05: medição VNA em compósito disperso em parafina "
+                "de bancada (specimen_matrix='paraffin_lab_composite') não pode ser promovida "
+                "a revestimento ou componente estrutural qualificado em ambiente operacional; "
+                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
+            )
+        if is_synthetic and spec.operational_qualification_claimed:
+            raise EpistemicLaunderingError(
+                f"Bloqueio fail-closed EMW-I05: evidência sintética/simulada "
+                f"(origin={origin.value!r}) não pode reivindicar qualificação operacional; "
+                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
+            )
+
         samples: list[SParameterSample] = []
         violations: list[str] = []
         max_passivity_sum = 0.0
@@ -993,7 +1047,6 @@ class EmwMultiscaleAuditor:
                 raise RozanovViolationError(rozanov_msg)
             violations.append(rozanov_msg)
 
-        is_synthetic = origin in SYNTHETIC_ORIGINS
         epistemic_category = (
             EpistemicCategory.MODEL if is_synthetic else EpistemicCategory.OBSERVATION
         )
@@ -1001,6 +1054,13 @@ class EmwMultiscaleAuditor:
             EpistemicMaturity.VERIFIED_IN_SCOPE
             if (passive and rozanov.compliant)
             else EpistemicMaturity.FALSIFIED
+        )
+        operational_qualification_authorized = bool(
+            spec.operational_qualification_claimed
+            and not is_synthetic
+            and spec.specimen_matrix is not SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+            and passive
+            and rozanov.compliant
         )
 
         timestamp_utc = observed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -1010,6 +1070,13 @@ class EmwMultiscaleAuditor:
             "source_format": source_format.value,
             "origin": origin.value,
             "is_synthetic": is_synthetic,
+            "epistemic_governance": {
+                "invariant_id": "EMW-I05",
+                "specimen_matrix": spec.specimen_matrix.value,
+                "operational_qualification_claimed": spec.operational_qualification_claimed,
+                "operational_qualification_authorized": operational_qualification_authorized,
+                "industrial_qualification_boundary": "MT50apLf6HA",
+            },
             "multiscale_layers": {
                 "atomic_electronic_model": spec.atomic_electronic_model,
                 "microstructure_model": spec.microstructure_model,
@@ -1017,6 +1084,7 @@ class EmwMultiscaleAuditor:
                     "thickness_mm": spec.thickness_mm,
                     "static_permeability": spec.static_permeability,
                     "pec_backed": spec.pec_backed,
+                    "specimen_matrix": spec.specimen_matrix.value,
                 },
             },
             "uncertainty_propagation": {
@@ -1048,16 +1116,23 @@ class EmwMultiscaleAuditor:
             "violations": list(violations),
         }
 
+        node_metadata: dict[str, Any] = {
+            "source_format": source_format.value,
+            "parser_metadata": parser_metadata,
+            "emw_invariant": "EMW-I05",
+            "specimen_matrix": spec.specimen_matrix.value,
+            "operational_qualification_claimed": spec.operational_qualification_claimed,
+            "operational_qualification_authorized": operational_qualification_authorized,
+            "industrial_qualification_boundary": "MT50apLf6HA",
+        }
+
         raw_obs_record = None
         if not is_synthetic:
             raw_obs_record = self._gateway.ingest(
                 source_id=source_id.strip(),
                 payload=envelope_payload,
                 observed_at_utc=timestamp_utc,
-                metadata={
-                    "source_format": source_format.value,
-                    "parser_metadata": parser_metadata,
-                },
+                metadata=node_metadata,
             )
 
         node = self._epistemic_parser.parse_node(
@@ -1071,10 +1146,7 @@ class EmwMultiscaleAuditor:
             is_synthetic=is_synthetic,
             source_id=source_id.strip(),
             observation_record=raw_obs_record,
-            metadata={
-                "source_format": source_format.value,
-                "parser_metadata": parser_metadata,
-            },
+            metadata=node_metadata,
         )
 
         active_extensions = frozenset({RealityExtension.PHYSICAL})
@@ -1140,6 +1212,7 @@ __all__ = [
     "RozanovCheckResult",
     "RozanovViolationError",
     "SParameterSample",
+    "SpecimenMatrix",
     "TouchstoneAuditResult",
     "TouchstoneParseError",
     "check_rozanov_limit",

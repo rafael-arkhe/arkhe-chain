@@ -31,6 +31,7 @@ from reality_compiler.emw_multiscale_auditor import (  # noqa: E402
     MultiscaleEmwSpec,
     PassivityViolationError,
     RozanovViolationError,
+    SpecimenMatrix,
     TouchstoneAuditResult,
     TouchstoneParseError,
 )
@@ -413,4 +414,123 @@ def test_parse_and_spec_validation_fail_closed() -> None:
             "freq_ghz,s11_mag\n10.0,0.2\n11.0,0.2\n",
             non_pec_spec,
             source_id="missing-s21",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Guardrail 1 (EMW-I05 / Frente 8 FCN@CAs) — Teste consumidor obrigatório
+# ---------------------------------------------------------------------------
+
+
+def test_fcn_cas_paraffin_vna_blocks_operational_coating_promotion() -> None:
+    """EMW-I05: bloqueia promoção de VNA em parafina (FCN@CAs) a revestimento operacional."""
+    auditor = EmwMultiscaleAuditor()
+
+    # Dados VNA de bancada representativos de FCN@CAs (Wu et al., J. Alloys Compd. 2027,
+    # doi:10.1016/j.jallcom.2026.193449) disperso em matriz de parafina (banda X, 2.5 mm).
+    fcn_cas_vna_s2p = """
+! VNA coaxial line measurement of FCN@CAs dispersed in paraffin wax (doi:10.1016/j.jallcom.2026.193449)
+# GHZ S DB R 50
+8.0   -8.0   0.0  -100.0  0.0  -100.0  0.0   -8.0   0.0
+10.0 -22.0 -45.0  -100.0  0.0  -100.0  0.0  -22.0 -45.0
+12.0  -9.0  15.0  -100.0  0.0  -100.0  0.0   -9.0  15.0
+"""
+
+    # 1) Medição VNA de bancada em parafina sem reivindicação operacional é aceita como OBSERVATION
+    # e carrega metadado explícito no EpistemicNode travando operational_qualification_authorized=False.
+    paraffin_bench_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-paraffin-vna-2027",
+        thickness_mm=2.5,
+        atomic_electronic_model="multiscale-entropy-FeCoNi-carbon-aerogel",
+        microstructure_model="paraffin-dispersed-porous-aerogel-coaxial-ring",
+        specimen_matrix=SpecimenMatrix.PARAFFIN_LAB_COMPOSITE,
+        operational_qualification_claimed=False,
+    )
+    bench_result = auditor.audit_touchstone_s2p(
+        fcn_cas_vna_s2p,
+        paraffin_bench_spec,
+        source_id="vna:fcn-cas-paraffin-coaxial-01",
+        observed_at_utc="2027-01-02T12:00:00Z",
+    )
+    assert bench_result.origin is DataOrigin.EXPERIMENT
+    assert bench_result.epistemic_category is EpistemicCategory.OBSERVATION
+    node_meta = json.loads(bench_result.reality_ir_node.metadata_jcs)
+    node_payload = json.loads(bench_result.reality_ir_node.payload_jcs)
+    assert node_meta["emw_invariant"] == "EMW-I05"
+    assert node_meta["specimen_matrix"] == "paraffin_lab_composite"
+    assert node_meta["operational_qualification_claimed"] is False
+    assert node_meta["operational_qualification_authorized"] is False
+    assert node_meta["industrial_qualification_boundary"] == "MT50apLf6HA"
+    assert node_payload["epistemic_governance"]["specimen_matrix"] == "paraffin_lab_composite"
+    assert node_payload["epistemic_governance"]["operational_qualification_authorized"] is False
+
+    # 2) Adversarial: reivindicar qualificação operacional a partir de medição VNA em parafina
+    # deve falhar fail-closed com EpistemicLaunderingError (mesmo com fail_closed=False de passividade).
+    promoted_paraffin_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-paraffin-launder-attempt",
+        thickness_mm=2.5,
+        atomic_electronic_model="multiscale-entropy-FeCoNi-carbon-aerogel",
+        microstructure_model="paraffin-dispersed-porous-aerogel-coaxial-ring",
+        specimen_matrix="paraffin_lab_composite",
+        operational_qualification_claimed=True,
+    )
+    with pytest.raises(EpistemicLaunderingError, match="EMW-I05"):
+        auditor.audit_touchstone_s2p(
+            fcn_cas_vna_s2p,
+            promoted_paraffin_spec,
+            source_id="vna:fcn-cas-paraffin-coaxial-01",
+            observed_at_utc="2027-01-02T12:05:00Z",
+        )
+    with pytest.raises(EpistemicLaunderingError, match="MT50apLf6HA"):
+        auditor.audit_touchstone_s2p(
+            fcn_cas_vna_s2p,
+            promoted_paraffin_spec,
+            source_id="vna:fcn-cas-paraffin-coaxial-01",
+            observed_at_utc="2027-01-02T12:05:00Z",
+            fail_closed=False,
+        )
+
+    # 3) Adversarial: simulação CST/FEM em painel estrutural não pode reivindicar qualificação operacional.
+    structural_panel_spec = MultiscaleEmwSpec(
+        design_id="fcn-cas-structural-panel-v1",
+        thickness_mm=2.5,
+        atomic_electronic_model="multiscale-entropy-FeCoNi-carbon-aerogel",
+        microstructure_model="structural-aerogel-coating-panel",
+        specimen_matrix=SpecimenMatrix.STRUCTURAL_PANEL,
+        operational_qualification_claimed=True,
+    )
+    cst_csv = "freq_ghz,rl_db\n8.0,-8.0\n10.0,-22.0\n12.0,-9.0\n"
+    with pytest.raises(EpistemicLaunderingError, match="EMW-I05"):
+        auditor.audit_cst_fem_csv(
+            cst_csv,
+            structural_panel_spec,
+            source_id="cst:fcn-cas-panel-sim",
+            observed_at_utc="2027-01-02T12:10:00Z",
+        )
+
+    # 4) Positivo: painel estrutural medido em VNA empírico com passividade e Rozanov conformes
+    # registra specimen_matrix='structural_panel' e operational_qualification_authorized=True.
+    panel_result = auditor.audit_touchstone_s2p(
+        fcn_cas_vna_s2p,
+        structural_panel_spec,
+        source_id="vna:fcn-cas-structural-panel-01",
+        observed_at_utc="2027-01-02T12:15:00Z",
+    )
+    panel_meta = json.loads(panel_result.reality_ir_node.metadata_jcs)
+    assert panel_meta["specimen_matrix"] == "structural_panel"
+    assert panel_meta["operational_qualification_claimed"] is True
+    assert panel_meta["operational_qualification_authorized"] is True
+
+    # 5) Validação de interface: specimen_matrix inválido e flag não-booleana falham fail-closed.
+    with pytest.raises(EmwAuditError, match="specimen_matrix inválido"):
+        MultiscaleEmwSpec(
+            design_id="bad-matrix",
+            thickness_mm=2.5,
+            specimen_matrix="unknown_matrix",
+        )
+    with pytest.raises(EmwAuditError, match="operational_qualification_claimed"):
+        MultiscaleEmwSpec(
+            design_id="bad-op-flag",
+            thickness_mm=2.5,
+            operational_qualification_claimed="yes",  # type: ignore[arg-type]
         )
