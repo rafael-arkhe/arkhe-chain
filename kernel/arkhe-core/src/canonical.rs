@@ -374,6 +374,8 @@ impl CanonicalEncode for WorkerExecutionRecord {
 pub enum StrictJsonError {
     #[error("chave JSON duplicada rejeitada em modo estrito: {0}")]
     DuplicateKey(String),
+    #[error("colisão Unicode NFC rejeitada em modo estrito: {0}")]
+    NfcKeyCollision(String),
     #[error("payload JSON inválido: {0}")]
     InvalidJson(String),
 }

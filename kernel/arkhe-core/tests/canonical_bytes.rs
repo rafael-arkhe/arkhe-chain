@@ -113,15 +113,35 @@ fn strict_json_rejects_duplicate_keys_nfc_collisions_trailing_and_unknown_fields
         Err(StrictJsonError::DuplicateKey("a".to_string()))
     );
 
+    let escaped_nfc_err =
+        from_strict_json_slice::<serde_json::Value>(br#"{"caf\u00e9":1,"cafe\u0301":2}"#)
+            .expect_err("colisão Unicode NFC/NFD escapada deve ser rejeitada");
     assert_eq!(
-        from_strict_json_slice::<serde_json::Value>(br#"{"caf\u00e9":1,"cafe\u0301":2}"#),
-        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
+        escaped_nfc_err,
+        StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string())
+    );
+    assert_eq!(
+        escaped_nfc_err.to_string(),
+        "colisão Unicode NFC rejeitada em modo estrito: caf\u{00e9}"
     );
 
     let utf8_nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
     assert_eq!(
         from_strict_json_slice::<serde_json::Value>(utf8_nfc_collision.as_bytes()),
-        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    let nfd_then_nfc = "{\"cafe\u{0301}\":1,\"caf\u{00e9}\":2}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(nfd_then_nfc.as_bytes()),
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    // Chave idêntica repetida (mesmo não-NFC) deve continuar reportando DuplicateKey.
+    let exact_nfd_dup = br#"{"cafe\u0301":1,"cafe\u0301":2}"#;
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(exact_nfd_dup),
+        Err(StrictJsonError::DuplicateKey("cafe\u{0301}".to_string()))
     );
 
     for non_finite in [

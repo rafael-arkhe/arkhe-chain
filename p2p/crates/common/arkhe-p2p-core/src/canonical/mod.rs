@@ -25,6 +25,7 @@ pub enum Error {
     ForbiddenType,
     DuplicateKey,
     DuplicateJsonKey(String),
+    NfcKeyCollision(String),
     InvalidJson(String),
     NotShortestEncoding,
     NonCanonicalMapOrder,
@@ -45,6 +46,9 @@ impl fmt::Display for Error {
             Self::DuplicateKey => write!(f, "duplicate map key in CBOR map"),
             Self::DuplicateJsonKey(key) => {
                 write!(f, "chave JSON duplicada rejeitada em modo estrito: {key}")
+            }
+            Self::NfcKeyCollision(key) => {
+                write!(f, "colisão Unicode NFC rejeitada em modo estrito: {key}")
             }
             Self::InvalidJson(msg) => write!(f, "payload JSON inválido: {msg}"),
             Self::NotShortestEncoding => write!(f, "non-shortest CBOR integer/length encoding"),
@@ -701,9 +705,28 @@ mod tests {
     #[test]
     fn strict_json_rejects_nfc_key_collisions() {
         let nfc_dup = br#"{"caf\u00e9":1,"cafe\u0301":2}"#;
+        let err = from_strict_json_slice::<serde_json::Value>(nfc_dup)
+            .expect_err("colisão Unicode NFC/NFD deve ser rejeitada");
         assert_eq!(
-            from_strict_json_slice::<serde_json::Value>(nfc_dup),
-            Err(CanonicalError::DuplicateJsonKey("caf\u{00e9}".to_string()))
+            err,
+            CanonicalError::NfcKeyCollision("caf\u{00e9}".to_string())
+        );
+        assert_eq!(
+            err.to_string(),
+            "colisão Unicode NFC rejeitada em modo estrito: caf\u{00e9}"
+        );
+
+        let nfd_then_nfc = br#"{"cafe\u0301":1,"caf\u00e9":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(nfd_then_nfc),
+            Err(CanonicalError::NfcKeyCollision("caf\u{00e9}".to_string()))
+        );
+
+        // Chave idêntica repetida (mesmo fora de NFC) continua sendo DuplicateJsonKey.
+        let exact_nfd_dup = br#"{"cafe\u0301":1,"cafe\u0301":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(exact_nfd_dup),
+            Err(CanonicalError::DuplicateJsonKey("cafe\u{0301}".to_string()))
         );
     }
 }
