@@ -957,6 +957,28 @@ class EmwMultiscaleAuditor:
         if not isinstance(source_id, str) or not source_id.strip():
             raise EmwAuditError("source_id não pode ser vazio.")
 
+        is_synthetic = origin in SYNTHETIC_ORIGINS
+
+        # Trava fail-closed EMW-I05 (sem assert): impede promoção de compósito disperso em
+        # parafina de bancada (paraffin_lab_composite) ou simulação a qualificação operacional
+        # (qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA).
+        if (
+            spec.specimen_matrix is SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+            and spec.operational_qualification_claimed
+        ):
+            raise EpistemicLaunderingError(
+                "Bloqueio fail-closed EMW-I05: medição VNA em compósito disperso em parafina "
+                "de bancada (specimen_matrix='paraffin_lab_composite') não pode ser promovida "
+                "a revestimento ou componente estrutural qualificado em ambiente operacional; "
+                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
+            )
+        if is_synthetic and spec.operational_qualification_claimed:
+            raise EpistemicLaunderingError(
+                f"Bloqueio fail-closed EMW-I05: evidência sintética/simulada "
+                f"(origin={origin.value!r}) não pode reivindicar qualificação operacional; "
+                "qualificação industrial H05/HW-I01..I20 remetida à fronteira MT50apLf6HA."
+            )
+
         samples: list[SParameterSample] = []
         violations: list[str] = []
         max_passivity_sum = 0.0
@@ -1025,7 +1047,6 @@ class EmwMultiscaleAuditor:
                 raise RozanovViolationError(rozanov_msg)
             violations.append(rozanov_msg)
 
-        is_synthetic = origin in SYNTHETIC_ORIGINS
         epistemic_category = (
             EpistemicCategory.MODEL if is_synthetic else EpistemicCategory.OBSERVATION
         )
@@ -1033,6 +1054,13 @@ class EmwMultiscaleAuditor:
             EpistemicMaturity.VERIFIED_IN_SCOPE
             if (passive and rozanov.compliant)
             else EpistemicMaturity.FALSIFIED
+        )
+        operational_qualification_authorized = bool(
+            spec.operational_qualification_claimed
+            and not is_synthetic
+            and spec.specimen_matrix is not SpecimenMatrix.PARAFFIN_LAB_COMPOSITE
+            and passive
+            and rozanov.compliant
         )
 
         timestamp_utc = observed_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -1042,6 +1070,13 @@ class EmwMultiscaleAuditor:
             "source_format": source_format.value,
             "origin": origin.value,
             "is_synthetic": is_synthetic,
+            "epistemic_governance": {
+                "invariant_id": "EMW-I05",
+                "specimen_matrix": spec.specimen_matrix.value,
+                "operational_qualification_claimed": spec.operational_qualification_claimed,
+                "operational_qualification_authorized": operational_qualification_authorized,
+                "industrial_qualification_boundary": "MT50apLf6HA",
+            },
             "multiscale_layers": {
                 "atomic_electronic_model": spec.atomic_electronic_model,
                 "microstructure_model": spec.microstructure_model,
@@ -1049,6 +1084,7 @@ class EmwMultiscaleAuditor:
                     "thickness_mm": spec.thickness_mm,
                     "static_permeability": spec.static_permeability,
                     "pec_backed": spec.pec_backed,
+                    "specimen_matrix": spec.specimen_matrix.value,
                 },
             },
             "uncertainty_propagation": {
@@ -1080,16 +1116,23 @@ class EmwMultiscaleAuditor:
             "violations": list(violations),
         }
 
+        node_metadata: dict[str, Any] = {
+            "source_format": source_format.value,
+            "parser_metadata": parser_metadata,
+            "emw_invariant": "EMW-I05",
+            "specimen_matrix": spec.specimen_matrix.value,
+            "operational_qualification_claimed": spec.operational_qualification_claimed,
+            "operational_qualification_authorized": operational_qualification_authorized,
+            "industrial_qualification_boundary": "MT50apLf6HA",
+        }
+
         raw_obs_record = None
         if not is_synthetic:
             raw_obs_record = self._gateway.ingest(
                 source_id=source_id.strip(),
                 payload=envelope_payload,
                 observed_at_utc=timestamp_utc,
-                metadata={
-                    "source_format": source_format.value,
-                    "parser_metadata": parser_metadata,
-                },
+                metadata=node_metadata,
             )
 
         node = self._epistemic_parser.parse_node(
@@ -1103,10 +1146,7 @@ class EmwMultiscaleAuditor:
             is_synthetic=is_synthetic,
             source_id=source_id.strip(),
             observation_record=raw_obs_record,
-            metadata={
-                "source_format": source_format.value,
-                "parser_metadata": parser_metadata,
-            },
+            metadata=node_metadata,
         )
 
         active_extensions = frozenset({RealityExtension.PHYSICAL})
