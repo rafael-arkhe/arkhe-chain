@@ -57,7 +57,7 @@ async function writeFixtures() {
   });
   for (const [user, action, key] of [[author, 'submit', pem('author')], [reviewer, 'review', pem('reviewer')], [owner, 'approve', pem('owner')]]) {
     const current = challenge(user, created.id, action);
-    transition(user, created.id, {
+    await transition(user, created.id, {
       action,
       digest: current.digest,
       revision: current.revision,

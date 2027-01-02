@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 const dataDir = mkdtempSync(join(tmpdir(), 'arkhe-team-hub-test-'));
@@ -206,7 +210,7 @@ test('team hub API: authorization, pagination, batch invites, revocation, and si
       body: 'Documento assinado durante a janela de autoria.',
     });
     const submitChallenge = challenge(authorUser, doc1.id, 'submit');
-    transition(authorUser, doc1.id, {
+    await transition(authorUser, doc1.id, {
       action: 'submit',
       digest: doc1.digest,
       revision: doc1.revision,
@@ -301,14 +305,14 @@ test('team hub API: authorization, pagination, batch invites, revocation, and si
       body: 'Criado pela antiga revisora e revisado pelo antigo autor.',
     });
     const c2Submit = challenge(nowAuthor, doc2.id, 'submit');
-    transition(nowAuthor, doc2.id, {
+    await transition(nowAuthor, doc2.id, {
       action: 'submit',
       digest: doc2.digest,
       revision: doc2.revision,
       signature: sign(null, Buffer.from(c2Submit.statement), reviewerKey).toString('base64'),
     });
     const c2Review = challenge(nowReviewer, doc2.id, 'review');
-    transition(nowReviewer, doc2.id, {
+    await transition(nowReviewer, doc2.id, {
       action: 'review',
       digest: doc2.digest,
       revision: doc2.revision,

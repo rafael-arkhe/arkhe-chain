@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { sign } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
+let runtimeMock;
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-audit-exports-'));
 delete process.env.ARKHE_REKOR_URL;
 delete process.env.ARKHE_REKOR_PUBLIC_KEY_FILE;
@@ -39,12 +41,14 @@ const cookies = {};
 // Relógio determinístico às 12:00 UTC (fora da janela anômala 00:00–05:59 UTC de auth-security.mjs)
 const DETERMINISTIC_UTC_NOW = Date.UTC(2026, 6, 15, 12, 0, 0);
 
-before(() => {
+before(async () => {
+  runtimeMock = await startMockArkheRuntime();
   mock.timers.enable({ apis: ['Date'], now: DETERMINISTIC_UTC_NOW });
 });
 
-after(() => {
+after(async () => {
   mock.timers.reset();
+  await runtimeMock?.close();
 });
 
 async function request(pathWithQuery, { method = 'GET', data, user, raw = false } = {}) {

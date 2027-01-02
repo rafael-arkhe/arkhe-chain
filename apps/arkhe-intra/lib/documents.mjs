@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { requireBillingAccess } from './billing.mjs';
 import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, queryEvents, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
-import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
+import { digest, contentBytes, statement } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
-import { trustAccountsV2 } from './account-state.mjs';
 import { accounts } from './auth.mjs';
-import { verifyBundle } from '../public/offline/verify.mjs';
+import {
+  createRuntimeClientFromEnv,
+  validateRuntimeClient,
+  loadVerifyWasm,
+  validateVerifyWasm,
+  verifyRuntimeReceiptWithWasm,
+} from './runtime-client.mjs';
 export function Fault(status, message) {
   const err = new Error(message);
   err.status = status;
@@ -101,23 +106,86 @@ export function challenge(user, id, action, options = {}) {
   }
   return { statement: statement(doc, action, user.id), digest: doc.digest, revision: doc.revision };
 }
-export function transition(user, id, input) {
+export async function transition(user, id, input, { runtimeClient } = {}) {
+  const initialDoc = requireDocument(id);
+  demand(allowed(user, initialDoc, input.action), 403, 'Papel ou estado não permite esta transição.');
+  demand(
+    initialDoc.revision === input.revision && initialDoc.digest === input.digest,
+    409,
+    'Versão divergente. Reabra o documento antes de assinar.',
+  );
+  const reasonMeta = input.action === 'request_changes' ? validateReason(input.reason) : null;
+  const payload = reasonMeta
+    ? statement(initialDoc, input.action, user.id, { reasonDigest: reasonMeta.reasonDigest })
+    : statement(initialDoc, input.action, user.id);
+  demand(
+    typeof input.signature === 'string' && input.signature.trim().length > 0,
+    422,
+    'Assinatura Ed25519 obrigatória para submissão ao arkhe-runtime.',
+  );
+
+  // Mediação obrigatória via arkhe-runtime-client (/v1 -> ContainmentGate -> WormGraph), fail-closed.
+  const client = runtimeClient ? validateRuntimeClient(runtimeClient) : createRuntimeClientFromEnv();
+  const runtimeReceipt = await client.submitProtectedTransition({
+    app: 'arkhe-intra',
+    intentType: 'DocumentTransition',
+    action: input.action,
+    actorId: user.id,
+    actorRole: user.role,
+    resourceId: initialDoc.id,
+    revision: initialDoc.revision,
+    digest: initialDoc.digest,
+    statement: payload,
+    signature: input.signature,
+    publicKey: user.publicKey ?? null,
+    payload: reasonMeta
+      ? { department: initialDoc.department, state: initialDoc.state, reasonDigest: reasonMeta.reasonDigest }
+      : { department: initialDoc.department, state: initialDoc.state },
+  });
+
   return transaction(() => {
     const doc = requireDocument(id);
     demand(allowed(user, doc, input.action), 403, 'Papel ou estado não permite esta transição.');
-    demand(doc.revision === input.revision && doc.digest === input.digest, 409, 'Versão divergente. Reabra o documento antes de assinar.');
-    const reasonMeta = input.action === 'request_changes' ? validateReason(input.reason) : null;
-    const payload = reasonMeta ? statement(doc, input.action, user.id, { reasonDigest: reasonMeta.reasonDigest }) : statement(doc, input.action, user.id);
-    demand(verifySignature(payload, input.signature, user.publicKey), 422, 'Assinatura Ed25519 inválida para a chave cadastrada.');
-    const sigRecord = { actorId: user.id, action: input.action, statement: payload, signature: input.signature, publicKey: user.publicKey, at: new Date().toISOString() };
+    demand(
+      doc.revision === input.revision && doc.digest === input.digest,
+      409,
+      'Versão divergente. Reabra o documento antes de assinar.',
+    );
+    const sigRecord = {
+      actorId: user.id,
+      action: input.action,
+      statement: payload,
+      signature: input.signature,
+      publicKey: user.publicKey,
+      at: new Date().toISOString(),
+      runtimeReceipt,
+    };
     if (reasonMeta) {
       sigRecord.reason = reasonMeta.reason;
       sigRecord.reasonDigest = reasonMeta.reasonDigest;
     }
     doc.signatures.push(sigRecord);
-    doc.state = { submit: 'review', review: 'reviewed', approve: 'approved', request_changes: 'changes_requested' }[input.action];
+    doc.runtimeReceipt = runtimeReceipt;
+    doc.state = {
+      submit: 'review',
+      review: 'reviewed',
+      approve: 'approved',
+      request_changes: 'changes_requested',
+    }[input.action];
     saveDocument(doc);
-    appendEvent(user.id, input.action, id, reasonMeta ? { digest: doc.digest, revision: doc.revision, reasonDigest: reasonMeta.reasonDigest } : { digest: doc.digest });
+    appendEvent(
+      user.id,
+      input.action,
+      id,
+      reasonMeta
+        ? {
+            digest: doc.digest,
+            revision: doc.revision,
+            reasonDigest: reasonMeta.reasonDigest,
+            runtimeRecordHash: runtimeReceipt.record_hash,
+          }
+        : { digest: doc.digest, runtimeRecordHash: runtimeReceipt.record_hash },
+    );
     return doc;
   });
 }
@@ -219,12 +287,65 @@ export function summary(user, options = {}) {
     rekorConfigured,
   };
 }
-export async function verifyDocument(id) {
+export async function verifyDocument(id, { verifyWasm } = {}) {
   const bundle = exportDocument(id);
-  const result = await verifyBundle(bundle, { format: 'arkhe-intra/trust/v2', accounts: trustAccountsV2(accounts()) }, { blake3_hex: digest });
+  const wasm = verifyWasm ? validateVerifyWasm(verifyWasm) : loadVerifyWasm();
+  const doc = bundle.document;
+  const wasmContentHash = String(wasm.blake3_hex(new TextEncoder().encode(contentBytes(doc))) || '').toLowerCase();
+  const integrity =
+    digest(contentBytes(doc)) === doc.digest && /^[a-f0-9]{64}$/.test(wasmContentHash) ? 'PASS' : 'FAIL';
+
+  const sigs = Array.isArray(doc.signatures) ? doc.signatures : [];
+  const runtimeChecks = sigs.map((sig) =>
+    verifyRuntimeReceiptWithWasm({
+      receipt: sig.runtimeReceipt,
+      expectedPayload: {
+        documentId: doc.id,
+        revision: doc.revision,
+        digest: doc.digest,
+        action: sig.action,
+        actorId: sig.actorId,
+      },
+      wasm,
+    }),
+  );
+
+  const signatures =
+    sigs.length === 0
+      ? 'INCONCLUSIVE'
+      : runtimeChecks.every((item) => item.verdict === 'PASS')
+        ? 'PASS'
+        : 'FAIL';
+
+  const validStates = new Set(['draft', 'review', 'reviewed', 'approved', 'changes_requested', 'anchoring', 'published']);
+  const state = validStates.has(doc.state) ? 'PASS' : 'FAIL';
+
+  let anchorStatus = 'INCONCLUSIVE';
   const config = rekorConfig();
-  if (bundle.document.receipt && config) result.anchor = checkReceipt(bundle.document.receipt, bundle.document.signatures.at(-1), config.key) ? 'PASS' : 'FAIL';
-  result.verdict = [result.integrity, result.state, result.signatures, result.anchor].includes('FAIL') ? 'FAIL' : [result.integrity, result.state, result.signatures, result.anchor].every(value => value === 'PASS') ? 'PASS' : 'INCONCLUSIVE';
-  result.scope = 'Conferência local de conteúdo, sequência de transições e assinaturas contra as chaves cadastradas. Rekor exige chave fixada, SET válido e inclusão estrutural. Não verifica checkpoint testemunhado, quorum, atestação de tenant ou admissão WormGraph.';
-  return result;
+  if (doc.receipt && config) {
+    anchorStatus = checkReceipt(doc.receipt, sigs.at(-1), config.key) ? 'PASS' : 'FAIL';
+  } else if (doc.runtimeReceipt) {
+    const lastRuntime = verifyRuntimeReceiptWithWasm({ receipt: doc.runtimeReceipt, wasm });
+    anchorStatus = lastRuntime.verdict === 'PASS' ? 'PASS' : 'FAIL';
+  }
+
+  const statuses = [integrity, state, signatures, anchorStatus];
+  const verdict = statuses.includes('FAIL')
+    ? 'FAIL'
+    : statuses.every((value) => value === 'PASS')
+      ? 'PASS'
+      : 'INCONCLUSIVE';
+
+  return {
+    engine: 'arkhe-verify-wasm',
+    integrity,
+    state,
+    signatures,
+    anchor: anchorStatus,
+    verdict,
+    wasmContentHash,
+    runtimeReceipts: runtimeChecks,
+    scope:
+      'Verificação canônica exclusiva via arkhe-verify-wasm sobre conteúdo e recibos de admissão do arkhe-runtime (/v1 -> ContainmentGate -> WormGraph).',
+  };
 }

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-registration-test-'));

@@ -1,7 +1,10 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { db, transaction, appendEvent, runSchemaInitOnce } from './store.mjs';
 import { demand, Fault } from './documents.mjs';
-import { verifySignature } from './crypto.mjs';
+import {
+  createRuntimeClientFromEnv,
+  validateRuntimeClient,
+} from './runtime-client.mjs';
 import {
   isPixGatewayConfigured,
   createPixGatewayClientFromEnv,
@@ -112,7 +115,7 @@ export function representationChallenge(user, input) {
 export async function recordRepresentation(
   user,
   input,
-  { representationVerifier, timestampSealer } = {},
+  { representationVerifier, timestampSealer, runtimeClient } = {},
 ) {
   tables();
   demand(user?.role === 'owner', 403, 'A representação exige governança.');
@@ -135,7 +138,11 @@ export async function recordRepresentation(
   const statement = JSON.parse(challenge.statement);
   preview(user, statement.previewHash);
   demand(SUPPORTED_KINDS.has(statement.kind), 403, 'Tipo de representação não suportado.');
-  demand(verifySignature(challenge.statement, input.signature, user.publicKey), 422, 'Assinatura do desafio de representação inválida.');
+  demand(
+    typeof input.signature === 'string' && input.signature.trim().length > 0,
+    422,
+    'Assinatura do desafio de representação obrigatória para mediação pelo arkhe-runtime.',
+  );
   demand(
     typeof input.certificatePem === 'string' && input.certificatePem.includes('-----BEGIN CERTIFICATE-----'),
     400,
@@ -181,6 +188,27 @@ export async function recordRepresentation(
     tenantId: statement.cnpj,
   });
 
+  // 3. Mediate representation admission via arkhe-runtime-client (/v1 -> ContainmentGate -> WormGraph), fail-closed.
+  const client = runtimeClient ? validateRuntimeClient(runtimeClient) : createRuntimeClientFromEnv();
+  const runtimeReceipt = await client.submitProtectedTransition({
+    app: 'arkhe-enterprise',
+    intentType: 'EnterpriseRepresentation',
+    action: 'record_representation',
+    actorId: user.id,
+    actorRole: user.role,
+    resourceId: challenge.id,
+    digest: statementHash,
+    statement: challenge.statement,
+    signature: input.signature,
+    publicKey: user.publicKey ?? null,
+    payload: {
+      cnpj: statement.cnpj,
+      kind: statement.kind,
+      previewHash: statement.previewHash,
+      custodyReceiptId: custodyReceipt.receipt_id,
+    },
+  });
+
   return transaction(() => {
     const current = db().prepare('SELECT * FROM enterprise_representation_challenges WHERE user_id=?').get(user.id);
     demand(current?.id === challenge.id && current.expires > Date.now(), 409, 'O desafio mudou durante a verificação.');
@@ -215,6 +243,7 @@ export async function recordRepresentation(
       assurance,
       powers_verified: true,
       external_timestamp: true,
+      runtimeReceipt,
     };
 
     db()
@@ -267,9 +296,12 @@ export function requireRepresentation(user, configuration, id, previewHash) {
     statement.expiresAt > Date.now() &&
       statement.cnpj === configuration.cnpj &&
       statement.actorId === user.id &&
-      verifySignature(basis.statement, basis.signature, user.publicKey),
+      basis.runtimeReceipt?.source === 'arkhe-runtime-client/v1' &&
+      basis.runtimeReceipt?.containment_gate === 'ALLOW' &&
+      basis.runtimeReceipt?.wormgraph_committed === true &&
+      /^[a-f0-9]{64}$/i.test(String(basis.runtimeReceipt?.record_hash ?? '')),
     422,
-    'Representação expirada ou incompatível com a conta e o CNPJ.',
+    'Representação expirada, sem admissão WormGraph válida ou incompatível com a conta e o CNPJ.',
   );
   return basis;
 }

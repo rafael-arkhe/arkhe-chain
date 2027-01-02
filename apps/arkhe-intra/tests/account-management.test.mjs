@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -7,6 +7,10 @@ import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {createServer} from 'node:http';
 import {sign,generateKeyPairSync} from 'node:crypto';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-lifecycle-'));
 execFileSync(process.execPath,[fileURLToPath(new URL('../scripts/setup.mjs',import.meta.url))],{env:process.env,stdio:'pipe'});
 const {login,session,accounts}=await import('../lib/auth.mjs');
@@ -29,7 +33,7 @@ function action(target,kind,extra={}) {
 test('signed revocation and recovery preserve account identity and mathematical historical signatures',async()=>{
  const original=await login(credential('author').email,credential('author').password);
  const doc=createDocument(original.user,{title:'Historic',department:'Synthetic',body:'Immutable signed content'});
- const signed=challenge(original.user,doc.id,'submit');transition(original.user,doc.id,{action:'submit',digest:doc.digest,revision:doc.revision,signature:sign(null,Buffer.from(signed.statement),authorKey).toString('base64')});
+ const signed=challenge(original.user,doc.id,'submit');await transition(original.user,doc.id,{action:'submit',digest:doc.digest,revision:doc.revision,signature:sign(null,Buffer.from(signed.statement),authorKey).toString('base64')});
  assert.throws(()=>accountChallenge(original.user,'author',{action:'revoke'}),error=>error.status===403);
  assert.throws(()=>accountChallenge(owner,'owner',{action:'revoke'}),error=>error.status===403);
  const revoked=action('author','revoke');assert.equal(revoked.result.status,'revoked');

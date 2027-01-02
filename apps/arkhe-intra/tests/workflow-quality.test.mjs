@@ -1,11 +1,15 @@
 // Product acceptance: state-machine permissions (Jira-style) and event funnels (Mixpanel-style).
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { startMockArkheRuntime } from './runtime-mock.mjs';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-workflow-quality-'));
+let runtimeMock;
+before(async () => { runtimeMock = await startMockArkheRuntime(); });
+after(async () => { await runtimeMock?.close(); });
 const { events, auditIntegrity } = await import('../lib/store.mjs');
 const { allowed, createDocument, updateDocument, challenge, transition, summary } = await import('../lib/documents.mjs');
 const {
@@ -58,8 +62,8 @@ test('event funnel: stale version, forged signature, duplicate click, rejection 
   const stale = signed(author, doc, 'submit');
   doc = updateDocument(author, doc.id, { ...fields, revision: 1, body: fields.body + ' v2' });
   const before = events().length;
-  assert.throws(() => transition(author, doc.id, stale), { status: 409 });
-  assert.throws(() => transition(author, doc.id, { ...signed(author, doc, 'submit'), signature: 'invalid' }), { status: 422 });
+  await assert.rejects(() => transition(author, doc.id, stale), { status: 409 });
+  await assert.rejects(() => transition(author, doc.id, { ...signed(author, doc, 'submit'), signature: 'invalid' }), { status: 422 });
   assert.equal(events().length, before);
   const input = signed(author, doc, 'submit');
   const attempts = await Promise.allSettled([0, 1, 2].map(() => Promise.resolve().then(() => transition(author, doc.id, input))));
@@ -73,7 +77,7 @@ test('event funnel: stale version, forged signature, duplicate click, rejection 
 
   // Signed request_changes from review -> changes_requested -> author edits -> archives cycle -> draft
   const secretReason = 'SYNTHETIC-SECRET-REJECTION-NOTE cláusula 4.2 incorreta';
-  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'request_changes', { reason: secretReason }));
+  doc = await transition(reviewer, doc.id, signed(reviewer, doc, 'request_changes', { reason: secretReason }));
   assert.equal(doc.state, 'changes_requested');
   assert.equal(summary(author).tasks.some(value => value.id === doc.id), true);
 
@@ -90,11 +94,11 @@ test('event funnel: stale version, forged signature, duplicate click, rejection 
     body: fields.body + ' v2',
   });
 
-  doc = transition(author, doc.id, signed(author, doc, 'submit'));
-  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
+  doc = await transition(author, doc.id, signed(author, doc, 'submit'));
+  doc = await transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
   const approval = signed(owner, doc, 'approve');
-  doc = transition(owner, doc.id, approval);
-  assert.throws(() => transition(owner, doc.id, approval), { status: 403 });
+  doc = await transition(owner, doc.id, approval);
+  await assert.rejects(() => transition(owner, doc.id, approval), { status: 403 });
   assert.throws(() => challenge(owner, doc.id, 'request_changes', { reason: 'Tentativa após aprovação' }), { status: 403 });
   assert.throws(() => updateDocument(author, doc.id, { ...fields, revision: doc.revision }), { status: 403 });
 
@@ -123,8 +127,8 @@ test('multi-cycle request_changes archives distinct snapshots without leaking bo
     body: 'SYNTHETIC-BODY-CYCLE-ONE\nLinha comum A\nLinha comum B',
   };
   let doc = createDocument(author, v1Fields);
-  doc = transition(author, doc.id, signed(author, doc, 'submit'));
-  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'request_changes', { reason: 'Detalhar controles de MFA no parágrafo 1.' }));
+  doc = await transition(author, doc.id, signed(author, doc, 'submit'));
+  doc = await transition(reviewer, doc.id, signed(reviewer, doc, 'request_changes', { reason: 'Detalhar controles de MFA no parágrafo 1.' }));
 
   const v2Fields = {
     title: 'Norma de Acesso v2',
@@ -132,9 +136,9 @@ test('multi-cycle request_changes archives distinct snapshots without leaking bo
     body: 'SYNTHETIC-BODY-CYCLE-TWO\nLinha comum A\nLinha comum B\nControle MFA obrigatório',
   };
   doc = updateDocument(author, doc.id, { ...v2Fields, revision: doc.revision });
-  doc = transition(author, doc.id, signed(author, doc, 'submit'));
-  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
-  doc = transition(owner, doc.id, signed(owner, doc, 'request_changes', { reason: 'Atualizar departamento para Governança & Segurança.' }));
+  doc = await transition(author, doc.id, signed(author, doc, 'submit'));
+  doc = await transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
+  doc = await transition(owner, doc.id, signed(owner, doc, 'request_changes', { reason: 'Atualizar departamento para Governança & Segurança.' }));
 
   const v3Fields = {
     title: 'Norma de Acesso v3',
