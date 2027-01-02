@@ -1532,6 +1532,126 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
                 msg=f"_is_non_zero_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
             )
 
+    def test_eu_ai_act_gpai_rejects_zero_sha256_and_whitespace_padded_fields(self) -> None:
+        """Contrato fail-first: rejeita sha256 nulo/com whitespace e versões com whitespace/newline."""
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+        self.assertEqual(ceag.validate_package_structure(base_payload, repo_root=ROOT), [])
+
+        art53_cd = base_payload["art_53_1_c_d_training_data_and_copyright"]
+        valid_sha = art53_cd["training_data_provenance_records"][0]["sha256"]
+        valid_card_ver = art53_cd["versioned_data_card"]["version"]
+        valid_cards_ver = art53_cd["versioned_data_cards"][0]["version"]
+
+        # 1. training_data_provenance_records[0].sha256 == "0"*64 ou com whitespace/newline -> fail-closed
+        for bad_sha in ("0" * 64, "  " + valid_sha + "\n", valid_sha + "\n"):
+            with self.subTest(case="provenance_sha256", bad_sha=repr(bad_sha)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"][
+                    "training_data_provenance_records"
+                ][0]["sha256"] = bad_sha
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.training_data_provenance_records[0].sha256"
+                        for v in violations
+                    ),
+                    msg=f"Esperava rejeição fail-closed para sha256={bad_sha!r}: {violations}",
+                )
+
+        # 2. versioned_data_card.version com whitespace/newline -> fail-closed
+        for bad_ver in (" " + valid_card_ver + "\n", valid_card_ver + "\n"):
+            with self.subTest(case="versioned_data_card_version", bad_ver=repr(bad_ver)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"][
+                    "version"
+                ] = bad_ver
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.versioned_data_card.version"
+                        for v in violations
+                    ),
+                    msg=(
+                        f"Esperava rejeição fail-closed para versioned_data_card.version="
+                        f"{bad_ver!r}: {violations}"
+                    ),
+                )
+
+        # 3. versioned_data_cards[0].version com whitespace/newline -> fail-closed
+        for bad_ver in (" " + valid_cards_ver + "\n", valid_cards_ver + "\n"):
+            with self.subTest(case="versioned_data_cards_version", bad_ver=repr(bad_ver)):
+                mutated = json.loads(json.dumps(base_payload))
+                mutated["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+                    "version"
+                ] = bad_ver
+                violations = ceag.validate_package_structure(mutated, repo_root=ROOT)
+                self.assertTrue(
+                    any(
+                        v.code == ceag.ERR_INVALID_FIELD_VALUE
+                        and v.field
+                        == "art_53_1_c_d_training_data_and_copyright.versioned_data_cards[0].version"
+                        for v in violations
+                    ),
+                    msg=(
+                        f"Esperava rejeição fail-closed para versioned_data_cards[0].version="
+                        f"{bad_ver!r}: {violations}"
+                    ),
+                )
+
+        # 4. Regexes de runtime ancoradas com \A...\Z e schemas JSON preservando ECMA-262 (^...$)
+        for regex_name, compiled_re, sample in (
+            ("_SEMVER_DATA_CARD_RE", ceag._SEMVER_DATA_CARD_RE, valid_card_ver),
+            ("SHA256_HEX_RE", ceag.SHA256_HEX_RE, valid_sha),
+            ("SEMVER_RE", ceag.SEMVER_RE, valid_cards_ver),
+        ):
+            with self.subTest(regex=regex_name):
+                self.assertTrue(compiled_re.pattern.startswith(r"\A"))
+                self.assertTrue(compiled_re.pattern.endswith(r"\Z"))
+                self.assertIsNotNone(compiled_re.fullmatch(sample))
+                self.assertIsNone(compiled_re.fullmatch(sample + "\n"))
+
+        for schema_pattern in (
+            ceag.TRAINING_DATA_PROVENANCE_RECORD_SCHEMA["properties"]["sha256"]["pattern"],
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["version"]["pattern"],
+            ceag.VERSIONED_DATA_CARD_SCHEMA["properties"]["hash"]["pattern"],
+        ):
+            self.assertTrue(schema_pattern.startswith("^"))
+            self.assertTrue(schema_pattern.endswith("$"))
+            self.assertNotIn(r"\A", schema_pattern)
+            self.assertNotIn(r"\Z", schema_pattern)
+
+    def test_check_eu_ai_act_gpai_forbids_assert_and_workflow_enforces_python_o(self) -> None:
+        """Guarda AST: proíbe ast.Assert em check_eu_ai_act_gpai.py e exige python3 -O no workflow."""
+        script_path = ROOT / "scripts" / "check_eu_ai_act_gpai.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+        assert_lines = sorted(
+            node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)
+        )
+        self.assertEqual(
+            assert_lines,
+            [],
+            msg=(
+                "scripts/check_eu_ai_act_gpai.py não pode conter instruções `assert` "
+                f"(removidas sob `python3 -O`); encontradas nas linhas: {assert_lines}"
+            ),
+        )
+
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 -O scripts/check_eu_ai_act_gpai.py --check",
+            workflow_text,
+            msg=(
+                "governance-meta-gate.yml deve executar check_eu_ai_act_gpai.py com `python3 -O` "
+                "para garantir execução fail-closed sem dependência de `assert`."
+            ),
+        )
+
 
 class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
     def test_rejects_unregistered_kotlin_and_missing_adr033(self) -> None:

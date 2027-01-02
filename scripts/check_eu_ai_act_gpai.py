@@ -85,11 +85,12 @@ FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
     }
 )
 
+SHA256_HEX_JSON_SCHEMA_PATTERN = r"^[0-9a-f]{64}$"
+SEMVER_JSON_SCHEMA_PATTERN = r"^\d+\.\d+\.\d+$"
+
 _SEMVER_DATA_CARD_RE = re.compile(r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z")
 SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 SEMVER_RE = re.compile(r"\A\d+\.\d+\.\d+\Z")
-JSON_SCHEMA_SHA256_HEX_PATTERN = r"^[0-9a-f]{64}$"
-JSON_SCHEMA_SEMVER_PATTERN = r"^\d+\.\d+\.\d+$"
 
 REQUIRED_PROVENANCE_RECORD_FIELDS: tuple[str, ...] = (
     "source",
@@ -350,7 +351,7 @@ TRAINING_DATA_PROVENANCE_RECORD_SCHEMA: dict[str, Any] = {
             "enum": sorted(ALLOWED_BENCHMARK_OVERLAP_IMPACTS),
         },
         "tdm_opt_out_checked": {"type": "boolean", "const": True},
-        "sha256": {"type": "string", "pattern": JSON_SCHEMA_SHA256_HEX_PATTERN},
+        "sha256": {"type": "string", "pattern": SHA256_HEX_JSON_SCHEMA_PATTERN},
         "manifest_path": {"type": "string", "minLength": 1},
     },
 }
@@ -366,8 +367,8 @@ VERSIONED_DATA_CARD_SCHEMA: dict[str, Any] = {
     "properties": {
         "card_id": {"type": "string", "minLength": 1},
         "dataset_id": {"type": "string", "minLength": 1},
-        "version": {"type": "string", "pattern": JSON_SCHEMA_SEMVER_PATTERN},
-        "hash": {"type": "string", "pattern": JSON_SCHEMA_SHA256_HEX_PATTERN},
+        "version": {"type": "string", "pattern": SEMVER_JSON_SCHEMA_PATTERN},
+        "hash": {"type": "string", "pattern": SHA256_HEX_JSON_SCHEMA_PATTERN},
         "changelog": {
             "type": "array",
             "minItems": 1,
@@ -1722,7 +1723,7 @@ def validate_training_data_provenance_records(
                     license_spdx=raw_item["license_spdx"].strip(),
                     consent_status=raw_item["consent_status"].strip(),
                     tdm_opt_out_checked=True,
-                    sha256=raw_item["sha256"].strip(),
+                    sha256=raw_item["sha256"],
                     manifest_path=raw_item["manifest_path"].strip(),
                 )
 

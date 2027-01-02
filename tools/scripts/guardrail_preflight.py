@@ -331,6 +331,36 @@ def check_apps_lint_precommit_coverage(
     return violations
 
 
+RUFF_UP017_CMD: list[str] = [
+    "ruff",
+    "check",
+    "--isolated",
+    "--target-version",
+    "py311",
+    "--select",
+    "UP017",
+    "--exclude",
+    "python/packages/catedral-os",
+    "--exclude",
+    "**/upstream/**",
+    "--exclude",
+    "**/*.snapshot.py",
+    "--exclude",
+    "packaging/skills/claims-ledger-workspace",
+    "--exclude",
+    "*.ipynb",
+    "scripts",
+    "python",
+    "integration",
+    "verification",
+    "apps",
+    "eval",
+    "kernel",
+    "packaging",
+    "work",
+]
+
+
 PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
     ("architecture", [sys.executable, "scripts/check_architecture.py"]),
     (
@@ -359,6 +389,7 @@ PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
         "docs-i18n-parity",
         [sys.executable, "scripts/check_docs_i18n_parity.py", "--mode", "warn"],
     ),
+    ("ruff-up017", RUFF_UP017_CMD),
 ]
 
 
@@ -476,7 +507,15 @@ def main(argv: list[str] | None = None) -> int:
     failed: list[str] = []
     for name, cmd in PREFLIGHT_STEPS:
         print(f"[guardrail-preflight] running {name}...")
-        proc = subprocess.run(cmd, cwd=root, check=False)
+        try:
+            proc = subprocess.run(cmd, cwd=root, check=False)
+        except FileNotFoundError:
+            print(
+                f"FAIL: [{name}] executável não encontrado no PATH: {cmd[0]}",
+                file=sys.stderr,
+            )
+            failed.append(name)
+            continue
         if proc.returncode != 0:
             failed.append(name)
 

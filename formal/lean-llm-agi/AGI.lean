@@ -1154,36 +1154,6 @@ example : AGISystem.invariant initial_agi_boundary := by
   · show (0.5 : ℝ) ≤ CAPABILITY_CEILING
     unfold CAPABILITY_CEILING AGIParams.capability_ceiling; norm_num
 
-#check @trajectory
-#check @discounted_return
-#check AGISystem
-#check agi_cycle_preserves_safety
-#check rsi_multi_step_bounded
-#check rsi_full_effort_gap_iter
-#check meta_learning_gain_bounded
-#check aligned_implies_adversarially_robust
-#check lipschitz_reward_robust
-#check step_preserves_explainable
-#check perturbation_preserves_alignment
-#check trace_perturbation_step_aligned
-#check empty_beliefs_not_explainable
-#check agi_amend_preserves_audit
-#check agi_amend_preserves_fidelity
-#check agi_amend_then_trajectory_safe
-#check causal_trace_preserves_invariant
-#check contracting_step_iter_gap
-#check contracting_deficit_decay
-#check envelope_preserves_invariant
-#check validateState_refines_agi_invariant
-#check validateTransition_refines_causal_transition
-#check validatePerturbedState_guarantees_robust_invariant
-#check validateContractingStep_refines_contraction
-#check validateRsiStepDelta_refines_bounds
-#check eval_deployment_divergence_blocks_promotion
-#check deceptive_safety_asymmetry_blocks_promotion
-#check invalid_inner_probe_blocks_promotion
-#check invalid_oversight_chain_blocks_promotion
-
 /-
   NOTA: formalização matemática de um sistema dinâmico abstrato em tempo discreto
   e verificação de limites parametrizados sobre traços finitos, NÃO uma prova de

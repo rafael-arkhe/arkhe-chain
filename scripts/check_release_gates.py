@@ -76,6 +76,7 @@ from release_governance_contract import (  # noqa: E402
     WINDOWS_RELEASE_WORKFLOW_REL,
 )
 from verify_federation_contract import loads_strict_json_object  # noqa: E402
+from verify_release_evidence import HEX64_RE  # noqa: E402
 
 STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
@@ -133,7 +134,6 @@ FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS: tuple[str, ...] = (
 )
 MIN_LANDLOCK_ABI_VERSION = 4
 ZERO_SHA256 = "0" * 64
-HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 REQUIRED_SANDBOX_QUALIFICATION_FIELDS: tuple[str, ...] = (
     "schema",

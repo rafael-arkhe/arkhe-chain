@@ -822,18 +822,12 @@ def _require_sha256_hex(
             f"Campo '{field_name}' deve ser string SHA-256 hexadecimal de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip()
-    if len(cleaned) != 64 or cleaned != cleaned.lower() or cleaned == "0" * 64:
+    if not is_strict_sha256_hex(value, allow_zero=False, lowercase_only=True):
         raise error_cls(
             f"Campo '{field_name}' deve cumprir ^[0-9a-f]{{64}}$ não nulo; recebido {value!r}.",
             reason=f"invalid_{field_name}",
         )
-    if not is_strict_sha256_hex(cleaned, allow_zero=False, lowercase_only=True):
-        raise error_cls(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-        )
-    return cleaned
+    return value
 
 
 def _require_optional_sha256_hex(

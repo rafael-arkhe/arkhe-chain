@@ -50,13 +50,28 @@ from reality_compiler.ir_contracts import (
 
 AACA_QNB_CONTRACT_ID = "AACA-QNB-EXPERIMENT-MATRIX-v0.1"
 AACA_QNB_SCHEMA_VERSION = "arkhe.aaca.qnb_experiment_matrix.v0.1"
+AACA_QNB_EXPECTED_STATUS = "NORMATIVE_CLOSED_MATRIX"
 AACA_QNB_PROFILE_ID = "aaca_qnb_d02_statistical_cross_validator"
 AACA_QNB_DOMAIN_PROFILE_CODE = "D02"
 AACA_QNB_EXPECTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
+AACA_QNB_EXPECTED_SUBDOMAIN_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
+AACA_QNB_EXPECTED_PROTOCOL_IDS: tuple[str, ...] = tuple(f"QNB-EXP-{i:02d}" for i in range(1, 6))
+AACA_QNB_EXPECTED_INTEGRATION_DOMAINS: tuple[str, ...] = ("D02", "D03", "D04", "D11")
 AACA_QNB_REQUIRED_INVARIANTS: tuple[str, ...] = tuple(f"QNB-I{i:02d}" for i in range(1, 9))
+AACA_QNB_REQUIRED_PROTOCOL_INVARIANTS: tuple[str, ...] = tuple(f"QNB-I{i:02d}" for i in range(3, 8))
 AACA_QNB_EXPECTED_NORMATIVE_STATE: Mapping[str, str] = {
     "IMPLEMENTATION": "NOT_APPLICABLE",
     "SPECIFICATION": "NOT_FROZEN",
+}
+AACA_QNB_EXPECTED_PROTOCOL_LOCKS: Mapping[str, str] = {
+    "EXPERIMENTAL_PROTOCOLS": "NOT_ESTABLISHED",
+    "INDEPENDENT_REPLICATION": "NOT_ESTABLISHED",
+    "ARCHITECTURE_FREEZE": "NOT_AUTHORIZED",
+}
+AACA_QNB_EXPECTED_SUBDOMAIN_EVIDENCE_LEVELS: Mapping[str, str] = {
+    "E1": "NOT_TESTED",
+    "E2": "NOT_PROPOSED",
+    "E3": "NOT_PROPOSED",
 }
 AACA_QNB_FORBIDDEN_PROMOTION_FLAGS: tuple[str, ...] = (
     "compiled_in_reality_ir",
@@ -232,6 +247,19 @@ def _require_int_at_least(value: Any, minimum: int, path: str) -> int:
     return value
 
 
+def _require_int_exact(value: Any, expected: int, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value != expected:
+        _fail_matrix(f"{path} deve ser inteiro == {expected}; obtido {value!r}.")
+    return value
+
+
+def _require_non_empty_str_sequence(value: Any, path: str) -> tuple[str, ...]:
+    items = _require_sequence(value, path)
+    if not items:
+        _fail_matrix(f"{path} deve conter ao menos um item não vazio.")
+    return tuple(_require_non_empty_str(item, f"{path}[{idx}]") for idx, item in enumerate(items))
+
+
 # ---------------------------------------------------------------------------
 # Implementação canônica fail-closed do validador cruzado
 # ---------------------------------------------------------------------------
@@ -262,6 +290,10 @@ class AacaQnbMatrixValidator:
             _fail_matrix(f"contract_id esperado={AACA_QNB_CONTRACT_ID!r}.")
         if root.get("schema_version") != AACA_QNB_SCHEMA_VERSION:
             _fail_matrix(f"schema_version esperado={AACA_QNB_SCHEMA_VERSION!r}.")
+        if root.get("status") != AACA_QNB_EXPECTED_STATUS:
+            _fail_matrix(
+                f"status deve ser {AACA_QNB_EXPECTED_STATUS!r}; obtido {root.get('status')!r}."
+            )
         if root.get("domain_profile_ref") != AACA_QNB_DOMAIN_PROFILE_CODE:
             _fail_matrix(f"domain_profile_ref deve ser {AACA_QNB_DOMAIN_PROFILE_CODE!r}.")
 
@@ -274,23 +306,44 @@ class AacaQnbMatrixValidator:
                 )
 
         locks = _require_mapping(root.get("epistemic_locks"), "$.epistemic_locks")
-        _require_bool(
-            locks.get("authority_eligible"), False, "$.epistemic_locks.authority_eligible"
+        for lock_key, expected_lock in AACA_QNB_EXPECTED_PROTOCOL_LOCKS.items():
+            if locks.get(lock_key) != expected_lock:
+                _fail_matrix(
+                    f"$.epistemic_locks.{lock_key} deve permanecer {expected_lock!r} (QNB-I02); "
+                    f"obtido {locks.get(lock_key)!r}."
+                )
+        for false_lock in (
+            "authority_eligible",
+            "simulation_equals_hardware",
+            "implicit_promotion_allowed",
+            "classical_null_model_bypass_allowed",
+            "coherence_implies_entanglement",
+            "classical_correlation_implies_entanglement",
+            "classical_correlation_equals_entanglement",
+            "single_lab_claim_sufficient",
+            "single_lab_replication_allowed",
+            "agi_mandatory_dependency_allowed",
+        ):
+            _require_bool(locks.get(false_lock), False, f"$.epistemic_locks.{false_lock}")
+        _require_int_exact(
+            locks.get("closed_experiment_count"),
+            len(AACA_QNB_EXPECTED_EXPERIMENT_IDS),
+            "$.epistemic_locks.closed_experiment_count",
         )
-        _require_bool(
-            locks.get("classical_null_model_bypass_allowed"),
-            False,
-            "$.epistemic_locks.classical_null_model_bypass_allowed",
+        _require_int_exact(
+            locks.get("closed_subdomain_count"),
+            len(AACA_QNB_EXPECTED_SUBDOMAIN_IDS),
+            "$.epistemic_locks.closed_subdomain_count",
         )
-        _require_bool(
-            locks.get("coherence_implies_entanglement"),
-            False,
-            "$.epistemic_locks.coherence_implies_entanglement",
+        _require_int_exact(
+            locks.get("closed_protocol_count"),
+            len(AACA_QNB_EXPECTED_PROTOCOL_IDS),
+            "$.epistemic_locks.closed_protocol_count",
         )
-        _require_bool(
-            locks.get("single_lab_claim_sufficient"),
-            False,
-            "$.epistemic_locks.single_lab_claim_sufficient",
+        _require_int_at_least(
+            locks.get("multi_lab_replication_min_labs"),
+            2,
+            "$.epistemic_locks.multi_lab_replication_min_labs",
         )
 
         invariants = _require_mapping(root.get("invariants"), "$.invariants")
@@ -298,6 +351,17 @@ class AacaQnbMatrixValidator:
             _fail_matrix(
                 f"$.invariants deve cobrir exatamente {list(AACA_QNB_REQUIRED_INVARIANTS)}."
             )
+
+        self._validate_matrix_baseline_policy(
+            root.get("evidence_tier_baseline_policy"), "$.evidence_tier_baseline_policy"
+        )
+        self._validate_matrix_integration_mapping(
+            root.get("aaca_integration_mapping"), "$.aaca_integration_mapping"
+        )
+        self._validate_matrix_subdomains(root.get("subdomains"), "$.subdomains")
+        self._validate_matrix_experimental_protocols(
+            root.get("experimental_protocols"), "$.experimental_protocols"
+        )
 
         experiments = _require_sequence(root.get("experiments"), "$.experiments")
         if len(experiments) != len(AACA_QNB_EXPECTED_EXPERIMENT_IDS):
@@ -343,6 +407,21 @@ class AacaQnbMatrixValidator:
             )
 
         return sha256_jcs_digest(dict(root))
+
+    def _validate_matrix_baseline_policy(self, section: Any, path: str) -> None:
+        policy = _require_mapping(section, path)
+        initial_levels = _require_mapping(policy.get("initial_levels"), f"{path}.initial_levels")
+        if dict(initial_levels) != dict(AACA_QNB_EXPECTED_SUBDOMAIN_EVIDENCE_LEVELS):
+            _fail_matrix(
+                f"{path}.initial_levels deve ser "
+                f"{dict(AACA_QNB_EXPECTED_SUBDOMAIN_EVIDENCE_LEVELS)!r}; "
+                f"obtido {dict(initial_levels)!r}."
+            )
+        _require_bool(
+            policy.get("implicit_promotion_allowed"),
+            False,
+            f"{path}.implicit_promotion_allowed",
+        )
 
     def _validate_matrix_d02_entry(self, section: Any, path: str) -> None:
         node = _require_mapping(section, path)
@@ -429,6 +508,164 @@ class AacaQnbMatrixValidator:
             f"{path}.raw_data_open_audit_required",
         )
         _require_bool(node.get("single_lab_sufficient"), False, f"{path}.single_lab_sufficient")
+
+    def _validate_matrix_subdomains(self, section: Any, path: str) -> None:
+        items = _require_sequence(section, path)
+        if len(items) != len(AACA_QNB_EXPECTED_SUBDOMAIN_IDS):
+            _fail_matrix(
+                f"{path} deve conter exatamente {len(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)} "
+                f"subdomínios fechados (QNB-01..QNB-08); obtido {len(items)}."
+            )
+        valid_protocols = set(AACA_QNB_EXPECTED_PROTOCOL_IDS)
+        seen_ids: list[str] = []
+        for idx, raw_item in enumerate(items):
+            sub_path = f"{path}[{idx}]"
+            sub = _require_mapping(raw_item, sub_path)
+            sub_id = _require_non_empty_str(sub.get("subdomain_id"), f"{sub_path}.subdomain_id")
+            seen_ids.append(sub_id)
+            _require_non_empty_str(sub.get("name"), f"{sub_path}.name")
+            _require_non_empty_str(sub.get("title_pt_br"), f"{sub_path}.title_pt_br")
+
+            levels = _require_mapping(sub.get("evidence_levels"), f"{sub_path}.evidence_levels")
+            for tier, expected_level in AACA_QNB_EXPECTED_SUBDOMAIN_EVIDENCE_LEVELS.items():
+                if levels.get(tier) != expected_level:
+                    _fail_matrix(
+                        f"{sub_path}.evidence_levels.{tier} deve permanecer {expected_level!r}; "
+                        f"obtido {levels.get(tier)!r}."
+                    )
+
+            _require_bool(
+                sub.get("implicit_promotion_allowed"),
+                False,
+                f"{sub_path}.implicit_promotion_allowed",
+            )
+            _require_bool(sub.get("promotion_blocked"), True, f"{sub_path}.promotion_blocked")
+            _require_bool(sub.get("authority_eligible"), False, f"{sub_path}.authority_eligible")
+
+            covered_by = _require_non_empty_str_sequence(
+                sub.get("covered_by_protocols"), f"{sub_path}.covered_by_protocols"
+            )
+            unknown_protocols = sorted(set(covered_by) - valid_protocols)
+            if unknown_protocols:
+                _fail_matrix(
+                    f"{sub_path}.covered_by_protocols contém protocolos fora da matriz fechada: "
+                    f"{unknown_protocols}."
+                )
+
+        if tuple(seen_ids) != AACA_QNB_EXPECTED_SUBDOMAIN_IDS:
+            _fail_matrix(
+                f"{path} deve conter exatamente {list(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)}; "
+                f"obtido {seen_ids!r}."
+            )
+
+    def _validate_matrix_experimental_protocols(self, section: Any, path: str) -> None:
+        items = _require_sequence(section, path)
+        if len(items) != len(AACA_QNB_EXPECTED_PROTOCOL_IDS):
+            _fail_matrix(
+                f"{path} deve conter exatamente {len(AACA_QNB_EXPECTED_PROTOCOL_IDS)} "
+                f"protocolos experimentais fechados (QNB-EXP-01..QNB-EXP-05); obtido {len(items)}."
+            )
+        valid_subdomains = set(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)
+        required_invariants = set(AACA_QNB_REQUIRED_PROTOCOL_INVARIANTS)
+        seen_ids: list[str] = []
+        for idx, raw_item in enumerate(items):
+            proto_path = f"{path}[{idx}]"
+            proto = _require_mapping(raw_item, proto_path)
+            proto_id = _require_non_empty_str(proto.get("protocol_id"), f"{proto_path}.protocol_id")
+            seen_ids.append(proto_id)
+            _require_non_empty_str(proto.get("protocol_key"), f"{proto_path}.protocol_key")
+            _require_non_empty_str(proto.get("title"), f"{proto_path}.title")
+            if proto.get("status") != "NOT_ESTABLISHED":
+                _fail_matrix(
+                    f"{proto_path}.status deve permanecer 'NOT_ESTABLISHED'; "
+                    f"obtido {proto.get('status')!r}."
+                )
+
+            target_subdomains = _require_non_empty_str_sequence(
+                proto.get("target_subdomains"), f"{proto_path}.target_subdomains"
+            )
+            unknown_subdomains = sorted(set(target_subdomains) - valid_subdomains)
+            if unknown_subdomains:
+                _fail_matrix(
+                    f"{proto_path}.target_subdomains contém subdomínios fora da matriz fechada: "
+                    f"{unknown_subdomains}."
+                )
+
+            _require_non_empty_str_sequence(
+                proto.get("classical_null_models_required"),
+                f"{proto_path}.classical_null_models_required",
+            )
+            _require_non_empty_str_sequence(
+                proto.get("forbidden_conflations"), f"{proto_path}.forbidden_conflations"
+            )
+            _require_non_empty_str_sequence(
+                proto.get("physiological_controls"), f"{proto_path}.physiological_controls"
+            )
+            _require_non_empty_str_sequence(
+                proto.get("causal_identification_requirements"),
+                f"{proto_path}.causal_identification_requirements",
+            )
+            _require_int_at_least(
+                proto.get("multi_lab_replication_min_labs"),
+                2,
+                f"{proto_path}.multi_lab_replication_min_labs",
+            )
+
+            proto_locks = _require_mapping(
+                proto.get("epistemic_locks"), f"{proto_path}.epistemic_locks"
+            )
+            for lock_key, expected_lock in AACA_QNB_EXPECTED_PROTOCOL_LOCKS.items():
+                if proto_locks.get(lock_key) != expected_lock:
+                    _fail_matrix(
+                        f"{proto_path}.epistemic_locks.{lock_key} deve permanecer "
+                        f"{expected_lock!r}; obtido {proto_locks.get(lock_key)!r}."
+                    )
+
+            enforced = _require_non_empty_str_sequence(
+                proto.get("invariants_enforced"), f"{proto_path}.invariants_enforced"
+            )
+            missing_invariants = sorted(required_invariants - set(enforced))
+            if missing_invariants:
+                _fail_matrix(
+                    f"{proto_path}.invariants_enforced omite invariantes obrigatórios: "
+                    f"{missing_invariants}."
+                )
+
+        if tuple(seen_ids) != AACA_QNB_EXPECTED_PROTOCOL_IDS:
+            _fail_matrix(
+                f"{path} deve conter exatamente {list(AACA_QNB_EXPECTED_PROTOCOL_IDS)}; "
+                f"obtido {seen_ids!r}."
+            )
+
+    def _validate_matrix_integration_mapping(self, section: Any, path: str) -> None:
+        mapping = _require_mapping(section, path)
+        if set(mapping.keys()) != set(AACA_QNB_EXPECTED_INTEGRATION_DOMAINS):
+            _fail_matrix(
+                f"{path} deve cobrir exatamente {list(AACA_QNB_EXPECTED_INTEGRATION_DOMAINS)}; "
+                f"obtido {sorted(mapping.keys())!r}."
+            )
+        for domain_code in AACA_QNB_EXPECTED_INTEGRATION_DOMAINS:
+            dom_path = f"{path}.{domain_code}"
+            dom = _require_mapping(mapping.get(domain_code), dom_path)
+            if dom.get("domain_code") != domain_code:
+                _fail_matrix(
+                    f"{dom_path}.domain_code deve ser {domain_code!r}; "
+                    f"obtido {dom.get('domain_code')!r}."
+                )
+            _require_non_empty_str(dom.get("title"), f"{dom_path}.title")
+            _require_non_empty_str(dom.get("coupling_mode"), f"{dom_path}.coupling_mode")
+            _require_non_empty_str(dom.get("boundary_rule"), f"{dom_path}.boundary_rule")
+            _require_bool(
+                dom.get("mandatory_agi_dependency"),
+                False,
+                f"{dom_path}.mandatory_agi_dependency",
+            )
+            if domain_code == "D04":
+                _require_bool(
+                    dom.get("agi_core_depends_on_qnb"),
+                    False,
+                    f"{dom_path}.agi_core_depends_on_qnb",
+                )
 
     def cross_validate_d02_profile(
         self,
@@ -722,10 +959,17 @@ __all__ = [
     "AACA_QNB_CONTRACT_ID",
     "AACA_QNB_DOMAIN_PROFILE_CODE",
     "AACA_QNB_EXPECTED_EXPERIMENT_IDS",
+    "AACA_QNB_EXPECTED_INTEGRATION_DOMAINS",
     "AACA_QNB_EXPECTED_NORMATIVE_STATE",
+    "AACA_QNB_EXPECTED_PROTOCOL_IDS",
+    "AACA_QNB_EXPECTED_PROTOCOL_LOCKS",
+    "AACA_QNB_EXPECTED_STATUS",
+    "AACA_QNB_EXPECTED_SUBDOMAIN_EVIDENCE_LEVELS",
+    "AACA_QNB_EXPECTED_SUBDOMAIN_IDS",
     "AACA_QNB_FORBIDDEN_PROMOTION_FLAGS",
     "AACA_QNB_PROFILE_ID",
     "AACA_QNB_REQUIRED_INVARIANTS",
+    "AACA_QNB_REQUIRED_PROTOCOL_INVARIANTS",
     "AACA_QNB_SCHEMA_VERSION",
     "ALLOWED_EMPIRICAL_QNB_ORIGINS",
     "FORBIDDEN_EMPIRICAL_QNB_ORIGINS",
