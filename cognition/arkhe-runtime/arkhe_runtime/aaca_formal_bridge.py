@@ -428,9 +428,18 @@ def validate_attention_envelope(spec: AttentionEnvelopeCertSpec) -> AacaLeanVerd
         v is None for v in (val_lo, val_hi, val_max, simplex_sum, l1_pert, out_lo, out_hi, out_lip)
     ):
         return AacaLeanVerdictCode.ERR_AACA_OVERFLOW
-    assert val_lo is not None and val_hi is not None and val_max is not None
-    assert simplex_sum is not None and l1_pert is not None
-    assert out_lo is not None and out_hi is not None and out_lip is not None
+    if val_lo is None or val_hi is None or val_max is None:
+        raise ValueError(
+            "Envelope de atenção contém limite de valor None após conversão em ponto fixo."
+        )
+    if simplex_sum is None or l1_pert is None:
+        raise ValueError(
+            "Envelope de atenção contém parâmetro de simplex None após conversão em ponto fixo."
+        )
+    if out_lo is None or out_hi is None or out_lip is None:
+        raise ValueError(
+            "Envelope de atenção contém limite de saída None após conversão em ponto fixo."
+        )
     if simplex_sum != AACA_FIXED_POINT_SCALE:
         return AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX
     if not (out_lo <= val_lo <= val_hi <= out_hi):
