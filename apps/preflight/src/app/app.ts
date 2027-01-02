@@ -2,6 +2,7 @@ import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, ef
 import {MatIconModule} from '@angular/material/icon';
 import {MatTabsModule} from '@angular/material/tabs';
 import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
+import type {ArkheAgiCopyDetail, ArkheAgiSubmitDetail} from '@arkhe/ui/elements';
 import {
   ArkheLedger,
   EpistemicTauSnapshot,
@@ -238,6 +239,7 @@ export class App {
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
+  readonly lastAgiActionSubmission = signal<ArkheAgiSubmitDetail | null>(null);
   readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
   private lastFocusedElement: HTMLElement | null = null;
   private lastTabByGroup: Record<NavGroup, NavTab> = {
@@ -654,6 +656,25 @@ export class App {
 
   dismissVerificationError() {
     this.verificationError.set(null);
+  }
+
+  handleAgiActionSubmitted(detail: ArkheAgiSubmitDetail): void {
+    this.lastAgiActionSubmission.set(detail);
+    this.notifications.success(
+      `Ação AGI submetida (${detail.modalKind}): ${detail.summaryPtBr}`,
+    );
+  }
+
+  handleAgiEvidenceCopied(detail: ArkheAgiCopyDetail): void {
+    if (detail.copied) {
+      this.notifications.success(
+        `Evidência JCS copiada para a área de transferência (${detail.jcsSha256}).`,
+      );
+    } else {
+      this.notifications.warning(
+        `Não foi possível copiar a evidência JCS (${detail.jcsSha256}).`,
+      );
+    }
   }
 
   openCheckModal(check: PreflightCheck) {

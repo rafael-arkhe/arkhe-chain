@@ -133,7 +133,9 @@
                     (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
                     (landingFilesDropped)="handleLandingFiles($event)" (dismissDropzoneError)="dismissDropzoneError()"
                     (dismissBackendNotice)="dismissC2paBackendNotice()"
-                    (selectInspectorTarget)="selectInspectorTarget($event)" />
+                    (selectInspectorTarget)="selectInspectorTarget($event)"
+                    (agiActionSubmitted)="handleAgiActionSubmitted($event)"
+                    (evidenceCopied)="handleAgiEvidenceCopied($event)" />
                 }
                 @case ('audio') {
                   <app-audio-tab
