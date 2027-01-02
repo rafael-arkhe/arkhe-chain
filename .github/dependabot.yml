@@ -16,6 +16,9 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     ignore:
+      # Acoplado a sha2 = "0.10" (digest 0.10); hmac >= 0.13 exige digest 0.11
+      - dependency-name: "hmac"
+        versions: [">= 0.13.0"]
       # Crates de telemetria travadas por LOCKED_TELEMETRY_AND_EVAL_DEPS em
       # scripts/check_telemetry_deps.py; bumps minor/patch devem ser sincronizados
       # explicitamente com Cargo.lock (mantendo atualizações de segurança sob revisão).
