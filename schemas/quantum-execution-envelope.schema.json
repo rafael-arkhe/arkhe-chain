@@ -168,8 +168,135 @@
         "circuit_source": {
           "type": "string",
           "description": "Representação textual OpenQASM/QIR do circuito arquivado."
+        },
+        "timing_breakdown": {
+          "$ref": "#/$defs/Qnt08TimingBreakdown",
+          "description": "Contabilidade temporal completa QNT-08 (T_total = T_preparação + T_codificação + T_execução + T_mitigação + T_pós-processamento, em segundos)."
+        },
+        "codesign_budget": {
+          "$ref": "#/$defs/CodesignBudget",
+          "description": "Orçamento explícito de co-design físico→lógico (qubits físicos/lógicos, distância de código, ciclo lógico, latência de decodificação e modelo de erasure)."
         }
       }
+    }
+  },
+  "$defs": {
+    "Qnt08TimingBreakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Parcelas obrigatórias de T_total = T_preparação + T_codificação + T_execução + T_mitigação + T_pós-processamento (QNT-08).",
+      "required": [
+        "T_preparação",
+        "T_codificação",
+        "T_execução",
+        "T_mitigação",
+        "T_pós-processamento",
+        "T_total"
+      ],
+      "properties": {
+        "T_preparação": {
+          "type": "number",
+          "minimum": 0
+        },
+        "T_codificação": {
+          "type": "number",
+          "minimum": 0
+        },
+        "T_execução": {
+          "type": "number",
+          "minimum": 0
+        },
+        "T_mitigação": {
+          "type": "number",
+          "minimum": 0
+        },
+        "T_pós-processamento": {
+          "type": "number",
+          "minimum": 0
+        },
+        "T_total": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "CodesignBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Orçamento explícito de co-design físico→lógico validado fail-closed.",
+      "required": [
+        "physical_qubits",
+        "logical_qubits",
+        "code_distance",
+        "logical_cycle_budget_us",
+        "decoder_latency_budget_us",
+        "erasure_model",
+        "erasure_conversion_fraction"
+      ],
+      "properties": {
+        "physical_qubits": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "logical_qubits": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "code_distance": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "logical_cycle_budget_us": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "decoder_latency_budget_us": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "erasure_model": {
+          "type": "string",
+          "enum": [
+            "none",
+            "dual_rail_heralded",
+            "metastable_erasure",
+            "photonic_loss"
+          ]
+        },
+        "erasure_conversion_fraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "erasure_model": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "erasure_model"
+            ]
+          },
+          "then": {
+            "properties": {
+              "erasure_conversion_fraction": {
+                "maximum": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "erasure_conversion_fraction": {
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "allOf": [
