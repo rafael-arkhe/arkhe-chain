@@ -84,6 +84,15 @@ const ZERO_DEFAULT_RATCHET_METRICS = new Set([
 const BANNED_DEFAULT_ACCENT_HEX = new Set([
   '#7c3aed', '#6d28d9', '#5b21b6', '#8b5cf6', '#a78bfa', '#a855f7', '#4f46e5', '#6366f1',
 ]);
+const INLINE_STYLE_COLOR_PROPS = new Set([
+  'color',
+  'background',
+  'backgroundColor',
+  'border',
+  'borderColor',
+  'fill',
+  'stroke',
+]);
 const BANNED_TAILWIND_CLASSES = [
   'bg-indigo-', 'text-indigo-', 'bg-violet-', 'text-violet-',
   'bg-purple-', 'text-purple-', 'text-zinc-500', 'opacity-40',
@@ -167,6 +176,144 @@ function collectAllowedHex(node, out = new Set()) {
   }
   for (const v of Object.values(node)) collectAllowedHex(v, out);
   return out;
+}
+
+function extractInlineStyleEntries(text) {
+  const entries = [];
+  const styleRe = /\bstyle\s*=\s*\{\s*\{/g;
+  let match;
+  while ((match = styleRe.exec(text)) !== null) {
+    let i = match.index + match[0].length;
+    let depth = 1;
+    let quote = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    const start = i;
+
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      const next = text[i + 1];
+
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        i++;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i++;
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      i++;
+    }
+
+    if (depth !== 0) continue;
+    const body = text.slice(start, i - 1);
+    styleRe.lastIndex = i;
+
+    let segStart = 0;
+    let braceD = 0;
+    let parenD = 0;
+    let bracketD = 0;
+    quote = null;
+    inLineComment = false;
+    inBlockComment = false;
+
+    const pushSegment = (endIdx) => {
+      const seg = body
+        .slice(segStart, endIdx)
+        .replace(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '')
+        .trim();
+      if (!seg) return;
+      const propMatch = /^(?:['"])?([A-Za-z][A-Za-z0-9]*)(?:['"])?\s*:\s*([\s\S]+)$/.exec(seg);
+      if (propMatch && INLINE_STYLE_COLOR_PROPS.has(propMatch[1])) {
+        entries.push({ prop: propMatch[1], value: propMatch[2] });
+      }
+    };
+
+    for (let j = 0; j < body.length; j++) {
+      const ch = body[j];
+      const next = body[j + 1];
+
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          j++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        j++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '{') braceD++;
+      else if (ch === '}') braceD = Math.max(0, braceD - 1);
+      else if (ch === '(') parenD++;
+      else if (ch === ')') parenD = Math.max(0, parenD - 1);
+      else if (ch === '[') bracketD++;
+      else if (ch === ']') bracketD = Math.max(0, bracketD - 1);
+      else if (ch === ',' && braceD === 0 && parenD === 0 && bracketD === 0) {
+        pushSegment(j);
+        segStart = j + 1;
+      }
+    }
+    pushSegment(body.length);
+  }
+  return entries;
 }
 
 function resolveBaselineEntry(baseline, targetLabel, targetDir) {
@@ -318,6 +465,20 @@ function auditTarget(targetSpec, shared) {
   for (const file of tsxFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file);
+    for (const { prop, value } of extractInlineStyleEntries(text)) {
+      for (const m of value.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+        const hex = m[0].toLowerCase();
+        if (BANNED_DEFAULT_ACCENT_HEX.has(hex)) {
+          appBannedPaletteHits++;
+          notes.push(`D3 ${r}: banned default accent ${hex} in inline style (${prop})`);
+        }
+        if (!allowedHex.has(hex)) {
+          hardcodedHex++;
+          uncontractedHex.add(hex);
+          notes.push(`D1 ${r}: uncontracted hex ${hex} in inline style (${prop})`);
+        }
+      }
+    }
     for (const cls of BANNED_TAILWIND_CLASSES) {
       if (text.includes(cls)) {
         if (cls.includes('zinc-500') || cls.includes('opacity-40')) dimTextHits++;
@@ -704,8 +865,17 @@ function auditTarget(targetSpec, shared) {
   }
 
   if (STRICT) {
-    if (current.dtcg_banned_semantic_refs > 0 || current.app_banned_palette_hits > 0) {
-      failures.push({ gate: 'G1', code: 'REJECTED_TOKEN_VIOLATION', detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}` });
+    if (
+      current.dtcg_banned_semantic_refs > 0 ||
+      current.app_banned_palette_hits > 0 ||
+      current.hardcoded > 0 ||
+      current.distinct_uncontracted_hex > 0
+    ) {
+      failures.push({
+        gate: 'G1',
+        code: 'REJECTED_TOKEN_VIOLATION',
+        detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}, hardcoded=${current.hardcoded}, distinct_uncontracted_hex=${current.distinct_uncontracted_hex}`,
+      });
     }
     if (current.gradient_text > 0) failures.push({ gate: 'G2', code: 'REJECTED_READABILITY', detail: `gradientText=${current.gradient_text}` });
     if (current.backdrop_blur > 0 || current.backdrop_blur_md > 0) {
