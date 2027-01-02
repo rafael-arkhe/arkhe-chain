@@ -228,4 +228,35 @@ mod tests {
             SnapshotCheckpointTrust::single_key("snap-k1", rogue.verifying_key().to_bytes());
         assert!(cp.verify("tenant-a", &root, Some(4), &rogue_trust).is_err());
     }
+
+    #[test]
+    fn rejects_whitespace_and_uppercase_signature_hex() {
+        let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let trust = SnapshotCheckpointTrust::single_key("snap-k1", sk.verifying_key().to_bytes());
+        let root = [0xABu8; 32];
+        let cp = SignedSnapshotCheckpoint::sign(
+            "tenant-a",
+            "snap-2026-01",
+            root,
+            4,
+            1_760_000_000,
+            "snap-k1",
+            &sk,
+        )
+        .unwrap();
+
+        for bad_sig in [
+            format!(" {} ", cp.signature_hex),
+            format!("\n{}\t", cp.signature_hex),
+            cp.signature_hex.to_uppercase(),
+            format!("0x{}", cp.signature_hex),
+        ] {
+            let mut mutated = cp.clone();
+            mutated.signature_hex = bad_sig;
+            let err = mutated
+                .verify("tenant-a", &root, Some(4), &trust)
+                .expect_err("signature_hex não canônico deve ser rejeitado");
+            assert_eq!(err, "invalid snapshot checkpoint signature hex");
+        }
+    }
 }
