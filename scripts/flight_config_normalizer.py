@@ -208,11 +208,7 @@ def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int
 
 def _normalize_cell_voltage(raw: str, field_name: str) -> float:
     value = _parse_int(raw, field_name)
-    if value >= 100:
-        return round(value / 100.0, 2)
-    if value >= 10:
-        return round(value / 10.0, 2)
-    return float(value)
+    return round(value / 100.0, 2)
 
 
 def normalize_diff_all(raw_text: str) -> dict[str, Any]:
@@ -239,7 +235,7 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` fora da forma normal Unicode NFC."
         )
 
-    aux_min_us, aux_max_us = policy["aux_active_range_us"]
+    aux_min_us = int(policy["aux_active_range_us"][0])
 
     firmware: dict[str, Any] | None = None
     receiver: dict[str, Any] = {}
@@ -323,6 +319,11 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
         raise FlightConfigNormalizationError(
             "FAIL_CLOSED: feature `RX_SERIAL` desabilitada explicitamente (`feature -RX_SERIAL`)."
         )
+    if firmware["family"] == "Betaflight" and "RX_SERIAL" not in features_enabled:
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: feature `RX_SERIAL` obrigatória ausente no `diff all` Betaflight "
+            "(`feature RX_SERIAL`)."
+        )
 
     serial_rx_uarts = sorted(
         port_id
@@ -336,7 +337,7 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     for _slot_index, (mode_id, aux_index, range_start, range_end, aux_dir) in sorted(
         aux_slots.items()
     ):
-        if not (aux_min_us <= range_start < range_end <= aux_max_us):
+        if range_start == aux_min_us and range_end == aux_min_us:
             continue
         aux_channel = f"AUX{aux_index + 1}"
         if mode_id == 0:

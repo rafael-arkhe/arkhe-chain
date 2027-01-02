@@ -355,6 +355,15 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
     for vec in diff_vectors:
         vec_id = vec["id"]
         raw_diff = base_diff
+        if "remove_lines" in vec:
+            to_remove = {line.strip() for line in vec["remove_lines"]}
+            lines = raw_diff.splitlines()
+            filtered = [line for line in lines if line.strip() not in to_remove]
+            assert len(filtered) < len(lines), (
+                f"[{vec_id}] remove_lines não encontrou linhas alvo em base_valid_diff_all: "
+                f"{vec['remove_lines']}"
+            )
+            raw_diff = "\n".join(filtered) + "\n"
         if "prefix" in vec:
             raw_diff = vec["prefix"] + raw_diff
         if "append_lines" in vec:
@@ -502,12 +511,18 @@ def test_aux_slot_clear_and_overwrite_fail_closed() -> None:
     assert overwritten_errors, "Sobrescrita do slot 0 de ARM por ANGLE deve falhar a validação."
     assert any("arm" in err for err in overwritten_errors)
 
-    # 3. Limpar slot 1 (ANGLE) mantém ARM no slot 0 e remove ANGLE de additional_modes
+    # 3. Limpar slot 1 (ANGLE) mantém ARM no slot 0, remove ANGLE de additional_modes e falha fechado no schema Betaflight
     diff_cleared_angle = VALID_BETAFLIGHT_DIFF_ALL.rstrip() + "\naux 1 1 1 900 900 0 0\n"
     cleared_angle_profile = normalizer.normalize_diff_all(diff_cleared_angle)
     assert cleared_angle_profile["modes"]["arm"]["aux_channel"] == "AUX1"
     assert "additional_modes" not in cleared_angle_profile["modes"]
-    assert normalizer.validate_profile(cleared_angle_profile, normalizer.FC_PROFILE_SCHEMA) == []
+    cleared_angle_errors = normalizer.validate_profile(
+        cleared_angle_profile, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert cleared_angle_errors, (
+        "Limpeza do slot 1 de ANGLE com `900 900` deve falhar fechado em betaflight_diff_all."
+    )
+    assert any("modes" in err for err in cleared_angle_errors)
 
 
 @pytest.mark.parametrize(
@@ -1433,6 +1448,11 @@ def test_parity_vectors_pin_cd805df_and_exact_arkhe_fpv_gate_rule_ids() -> None:
         "bf_bypass_vbat_min_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
         "bf_bypass_vbat_warning_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
         "bf_bypass_vbat_warning_below_min": "BF_VBAT_CELL_LIMITS",
+        "vbat_sub_100_centivolts": "BF_VBAT_CELL_LIMITS",
+        "vbat_single_digit_min_3": "BF_VBAT_CELL_LIMITS",
+        "missing_feature_rx_serial": "BF_FEATURE_RX_SERIAL",
+        "missing_angle_mode": "BF_AUX_ANGLE_MODE",
+        "aux_out_of_bounds_angle_overwrite": "BF_AUX_ANGLE_MODE",
     }
     for vec_id, expected_rule in expected_rules.items():
         assert vec_id in by_id, f"Vetor obrigatório ausente: {vec_id}"
@@ -1581,3 +1601,53 @@ def test_verify_fpv_gate_parity_stdout_parser_rejects_non_strict_json_fail_close
     )
     with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
         parity_verifier.run_differential_binary_audit(minimal_vectors_rule, fake_binary)
+
+
+def test_betaflight_parity_strict_centivolts_rx_serial_angle_and_aux_bounds() -> None:
+    """Trava paridade estrita com arkhe-fpv-gate para VBAT, RX_SERIAL, ANGLE e faixas aux."""
+    # 1. Centivolts < 100 não podem ser reescalados (33 -> 0.33 V, 3 -> 0.03 V, 35 -> 0.35 V)
+    for field_key, raw_val, expected_v, err_path in (
+        ("vbat_min_cell_voltage", "33", 0.33, "battery.min_cell_voltage"),
+        ("vbat_min_cell_voltage", "3", 0.03, "battery.min_cell_voltage"),
+        ("vbat_warning_cell_voltage", "35", 0.35, "battery.warning_cell_voltage"),
+    ):
+        diff_vbat = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nset {field_key} = {raw_val}\n"
+        profile = normalizer.normalize_diff_all(diff_vbat)
+        prop_name = (
+            "min_cell_voltage" if field_key == "vbat_min_cell_voltage" else "warning_cell_voltage"
+        )
+        assert profile["battery"][prop_name] == expected_v
+        errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"{field_key}={raw_val} deveria falhar fechado no schema."
+        assert any(err_path in err for err in errors)
+
+    # 2. Ausência de `feature RX_SERIAL` no Betaflight deve falhar fechado na normalização
+    diff_without_rx_serial = "\n".join(
+        line
+        for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines()
+        if line.strip() != "feature RX_SERIAL"
+    )
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="RX_SERIAL"):
+        normalizer.normalize_diff_all(diff_without_rx_serial)
+
+    # 3. `aux` fora de [900, 2100] (diferente do sentinel 900 900) não é silenciado e falha no schema
+    for aux_line, expected_field in (
+        ("aux 1 1 1 1300 2200 0 0", "range_end"),
+        ("aux 1 1 1 800 1700 0 0", "range_start"),
+        ("aux 3 13 2 1700 2200 0 0", "range_end"),
+    ):
+        diff_oob = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\n{aux_line}\n"
+        oob_profile = normalizer.normalize_diff_all(diff_oob)
+        oob_errors = normalizer.validate_profile(oob_profile, normalizer.FC_PROFILE_SCHEMA)
+        assert oob_errors, f"Diretiva `{aux_line}` fora de [900, 2100] não pode ser silenciada."
+        assert any(expected_field in err for err in oob_errors)
+
+    # 4. Modo ANGLE ausente em betaflight_diff_all (mesmo com outro modo ativo) falha fechado
+    diff_only_beeper = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 1 1 1 1300 1700 0 0",
+        "aux 1 13 1 1300 1700 0 0",
+    )
+    beeper_profile = normalizer.normalize_diff_all(diff_only_beeper)
+    beeper_errors = normalizer.validate_profile(beeper_profile, normalizer.FC_PROFILE_SCHEMA)
+    assert beeper_errors, "betaflight_diff_all sem modo ANGLE deve falhar fechado."
+    assert any("modes.additional_modes" in err for err in beeper_errors)
