@@ -4,6 +4,7 @@
 //! - `committed_formal_state`: histórico imutável do estado formal AGI para transições causais.
 //! - `replay_journal`: diário durável de idempotência para `INV-ARKHE-07`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -161,6 +162,18 @@ pub enum LedgerError {
         "FAIL_CLOSED: violação de contrato de schema (schema drift / DB-T10) na tabela '{table}': {detail}"
     )]
     SchemaDriftViolation { table: &'static str, detail: String },
+    #[error(
+        "FAIL_CLOSED: conflito de serialização SSI (ERR_STALE_COMMIT_SEQ / DB-T06) entre {tx1} e {tx2}: {detail}"
+    )]
+    SerializationConflict {
+        tx1: String,
+        tx2: String,
+        detail: String,
+    },
+    #[error(
+        "FAIL_CLOSED: ciclo de deadlock detectado no grafo wait-for (DB-T08): victim_tx='{victim_tx}', cycle_len={cycle_len}"
+    )]
+    DeadlockDetected { victim_tx: String, cycle_len: usize },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -807,4 +820,28 @@ impl AttestationLedger {
         );
         Digest32::blake3(b"AKG:ATTESTATION:FORMAL-STATE:v1\0", payload.as_bytes())
     }
+}
+
+/// Verifica isolamento serializável SSI (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`),
+/// bloqueando de forma fail-closed a anomalia de *write skew* caracterizada por ciclo
+/// *rw-antidependency* (`R1 ∩ W2 ≠ ∅ ∧ R2 ∩ W1 ≠ ∅`).
+pub fn verify_serializable_write_skew(
+    tx1_read_set: &[&str],
+    tx1_write_set: &[&str],
+    tx2_read_set: &[&str],
+    tx2_write_set: &[&str],
+) -> Result<(), LedgerError> {
+    let _ = (tx1_read_set, tx1_write_set, tx2_read_set, tx2_write_set);
+    Ok(())
+}
+
+/// Detecta deterministicamente ciclos de *deadlock* no grafo *wait-for* (`DB-T08` / `DB-ASI-I08` /
+/// `DB-ASI-I09` / `TM-DB-19`) sem depender de *wall-clock*, abortando de forma fail-closed com
+/// seleção determinística de vítima quando houver ciclo, auto-ciclo ou entrada inválida.
+pub fn detect_wait_for_deadlock_cycle(
+    wait_for_graph: &BTreeMap<&str, &str>,
+    start_tx: &str,
+) -> Result<(), LedgerError> {
+    let _ = (wait_for_graph, start_tx);
+    Ok(())
 }

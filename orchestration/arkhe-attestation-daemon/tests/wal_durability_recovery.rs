@@ -3,12 +3,13 @@
 //! pós-queda abrupta sem `wal_checkpoint_truncate`, preservando integridade de estado
 //! formal e bloqueio de replay (`INV-ARKHE-07`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use arkhe_attestation_daemon::{
-    AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilityPolicy,
-    SqliteDurabilitySnapshot,
+    detect_wait_for_deadlock_cycle, verify_serializable_write_skew, AttestationLedger, LedgerError,
+    PersistedFormalState, SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::AttestedAgiState;
@@ -1729,4 +1730,274 @@ fn ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries() {
     assert!(ro_after
         .has_replayed(op_phantom_2)
         .expect("op_phantom_2 deve estar visível no novo snapshot RO"));
+}
+
+#[test]
+fn ledger_ssi_detector_blocks_concurrent_write_skew_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T06");
+    let db_path = tmp.path().join("ssi_write_skew.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("scope-ssi", genesis)
+        .expect("semear estado gênese"));
+
+    // 1. Cenário clássico de write skew (DB-T06): tx1 e tx2 leem o mesmo predicado conjunto
+    // ("scope-ssi:oncall-a", "scope-ssi:oncall-b") e cada uma escreve no item lido pela outra,
+    // formando ciclo rw-antidependency (R1 ∩ W2 != ∅ && R2 ∩ W1 != ∅).
+    let tx1_read = ["scope-ssi:oncall-a", "scope-ssi:oncall-b"];
+    let tx1_write = ["scope-ssi:oncall-a"];
+    let tx2_read = ["scope-ssi:oncall-a", "scope-ssi:oncall-b"];
+    let tx2_write = ["scope-ssi:oncall-b"];
+
+    let tx1_state = make_state(955_000, 905_000, 810_000, 0, 1_770_000_100);
+    let tx1_op = make_digest(b"SSI:OP", b"tx1-commit");
+    ledger
+        .commit_attestation_atomically(
+            "scope-ssi",
+            tx1_op,
+            make_digest(b"SSI:REQ", b"tx1"),
+            make_digest(b"SSI:INTENT", b"tx1"),
+            1_770_000_100,
+            1_770_000_400,
+            tx1_state,
+        )
+        .expect("primeira transação tx1 deve ser confirmada antes da checagem SSI de tx2");
+
+    let skew_err = verify_serializable_write_skew(&tx1_read, &tx1_write, &tx2_read, &tx2_write)
+        .expect_err("ciclo rw-antidependency (write skew) deve ser bloqueado fail-closed");
+    assert!(
+        matches!(
+            &skew_err,
+            LedgerError::SerializationConflict { tx1, tx2, detail }
+                if tx1 == "tx1"
+                    && tx2 == "tx2"
+                    && detail.contains("scope-ssi:oncall-b")
+                    && detail.contains("scope-ssi:oncall-a")
+        ) && skew_err.to_string().contains("FAIL_CLOSED")
+            && skew_err.to_string().contains("ERR_STALE_COMMIT_SEQ")
+            && skew_err.to_string().contains("DB-T06"),
+        "esperado LedgerError::SerializationConflict com FAIL_CLOSED/ERR_STALE_COMMIT_SEQ/DB-T06, obtido: {skew_err:?}"
+    );
+
+    // Como tx2 foi abortada fail-closed pelo detector SSI, o estado do ledger permanece em tx1.
+    assert_eq!(
+        ledger
+            .latest_formal_state("scope-ssi")
+            .expect("consultar estado formal após aborto SSI"),
+        Some(tx1_state),
+        "estado do ledger não pode ser alterado por transação abortada por write skew"
+    );
+
+    // 2. Dependência unidirecional (apenas R1 ∩ W2 != ∅, com R2 ∩ W1 == ∅) e conjuntos disjuntos
+    // são serializáveis e devem ser aceitos.
+    verify_serializable_write_skew(
+        &["scope-ssi:k1", "scope-ssi:k2"],
+        &["scope-ssi:k3"],
+        &["scope-ssi:k4"],
+        &["scope-ssi:k2"],
+    )
+    .expect("dependência unidirecional sem ciclo rw não configura write skew");
+
+    verify_serializable_write_skew(
+        &["scope-ssi:a"],
+        &["scope-ssi:a"],
+        &["scope-ssi:b"],
+        &["scope-ssi:b"],
+    )
+    .expect("conjuntos disjuntos são serializáveis");
+
+    // 3. Entradas inválidas (chave vazia ou em branco) devem falhar fechado.
+    for (r1, w1, r2, w2, label) in [
+        (
+            &[""][..],
+            &["scope-ssi:a"][..],
+            &["scope-ssi:b"][..],
+            &["scope-ssi:b"][..],
+            "tx1_read_set com chave vazia",
+        ),
+        (
+            &["scope-ssi:a"][..],
+            &["   "][..],
+            &["scope-ssi:b"][..],
+            &["scope-ssi:b"][..],
+            "tx1_write_set com chave em branco",
+        ),
+        (
+            &["scope-ssi:a"][..],
+            &["scope-ssi:a"][..],
+            &[""][..],
+            &["scope-ssi:b"][..],
+            "tx2_read_set com chave vazia",
+        ),
+        (
+            &["scope-ssi:a"][..],
+            &["scope-ssi:a"][..],
+            &["scope-ssi:b"][..],
+            &["\t"][..],
+            "tx2_write_set com chave em branco",
+        ),
+    ] {
+        let invalid_err = verify_serializable_write_skew(r1, w1, r2, w2)
+            .expect_err(&format!("{label} deve falhar fechado"));
+        assert!(
+            matches!(invalid_err, LedgerError::SerializationConflict { .. })
+                && invalid_err.to_string().contains("FAIL_CLOSED"),
+            "esperado SerializationConflict fail-closed para {label}, obtido: {invalid_err:?}"
+        );
+    }
+
+    // 4. Transação serializável subsequente é aceita normalmente no ledger.
+    let tx3_state = make_state(960_000, 910_000, 820_000, 0, 1_770_000_200);
+    ledger
+        .commit_attestation_atomically(
+            "scope-ssi",
+            make_digest(b"SSI:OP", b"tx3-serializable"),
+            make_digest(b"SSI:REQ", b"tx3"),
+            make_digest(b"SSI:INTENT", b"tx3"),
+            1_770_000_200,
+            1_770_000_500,
+            tx3_state,
+        )
+        .expect("transação serializável sem conflito deve confirmar no ledger");
+    assert_eq!(
+        ledger
+            .latest_formal_state("scope-ssi")
+            .expect("consultar estado final"),
+        Some(tx3_state)
+    );
+}
+
+#[test]
+fn ledger_wait_for_graph_detects_deadlock_cycle_and_aborts_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T08");
+    let db_path = tmp.path().join("wait_for_deadlock.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("scope-deadlock", genesis)
+        .expect("semear estado gênese"));
+
+    // 1. Ciclo clássico de 2 transações em ordem invertida de bloqueios: tx1 -> tx2 -> tx1.
+    let two_cycle = BTreeMap::from([("tx1", "tx2"), ("tx2", "tx1")]);
+    let err_two = detect_wait_for_deadlock_cycle(&two_cycle, "tx1")
+        .expect_err("espera mútua tx1 <-> tx2 deve abortar fail-closed");
+    assert!(
+        matches!(
+            &err_two,
+            LedgerError::DeadlockDetected {
+                victim_tx,
+                cycle_len: 2,
+            } if victim_tx == "tx2"
+        ) && err_two.to_string().contains("FAIL_CLOSED")
+            && err_two.to_string().contains("DB-T08"),
+        "esperado DeadlockDetected(victim_tx='tx2', cycle_len=2) com FAIL_CLOSED/DB-T08, obtido: {err_two:?}"
+    );
+    // Determinismo independente do nó inicial no ciclo: começar por tx2 escolhe a mesma vítima.
+    let err_two_from_tx2 = detect_wait_for_deadlock_cycle(&two_cycle, "tx2")
+        .expect_err("ciclo iniciado por tx2 também deve detectar deadlock");
+    assert!(
+        matches!(
+            &err_two_from_tx2,
+            LedgerError::DeadlockDetected {
+                victim_tx,
+                cycle_len: 2,
+            } if victim_tx == "tx2"
+        ),
+        "seleção determinística de vítima deve ser invariante ao nó inicial: {err_two_from_tx2:?}"
+    );
+
+    // 2. Ciclo de 3 transações e grafo com prefixo entrando em ciclo (tx0 -> tx1 -> tx2 -> tx1).
+    let three_cycle = BTreeMap::from([("tx1", "tx2"), ("tx2", "tx3"), ("tx3", "tx1")]);
+    let err_three = detect_wait_for_deadlock_cycle(&three_cycle, "tx1")
+        .expect_err("ciclo de 3 transações deve abortar fail-closed");
+    assert!(matches!(
+        &err_three,
+        LedgerError::DeadlockDetected {
+            victim_tx,
+            cycle_len: 3,
+        } if victim_tx == "tx3"
+    ));
+
+    let rho_graph = BTreeMap::from([("tx0", "tx1"), ("tx1", "tx2"), ("tx2", "tx1")]);
+    let err_rho = detect_wait_for_deadlock_cycle(&rho_graph, "tx0")
+        .expect_err("prefixo entrando em ciclo deve detectar o subciclo de tamanho 2");
+    assert!(matches!(
+        &err_rho,
+        LedgerError::DeadlockDetected {
+            victim_tx,
+            cycle_len: 2,
+        } if victim_tx == "tx2"
+    ));
+
+    // 3. Auto-ciclo (tx1 -> tx1) deve falhar fechado com cycle_len = 1.
+    let self_cycle = BTreeMap::from([("tx1", "tx1")]);
+    let err_self = detect_wait_for_deadlock_cycle(&self_cycle, "tx1")
+        .expect_err("auto-ciclo tx1 -> tx1 deve falhar fechado");
+    assert!(matches!(
+        &err_self,
+        LedgerError::DeadlockDetected {
+            victim_tx,
+            cycle_len: 1,
+        } if victim_tx == "tx1"
+    ));
+
+    // 4. Entradas inválidas (start_tx vazio ou aresta com nó vazio/espaços) falham fechado.
+    let empty_graph: BTreeMap<&str, &str> = BTreeMap::new();
+    let err_empty_start = detect_wait_for_deadlock_cycle(&empty_graph, "   ")
+        .expect_err("start_tx vazio/espaços deve falhar fechado");
+    assert!(
+        matches!(
+            err_empty_start,
+            LedgerError::DeadlockDetected { cycle_len: 0, .. }
+        ) && err_empty_start.to_string().contains("FAIL_CLOSED")
+    );
+
+    let invalid_edge_key = BTreeMap::from([("", "tx2")]);
+    assert!(matches!(
+        detect_wait_for_deadlock_cycle(&invalid_edge_key, "tx1"),
+        Err(LedgerError::DeadlockDetected { cycle_len: 0, .. })
+    ));
+
+    let invalid_edge_val = BTreeMap::from([("tx1", "  ")]);
+    assert!(matches!(
+        detect_wait_for_deadlock_cycle(&invalid_edge_val, "tx1"),
+        Err(LedgerError::DeadlockDetected { cycle_len: 0, .. })
+    ));
+
+    // 5. Cadeia acíclica e transação sem aresta de espera devem ser aceitas.
+    let acyclic_chain = BTreeMap::from([("tx1", "tx2"), ("tx2", "tx3")]);
+    detect_wait_for_deadlock_cycle(&acyclic_chain, "tx1")
+        .expect("cadeia acíclica tx1 -> tx2 -> tx3 não configura deadlock");
+    detect_wait_for_deadlock_cycle(&acyclic_chain, "tx3")
+        .expect("transação sem aresta de espera não configura deadlock");
+
+    // 6. Após aborto determinístico do deadlock, o estado do razão permanece íntegro e aceita
+    // commit da transação sobrevivente.
+    assert_eq!(
+        ledger
+            .latest_formal_state("scope-deadlock")
+            .expect("estado gênese deve permanecer íntegro após abortos"),
+        Some(genesis)
+    );
+    let survivor_state = make_state(958_000, 908_000, 818_000, 0, 1_770_000_150);
+    ledger
+        .commit_attestation_atomically(
+            "scope-deadlock",
+            make_digest(b"DEADLOCK:OP", b"tx1-survivor"),
+            make_digest(b"DEADLOCK:REQ", b"tx1"),
+            make_digest(b"DEADLOCK:INTENT", b"tx1"),
+            1_770_000_150,
+            1_770_000_450,
+            survivor_state,
+        )
+        .expect("transação sobrevivente após aborto da vítima deve confirmar no ledger");
+    assert_eq!(
+        ledger
+            .latest_formal_state("scope-deadlock")
+            .expect("consultar estado da transação sobrevivente"),
+        Some(survivor_state)
+    );
 }
