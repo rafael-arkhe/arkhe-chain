@@ -1086,14 +1086,15 @@ name = "arkhe-flow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-strict-json",
+ "arkhe-core",
+ "arkhe-verify-core",
  "clap",
  "ed25519-dalek",
  "hex",
  "rand 0.8.8",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "usf-contracts",
 ]
 
 [[package]]
@@ -2022,6 +2023,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+ "usf-contracts",
 ]
 
 [[package]]
@@ -2490,10 +2492,8 @@ dependencies = [
  "anyhow",
  "arkhe-flow",
  "clap",
- "hex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

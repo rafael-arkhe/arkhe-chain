@@ -11,14 +11,15 @@ external-signer = []
 
 [dependencies]
 anyhow.workspace = true
-arkhe-strict-json.workspace = true
+arkhe-core = { path = "../../../../kernel/arkhe-core" }
+arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+usf-contracts = { path = "../../../../kernel/usf-contracts" }
 
 [[bin]]
 name = "arkhe-flow"

@@ -792,3 +792,251 @@ async fn verify_http_receipt_envelope_binds_distinct_workload_identities_and_rej
     );
     assert_eq!(wormgraph.mmr_len().await, 2);
 }
+
+#[test]
+fn consumer_packaging_core_matches_verify_core_akg_cbor_v1_and_akg_mmr_v2_byte_for_byte() {
+    // 1. Paridade de perfis e constantes canônicas com arkhe-verify-core (AKG-MMR-v2).
+    assert_eq!(
+        arkhe_flow::MERKLE_PROFILE,
+        arkhe_verify_core::mmr::AKG_MMR_V2_PROFILE_ID,
+        "packaging/core deve emitir o perfil canônico AKG-MMR-v2 de arkhe-verify-core"
+    );
+    assert_eq!(
+        arkhe_flow::SOLANA_MMR_PROFILE_DIGEST_HEX,
+        arkhe_verify_core::mmr::AKG_MMR_V2_PROFILE_DIGEST_HEX,
+        "digest de perfil MMR deve derivar diretamente de arkhe-verify-core"
+    );
+
+    // 2. Paridade byte-a-byte AKG-CBOR-v1 entre packaging/core, kernel/arkhe-core e arkhe-verify-core.
+    let fixture = build_tenant_fixture("frente-2a-parity", 0x61);
+    let receipt_val = serde_json::to_value(&fixture.receipt).expect("receipt -> json value");
+
+    let flow_cbor = arkhe_flow::canonical_cbor_bytes(&receipt_val)
+        .expect("arkhe_flow::canonical_cbor_bytes deve delegar para AKG-CBOR-v1");
+    let verify_core_cbor = arkhe_verify_core::cbor::canonical::encode_json(&receipt_val)
+        .expect("arkhe_verify_core::cbor::canonical::encode_json");
+    let kernel_cbor = arkhe_core::canonical::encode_value(&receipt_val);
+
+    assert_eq!(
+        flow_cbor, verify_core_cbor,
+        "bytes AKG-CBOR-v1 de arkhe-flow devem coincidir byte-a-byte com arkhe-verify-core"
+    );
+    assert_eq!(
+        flow_cbor, kernel_cbor,
+        "bytes AKG-CBOR-v1 de arkhe-flow devem coincidir byte-a-byte com kernel/arkhe-core"
+    );
+    assert_eq!(
+        arkhe_flow::canonical_receipt_cbor_bytes(&fixture.receipt)
+            .expect("canonical_receipt_cbor_bytes"),
+        verify_core_cbor
+    );
+
+    let expected_receipt_digest =
+        Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &verify_core_cbor);
+    assert_eq!(
+        arkhe_flow::canonical_receipt_digest(&fixture.receipt)
+            .expect("canonical_receipt_digest"),
+        expected_receipt_digest
+    );
+    assert_eq!(
+        canonical_receipt_payload_digest(&fixture.receipt),
+        expected_receipt_digest.0,
+        "arkhe-provenance-mcp deve derivar payload_digest sobre AKG-CBOR-v1 canônico"
+    );
+
+    // 3. Paridade byte-a-byte AKG-MMR-v2 entre packaging/core e arkhe-verify-core::mmr.
+    let artifact_sha = arkhe_flow::sha256_hex(b"frente-2a-artifact");
+    let model_sha = arkhe_flow::sha256_hex(b"frente-2a-model");
+    let data_sha = arkhe_flow::sha256_hex(b"frente-2a-data");
+    let pipeline_sha = arkhe_flow::sha256_hex(b"frente-2a-pipeline");
+    let statements = vec![
+        arkhe_flow::artifact_statement(
+            &arkhe_flow::sha256_hex(b"leaf-0"),
+            &model_sha,
+            &data_sha,
+            &pipeline_sha,
+        ),
+        arkhe_flow::artifact_statement(&artifact_sha, &model_sha, &data_sha, &pipeline_sha),
+        arkhe_flow::artifact_statement(
+            &arkhe_flow::sha256_hex(b"leaf-2"),
+            &model_sha,
+            &data_sha,
+            &pipeline_sha,
+        ),
+    ];
+
+    let (flow_mmr_root, flow_mmr_proof) =
+        arkhe_flow::prove_mmr(&statements, 1).expect("prove_mmr via arkhe-verify-core");
+    let raw_leaves: Vec<&[u8]> = statements.iter().map(String::as_bytes).collect();
+    let canonical_mmr = Mmr::from_raw_leaves(&raw_leaves);
+    let canonical_root = canonical_mmr.root();
+    let canonical_proof = canonical_mmr
+        .generate_proof(1)
+        .expect("canonical AKG-MMR-v2 proof");
+
+    assert_eq!(
+        flow_mmr_root,
+        hex::encode(canonical_root),
+        "raiz AKG-MMR-v2 de arkhe-flow deve coincidir byte-a-byte com arkhe-verify-core"
+    );
+    assert_eq!(
+        flow_mmr_proof, canonical_proof,
+        "InclusionProof AKG-MMR-v2 de arkhe-flow deve coincidir com arkhe-verify-core"
+    );
+    arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
+        statements[1].as_bytes(),
+        &flow_mmr_proof,
+        &canonical_root,
+    )
+    .expect("arkhe-verify-core deve validar prova AKG-MMR-v2 produzida por arkhe-flow");
+    arkhe_flow::verify_mmr_proof(&statements[1], &canonical_proof, &flow_mmr_root)
+        .expect("arkhe-flow deve validar prova AKG-MMR-v2 produzida por arkhe-verify-core");
+
+    // Fluxo completo de recibo de artefato emitido por arkhe-flow e julgado por arkhe-provenance-mcp.
+    let (wire_root, wire_proof) =
+        arkhe_flow::prove_merkle(&statements, 1).expect("prove_merkle deve delegar para AKG-MMR-v2");
+    assert_eq!(wire_root, hex::encode(canonical_root));
+    arkhe_flow::verify_merkle_proof(&statements[1], 1, &wire_proof, &wire_root)
+        .expect("verify_merkle_proof deve aceitar prova AKG-MMR-v2 válida");
+    assert!(
+        arkhe_flow::verify_merkle_proof(&statements[0], 1, &wire_proof, &wire_root).is_err(),
+        "verify_merkle_proof deve falhar fechado quando a folha é adulterada"
+    );
+
+    let storage_secret = secret_from_seed("storage", [0x62; 32]).expect("storage secret");
+    let body = arkhe_flow::artifact_body(
+        &artifact_sha,
+        &model_sha,
+        &data_sha,
+        &pipeline_sha,
+        1,
+        &wire_root,
+        &wire_proof,
+    )
+    .expect("artifact_body AKG-MMR-v2");
+    assert_eq!(
+        body["merkle_profile"].as_str(),
+        Some(arkhe_verify_core::mmr::AKG_MMR_V2_PROFILE_ID)
+    );
+    let artifact_receipt = sign_body(&storage_secret, &body).expect("sign artifact receipt");
+    let verdict = arkhe_provenance_mcp::judge(&VerifyRequest {
+        receipt: artifact_receipt,
+        trust: fixture.trust.clone(),
+        tenant: None,
+        expect_purpose: Some(fixture.purpose.clone()),
+        subject_sha256: None,
+        policy_sha256: None,
+        admission_id: None,
+        commit_id: None,
+        artifact_sha256: Some(artifact_sha),
+        model_sha256: Some(model_sha),
+        data_sha256: Some(data_sha),
+        pipeline_sha256: Some(pipeline_sha),
+        plan_sha256: None,
+        output_sha256: None,
+        action_id: None,
+        invariant: None,
+        expect_invariant: None,
+        expect_invariant_version: None,
+        anchor_checkpoint: None,
+        anchor_inclusion: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
+        workload_identity: None,
+    });
+    assert_eq!(verdict.overall, "PASS", "verdict: {verdict:?}");
+    assert_eq!(verdict.components["merkle"], "PASS");
+
+    // 4. Paridade com kernel/usf-contracts e arkhe-verify-core::aid::merkle (RFC 6962).
+    assert_eq!(
+        arkhe_flow::sha256_hex(b"frente-2a-sha256"),
+        usf_contracts::sha256_bytes_hex(b"frente-2a-sha256")
+    );
+    assert_eq!(
+        arkhe_flow::sha256_hex(b"frente-2a-sha256"),
+        hex::encode(arkhe_verify_core::hash::sha256(b"frente-2a-sha256"))
+    );
+    let sample_json = json!({"z": 1, "a": [true, "ok"]});
+    assert_eq!(
+        arkhe_flow::canonical(&sample_json),
+        usf_contracts::canonical_jcs_string(&sample_json).expect("USF-CANON-1 JCS")
+    );
+    let rfc_leaf = arkhe_flow::rfc6962_leaf_hash(b"frente-2a-rfc6962");
+    assert_eq!(
+        rfc_leaf,
+        arkhe_verify_core::aid::merkle::leaf_hash(b"frente-2a-rfc6962")
+    );
+    assert_eq!(
+        arkhe_flow::rfc6962_node_hash(&rfc_leaf, &rfc_leaf),
+        arkhe_verify_core::aid::merkle::node_hash(&rfc_leaf, &rfc_leaf)
+    );
+
+    // 5. Compatibilidade somente-leitura com a fixture congelada `fixtures/gate0/artifact.json`.
+    let gate0_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/gate0");
+    let gate0_trust: Trust = arkhe_flow::read_json(&gate0_dir.join("trust.json")).unwrap();
+    let gate0_artifact: Receipt = arkhe_flow::read_json(&gate0_dir.join("artifact.json")).unwrap();
+    let gate0_verdict = arkhe_provenance_mcp::judge(&VerifyRequest {
+        receipt: gate0_artifact,
+        trust: gate0_trust,
+        tenant: None,
+        expect_purpose: Some(arkhe_flow::GATE0_PURPOSE.to_string()),
+        subject_sha256: None,
+        policy_sha256: None,
+        admission_id: None,
+        commit_id: None,
+        artifact_sha256: Some(arkhe_flow::sha256_hex(
+            &std::fs::read(gate0_dir.join("artifact.bin")).unwrap(),
+        )),
+        model_sha256: Some(arkhe_flow::sha256_hex(
+            &std::fs::read(gate0_dir.join("model.json")).unwrap(),
+        )),
+        data_sha256: Some(arkhe_flow::sha256_hex(
+            &std::fs::read(gate0_dir.join("data.json")).unwrap(),
+        )),
+        pipeline_sha256: Some(arkhe_flow::sha256_hex(
+            &std::fs::read(gate0_dir.join("pipeline.json")).unwrap(),
+        )),
+        plan_sha256: None,
+        output_sha256: None,
+        action_id: None,
+        invariant: None,
+        expect_invariant: None,
+        expect_invariant_version: None,
+        anchor_checkpoint: None,
+        anchor_inclusion: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
+        workload_identity: None,
+    });
+    assert_eq!(gate0_verdict.components["merkle"], "PASS");
+    assert_eq!(gate0_verdict.overall, "PASS");
+
+    // 6. Guarda mecânica anti-redefinição: falha se a delegação for removida ou se primitivas
+    //    locais de SHA-256 / Merkle voltarem a ser definidas em packaging/core/crates/arkhe-flow.
+    let flow_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../arkhe-flow");
+    let flow_cargo = std::fs::read_to_string(flow_dir.join("Cargo.toml")).unwrap();
+    let flow_lib = std::fs::read_to_string(flow_dir.join("src/lib.rs")).unwrap();
+    for required_dep in ["arkhe-core", "usf-contracts", "arkhe-verify-core"] {
+        assert!(
+            flow_cargo.contains(required_dep),
+            "arkhe-flow/Cargo.toml deve importar diretamente `{required_dep}`"
+        );
+    }
+    assert!(
+        !flow_cargo.contains("sha2.workspace"),
+        "arkhe-flow/Cargo.toml não deve depender diretamente de sha2 após unificação"
+    );
+    for forbidden_local_impl in [
+        "fn labeled_sha(",
+        "fn merkle_leaf_node(",
+        "fn rfc6962_mth(",
+        "fn largest_power_of_two_less_than(",
+        "Sha256::new(",
+        "Sha256::digest(",
+    ] {
+        assert!(
+            !flow_lib.contains(forbidden_local_impl),
+            "arkhe-flow/src/lib.rs não pode redefinir primitiva local `{forbidden_local_impl}`"
+        );
+    }
+}

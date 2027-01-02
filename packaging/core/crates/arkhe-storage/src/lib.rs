@@ -4,10 +4,10 @@
 //! payload under the same admission id conflicts. Nothing here is an effect.
 
 use arkhe_flow::{
-    commit_body, empty_root, read_json, sign_body, write_json, Receipt, Secret, Trust, VerifyInput,
+    commit_body, empty_root, read_json, sha256_hex, sign_body, write_json, Receipt, Secret, Trust,
+    VerifyInput,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,7 +61,7 @@ pub fn append(dir: &Path, admission_path: &Path, secret: &Secret, trust: &Trust)
     if verdict.overall != "PASS" || admission.body.get("kind").and_then(|value| value.as_str()) != Some("admission") {
         anyhow::bail!("admission did not verify against the supplied trust");
     }
-    let digest = hex::encode(Sha256::digest(&bytes));
+    let digest = sha256_hex(&bytes);
     let mut chain = load(dir)?;
     if let Some(existing) = chain.entries.iter().find(|entry| entry.admission_id == admission.id) {
         if existing.admission_sha256 != digest {
