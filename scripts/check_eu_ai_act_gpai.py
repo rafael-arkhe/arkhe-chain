@@ -85,9 +85,12 @@ FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
     }
 )
 
-_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SHA256_HEX_JSON_SCHEMA_PATTERN = r"^[0-9a-f]{64}$"
+SEMVER_JSON_SCHEMA_PATTERN = r"^\d+\.\d+\.\d+$"
+
+_SEMVER_DATA_CARD_RE = re.compile(r"\Av?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\Z")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+SEMVER_RE = re.compile(r"\A\d+\.\d+\.\d+\Z")
 
 REQUIRED_PROVENANCE_RECORD_FIELDS: tuple[str, ...] = (
     "source",
@@ -348,7 +351,7 @@ TRAINING_DATA_PROVENANCE_RECORD_SCHEMA: dict[str, Any] = {
             "enum": sorted(ALLOWED_BENCHMARK_OVERLAP_IMPACTS),
         },
         "tdm_opt_out_checked": {"type": "boolean", "const": True},
-        "sha256": {"type": "string", "pattern": SHA256_HEX_RE.pattern},
+        "sha256": {"type": "string", "pattern": SHA256_HEX_JSON_SCHEMA_PATTERN},
         "manifest_path": {"type": "string", "minLength": 1},
     },
 }
@@ -364,8 +367,8 @@ VERSIONED_DATA_CARD_SCHEMA: dict[str, Any] = {
     "properties": {
         "card_id": {"type": "string", "minLength": 1},
         "dataset_id": {"type": "string", "minLength": 1},
-        "version": {"type": "string", "pattern": SEMVER_RE.pattern},
-        "hash": {"type": "string", "pattern": SHA256_HEX_RE.pattern},
+        "version": {"type": "string", "pattern": SEMVER_JSON_SCHEMA_PATTERN},
+        "hash": {"type": "string", "pattern": SHA256_HEX_JSON_SCHEMA_PATTERN},
         "changelog": {
             "type": "array",
             "minItems": 1,
@@ -1064,8 +1067,7 @@ def _validate_serious_incident_notification(
                 ),
             )
         )
-    elif runbook_path_valid:
-        assert isinstance(runbook_rel, str)
+    elif runbook_path_valid and isinstance(runbook_rel, str):
         runbook_file = (repo_root.resolve() / runbook_rel.strip()).resolve()
         runbook_text = runbook_file.read_text(encoding="utf-8")
         heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section.strip())}\s*$")
@@ -1082,8 +1084,7 @@ def _validate_serious_incident_notification(
                 )
             )
 
-    if runbook_path_valid:
-        assert isinstance(runbook_rel, str)
+    if runbook_path_valid and isinstance(runbook_rel, str):
         inc_resp = art55.get("incident_response")
         runbooks_list = (
             inc_resp.get("runbooks_and_controls") if isinstance(inc_resp, Mapping) else None
@@ -1325,7 +1326,7 @@ def _validate_training_data_provenance_and_datacard(
         if (
             not isinstance(version, str)
             or not _is_non_empty_str(version)
-            or not _SEMVER_DATA_CARD_RE.match(version.strip())
+            or not _SEMVER_DATA_CARD_RE.fullmatch(version)
         ):
             violations.append(
                 ComplianceViolation(
@@ -1674,14 +1675,14 @@ def validate_training_data_provenance_records(
             )
         else:
             raw_sha = raw_item.get("sha256")
-            if not isinstance(raw_sha, str) or not SHA256_HEX_RE.match(raw_sha.strip()):
+            if not _is_non_zero_sha256_hex(raw_sha):
                 violations.append(
                     ComplianceViolation(
                         code=ERR_INVALID_FIELD_VALUE,
                         field=f"{prefix}.sha256",
                         message=(
                             f"Campo '{prefix}.sha256' deve ser um digest SHA-256 hexadecimal "
-                            "de 64 caracteres em minúsculas."
+                            "de 64 caracteres em minúsculas e não nulo."
                         ),
                     )
                 )
@@ -1724,7 +1725,7 @@ def validate_training_data_provenance_records(
                     license_spdx=raw_item["license_spdx"].strip(),
                     consent_status=raw_item["consent_status"].strip(),
                     tdm_opt_out_checked=True,
-                    sha256=raw_item["sha256"].strip(),
+                    sha256=raw_item["sha256"],
                     manifest_path=raw_item["manifest_path"].strip(),
                 )
 
@@ -1819,7 +1820,7 @@ def validate_versioned_data_cards(
             )
         else:
             raw_version = raw_item.get("version")
-            if not isinstance(raw_version, str) or not SEMVER_RE.match(raw_version.strip()):
+            if not isinstance(raw_version, str) or not SEMVER_RE.fullmatch(raw_version):
                 violations.append(
                     ComplianceViolation(
                         code=ERR_INVALID_FIELD_VALUE,

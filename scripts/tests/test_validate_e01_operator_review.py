@@ -515,14 +515,134 @@ def test_rejects_placeholder_roles_metadata_and_combined_bypass_payload() -> Non
     assert res_short.valid is True, res_short.errors
 
 
+def test_parse_strict_json_object_contract_and_f01_rejections() -> None:
+    """Rejeita violações F0.1 (chaves duplicadas/NFC, não-finitos, overflow, surrogates, não-objeto)."""
+    sig = inspect.signature(validator.parse_strict_json_object)
+    assert list(sig.parameters.keys()) == ["raw_text"]
+
+    assert validator.parse_strict_json_object(
+        '{"a": 1, "b": "caf\\u00e9", "c": [1.25, true, null]}'
+    ) == {"a": 1, "b": "café", "c": [1.25, True, None]}
+    assert validator.parse_strict_json_object('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "😀"}
+
+    invalid_payloads: tuple[Any, ...] = (
+        None,
+        123,
+        [],
+        "[]",
+        '"texto"',
+        "123",
+        "true",
+        "null",
+        b'{"a": "\xff"}',
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": -Infinity}',
+        '{"x": 1e309}',
+        '{"x": -1e309}',
+        '{"a": 1, "a": 2}',
+        '{"nested": {"a": 1, "a": 2}}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"caf\u00e9": 1, "cafe\u0301": 2}',
+        '{"a": "\\ud800"}',
+        '{"a": ["\\udfff"]}',
+        '{"\\ud800": 1}',
+        '{"a": "\ud800"}',
+    )
+    for bad_payload in invalid_payloads:
+        raised = False
+        try:
+            validator.parse_strict_json_object(bad_payload)
+        except ValueError:
+            raised = True
+        assert raised, f"Payload F0.1 inválido não foi rejeitado: {bad_payload!r}"
+
+
+def test_cli_under_python_optimize_rejects_f01_payloads_fail_closed() -> None:
+    """CLI sob python -O rejeita payloads F0.1 e UTF-8 inválido com E01_INVALID_SCHEMA."""
+    base_json = TEMPLATE_PATH.read_text(encoding="utf-8").strip()
+    assert base_json.endswith("}")
+
+    f01_cases: tuple[tuple[str, bytes], ...] = (
+        ("duplicate_key", (base_json[:-1] + ', "status": "APPROVED"}').encode("utf-8")),
+        (
+            "nfc_collision",
+            (base_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}').encode("utf-8"),
+        ),
+        ("nan_constant", (base_json[:-1] + ', "extra": NaN}').encode("utf-8")),
+        ("float_overflow", (base_json[:-1] + ', "extra": 1e309}').encode("utf-8")),
+        ("lone_surrogate", (base_json[:-1] + ', "extra": "\\ud800"}').encode("utf-8")),
+        ("invalid_utf8", b'{"status": "\xff"}'),
+        ("non_object_root", b"[]"),
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        for label, raw_bytes in f01_cases:
+            path = Path(td) / f"{label}.json"
+            path.write_bytes(raw_bytes)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-O",
+                    str(VALIDATOR_SCRIPT),
+                    str(path),
+                    "--allow-pending",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 1, (label, proc.stdout, proc.stderr)
+            payload = json.loads(proc.stdout)
+            assert payload["valid"] is False, label
+            assert validator.E01_INVALID_SCHEMA in payload["reason_codes"], (label, payload)
+
+
+def test_validator_ast_guard_no_runtime_assert_and_no_raw_json_loads_bypass() -> None:
+    """Guarda AST: sem assert em runtime, sem tool_broker e sem json.loads fora de parse_strict_json_object."""
+    source = VALIDATOR_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(VALIDATOR_SCRIPT))
+
+    assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_lines == [], f"validate_e01_operator_review.py contém assert em {assert_lines}"
+
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module.split(".")[0])
+    assert "tool_broker" not in imported_modules
+
+    json_loads_callers: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(node):
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and isinstance(child.func.value, ast.Name)
+                    and child.func.value.id == "json"
+                    and child.func.attr == "loads"
+                ):
+                    json_loads_callers.append(node.name)
+    assert json_loads_callers == ["parse_strict_json_object"], (
+        f"json.loads deve ser chamado apenas por parse_strict_json_object; encontrado em {json_loads_callers}"
+    )
+
+
 def test_ci_workflow_enforces_e01_validator_suite_and_template_cli() -> None:
-    """Garante que o workflow Python de CI executa a suíte E01 e a CLI --allow-pending."""
+    """Garante que o workflow Python de CI executa a suíte E01 e a CLI --allow-pending sob python -O."""
     workflow_path = ROOT / ".github" / "workflows" / "python-monorepo-ci.yml"
     content = workflow_path.read_text(encoding="utf-8")
-    assert "pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py" in content
     assert (
-        "scripts/validate_e01_operator_review.py config/e01-operator-review-template.json "
-        "--allow-pending"
+        "python -O -m pytest --noconftest -q scripts/tests/test_validate_e01_operator_review.py"
+        in content
+    )
+    assert (
+        "python -O scripts/validate_e01_operator_review.py "
+        "config/e01-operator-review-template.json --allow-pending"
     ) in content
 
 
