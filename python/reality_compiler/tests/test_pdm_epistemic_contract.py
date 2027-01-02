@@ -687,28 +687,36 @@ def test_unified_xai_causal_scope_and_structured_field_validation_digest() -> No
     assert len(assessment.assessment_digest_sha256) == 64
 
 
-def test_pdm_rejects_zero_and_whitespace_sha256_digest() -> None:
-    """Contrato F0.1 estrito: rejeita digest SHA-256 nulo, com espaços, maiúsculas ou prefixo 0x."""
-    non_canonical_digests = (
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
         "0" * 64,
         " " + "a" * 64 + "\n",
+        " " + "a" * 64,
+        "a" * 64 + "\n",
         "A" * 64,
         "0x" + "a" * 64,
+    ],
+)
+def test_pdm_rejects_zero_and_whitespace_sha256_digest(bad_digest: str) -> None:
+    """F0.1: enforce_pdm_epistemic_boundary rejeita digest all-zeros, whitespace, maiúsculas e 0x sob python -O."""
+    from reality_compiler import pdm_epistemic_contract as pdm_module
+
+    assert not hasattr(pdm_module, "_require_sha256_hex")
+
+    bad_ev = PdmFieldValidationEvidence(
+        asset_cohort_size=3,
+        longitudinal_duration_days=90,
+        observed_failure_cycles=4,
+        field_evidence_digest_sha256=bad_digest,
+        independent_maintenance_log_verified=True,
     )
-    for bad_digest in non_canonical_digests:
-        bad_field_ev = PdmFieldValidationEvidence(
-            asset_cohort_size=3,
-            longitudinal_duration_days=90,
-            observed_failure_cycles=4,
-            field_evidence_digest_sha256=bad_digest,
-            independent_maintenance_log_verified=True,
+    with pytest.raises(PdmSchemaValidationError, match="SHA-256"):
+        enforce_pdm_epistemic_boundary(
+            model_or_report_id="pdm-non-canonical-digest",
+            dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
+            task_output=PdmTaskOutput.RUL_ESTIMATION,
+            claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
+            metrics=_valid_operational_metrics(),
+            field_validation=bad_ev,
         )
-        with pytest.raises(PdmSchemaValidationError):
-            enforce_pdm_epistemic_boundary(
-                model_or_report_id="pdm-non-canonical-sha256",
-                dataset_context=PdmDatasetContext.LONGITUDINAL_FIELD,
-                task_output=PdmTaskOutput.RUL_ESTIMATION,
-                claimed_scope=PdmClaimScope.OPERATIONAL_FIELD_READY,
-                metrics=_valid_operational_metrics(),
-                field_validation=bad_field_ev,
-            )

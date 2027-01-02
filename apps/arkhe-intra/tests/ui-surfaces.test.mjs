@@ -375,13 +375,47 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   const canonicalTokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const uiTokensCss = readFromUiTarball('package/dist/tokens.css');
   assert.ok(canonicalTokensCss.includes('--arkhe-border-strong: var(--border-control);'), '@arkhe/tokens must bind --arkhe-border-strong to --border-control');
+  assert.ok(canonicalTokensCss.includes('--arkhe-text-muted: var(--text-muted);'), '@arkhe/tokens must bind --arkhe-text-muted to --text-muted');
+  assert.ok(canonicalTokensCss.includes('--arkhe-input-border: var(--border-control);'), '@arkhe/tokens must bind --arkhe-input-border to --border-control');
   assert.ok(uiTokensCss.includes('--color-border-strong: var(--arkhe-border-strong);'), '@arkhe/ui tokens.css must bind --color-border-strong to --arkhe-border-strong');
   assert.ok(uiTokensCss.includes('--color-border: var(--arkhe-border);'), '@arkhe/ui tokens.css must preserve decorative --color-border');
 
+  const extractTokenHex = (tokenName) => {
+    const match = canonicalTokensCss.match(new RegExp(`${tokenName}:\\s*(#[0-9a-fA-F]{6});`));
+    assert.ok(match, `canonical tokens.css must define ${tokenName} as a 6-digit hex color`);
+    return match[1];
+  };
+  const relativeLuminance = (hex) => {
+    const channels = [1, 3, 5].map((idx) => {
+      const value = parseInt(hex.slice(idx, idx + 2), 16) / 255;
+      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrastRatio = (hexA, hexB) => {
+    const lumA = relativeLuminance(hexA);
+    const lumB = relativeLuminance(hexB);
+    return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+  };
+  const darkSurfaceHex = extractTokenHex('--palette-arkhe-canvas');
+  const lightSurfaceHex = extractTokenHex('--palette-neutral-50');
+  const darkTextMutedHex = extractTokenHex('--palette-neutral-450');
+  const lightTextMutedHex = extractTokenHex('--palette-neutral-600');
+  const borderControlHex = extractTokenHex('--palette-neutral-500');
+  assert.match(canonicalTokensCss, /--text-muted:\s*var\(--palette-neutral-450\);/);
+  assert.match(canonicalTokensCss, /--text-muted:\s*var\(--palette-neutral-600\);/);
+  assert.match(canonicalTokensCss, /--border-control:\s*var\(--palette-neutral-500\);/);
+  assert.ok(contrastRatio(darkTextMutedHex, darkSurfaceHex) >= 3.0, '--arkhe-text-muted dark must preserve >= 3:1 contrast');
+  assert.ok(contrastRatio(lightTextMutedHex, lightSurfaceHex) >= 3.0, '--arkhe-text-muted light must preserve >= 3:1 contrast on light surface');
+  assert.ok(contrastRatio(lightTextMutedHex, '#ffffff') >= 3.0, '--arkhe-text-muted light must preserve >= 3:1 contrast on white');
+  assert.ok(contrastRatio(borderControlHex, darkSurfaceHex) >= 3.0, '--border-control must preserve >= 3:1 contrast on dark surface');
+  assert.ok(contrastRatio(borderControlHex, lightSurfaceHex) >= 3.0, '--border-control must preserve >= 3:1 contrast on light surface');
+  assert.ok(contrastRatio(borderControlHex, '#ffffff') >= 3.0, '--border-control must preserve >= 3:1 contrast on white');
+
   const baseCss = readFromUiTarball('package/dist/styles/base.css');
-  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid var\(--arkhe-(?:text-muted|input-border)\)/);
   assert.equal(
     /\.global-search input:focus-visible,\s*\.filter input:focus-visible\s*\{\s*outline:\s*0\s*\}/.test(baseCss),
     false,
@@ -392,10 +426,10 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
     /\.global-search:focus-within,\s*\.filter:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
     'base.css must render a dual-ring focus-within outline on search and filter wrappers',
   );
-  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
+  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*var\(--arkhe-(?:text-muted|input-border)\)/);
 
   const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(

@@ -3881,6 +3881,8 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
         "0x" + "a" * 30 + "  " + "b" * 32,
         "0x" + "a" * 31 + "\t\n" + "b" * 31,
         "a" * 30 + "  " + "b" * 32,
+        "0x" + "ab" * 32 + "\n",
+        "  0x" + "ab" * 32 + "\t",
     ):
         assert normalize_bytes32_strict(bad_b32) is None, f"bytes32 inválido aceito: {bad_b32!r}"
 
@@ -3888,6 +3890,8 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
         "0x" + "a" * 18 + "  " + "b" * 20,
         "0x" + "0" * 18 + "  " + "0" * 20,
         "0x" + "a" * 19 + "\t\n" + "b" * 19,
+        "0x" + "cd" * 20 + "\n",
+        "\r\n0x" + "cd" * 20,
     ):
         assert normalize_evm_address_strict(bad_addr) is None, f"addr inválido aceito: {bad_addr!r}"
 

@@ -35,6 +35,7 @@ from reality_compiler.ir_contracts import (
     DataOrigin,
     EpistemicLaunderingError,
     RealityCompilerError,
+    require_strict_non_zero_sha256,
     sha256_jcs_digest,
 )
 
@@ -51,7 +52,6 @@ MIN_OBSERVED_FAILURE_CYCLES = 1
 CRITICAL_MIN_LONGITUDINAL_FIELD_DAYS = 180
 CRITICAL_MIN_OBSERVED_FAILURE_CYCLES = 3
 CRITICAL_MIN_ASSET_COHORT = 2
-_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
 # ---------------------------------------------------------------------------
@@ -328,28 +328,6 @@ def _require_bool(value: Any, field_name: str) -> bool:
     return value
 
 
-def _require_sha256_hex(value: Any, field_name: str) -> str:
-    """Valida digest SHA-256 canônico F0.1 (exatamente 64 dígitos hex ASCII minúsculos, não-nulo).
-
-    Contrato estrito (sem mutação): exige ``[0-9a-f]{64}``, sem ``.strip()``,
-    sem ``.lower()``, sem prefixo ``0x`` e rejeita explicitamente o digest nulo ``"0" * 64``.
-    """
-    if (
-        not isinstance(value, str)
-        or len(value) != 64
-        or any(ch not in _HEX_LOWER_CHARS for ch in value)
-    ):
-        raise PdmSchemaValidationError(
-            f"Campo {field_name!r} deve ser digest SHA-256 hexadecimal ASCII minúsculo de "
-            f"64 caracteres (sem espaços, sem maiúsculas e sem prefixo '0x'); recebido {value!r}."
-        )
-    if value == "0" * 64:
-        raise PdmSchemaValidationError(
-            f"Campo {field_name!r} não pode ser o digest SHA-256 nulo (all-zeros)."
-        )
-    return value
-
-
 def _compute_pdm_digest_fail_closed(payload: Mapping[str, Any], context: str) -> str:
     try:
         return sha256_jcs_digest(payload)
@@ -378,9 +356,10 @@ def _validate_field_validation_evidence(evidence: Any) -> PdmFieldValidationEvid
         "field_validation.observed_failure_cycles",
         min_value=0,
     )
-    digest = _require_sha256_hex(
+    digest = require_strict_non_zero_sha256(
         evidence.field_evidence_digest_sha256,
         "field_validation.field_evidence_digest_sha256",
+        exc_cls=PdmSchemaValidationError,
     )
     verified = _require_bool(
         evidence.independent_maintenance_log_verified,

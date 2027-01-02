@@ -1493,27 +1493,41 @@ def test_require_literature_controls_enforces_all_six_controls_single_pass(
     assert REASON_S25123762_SUBGROUP_METRICS_MISSING in partial_receipt.reasons
 
 
-def test_comparability_rejects_non_canonical_sha256_whitespace_uppercase_and_0x() -> None:
-    """Contrato F0.1 estrito: rejeita SHA-256 com whitespace, maiúsculas, prefixo 0x ou all-zeros."""
-    base = _baseline_profile()
-    cand = _valid_candidate_profile()
-    non_canonical_digests = (
-        " " + "A" * 64 + "\n",
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        " " + "a" * 64 + "\n",
+        " " + "a" * 64,
+        "a" * 64 + "\n",
         "A" * 64,
         "0x" + "a" * 64,
         "0" * 64,
-    )
-    for bad_digest in non_canonical_digests:
-        bad_dataset_cand = replace(
-            cand,
-            protocol=replace(cand.protocol, dataset_digest_sha256=bad_digest),
-        )
-        with pytest.raises(MetricComparabilityError):
-            audit_metric_comparability(base, bad_dataset_cand)
+    ],
+)
+def test_comparability_rejects_non_canonical_sha256_whitespace_uppercase_and_0x(
+    bad_digest: str,
+) -> None:
+    """F0.1: audit_metric_comparability e verify_fail_closed rejeitam whitespace, maiúsculas, prefixo 0x e all-zeros."""
+    assert not hasattr(mcc_module, "_require_non_zero_sha256")
 
-        bad_harness_cand = replace(
-            cand,
-            protocol=replace(cand.protocol, harness_digest_sha256=bad_digest),
-        )
-        with pytest.raises(MetricComparabilityError):
-            audit_metric_comparability(base, bad_harness_cand)
+    base = _baseline_profile()
+    cand = _valid_candidate_profile()
+
+    bad_dataset_cand = replace(
+        cand,
+        protocol=replace(cand.protocol, dataset_digest_sha256=bad_digest),
+    )
+    with pytest.raises(MetricComparabilityError, match="SHA-256"):
+        audit_metric_comparability(base, bad_dataset_cand)
+
+    bad_harness_cand = replace(
+        cand,
+        protocol=replace(cand.protocol, harness_digest_sha256=bad_digest),
+    )
+    with pytest.raises(MetricComparabilityError, match="SHA-256"):
+        audit_metric_comparability(base, bad_harness_cand)
+
+    valid_receipt = audit_metric_comparability(base, cand)
+    bad_receipt = replace(valid_receipt, receipt_digest=bad_digest)
+    with pytest.raises(MetricComparabilityError, match="SHA-256"):
+        bad_receipt.verify_fail_closed()
