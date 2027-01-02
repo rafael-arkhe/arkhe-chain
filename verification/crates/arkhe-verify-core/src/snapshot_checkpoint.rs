@@ -245,25 +245,19 @@ mod tests {
         )
         .unwrap();
 
-        let mut upper = cp.clone();
-        upper.signature_hex = upper.signature_hex.to_uppercase();
-        assert!(
-            upper.verify("tenant-a", &root, Some(4), &trust).is_err(),
-            "signature_hex em maiúsculas deve falhar fechado"
-        );
-
-        let mut padded = cp.clone();
-        padded.signature_hex = format!(" {}\n", padded.signature_hex);
-        assert!(
-            padded.verify("tenant-a", &root, Some(4), &trust).is_err(),
-            "signature_hex com espaços/quebra de linha deve falhar fechado"
-        );
-
-        let mut prefixed = cp;
-        prefixed.signature_hex = format!("0x{}", prefixed.signature_hex);
-        assert!(
-            prefixed.verify("tenant-a", &root, Some(4), &trust).is_err(),
-            "signature_hex com prefixo 0x deve falhar fechado"
-        );
+        for bad_sig in [
+            format!(" {} ", cp.signature_hex),
+            format!(" {}\n", cp.signature_hex),
+            format!("\n{}\t", cp.signature_hex),
+            cp.signature_hex.to_uppercase(),
+            format!("0x{}", cp.signature_hex),
+        ] {
+            let mut mutated = cp.clone();
+            mutated.signature_hex = bad_sig;
+            let err = mutated
+                .verify("tenant-a", &root, Some(4), &trust)
+                .expect_err("signature_hex não canônico deve falhar fechado");
+            assert_eq!(err, "invalid snapshot checkpoint signature hex");
+        }
     }
 }

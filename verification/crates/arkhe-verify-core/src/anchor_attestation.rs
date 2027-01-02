@@ -590,40 +590,34 @@ mod tests {
     fn rejects_malleable_hex_in_fields_timestamp_and_witnesses() {
         let (base_att, base_policy, [w1, w2, _]) = sample_attestation_and_policy();
 
-        // 1. Maiúsculas e prefixo 0x em state_root_or_proof_digest e payload_digest.
-        let mut upper_root = base_att.clone();
-        upper_root.state_root_or_proof_digest =
-            upper_root.state_root_or_proof_digest.to_uppercase();
-        assert!(matches!(
-            upper_root.verify(&base_policy),
-            Err(AnchorAttestationError::InvalidField(
-                "state_root_or_proof_digest"
-            ))
-        ));
+        // 1. Maiúsculas, prefixo 0x e whitespace em state_root_or_proof_digest e payload_digest.
+        for bad_digest in [
+            base_att.state_root_or_proof_digest.to_uppercase(),
+            format!("0x{}", base_att.state_root_or_proof_digest),
+            format!(" {} ", base_att.state_root_or_proof_digest),
+        ] {
+            let mut bad_root = base_att.clone();
+            bad_root.state_root_or_proof_digest = bad_digest;
+            assert!(matches!(
+                bad_root.verify(&base_policy),
+                Err(AnchorAttestationError::InvalidField(
+                    "state_root_or_proof_digest"
+                ))
+            ));
+        }
 
-        let mut prefixed_root = base_att.clone();
-        prefixed_root.state_root_or_proof_digest =
-            format!("0x{}", prefixed_root.state_root_or_proof_digest);
-        assert!(matches!(
-            prefixed_root.verify(&base_policy),
-            Err(AnchorAttestationError::InvalidField(
-                "state_root_or_proof_digest"
-            ))
-        ));
-
-        let mut upper_payload = base_att.clone();
-        upper_payload.payload_digest = upper_payload.payload_digest.to_uppercase();
-        assert!(matches!(
-            upper_payload.verify(&base_policy),
-            Err(AnchorAttestationError::InvalidField("payload_digest"))
-        ));
-
-        let mut prefixed_payload = base_att.clone();
-        prefixed_payload.payload_digest = format!("0x{}", prefixed_payload.payload_digest);
-        assert!(matches!(
-            prefixed_payload.verify(&base_policy),
-            Err(AnchorAttestationError::InvalidField("payload_digest"))
-        ));
+        for bad_digest in [
+            base_att.payload_digest.to_uppercase(),
+            format!("0x{}", base_att.payload_digest),
+            format!(" {} ", base_att.payload_digest),
+        ] {
+            let mut bad_payload = base_att.clone();
+            bad_payload.payload_digest = bad_digest;
+            assert!(matches!(
+                bad_payload.verify(&base_policy),
+                Err(AnchorAttestationError::InvalidField("payload_digest"))
+            ));
+        }
 
         // 2. Maiúsculas em token_der_hex e pinned_tsa_root_certs_der_hex (RFC 3161).
         let mut upper_token = base_att.clone();
@@ -647,7 +641,7 @@ mod tests {
             Err(AnchorAttestationError::TimestampProof(_))
         ));
 
-        // 3. Maiúsculas e espaços em witness public_key_hex e signature_hex.
+        // 3. Maiúsculas, prefixo 0x e espaços em witness public_key_hex e signature_hex.
         let mut upper_witness_pk = base_att.clone();
         upper_witness_pk.witness_signatures[0].public_key_hex = upper_witness_pk.witness_signatures
             [0]
@@ -655,6 +649,16 @@ mod tests {
         .to_uppercase();
         assert!(matches!(
             upper_witness_pk.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut prefixed_witness_pk = base_att.clone();
+        prefixed_witness_pk.witness_signatures[0].public_key_hex = format!(
+            "0x{}",
+            prefixed_witness_pk.witness_signatures[0].public_key_hex
+        );
+        assert!(matches!(
+            prefixed_witness_pk.verify(&base_policy),
             Err(AnchorAttestationError::WitnessQuorum("signature"))
         ));
 

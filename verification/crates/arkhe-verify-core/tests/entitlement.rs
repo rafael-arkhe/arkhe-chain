@@ -127,17 +127,17 @@ fn rejects_duplicate_json_keys_and_trailing_data_f01() {
         tok.signature,
         tok.signature
     );
-    assert!(
-        entitlement::verify(dup_outer.as_bytes(), &[p], 1_500, false).is_err(),
-        "chave duplicada no envelope Token deve falhar fechado (F0.1)"
+    assert_eq!(
+        entitlement::verify(dup_outer.as_bytes(), &[p], 1_500, false),
+        Err("malformed entitlement token")
     );
 
     // 2. Dados remanescentes (trailing data) após o JSON raiz do Token.
     let mut trailing_outer = raw(&tok);
     trailing_outer.extend_from_slice(b"{}");
-    assert!(
-        entitlement::verify(&trailing_outer, &[p], 1_500, false).is_err(),
-        "trailing data após Token JSON deve falhar fechado (F0.1)"
+    assert_eq!(
+        entitlement::verify(&trailing_outer, &[p], 1_500, false),
+        Err("malformed entitlement token")
     );
 
     // 3. Chave duplicada no payload interno Entitlement (mesmo com assinatura válida).
@@ -155,9 +155,9 @@ fn rejects_duplicate_json_keys_and_trailing_data_f01() {
         signature: sig,
         alg: None,
     };
-    assert!(
-        entitlement::verify(&raw(&dup_inner_tok), &[p], 1_500, false).is_err(),
-        "chave duplicada no payload Entitlement deve falhar fechado (F0.1)"
+    assert_eq!(
+        entitlement::verify(&raw(&dup_inner_tok), &[p], 1_500, false),
+        Err("malformed entitlement payload")
     );
 }
 
@@ -168,23 +168,21 @@ fn rejects_malleable_hex_in_signature_and_key_id() {
     let (k, p) = issuer();
     let tok = entitlement::sign(&sample(&k, "prod"), &k).unwrap();
 
-    // 1. Assinatura em hex maiúsculo deve ser rejeitada.
-    let mut upper_sig = tok.clone();
-    upper_sig.signature = upper_sig.signature.to_uppercase();
-    assert!(
-        entitlement::verify(&raw(&upper_sig), &[p], 1_500, false).is_err(),
-        "assinatura em hex maiúsculo deve falhar fechado"
-    );
+    // 1. Assinatura em hex maiúsculo, com prefixo 0x ou com whitespace deve ser rejeitada.
+    for bad_sig in [
+        tok.signature.to_uppercase(),
+        format!("0x{}", tok.signature),
+        format!(" {} ", tok.signature),
+    ] {
+        let mut mutated = tok.clone();
+        mutated.signature = bad_sig;
+        assert_eq!(
+            entitlement::verify(&raw(&mutated), &[p], 1_500, false),
+            Err("invalid entitlement signature encoding")
+        );
+    }
 
-    // 2. Assinatura com prefixo 0x deve ser rejeitada.
-    let mut prefixed_sig = tok.clone();
-    prefixed_sig.signature = format!("0x{}", prefixed_sig.signature);
-    assert!(
-        entitlement::verify(&raw(&prefixed_sig), &[p], 1_500, false).is_err(),
-        "assinatura com prefixo 0x deve falhar fechado"
-    );
-
-    // 3. key_id em hex maiúsculo (mesmo com assinatura válida) deve ser rejeitado.
+    // 2. key_id em hex maiúsculo ou com whitespace (mesmo com assinatura válida) deve ser rejeitado.
     let mut upper_ent = sample(&k, "prod");
     upper_ent.key_id = upper_ent.key_id.to_uppercase();
     let upper_payload = serde_json::to_string(&upper_ent).unwrap();
@@ -196,8 +194,24 @@ fn rejects_malleable_hex_in_signature_and_key_id() {
         payload: upper_payload,
         alg: None,
     };
-    assert!(
-        entitlement::verify(&raw(&upper_key_tok), &[p], 1_500, false).is_err(),
-        "key_id em hex maiúsculo deve falhar fechado"
+    assert_eq!(
+        entitlement::verify(&raw(&upper_key_tok), &[p], 1_500, false),
+        Err("entitlement payload violates profile")
+    );
+
+    let mut ws_ent = sample(&k, "prod");
+    ws_ent.key_id = format!(" {} ", &ws_ent.key_id[..62]);
+    let ws_payload = serde_json::to_string(&ws_ent).unwrap();
+    let ws_key_tok = Token {
+        signature: hex::encode(
+            k.sign(&entitlement::digest(ws_payload.as_bytes()).0)
+                .to_bytes(),
+        ),
+        payload: ws_payload,
+        alg: None,
+    };
+    assert_eq!(
+        entitlement::verify(&raw(&ws_key_tok), &[p], 1_500, false),
+        Err("entitlement payload violates profile")
     );
 }
