@@ -953,3 +953,56 @@ def test_qg2_codesign_budget_rejects_invalid_qubit_ratio_and_realtime_decode_cla
         schema_validator.validate(extra_budget)
     with pytest.raises(QuantumEnvelopeError, match="additionalProperties"):
         validate_quantum_execution_envelope(extra_budget, schema_path=SCHEMA_PATH)
+
+
+def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() -> None:
+    """Teste consumidor: adaptadores, QPE e pipeline QML em arkhe-rf emitem QG-2 válido."""
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit_aer.noise import NoiseModel, depolarizing_error
+
+    from arkhe_rf.qpe_estimator import run_qpe, run_qpe_with_plasma_noise
+    from arkhe_rf.quantum_envelope import (
+        AerSimulatorAdapter,
+        StatevectorSamplerAdapter,
+        validate_quantum_execution_envelope,
+    )
+    from arkhe_rf.quantum_pipeline import QuantumSVMPipeline, VQClassifier
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    qc = QuantumCircuit(2, 2)
+    qc.h(0)
+    qc.cx(0, 1)
+    qc.measure([0, 1], [0, 1])
+
+    noise = NoiseModel()
+    noise.add_all_qubit_quantum_error(depolarizing_error(0.01, 1), ["h", "x"])
+
+    _, env_sv = StatevectorSamplerAdapter().run(qc, shots=64, seed=7)
+    _, env_aer = AerSimulatorAdapter(noise_model=noise, calibration_timestamp="2026-12-30T12:00:00Z").run(
+        qc, shots=64, seed=7
+    )
+    env_qpe = run_qpe(0.25, n_est=4, shots=128, seed=0)["quantum_execution_envelope"]
+    env_qpe_noisy = run_qpe_with_plasma_noise(0.25, n_est=4, shots=128, seed=0)["quantum_execution_envelope"]
+    env_vqc = VQClassifier(n_qubits=2, seed=3).report()["quantum_execution_envelope"]
+
+    X_small = np.array([[0.1, 0.2], [0.9, 0.8], [0.2, 0.1], [0.8, 0.9]])
+    y_small = np.array([0, 1, 0, 1])
+    qsvm = QuantumSVMPipeline(n_qubits=2, seed=3)
+    qsvm.fit(X_small, y_small)
+    env_qsvm = qsvm.report()["quantum_execution_envelope"]
+
+    for name, env in [
+        ("StatevectorSamplerAdapter", env_sv),
+        ("AerSimulatorAdapter", env_aer),
+        ("run_qpe", env_qpe),
+        ("run_qpe_with_plasma_noise", env_qpe_noisy),
+        ("VQClassifier", env_vqc),
+        ("QuantumSVMPipeline", env_qsvm),
+    ]:
+        schema_validator.validate(env)
+        validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+        assert "timing_breakdown" in env["payload"], f"timing_breakdown ausente em {name}"
+        assert "codesign_budget" in env["payload"], f"codesign_budget ausente em {name}"
+        assert env["payload"]["timing_breakdown"]["t_total_ms"] >= 0.0
+        assert env["payload"]["codesign_budget"]["physical_qubits"] >= 1

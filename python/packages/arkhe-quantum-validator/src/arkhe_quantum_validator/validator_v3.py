@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -14,6 +15,8 @@ from arkhe_rf.quantum_envelope import (
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     VALID_EXECUTION_REGIMES,
     QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -60,6 +63,9 @@ def _execute_aer_and_build_envelope(
     signed_at: str | None,
     signer_id: str,
     payload_builder: Callable[[dict[str, int]], Mapping[str, Any]],
+    t_preparation_ms: float = 0.0,
+    t_encoding_ms: float = 0.0,
+    physical_error_rate: float = 0.0,
 ) -> tuple[dict[str, int], dict[str, Any], str]:
     """Executa circuito transpilado no AerSimulator e emite envelope validado fail-closed."""
     if not isinstance(execution_regime, str) or execution_regime not in VALID_EXECUTION_REGIMES:
@@ -130,7 +136,9 @@ def _execute_aer_and_build_envelope(
 
     run_kwargs: dict[str, Any] = {"shots": shots, "seed_simulator": validated_seed}
 
+    t_exec0 = time.perf_counter()
     counts = dict(AerSimulator(**sim_kwargs).run(qc_t, **run_kwargs).result().get_counts())
+    t_post0 = time.perf_counter()
 
     qasm3_src = str(qasm3.dumps(qc_t))
     circuit_hash_sha256 = hashlib.sha256(qasm3_src.encode("utf-8")).hexdigest()
@@ -143,6 +151,28 @@ def _execute_aer_and_build_envelope(
             if calibration_timestamp is not None
             else _DEFAULT_DETERMINISTIC_SIGNED_AT
         )
+    )
+    payload_dict = dict(payload_builder(counts))
+    t_post1 = time.perf_counter()
+    payload_dict.setdefault(
+        "timing_breakdown",
+        build_timing_breakdown(
+            t_preparation_ms=t_preparation_ms,
+            t_encoding_ms=t_encoding_ms,
+            t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+            t_mitigation_ms=0.0,
+            t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+        ),
+    )
+    payload_dict.setdefault(
+        "codesign_budget",
+        build_codesign_budget(
+            physical_qubits=max(1, int(qc_t.num_qubits)),
+            logical_qubits=0,
+            code_distance=1,
+            physical_error_rate=physical_error_rate,
+            erasure_rate=0.0,
+        ),
     )
 
     envelope: dict[str, Any] = {
@@ -165,7 +195,7 @@ def _execute_aer_and_build_envelope(
             "signer_id": signer_id,
             "signed_at": resolved_signed_at,
         },
-        "payload": dict(payload_builder(counts)),
+        "payload": payload_dict,
     }
     digest = compute_provenance_payload_sha256(envelope)
     envelope["provenance_signature"]["payload_sha256"] = digest
@@ -375,6 +405,7 @@ class QuantumResilienceValidatorV3:
                 f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
             )
 
+        t_prep0 = time.perf_counter()
         resolved_target = self._resolve_target(latent_vector, target)
 
         if self.use_ancilla:
@@ -390,6 +421,7 @@ class QuantumResilienceValidatorV3:
             seed_transpiler=seed,
         )
         qc_t = pm.run(qc)
+        t_prep1 = time.perf_counter()
         decomposition = "ancilla" if self.use_ancilla else "qiskit"
 
         def _build_payload(sim_counts: dict[str, int]) -> dict[str, Any]:
@@ -413,6 +445,7 @@ class QuantumResilienceValidatorV3:
             signed_at=signed_at,
             signer_id=_VALIDATOR_SIGNER_ID,
             payload_builder=_build_payload,
+            t_preparation_ms=(t_prep1 - t_prep0) * 1000.0,
         )
         fidelity = counts.get(resolved_target, 0) / shots
         is_resilient = fidelity > 0.9

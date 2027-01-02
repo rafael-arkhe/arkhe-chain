@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -900,16 +901,41 @@ class StatevectorSamplerAdapter:
                 "FAIL_CLOSED: qiskit não instalado para StatevectorSamplerAdapter."
             ) from exc
 
+        t_prep0 = time.perf_counter()
         sampler = StatevectorSampler(seed=int(seed))
+        t_exec0 = time.perf_counter()
         job = sampler.run([circuit], shots=int(shots))
         pub_result = job.result()[0]
+        t_post0 = time.perf_counter()
         reg_data = getattr(pub_result.data, classical_register)
         counts = dict(reg_data.get_counts())
 
         qasm3_src = export_circuit_openqasm3(circuit)
         circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         merged_payload = dict(payload) if payload is not None else {}
         merged_payload.setdefault("counts_total", len(counts))
+        merged_payload.setdefault(
+            "timing_breakdown",
+            build_timing_breakdown(
+                t_preparation_ms=(t_exec0 - t_prep0) * 1000.0,
+                t_encoding_ms=0.0,
+                t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+                t_mitigation_ms=0.0,
+                t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+            ),
+        )
+        num_qubits = max(1, int(getattr(circuit, "num_qubits", 1)))
+        merged_payload.setdefault(
+            "codesign_budget",
+            build_codesign_budget(
+                physical_qubits=num_qubits,
+                logical_qubits=0,
+                code_distance=1,
+                physical_error_rate=0.0,
+                erasure_rate=0.0,
+            ),
+        )
 
         envelope = build_quantum_execution_envelope(
             execution_regime=self.execution_regime,
@@ -972,6 +998,7 @@ class AerSimulatorAdapter:
         if self.noise_model is not None and cal_ts is None:
             cal_ts = _default_utc_timestamp()
 
+        t_prep0 = time.perf_counter()
         sim_kwargs: dict[str, Any] = {}
         if self.noise_model is not None:
             sim_kwargs["noise_model"] = self.noise_model
@@ -982,12 +1009,36 @@ class AerSimulatorAdapter:
         run_kwargs: dict[str, Any] = {"shots": int(shots)}
         if seed is not None:
             run_kwargs["seed_simulator"] = int(seed)
+        t_exec0 = time.perf_counter()
         counts = dict(simulator.run(circuit, **run_kwargs).result().get_counts())
+        t_post0 = time.perf_counter()
 
         qasm3_src = export_circuit_openqasm3(circuit)
         circuit_hash = compute_circuit_ir_hash(qasm3_src)
+        t_post1 = time.perf_counter()
         merged_payload = dict(payload) if payload is not None else {}
         merged_payload.setdefault("counts_total", len(counts))
+        merged_payload.setdefault(
+            "timing_breakdown",
+            build_timing_breakdown(
+                t_preparation_ms=(t_exec0 - t_prep0) * 1000.0,
+                t_encoding_ms=0.0,
+                t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+                t_mitigation_ms=0.0,
+                t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+            ),
+        )
+        num_qubits = max(1, int(getattr(circuit, "num_qubits", 1)))
+        merged_payload.setdefault(
+            "codesign_budget",
+            build_codesign_budget(
+                physical_qubits=num_qubits,
+                logical_qubits=0,
+                code_distance=1,
+                physical_error_rate=0.0,
+                erasure_rate=0.0,
+            ),
+        )
 
         envelope = build_quantum_execution_envelope(
             execution_regime=self.execution_regime,

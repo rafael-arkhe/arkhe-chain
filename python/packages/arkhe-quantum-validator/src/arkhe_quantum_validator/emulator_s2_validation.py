@@ -33,6 +33,8 @@ from typing import Any
 import numpy as np
 from arkhe_rf.quantum_envelope import (
     QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -329,6 +331,7 @@ def build_emulator_execution_envelope(
     authority_eligible: bool = False,
     signer_id: str = EMULATOR_SIGNER_ID,
     signed_at: str | None = None,
+    timing_breakdown: Mapping[str, Any] | None = None,
 ) -> ProvenanceEnvelope:
     """Constrói e valida fail-closed o envelope ``quantum-execution-envelope.schema.json``."""
     if authority_eligible is not False:
@@ -366,6 +369,28 @@ def build_emulator_execution_envelope(
     circuit_hash = hashlib.sha256(EMULATOR_513_OPENQASM3.encode("utf-8")).hexdigest()
     sdk_version = f"arkhe-numpy-513-emulator=={EMULATOR_ENGINE_VERSION};numpy=={np.__version__}"
 
+    resolved_timing = (
+        dict(timing_breakdown)
+        if timing_breakdown is not None
+        else build_timing_breakdown(
+            t_preparation_ms=0.0,
+            t_encoding_ms=0.0,
+            t_execution_ms=0.0,
+            t_mitigation_ms=0.0,
+            t_postprocessing_ms=0.0,
+        )
+    )
+    codesign_budget = build_codesign_budget(
+        physical_qubits=N_QUBITS,
+        logical_qubits=1,
+        code_distance=3,
+        logical_cycle_time_us=None,
+        decoder_latency_us=None,
+        physical_error_rate=float(p_depol),
+        erasure_rate=0.0,
+        realtime_decode_feasible=False,
+    )
+
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
         "execution_regime": execution_regime,
@@ -391,6 +416,8 @@ def build_emulator_execution_envelope(
             "qiskit_dependency_in_engine": False,
             "code": "[[5,1,3]]",
             **dict(report),
+            "timing_breakdown": resolved_timing,
+            "codesign_budget": codesign_budget,
         },
     }
 
@@ -436,10 +463,12 @@ def run_emulator_s2_validation(
     if p_depol < 0.0 or p_depol > 1.0:
         raise ValueError(f"FAIL_CLOSED: p_depol fora do intervalo [0.0, 1.0]: {p_depol!r}")
 
+    t_enc0 = time.perf_counter()
     psi = logical_zero_state()
     rho = np.outer(psi, psi.conj())
     if p_depol > 0.0:
         rho = apply_depolarizing(rho, p_depol)
+    t_exec0 = time.perf_counter()
 
     rng = np.random.default_rng(seed)
     all_ok = True
@@ -475,6 +504,7 @@ def run_emulator_s2_validation(
             }
         )
 
+    t_post0 = time.perf_counter()
     report: dict[str, Any] = {
         "p_depol": float(p_depol),
         "fidelity_1q": float(1.0 - p_depol),
@@ -482,6 +512,14 @@ def run_emulator_s2_validation(
         "all_ok": all_ok,
         "rows": rows,
     }
+    t_post1 = time.perf_counter()
+    timing_breakdown = build_timing_breakdown(
+        t_preparation_ms=0.0,
+        t_encoding_ms=(t_exec0 - t_enc0) * 1000.0,
+        t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+        t_mitigation_ms=0.0,
+        t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+    )
     provenance = build_emulator_execution_envelope(
         report=report,
         seed=seed,
@@ -491,6 +529,7 @@ def run_emulator_s2_validation(
         authority_eligible=authority_eligible,
         signer_id=signer_id,
         signed_at=signed_at,
+        timing_breakdown=timing_breakdown,
     )
     return report, provenance
 

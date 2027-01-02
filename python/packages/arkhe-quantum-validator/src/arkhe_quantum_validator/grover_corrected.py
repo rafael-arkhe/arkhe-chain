@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,7 @@ def run_grover(
             f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
         )
 
+    t_prep0 = time.perf_counter()
     qc = build_grover_circuit(n=n, marked=marked, iters=iters)
     pm = generate_preset_pass_manager(
         optimization_level=1,
@@ -130,6 +132,7 @@ def run_grover(
     )
     qc_t = pm.run(qc)
     ops = dict(qc_t.count_ops())
+    t_prep1 = time.perf_counter()
 
     def _build_payload(sim_counts: dict[str, int]) -> dict[str, Any]:
         sim_marked_count = sim_counts.get(marked, 0)
@@ -153,6 +156,7 @@ def run_grover(
         signed_at=signed_at,
         signer_id=_GROVER_SIGNER_ID,
         payload_builder=_build_payload,
+        t_preparation_ms=(t_prep1 - t_prep0) * 1000.0,
     )
     marked_count = counts.get(marked, 0)
     fidelity = marked_count / shots

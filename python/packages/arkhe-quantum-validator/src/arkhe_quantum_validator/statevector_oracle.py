@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +33,8 @@ from arkhe_rf.quantum_envelope import (
     VALID_PROVIDERS,
     VALID_SIGNATURE_ALGORITHMS,
     QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -822,10 +825,33 @@ class NumpyStatevectorOracle:
                 f"FAIL_CLOSED: execution_regime inválido para o oráculo ideal: {execution_regime!r}"
             )
 
+        t_exec0 = time.perf_counter()
         outcome = self.sample(circuit, shots=shots, seed=seed)
+        t_post0 = time.perf_counter()
         merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
         merged_payload.setdefault("counts", dict(outcome.counts))
         merged_payload.setdefault("counts_total", len(outcome.counts))
+        t_post1 = time.perf_counter()
+        merged_payload.setdefault(
+            "timing_breakdown",
+            build_timing_breakdown(
+                t_preparation_ms=0.0,
+                t_encoding_ms=0.0,
+                t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+                t_mitigation_ms=0.0,
+                t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+            ),
+        )
+        merged_payload.setdefault(
+            "codesign_budget",
+            build_codesign_budget(
+                physical_qubits=circuit.num_qubits,
+                logical_qubits=0,
+                code_distance=1,
+                physical_error_rate=0.0,
+                erasure_rate=0.0,
+            ),
+        )
 
         provenance = build_oracle_envelope(
             circuit=circuit,
@@ -881,8 +907,11 @@ class NumpyStatevectorOracle:
         signed_at: str | None = None,
     ) -> CatalogBenchmarkResult:
         """Executa o benchmark de Gerador Quântico de Números Aleatórios (QRNG)."""
+        t_prep0 = time.perf_counter()
         circuit = build_qrng_circuit(num_qubits=num_qubits)
+        t_exec0 = time.perf_counter()
         outcome = self.sample(circuit, shots=shots, seed=seed)
+        t_post0 = time.perf_counter()
 
         shannon_entropy = 0.0
         for count in outcome.counts.values():
@@ -903,6 +932,7 @@ class NumpyStatevectorOracle:
             "ideal_entropy_bits": float(num_qubits),
             "max_abs_uniformity_bias": max_abs_bias,
         }
+        t_post1 = time.perf_counter()
         provenance = build_oracle_envelope(
             circuit=circuit,
             seed=outcome.seed,
@@ -913,6 +943,20 @@ class NumpyStatevectorOracle:
                 **metrics,
                 "counts": dict(outcome.counts),
                 "counts_total": len(outcome.counts),
+                "timing_breakdown": build_timing_breakdown(
+                    t_preparation_ms=(t_exec0 - t_prep0) * 1000.0,
+                    t_encoding_ms=0.0,
+                    t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+                    t_mitigation_ms=0.0,
+                    t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+                ),
+                "codesign_budget": build_codesign_budget(
+                    physical_qubits=circuit.num_qubits,
+                    logical_qubits=0,
+                    code_distance=1,
+                    physical_error_rate=0.0,
+                    erasure_rate=0.0,
+                ),
             },
         )
         return CatalogBenchmarkResult(

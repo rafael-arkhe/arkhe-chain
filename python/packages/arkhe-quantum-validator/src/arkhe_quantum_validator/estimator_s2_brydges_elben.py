@@ -18,6 +18,7 @@ Referências:
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -25,6 +26,8 @@ from typing import Any
 import numpy as np
 from arkhe_rf.quantum_envelope import (
     QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -364,6 +367,7 @@ def estimate_s2_with_envelope(
             f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
         )
 
+    t_exec0 = time.perf_counter()
     result = estimate_purity_randomized_pauli(
         circuit,
         qubits_A,
@@ -374,6 +378,7 @@ def estimate_s2_with_envelope(
         shots_per_shadow=shots_per_shadow,
         seed=seed,
     )
+    t_post0 = time.perf_counter()
 
     openqasm3 = qasm3_dumps(circuit)
     if not openqasm3.endswith("\n"):
@@ -392,6 +397,23 @@ def estimate_s2_with_envelope(
     )
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
     sdk_version = f"qiskit=={qiskit.__version__};numpy=={np.__version__}"
+    t_post1 = time.perf_counter()
+
+    physical_qubits = max(1, int(getattr(circuit, "num_qubits", len(qubits_A))))
+    timing_breakdown = build_timing_breakdown(
+        t_preparation_ms=0.0,
+        t_encoding_ms=0.0,
+        t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+        t_mitigation_ms=0.0,
+        t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+    )
+    codesign_budget = build_codesign_budget(
+        physical_qubits=physical_qubits,
+        logical_qubits=0,
+        code_distance=1,
+        physical_error_rate=0.0,
+        erasure_rate=0.0,
+    )
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
@@ -418,6 +440,8 @@ def estimate_s2_with_envelope(
             "qubits_A": list(qubits_A),
             "shots_per_shadow": shots_per_shadow,
             "estimator": "brydges_elben_2body_swap",
+            "timing_breakdown": timing_breakdown,
+            "codesign_budget": codesign_budget,
         },
     }
 

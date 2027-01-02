@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,8 @@ from typing import Any
 import qiskit
 from arkhe_rf.quantum_envelope import (
     QuantumEnvelopeError,
+    build_codesign_budget,
+    build_timing_breakdown,
     compute_provenance_payload_sha256,
     validate_quantum_execution_envelope,
 )
@@ -193,14 +196,18 @@ def build_513_execution_envelope(
     if not isinstance(signer_id, str) or not signer_id.strip():
         raise StatevectorOracleError("FAIL_CLOSED: signer_id obrigatório e não vazio.")
 
+    t_enc0 = time.perf_counter()
     circuit = build_513_logical_state(logical_bit=logical_bit) if qc is None else qc
+    t_exec0 = time.perf_counter()
     stabilizer_results = verify_513_stabilizers(circuit, logical_bit=logical_bit)
+    t_post0 = time.perf_counter()
     all_pass = all(entry["pass"] for entry in stabilizer_results.values())
 
     openqasm3 = circuit_513_to_openqasm3(circuit)
     circuit_hash = hashlib.sha256(openqasm3.encode("utf-8")).hexdigest()
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
     sdk_version = f"qiskit=={qiskit.__version__}"
+    t_post1 = time.perf_counter()
 
     merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
     merged_payload.setdefault("code", "[[5,1,3]]")
@@ -209,6 +216,29 @@ def build_513_execution_envelope(
     merged_payload.setdefault("gate_count", len(circuit.data))
     merged_payload.setdefault("all_stabilizers_pass", all_pass)
     merged_payload.setdefault("stabilizers", stabilizer_results)
+    merged_payload.setdefault(
+        "timing_breakdown",
+        build_timing_breakdown(
+            t_preparation_ms=0.0,
+            t_encoding_ms=(t_exec0 - t_enc0) * 1000.0,
+            t_execution_ms=(t_post0 - t_exec0) * 1000.0,
+            t_mitigation_ms=0.0,
+            t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+        ),
+    )
+    merged_payload.setdefault(
+        "codesign_budget",
+        build_codesign_budget(
+            physical_qubits=5,
+            logical_qubits=1,
+            code_distance=3,
+            logical_cycle_time_us=None,
+            decoder_latency_us=None,
+            physical_error_rate=0.0,
+            erasure_rate=0.0,
+            realtime_decode_feasible=False,
+        ),
+    )
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
