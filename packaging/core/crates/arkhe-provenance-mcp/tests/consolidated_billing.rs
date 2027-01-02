@@ -12,7 +12,8 @@
 use arkhe_platform::{
     sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, LedgerMeterEvent,
     OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
-    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount,
+    MAX_STRIPE_WEBHOOK_SIGNATURES, OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
     CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
@@ -2217,4 +2218,99 @@ async fn poisoned_billing_ledger_returns_http_503_and_worker_fails_closed_withou
     assert_eq!(report.flushed, 0);
     assert_eq!(report.failed, 1);
     assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn stripe_webhook_rejects_malformed_overflow_duplicate_and_excess_signatures() {
+    let webhook_secret = "whsec_hardening_test_secret";
+    let (stripe_billing, stripe_checkout) = make_commercial_configs(webhook_secret);
+    let ledger = Arc::new(BillingLedger::default());
+    let mock_stripe = Arc::new(MockStripeClient::new(0));
+
+    let state = AppState {
+        cloud: CloudState {
+            stripe_billing: Some(stripe_billing),
+            stripe_checkout: Some(stripe_checkout),
+            stripe_client: Some(mock_stripe),
+            billing_ledger: Some(ledger),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let metrics = state.cloud.metrics.clone();
+    let addr = spawn_server(state).await;
+
+    let payload = serde_json::to_string(&json!({
+        "id": "evt_hardening_001",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "customer": "cus_hardening_1",
+                "subscription": "sub_hardening_1",
+                "metadata": { "tenant_id": "acme", "plan_tier": "pro" }
+            }
+        }
+    }))
+    .unwrap();
+
+    let now = now_unix();
+    let valid_sig_header = sign_stripe_webhook_payload(webhook_secret, now, payload.as_bytes());
+    let valid_v1 = valid_sig_header
+        .split(',')
+        .find_map(|part| part.strip_prefix("v1="))
+        .unwrap()
+        .to_string();
+    let dummy_v1 = "aa".repeat(32);
+
+    let wrapped_ts = now.wrapping_sub(i64::MIN);
+    let mut excess_v1_parts = vec![format!("t={now}")];
+    for _ in 0..MAX_STRIPE_WEBHOOK_SIGNATURES {
+        excess_v1_parts.push(format!("v1={dummy_v1}"));
+    }
+    excess_v1_parts.push(format!("v1={valid_v1}"));
+    let excess_v1_header = excess_v1_parts.join(",");
+
+    let rejected_cases = [
+        ("i64::MIN timestamp", format!("t={},v1={dummy_v1}", i64::MIN)),
+        (
+            "now.wrapping_sub(i64::MIN) timestamp",
+            format!("t={wrapped_ts},v1={dummy_v1}"),
+        ),
+        (
+            "duplicate t= field with valid v1",
+            format!("t={now},t={now},v1={valid_v1}"),
+        ),
+        (
+            "malformed non-hex v1 alongside valid v1",
+            format!("t={now},v1=zzzz,v1={valid_v1}"),
+        ),
+        (
+            "uppercase hex v1 alongside valid v1",
+            format!("t={now},v1={},v1={valid_v1}", valid_v1.to_ascii_uppercase()),
+        ),
+        ("excess v1 signatures (>16)", excess_v1_header),
+    ];
+
+    for (idx, (label, header)) in rejected_cases.iter().enumerate() {
+        let (status, body) = http_request(
+            &addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[
+                ("Content-Type", "application/json"),
+                ("Stripe-Signature", header),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "caso '{label}' deveria retornar HTTP 401 sem panic; body={body}"
+        );
+        assert_eq!(
+            metrics.webhook_rejected.load(Ordering::Relaxed),
+            (idx + 1) as u64,
+            "caso '{label}' deveria incrementar webhook_rejected"
+        );
+    }
 }
