@@ -39,7 +39,6 @@
     "@arkhe/offline-web-policy": "workspace:*",
     "@arkhe/preflight-a11y": "workspace:*",
     "@arkhe/tokens": "workspace:*",
-    "@arkhe/ui": "file:../../vendor/arkhe-ui-0.1.0.tgz",
     "@google/genai": "^2.4.0",
     "d3": "^7.9.0",
     "express": "^5.1.0",

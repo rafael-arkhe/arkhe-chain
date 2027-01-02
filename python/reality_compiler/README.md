@@ -4,11 +4,11 @@ Implementação canônica única do Reality Compiler (`REALITY-COMPILER-ARCHITEC
 
 O catálogo normativo `CANONICAL_RC_CATALOG` (`RC-M01..M12`, `RC-I01..I16`, `RC-T001..T016`, `RC-AC01..AC25`) é definido em [`ir_contracts.py`](./ir_contracts.py) e reexportado por [`__init__.py`](./__init__.py).
 
-## Catálogo de Perfis `RealityIR.Physical` — Domínio EMW (Frentes 1–7)
+## Catálogo de Perfis `RealityIR.Physical` — Domínio EMW (6/6 Famílias Canônicas: Frentes 1–7 e 9–11)
 
-### Frentes 1–7 — Ativas e Protegidas por Gate `python -O` no CI
+### Frentes 1–7 e 9–11 — Ativas e Protegidas por Gate `python -O` no CI
 
-Os perfis executáveis e validadores fail-closed das Frentes 1–7 estão implementados em `python/reality_compiler/` e executam sob `python -O` no job `reality-compiler-tests` de [`.github/workflows/python-monorepo-ci.yml`](../../.github/workflows/python-monorepo-ci.yml):
+Os perfis executáveis e validadores fail-closed das Frentes 1–7 e 9–11 estão implementados em `python/reality_compiler/` e executam sob `python -O` no job `reality-compiler-tests` de [`.github/workflows/python-monorepo-ci.yml`](../../.github/workflows/python-monorepo-ci.yml):
 
 | Frente(s) | Escopo / Perfil `RealityIR.Physical` | Módulo(s) | Suíte(s) de Teste (`python -O`) |
 | --- | --- | --- | --- |

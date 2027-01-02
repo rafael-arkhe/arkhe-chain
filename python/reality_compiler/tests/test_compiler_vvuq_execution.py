@@ -831,3 +831,221 @@ def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
                 authorization=auth,
                 required_scope="actuator:lab",
             )
+
+
+def test_verified_compiler_rejects_control_chars_in_model_id_expression_and_approximations() -> (
+    None
+):
+    """Rejeita fail-closed \\n, \\r e controles ASCII em model_id, expression e declared_approximations."""
+    compiler = VerifiedCompiler()
+
+    # Injeção OpenQASM 3 via newline/CR/NUL em model_id ou expression
+    injected_specs = (
+        ModelSpec(
+            model_id="mdl-qasm-1\nx q[0];",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-cr\rx q[0];",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-nl",
+            name="SafeModel",
+            expression="2.0 * x\n+ 1.0",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-cr",
+            name="SafeModel",
+            expression="2.0 * x\r+ 1.0",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-del",
+            name="SafeModel",
+            expression="2.0 * x\x7f",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+    )
+
+    for bad_spec in injected_specs:
+        with pytest.raises(CompilationVerificationError):
+            compiler.compile(bad_spec, CompilationTarget.OPENQASM_3)
+
+    # Caracteres de controle em declared_approximations
+    for bad_approx in ("approx\nline2", "approx\rcr", "approx\x00nul", "approx\x1fctl"):
+        approx_spec = ModelSpec(
+            model_id="mdl-approx-ctl",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+            uses_approximation=True,
+            declared_approximations=(bad_approx,),
+        )
+        with pytest.raises(UndeclaredApproximationError):
+            compiler.compile(approx_spec, CompilationTarget.OPENQASM_3)
+
+
+def test_verified_compiler_rejects_bool_in_numeric_fields_and_qubits() -> None:
+    """Rejeita fail-closed bool em parâmetros, limites, qubits, tolerâncias, incerteza e amostras."""
+    compiler = VerifiedCompiler()
+
+    bool_specs: list[tuple[ModelSpec, CompilationTarget]] = [
+        (
+            ModelSpec(
+                model_id="mdl-bool-param",
+                name="BoolParamModel",
+                expression="k * x",
+                parameters=(("k", True),),  # type: ignore[arg-type]
+                domain_min=0.0,
+                domain_max=2.0,
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-dmin",
+                name="BoolDomainMinModel",
+                expression="2.0 * x",
+                domain_min=False,  # type: ignore[arg-type]
+                domain_max=2.0,
+            ),
+            CompilationTarget.FMI_3_0_2,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-dmax",
+                name="BoolDomainMaxModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.FMI_3_0_2,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-qubits",
+                name="BoolQubitsModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                qubits=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.OPENQASM_3,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-maxerr",
+                name="BoolMaxErrModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                max_verification_error=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-mincov",
+                name="BoolMinCovModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                min_validation_coverage=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-uband",
+                name="BoolUncertaintyModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                uncertainty_band=False,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-sample",
+                name="BoolSampleModel",
+                expression="x",
+                domain_min=0.0,
+                domain_max=2.0,
+                reference_samples=((True, 1.0),),  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+    ]
+
+    for bad_spec, target in bool_specs:
+        with pytest.raises(CompilationVerificationError):
+            compiler.compile(bad_spec, target)
+
+
+def test_verified_compiler_source_digest_commits_approximations() -> None:
+    """source_digest_sha256 deve mudar obrigatoriamente quando uses_approximation ou declared_approximations mudam."""
+    compiler = VerifiedCompiler()
+
+    exact_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=False,
+        declared_approximations=(),
+    )
+    approx_a_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("linearizacao_pequenos_angulos",),
+    )
+    approx_b_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("linearizacao_pequenos_angulos", "sem_atrito"),
+    )
+
+    exact_compiled = compiler.compile(exact_spec, CompilationTarget.MODELICA)
+    approx_a_compiled = compiler.compile(approx_a_spec, CompilationTarget.MODELICA)
+    approx_b_compiled = compiler.compile(approx_b_spec, CompilationTarget.MODELICA)
+
+    assert (
+        exact_compiled.receipt.source_digest_sha256
+        != approx_a_compiled.receipt.source_digest_sha256
+    )
+    assert (
+        approx_a_compiled.receipt.source_digest_sha256
+        != approx_b_compiled.receipt.source_digest_sha256
+    )
+    assert (
+        exact_compiled.receipt.source_digest_sha256
+        != approx_b_compiled.receipt.source_digest_sha256
+    )
