@@ -32,7 +32,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 
 use crate::pqc_transport::{
-    derive_wireguard_pq_psk, PqcTransportPolicy, WireGuardPqcPsk, ENV_OMNINODE_PQC_STRICT,
+    derive_wireguard_pq_psk, PqcTransportError, PqcTransportPolicy, WireGuardPqcPsk,
 };
 
 /// Variáveis de ambiente que identificam runtimes stateless proibidos para Domínio B.
@@ -1827,23 +1827,14 @@ impl PrivacyOverlayPolicy {
             None
         };
 
-        let pqc_policy = match lookup(ENV_OMNINODE_PQC_STRICT) {
-            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "false" | "0" => PqcTransportPolicy::hybrid_preferred(),
-                "true" | "1" => PqcTransportPolicy::pqc_strict(),
-                other => {
-                    return Err(OverlayError::InvalidPolicy(format!(
-                        "{ENV_OMNINODE_PQC_STRICT} inválido ('{other}'): use true/false ou 1/0"
-                    )));
-                }
-            },
-            Err(std::env::VarError::NotPresent) => PqcTransportPolicy::hybrid_preferred(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(OverlayError::InvalidPolicy(format!(
-                    "{ENV_OMNINODE_PQC_STRICT} contém bytes UTF-8 inválidos"
-                )));
-            }
-        };
+        let pqc_policy = PqcTransportPolicy::from_env_with_lookup(|var| match lookup(var) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(PqcTransportError::InvalidConfig(
+                format!("{var} contém bytes UTF-8 inválidos"),
+            )),
+        })
+        .map_err(|err| OverlayError::InvalidPolicy(err.to_string()))?;
 
         let wireguard_pqc_psk_configured = match lookup("OMNINODE_WG_PQC_PSK_CONFIGURED") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
