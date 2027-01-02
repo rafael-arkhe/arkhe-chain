@@ -490,67 +490,151 @@ class EpisodeOutputContract:
             raise ValueError(f"schema_version inválido: {self.schema_version!r}")
         if not isinstance(self.backend, str) or not self.backend.strip():
             raise ValueError("backend deve ser string não vazia.")
+        if not isinstance(self.input_contract, EpisodeInputContract):
+            raise ValueError("input_contract deve ser instância de EpisodeInputContract.")
+        if not isinstance(self.failsafe, FailsafeSummary):
+            raise ValueError("failsafe deve ser instância de FailsafeSummary.")
+        if not isinstance(self.telemetry, tuple) or not all(
+            isinstance(sample, TelemetrySample) for sample in self.telemetry
+        ):
+            raise ValueError("telemetry deve ser tupla de TelemetrySample.")
         _require_strict_int(self.steps_executed, "steps_executed", minimum=1)
+        if self.steps_executed != self.input_contract.steps:
+            raise ValueError(
+                f"steps_executed ({self.steps_executed}) difere de "
+                f"input_contract.steps ({self.input_contract.steps})."
+            )
         if len(self.telemetry) != self.steps_executed:
             raise ValueError(
                 f"len(telemetry) ({len(self.telemetry)}) difere de steps_executed ({self.steps_executed})."
             )
-        _require_finite_float(self.mean_position_error_m, "mean_position_error_m", minimum=0.0)
-        _require_finite_float(self.max_position_error_m, "max_position_error_m", minimum=0.0)
+        for expected_step, sample in enumerate(self.telemetry):
+            if sample.step != expected_step:
+                raise ValueError(
+                    f"Telemetria fora de ordem ou descontínua no índice {expected_step}: "
+                    f"recebido step={sample.step}."
+                )
+        mean_err = _require_finite_float(
+            self.mean_position_error_m, "mean_position_error_m", minimum=0.0
+        )
+        max_err = _require_finite_float(
+            self.max_position_error_m, "max_position_error_m", minimum=0.0
+        )
+        if max_err + 1e-6 < mean_err:
+            raise ValueError(
+                f"max_position_error_m ({max_err}) não pode ser menor que "
+                f"mean_position_error_m ({mean_err})."
+            )
         _require_finite_float(self.max_tilt_observed_rad, "max_tilt_observed_rad", minimum=0.0)
         object.__setattr__(
             self, "final_position_m", _require_vec(self.final_position_m, "final_position_m", 3)
         )
-        if not isinstance(self.input_contract, EpisodeInputContract):
-            raise ValueError("input_contract deve ser instância válida de EpisodeInputContract.")
-        if not isinstance(self.failsafe, FailsafeSummary):
-            raise ValueError("failsafe deve ser instância válida de FailsafeSummary.")
         if (
             not isinstance(self.episode_sha256, str)
             or _SHA256_HEX_RE.fullmatch(self.episode_sha256) is None
         ):
             raise ValueError(
-                "episode_sha256 deve corresponder ao padrão hexadecimal SHA-256 ^[0-9a-f]{64}$."
+                "episode_sha256 deve ser hash SHA-256 hexadecimal minúsculo de 64 caracteres."
             )
 
-        expected_injected = self.input_contract.link_loss_step is not None
-        if self.failsafe.injected != expected_injected:
-            raise ValueError(
-                "EpisodeOutputContract inconsistente: failsafe.injected "
-                f"({self.failsafe.injected}) difere de "
-                f"(input_contract.link_loss_step is not None) ({expected_injected})."
-            )
-        if self.failsafe.link_loss_step != self.input_contract.link_loss_step:
-            raise ValueError(
-                "EpisodeOutputContract inconsistente: failsafe.link_loss_step "
-                f"({self.failsafe.link_loss_step}) difere de "
-                f"input_contract.link_loss_step ({self.input_contract.link_loss_step})."
-            )
-
-        if self.failsafe.thrust_cutoff_verified:
-            loss_step = self.failsafe.link_loss_step
-            if loss_step is None:
+        # Invariante cruzado fail-closed: input_contract <-> failsafe <-> telemetry
+        expected_loss_step = self.input_contract.link_loss_step
+        if expected_loss_step is None:
+            if self.failsafe.injected:
                 raise ValueError(
-                    "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
-                    "com link_loss_step=None."
+                    "EpisodeOutputContract inconsistente: input_contract.link_loss_step=None "
+                    "com failsafe.injected=True."
                 )
-            post_loss = [sample for sample in self.telemetry if sample.step >= loss_step]
-            if not post_loss:
-                raise ValueError(
-                    "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
-                    f"sem amostras de telemetria pós-link_loss_step ({loss_step})."
-                )
-            for sample in post_loss:
-                if not sample.failsafe_triggered:
+            for sample in self.telemetry:
+                if not sample.link_active or sample.failsafe_triggered:
                     raise ValueError(
-                        "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
-                        f"com failsafe_triggered=False no passo {sample.step} (>= {loss_step})."
+                        "EpisodeOutputContract inconsistente: telemetria sinaliza perda de enlace "
+                        f"no passo {sample.step} com input_contract.link_loss_step=None."
                     )
-                if any(rpm != 0.0 for rpm in sample.commanded_rpm):
+        else:
+            if not self.failsafe.injected:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: input_contract.link_loss_step="
+                    f"{expected_loss_step} exige failsafe.injected=True."
+                )
+            if self.failsafe.link_loss_step != expected_loss_step:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.link_loss_step "
+                    f"({self.failsafe.link_loss_step}) difere de input_contract.link_loss_step "
+                    f"({expected_loss_step})."
+                )
+            if expected_loss_step >= self.steps_executed:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: link_loss_step "
+                    f"({expected_loss_step}) deve ser < steps_executed ({self.steps_executed})."
+                )
+            if (
+                self.failsafe.first_cutoff_step is not None
+                and self.failsafe.first_cutoff_step >= self.steps_executed
+            ):
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.first_cutoff_step "
+                    f"({self.failsafe.first_cutoff_step}) deve ser < steps_executed "
+                    f"({self.steps_executed})."
+                )
+
+            for sample in self.telemetry[:expected_loss_step]:
+                if not sample.link_active or sample.failsafe_triggered:
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: falha de enlace antecipada "
+                        f"no passo {sample.step} antes de link_loss_step={expected_loss_step}."
+                    )
+
+            post_loss = self.telemetry[expected_loss_step:]
+            observed_max_rpm = max(max(sample.commanded_rpm) for sample in post_loss)
+            observed_first_cutoff = next(
+                (sample.step for sample in post_loss if max(sample.commanded_rpm) == 0.0),
+                None,
+            )
+            all_post_loss_latched = all(
+                (not sample.link_active) and sample.failsafe_triggered for sample in post_loss
+            )
+
+            if self.failsafe.first_cutoff_step != observed_first_cutoff:
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.first_cutoff_step "
+                    f"({self.failsafe.first_cutoff_step}) difere da telemetria "
+                    f"({observed_first_cutoff})."
+                )
+            if self.failsafe.max_rpm_after_link_loss is None or not math.isclose(
+                self.failsafe.max_rpm_after_link_loss,
+                observed_max_rpm,
+                rel_tol=1e-6,
+                abs_tol=1e-6,
+            ):
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: failsafe.max_rpm_after_link_loss "
+                    f"({self.failsafe.max_rpm_after_link_loss}) difere do máximo observado "
+                    f"na telemetria pós-falha ({observed_max_rpm})."
+                )
+            if self.failsafe.min_altitude_after_link_loss_m is not None:
+                observed_min_alt = min(sample.position_m[2] for sample in post_loss)
+                if not math.isclose(
+                    self.failsafe.min_altitude_after_link_loss_m,
+                    observed_min_alt,
+                    rel_tol=1e-6,
+                    abs_tol=1e-6,
+                ):
+                    raise ValueError(
+                        "EpisodeOutputContract inconsistente: "
+                        "failsafe.min_altitude_after_link_loss_m "
+                        f"({self.failsafe.min_altitude_after_link_loss_m}) difere da telemetria "
+                        f"({observed_min_alt})."
+                    )
+            if self.failsafe.thrust_cutoff_verified:
+                if (
+                    not all_post_loss_latched
+                    or observed_max_rpm != 0.0
+                    or observed_first_cutoff != expected_loss_step
+                ):
                     raise ValueError(
                         "EpisodeOutputContract inconsistente: thrust_cutoff_verified=True "
-                        f"com commanded_rpm != 0.0 ({sample.commanded_rpm}) "
-                        f"no passo {sample.step} (>= {loss_step})."
+                        "contradiz a telemetria pós-perda de enlace."
                     )
 
     @classmethod

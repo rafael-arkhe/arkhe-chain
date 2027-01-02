@@ -601,21 +601,23 @@ def test_fc_profile_schema_enforces_stage5_serial_rx_dshot_and_crossfield_bounds
     assert no_motor_errors, "Ausência de motor_pwm_protocol deve falhar em betaflight_diff_all."
     assert any("motor_protocol" in err for err in no_motor_errors)
 
-    # 4. Apenas DSHOT600 é aceito em paridade com arkhe-fpv-gate; DSHOT150/300/1200 falham fechado
+    # 4. Betaflight exige estritamente DSHOT600; DSHOT150/300/1200 devem falhar em Betaflight
     dshot600_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
     assert dshot600_profile["motor_protocol"] == "DSHOT600"
     assert normalizer.validate_profile(dshot600_profile, normalizer.FC_PROFILE_SCHEMA) == []
 
-    for non_600 in ("DSHOT150", "DSHOT300", "DSHOT1200"):
+    for non_600_dshot in ("DSHOT150", "DSHOT300", "DSHOT1200"):
         diff_dshot = VALID_BETAFLIGHT_DIFF_ALL.replace(
             "set motor_pwm_protocol = DSHOT600",
-            f"set motor_pwm_protocol = {non_600}",
+            f"set motor_pwm_protocol = {non_600_dshot}",
         )
         dshot_profile = normalizer.normalize_diff_all(diff_dshot)
-        assert dshot_profile["motor_protocol"] == non_600
-        dshot_errors = normalizer.validate_profile(dshot_profile, normalizer.FC_PROFILE_SCHEMA)
-        assert dshot_errors, f"Protocolo `{non_600}` deve ser rejeitado (somente DSHOT600)."
-        assert any("motor_protocol" in err for err in dshot_errors)
+        assert dshot_profile["motor_protocol"] == non_600_dshot
+        non_600_errors = normalizer.validate_profile(dshot_profile, normalizer.FC_PROFILE_SCHEMA)
+        assert non_600_errors, (
+            f"Betaflight deve rejeitar `{non_600_dshot}` em paridade com BF_MOTOR_PWM_PROTOCOL."
+        )
+        assert any("motor_protocol" in err for err in non_600_errors)
 
     # 5. Desabilitar RX_SERIAL explicitamente (`feature -RX_SERIAL`) deve falhar fail-closed
     diff_rx_serial_disabled = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\nfeature -RX_SERIAL\n"
@@ -2043,3 +2045,81 @@ def test_normalizer_delegates_to_arkhe_fpv_gate_fail_closed(
         assert cli_blocked.returncode != 0
         assert "FAIL_CLOSED:" in cli_blocked.stderr
         assert "BF_AUX_ANGLE_MODE" in cli_blocked.stderr
+
+
+def test_betaflight_requires_dshot600_and_angle_while_inav_retains_dshot_enum() -> None:
+    """Betaflight exige DSHOT600 + ANGLE em qualquer source_format; iNav preserva enum DShot."""
+    # 1. Betaflight diff all: aceita apenas DSHOT600 e rejeita DSHOT150/300/1200
+    bf_valid = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    assert normalizer.validate_profile(bf_valid, normalizer.FC_PROFILE_SCHEMA) == []
+
+    for disallowed_dshot in ("DSHOT150", "DSHOT300", "DSHOT1200"):
+        diff_other = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set motor_pwm_protocol = DSHOT600",
+            f"set motor_pwm_protocol = {disallowed_dshot}",
+        )
+        bf_other = normalizer.normalize_diff_all(diff_other)
+        errors = normalizer.validate_profile(bf_other, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"Betaflight com `{disallowed_dshot}` deve ser rejeitado fail-closed."
+        assert any("motor_protocol" in err for err in errors)
+
+    # 2. Betaflight manual_json e source_format omitido: exigem DSHOT600 e modo ANGLE
+    for source_fmt in ("manual_json", "diff_all", None):
+        bf_manual = copy.deepcopy(bf_valid)
+        if source_fmt is None:
+            bf_manual.pop("source_format", None)
+        else:
+            bf_manual["source_format"] = source_fmt
+        assert normalizer.validate_profile(bf_manual, normalizer.FC_PROFILE_SCHEMA) == []
+
+        # Sem additional_modes (sem ANGLE) deve falhar independentemente de source_format
+        bf_no_angle = copy.deepcopy(bf_manual)
+        bf_no_angle["modes"].pop("additional_modes", None)
+        no_angle_errors = normalizer.validate_profile(bf_no_angle, normalizer.FC_PROFILE_SCHEMA)
+        assert no_angle_errors, (
+            f"Betaflight com source_format={source_fmt!r} sem ANGLE deve falhar fechado."
+        )
+        assert any("modes" in err for err in no_angle_errors)
+
+        # Com additional_modes contendo apenas BEEPER (sem ANGLE) também deve falhar
+        bf_beeper_only = copy.deepcopy(bf_manual)
+        bf_beeper_only["modes"]["additional_modes"] = [
+            {
+                "mode_name": "BEEPER",
+                "aux_channel": "AUX3",
+                "range_start": 1700,
+                "range_end": 2100,
+            }
+        ]
+        beeper_errors = normalizer.validate_profile(bf_beeper_only, normalizer.FC_PROFILE_SCHEMA)
+        assert beeper_errors, (
+            f"Betaflight com source_format={source_fmt!r} sem modo ANGLE deve falhar fechado."
+        )
+        assert any("modes.additional_modes" in err for err in beeper_errors)
+
+        # DSHOT300 em manual_json / diff_all / omitido também deve falhar em Betaflight
+        bf_dshot300 = copy.deepcopy(bf_manual)
+        bf_dshot300["motor_protocol"] = "DSHOT300"
+        dshot300_errors = normalizer.validate_profile(bf_dshot300, normalizer.FC_PROFILE_SCHEMA)
+        assert dshot300_errors, (
+            f"Betaflight com source_format={source_fmt!r} e DSHOT300 deve falhar fechado."
+        )
+        assert any("motor_protocol" in err for err in dshot300_errors)
+
+    # 3. iNav preserva compatibilidade com todo o enum DShot (DSHOT150/300/600/1200) sem exigir ANGLE
+    inav_base = normalizer.normalize_diff_all(VALID_INAV_DIFF_ALL)
+    assert normalizer.validate_profile(inav_base, normalizer.FC_PROFILE_SCHEMA) == []
+
+    for inav_dshot in ("DSHOT150", "DSHOT300", "DSHOT600", "DSHOT1200"):
+        inav_profile = copy.deepcopy(inav_base)
+        inav_profile["source_format"] = "manual_json"
+        inav_profile["motor_protocol"] = inav_dshot
+        inav_profile["modes"].pop("additional_modes", None)
+        assert normalizer.validate_profile(inav_profile, normalizer.FC_PROFILE_SCHEMA) == [], (
+            f"iNav deve preservar compatibilidade com `{inav_dshot}` sem exigir modo ANGLE."
+        )
+
+    # Protocolo legado fora do enum DShot continua rejeitado em iNav
+    inav_pwm = copy.deepcopy(inav_base)
+    inav_pwm["motor_protocol"] = "PWM"
+    assert normalizer.validate_profile(inav_pwm, normalizer.FC_PROFILE_SCHEMA)
