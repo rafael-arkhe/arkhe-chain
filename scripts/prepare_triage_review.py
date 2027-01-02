@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
