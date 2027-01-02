@@ -1,9 +1,14 @@
-import json
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
-from cognition_dependencies import audit_cognition_graph, parse_cargo_tree_packages
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from cognition_dependencies import audit_cognition_graph, parse_cargo_tree_packages  # noqa: E402
+from verify_federation_contract import StrictJsonF01Error, loads_strict_json_object  # noqa: E402
 
 
 def check_boundaries(root: Path) -> list[str]:
@@ -53,10 +58,26 @@ def check_boundaries(root: Path) -> list[str]:
             f"lockfile-integrity: cargo metadata --locked failed (exit {exc.returncode}): {summary}"
         )
     else:
-        metadata = json.loads(raw_metadata)
-        approved = json.loads(
-            (root / "config/cognition-dependencies.json").read_text(encoding="utf-8")
-        )
+        metadata: dict[str, object] | None = None
+        approved: dict[str, object] | None = None
+        try:
+            metadata = loads_strict_json_object(
+                raw_metadata,
+                context="cargo metadata --format-version 1 --locked",
+            )
+        except (StrictJsonF01Error, ValueError) as exc:
+            bad.append(f"strict-json-f01: cargo metadata inválido: {exc}")
+
+        try:
+            approved = loads_strict_json_object(
+                (root / "config/cognition-dependencies.json").read_text(encoding="utf-8"),
+                context="config/cognition-dependencies.json",
+            )
+        except (StrictJsonF01Error, ValueError) as exc:
+            bad.append(f"strict-json-f01: config/cognition-dependencies.json inválido: {exc}")
+
+        if metadata is None or approved is None:
+            return bad
         active_packages: set[tuple[str, str]] = set()
         if cognition_crates:
             tree_cmd = [
@@ -88,15 +109,11 @@ def check_boundaries(root: Path) -> list[str]:
             else:
                 active_packages = parse_cargo_tree_packages(raw_tree)
                 bad.extend(
-                    audit_cognition_graph(
-                        metadata, approved, root, active_packages=active_packages
-                    )
+                    audit_cognition_graph(metadata, approved, root, active_packages=active_packages)
                 )
         else:
             bad.extend(
-                audit_cognition_graph(
-                    metadata, approved, root, active_packages=active_packages
-                )
+                audit_cognition_graph(metadata, approved, root, active_packages=active_packages)
             )
 
     return bad
