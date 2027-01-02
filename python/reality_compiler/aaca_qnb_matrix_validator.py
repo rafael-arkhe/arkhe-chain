@@ -53,7 +53,7 @@ AACA_QNB_SCHEMA_VERSION = "arkhe.aaca.qnb_experiment_matrix.v0.1"
 AACA_QNB_EXPECTED_STATUS = "NORMATIVE_CLOSED_MATRIX"
 AACA_QNB_PROFILE_ID = "aaca_qnb_d02_statistical_cross_validator"
 AACA_QNB_DOMAIN_PROFILE_CODE = "D02"
-AACA_QNB_EXPECTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
+AACA_QNB_EXPECTED_EXPERIMENT_IDS: tuple[str, ...] = tuple(f"QNB-BENCH-{i:02d}" for i in range(1, 9))
 AACA_QNB_EXPECTED_SUBDOMAIN_IDS: tuple[str, ...] = tuple(f"QNB-{i:02d}" for i in range(1, 9))
 AACA_QNB_EXPECTED_PROTOCOL_IDS: tuple[str, ...] = tuple(f"QNB-EXP-{i:02d}" for i in range(1, 6))
 AACA_QNB_EXPECTED_INTEGRATION_DOMAINS: tuple[str, ...] = ("D02", "D03", "D04", "D11")
@@ -367,15 +367,24 @@ class AacaQnbMatrixValidator:
         if len(experiments) != len(AACA_QNB_EXPECTED_EXPERIMENT_IDS):
             _fail_matrix(
                 f"$.experiments deve conter exatamente {len(AACA_QNB_EXPECTED_EXPERIMENT_IDS)} "
-                f"experimentos (QNB-01..QNB-08)."
+                f"experimentos (QNB-BENCH-01..QNB-BENCH-08)."
             )
 
+        valid_subdomains = set(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)
         seen_ids: list[str] = []
         for idx, raw_exp in enumerate(experiments):
             exp_path = f"$.experiments[{idx}]"
             exp = _require_mapping(raw_exp, exp_path)
             exp_id = _require_non_empty_str(exp.get("experiment_id"), f"{exp_path}.experiment_id")
             seen_ids.append(exp_id)
+            subdomain_id = _require_non_empty_str(
+                exp.get("subdomain_id"), f"{exp_path}.subdomain_id"
+            )
+            if subdomain_id not in valid_subdomains:
+                _fail_matrix(
+                    f"{exp_path}.subdomain_id={subdomain_id!r} fora da matriz fechada "
+                    f"{list(AACA_QNB_EXPECTED_SUBDOMAIN_IDS)}."
+                )
             if exp.get("domain_profile_ref") != AACA_QNB_DOMAIN_PROFILE_CODE:
                 _fail_matrix(
                     f"{exp_path}.domain_profile_ref deve ser {AACA_QNB_DOMAIN_PROFILE_CODE!r}."
@@ -704,7 +713,7 @@ class AacaQnbMatrixValidator:
                     "FAIL_CLOSED (QNB-I01): metadado sintético/teórico oculto em registro empírico."
                 )
 
-        # Localiza a entrada fechada QNB-01..QNB-08
+        # Localiza a entrada fechada QNB-BENCH-01..QNB-BENCH-08
         entry: Mapping[str, Any] | None = None
         for candidate in matrix["experiments"]:
             if candidate["experiment_id"] == profile.experiment_id:
@@ -712,7 +721,8 @@ class AacaQnbMatrixValidator:
                 break
         if entry is None:
             _fail_matrix(
-                f"experiment_id {profile.experiment_id!r} não pertence à matriz fechada QNB-01..QNB-08."
+                f"experiment_id {profile.experiment_id!r} não pertence à matriz fechada "
+                "QNB-BENCH-01..QNB-BENCH-08."
             )
 
         # QNB-I05: valida aderência estrita ao envelope físico/estatístico D02
