@@ -13280,3 +13280,69 @@ def test_model_passport_validation_error_normalizes_none_invariant() -> None:
 
     err_arch = ModelPassportValidationError("falha ARCH-G1", invariant="ARCH-G1")
     assert err_arch.invariant == "ARCH-G1"
+
+
+def test_evaluator_key_registry_and_pubkey_derivation_reject_non_canonical_hex_f01() -> None:
+    """Consumidor F0.1: EvaluatorKeyRegistry e pubkey_hex_from_private_hex rejeitam whitespace e hex maiúsculo."""
+    from arkhe_runtime.eval_receipt import (
+        EvaluationReceiptError,
+        pubkey_hex_from_private_hex,
+    )
+
+    # Chaves Ed25519 canônicas determinísticas com letras a-f em privada e pública
+    trusted_priv = "ab" * 32
+    trusted_pub = pubkey_hex_from_private_hex(trusted_priv)
+    assert trusted_pub.upper() != trusted_pub
+
+    revoked_priv = "cd" * 32
+    revoked_pub = pubkey_hex_from_private_hex(revoked_priv)
+    assert revoked_pub.upper() != revoked_pub
+
+    # 1. pubkey_hex_from_private_hex rejeita whitespace nas bordas e hex maiúsculo
+    for bad_priv in (
+        f"   {trusted_priv}",
+        f"{trusted_priv}   ",
+        f"\t{trusted_priv}",
+        f"{trusted_priv}\n",
+        trusted_priv.upper(),
+    ):
+        with pytest.raises(EvaluationReceiptError) as exc_priv:
+            pubkey_hex_from_private_hex(bad_priv)
+        assert exc_priv.value.reason == "invalid_private_key"
+
+    # 2. EvaluatorKeyRegistry.pin_key rejeita whitespace nas bordas e hex maiúsculo
+    registry = EvaluatorKeyRegistry()
+    for bad_pub in (
+        f"   {trusted_pub}",
+        f"{trusted_pub}   ",
+        f"\t{trusted_pub}",
+        f"{trusted_pub}\n",
+        trusted_pub.upper(),
+    ):
+        with pytest.raises(EvaluationReceiptError) as exc_pin:
+            registry.pin_key(bad_pub)
+        assert exc_pin.value.reason == "invalid_evaluator_pubkey"
+
+    # 3. is_trusted e is_revoked retornam True apenas para hex canônico estrito e False para variantes não-canônicas
+    registry.pin_key(trusted_pub)
+    registry.revoke_key(revoked_pub)
+    assert registry.is_trusted(trusted_pub) is True
+    assert registry.is_revoked(revoked_pub) is True
+
+    for bad_trusted in (
+        f"   {trusted_pub}",
+        f"{trusted_pub}   ",
+        f"\t{trusted_pub}",
+        f"{trusted_pub}\n",
+        trusted_pub.upper(),
+    ):
+        assert registry.is_trusted(bad_trusted) is False
+
+    for bad_revoked in (
+        f"   {revoked_pub}",
+        f"{revoked_pub}   ",
+        f"\t{revoked_pub}",
+        f"{revoked_pub}\n",
+        revoked_pub.upper(),
+    ):
+        assert registry.is_revoked(bad_revoked) is False
