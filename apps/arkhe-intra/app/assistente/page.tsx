@@ -376,7 +376,7 @@ export default function Assistant() {
                       padding: '6px 10px',
                       borderRadius: 6,
                       border: isSelected
-                        ? '2px solid var(--accent, #3755c3)'
+                        ? '2px solid var(--accent, var(--arkhe-primary))'
                         : '1px solid var(--arkhe-border-strong, #64748b)',
                     }}
                   >
@@ -482,16 +482,16 @@ export default function Assistant() {
                       marginBottom: 10,
                       padding: '10px 12px',
                       borderRadius: 6,
-                      border: '1px solid #760009',
-                      background: '#fff5f5',
-                      color: '#760009',
+                      border: '1px solid var(--danger)',
+                      background: 'var(--status-error-bg)',
+                      color: 'var(--status-error-fg)',
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                       <AlertOctagon size={16} aria-hidden="true" />
                       <span>DPG · S1 {message.dpgReject.code}</span>
                     </div>
-                    <p style={{ margin: '6px 0 0', color: '#760009' }}>{message.dpgReject.reason_pt_br}</p>
+                    <p style={{ margin: '6px 0 0', color: 'var(--status-error-fg)' }}>{message.dpgReject.reason_pt_br}</p>
                   </div>
                 ) : null}
 
@@ -769,7 +769,7 @@ export default function Assistant() {
                         style={{
                           padding: '8px 10px',
                           borderRadius: 6,
-                          border: edge.polarity === 'NEG' ? '1px solid #760009' : '1px solid var(--arkhe-border-strong, #64748b)',
+                          border: edge.polarity === 'NEG' ? '1px solid var(--danger)' : '1px solid var(--arkhe-border-strong, #64748b)',
                           fontSize: 12,
                         }}
                       >

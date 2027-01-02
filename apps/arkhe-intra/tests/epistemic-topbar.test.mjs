@@ -41,8 +41,8 @@ test('resolveOperationalProfile e createFailClosedEpistemicTopBarState preservam
   const recovery = createFailClosedEpistemicTopBarState({
     tau: 'VERIFIED',
     freezeGate: 'AUTHORIZED',
-    bitLlmStatus: 'REACHABLE_LOCAL',
-    operationalProfile: 'RECOVERY',
+    bitLlmStatus: 'ONLINE',
+    recoveryMode: true,
   });
   assert.equal(recovery.operationalProfile, 'RECOVERY');
   assert.equal(recovery.mutatingActionsLocked, true);
@@ -50,7 +50,7 @@ test('resolveOperationalProfile e createFailClosedEpistemicTopBarState preservam
   const localOnline = createFailClosedEpistemicTopBarState({
     tau: 'VERIFIED',
     freezeGate: 'AUTHORIZED',
-    bitLlmStatus: 'REACHABLE_LOCAL',
+    bitLlmStatus: 'ONLINE',
   });
   assert.equal(localOnline.operationalProfile, 'LOCAL_ONLINE');
   assert.equal(localOnline.mutatingActionsLocked, false);

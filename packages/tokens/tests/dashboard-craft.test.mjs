@@ -2572,3 +2572,80 @@ test('contrato Camada 1/Camada 2: nenhum token --craft-* em Camada 2 emite #hex 
     );
   }
 });
+
+test('slop-gate.mjs --strict falha fechado ao detectar hex não contratado em style={{ ... }} de componente .tsx', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const badFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-hex-bad-'));
+  try {
+    writeFileSync(
+      join(badFixtureDir, 'AlertBanner.tsx'),
+      [
+        'export function AlertBanner({ message }: { message: string }) {',
+        "  return <p style={{ color: '#760009' }}>{message}</p>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictBad = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combinedBad = `${strictBad.stdout}\n${strictBad.stderr}`;
+    assert.notEqual(
+      strictBad.status,
+      0,
+      `slop-gate --strict deve falhar fechado diante de style={{ color: '#760009' }} em .tsx; stdout=${strictBad.stdout} stderr=${strictBad.stderr}`,
+    );
+    assert.match(strictBad.stdout, /hardcoded:\s*1\b/, 'slop-gate deve contabilizar hardcoded: 1 para hex inline em .tsx');
+    assert.match(
+      strictBad.stdout,
+      /distinct_uncontracted_hex:\s*1\b/,
+      'slop-gate deve contabilizar distinct_uncontracted_hex: 1 para hex inline em .tsx',
+    );
+    assert.match(
+      combinedBad,
+      /G1:REJECTED_TOKEN_VIOLATION/,
+      'hex não contratado em style={{ ... }} de .tsx deve acionar G1:REJECTED_TOKEN_VIOLATION',
+    );
+  } finally {
+    rmSync(badFixtureDir, { recursive: true, force: true });
+  }
+
+  const goodFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-hex-good-'));
+  try {
+    writeFileSync(
+      join(goodFixtureDir, 'AlertBanner.tsx'),
+      [
+        'export function AlertBanner({ message }: { message: string }) {',
+        "  return <p style={{ color: 'var(--status-error-fg)', background: 'var(--status-error-bg)', border: '1px solid var(--danger)' }}>{message}</p>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      strictGood.status,
+      0,
+      `slop-gate --strict deve aprovar componente .tsx com variáveis contratadas; stdout=${strictGood.stdout} stderr=${strictGood.stderr}`,
+    );
+    assert.match(strictGood.stdout, /hardcoded:\s*0\b/, 'componente .tsx contratado deve manter hardcoded: 0');
+    assert.match(
+      strictGood.stdout,
+      /distinct_uncontracted_hex:\s*0\b/,
+      'componente .tsx contratado deve manter distinct_uncontracted_hex: 0',
+    );
+  } finally {
+    rmSync(goodFixtureDir, { recursive: true, force: true });
+  }
+});

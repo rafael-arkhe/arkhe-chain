@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(SOPHIA_USE_OPENMP "Habilitar OpenMP" ON)
 option(SOPHIA_HAVE_OPENCV "Habilitar pipeline de visão com OpenCV" OFF)
 
-# Núcleo dos patches #19-22 (header-only)
+# Núcleo dos patches #19-21 (header-only)
 add_library(sophia_patches INTERFACE)
 target_include_directories(sophia_patches INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(sophia_patches INTERFACE -Wall -Wextra)

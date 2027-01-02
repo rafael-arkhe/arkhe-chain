@@ -1,4 +1,4 @@
-"""Release profile v86 (Ferronic, Metasurface, Spinor, Teukolsky, TSVF, Orch-OR)."""
+"""Release profile v86 (Ferronic, Metasurface, Spinor, Teukolsky, TSVF)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _run_v86(argv: list[str]) -> int:
 PROFILE = ReleaseProfile(
     name="v86",
     version="86.0",
-    description="Catedral OS v86 — Ferronic, Metasurface, Spinor Cayley, Teukolsky, TSVF & Orch-OR.",
+    description="Catedral OS v86 — Ferronic, Metasurface, Spinor Cayley, Teukolsky & TSVF.",
     ledger_id="catedral-os-v86",
     invariants=("v86_coherence",),
     theorem_file=str(get_invariant_file("v86", "catedral_os_v86.lean")),
@@ -31,7 +31,6 @@ PROFILE = ReleaseProfile(
         "substrate_ferronic_engine",
         "substrate_metasurface_modulator",
         "substrate_observatory",
-        "substrate_orch_or_consciousness",
         "substrate_spinor_cayley",
         "substrate_teukolsky_propagator",
         "substrate_tsvf_retrocausal",

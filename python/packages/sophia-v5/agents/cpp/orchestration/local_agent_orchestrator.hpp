@@ -1,6 +1,6 @@
 #pragma once
 // Orquestrador de agentes locais (C++).
-// Executa os patches #19–22 em loop, coleta métricas e oferece API local.
+// Executa os patches #19–21 em loop, coleta métricas e oferece API local.
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -13,7 +13,6 @@
 #include "patches/patch_19_unified_field.hpp"
 #include "patches/patch_20_q_coefficient.hpp"
 #include "patches/patch_21_global_brainwave.hpp"
-#include "patches/patch_22_microtubule_qed.hpp"
 
 namespace Sophia::Local {
 
@@ -21,7 +20,6 @@ struct AgentMetrics {
     double psi_C;
     double q_coefficient;
     double global_coherence;
-    double decoherence_time;
     bool in_bounds;
 };
 
@@ -44,7 +42,6 @@ public:
     double getPsiC() const { return unified_field_.psi_C(); }
     double getQCoefficient() const { return q_coefficient_.qValue(); }
     double getGlobalCoherence() const { return brainwave_.globalCoherence(); }
-    double getMicrotubuleDecoherence() const { return microtubule_qed_.decoherenceTime(); }
 
     // Executa um ciclo completo de todos os agentes (parcialmente estocástico).
     void runFullCycle() {
@@ -60,16 +57,11 @@ public:
 
         // 3. Patch #21 — coerência global
         brainwave_.step(r2);
-
-        // 4. Patch #22 — cavidade QED com κ dependente da coerência
-        const double kappa = 1e5 * (1.0 - 0.5 * brainwave_.globalCoherence());
-        microtubule_qed_.setKappa(kappa);
-        (void)microtubule_qed_.simulateCavityDynamics(1e-7, 5);
     }
 
     AgentMetrics metrics() const {
         return {getPsiC(), getQCoefficient(), getGlobalCoherence(),
-                getMicrotubuleDecoherence(), unified_field_.inBounds()};
+                unified_field_.inBounds()};
     }
 
 private:
@@ -91,7 +83,6 @@ private:
     UnifiedCoherenceField unified_field_;
     QuantumEntanglementCoefficient q_coefficient_;
     GlobalBrainwaveNetwork brainwave_;
-    MicrotubuleQEDCavity microtubule_qed_;
 };
 
 } // namespace Sophia::Local

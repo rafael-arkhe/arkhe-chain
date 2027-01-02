@@ -1,0 +1,317 @@
+"""Teste consumidor de paridade fail-closed entre `AACA-QNB-EXPERIMENT-MATRIX-v0.1` e `reality_compiler`.
+
+Valida:
+- Paridade canônica (digest RFC 8785 JCS SHA-256) entre a fixture canônica em
+  ``python/reality_compiler/fixtures/aaca_qnb_experiment_matrix_v0_1.fixture.json`` e o SSOT em
+  ``rafael-arkhe/arkhe-os/docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json`` quando o checkout
+  irmão ``../arkhe-os`` está presente;
+- Ausência total de instruções ``assert`` em ``aaca_qnb_matrix_validator.py`` (seguro sob ``python -O``);
+- Cruzamento positivo de perfis físicos/estatísticos ``D02`` contra todos os 8 experimentos
+  ``QNB-01..QNB-08`` e projeção em ``EpistemicNode`` + ``ObservationGateway``;
+- Rejeição fail-closed de violações de ``QNB-I01`` (epistemic laundering), ``QNB-I02`` (travas
+  ``IMPLEMENTATION = NOT_APPLICABLE`` e ``SPECIFICATION = NOT_FROZEN``), ``QNB-I03`` (modelos nulos
+  clássicos obrigatórios ausentes/não falsificados), ``QNB-I04`` (não-equivalência a emaranhamento),
+  ``QNB-I05`` (envelope físico/estatístico ``D02``) e ``QNB-I07`` (replicação multi-laboratório).
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
+if _PYTHON_ROOT not in sys.path:
+    sys.path.insert(0, _PYTHON_ROOT)
+
+from reality_compiler.aaca_qnb_matrix_validator import (  # noqa: E402
+    AACA_QNB_CONTRACT_ID,
+    AACA_QNB_DOMAIN_PROFILE_CODE,
+    AACA_QNB_EXPECTED_EXPERIMENT_IDS,
+    AACA_QNB_REQUIRED_INVARIANTS,
+    AacaQnbMatrixValidator,
+    AacaQnbMatrixValidatorProtocol,
+    D02PhysicalStatisticalProfile,
+    QnbClassicalNullModelResult,
+    QnbCrossValidationVerdict,
+    QnbMatrixValidationError,
+    QnbMultiLabReplicationRecord,
+)
+from reality_compiler.ir_contracts import (  # noqa: E402
+    DataOrigin,
+    EpistemicCategory,
+    EpistemicLaunderingError,
+    EpistemicMaturity,
+    ObservationGateway,
+    RealityExtension,
+)
+
+_REALITY_COMPILER_DIR = Path(__file__).resolve().parents[1]
+_FIXTURE_PATH = _REALITY_COMPILER_DIR / "fixtures" / "aaca_qnb_experiment_matrix_v0_1.fixture.json"
+_VALIDATOR_MODULE_PATH = _REALITY_COMPILER_DIR / "aaca_qnb_matrix_validator.py"
+_SIBLING_ARKHE_OS_MATRIX = (
+    Path(__file__).resolve().parents[4]
+    / "arkhe-os"
+    / "docs"
+    / "contracts"
+    / "AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
+)
+
+
+def _build_valid_d02_profile(
+    matrix: dict[str, Any],
+    experiment_id: str,
+    *,
+    origin: DataOrigin = DataOrigin.EXPERIMENT,
+    category: EpistemicCategory = EpistemicCategory.OBSERVATION,
+    maturity: EpistemicMaturity = EpistemicMaturity.TESTED,
+    claims_non_trivial_quantum_effect: bool = True,
+    claims_quantum_entanglement: bool = False,
+    entanglement_witness_verified: bool = False,
+    coherence_signature_only: bool = True,
+    null_falsified: bool = True,
+    null_p_value: float = 0.001,
+    lab_count: int | None = None,
+    blinded_protocol: bool = True,
+    preregistered: bool = True,
+    independent_analysis_pipeline: bool = True,
+    raw_data_open_audit: bool = True,
+    temperature_k: float | None = None,
+    snr_db: float | None = None,
+    metadata_jcs: str = "{}",
+) -> D02PhysicalStatisticalProfile:
+    entry = next(e for e in matrix["experiments"] if e["experiment_id"] == experiment_id)
+    d02 = entry["d02_physical_statistical_profile"]
+    min_labs = int(entry["multi_lab_replication"]["min_independent_labs"])
+    resolved_labs = min_labs if lab_count is None else lab_count
+    resolved_temp = (
+        (float(d02["temperature_min_k"]) + float(d02["temperature_max_k"])) / 2.0
+        if temperature_k is None
+        else temperature_k
+    )
+    resolved_snr = float(d02["min_snr_db"]) + 3.0 if snr_db is None else snr_db
+    null_results = tuple(
+        QnbClassicalNullModelResult(
+            null_model_id=m["null_model_id"],
+            evaluated=True,
+            falsified=null_falsified,
+            p_value=null_p_value,
+            bayes_factor_10=25.0,
+            test_statistic="likelihood_ratio_z=4.2",
+        )
+        for m in entry["classical_null_models"]
+    )
+    return D02PhysicalStatisticalProfile(
+        profile_id=f"d02-audit-{experiment_id.lower()}",
+        experiment_id=experiment_id,
+        domain_code=AACA_QNB_DOMAIN_PROFILE_CODE,
+        temperature_k=resolved_temp,
+        decoherence_time_s=float(d02["expected_decoherence_max_s"]) * 0.5,
+        observation_window_s=float(d02["observation_window_min_s"]) * 2.0,
+        snr_db=resolved_snr,
+        sample_size=int(d02["min_sample_size"]) + 20,
+        alpha=float(d02["alpha_max"]),
+        statistical_power=float(d02["min_statistical_power"]) + 0.02,
+        origin=origin,
+        epistemic_category=category,
+        maturity=maturity,
+        claims_non_trivial_quantum_effect=claims_non_trivial_quantum_effect,
+        claims_quantum_entanglement=claims_quantum_entanglement,
+        entanglement_witness_verified=entanglement_witness_verified,
+        coherence_signature_only=coherence_signature_only,
+        classical_null_results=null_results,
+        replication=QnbMultiLabReplicationRecord(
+            independent_lab_ids=tuple(
+                f"lab-independent-{i:02d}" for i in range(1, resolved_labs + 1)
+            ),
+            blinded_protocol=blinded_protocol,
+            preregistered=preregistered,
+            independent_analysis_pipeline=independent_analysis_pipeline,
+            raw_data_open_audit=raw_data_open_audit,
+        ),
+        source_id=f"bench-{experiment_id.lower()}-01",
+        metadata_jcs=metadata_jcs,
+    )
+
+
+def test_validator_module_contains_zero_assert_statements_for_python_o_safety() -> None:
+    """Garante zero usos de `assert` em `aaca_qnb_matrix_validator.py` (seguro sob `python -O`)."""
+    tree = ast.parse(_VALIDATOR_MODULE_PATH.read_text(encoding="utf-8"))
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == []
+
+
+def test_fixture_and_arkhe_os_ssot_matrix_jcs_parity() -> None:
+    """Valida a fixture canônica e garante paridade exata com o SSOT em `arkhe-os` quando presente."""
+    validator = AacaQnbMatrixValidator()
+    assert isinstance(validator, AacaQnbMatrixValidatorProtocol)
+
+    fixture_matrix, fixture_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
+    assert len(fixture_digest) == 64
+    assert fixture_matrix["contract_id"] == AACA_QNB_CONTRACT_ID
+    assert fixture_matrix["normative_state"] == {
+        "IMPLEMENTATION": "NOT_APPLICABLE",
+        "SPECIFICATION": "NOT_FROZEN",
+    }
+
+    if _SIBLING_ARKHE_OS_MATRIX.is_file():
+        _, ssot_digest = validator.load_and_validate_matrix(_SIBLING_ARKHE_OS_MATRIX)
+        assert fixture_digest == ssot_digest
+
+
+@pytest.mark.parametrize("experiment_id", AACA_QNB_EXPECTED_EXPERIMENT_IDS)
+def test_cross_validate_all_qnb_01_to_qnb_08_d02_profiles_succeeds(experiment_id: str) -> None:
+    """Cruza perfis D02 conformes contra todas as 8 entradas QNB-01..QNB-08 com authority_eligible=False."""
+    validator = AacaQnbMatrixValidator()
+    matrix, matrix_digest = validator.load_and_validate_matrix(_FIXTURE_PATH)
+    profile = _build_valid_d02_profile(matrix, experiment_id)
+
+    report = validator.cross_validate_d02_profile(matrix, profile)
+    assert report.contract_id == AACA_QNB_CONTRACT_ID
+    assert report.experiment_id == experiment_id
+    assert report.domain_code == AACA_QNB_DOMAIN_PROFILE_CODE
+    assert report.verdict is QnbCrossValidationVerdict.CONFORMANT_WITHIN_AUDIT_SCOPE
+    assert report.matrix_digest_sha256 == matrix_digest
+    assert report.checked_invariants == AACA_QNB_REQUIRED_INVARIANTS
+    assert report.implementation_status == "NOT_APPLICABLE"
+    assert report.specification_status == "NOT_FROZEN"
+    assert report.authority_eligible is False
+
+
+def test_map_to_epistemic_node_integrates_with_observation_gateway() -> None:
+    """Valida projeção em `EpistemicNode` com `RawObservationRecord` imutável e `RealityExtension`."""
+    validator = AacaQnbMatrixValidator()
+    gateway = ObservationGateway()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+    profile = _build_valid_d02_profile(
+        matrix,
+        "QNB-05",
+        claims_quantum_entanglement=True,
+        entanglement_witness_verified=True,
+        coherence_signature_only=False,
+    )
+    obs = gateway.ingest(
+        source_id=profile.source_id,
+        payload={"experiment_id": "QNB-05", "snr_db": profile.snr_db, "unit": "dB"},
+        observed_at_utc=datetime(2027, 1, 2, 12, 0, 0, tzinfo=UTC),
+    )
+    node, report = validator.map_to_epistemic_node(matrix, profile, observation_record=obs)
+    assert node.extension is RealityExtension.QUANTUM
+    assert node.observation_digest_sha256 == obs.raw_digest_sha256
+    assert report.authority_eligible is False
+
+
+def test_qnb_i03_rejects_missing_or_unfalsified_classical_null_models() -> None:
+    """QNB-I03: falha fail-closed se modelo nulo clássico obrigatório faltar ou não for falsificado."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # 1. Modelo nulo clássico ausente
+    valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
+    missing_null = D02PhysicalStatisticalProfile(
+        **{
+            **valid_profile.__dict__,
+            "classical_null_results": valid_profile.classical_null_results[:1],
+        }
+    )
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I03"):
+        validator.cross_validate_d02_profile(matrix, missing_null)
+
+    # 2. Modelo nulo clássico não falsificado sob afirmação de efeito quântico não-trivial
+    unfalsified = _build_valid_d02_profile(
+        matrix,
+        "QNB-01",
+        claims_non_trivial_quantum_effect=True,
+        null_falsified=False,
+        null_p_value=0.25,
+    )
+    with pytest.raises(EpistemicLaunderingError, match="QNB-I03"):
+        validator.cross_validate_d02_profile(matrix, unfalsified)
+
+
+def test_qnb_i04_rejects_coherence_equated_to_entanglement_without_witness() -> None:
+    """QNB-I04: falha fail-closed ao reivindicar emaranhamento apenas por coerência ou sem testemunha."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    coherence_as_entanglement = _build_valid_d02_profile(
+        matrix,
+        "QNB-02",
+        claims_quantum_entanglement=True,
+        entanglement_witness_verified=True,
+        coherence_signature_only=True,
+    )
+    with pytest.raises(EpistemicLaunderingError, match="QNB-I04"):
+        validator.cross_validate_d02_profile(matrix, coherence_as_entanglement)
+
+    missing_witness = _build_valid_d02_profile(
+        matrix,
+        "QNB-06",
+        claims_quantum_entanglement=True,
+        entanglement_witness_verified=False,
+        coherence_signature_only=False,
+    )
+    with pytest.raises(EpistemicLaunderingError, match="QNB-I04"):
+        validator.cross_validate_d02_profile(matrix, missing_witness)
+
+
+def test_qnb_i07_rejects_single_lab_or_unblinded_replication() -> None:
+    """QNB-I07: rejeita laboratório único ou ausência de cegamento/pré-registro em evidência."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    single_lab = _build_valid_d02_profile(
+        matrix,
+        "QNB-04",
+        category=EpistemicCategory.EVIDENCE,
+        maturity=EpistemicMaturity.VERIFIED_IN_SCOPE,
+        lab_count=1,
+    )
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I07"):
+        validator.cross_validate_d02_profile(matrix, single_lab)
+
+    unblinded = _build_valid_d02_profile(
+        matrix,
+        "QNB-08",
+        category=EpistemicCategory.EVIDENCE,
+        blinded_protocol=False,
+    )
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I07"):
+        validator.cross_validate_d02_profile(matrix, unblinded)
+
+
+def test_qnb_i01_i02_i05_reject_epistemic_laundering_d02_drift_and_tampered_locks() -> None:
+    """Rejeita epistemic laundering (QNB-I01), trava adulterada (QNB-I02) e deriva D02 (QNB-I05)."""
+    validator = AacaQnbMatrixValidator()
+    matrix, _ = validator.load_and_validate_matrix(_FIXTURE_PATH)
+
+    # QNB-I01: simulação rotulada como OBSERVATION
+    sim_launder = _build_valid_d02_profile(
+        matrix,
+        "QNB-03",
+        origin=DataOrigin.SIMULATION,
+        category=EpistemicCategory.OBSERVATION,
+    )
+    with pytest.raises(EpistemicLaunderingError, match="QNB-I01"):
+        validator.cross_validate_d02_profile(matrix, sim_launder)
+
+    # QNB-I05: temperatura fora do envelope térmico D02 e SNR abaixo do mínimo
+    bad_temp = _build_valid_d02_profile(matrix, "QNB-07", temperature_k=4.2)
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I05/D02"):
+        validator.cross_validate_d02_profile(matrix, bad_temp)
+
+    bad_snr = _build_valid_d02_profile(matrix, "QNB-07", snr_db=2.0)
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I05/D02"):
+        validator.cross_validate_d02_profile(matrix, bad_snr)
+
+    # QNB-I02: matriz adulterada com SPECIFICATION=FROZEN ou IMPLEMENTATION=AUTHORIZED
+    tampered_matrix = copy.deepcopy(matrix)
+    tampered_matrix["normative_state"]["SPECIFICATION"] = "FROZEN"
+    valid_profile = _build_valid_d02_profile(matrix, "QNB-01")
+    with pytest.raises(QnbMatrixValidationError, match="QNB-I02"):
+        validator.cross_validate_d02_profile(tampered_matrix, valid_profile)

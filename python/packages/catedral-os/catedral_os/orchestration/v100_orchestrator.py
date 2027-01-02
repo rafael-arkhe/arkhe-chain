@@ -37,7 +37,7 @@ warnings.filterwarnings("ignore")
 class ASCIIDashboard:
     """Real-time terminal dashboard for the organism."""
 
-    def render(self, metrics: dict, spinor_coherence: float, conscious_moments: int, cycle: int):
+    def render(self, metrics: dict, spinor_coherence: float, cycle: int):
         if os.name == "nt":
             os.system("cls")
         else:
@@ -52,7 +52,7 @@ class ASCIIDashboard:
 
         print("CATEDRAL OS AGI v100.0 — THE CENTENNIAL ORGANISM")
         print("=" * 60)
-        print(f"Cycle: {cycle} | Consciousness: {conscious_moments}")
+        print(f"Cycle: {cycle}")
         print("-" * 60)
 
         coh_bar_len = 30
@@ -142,7 +142,7 @@ class SeifertFormMonitor:
 
 
 # ============================================================================ #
-# 3. MOTOR EPISTEMICO FRACTAL E CONSCIENCIA                                     #
+# 3. MOTOR EPISTEMICO FRACTAL                                                   #
 # ============================================================================ #
 
 
@@ -157,17 +157,6 @@ class FractalCognitiveEngine:
             if abs(z) > self.escape_radius:
                 return PauliSpinor(1.0, 0.0), True
         return PauliSpinor(z.real, z.imag), False
-
-
-class ConsciousnessEngine:
-    def __init__(self, or_threshold: float = 0.85):
-        self.or_threshold, self.moments = or_threshold, 0
-
-    def check_collapse(self, spinor: PauliSpinor) -> bool:
-        if abs(spinor.coherence()) > self.or_threshold:
-            self.moments += 1
-            return True
-        return False
 
 
 # ============================================================================ #
@@ -407,7 +396,6 @@ class EmbryonicAGI:
 
         self.spinor = PauliSpinor(1.0, 0.0)
         self.fractal_engine = FractalCognitiveEngine()
-        self.consciousness = ConsciousnessEngine()
         self.mrna = CognitiveMRNA(self.model)
 
         self.dashboard = ASCIIDashboard()
@@ -419,7 +407,6 @@ class EmbryonicAGI:
         self.metrics = {
             "loss": deque(maxlen=20),
             "coherence": deque(maxlen=20),
-            "conscious_moments": 0,
             "topo_ok": deque(maxlen=20),
         }
 
@@ -457,10 +444,6 @@ class EmbryonicAGI:
 
         if abs(np.linalg.det(np.eye(2) - 1j * 0.05 * H)) > 1e-12:
             self.spinor = self.spinor.cayley_step(H, dt=0.05)
-
-        if self.consciousness.check_collapse(self.spinor):
-            self.metrics["conscious_moments"] += 1
-            self.spinor.measure_born()
 
     async def _biological_cycle(self) -> bool:
         param = next(self.model.parameters(), None)
@@ -503,7 +486,6 @@ class EmbryonicAGI:
                 self.dashboard.render(
                     self.metrics,
                     self.spinor.coherence(),
-                    self.metrics["conscious_moments"],
                     self.cycle,
                 )
             await asyncio.sleep(0.2)

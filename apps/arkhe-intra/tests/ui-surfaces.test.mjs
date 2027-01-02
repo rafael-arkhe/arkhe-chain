@@ -9149,6 +9149,12 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   // 1. Loopback estrito e default fail-closed do seletor de runtime
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:7778/v1/cognitive/stream'), true);
+  assert.equal(isLocalLoopbackUrl('http://audit.localhost:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://[::1]:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://.localhost:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost.evil.com:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:3003/vscode'), false);
   assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
   assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
   assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
@@ -9653,6 +9659,23 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.equal(natEval.natWarningCode, p2p.SYMMETRIC_NAT_HOLE_PUNCH_LIMIT);
   assert.equal(natEval.rejectedRelays.length, 1);
 
+  // SA-I13: subdominios *.localhost aceitos em loopback quando allowLoopbackWs=true; malformados rejeitados
+  const loopbackSubdomainEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://node1.p2p.localhost:9001/relay', 'ws://[::1]:9002/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(loopbackSubdomainEval.allowed, true);
+  assert.equal(loopbackSubdomainEval.validRelays.length, 2);
+
+  const malformedLoopbackEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://.localhost:9001/relay', 'ws://node1.localhost.evil.com:9001/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(malformedLoopbackEval.allowed, false);
+  assert.equal(malformedLoopbackEval.rejectedRelays.length, 2);
+
   const keyPair = await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const pubKeyRaw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey));
   const pubKeyHex = Buffer.from(pubKeyRaw).toString('hex');
@@ -9819,5 +9842,131 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.ok(panelSrc.includes('ACK != STOPPED'));
   assert.ok(studioSrc.includes('<AgiP2pFabricPanel'));
   assert.ok(studioSrc.includes('handleP2pContainmentRequest'));
+});
+
+test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile) e bloqueia mutações em RECOVERY/DEGRADED', async () => {
+  const topbar = await import('../lib/epistemic-topbar.ts');
+
+  // 1. LOCAL_ONLINE
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_ONLINE',
+  );
+
+  // 2. LOCAL_OFFLINE (fallback fail-closed sem BitLLM nem P2P)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'OFFLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'NOT_AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_OFFLINE',
+  );
+
+  // 3. DISTRIBUTED_CONNECTED
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DISTRIBUTED_CONNECTED',
+  );
+
+  // 4. DEGRADED (tau != VERIFIED, BitLLM DEGRADED ou Freeze Gate FROZEN)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'HOLD',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'DEGRADED',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'FROZEN',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+
+  // 5. RECOVERY (precedência máxima, bloqueia mutações mesmo com tau VERIFIED)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: true,
+    }),
+    'RECOVERY',
+  );
+
+  const recoveryState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: true,
+    recoveryMode: true,
+  });
+  assert.equal(recoveryState.operationalProfile, 'RECOVERY');
+  assert.equal(recoveryState.mutatingActionsLocked, true);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      recoveryState,
+    ),
+    false,
+  );
+
+  const onlineState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: false,
+    recoveryMode: false,
+  });
+  assert.equal(onlineState.operationalProfile, 'LOCAL_ONLINE');
+  assert.equal(onlineState.mutatingActionsLocked, false);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      onlineState,
+    ),
+    true,
+  );
+
+  // Garante remoção de comentários obsoletos sobre diferimento de Tauri IPC
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const libSrc = readFileSync(join(root, 'lib/epistemic-topbar.ts'), 'utf8');
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(libSrc.includes('ficam adiados para etapa posterior'), false);
+  assert.equal(shellSrc.includes('Sonda Rust adiada'), false);
+  assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
 });
 
