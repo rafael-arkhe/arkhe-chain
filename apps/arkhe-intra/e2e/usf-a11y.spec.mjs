@@ -445,13 +445,13 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await expect(inspectorDialog).toHaveCount(0);
   });
 
-  test('Composer Cognitivo (/assistente): fechar #agi-evidence-inspector devolve foco à primeira citação clicada quando há >= 2 citações', async ({ page }) => {
-    const firstDigest = `sha256:${'a'.repeat(64)}`;
-    const secondDigest = `sha256:${'c'.repeat(64)}`;
+  test('Composer Cognitivo (/assistente): agi-evidence-inspector restaura foco exatamente ao botão de citação clicado com múltiplas citações JCS', async ({ page }) => {
+    const firstDigest = `sha256:${'1'.repeat(64)}`;
+    const secondDigest = `sha256:${'2'.repeat(64)}`;
 
-    await page.context().route(/\/api\/assistant(?:\?|$)/, async route => {
-      const req = route.request();
-      if (req.method() === 'GET' && req.url().includes('health=1')) {
+    await page.context().route(/\/api\/assistant(?:\?.*)?$/, async route => {
+      const request = route.request();
+      if (request.method() === 'GET') {
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -465,14 +465,14 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
         });
         return;
       }
-      if (req.method() !== 'POST') {
+      if (request.method() !== 'POST') {
         await route.continue();
         return;
       }
       const sseBody = [
-        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Resposta com múltiplas citações JCS para teste de retorno de foco.' })}\n\n`,
-        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: firstDigest, source_uri: 'arkhe://receipts/e2e-01', signature_status: 'VERIFIED', label: 'Recibo E2E-01' })}\n\n`,
-        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: secondDigest, source_uri: 'arkhe://receipts/e2e-02', signature_status: 'VERIFIED', label: 'Recibo E2E-02' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'output_delta', delta: 'Resposta com duas citações JCS auditáveis.' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: firstDigest, source_uri: 'arkhe://receipts/e2e-multi-01', signature_status: 'VERIFIED', label: 'Recibo Multi-01' })}\n\n`,
+        `data: ${JSON.stringify({ runtime: 'bitllm-local-7778', type: 'citation', jcs_sha256: secondDigest, source_uri: 'arkhe://receipts/e2e-multi-02', signature_status: 'VERIFIED', label: 'Recibo Multi-02' })}\n\n`,
         'data: [DONE]\n\n',
       ].join('');
       await route.fulfill({
@@ -487,20 +487,18 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.getByTestId('runtime-option-bitllm-local-7778').click();
     await expect(page.getByTestId('runtime-health-bitllm-local-7778')).toContainText('Saudável');
 
-    const submitBtn = page.getByTestId('composer-submit-btn');
-    await page.locator('#prompt').fill('Comparar evidências JCS 01 e 02.');
-    await expect(submitBtn).toBeEnabled();
-    await submitBtn.click();
+    await page.locator('#prompt').fill('Comparar duas citações JCS.');
+    await page.getByTestId('composer-submit-btn').click();
 
     const citationBadges = page.getByTestId('composer-citation-badge');
     await expect(citationBadges).toHaveCount(2);
-    const firstCitation = citationBadges.nth(0);
-    const secondCitation = citationBadges.nth(1);
 
-    // Abre #agi-evidence-inspector a partir da primeira citação; fechar deve devolver foco a ela (e não à última)
-    await firstCitation.focus();
-    await firstCitation.click();
+    const firstCitationButton = citationBadges.nth(0);
+    const secondCitationButton = citationBadges.nth(1);
     const inspectorDialog = page.locator('#agi-evidence-inspector');
+
+    // 1. Clica na primeira citação (índice 0) e fecha via Escape: foco deve retornar ao índice 0
+    await firstCitationButton.click();
     await expect(inspectorDialog).toBeVisible();
     await expect(inspectorDialog).toContainText(firstDigest);
     if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
@@ -508,19 +506,25 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     }
     await page.keyboard.press('Escape');
     await expect(inspectorDialog).toHaveCount(0);
-    await expect(firstCitation).toBeFocused();
+    await expect(firstCitationButton).toBeFocused();
     if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
-      await page.screenshot({ path: '/tmp/assistente-focus-returned-first-citation.png', fullPage: false });
+      await page.screenshot({ path: '/tmp/assistente-evidence-inspector-focus-restored.png', fullPage: false });
     }
 
-    // Abre #agi-evidence-inspector a partir da segunda citação; fechar deve devolver foco à segunda
-    await secondCitation.focus();
-    await secondCitation.click();
+    // 2. Clica novamente na primeira citação e fecha via botão Fechar painel: foco deve retornar ao índice 0
+    await firstCitationButton.click();
+    await expect(inspectorDialog).toBeVisible();
+    await inspectorDialog.getByRole('button', { name: 'Fechar painel' }).click();
+    await expect(inspectorDialog).toHaveCount(0);
+    await expect(firstCitationButton).toBeFocused();
+
+    // 3. Clica na segunda citação (índice 1) e fecha via Escape: foco deve retornar ao índice 1
+    await secondCitationButton.click();
     await expect(inspectorDialog).toBeVisible();
     await expect(inspectorDialog).toContainText(secondDigest);
     await page.keyboard.press('Escape');
     await expect(inspectorDialog).toHaveCount(0);
-    await expect(secondCitation).toBeFocused();
+    await expect(secondCitationButton).toBeFocused();
   });
 
   test('Standalone App AGI Web: Top Bar Epistêmica, Cmd/Ctrl+K, Composer DPG S1, ActionGate G0..G5, O-06 48/48 e mobile 360px cumprem WCAG 2.2 AA', async ({ page }) => {
