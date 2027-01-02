@@ -760,3 +760,190 @@ fn test_rejects_legacy_v1_0_0_envelope_fail_closed() {
         QuantumEnvelopeError::UnsupportedSchemaVersion("1.0.0".to_string())
     );
 }
+
+const PYTHON_513_TIMING_AND_CODESIGN_VECTOR: &str = r#"{
+  "authority_eligible": false,
+  "backend_name": "qiskit_statevector_513_verifier",
+  "calibration_timestamp": null,
+  "circuit_hash": "5faf5e3299eba97134a8c4df7c3809b34ca03843a5ddfbb4f372f74a0e5878c6",
+  "circuit_ir_format": "openqasm3",
+  "execution_regime": "local_aer_ideal",
+  "noise_model_applied": false,
+  "payload": {
+    "all_stabilizers_pass": true,
+    "code": "[[5,1,3]]",
+    "codesign_budget": {
+      "code_distance": 3,
+      "decoder_latency_budget_us": 2.0,
+      "erasure_conversion_fraction": 0.0,
+      "erasure_model": "none",
+      "logical_cycle_budget_us": 10.0,
+      "logical_qubits": 1,
+      "physical_qubits": 5
+    },
+    "gate_count": 32,
+    "logical_bit": 0,
+    "num_qubits": 5,
+    "timing_breakdown": {
+      "T_codificação": 0.0008,
+      "T_execução": 0.0045,
+      "T_mitigação": 0.0,
+      "T_preparação": 0.0012,
+      "T_pós-processamento": 0.0005,
+      "T_total": 0.007
+    }
+  },
+  "provenance_signature": {
+    "algorithm": "sha256-envelope-digest-v1",
+    "payload_sha256": "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366",
+    "signature_hex": "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366",
+    "signed_at": "2026-12-30T12:00:00Z",
+    "signer_id": "arkhe-quantum-validator-qec-513"
+  },
+  "provider": "qiskit_statevector_sampler",
+  "schema_version": "1.1.0",
+  "sdk_version": "qiskit==2.6.3",
+  "seed": 42,
+  "shots": 1
+}"#;
+
+#[test]
+fn python_rust_parity_accepts_timing_breakdown_and_codesign_budget() {
+    let env = parse_and_validate_quantum_envelope(PYTHON_513_TIMING_AND_CODESIGN_VECTOR.as_bytes())
+        .expect("envelope com timing_breakdown (QNT-08) e codesign_budget válidos deve passar");
+    assert_eq!(
+        compute_provenance_payload_sha256(&env),
+        "cd29a86b1c2cfc57eebbf81142c4b4261ec9ffe5bc806f02c0ad88d5a9bc2366"
+    );
+    assert!(!env.authority_eligible);
+}
+
+#[test]
+fn rejects_invalid_timing_breakdown_vectors_fail_closed() {
+    let base: serde_json::Value =
+        serde_json::from_str(PYTHON_513_TIMING_AND_CODESIGN_VECTOR).expect("JSON válido");
+
+    // 1. Parcela obrigatória ausente (T_mitigação)
+    let mut missing = base.clone();
+    missing["payload"]["timing_breakdown"]
+        .as_object_mut()
+        .expect("timing_breakdown")
+        .remove("T_mitigação");
+    let err = parse_and_validate_quantum_envelope(missing.to_string().as_bytes())
+        .expect_err("omissão de T_mitigação deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 2. Campo desconhecido em timing_breakdown
+    let mut extra = base.clone();
+    extra["payload"]["timing_breakdown"]
+        .as_object_mut()
+        .expect("timing_breakdown")
+        .insert("T_extra".to_string(), serde_json::json!(0.0));
+    let err = parse_and_validate_quantum_envelope(extra.to_string().as_bytes())
+        .expect_err("campo extra em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 3. Parcela negativa
+    let mut negative = base.clone();
+    negative["payload"]["timing_breakdown"]["T_execução"] = serde_json::json!(-0.001);
+    let err = parse_and_validate_quantum_envelope(negative.to_string().as_bytes())
+        .expect_err("parcela negativa em timing_breakdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+
+    // 4. T_total divergente da soma das 5 parcelas
+    let mut mismatch = base.clone();
+    mismatch["payload"]["timing_breakdown"]["T_total"] = serde_json::json!(0.005);
+    let err = parse_and_validate_quantum_envelope(mismatch.to_string().as_bytes())
+        .expect_err("T_total divergente da soma das parcelas deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidTimingBreakdown(_)
+    ));
+}
+
+#[test]
+fn rejects_invalid_codesign_budget_vectors_fail_closed() {
+    let base: serde_json::Value =
+        serde_json::from_str(PYTHON_513_TIMING_AND_CODESIGN_VECTOR).expect("JSON válido");
+
+    // 1. Campo obrigatório ausente (code_distance)
+    let mut missing = base.clone();
+    missing["payload"]["codesign_budget"]
+        .as_object_mut()
+        .expect("codesign_budget")
+        .remove("code_distance");
+    let err = parse_and_validate_quantum_envelope(missing.to_string().as_bytes())
+        .expect_err("ausência de code_distance deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 2. physical_qubits < logical_qubits
+    let mut bad_qubits = base.clone();
+    bad_qubits["payload"]["codesign_budget"]["physical_qubits"] = serde_json::json!(1);
+    bad_qubits["payload"]["codesign_budget"]["logical_qubits"] = serde_json::json!(2);
+    let err = parse_and_validate_quantum_envelope(bad_qubits.to_string().as_bytes())
+        .expect_err("physical_qubits < logical_qubits deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 3. decoder_latency_budget_us > logical_cycle_budget_us
+    let mut bad_decoder = base.clone();
+    bad_decoder["payload"]["codesign_budget"]["decoder_latency_budget_us"] =
+        serde_json::json!(12.0);
+    let err = parse_and_validate_quantum_envelope(bad_decoder.to_string().as_bytes())
+        .expect_err("decoder_latency_budget_us > logical_cycle_budget_us deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 4. erasure_model='none' com erasure_conversion_fraction > 0
+    let mut bad_erasure_none = base.clone();
+    bad_erasure_none["payload"]["codesign_budget"]["erasure_conversion_fraction"] =
+        serde_json::json!(0.2);
+    let err = parse_and_validate_quantum_envelope(bad_erasure_none.to_string().as_bytes())
+        .expect_err("erasure_model='none' com fração > 0 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 5. erasure_model != 'none' com erasure_conversion_fraction == 0
+    let mut bad_erasure_heralded = base.clone();
+    bad_erasure_heralded["payload"]["codesign_budget"]["erasure_model"] =
+        serde_json::json!("dual_rail_heralded");
+    bad_erasure_heralded["payload"]["codesign_budget"]["erasure_conversion_fraction"] =
+        serde_json::json!(0.0);
+    let err = parse_and_validate_quantum_envelope(bad_erasure_heralded.to_string().as_bytes())
+        .expect_err("erasure_model != 'none' com fração 0 deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+
+    // 6. Campo desconhecido em codesign_budget
+    let mut extra = base.clone();
+    extra["payload"]["codesign_budget"]
+        .as_object_mut()
+        .expect("codesign_budget")
+        .insert("unexpected".to_string(), serde_json::json!(true));
+    let err = parse_and_validate_quantum_envelope(extra.to_string().as_bytes())
+        .expect_err("campo extra em codesign_budget deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidCodesignBudget(_)
+    ));
+}

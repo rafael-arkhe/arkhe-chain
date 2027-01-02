@@ -681,3 +681,194 @@ def test_validate_quantum_execution_envelope_rejects_forbidden_historical_patter
 
     with pytest.raises(QuantumEnvelopeError, match="referência proibida"):
         parse_quantum_envelope_json(json.dumps(tampered), schema_path=SCHEMA_PATH)
+
+
+# --------------------- timing_breakdown (QNT-08) e codesign_budget --------
+
+
+def _valid_timing_breakdown() -> dict[str, float]:
+    return {
+        "T_preparação": 0.0012,
+        "T_codificação": 0.0008,
+        "T_execução": 0.0045,
+        "T_mitigação": 0.0,
+        "T_pós-processamento": 0.0005,
+        "T_total": 0.007,
+    }
+
+
+def _valid_codesign_budget() -> dict[str, object]:
+    return {
+        "physical_qubits": 5,
+        "logical_qubits": 1,
+        "code_distance": 3,
+        "logical_cycle_budget_us": 10.0,
+        "decoder_latency_budget_us": 2.0,
+        "erasure_model": "none",
+        "erasure_conversion_fraction": 0.0,
+    }
+
+
+def _resign(env: dict) -> dict:
+    digest = _canonical_provenance_sha256(env)
+    env["provenance_signature"]["payload_sha256"] = digest
+    env["provenance_signature"]["signature_hex"] = digest
+    return env
+
+
+def test_timing_breakdown_and_codesign_budget_valid_envelopes_pass_schema_and_python() -> None:
+    from arkhe_rf.quantum_envelope import (
+        build_quantum_execution_envelope,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    circuit_hash = hashlib.sha256(b"OPENQASM 3.0; qubit[5] q;").hexdigest()
+
+    env_none = build_quantum_execution_envelope(
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="qiskit_statevector_513_verifier",
+        sdk_version="qiskit==2.6.3",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=1,
+        calibration_timestamp=None,
+        noise_model_applied=False,
+        authority_eligible=False,
+        signed_at="2026-12-30T12:00:00Z",
+        timing_breakdown=_valid_timing_breakdown(),
+        codesign_budget=_valid_codesign_budget(),
+    )
+    schema_validator.validate(env_none)
+    validate_quantum_execution_envelope(env_none, schema_path=SCHEMA_PATH)
+
+    erasure_budget = _valid_codesign_budget()
+    erasure_budget["erasure_model"] = "dual_rail_heralded"
+    erasure_budget["erasure_conversion_fraction"] = 0.85
+    env_erasure = build_quantum_execution_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        backend_name="aer_simulator",
+        sdk_version="qiskit==2.6.3",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
+        seed=42,
+        shots=256,
+        calibration_timestamp="2026-12-30T12:00:00Z",
+        noise_model_applied=True,
+        authority_eligible=False,
+        signed_at="2026-12-30T12:00:00Z",
+        timing_breakdown=_valid_timing_breakdown(),
+        codesign_budget=erasure_budget,
+    )
+    schema_validator.validate(env_erasure)
+    validate_quantum_execution_envelope(env_erasure, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    ("mutator_name", "mutator", "schema_must_reject"),
+    [
+        ("not_object", lambda tb: "invalid", True),
+        ("missing_component", lambda tb: {k: v for k, v in tb.items() if k != "T_mitigação"}, True),
+        ("missing_total", lambda tb: {k: v for k, v in tb.items() if k != "T_total"}, True),
+        ("extra_field", lambda tb: {**tb, "T_extra": 0.0}, True),
+        ("negative_component", lambda tb: {**tb, "T_execução": -0.001}, True),
+        ("bool_component", lambda tb: {**tb, "T_preparação": True}, True),
+        ("t_total_mismatch", lambda tb: {**tb, "T_total": 0.005}, False),
+    ],
+)
+def test_timing_breakdown_negative_vectors_fail_closed(
+    mutator_name: str,
+    mutator,
+    schema_must_reject: bool,
+) -> None:
+    """Vetores negativos QNT-08: qualquer omissão, campo extra, negativo ou soma divergente falha fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    env = _valid_envelope()
+    env["payload"]["timing_breakdown"] = mutator(_valid_timing_breakdown())
+    _resign(env)
+
+    if schema_must_reject:
+        with pytest.raises(jsonschema.ValidationError):
+            schema_validator.validate(env)
+    with pytest.raises(QuantumEnvelopeError, match="QNT-08"):
+        validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+
+def test_timing_breakdown_rejects_non_finite_values() -> None:
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    for bad_val in (float("nan"), float("inf")):
+        env = _valid_envelope()
+        tb = _valid_timing_breakdown()
+        tb["T_execução"] = bad_val
+        env["payload"]["timing_breakdown"] = tb
+        with pytest.raises(QuantumEnvelopeError, match="QNT-08"):
+            validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
+
+
+@pytest.mark.parametrize(
+    ("mutator_name", "mutator", "schema_must_reject"),
+    [
+        ("not_object", lambda b: ["invalid"], True),
+        ("missing_code_distance", lambda b: {k: v for k, v in b.items() if k != "code_distance"}, True),
+        ("extra_field", lambda b: {**b, "unexpected": 1}, True),
+        ("physical_lt_logical", lambda b: {**b, "physical_qubits": 1, "logical_qubits": 2}, False),
+        ("zero_code_distance", lambda b: {**b, "code_distance": 0}, True),
+        ("bool_physical_qubits", lambda b: {**b, "physical_qubits": True}, True),
+        ("non_positive_cycle", lambda b: {**b, "logical_cycle_budget_us": 0.0}, True),
+        ("non_positive_decoder", lambda b: {**b, "decoder_latency_budget_us": -1.0}, True),
+        (
+            "decoder_exceeds_cycle",
+            lambda b: {**b, "logical_cycle_budget_us": 5.0, "decoder_latency_budget_us": 5.5},
+            False,
+        ),
+        ("invalid_erasure_model", lambda b: {**b, "erasure_model": "unknown_erasure"}, True),
+        (
+            "none_with_nonzero_fraction",
+            lambda b: {**b, "erasure_model": "none", "erasure_conversion_fraction": 0.1},
+            True,
+        ),
+        (
+            "heralded_with_zero_fraction",
+            lambda b: {**b, "erasure_model": "dual_rail_heralded", "erasure_conversion_fraction": 0.0},
+            True,
+        ),
+        (
+            "fraction_above_one",
+            lambda b: {**b, "erasure_model": "photonic_loss", "erasure_conversion_fraction": 1.2},
+            True,
+        ),
+    ],
+)
+def test_codesign_budget_negative_vectors_fail_closed(
+    mutator_name: str,
+    mutator,
+    schema_must_reject: bool,
+) -> None:
+    """Vetores negativos de codesign_budget: violações estruturais ou físicas falham fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        validate_quantum_execution_envelope,
+    )
+
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    env = _valid_envelope()
+    env["payload"]["codesign_budget"] = mutator(_valid_codesign_budget())
+    _resign(env)
+
+    if schema_must_reject:
+        with pytest.raises(jsonschema.ValidationError):
+            schema_validator.validate(env)
+    with pytest.raises(QuantumEnvelopeError, match="codesign_budget"):
+        validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
