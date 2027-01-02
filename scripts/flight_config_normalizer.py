@@ -14,7 +14,9 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -34,6 +36,16 @@ DEFAULT_RUST_GATE_TIMEOUT_SECONDS = 15.0
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+_CANONICAL_ELRS_RADIO_PROFILE: dict[str, Any] = {
+    "internal_rf": "CRSF",
+    "channel_order": "AETR",
+    "tx_version": "3.4.3",
+    "rx_version": "3.3.2",
+    "binding_phrase_configured": True,
+    "packet_rate_hz": 250,
+    "aux1_in_all_packets": True,
+}
 
 _HEADER_RE = re.compile(
     r"^#\s*(?P<family>Betaflight|INAV|iNav)\s*/\s*(?P<board>[A-Za-z0-9_.-]+)"
@@ -254,17 +266,260 @@ def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int
     aux_dir = 0
     if len(tokens) == 8:
         aux_dir = _parse_non_negative_int(tokens[6], line_no, "aux", "dir")
+        if aux_dir not in (0, 1):
+            raise FlightConfigNormalizationError(
+                f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: valor inválido para `dir` "
+                f"na diretiva `aux`: `{aux_dir}` (esperado 0 ou 1)."
+            )
         _parse_non_negative_int(tokens[7], line_no, "aux", "logic")
     return slot_index, mode_id, aux_index, range_start, range_end, aux_dir
 
 
 def _normalize_cell_voltage(raw: str, field_name: str) -> float:
     value = _parse_int(raw, field_name)
-    if value >= 100:
-        return round(value / 100.0, 2)
-    if value >= 10:
-        return round(value / 10.0, 2)
-    return float(value)
+    return round(value / 100.0, 2)
+
+
+def _parse_rust_gate_json(raw_stdout: str, context: str) -> dict[str, Any]:
+    try:
+        return _parse_strict_json_bundle(raw_stdout)
+    except FlightConfigValidationError as exc:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: saída JSON estrita inválida de `arkhe-fpv-gate` ({context}): {exc}"
+        ) from exc
+
+
+def _run_rust_gate_subprocess(
+    cmd: list[str],
+    *,
+    timeout_s: float,
+    context: str,
+) -> subprocess.CompletedProcess[str]:
+    if not _is_number(timeout_s) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: timeout inválido para `arkhe-fpv-gate` ({context}): {timeout_s!r}."
+        )
+    try:
+        return subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=float(timeout_s),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: timeout ({timeout_s}s) ao executar `arkhe-fpv-gate` ({context})."
+        ) from exc
+    except OSError as exc:
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: falha ao executar subprocesso `arkhe-fpv-gate` ({context}): {exc}"
+        ) from exc
+
+
+def _verify_rust_parse_diff_parity(
+    rust_parsed: dict[str, Any],
+    profile: dict[str, Any],
+    policy: dict[str, Any],
+) -> None:
+    """Confirma paridade semântica entre `ParsedBetaflightDiff` (Rust) e a projeção Python."""
+    divergences: list[str] = []
+
+    serial_ports = rust_parsed.get("serial_ports")
+    if not isinstance(serial_ports, list):
+        divergences.append("serial_ports ausente ou inválido na saída Rust")
+    else:
+        rust_uarts = sorted(
+            port["uart_id"]
+            for port in serial_ports
+            if isinstance(port, dict)
+            and _is_strict_int(port.get("uart_id"))
+            and _is_strict_int(port.get("function_mask"))
+            and (port["function_mask"] & _SERIAL_RX_FUNCTION_MASK) != 0
+        )
+        py_uarts = profile["receiver"].get("serial_rx_uarts", [])
+        if rust_uarts != py_uarts:
+            divergences.append(f"serial_rx_uarts rust={rust_uarts} != python={py_uarts}")
+
+    rust_map = rust_parsed.get("channel_map")
+    py_map_prefix = profile["receiver"].get("channel_map")
+    py_map_aux = profile["receiver"].get("aux_channel_order")
+    py_map = (
+        f"{py_map_prefix}{py_map_aux}"
+        if isinstance(py_map_prefix, str) and isinstance(py_map_aux, str)
+        else None
+    )
+    if rust_map != py_map:
+        divergences.append(f"channel_map rust={rust_map!r} != python={py_map!r}")
+
+    settings = rust_parsed.get("settings")
+    if not isinstance(settings, dict):
+        divergences.append("settings ausente ou inválido na saída Rust")
+    else:
+        rust_proto = settings.get("serialrx_provider")
+        py_proto = profile["receiver"].get("protocol")
+        if rust_proto != py_proto:
+            divergences.append(f"serialrx_provider rust={rust_proto!r} != python={py_proto!r}")
+
+        rust_motor = settings.get("motor_pwm_protocol")
+        py_motor = profile.get("motor_protocol")
+        if rust_motor != py_motor:
+            divergences.append(f"motor_pwm_protocol rust={rust_motor!r} != python={py_motor!r}")
+
+        rust_failsafe = settings.get("failsafe_procedure")
+        py_failsafe = profile["failsafe"].get("procedure")
+        if rust_failsafe != py_failsafe:
+            divergences.append(
+                f"failsafe_procedure rust={rust_failsafe!r} != python={py_failsafe!r}"
+            )
+
+        py_battery = profile.get("battery", {})
+        for setting_key, battery_key in (
+            ("vbat_min_cell_voltage", "min_cell_voltage"),
+            ("vbat_warning_cell_voltage", "warning_cell_voltage"),
+        ):
+            if setting_key in settings:
+                rust_v = round(_parse_int(str(settings[setting_key]), setting_key) / 100.0, 2)
+                py_v = py_battery.get(battery_key)
+                if rust_v != py_v:
+                    divergences.append(f"{setting_key} rust={rust_v!r} != python={py_v!r}")
+            elif battery_key in py_battery:
+                divergences.append(f"{setting_key} ausente no Rust mas presente no Python")
+
+    aux_rules = rust_parsed.get("aux_rules")
+    if not isinstance(aux_rules, list):
+        divergences.append("aux_rules ausente ou inválido na saída Rust")
+    else:
+        aux_min_us, aux_max_us = policy["aux_active_range_us"]
+        rust_active_arms = [
+            rule
+            for rule in aux_rules
+            if isinstance(rule, dict)
+            and rule.get("mode_id") == 0
+            and _is_strict_int(rule.get("aux_channel"))
+            and _is_strict_int(rule.get("range_start"))
+            and _is_strict_int(rule.get("range_end"))
+            and aux_min_us <= rule["range_start"] < rule["range_end"] <= aux_max_us
+        ]
+        py_arm = profile["modes"].get("arm")
+        if len(rust_active_arms) == 1:
+            rust_arm_rule = rust_active_arms[0]
+            expected_arm = {
+                "aux_channel": f"AUX{rust_arm_rule['aux_channel'] + 1}",
+                "range_start": rust_arm_rule["range_start"],
+                "range_end": rust_arm_rule["range_end"],
+            }
+            if py_arm != expected_arm:
+                divergences.append(f"modes.arm rust={expected_arm!r} != python={py_arm!r}")
+        elif len(rust_active_arms) == 0 and py_arm is not None:
+            if aux_min_us <= py_arm["range_start"] < py_arm["range_end"] <= aux_max_us:
+                divergences.append(f"modes.arm ausente no Rust mas ativo no Python: {py_arm!r}")
+        elif len(rust_active_arms) > 1:
+            divergences.append(
+                f"múltiplos slots ARM ativos detectados no Rust ({len(rust_active_arms)})"
+            )
+
+    if divergences:
+        joined = "; ".join(divergences)
+        raise FlightConfigNormalizationError(
+            f"FAIL_CLOSED: divergência semântica entre `arkhe-fpv-gate` e projetor Python: {joined}"
+        )
+
+
+def _delegate_betaflight_to_rust_gate(
+    raw_text: str,
+    profile: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    rust_gate_bin: Path | None,
+    timeout_s: float,
+) -> None:
+    """Delega parsing estrito (`--parse-diff-only`) e decisão normativa (`audit-flight`) ao `arkhe-fpv-gate`."""
+    gate_bin = discover_arkhe_fpv_gate_bin(rust_gate_bin)
+    if gate_bin is None or not os.access(gate_bin, os.X_OK):
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: modo estrito ativo (`ARKHE_FPV_REQUIRE_RUST_GATE=1` / "
+            "`--require-rust-gate`), mas o binário canônico `arkhe-fpv-gate` não foi "
+            f"encontrado ou não é executável (caminho resolvido: {gate_bin!r})."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe_fpv_gate_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        diff_path = tmp_dir / "diff_all.txt"
+        diff_path.write_text(raw_text, encoding="utf-8")
+
+        parse_proc = _run_rust_gate_subprocess(
+            [
+                str(gate_bin),
+                "audit-flight",
+                "--diff",
+                str(diff_path),
+                "--parse-diff-only",
+                "--format",
+                "json",
+            ],
+            timeout_s=timeout_s,
+            context="parse-diff-only",
+        )
+        if parse_proc.returncode != 0:
+            detail = (
+                parse_proc.stderr.strip()
+                or parse_proc.stdout.strip()
+                or f"rc={parse_proc.returncode}"
+            )
+            raise FlightConfigNormalizationError(
+                f"FAIL_CLOSED: `arkhe-fpv-gate --parse-diff-only` rejeitou `Betaflight diff all`: {detail}"
+            )
+        rust_parsed = _parse_rust_gate_json(parse_proc.stdout, context="parse-diff-only")
+        _verify_rust_parse_diff_parity(rust_parsed, profile, policy)
+
+        radio_path = tmp_dir / "canonical_radio.json"
+        radio_path.write_text(
+            json.dumps(_CANONICAL_ELRS_RADIO_PROFILE, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        audit_proc = _run_rust_gate_subprocess(
+            [
+                str(gate_bin),
+                "audit-flight",
+                "--diff",
+                str(diff_path),
+                "--radio",
+                str(radio_path),
+                "--props-off-failsafe-verified",
+                "true",
+                "--no-dshot-bidir-support",
+                "--format",
+                "json",
+            ],
+            timeout_s=timeout_s,
+            context="audit-flight",
+        )
+        if audit_proc.returncode != 0:
+            failed_rules: list[str] = []
+            if audit_proc.stdout.strip():
+                audit_payload = _parse_rust_gate_json(audit_proc.stdout, context="audit-flight")
+                raw_failed = audit_payload.get("failed_rule_ids")
+                if isinstance(raw_failed, list):
+                    failed_rules = [str(item) for item in raw_failed]
+            detail = (
+                f"failed_rule_ids={failed_rules}"
+                if failed_rules
+                else (audit_proc.stderr.strip() or f"rc={audit_proc.returncode}")
+            )
+            raise FlightConfigNormalizationError(
+                f"FAIL_CLOSED: `arkhe-fpv-gate audit-flight` rejeitou `Betaflight diff all` "
+                f"(rc={audit_proc.returncode}): {detail}"
+            )
+
+        audit_payload = _parse_rust_gate_json(audit_proc.stdout, context="audit-flight")
+        if audit_payload.get("passed") is not True or audit_payload.get("failed_rule_ids"):
+            raise FlightConfigNormalizationError(
+                "FAIL_CLOSED: `arkhe-fpv-gate audit-flight` retornou veredito não aprovado "
+                f"para `Betaflight diff all`: passed={audit_payload.get('passed')!r}, "
+                f"failed_rule_ids={audit_payload.get('failed_rule_ids')!r}."
+            )
 
 
 def normalize_diff_all(
@@ -381,6 +636,10 @@ def normalize_diff_all(
         raise FlightConfigNormalizationError(
             "FAIL_CLOSED: feature `RX_SERIAL` desabilitada explicitamente (`feature -RX_SERIAL`)."
         )
+    if firmware["family"] == "Betaflight" and "RX_SERIAL" not in features_enabled:
+        raise FlightConfigNormalizationError(
+            "FAIL_CLOSED: feature `RX_SERIAL` ausente em `Betaflight diff all` (`BF_FEATURE_RX_SERIAL`)."
+        )
 
     serial_rx_uarts = sorted(
         port_id
@@ -394,7 +653,7 @@ def normalize_diff_all(
     for _slot_index, (mode_id, aux_index, range_start, range_end, aux_dir) in sorted(
         aux_slots.items()
     ):
-        if not (aux_min_us <= range_start < range_end <= aux_max_us):
+        if range_start == aux_min_us and range_end == aux_min_us:
             continue
         aux_channel = f"AUX{aux_index + 1}"
         if mode_id == 0:
@@ -437,6 +696,15 @@ def normalize_diff_all(
         profile["motor_protocol"] = motor_protocol
     if battery:
         profile["battery"] = battery
+
+    if firmware["family"] == "Betaflight" and is_rust_gate_required(require_rust_gate):
+        _delegate_betaflight_to_rust_gate(
+            raw_text,
+            profile,
+            policy,
+            rust_gate_bin=rust_gate_bin,
+            timeout_s=rust_gate_timeout_s,
+        )
 
     return profile
 
