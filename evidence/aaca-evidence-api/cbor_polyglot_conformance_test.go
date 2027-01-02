@@ -20,7 +20,9 @@ import (
 
 // Verificador independente somente de testes (test-only) para o corpus
 // ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1 sincronizado com
-// rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0.
+// rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252 (incluindo
+// arkhe-os#981, que consolidou GV-ARKHE-CBOR-C14N-1-289B-001 exclusivamente
+// em 01cb27e2... e revogou a classificação oficial de 644ca4e8...).
 //
 // Disciplina epistêmica e de governança:
 //   - Não adiciona nem autoriza nenhuma biblioteca/parser CBOR de produção;
@@ -30,7 +32,7 @@ const (
 	polyglotCborPackageID              = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
 	polyglotCborDraftStatus            = "FIXTURE_PACKAGE_DRAFT"
 	polyglotCborSSOTRepo               = "rafael-arkhe/arkhe-os"
-	polyglotCborSSOTRef                = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+	polyglotCborSSOTRef                = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
 	polyglotCborMaxProfileDepth        = 32
 	polyglotCborMaxSyntaxDepth         = 64
 	polyglotCborMaxTimestampMS         = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
@@ -997,7 +999,7 @@ type plNegVector struct {
 }
 
 // ssotPLNegVectors fixa os 16 vetores negativos ARKHEIPC PL-NEG-001..016 de
-// rafael-arkhe/arkhe-os@075fb29 (docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1.json).
+// rafael-arkhe/arkhe-os@4ab6eee (docs/contracts/vectors/arkhe-polyglot-cbor-corpus-v0.1.json).
 var ssotPLNegVectors = []plNegVector{
 	{
 		ID:            "PL-NEG-001",

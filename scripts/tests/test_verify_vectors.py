@@ -31,7 +31,7 @@ POLYGLOT_CBOR_CORPUS_DIR = (
     REPO_ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
 )
 POLYGLOT_CBOR_SSOT_REPO = "rafael-arkhe/arkhe-os"
-POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
 POLYGLOT_CBOR_AOS_VECTORS_PATH = (
     "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
 )
