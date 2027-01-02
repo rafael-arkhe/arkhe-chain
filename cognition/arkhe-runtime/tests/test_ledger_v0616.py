@@ -1641,13 +1641,44 @@ def _build_signers_and_trust_store():
 
 def test_arkhe_runtime_ledger_v0616_consumer_e2e_lifecycle(tmp_path: Path) -> None:
     """Teste consumidor/integração ponta a ponta: falha imediatamente sem a implementação."""
+    import importlib.util
+
     from arkhe_runtime.ledger_v0616 import (
         AnchorAuthorityService,
         LedgerV0616,
+        is_hex64,
         quarantine_and_recover_segment,
         register_new_ledger,
+        validate_identifier,
         write_append_fsync,
     )
+
+    # Contrato F0.1: SAFE_ID_RE e HEX64_RE devem rejeitar '\n' final (em arkhe_runtime e orch_m1_m4_recovery_v0617)
+    valid_hex64 = "a" * 64
+    assert validate_identifier("obs-1") == "obs-1"
+    with pytest.raises(IntegrityError):
+        validate_identifier("obs-1\n")
+    assert cl_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert cl_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
+    assert is_hex64(valid_hex64) is True
+    assert is_hex64(valid_hex64 + "\n") is False
+    assert cl_mod.HEX64_RE.match(valid_hex64 + "\n") is None
+    assert cl_mod.HEX64_RE.fullmatch(valid_hex64 + "\n") is None
+
+    orch_path = Path(__file__).resolve().parents[3] / "orch_m1_m4_recovery_v0617.py"
+    orch_spec = importlib.util.spec_from_file_location("orch_m1_m4_recovery_v0617_probe", orch_path)
+    assert orch_spec is not None and orch_spec.loader is not None
+    orch_mod = importlib.util.module_from_spec(orch_spec)
+    orch_spec.loader.exec_module(orch_mod)
+    assert orch_mod.validate_identifier("obs-1") == "obs-1"
+    with pytest.raises(orch_mod.IntegrityError):
+        orch_mod.validate_identifier("obs-1\n")
+    assert orch_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert orch_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
+    assert orch_mod.is_hex64(valid_hex64) is True
+    assert orch_mod.is_hex64(valid_hex64 + "\n") is False
+    assert orch_mod.HEX64_RE.match(valid_hex64 + "\n") is None
+    assert orch_mod.HEX64_RE.fullmatch(valid_hex64 + "\n") is None
 
     signers, ts = _build_signers_and_trust_store()
     assert isinstance(signers["anchor"], PrincipalSignerProtocol)

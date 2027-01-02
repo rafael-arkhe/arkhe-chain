@@ -81,11 +81,11 @@ def is_pos_int(v) -> bool:
 
 
 def is_hex64(v) -> bool:
-    return isinstance(v, str) and HEX64_RE.fullmatch(v) is not None
+    return isinstance(v, str) and bool(HEX64_RE.fullmatch(v))
 
 
 def validate_identifier(val: str, field_name: str = "id") -> str:
-    if not isinstance(val, str) or SAFE_ID_RE.fullmatch(val) is None:
+    if not isinstance(val, str) or not SAFE_ID_RE.fullmatch(val):
         raise IntegrityError(f"INVALID_IDENTIFIER ({field_name}={val!r})")
     return val
 
@@ -313,7 +313,7 @@ class AuthorityTrustStore:
                     f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN}/{PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR} ({principal_id})"
                 )
             raise TrustStoreMutationError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
-        if not isinstance(public_key_hex, str) or HEX64_RE.fullmatch(public_key_hex) is None:
+        if not isinstance(public_key_hex, str) or not HEX64_RE.fullmatch(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
         if not role_set or any(r not in VALID_ROLES for r in role_set):
