@@ -3,7 +3,10 @@
 import argparse
 import hashlib
 import json
+import math
+import unicodedata
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
@@ -12,6 +15,66 @@ RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def parse_strict_json(raw_text: str) -> Any:
+    """Interpreta JSON em modo estrito F0.1 (sem chaves duplicadas, colisões NFC, não-finitos ou surrogates)."""
+    if not isinstance(raw_text, str):
+        raise ValueError("A entrada JSON deve ser uma string UTF-8 válida.")
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("A entrada JSON contém surrogates UTF-8 inválidos.") from exc
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("Chave de objeto JSON contém surrogate UTF-8 inválido.") from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"Chave JSON duplicada detectada: {key!r}.")
+            if nfc_key in seen_nfc:
+                raise ValueError(f"Colisão Unicode NFC de chave JSON detectada: {key!r}.")
+            seen_nfc.add(nfc_key)
+            result[key] = value
+        return result
+
+    def _reject_nonfinite_constant(token: str) -> Any:
+        raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Número de ponto flutuante JSON não-finito: {token!r}.")
+        return value
+
+    parsed = json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonfinite_constant,
+        parse_float=_parse_finite_float,
+    )
+
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "String JSON decodificada contém surrogate UTF-8 inválido."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+    return parsed
 
 
 def sha(path):
