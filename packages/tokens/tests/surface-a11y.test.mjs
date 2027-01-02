@@ -15,11 +15,14 @@ function readFromTarball(memberPath) {
 
 test('vendored @arkhe/ui tokens and stylesheets replace #f0f5ff with --arkhe-accent-tint, adopt dual-ring focus, and enforce --arkhe-outline borders', () => {
   const uiTokens = readFromTarball('package/dist/tokens.css');
-  assert.match(uiTokens, /--palette-tint-blue-dark:\s*#162442;/);
-  assert.match(uiTokens, /--palette-tint-blue-light:\s*#eff4ff;/);
-  assert.match(uiTokens, /--accent-tint-bg:\s*var\(--palette-tint-blue-dark\);/);
-  assert.match(uiTokens, /--accent-tint-bg:\s*var\(--palette-tint-blue-light\);/);
-  assert.match(uiTokens, /--arkhe-accent-tint:\s*var\(--accent-tint-bg\);/);
+  assert.match(uiTokens, /@import\s+"@arkhe\/tokens\/tokens\.css";/);
+
+  const canonicalTokens = readFileSync(join(root, 'dist', 'tokens.css'), 'utf8');
+  assert.match(canonicalTokens, /--palette-tint-blue-dark:\s*#162442;/);
+  assert.match(canonicalTokens, /--palette-tint-blue-light:\s*#eff4ff;/);
+  assert.match(canonicalTokens, /--accent-tint-bg:\s*var\(--palette-tint-blue-dark\);/);
+  assert.match(canonicalTokens, /--accent-tint-bg:\s*var\(--palette-tint-blue-light\);/);
+  assert.match(canonicalTokens, /--arkhe-accent-tint:\s*var\(--accent-tint-bg\);/);
 
   const baseCss = readFromTarball('package/dist/styles/base.css');
   const enterpriseCss = readFromTarball('package/dist/styles/enterprise.css');

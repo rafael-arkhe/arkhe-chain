@@ -379,9 +379,9 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.ok(uiTokensCss.includes('--color-border: var(--arkhe-border);'), '@arkhe/ui tokens.css must preserve decorative --color-border');
 
   const baseCss = readFromUiTarball('package/dist/styles/base.css');
-  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid #64748b/);
-  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--arkhe-text-muted\)/);
+  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid var\(--arkhe-text-muted\)/);
+  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid var\(--arkhe-text-muted\)/);
   assert.equal(
     /\.global-search input:focus-visible,\s*\.filter input:focus-visible\s*\{\s*outline:\s*0\s*\}/.test(baseCss),
     false,
@@ -392,10 +392,10 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
     /\.global-search:focus-within,\s*\.filter:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
     'base.css must render a dual-ring focus-within outline on search and filter wrappers',
   );
-  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*#64748b/);
-  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*var\(--arkhe-text-muted\)/);
+  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*var\(--arkhe-text-muted\)/);
+  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*var\(--arkhe-text-muted\)/);
+  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*var\(--arkhe-text-muted\)/);
 
   const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(
