@@ -596,16 +596,21 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             reason=f"invalid_{field_name}",
         )
     cleaned = value.lower()
-    if cleaned.startswith("0x"):
-        cleaned = cleaned[2:]
-    if len(cleaned) != length or cleaned == "0" * length:
+    if not is_strict_hex(
+        cleaned,
+        length=length,
+        lowercase_only=True,
+        allow_0x_prefix=True,
+    ):
         raise ModelPassportValidationError(
-            f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres.",
+            f"Campo '{field_name}' deve ser hexadecimal estrito de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
-    if not is_strict_hex(cleaned, length=length, lowercase_only=True):
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if cleaned == "0" * length:
         raise ModelPassportValidationError(
-            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
+            f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
     return cleaned

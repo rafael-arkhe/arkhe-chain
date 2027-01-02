@@ -68,8 +68,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install Python governance dependencies (PyYAML & cryptography)
-        run: python -m pip install --no-cache-dir pyyaml cryptography
+      - name: Install Python governance dependencies (PyYAML, cryptography & Ruff)
+        run: python -m pip install --no-cache-dir pyyaml cryptography ruff==0.17.6
       - name: Static undefined-name lint across governance scripts and tests
         run: python3 scripts/check_python_undefined_names.py
       - name: Governance CLI smoke checks (--help)
@@ -89,7 +89,7 @@ jobs:
             python3 "$script" --help > /dev/null
           done
       - name: Verify EU AI Act GPAI compliance package (Art. 53 & Art. 55)
-        run: python3 scripts/check_eu_ai_act_gpai.py --check
+        run: python3 -O scripts/check_eu_ai_act_gpai.py --check
       - name: Verify Federated Sovereignty contracts (P-01..P-03, P-05)
         run: python3 scripts/verify_federated_sovereignty_contract.py --self-check
       - name: Run governance, release gate, architecture registry, and evidence unit tests

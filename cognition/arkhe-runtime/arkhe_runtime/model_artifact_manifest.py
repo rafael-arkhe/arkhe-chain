@@ -474,7 +474,7 @@ class NegativeBenchmarkReport:
         parsed_class = parse_expressivity_class(self.expressivity_class, required=True)
         if parsed_class is None:
             raise ModelArtifactManifestError(
-                "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+                "ARCH-G1: campo obrigatório 'expressivity_class' ausente após validação.",
                 reason=REASON_MISSING_EXPRESSIVITY_CLASS,
             )
 
@@ -666,7 +666,7 @@ def evaluate_permutation_composition_gate(
     parsed_class = parse_expressivity_class(expressivity_class, required=True)
     if parsed_class is None:
         raise ModelArtifactManifestError(
-            "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+            "ARCH-G1: campo obrigatório 'expressivity_class' ausente após validação.",
             reason=REASON_MISSING_EXPRESSIVITY_CLASS,
         )
 
@@ -897,20 +897,15 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"Campo '{field_name}' deve ser string hexadecimal de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
+    allow_0x = length == 64
     cleaned = value.lower()
-    if cleaned.startswith("0x") and length == 64:
+    if not is_strict_hex(cleaned, length=length, lowercase_only=True, allow_0x_prefix=allow_0x):
+        raise ModelArtifactManifestError(
+            f"Campo '{field_name}' deve ter exatamente {length} dígitos hexadecimais estritos.",
+            reason=f"invalid_{field_name}",
+        )
+    if allow_0x and cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != length:
-        raise ModelArtifactManifestError(
-            f"Campo '{field_name}' deve ter exatamente {length} dígitos hexadecimais; "
-            f"recebido {len(cleaned)}.",
-            reason=f"invalid_{field_name}",
-        )
-    if not is_strict_hex(cleaned, length=length, lowercase_only=True):
-        raise ModelArtifactManifestError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        )
     if cleaned == "0" * length:
         raise ModelArtifactManifestError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
@@ -1504,7 +1499,7 @@ class ModelArtifactManifest:
             parsed_expr = parse_expressivity_class(self.expressivity_class, required=True)
             if parsed_expr is None:
                 raise ModelArtifactManifestError(
-                    "ARCH-G1: campo obrigatório 'expressivity_class' ausente.",
+                    "ARCH-G1: campo obrigatório 'expressivity_class' ausente após validação.",
                     reason=REASON_MISSING_EXPRESSIVITY_CLASS,
                 )
             payload["expressivity_class"] = parsed_expr.value
@@ -1756,6 +1751,11 @@ class AiArtifactPin:
             raise ModelArtifactManifestError(
                 "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
                 reason="missing_signature_ref",
+            )
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self.signature_ref):
+            raise ModelArtifactManifestError(
+                f"Campo 'signature_ref' não pode conter whitespace ou caracteres de controle: {self.signature_ref!r}.",
+                reason="invalid_signature_ref",
             )
         signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
         if (

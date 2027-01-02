@@ -31,7 +31,7 @@ POLYGLOT_CBOR_CORPUS_DIR = (
     REPO_ROOT / "docs" / "contracts" / "vectors" / "arkhe-polyglot-cbor-corpus-v0.1"
 )
 POLYGLOT_CBOR_SSOT_REPO = "rafael-arkhe/arkhe-os"
-POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+POLYGLOT_CBOR_SSOT_REF = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
 POLYGLOT_CBOR_AOS_VECTORS_PATH = (
     "rafael-arkhe/arkhe-os:docs/contracts/vectors/aos-cp-vectors-v0.1.json"
 )
@@ -756,9 +756,15 @@ def _validate_arkhe_polyglot_cbor_corpus(corpus_dir: Path) -> None:
     )
 
 
-def _run_verify_vectors(script_path: Path) -> subprocess.CompletedProcess[str]:
+def _run_verify_vectors(
+    script_path: Path, *, optimize: bool = False
+) -> subprocess.CompletedProcess[str]:
+    cmd = [sys.executable]
+    if optimize:
+        cmd.append("-O")
+    cmd.append(str(script_path))
     return subprocess.run(
-        [sys.executable, str(script_path)],
+        cmd,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -917,6 +923,139 @@ class VerifyVectorsContractTests(unittest.TestCase):
                     f"valid-minimal.json com {label} deveria falhar fechado",
                 )
                 self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_verify_vectors_enforces_fail_closed_under_python_O(self) -> None:
+        """Garante que `verify-vectors.py` rejeita adulterações mesmo sob `python3 -O`."""
+        # 1. Vetores canônicos do repositório devem passar sob `python3 -O`.
+        repo_proc = _run_verify_vectors(VERIFY_SCRIPT, optimize=True)
+        self.assertEqual(
+            repo_proc.returncode,
+            0,
+            f"verify-vectors.py sob python3 -O deveria passar nos vetores canônicos.\n"
+            f"stdout:\n{repo_proc.stdout}\nstderr:\n{repo_proc.stderr}",
+        )
+        self.assertIn("PASS: static golden-vector contract", repo_proc.stdout)
+
+        base_golden = json.loads(GOLDEN_VECTORS_PATH.read_text(encoding="utf-8"))
+
+        def _tamper_duplicate_id(doc: dict) -> None:
+            doc["vectors"].append(copy.deepcopy(doc["vectors"][0]))
+
+        def _tamper_c2pa_authority_positive(doc: dict) -> None:
+            c2pa_vec = next(v for v in doc["vectors"] if v["id"] == "C2PA-001")
+            c2pa_vec["standard_cose_sign1"]["positive"]["expected_authority"] = True
+
+        def _tamper_c2pa_authority_negative(doc: dict) -> None:
+            c2pa_vec = next(v for v in doc["vectors"] if v["id"] == "C2PA-001")
+            c2pa_vec["standard_cose_sign1"]["negative"]["expected_authority"] = True
+
+        def _tamper_c2pa_status_broken(doc: dict) -> None:
+            c2pa_vec = next(v for v in doc["vectors"] if v["id"] == "C2PA-001")
+            c2pa_vec["status"] = "BROKEN"
+
+        def _tamper_mmr_status_broken(doc: dict) -> None:
+            mmr_vec = next(v for v in doc["vectors"] if v["id"] == "MMR-001")
+            mmr_vec["status"] = "BROKEN"
+
+        def _tamper_legacy_kinds_expected_output(doc: dict) -> None:
+            mmr_vec = next(v for v in doc["vectors"] if v["id"] == "MMR-001")
+            mmr_vec["expected_output"]["inclusion_proof_kinds"] = ["node"]
+
+        def _tamper_legacy_kinds_proof(doc: dict) -> None:
+            mmr_vec = next(v for v in doc["vectors"] if v["id"] == "MMR-001")
+            proof = mmr_vec["expected_output"]["proofs"][0]
+            proof["inclusion_proof_kinds"] = ["node"] * len(proof["inclusion_proof_hashes"])
+
+        tamper_cases = (
+            ("duplicate_vector_id", _tamper_duplicate_id),
+            ("c2pa_expected_authority_true_positive", _tamper_c2pa_authority_positive),
+            ("c2pa_expected_authority_true_negative", _tamper_c2pa_authority_negative),
+            ("c2pa_status_broken", _tamper_c2pa_status_broken),
+            ("mmr_status_broken", _tamper_mmr_status_broken),
+            ("legacy_inclusion_proof_kinds_expected_output", _tamper_legacy_kinds_expected_output),
+            ("legacy_inclusion_proof_kinds_proof", _tamper_legacy_kinds_proof),
+        )
+
+        for label, mutator in tamper_cases:
+            with self.subTest(case=label):
+                tampered = copy.deepcopy(base_golden)
+                mutator(tampered)
+                with tempfile.TemporaryDirectory() as tmp:
+                    script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                    proc = _run_verify_vectors(script_path, optimize=True)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"verify-vectors.py sob python3 -O deveria falhar fechado em {label}",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_verify_vectors_forbids_assert_and_bare_json_loads(self) -> None:
+        """Bloqueia via AST qualquer `assert`, `json.loads` nu ou `json.dumps` sem `allow_nan=False` em `verify-vectors.py`."""
+        source = VERIFY_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(VERIFY_SCRIPT))
+
+        json_module_aliases: set[str] = {"json"}
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in {"loads", "load"}:
+                        loads_aliases.add(alias.asname or alias.name)
+                    elif alias.name in {"dumps", "dump"}:
+                        dumps_aliases.add(alias.asname or alias.name)
+
+        violations: list[str] = []
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                violations.append(
+                    f"linha {node.lineno}: ast.Assert proibido em {VERIFY_SCRIPT.name} (ignorado sob python3 -O)"
+                )
+            elif isinstance(node, ast.Call):
+                is_json_loads = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"loads", "load"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in loads_aliases)
+
+                if is_json_loads:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    for required_kw in ("object_pairs_hook", "parse_constant"):
+                        val = kw_map.get(required_kw)
+                        if val is None or (isinstance(val, ast.Constant) and val.value is None):
+                            violations.append(
+                                f"linha {node.lineno}: chamada nua a json.loads/load sem {required_kw} estrito"
+                            )
+
+                is_json_dumps = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"dumps", "dump"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in dumps_aliases)
+
+                if is_json_dumps:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    allow_nan = kw_map.get("allow_nan")
+                    if not (isinstance(allow_nan, ast.Constant) and allow_nan.value is False):
+                        violations.append(
+                            f"linha {node.lineno}: chamada a json.dumps/dump sem allow_nan=False"
+                        )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Violações fail-closed detectadas via AST em verification/scripts/verify-vectors.py:\n"
+            + "\n".join(violations),
+        )
 
     def test_specs_mmr_manifest_and_verifier_pass_under_python_O(self) -> None:
         """Valida manifesto selado specs/mmr e o verificador fail-closed sob `python3 -O`."""

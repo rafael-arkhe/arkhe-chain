@@ -2745,7 +2745,7 @@ def test_mlops_tracking_hex_validator_rejects_internal_whitespace(bad_hex64: str
 
 
 def test_mlops_and_finetuning_hex_validators_reject_whitespace_bypass() -> None:
-    """Fail-closed: _require_non_zero_hex em mlops_tracking e finetuning_pipeline rejeita whitespace."""
+    """Fail-closed: _require_non_zero_hex em mlops_tracking e finetuning_pipeline rejeita whitespace interno e nas bordas."""
     from arkhe_runtime.finetuning_pipeline import (
         FineTuningPipelineError,
     )
@@ -2767,6 +2767,11 @@ def test_mlops_and_finetuning_hex_validators_reject_whitespace_bypass() -> None:
         "0" * 30 + "  " + "0" * 32,
         "a" * 31 + "\t\n" + "b" * 31,
         "0x" + "a" * 30 + "  " + "b" * 32,
+        "a" * 64 + "\n",
+        " " + "a" * 64,
+        "\t" + "a" * 64 + "\r\n",
+        "0x" + "a" * 64 + "\n",
+        " 0x" + "a" * 64,
     ):
         with pytest.raises(MlopsTrackingError) as exc_mlops:
             mlops_require_non_zero_hex(bad_hex, "digest")
