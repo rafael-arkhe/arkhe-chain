@@ -41,7 +41,7 @@
         "DSHOT600",
         "DSHOT1200"
       ],
-      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5)."
+      "description": "Protocolo digital DShot obrigatório para acionamento de ESC/motores (Etapa 5); perfis Betaflight exigem estritamente `DSHOT600` em paridade com `arkhe-fpv-gate` (`BF_MOTOR_PWM_PROTOCOL`)."
     },
     "failsafe": {
       "$ref": "#/$defs/failsafe_config"

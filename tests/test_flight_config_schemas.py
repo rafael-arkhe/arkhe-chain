@@ -1052,7 +1052,96 @@ def test_manual_json_betaflight_requires_serial_rx_and_dshot() -> None:
     manual_inav["firmware"]["board"] = "MATEKF405SE"
     del manual_inav["motor_protocol"]
     del manual_inav["receiver"]["serial_rx_uarts"]
+    del manual_inav["modes"]["additional_modes"]
     assert normalizer.validate_profile(manual_inav, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_dshot_non_600_and_manual_betaflight_without_angle_fail_closed() -> None:
+    """Teste consumidor fail-closed: rejeita DSHOT!=600 e manual_json Betaflight sem ANGLE."""
+    # 1. Protocolos DSHOT150, DSHOT300 e DSHOT1200 devem falhar fechado em Betaflight diff_all
+    for forbidden_dshot in ("DSHOT150", "DSHOT300", "DSHOT1200"):
+        diff_forbidden = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set motor_pwm_protocol = DSHOT600",
+            f"set motor_pwm_protocol = {forbidden_dshot}",
+        )
+        profile = normalizer.normalize_diff_all(diff_forbidden)
+        errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"Betaflight com `{forbidden_dshot}` deve ser rejeitado fail-closed."
+        assert any("motor_protocol" in err for err in errors)
+        with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+            normalizer.validate_or_raise(profile, normalizer.FC_PROFILE_SCHEMA)
+
+    # 2. manual_json Betaflight válido exige DSHOT600 e modo ANGLE ativo
+    manual_bf: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.fc-profile.v1",
+        "source_format": "manual_json",
+        "firmware": {
+            "family": "Betaflight",
+            "version": "4.5.1",
+            "board": "STM32F405",
+        },
+        "receiver": {
+            "protocol": "CRSF",
+            "channel_map": "AETR",
+            "aux_channel_order": "1234",
+            "serial_rx_uarts": [0],
+        },
+        "motor_protocol": "DSHOT600",
+        "failsafe": {"procedure": "DROP"},
+        "modes": {
+            "arm": {
+                "aux_channel": "AUX1",
+                "range_start": 1700,
+                "range_end": 2100,
+            },
+            "additional_modes": [
+                {
+                    "mode_name": "ANGLE",
+                    "aux_channel": "AUX2",
+                    "range_start": 1300,
+                    "range_end": 1700,
+                }
+            ],
+        },
+    }
+    assert normalizer.validate_profile(manual_bf, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 3. manual_json Betaflight com DSHOT300 falha fechado
+    manual_dshot300 = copy.deepcopy(manual_bf)
+    manual_dshot300["motor_protocol"] = "DSHOT300"
+    dshot300_errors = normalizer.validate_profile(manual_dshot300, normalizer.FC_PROFILE_SCHEMA)
+    assert dshot300_errors, "manual_json Betaflight com DSHOT300 deve falhar fechado."
+    assert any("motor_protocol" in err for err in dshot300_errors)
+
+    # 4. manual_json Betaflight sem additional_modes (sem ANGLE) falha fechado
+    manual_no_modes = copy.deepcopy(manual_bf)
+    del manual_no_modes["modes"]["additional_modes"]
+    no_modes_errors = normalizer.validate_profile(manual_no_modes, normalizer.FC_PROFILE_SCHEMA)
+    assert no_modes_errors, "manual_json Betaflight sem modo ANGLE deve falhar fechado."
+    assert any("modes" in err for err in no_modes_errors)
+
+    # 5. manual_json Betaflight apenas com BEEPER (sem ANGLE) falha fechado
+    manual_only_beeper = copy.deepcopy(manual_bf)
+    manual_only_beeper["modes"]["additional_modes"] = [
+        {
+            "mode_name": "BEEPER",
+            "aux_channel": "AUX3",
+            "range_start": 1700,
+            "range_end": 2100,
+        }
+    ]
+    beeper_errors = normalizer.validate_profile(manual_only_beeper, normalizer.FC_PROFILE_SCHEMA)
+    assert beeper_errors, (
+        "manual_json Betaflight sem ANGLE em additional_modes deve falhar fechado."
+    )
+    assert any("modes.additional_modes" in err for err in beeper_errors)
+
+    # 6. Betaflight com source_format omitido e sem ANGLE também falha fechado
+    omitted_sf_no_angle = copy.deepcopy(manual_no_modes)
+    del omitted_sf_no_angle["source_format"]
+    omitted_errors = normalizer.validate_profile(omitted_sf_no_angle, normalizer.FC_PROFILE_SCHEMA)
+    assert omitted_errors, "Betaflight sem source_format e sem ANGLE deve falhar fechado."
+    assert any("modes" in err for err in omitted_errors)
 
 
 def test_validate_profile_rejects_float_zero_arm_coupling_and_inverted_range() -> None:

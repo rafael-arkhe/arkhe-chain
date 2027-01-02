@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 CONTRACT_SCHEMA_VERSION = "arkhe.aerial_sim.episode.v1"
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 ALLOWED_CONTROL_MODES: frozenset[str] = frozenset({"pid", "angle"})
 ALLOWED_TRAJECTORIES: frozenset[str] = frozenset({"hover", "circle", "waypoints"})
@@ -92,42 +92,50 @@ def _require_vec(value: Any, name: str, length: int) -> tuple[float, ...]:
     return tuple(_require_finite_float(item, f"{name}[{idx}]") for idx, item in enumerate(value))
 
 
-def _require_strict_nfc(value: str, *, source: str, context: str) -> None:
-    """Valida UTF-8 estrito (sem surrogates) e forma normal Unicode NFC (perfil F0.1)."""
+def _validate_strict_unicode_nfc(value: str, *, source: str, field: str) -> None:
+    """Valida UTF-8 estrito (sem surrogates) e forma normal Unicode NFC (AACA/F0.1)."""
     try:
         value.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
         raise ValueError(
-            f"{source}: {context} contém UTF-8 inválido ou surrogate proibido."
+            f"{source}: {field} contém UTF-8 inválido ou surrogate proibido (AACA/F0.1)."
         ) from exc
     if not unicodedata.is_normalized("NFC", value):
-        raise ValueError(f"{source}: {context} fora da forma normal Unicode NFC.")
+        raise ValueError(f"{source}: {field} fora da forma normal Unicode NFC (AACA/F0.1).")
 
 
-def _validate_decoded_nfc(node: Any, *, source: str, path: str = "$") -> None:
-    """Valida recursivamente que todas as strings decodificadas (incluindo \\uXXXX) estão em NFC."""
-    if isinstance(node, str):
-        _require_strict_nfc(node, source=source, context=f"string JSON em {path!r}")
-    elif isinstance(node, dict):
-        for key, value in node.items():
-            _validate_decoded_nfc(value, source=source, path=f"{path}.{key}")
-    elif isinstance(node, list):
-        for idx, item in enumerate(node):
-            _validate_decoded_nfc(item, source=source, path=f"{path}[{idx}]")
+def _validate_decoded_json_strings_nfc(root: Any, *, source: str) -> None:
+    """Valida iterativamente todas as strings decodificadas quanto a UTF-8 estrito e NFC."""
+    stack: list[tuple[str, Any]] = [("$", root)]
+    while stack:
+        path, current = stack.pop()
+        if isinstance(current, str):
+            _validate_strict_unicode_nfc(current, source=source, field=f"string JSON em '{path}'")
+        elif isinstance(current, dict):
+            for key, val in current.items():
+                stack.append((f"{path}.{key}", val))
+        elif isinstance(current, list):
+            for idx, item in enumerate(current):
+                stack.append((f"{path}[{idx}]", item))
 
 
 def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]:
-    """Faz parse de objeto JSON em modo fail-closed (perfil F0.1: finito, NFC, sem BOM/duplicatas)."""
+    """Faz parse de objeto JSON em modo fail-closed (AACA/F0.1).
+
+    Rejeita BOM UTF-8, UTF-8 inválido/surrogates, strings fora da forma normal Unicode NFC,
+    constantes não finitas (`NaN`/`Infinity`), overflow IEEE-754 (`1e500` -> `inf`),
+    chaves duplicadas e colisões NFC de chaves.
+    """
     if isinstance(raw, bytes):
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8", errors="strict")
     elif isinstance(raw, str):
         text = raw
     else:
         raise ValueError(f"{source}: entrada deve ser str ou bytes.")
 
     if text.startswith("\ufeff"):
-        raise ValueError(f"{source}: BOM UTF-8 proibido.")
-    _require_strict_nfc(text, source=source, context="documento JSON")
+        raise ValueError(f"{source}: BOM UTF-8 proibido pela disciplina AACA/F0.1.")
+    _validate_strict_unicode_nfc(text, source=source, field="entrada JSON")
 
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"{source}: constante JSON não permitida: {token!r}")
@@ -135,19 +143,30 @@ def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]
     def _parse_finite_float(token: str) -> float:
         value = float(token)
         if not math.isfinite(value):
-            raise ValueError(f"{source}: número JSON não finito proibido: {token!r}")
+            raise ValueError(
+                f"{source}: literal numérico JSON não finito (overflow IEEE-754): {token!r}"
+            )
         return value
 
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         seen_nfc: set[str] = set()
         for key, val in pairs:
-            nfc_key = unicodedata.normalize("NFC", key)
-            if key in result or nfc_key in seen_nfc:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
                 raise ValueError(
-                    f"{source}: chave JSON duplicada ou colidente em NFC detectada: {key!r}"
+                    f"{source}: chave JSON com UTF-8 inválido/surrogate: {key!r}"
+                ) from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in result:
+                raise ValueError(f"{source}: chave JSON duplicada detectada: {key!r}")
+            if nfc_key in seen_nfc:
+                raise ValueError(
+                    f"{source}: colisão NFC de chaves JSON detectada: {key!r} (NFC={nfc_key!r})"
                 )
-            _require_strict_nfc(key, source=source, context=f"chave JSON {key!r}")
+            if not unicodedata.is_normalized("NFC", key):
+                raise ValueError(f"{source}: chave JSON fora da forma normal Unicode NFC: {key!r}")
             seen_nfc.add(nfc_key)
             result[key] = val
         return result
@@ -160,7 +179,7 @@ def parse_strict_json_object(raw: str | bytes, *, source: str) -> dict[str, Any]
     )
     if not isinstance(parsed, dict):
         raise ValueError(f"{source}: raiz JSON deve ser um objeto.")
-    _validate_decoded_nfc(parsed, source=source)
+    _validate_decoded_json_strings_nfc(parsed, source=source)
     return parsed
 
 

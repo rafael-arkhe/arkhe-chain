@@ -48,7 +48,11 @@ from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, decode_strict_hex_bytes
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    decode_strict_hex_bytes,
+    strict_json_loads,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes normativas AACA-F0.1 / AACA-F0.2 (blocos B22..B28)
@@ -1257,7 +1261,10 @@ def _ref_format_es_number(val: int | float) -> str:
         return "0"
     sign = "-" if val < 0.0 else ""
     _, digit_tuple, exp = decimal.Decimal(repr(abs(val))).as_tuple()
-    assert isinstance(exp, int)
+    if not isinstance(exp, int):
+        raise ValueError(
+            f"Expoente decimal inválido para formatação JCS (número não finito): {val!r}"
+        )
     raw = "".join(str(d) for d in digit_tuple)
     digits = raw.rstrip("0")
     exp += len(raw) - len(digits)
@@ -2382,7 +2389,7 @@ class RustIndependentF02Verifier:
     def _invoke(self, request: Mapping[str, Any]) -> Any:
         proc = subprocess.run(
             [str(self._binary_path)],
-            input=json.dumps(request).encode("utf-8"),
+            input=json.dumps(request, allow_nan=False).encode("utf-8"),
             capture_output=True,
             check=False,
             timeout=30,
@@ -2392,7 +2399,7 @@ class RustIndependentF02Verifier:
                 f"Verificador Rust independente falhou (rc={proc.returncode}): "
                 f"{proc.stderr.decode('utf-8', errors='replace')}"
             )
-        return json.loads(proc.stdout.decode("utf-8"))
+        return strict_json_loads(proc.stdout.decode("utf-8"))
 
     def canonicalize_json_bytes(
         self,
@@ -3114,7 +3121,10 @@ class IsolatedCleanRoomF02Verifier:
             sign = "-" if node < 0 else ""
             d = decimal.Decimal(repr(abs(node))).normalize()
             _, digs, exp = d.as_tuple()
-            assert isinstance(exp, int)
+            if not isinstance(exp, int):
+                raise ValueError(
+                    f"Expoente decimal inválido para formatação JCS clean-room (número não finito): {node!r}"
+                )
             s_digs = "".join(map(str, digs))
             k = len(s_digs)
             n = k + exp
