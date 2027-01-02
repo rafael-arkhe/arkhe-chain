@@ -21,7 +21,12 @@ use crate::ring::{
     EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
     EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
-use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
+#[cfg(any(test, feature = "sim-test-only"))]
+use crate::safety_mcu::LocalSimMcuAuditSigner;
+use crate::safety_mcu::{
+    FailClosedMcuAuditSigner, McuAuditSigner, McuAuditSignerError, SafetyMcuBusError,
+    SafetyMcuEtherCatBridge,
+};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
@@ -31,7 +36,7 @@ use arkhe_safety_transport::{
     HardenedUnixConnection, HardenedUnixListener, HardenedUnixListenerConfig, TransportError,
     DEFAULT_HARDENED_SOCKET_MODE, DEFAULT_UDS_WRITE_TIMEOUT,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -793,6 +798,8 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha no assinador de auditoria do MCU de segurança: {0}")]
+    McuAuditSigner(#[from] McuAuditSignerError),
     #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
     RealtimeSchedulingFailed {
         thread: String,
@@ -805,7 +812,7 @@ pub enum DaemonError {
 pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub expected_peer_uid: Option<u32>,
@@ -827,6 +834,45 @@ pub struct DaemonConfig {
     pub lower_secondary_interface: String,
     pub realtime: bool,
     pub ipc_limits: UdsServerLimits,
+    /// Backend explícito de assinatura de auditoria do MCU (HSM/TPM ou proxy de hardware).
+    ///
+    /// Em modo produção (`simulate = false`), `None` falha fechado via
+    /// [`FailClosedMcuAuditSigner`] sem jamais derivar chave estática hardcoded.
+    pub mcu_audit_signer: Option<Arc<dyn McuAuditSigner>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("socket_path", &self.socket_path)
+            .field("expected_peer_uid", &self.expected_peer_uid)
+            .field("verifying_key", &self.verifying_key)
+            .field("watchdog_timeout_ms", &self.watchdog_timeout_ms)
+            .field("watchdog_active_stop_ms", &self.watchdog_active_stop_ms)
+            .field(
+                "watchdog_guided_falling_ms",
+                &self.watchdog_guided_falling_ms,
+            )
+            .field("watchdog_de_energized_ms", &self.watchdog_de_energized_ms)
+            .field("cycle_period_us", &self.cycle_period_us)
+            .field("pdu_timeout_us", &self.pdu_timeout_us)
+            .field("simulate", &self.simulate)
+            .field("upper_primary_interface", &self.upper_primary_interface)
+            .field("upper_secondary_interface", &self.upper_secondary_interface)
+            .field("lower_primary_interface", &self.lower_primary_interface)
+            .field("lower_secondary_interface", &self.lower_secondary_interface)
+            .field("realtime", &self.realtime)
+            .field("ipc_limits", &self.ipc_limits)
+            .field(
+                "mcu_signing_key_configured",
+                &self.mcu_signing_key.is_some(),
+            )
+            .field(
+                "mcu_audit_signer_configured",
+                &self.mcu_audit_signer.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl DaemonConfig {
@@ -836,6 +882,12 @@ impl DaemonConfig {
             max_line_bytes: MAX_IPC_FRAME_BYTES,
             ..UdsServerLimits::default()
         }
+    }
+
+    /// Injeta um backend explícito [`McuAuditSigner`] (ex.: HSM/TPM ou proxy de hardware).
+    pub fn with_mcu_audit_signer(mut self, signer: Arc<dyn McuAuditSigner>) -> Self {
+        self.mcu_audit_signer = Some(signer);
+        self
     }
 
     /// Cria configuração padrão de produção (hardware real EtherCrab em grupos duplos 18 + 15 DOF, fail-closed).
@@ -865,6 +917,7 @@ impl DaemonConfig {
             lower_secondary_interface,
             realtime: true,
             ipc_limits: Self::default_ipc_limits(),
+            mcu_audit_signer: None,
         }
     }
 
@@ -889,6 +942,7 @@ impl DaemonConfig {
             lower_secondary_interface: String::new(),
             realtime: false,
             ipc_limits: Self::default_ipc_limits(),
+            mcu_audit_signer: None,
         }
     }
 }
@@ -984,45 +1038,52 @@ pub struct EtherCatDaemonHandle {
     ipc_thread: Option<JoinHandle<()>>,
 }
 
-fn resolve_mcu_signing_key(config: &DaemonConfig) -> Result<SigningKey, DaemonError> {
-    if let Some(seed) = config.mcu_signing_key {
-        if seed == [0u8; 32] {
-            return Err(DaemonError::InvalidMcuSigningKey);
+fn resolve_mcu_audit_signer(
+    config: &DaemonConfig,
+    allow_raw_seed_in_seam: bool,
+) -> Result<Arc<dyn McuAuditSigner>, DaemonError> {
+    if config.mcu_signing_key == Some([0u8; 32]) {
+        return Err(DaemonError::InvalidMcuSigningKey);
+    }
+
+    if let Some(signer) = config.mcu_audit_signer.clone() {
+        if !config.simulate {
+            // Fail-closed: valida disponibilidade do assinador HSM/TPM ou proxy de hardware
+            // antes de abrir interfaces EtherCAT ou vincular socket IPC.
+            signer.verifying_key()?;
         }
-        return Ok(SigningKey::from_bytes(&seed));
+        return Ok(signer);
+    }
+
+    if config.simulate {
+        #[cfg(any(test, feature = "sim-test-only"))]
+        {
+            let signer = match config.mcu_signing_key {
+                Some(seed) => LocalSimMcuAuditSigner::from_seed(seed),
+                None => LocalSimMcuAuditSigner::ephemeral_for_simulation(),
+            };
+            return Ok(Arc::new(signer));
+        }
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        {
+            return Err(DaemonError::SimulationDisabled);
+        }
     }
 
     #[cfg(any(test, feature = "sim-test-only"))]
-    if config.simulate {
-        return Ok(ephemeral_simulation_mcu_signing_key(&config.verifying_key));
-    }
-
-    Err(DaemonError::InvalidMcuSigningKey)
-}
-
-#[cfg(any(test, feature = "sim-test-only"))]
-fn ephemeral_simulation_mcu_signing_key(verifying_key: &[u8; 32]) -> SigningKey {
-    static EPHEMERAL_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    let mut seed = [0u8; 32];
-    let got_os_entropy = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed))
-        .is_ok();
-    if !got_os_entropy || seed == [0u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&std::process::id().to_le_bytes());
-        hasher.update(
-            &EPHEMERAL_COUNTER
-                .fetch_add(1, Ordering::Relaxed)
-                .to_le_bytes(),
-        );
-        hasher.update(verifying_key);
-        seed = *hasher.finalize().as_bytes();
-        if seed == [0u8; 32] {
-            seed[0] = 1;
+    if allow_raw_seed_in_seam {
+        if let Some(seed) = config.mcu_signing_key {
+            return Ok(Arc::new(LocalSimMcuAuditSigner::from_seed(seed)));
         }
     }
-    SigningKey::from_bytes(&seed)
+    #[cfg(not(any(test, feature = "sim-test-only")))]
+    let _ = allow_raw_seed_in_seam;
+
+    let audit_signer: Arc<dyn McuAuditSigner> = Arc::new(FailClosedMcuAuditSigner);
+    // Fail-closed: sem backend HSM/TPM ou proxy de hardware injetado em produção,
+    // falha fechado imediatamente antes de abrir interfaces EtherCAT ou socket IPC.
+    audit_signer.verifying_key()?;
+    Ok(audit_signer)
 }
 
 impl EtherCatDaemonHandle {
@@ -1041,9 +1102,9 @@ impl EtherCatDaemonHandle {
         if config.simulate {
             #[cfg(any(test, feature = "sim-test-only"))]
             {
-                let mcu_signing_key = resolve_mcu_signing_key(&config)?;
+                let audit_signer = resolve_mcu_audit_signer(&config, false)?;
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-                Self::spawn_with_master(config, master, governance_vk, mcu_signing_key)
+                Self::spawn_with_master(config, master, governance_vk, audit_signer)
             }
             #[cfg(not(any(test, feature = "sim-test-only")))]
             {
@@ -1051,7 +1112,7 @@ impl EtherCatDaemonHandle {
                 Err(DaemonError::SimulationDisabled)
             }
         } else {
-            let mcu_signing_key = resolve_mcu_signing_key(&config)?;
+            let audit_signer = resolve_mcu_audit_signer(&config, false)?;
             let dual_cfg = EtherCrabDualRingConfig {
                 upper: EtherCrabHardwareConfig {
                     primary_interface: config.upper_primary_interface.clone(),
@@ -1074,7 +1135,7 @@ impl EtherCatDaemonHandle {
                 EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
                 true,
             );
-            Self::spawn_with_master(config, master, governance_vk, mcu_signing_key)
+            Self::spawn_with_master(config, master, governance_vk, audit_signer)
         }
     }
 
@@ -1093,20 +1154,20 @@ impl EtherCatDaemonHandle {
             .ipc_limits
             .validate()
             .map_err(|err| DaemonError::InvalidIpcLimits(err.to_string()))?;
-        let mcu_signing_key = resolve_mcu_signing_key(&config)?;
+        let audit_signer = resolve_mcu_audit_signer(&config, true)?;
         let master = EtherCatMaster::with_transport_metadata(
             ring,
             EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
             true,
         );
-        Self::spawn_with_master(config, master, governance_vk, mcu_signing_key)
+        Self::spawn_with_master(config, master, governance_vk, audit_signer)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
         config: DaemonConfig,
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
-        mcu_signing_key: SigningKey,
+        audit_signer: Arc<dyn McuAuditSigner>,
     ) -> Result<Self, DaemonError> {
         let ipc_limits = config.ipc_limits;
         ipc_limits
@@ -1131,7 +1192,15 @@ impl EtherCatDaemonHandle {
         let socket_path = config.socket_path.clone();
         let transport_kind: Arc<str> = Arc::from(master.transport_kind());
         let initial_telemetry = master.rt_telemetry_state();
-        let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_vk);
+        let bridge = SafetyMcuEtherCatBridge::new(master, audit_signer.as_ref(), governance_vk)
+            .map_err(|err| match err {
+                SafetyMcuBusError::AuditSigner(signer_err) => {
+                    DaemonError::McuAuditSigner(signer_err)
+                }
+                other => DaemonError::McuAuditSigner(McuAuditSignerError::ProvisioningFailed(
+                    other.to_string(),
+                )),
+            })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
@@ -1355,7 +1424,6 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.rt_lower_thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -1751,7 +1819,7 @@ async fn handle_ipc_client(
     mut shutdown_rx: watch::Receiver<bool>,
     ipc_limits: UdsServerLimits,
 ) {
-    let (read_half, mut write_half, guard) = conn.into_split();
+    let (read_half, mut write_half, conn_guard) = conn.into_split();
     let mut reader = AsyncBufReader::new(read_half);
     let mut line = String::new();
     let mut client_authorized_or_stepped = false;
@@ -1768,7 +1836,7 @@ async fn handle_ipc_client(
                 &mut reader,
                 &mut line,
                 ipc_limits.max_line_bytes,
-                guard.read_timeout(),
+                conn_guard.read_timeout(),
             ) => res,
         };
 
@@ -1788,7 +1856,7 @@ async fn handle_ipc_client(
                 }
                 let response =
                     dispatch_request_async(&command_pool, &telemetry, &transport_kind, req).await;
-                if write_response_async(&mut write_half, &guard, &response)
+                if write_response_async(&mut write_half, &conn_guard, &response)
                     .await
                     .is_err()
                 {
@@ -1800,7 +1868,7 @@ async fn handle_ipc_client(
                     code: "frame_too_large".into(),
                     message: format!("quadro IPC excede {max_bytes} bytes"),
                 };
-                let _ = write_response_async(&mut write_half, &guard, &err).await;
+                let _ = write_response_async(&mut write_half, &conn_guard, &err).await;
                 break;
             }
             Err(TransportError::InvalidJsonLine(reason)) => {
@@ -1808,7 +1876,7 @@ async fn handle_ipc_client(
                     code: "invalid_request".into(),
                     message: format!("requisição IPC inválida: {reason}"),
                 };
-                if write_response_async(&mut write_half, &guard, &err)
+                if write_response_async(&mut write_half, &conn_guard, &err)
                     .await
                     .is_err()
                 {
@@ -2084,19 +2152,21 @@ fn submit_to_rt_pool(
 
 async fn write_response_async(
     writer: &mut OwnedWriteHalf,
-    guard: &HardenedConnectionGuard,
+    conn_guard: &HardenedConnectionGuard,
     response: &IpcResponse,
 ) -> Result<(), TransportError> {
-    let mut bytes =
-        serde_json::to_vec(response).map_err(|err| TransportError::Io(err.to_string()))?;
+    let mut bytes = serde_json::to_vec(response)
+        .map_err(|err| TransportError::InvalidJsonLine(err.to_string()))?;
     bytes.push(b'\n');
-    guard.write_line(writer, &bytes).await
+    conn_guard.write_line(writer, &bytes).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arkhe_safety_mcu::CanFdCommandKind;
+    #[cfg(not(feature = "sim-test-only"))]
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn fixed_ipc_command_pool_reuses_slots_and_caps_step_actions_per_tick() {
@@ -2473,10 +2543,19 @@ mod tests {
                 }
                 Err(err) => err,
             };
-            assert!(
-                matches!(err, DaemonError::InvalidMcuSigningKey),
-                "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
-            );
+            match bad_key {
+                None => assert!(
+                    matches!(
+                        err,
+                        DaemonError::McuAuditSigner(McuAuditSignerError::BackendUnavailable)
+                    ),
+                    "esperado DaemonError::McuAuditSigner(BackendUnavailable) para None, obtido {err:?}"
+                ),
+                Some(_) => assert!(
+                    matches!(err, DaemonError::InvalidMcuSigningKey),
+                    "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
+                ),
+            }
         }
 
         cfg.mcu_signing_key = Some([0x5Au8; 32]);

@@ -327,6 +327,7 @@ fn main() {
         lower_secondary_interface,
         realtime: !cli.no_realtime && !simulate,
         ipc_limits,
+        mcu_audit_signer: None,
     };
 
     let handle = match EtherCatDaemonHandle::spawn(config) {
