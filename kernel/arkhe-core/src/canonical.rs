@@ -369,11 +369,14 @@ impl CanonicalEncode for WorkerExecutionRecord {
 }
 
 /// Erro retornado por [`from_strict_json_slice`] quando o JSON contém chaves
-/// duplicadas (literais, por escape Unicode ou colisão NFC) ou sintaxe/esquema inválidos.
+/// duplicadas (literais ou por escape Unicode), colisões Unicode NFC ou
+/// sintaxe/esquema inválidos.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StrictJsonError {
     #[error("chave JSON duplicada rejeitada em modo estrito: {0}")]
     DuplicateKey(String),
+    #[error("colisão Unicode NFC rejeitada em modo estrito: {0}")]
+    NfcKeyCollision(String),
     #[error("payload JSON inválido: {0}")]
     InvalidJson(String),
 }
