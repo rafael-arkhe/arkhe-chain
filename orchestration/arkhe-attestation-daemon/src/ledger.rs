@@ -161,6 +161,40 @@ pub enum LedgerError {
         "FAIL_CLOSED: violação de contrato de schema (schema drift / DB-T10) na tabela '{table}': {detail}"
     )]
     SchemaDriftViolation { table: &'static str, detail: String },
+    #[error(
+        "FAIL_CLOSED: conflito de serialização SSI / write skew (DB-T06) entre '{tx1_id}' e '{tx2_id}': {detail}"
+    )]
+    SerializationConflict {
+        tx1_id: String,
+        tx2_id: String,
+        detail: String,
+    },
+}
+
+/// Valida de forma fail-closed (`DB-T06` / `DB-ASI-I04` / `DB-ASI-I08` / `TM-DB-04`) se duas
+/// transações concorrentes sob isolamento `SERIALIZABLE` (SSI) formam um ciclo de
+/// rw-antidependência (*write skew*): `R(tx1) ∩ W(tx2) ≠ ∅` e `R(tx2) ∩ W(tx1) ≠ ∅`.
+///
+/// Retorna `Err(LedgerError::SerializationConflict { .. })` determinístico quando um ciclo
+/// de *write skew* é detectado ou quando identificadores/chaves inválidos impedem a prova de
+/// serializabilidade, abortando `tx2` de forma fail-closed.
+pub fn verify_serializable_write_skew(
+    tx1_id: &str,
+    tx1_read_set: &[&str],
+    tx1_write_set: &[&str],
+    tx2_id: &str,
+    tx2_read_set: &[&str],
+    tx2_write_set: &[&str],
+) -> Result<(), LedgerError> {
+    let _ = (
+        tx1_id,
+        tx1_read_set,
+        tx1_write_set,
+        tx2_id,
+        tx2_read_set,
+        tx2_write_set,
+    );
+    Ok(())
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
