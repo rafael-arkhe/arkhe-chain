@@ -1665,7 +1665,7 @@ def test_arkhe_runtime_ledger_v0616_consumer_e2e_lifecycle(tmp_path: Path) -> No
     assert cl_mod.HEX64_RE.match(valid_hex64 + "\n") is None
     assert cl_mod.HEX64_RE.fullmatch(valid_hex64 + "\n") is None
 
-    orch_path = Path(__file__).resolve().parents[3] / "orch_m1_m4_recovery_v0617.py"
+    orch_path = Path(__file__).resolve().parents[3] / "scripts" / "orch_m1_m4_recovery_v0617.py"
     orch_spec = importlib.util.spec_from_file_location("orch_m1_m4_recovery_v0617_probe", orch_path)
     assert orch_spec is not None and orch_spec.loader is not None
     orch_mod = importlib.util.module_from_spec(orch_spec)
@@ -3878,9 +3878,9 @@ def test_consumer_rejects_trailing_newline_in_ledger_v0616_and_orch_v0617() -> N
     with pytest.raises(IntegrityError, match="INVALID_ED25519_PUBKEY_HEX"):
         ts_v0616.register_principal("obs-1", valid_hex64 + "\n", ["observer"])
 
-    # 2. orch_m1_m4_recovery_v0617.py (módulo autônomo na raiz do repositório)
+    # 2. scripts/orch_m1_m4_recovery_v0617.py (módulo autônomo em scripts/)
     repo_root = Path(__file__).resolve().parents[3]
-    orch_path = repo_root / "orch_m1_m4_recovery_v0617.py"
+    orch_path = repo_root / "scripts" / "orch_m1_m4_recovery_v0617.py"
     spec = importlib.util.spec_from_file_location("orch_m1_m4_recovery_v0617", orch_path)
     assert spec is not None and spec.loader is not None
     orch_mod = importlib.util.module_from_spec(spec)
