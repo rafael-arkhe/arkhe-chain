@@ -1,16 +1,109 @@
 /**
- * Contratos tipados fail-closed da Top Bar Epistêmica (`EpistemicTopBar`) e da
- * Paleta de Comandos global (`CommandPalette`, `Cmd/Ctrl+K`) no Arkhe-Intra.
+ * Contratos tipados fail-closed da Top Bar Epistêmica (`EpistemicTopBar`), dos
+ * 5 Perfis Operacionais (`OperationalProfile`) e da Paleta de Comandos global
+ * (`CommandPalette`, `Cmd/Ctrl+K`) no Arkhe-Intra.
  *
- * Etapa incremental: a sonda Rust local (`127.0.0.1:7778`) e
- * `tauri-plugin-notification` ficam adiados para etapa posterior; por padrão
- * o estado do runtime local permanece em `UNPROBED_OFFLINE` (fail-closed).
+ * Nota de fronteira: no runtime Desktop/Tauri (`arkhe-ui`), a sonda Rust local
+ * `probe_bitllm_local` (`src-tauri/src/lib.rs:198,812`) e `tauri_plugin_notification::init()`
+ * (`src-tauri/src/lib.rs:908`) já estão registrados; na superfície browser-only
+ * `arkhe-intra`, o runtime local permanece em `UNPROBED_OFFLINE` (fail-closed).
  */
 
 import type { UsfAgiModalId, UsfAgiViewId } from './usf-agi-contract';
 import type { UsfViewId } from './usf-studio';
 
 export type EpistemicTopBarTauStatus = 'VERIFIED' | 'HOLD' | 'EXPIRED' | 'INVALID' | 'MISSING';
+
+/**
+ * Os 5 Perfis Operacionais canônicos do Standalone App AGI (`SA-I10`),
+ * com serialização JSON/JCS idêntica em `arkhe`, `arkhe-chain`, `arkhe-os` e `quadratic-agi`.
+ */
+export const OPERATIONAL_PROFILES = Object.freeze([
+  'LOCAL_ONLINE',
+  'LOCAL_OFFLINE',
+  'DISTRIBUTED_CONNECTED',
+  'DEGRADED',
+  'RECOVERY',
+] as const);
+
+export type OperationalProfile = (typeof OPERATIONAL_PROFILES)[number];
+
+export interface OperationalProfileDescriptor {
+  readonly id: OperationalProfile;
+  readonly labelPtBr: string;
+  readonly allowsMutations: boolean;
+  readonly summaryPtBr: string;
+}
+
+export const OPERATIONAL_PROFILE_DESCRIPTORS: Readonly<
+  Record<OperationalProfile, OperationalProfileDescriptor>
+> = Object.freeze({
+  LOCAL_ONLINE: Object.freeze({
+    id: 'LOCAL_ONLINE',
+    labelPtBr: 'Local Online',
+    allowsMutations: true,
+    summaryPtBr: 'BitLLM local (127.0.0.1:7778) + daemon/web local + acesso de rede controlado.',
+  }),
+  LOCAL_OFFLINE: Object.freeze({
+    id: 'LOCAL_OFFLINE',
+    labelPtBr: 'Local Offline',
+    allowsMutations: true,
+    summaryPtBr: 'Operação air-gapped / local-first; provas e recibos verificados localmente.',
+  }),
+  DISTRIBUTED_CONNECTED: Object.freeze({
+    id: 'DISTRIBUTED_CONNECTED',
+    labelPtBr: 'Distribuído Conectado',
+    allowsMutations: true,
+    summaryPtBr: 'Malha P2P P0–P8 ativa com Native Full Node / Daemon ou Browser Node.',
+  }),
+  DEGRADED: Object.freeze({
+    id: 'DEGRADED',
+    labelPtBr: 'Degradado (Fail-Closed)',
+    allowsMutations: false,
+    summaryPtBr:
+      'τ != VERIFIED ou limite operacional (ex.: SYMMETRIC_NAT_HOLE_PUNCH_LIMIT); mutações bloqueadas.',
+  }),
+  RECOVERY: Object.freeze({
+    id: 'RECOVERY',
+    labelPtBr: 'Recuperação / Quarentena',
+    allowsMutations: false,
+    summaryPtBr:
+      'Quarentena ativa (agi-containment-control), KillHook / Graduated Response e reconciliação de ledger.',
+  }),
+});
+
+export function isOperationalProfile(value: unknown): value is OperationalProfile {
+  return (
+    typeof value === 'string' &&
+    (OPERATIONAL_PROFILES as readonly string[]).includes(value)
+  );
+}
+
+export function resolveOperationalProfile(input: {
+  readonly tau: EpistemicTopBarTauStatus;
+  readonly quarantineActive?: boolean;
+  readonly p2pConnected?: boolean;
+  readonly offline?: boolean;
+  readonly degraded?: boolean;
+}): OperationalProfile {
+  if (input.quarantineActive) {
+    return 'RECOVERY';
+  }
+  if (input.tau !== 'VERIFIED' || input.degraded) {
+    return 'DEGRADED';
+  }
+  if (input.p2pConnected) {
+    return 'DISTRIBUTED_CONNECTED';
+  }
+  if (input.offline) {
+    return 'LOCAL_OFFLINE';
+  }
+  return 'LOCAL_ONLINE';
+}
+
+export function formatOperationalProfileBadge(profile: OperationalProfile): string {
+  return `Perfil: ${profile}`;
+}
 
 export type EpistemicFreezeGateStatus = 'NOT_AUTHORIZED' | 'AUTHORIZED';
 
@@ -70,6 +163,7 @@ export const EPISTEMIC_WORKSPACES: readonly EpistemicWorkspacePreset[] = Object.
 
 export interface EpistemicTopBarState {
   readonly tau: EpistemicTopBarTauStatus;
+  readonly operationalProfile: OperationalProfile;
   readonly freezeGate: EpistemicFreezeGateStatus;
   readonly bitLlmStatus: BitLlmRuntimeStatus;
   readonly authorityNotice: string;
@@ -111,11 +205,22 @@ export function createFailClosedEpistemicTopBarState(
   const authorityNotice = overrides.authorityNotice?.trim() || DEFAULT_AUTHORITY_NOTICE;
   const activeSurface = overrides.activeSurface?.trim() || 'Arkhe-Intra';
   const workspaceId = overrides.workspaceId?.trim() || DEFAULT_WORKSPACE_ID;
+  const operationalProfile: OperationalProfile =
+    overrides.operationalProfile ??
+    resolveOperationalProfile({
+      tau,
+      degraded: bitLlmStatus === 'DEGRADED',
+      offline: bitLlmStatus === 'UNPROBED_OFFLINE',
+    });
   const mutatingActionsLocked =
-    tau !== 'VERIFIED' || freezeGate !== 'AUTHORIZED' || bitLlmStatus !== 'REACHABLE_LOCAL';
+    tau !== 'VERIFIED' ||
+    freezeGate !== 'AUTHORIZED' ||
+    bitLlmStatus !== 'REACHABLE_LOCAL' ||
+    !OPERATIONAL_PROFILE_DESCRIPTORS[operationalProfile].allowsMutations;
 
   return Object.freeze({
     tau,
+    operationalProfile,
     freezeGate,
     bitLlmStatus,
     authorityNotice,
