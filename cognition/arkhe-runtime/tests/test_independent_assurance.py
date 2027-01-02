@@ -12857,6 +12857,9 @@ def test_model_foundry_modules_forbid_raw_json_loads() -> None:
 
 def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
     """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace."""
+    import ast
+    from pathlib import Path
+
     from arkhe_runtime.model_artifact_manifest import (
         ModelArtifactManifestError,
     )
@@ -12874,7 +12877,9 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
     )
 
     assert mam_require_non_zero_hex("a" * 64, "digest") == "a" * 64
+    assert mam_require_non_zero_hex("0x" + "a" * 64, "digest") == "a" * 64
     assert mfa_require_non_zero_hex("b" * 64, "digest") == "b" * 64
+    assert mfa_require_non_zero_hex("0x" + "b" * 64, "digest") == "b" * 64
     assert (
         mfg_require_sha256_hex("c" * 64, "digest", error_cls=ModelArtifactManifestError) == "c" * 64
     )
@@ -12895,6 +12900,45 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
+
+    # Whitespace nas bordas (espaço, tab, quebra de linha, com e sem prefixo 0x)
+    # deve ser rejeitado fail-closed sem .strip() em model_artifact_manifest e model_foundry_assurance.
+    for boundary_ws_hex in (
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        "\n" + "a" * 64,
+        "a" * 64 + "\n",
+        "\t" + "a" * 64,
+        "a" * 64 + "\t",
+        " \t" + "a" * 64 + "\n ",
+        " 0x" + "a" * 64,
+        "0x" + "a" * 64 + "\n",
+        "\t0x" + "a" * 64 + "\t",
+        " " + "a" * 63,
+        "a" * 63 + "\n",
+    ):
+        with pytest.raises(ModelArtifactManifestError) as exc_mam:
+            mam_require_non_zero_hex(boundary_ws_hex, "digest")
+        assert exc_mam.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelPassportValidationError) as exc_mfa:
+            mfa_require_non_zero_hex(boundary_ws_hex, "digest")
+        assert exc_mfa.value.reason == "invalid_digest"
+
+    # Guarda estrutural AST: nenhum `assert` nu em model_artifact_manifest.py ou model_foundry_assurance.py
+    # (garante que invariantes fail-closed não sejam removidos sob `python -O`).
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    bare_asserts: list[str] = []
+    for filename in ("model_artifact_manifest.py", "model_foundry_assurance.py"):
+        module_path = runtime_pkg_dir / filename
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                bare_asserts.append(f"{filename}:{node.lineno}")
+    assert not bare_asserts, (
+        "Módulos stdlib-only de manifesto/assurance não podem conter `assert` nu "
+        f"(removido sob `python -O`): {bare_asserts}"
+    )
 
 
 @pytest.mark.parametrize(
