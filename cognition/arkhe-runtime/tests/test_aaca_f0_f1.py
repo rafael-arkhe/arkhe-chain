@@ -695,6 +695,10 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
         runtime_pkg / "bridge_worker.py",
         *sorted(runtime_pkg.glob("aaca_*.py")),
         runtime_pkg / "ag8_neural_rl_gate.py",
+        runtime_pkg / "aema_p30_primitives.py",
+        runtime_pkg / "local_testing_authority.py",
+        runtime_pkg / "trajectory_risk_audit.py",
+        runtime_pkg / "wormgraph_client.py",
         *sorted((runtime_pkg / "ledger_v0616").glob("*.py")),
     )
     required_modules = {
@@ -703,6 +707,10 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
         runtime_pkg / "aaca_est001_adversarial_runner.py",
         runtime_pkg / "aaca_calibration_conformal.py",
         runtime_pkg / "ag8_neural_rl_gate.py",
+        runtime_pkg / "aema_p30_primitives.py",
+        runtime_pkg / "local_testing_authority.py",
+        runtime_pkg / "trajectory_risk_audit.py",
+        runtime_pkg / "wormgraph_client.py",
     }
     assert required_modules.issubset(set(boundary_modules)), (
         f"Módulos obrigatórios ausentes da guarda AST F0.1: {required_modules - set(boundary_modules)}"

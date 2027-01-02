@@ -166,3 +166,27 @@ def test_wormgraph_normalize_bytes32_does_not_fast_path_whitespace_hex(bad_hex: 
     normalized = _normalize_bytes32(bad_hex)
     assert normalized == keccak256_hex(bad_hex.encode("utf-8"))
     assert is_strict_hex(normalized, expected_len=64, allow_0x_prefix=True)
+
+
+@pytest.mark.parametrize(
+    "bad_float",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_local_action_gate_rejects_non_finite_floats_before_hashing_f01(
+    bad_float: float,
+) -> None:
+    """Regressão F0.1 / V-01/V-06: payload pré-hashing deve rejeitar NaN/Infinity fail-closed."""
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+    client = LocalActionGateClient(seam_s7_enabled=True)
+    with pytest.raises(ValueError, match="Out of range float values|JSON"):
+        client.execute_action(
+            goal="audit-f01",
+            anchor_state="READY",
+            action="EMIT_RECEIPT",
+            telemetry={},
+            step_index=bad_float,  # type: ignore[arg-type]
+            causal_parents=(),
+        )
+
+    assert client.history == []
