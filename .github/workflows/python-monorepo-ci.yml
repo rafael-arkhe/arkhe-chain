@@ -618,7 +618,7 @@ jobs:
             --import-mode=importlib \
             -v
 
-      - name: Run AACA-EST-001 and Ledger v0.6.17 adversarial suites under python -O
+      - name: Run AACA-EST-001, F0.1/F0.2/AG8/Conformal and Ledger v0.6.17 suites under python -O
         run: |
           uv run --frozen --no-sync python -O -m pytest \
             cognition/arkhe-runtime/tests/test_aaca_est001_adversarial_harness.py \
@@ -626,6 +626,10 @@ jobs:
             --import-mode=importlib \
             -v
           uv run --frozen --no-sync python -O -m pytest \
+            cognition/arkhe-runtime/tests/test_aaca_f02_cross_verifier.py \
+            cognition/arkhe-runtime/tests/test_aaca_formal_bridge_consumer.py \
+            cognition/arkhe-runtime/tests/test_ag8_neural_rl_gate.py \
+            cognition/arkhe-runtime/tests/test_aaca_calibration_conformal_consumer.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i.py \
             cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_suite_i_ext.py \
             --import-mode=importlib \
