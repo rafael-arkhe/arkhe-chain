@@ -772,7 +772,9 @@ def _run_verify_vectors(
     )
 
 
-def _prepare_fixture_workspace(tmp_dir: Path, golden_data: dict) -> Path:
+def _prepare_fixture_workspace(
+    tmp_dir: Path, golden_data: dict, *, c2pa_data: dict | None = None
+) -> Path:
     """Cria uma árvore temporária espelhando `verification/` com `golden_vectors.json` customizado."""
     script_dst = tmp_dir / "scripts" / "verify-vectors.py"
     golden_dst = tmp_dir / "tests" / "golden_vectors.json"
@@ -783,7 +785,10 @@ def _prepare_fixture_workspace(tmp_dir: Path, golden_data: dict) -> Path:
     c2pa_dst.parent.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(VERIFY_SCRIPT, script_dst)
-    shutil.copy2(C2PA_MINIMAL_PATH, c2pa_dst)
+    if c2pa_data is None:
+        shutil.copy2(C2PA_MINIMAL_PATH, c2pa_dst)
+    else:
+        c2pa_dst.write_text(json.dumps(c2pa_data, indent=2), encoding="utf-8")
     golden_dst.write_text(json.dumps(golden_data, indent=2), encoding="utf-8")
     return script_dst
 
@@ -923,6 +928,178 @@ class VerifyVectorsContractTests(unittest.TestCase):
                     f"valid-minimal.json com {label} deveria falhar fechado",
                 )
                 self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_verify_vectors_forbids_assert_and_runs_under_python_O_in_ci(self) -> None:
+        """Bloqueia via AST qualquer `assert` em `verify-vectors.py` e exige `python -O` no gate `artifact-vectors` do `ci.yml`."""
+        source = VERIFY_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(VERIFY_SCRIPT))
+        assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(
+            assert_lines,
+            [],
+            f"Uso de `assert` proibido (removido sob python3 -O) em {VERIFY_SCRIPT}: linhas {assert_lines}",
+        )
+
+        ci_workflow_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_workflow_path.is_file(), f"Workflow ausente: {ci_workflow_path}")
+        ci_text = ci_workflow_path.read_text(encoding="utf-8")
+        expected_gate_cmd = (
+            "python scripts/record_gate.py artifact-vectors -- "
+            "python -O verification/scripts/verify-vectors.py"
+        )
+        self.assertIn(
+            expected_gate_cmd,
+            ci_text,
+            "O gate `artifact-vectors` em `.github/workflows/ci.yml` deve invocar "
+            "`python -O verification/scripts/verify-vectors.py`.",
+        )
+
+    def test_verify_vectors_fail_closed_under_python_O(self) -> None:
+        """Valida que `verify-vectors.py` permanece estritamente fail-closed sob `python3 -O`."""
+        repo_proc = _run_verify_vectors(VERIFY_SCRIPT, optimize=True)
+        self.assertEqual(
+            repo_proc.returncode,
+            0,
+            f"verify-vectors.py sob -O deveria passar nos vetores do repositório.\n"
+            f"stdout:\n{repo_proc.stdout}\nstderr:\n{repo_proc.stderr}",
+        )
+        self.assertIn("PASS: static golden-vector contract", repo_proc.stdout)
+
+        base_golden = json.loads(GOLDEN_VECTORS_PATH.read_text(encoding="utf-8"))
+        base_c2pa = json.loads(C2PA_MINIMAL_PATH.read_text(encoding="utf-8"))
+
+        # 1. IDs duplicados devem falhar fechado sob -O.
+        with self.subTest(case="duplicate_vector_id_under_O"):
+            tampered = copy.deepcopy(base_golden)
+            tampered["vectors"].append(copy.deepcopy(tampered["vectors"][0]))
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(proc.returncode, 0, "IDs duplicados deveriam falhar fechado sob -O")
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 2. Vetor obrigatório ausente deve falhar fechado sob -O.
+        with self.subTest(case="missing_required_vector_under_O"):
+            tampered = copy.deepcopy(base_golden)
+            tampered["vectors"] = [v for v in tampered["vectors"] if v["id"] != "BLAKE3-001"]
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode, 0, "Vetor obrigatório ausente deveria falhar fechado sob -O"
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 3. Adulteração em C2PA-001 (expected_authority=True) deve falhar fechado sob -O.
+        for polarity in ("positive", "negative"):
+            with self.subTest(case=f"c2pa_authority_true_{polarity}_under_O"):
+                tampered = copy.deepcopy(base_golden)
+                c2pa_vec = next(v for v in tampered["vectors"] if v["id"] == "C2PA-001")
+                c2pa_vec["standard_cose_sign1"][polarity]["expected_authority"] = True
+                with tempfile.TemporaryDirectory() as tmp:
+                    script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                    proc = _run_verify_vectors(script_path, optimize=True)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"C2PA-001 com expected_authority=true ({polarity}) deveria falhar fechado sob -O",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 4. Direção desconhecida em inclusion_proof_directions deve falhar fechado sob -O.
+        for bad_direction in ("bag", "up", "bag_peak_", "bag_peak_abc"):
+            with self.subTest(case=f"mmr_invalid_direction_{bad_direction}_under_O"):
+                tampered = copy.deepcopy(base_golden)
+                mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-3LEAF-001")
+                mmr_vec["expected_output"]["proofs"][0]["inclusion_proof_directions"][-1] = (
+                    bad_direction
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                    proc = _run_verify_vectors(script_path, optimize=True)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"Direção inválida {bad_direction!r} deveria falhar fechado sob -O",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 5. Divergência de tamanho entre hashes e directions deve falhar fechado sob -O.
+        with self.subTest(case="mmr_hashes_directions_length_mismatch_under_O"):
+            tampered = copy.deepcopy(base_golden)
+            mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-001")
+            mmr_vec["expected_output"]["proofs"][0]["inclusion_proof_directions"].pop()
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "Divergência de tamanho entre hashes e directions deveria falhar fechado sob -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 6. Hash malformado em inclusion_proof_hashes deve falhar fechado sob -O.
+        with self.subTest(case="mmr_malformed_hash_under_O"):
+            tampered = copy.deepcopy(base_golden)
+            mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-001")
+            mmr_vec["expected_output"]["proofs"][0]["inclusion_proof_hashes"][0] = "deadbeef"
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "Hash malformado em inclusion_proof_hashes deveria falhar fechado sob -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 7. Campo legado inclusion_proof_kinds deve falhar fechado sob -O.
+        with self.subTest(case="mmr_legacy_inclusion_proof_kinds_rejected_under_O"):
+            tampered = copy.deepcopy(base_golden)
+            mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-001")
+            proof = mmr_vec["expected_output"]["proofs"][0]
+            proof["inclusion_proof_kinds"] = ["node"] * len(proof["inclusion_proof_hashes"])
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(Path(tmp), tampered)
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "Campo legado inclusion_proof_kinds deveria ser rejeitado sob -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 8. valid-minimal.json adulterado (status != READY ou sem standard_cose_sign1) falha sob -O.
+        with self.subTest(case="c2pa_minimal_not_ready_under_O"):
+            tampered_c2pa = copy.deepcopy(base_c2pa)
+            tampered_c2pa["status"] = "PENDING"
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(
+                    Path(tmp), base_golden, c2pa_data=tampered_c2pa
+                )
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "valid-minimal.json com status != READY deveria falhar fechado sob -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        with self.subTest(case="c2pa_minimal_missing_cose_under_O"):
+            tampered_c2pa = copy.deepcopy(base_c2pa)
+            tampered_c2pa.pop("standard_cose_sign1", None)
+            with tempfile.TemporaryDirectory() as tmp:
+                script_path = _prepare_fixture_workspace(
+                    Path(tmp), base_golden, c2pa_data=tampered_c2pa
+                )
+                proc = _run_verify_vectors(script_path, optimize=True)
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "valid-minimal.json sem standard_cose_sign1 deveria falhar fechado sob -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
 
     def test_verify_vectors_enforces_fail_closed_under_python_O(self) -> None:
         """Garante que `verify-vectors.py` rejeita adulterações mesmo sob `python3 -O`."""
