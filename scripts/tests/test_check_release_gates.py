@@ -737,6 +737,13 @@ class ReleaseGateWorkflowTriggerTests(unittest.TestCase):
             msg=f"{rg.GATE0_WORKFLOW_REL} deve permanecer fail-closed (sem continue-on-error: true).",
         )
 
+    def test_pinned_sha_re_rejects_trailing_newline(self) -> None:
+        """PINNED_SHA_RE deve rejeitar referências `uses:` com quebra de linha final."""
+        pinned = "actions/checkout@" + "a" * 40
+        self.assertIsNotNone(rg.PINNED_SHA_RE.search(pinned))
+        self.assertIsNone(rg.PINNED_SHA_RE.search(pinned + "\n"))
+        self.assertIsNone(rg.PINNED_SHA_RE.search(pinned + "\r\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
