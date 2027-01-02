@@ -14,6 +14,9 @@ from check_architecture import (  # noqa: E402
     ADR_DECISION_SCHEMA_REL_PATH,
     ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
     ADR_TEMPLATE_REL_PATH,
+    CANONICAL_RING_PREFIXES,
+    CANONICAL_RING_RANKS,
+    CANONICAL_RINGS,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
     PLACEHOLDER_DECISION_VALUES,
@@ -26,7 +29,11 @@ from check_architecture import (  # noqa: E402
     _parse_yaml_scalar,
     check_adr_catalog,
     check_adr_template_geopolitical_power_section,
+    check_canonical_identity_kernel_boundary,
     check_connector_blueprints,
+    check_dependency_dag_allowlist,
+    check_packaging_verification_primitives,
+    check_policy_authority_gate_boundary,
     check_pure_verifier_dependencies,
     check_rust_members_against_registry,
     check_slo_budgets_parity,
@@ -35,6 +42,7 @@ from check_architecture import (  # noqa: E402
     discover_adr_files,
     discover_crates,
     parse_adr_catalog,
+    validate_component_rings,
     validate_slo_budgets_parity,
 )
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
@@ -1949,6 +1957,402 @@ def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test():
     VerifyWasmStrictJsonBoundaryTests(
         "test_rejects_direct_serde_json_in_prod_and_allows_cfg_test"
     ).test_rejects_direct_serde_json_in_prod_and_allows_cfg_test()
+
+
+def _minimal_4ring_architecture():
+    return {
+        "rings": {
+            "tcb-core": {"rank": 0, "canonical_prefixes": list(CANONICAL_RING_PREFIXES["tcb-core"])},
+            "runtime-product": {
+                "rank": 1,
+                "canonical_prefixes": list(CANONICAL_RING_PREFIXES["runtime-product"]),
+            },
+            "anchors-and-adapters": {
+                "rank": 2,
+                "canonical_prefixes": list(CANONICAL_RING_PREFIXES["anchors-and-adapters"]),
+            },
+            "surfaces-and-labs": {
+                "rank": 3,
+                "canonical_prefixes": list(CANONICAL_RING_PREFIXES["surfaces-and-labs"]),
+            },
+        },
+        "components": [
+            {"id": "kernel", "path": "kernel", "layer": "kernel", "ring": "tcb-core"},
+            {"id": "governance", "path": "governance", "layer": "governance", "ring": "tcb-core"},
+            {
+                "id": "verification",
+                "path": "verification",
+                "layer": "verification",
+                "ring": "tcb-core",
+            },
+            {
+                "id": "orchestration",
+                "path": "orchestration",
+                "layer": "orchestration",
+                "ring": "runtime-product",
+            },
+            {
+                "id": "packaging-core",
+                "path": "packaging/core",
+                "layer": "packaging",
+                "ring": "runtime-product",
+            },
+            {"id": "p2p", "path": "p2p", "layer": "p2p", "ring": "anchors-and-adapters"},
+            {
+                "id": "contracts",
+                "path": "contracts/cosmwasm",
+                "layer": "contracts",
+                "ring": "anchors-and-adapters",
+            },
+            {"id": "cognition", "path": "cognition", "layer": "cognition", "ring": "surfaces-and-labs"},
+            {"id": "app-demo", "path": "apps/demo", "layer": "application", "ring": "surfaces-and-labs"},
+        ],
+        "dependency_walls": {
+            "mode": "strict-dag-allowlist",
+            "ring_order": [ring_id for ring_id, _ in CANONICAL_RINGS],
+            "layer_allowlist": {
+                "tcb-core:kernel": {"inner_layers": [], "same_ring_layers": ["tcb-core:kernel"]},
+                "tcb-core:governance": {
+                    "inner_layers": [],
+                    "same_ring_layers": ["tcb-core:kernel"],
+                },
+                "tcb-core:verification": {
+                    "inner_layers": [],
+                    "same_ring_layers": ["tcb-core:kernel"],
+                },
+                "runtime-product:orchestration": {
+                    "inner_layers": ["tcb-core:kernel", "tcb-core:governance"],
+                    "same_ring_layers": [],
+                },
+                "runtime-product:packaging": {
+                    "inner_layers": ["tcb-core:kernel", "tcb-core:verification"],
+                    "same_ring_layers": ["runtime-product:orchestration"],
+                },
+                "anchors-and-adapters:p2p": {
+                    "inner_layers": ["tcb-core:kernel", "runtime-product:orchestration"],
+                    "same_ring_layers": [],
+                },
+                "surfaces-and-labs:cognition": {
+                    "inner_layers": ["tcb-core:kernel", "tcb-core:verification"],
+                    "same_ring_layers": [],
+                },
+                "surfaces-and-labs:application": {
+                    "inner_layers": [
+                        "tcb-core:kernel",
+                        "runtime-product:orchestration",
+                        "anchors-and-adapters:p2p",
+                    ],
+                    "same_ring_layers": ["surfaces-and-labs:cognition"],
+                },
+            },
+            "member_allowlist_rules": [
+                {
+                    "id": "cognition-proposes",
+                    "from_prefixes": ["cognition/"],
+                    "allowed_targets": ["arkhe-core", "cognition/*"],
+                },
+                {
+                    "id": "consensus-is-not-the-gate",
+                    "from_members": ["kernel/arkhe-chain"],
+                    "groups": ["dependencies", "build-dependencies"],
+                    "allowed_targets": ["arkhe-core"],
+                },
+            ],
+            "legacy_ring_inversions": [],
+            "canonical_identity_guard": {
+                "authority_prefix": "kernel/",
+                "types": [
+                    "WorkIntent",
+                    "WorkerExecutionRecord",
+                    "WorkloadIdentity",
+                    "SessionIdentityBinding",
+                ],
+            },
+            "packaging_verification_guard": {
+                "packaging_prefix": "packaging/",
+                "verification_prefix": "verification/",
+                "forbidden_primitives": [
+                    "AKG_MMR_V2_PROFILE_ID",
+                    "mmr_size",
+                    "verify_bundle",
+                    "VerificationResult",
+                ],
+            },
+            "policy_authority_guard": {
+                "contracts_dir": "contracts",
+                "consensus_member": "kernel/arkhe-chain",
+                "required_gate_tokens": ["ActionGate", "ContainmentGate"],
+            },
+        },
+    }
+
+
+class FourRingDagAllowlistTests(unittest.TestCase):
+    """Testes consumidores (positivos e negativos) para a Frente 1: 4 Anéis + Allowlist DAG."""
+
+    def test_real_repository_components_and_dag_allowlist_pass(self):
+        """Repositório real deve satisfazer os 4 anéis, a allowlist DAG e todas as fronteiras."""
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        ws = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        members = ws["members"]
+        parsed_manifests = {
+            member: tomllib.loads((ROOT / member / "Cargo.toml").read_text(encoding="utf-8"))
+            for member in members
+        }
+
+        self.assertEqual(CANONICAL_RING_RANKS["tcb-core"], 0)
+        self.assertEqual(CANONICAL_RING_RANKS["runtime-product"], 1)
+        self.assertEqual(CANONICAL_RING_RANKS["anchors-and-adapters"], 2)
+        self.assertEqual(CANONICAL_RING_RANKS["surfaces-and-labs"], 3)
+
+        self.assertEqual(validate_component_rings(arch), [])
+        self.assertEqual(check_dependency_dag_allowlist(arch, members, parsed_manifests), [])
+        self.assertEqual(check_canonical_identity_kernel_boundary(ROOT, arch, members), [])
+        self.assertEqual(check_packaging_verification_primitives(ROOT, arch, members), [])
+        self.assertEqual(check_policy_authority_gate_boundary(ROOT, arch, members), [])
+
+        # Prova que o contrato substituiu a blacklist antiga (sem campo 'forbids').
+        self.assertIsInstance(arch["dependency_walls"], dict)
+        self.assertEqual(arch["dependency_walls"].get("mode"), "strict-dag-allowlist")
+        self.assertNotIn("forbids", arch["dependency_walls"])
+
+    def test_missing_or_invalid_component_ring_fails_closed(self):
+        """Deletar o campo 'ring' ou classificar componente em anel incoerente deve falhar imediatamente."""
+        arch = _minimal_4ring_architecture()
+        self.assertEqual(validate_component_rings(arch), [])
+
+        # 1. Remover campo 'ring' de um componente falha fechado.
+        arch_missing = _minimal_4ring_architecture()
+        del arch_missing["components"][0]["ring"]
+        errors = validate_component_rings(arch_missing)
+        self.assertTrue(
+            any("missing mandatory 'ring'" in err and "kernel" in err for err in errors),
+            msg=f"expected missing ring error, got: {errors}",
+        )
+
+        # 2. Valor desconhecido de 'ring' falha fechado.
+        arch_unknown = _minimal_4ring_architecture()
+        arch_unknown["components"][0]["ring"] = "ring-99-unknown"
+        errors = validate_component_rings(arch_unknown)
+        self.assertTrue(
+            any("invalid ring" in err and "ring-99-unknown" in err for err in errors),
+            msg=f"expected invalid ring error, got: {errors}",
+        )
+
+        # 3. Classificar prefixo canônico no anel errado (ex.: cognition em tcb-core) falha fechado.
+        arch_misplaced = _minimal_4ring_architecture()
+        for comp in arch_misplaced["components"]:
+            if comp["id"] == "cognition":
+                comp["ring"] = "tcb-core"
+        errors = validate_component_rings(arch_misplaced)
+        self.assertTrue(
+            any("cognition" in err and "surfaces-and-labs" in err for err in errors),
+            msg=f"expected canonical prefix mismatch error, got: {errors}",
+        )
+
+    def test_dag_allowlist_blocks_ring_inversion_unauthorized_same_ring_cycles_and_legacy_blacklist(
+        self,
+    ):
+        """Inversão de anel, dependência mesmo-anel não permitida, ciclo ou blacklist legada devem falhar."""
+        arch = _minimal_4ring_architecture()
+        members = [
+            "kernel/arkhe-core",
+            "kernel/arkhe-chain",
+            "governance/arkhe-governance",
+            "orchestration/arkhe-runtime",
+            "p2p/arkhe-net",
+            "cognition/arkhe-agent",
+        ]
+        manifests = {
+            "kernel/arkhe-core": {"package": {"name": "arkhe-core"}, "dependencies": {}},
+            "kernel/arkhe-chain": {
+                "package": {"name": "arkhe-chain"},
+                "dependencies": {"arkhe-core": {"path": "../arkhe-core"}},
+            },
+            "governance/arkhe-governance": {
+                "package": {"name": "arkhe-governance"},
+                "dependencies": {"arkhe-core": {"path": "../../kernel/arkhe-core"}},
+            },
+            "orchestration/arkhe-runtime": {
+                "package": {"name": "arkhe-runtime"},
+                "dependencies": {
+                    "arkhe-core": {"path": "../../kernel/arkhe-core"},
+                    "arkhe-governance": {"path": "../../governance/arkhe-governance"},
+                },
+            },
+            "p2p/arkhe-net": {
+                "package": {"name": "arkhe-net"},
+                "dependencies": {
+                    "arkhe-core": {"path": "../../kernel/arkhe-core"},
+                    "arkhe-runtime": {"path": "../../orchestration/arkhe-runtime"},
+                },
+            },
+            "cognition/arkhe-agent": {
+                "package": {"name": "arkhe-agent"},
+                "dependencies": {"arkhe-core": {"path": "../../kernel/arkhe-core"}},
+            },
+        }
+        self.assertEqual(check_dependency_dag_allowlist(arch, members, manifests), [])
+
+        # 1. Inversão de anel: Ring 0 (kernel/arkhe-core) -> Ring 3 (arkhe-agent) deve falhar.
+        manifests_inv = json.loads(json.dumps(manifests))
+        manifests_inv["kernel/arkhe-core"]["dependencies"]["arkhe-agent"] = {"path": "../../cognition/arkhe-agent"}
+        errors = check_dependency_dag_allowlist(arch, members, manifests_inv)
+        self.assertTrue(
+            any("ring inversion" in err and "kernel/arkhe-core" in err for err in errors),
+            msg=f"expected ring inversion error, got: {errors}",
+        )
+
+        # 2. Dependência no mesmo anel não autorizada na allowlist (tcb-core:kernel -> tcb-core:governance).
+        manifests_same = json.loads(json.dumps(manifests))
+        manifests_same["kernel/arkhe-core"]["dependencies"]["arkhe-governance"] = {
+            "path": "../../governance/arkhe-governance"
+        }
+        errors = check_dependency_dag_allowlist(arch, members, manifests_same)
+        self.assertTrue(
+            any("not allowlisted" in err and "tcb-core:governance" in err for err in errors),
+            msg=f"expected same-ring not allowlisted error, got: {errors}",
+        )
+
+        # 3. Ciclo no grafo de dependências de crates (kernel/arkhe-core <-> kernel/arkhe-chain) deve falhar.
+        manifests_cycle = json.loads(json.dumps(manifests))
+        manifests_cycle["kernel/arkhe-core"]["dependencies"]["arkhe-chain"] = {
+            "path": "../arkhe-chain"
+        }
+        errors = check_dependency_dag_allowlist(arch, members, manifests_cycle)
+        self.assertTrue(
+            any("dependency cycle" in err for err in errors),
+            msg=f"expected dependency cycle error, got: {errors}",
+        )
+
+        # 4. Violação de allowlist fina por membro (cognition -> arkhe-governance sem permissão).
+        manifests_member = json.loads(json.dumps(manifests))
+        manifests_member["cognition/arkhe-agent"]["dependencies"]["arkhe-governance"] = {
+            "path": "../../governance/arkhe-governance"
+        }
+        errors = check_dependency_dag_allowlist(arch, members, manifests_member)
+        self.assertTrue(
+            any("cognition-proposes" in err or "not allowlisted" in err for err in errors),
+            msg=f"expected member/layer allowlist error, got: {errors}",
+        )
+
+        # 5. Deletar regra da allowlist ou voltar para lista blacklist 'forbids' deve falhar fechado.
+        arch_blacklist = _minimal_4ring_architecture()
+        arch_blacklist["dependency_walls"] = [
+            {"id": "old-blacklist", "from_prefixes": ["cognition/"], "forbids": ["arkhe-kernel"]}
+        ]
+        errors = check_dependency_dag_allowlist(arch_blacklist, members, manifests)
+        self.assertTrue(
+            any("strict-dag-allowlist" in err for err in errors),
+            msg=f"expected strict-dag-allowlist rejection of legacy blacklist, got: {errors}",
+        )
+
+        arch_missing_layer = _minimal_4ring_architecture()
+        del arch_missing_layer["dependency_walls"]["layer_allowlist"]["surfaces-and-labs:cognition"]
+        errors = check_dependency_dag_allowlist(arch_missing_layer, members, manifests)
+        self.assertTrue(
+            any("surfaces-and-labs:cognition" in err for err in errors),
+            msg=f"expected missing layer_allowlist entry error, got: {errors}",
+        )
+
+    def test_canonical_identity_outside_kernel_fails_closed(self):
+        """Nenhum crate fora de kernel/ pode definir tipos canônicos de identidade."""
+        arch = _minimal_4ring_architecture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kernel_src = root / "kernel/arkhe-core/src"
+            kernel_src.mkdir(parents=True)
+            (kernel_src / "lib.rs").write_text(
+                "pub struct WorkIntent;\n"
+                "pub struct WorkerExecutionRecord;\n"
+                "pub struct WorkloadIdentity;\n"
+                "pub struct SessionIdentityBinding;\n",
+                encoding="utf-8",
+            )
+            orch_src = root / "orchestration/arkhe-runtime/src"
+            orch_src.mkdir(parents=True)
+            (orch_src / "lib.rs").write_text("pub struct RuntimeHelper;\n", encoding="utf-8")
+
+            members = ["kernel/arkhe-core", "orchestration/arkhe-runtime"]
+            self.assertEqual(check_canonical_identity_kernel_boundary(root, arch, members), [])
+
+            # Redefinir WorkloadIdentity fora de kernel/ deve falhar fechado.
+            (orch_src / "lib.rs").write_text("pub struct WorkloadIdentity;\n", encoding="utf-8")
+            errors = check_canonical_identity_kernel_boundary(root, arch, members)
+            self.assertTrue(
+                any("WorkloadIdentity" in err and "orchestration/arkhe-runtime" in err for err in errors),
+                msg=f"expected canonical identity outside kernel error, got: {errors}",
+            )
+
+    def test_packaging_redefining_verification_primitives_fails_closed(self):
+        """Nenhum crate em packaging/ pode redefinir primitivas de verification/."""
+        arch = _minimal_4ring_architecture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_src = root / "packaging/core/crates/arkhe-flow/src"
+            pkg_src.mkdir(parents=True)
+            (pkg_src / "lib.rs").write_text(
+                "pub use arkhe_verify_core::verify_bundle;\n", encoding="utf-8"
+            )
+            members = ["packaging/core/crates/arkhe-flow"]
+            self.assertEqual(check_packaging_verification_primitives(root, arch, members), [])
+
+            # Redefinir primitiva de verification/ em packaging/ deve falhar fechado.
+            (pkg_src / "lib.rs").write_text(
+                "pub fn verify_bundle(_data: &[u8]) -> bool { true }\n", encoding="utf-8"
+            )
+            errors = check_packaging_verification_primitives(root, arch, members)
+            self.assertTrue(
+                any("verify_bundle" in err and "packaging/" in err for err in errors),
+                msg=f"expected packaging verification primitive redefinition error, got: {errors}",
+            )
+
+    def test_contracts_or_chain_policy_authority_without_gate_fails_closed(self):
+        """Contratos em contracts/ ou consenso em kernel/arkhe-chain não podem atuar como autoridade de política sem ActionGate/ContainmentGate."""
+        arch = _minimal_4ring_architecture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sol_dir = root / "contracts/agievm/src"
+            sol_dir.mkdir(parents=True)
+            chain_src = root / "kernel/arkhe-chain/src"
+            chain_src.mkdir(parents=True)
+
+            # Caso positivo: contrato com ActionGate e chain sem autoridade própria de política.
+            (sol_dir / "GatedAdapter.sol").write_text(
+                "contract GatedAdapter {\n"
+                "    ActionGate public gate;\n"
+                "    function evaluatePolicy(bytes32 id) external returns (bool) {\n"
+                "        return gate.check(id);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (chain_src / "lib.rs").write_text("pub fn validate_block() -> bool { true }\n", encoding="utf-8")
+            self.assertEqual(check_policy_authority_gate_boundary(root, arch, ["kernel/arkhe-chain"]), [])
+
+            # Caso negativo 1: contrato em contracts/ decide política sem ActionGate/ContainmentGate.
+            (sol_dir / "RoguePolicy.sol").write_text(
+                "contract RoguePolicy {\n"
+                "    function evaluatePolicy(bytes32 id) external returns (bool) { return true; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            errors = check_policy_authority_gate_boundary(root, arch, ["kernel/arkhe-chain"])
+            self.assertTrue(
+                any("RoguePolicy.sol" in err and "ActionGate" in err for err in errors),
+                msg=f"expected ungated contract policy authority error, got: {errors}",
+            )
+            (sol_dir / "RoguePolicy.sol").unlink()
+
+            # Caso negativo 2: kernel/arkhe-chain emite decisão de política em produção sem ContainmentGate/ActionGate.
+            (chain_src / "lib.rs").write_text(
+                "pub fn evaluate_policy() -> bool { true }\n", encoding="utf-8"
+            )
+            errors = check_policy_authority_gate_boundary(root, arch, ["kernel/arkhe-chain"])
+            self.assertTrue(
+                any("kernel/arkhe-chain" in err and "ContainmentGate" in err for err in errors),
+                msg=f"expected ungated chain policy authority error, got: {errors}",
+            )
 
 
 if __name__ == "__main__":

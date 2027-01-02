@@ -37,6 +37,19 @@ CONTAINER_TOOLCHAIN_FILES = (
     "ops/runtime/Dockerfile",
 )
 REQUIRED_WAIVER_FIELDS = ("id", "path", "owner", "reason", "expires_on")
+CANONICAL_RINGS = (
+    ("tcb-core", 0),
+    ("runtime-product", 1),
+    ("anchors-and-adapters", 2),
+    ("surfaces-and-labs", 3),
+)
+CANONICAL_RING_RANKS = dict(CANONICAL_RINGS)
+CANONICAL_RING_PREFIXES = {
+    "tcb-core": ("kernel", "governance", "verification", "evidence", "storage/sql"),
+    "runtime-product": ("orchestration", "packaging/core"),
+    "anchors-and-adapters": ("contracts", "p2p", "integrations", "integration"),
+    "surfaces-and-labs": ("apps", "browser", "mobile", "cognition", "python", "examples"),
+}
 KNOWN_WAIVER_RULES = frozenset(
     {
         "dependency_wall",
@@ -2732,6 +2745,33 @@ def check_pure_verifier_dependencies(manifest, forbid_dependencies):
     """Return sorted forbidden production dependencies found in a pure verifier Cargo manifest."""
     pure_deps = collect_pure_verifier_dependencies(manifest)
     return sorted(pure_deps.intersection(forbid_dependencies))
+
+
+def validate_component_rings(architecture):
+    """Valida o contrato dos 4 anéis concêntricos e o campo obrigatório 'ring' em cada componente."""
+    return ["not implemented: validate_component_rings"]
+
+
+def check_dependency_dag_allowlist(
+    architecture, workspace_members, parsed_manifests, waivers=None
+):
+    """Impõe a allowlist DAG estrita por anel/camada substituindo a antiga blacklist de dependency_walls."""
+    return ["not implemented: check_dependency_dag_allowlist"]
+
+
+def check_canonical_identity_kernel_boundary(root, architecture, workspace_members, waivers=None):
+    """Garante que nenhum crate fora de kernel/ define tipos canônicos de identidade."""
+    return ["not implemented: check_canonical_identity_kernel_boundary"]
+
+
+def check_packaging_verification_primitives(root, architecture, workspace_members):
+    """Garante que nenhum crate em packaging/ redefine primitivas de verification/."""
+    return ["not implemented: check_packaging_verification_primitives"]
+
+
+def check_policy_authority_gate_boundary(root, architecture, workspace_members):
+    """Garante que contracts/ e kernel/arkhe-chain não atuam como autoridade de política sem ActionGate/ContainmentGate."""
+    return ["not implemented: check_policy_authority_gate_boundary"]
 
 
 def main():
