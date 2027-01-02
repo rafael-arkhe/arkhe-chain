@@ -53,9 +53,9 @@ pub use ipc::{
     DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS, DEFAULT_SHUTDOWN_TIMEOUT, MAX_IPC_LINE_BYTES,
 };
 pub use ledger::{
-    verify_serializable_write_skew, AttestationLedger, ExpectedColumnSpec, LedgerError,
-    ObservedColumnInfo, PersistedFormalState, ReplayJournalEntry, SqliteDurabilityPolicy,
-    SqliteDurabilitySnapshot,
+    detect_wait_for_deadlock_cycle, verify_serializable_write_skew, AttestationLedger,
+    ExpectedColumnSpec, LedgerError, ObservedColumnInfo, PersistedFormalState, ReplayJournalEntry,
+    SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
 };
 pub use verifier::{
     AttestationEmission, AttestationIdentity, AttestationRequest, CoiDeclaration,
