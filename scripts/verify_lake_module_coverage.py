@@ -49,6 +49,8 @@ HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)")
 LEAN_EXPORT_RE = re.compile(r"@\[export\s+([A-Za-z0-9_]+)\s*\]")
 C_SYMBOL_RE = re.compile(r"\bextern\s+[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+FORBIDDEN_KEYWORD_RE = re.compile(r"\b(axiom|sorry|admit|native_decide|bv_decide|vcgen|mvcgen)\b")
+FORBIDDEN_HASH_COMMAND_RE = re.compile(r"(?<!\S)#(eval|check|print|reduce)\b")
 
 LAKE_PLAN_QUERY_SCRIPT = r"""
 import Lake
@@ -496,6 +498,91 @@ def verify_package_module_coverage(
     return errors, covered, len(discovered)
 
 
+def strip_lean_comments_and_strings(src: str) -> str:
+    """Remove comentários de linha (`--`), blocos aninhados (`/- ... -/`) e strings Lean.
+
+    Preserva as quebras de linha 1:1 para manter a numeração exata nos diagnósticos.
+    Alinhada a `arkhe/tools/scripts/audit_lean_soundness.py`.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+
+    while i < n:
+        if in_string:
+            if src[i] == "\\" and i + 1 < n:
+                if src[i + 1] == "\n":
+                    out.append("\n")
+                i += 2
+                continue
+            if src[i] == '"':
+                in_string = False
+                out.append(" ")
+            elif src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
+        if block_depth > 0:
+            if src[i : i + 2] == "/-":
+                block_depth += 1
+                i += 2
+                continue
+            if src[i : i + 2] == "-/":
+                block_depth -= 1
+                i += 2
+                continue
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        if src[i : i + 2] == "/-":
+            block_depth = 1
+            i += 2
+            continue
+
+        if src[i] == "'" and i + 2 < n and src[i + 1] == '"' and src[i + 2] == "'":
+            out.append("   ")
+            i += 3
+            continue
+
+        if src[i] == '"':
+            in_string = True
+            out.append(" ")
+            i += 1
+            continue
+
+        out.append(src[i])
+        i += 1
+
+    return "".join(out)
+
+
+def verify_package_lean_syntax(pkg_dir: Path, root: Path = ROOT) -> list[str]:
+    """Escaneia todos os `.lean` do pacote por palavras-chave/táticas e comandos `#` proibidos."""
+    pkg_root = pkg_dir.resolve()
+    errors: list[str] = []
+    for lean_file in discover_package_lean_files(pkg_root):
+        rel = _display_path(lean_file, root)
+        cleaned = strip_lean_comments_and_strings(lean_file.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            for match in FORBIDDEN_KEYWORD_RE.finditer(line):
+                errors.append(
+                    f"{rel}:{lineno}: palavra-chave/tática Lean proibida '{match.group(1)}'"
+                )
+            for hash_match in FORBIDDEN_HASH_COMMAND_RE.finditer(line):
+                errors.append(f"{rel}:{lineno}: comando Lean proibido '#{hash_match.group(1)}'")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -542,22 +629,24 @@ def main(argv: list[str] | None = None) -> int:
     coverage_errors, covered, total = verify_package_module_coverage(
         pkg_dir, root, require_lean=args.require_lean
     )
+    syntax_errors = verify_package_lean_syntax(pkg_dir, root)
     manifest_errors = verify_canonical_agi_kernel(
         pkg_dir, root, require_manifest=args.require_canonical_manifest
     )
-    all_errors = [*coverage_errors, *manifest_errors]
+    all_errors = [*coverage_errors, *syntax_errors, *manifest_errors]
 
     if all_errors:
         print(
-            "FAIL_CLOSED: verificação de cobertura Lake / kernel canônico falhou:", file=sys.stderr
+            "FAIL_CLOSED: verificação de cobertura Lake / sintaxe Lean / kernel canônico falhou:",
+            file=sys.stderr,
         )
         for err in all_errors:
             print(f"::error::{err}", file=sys.stderr)
         return 1
 
     print(
-        f"OK: Lake defaultTargets cobrem {covered}/{total} arquivo(s) .lean (100%) "
-        f"e manifesto canônico validado em {_display_path(pkg_dir, root)}."
+        f"OK: Lake defaultTargets cobrem {covered}/{total} arquivo(s) .lean (100%), "
+        f"gate sintático Lean aprovado e manifesto canônico validado em {_display_path(pkg_dir, root)}."
     )
     return 0
 
