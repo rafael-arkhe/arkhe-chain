@@ -175,20 +175,21 @@ def _require_non_zero_hex(
             f"Campo '{field_name}' deve ser string hexadecimal.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x") and 64 in allowed_lengths:
-        cleaned = cleaned[2:]
-    if len(cleaned) not in allowed_lengths:
+    allow_0x = 64 in allowed_lengths
+    cleaned = value.lower()
+    if not is_strict_hex(
+        cleaned,
+        allowed_lengths=allowed_lengths,
+        lowercase_only=True,
+        allow_0x_prefix=allow_0x,
+    ):
         expected = "/".join(str(n) for n in sorted(allowed_lengths))
         raise FineTuningPipelineError(
-            f"Campo '{field_name}' deve ter {expected} dígitos hexadecimais; recebido {len(cleaned)}.",
+            f"Campo '{field_name}' deve ter {expected} dígitos hexadecimais estritos.",
             reason=f"invalid_{field_name}",
         )
-    if not is_strict_hex(cleaned, allowed_lengths=allowed_lengths, lowercase_only=True):
-        raise FineTuningPipelineError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        )
+    if allow_0x and cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
     if cleaned == "0" * len(cleaned):
         raise FineTuningPipelineError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",

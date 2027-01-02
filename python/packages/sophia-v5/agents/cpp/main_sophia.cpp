@@ -18,7 +18,6 @@ int main() {
         std::cout << "ψ_C=" << m.psi_C
                   << " Q=" << m.q_coefficient
                   << " coherence=" << m.global_coherence
-                  << " τ=" << m.decoherence_time
                   << " bounds=" << (m.in_bounds ? "OK" : "VIOLATION")
                   << std::endl;
         bridge.anchor("sophia_cycle", std::to_string(m.psi_C));

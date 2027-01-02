@@ -1220,9 +1220,9 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
 
         lines = l3_path.read_text(encoding="utf-8").splitlines()
         tampered_lines = list(lines)
-        row2 = json.loads(tampered_lines[1])
+        row2 = strict_json_loads(tampered_lines[1])
         row2["state_digest_sha256"] = "f" * 64
-        tampered_lines[1] = json.dumps(row2, sort_keys=True, separators=(",", ":"))
+        tampered_lines[1] = json.dumps(row2, sort_keys=True, separators=(",", ":"), allow_nan=False)
         tampered_path = root / "l3_adv17_tampered.ndjson"
         tampered_path.write_text("\n".join(tampered_lines) + "\n", encoding="utf-8")
 

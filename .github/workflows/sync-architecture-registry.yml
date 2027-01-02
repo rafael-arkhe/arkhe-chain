@@ -7,7 +7,10 @@ on:
     paths:
       - "architecture-registry.toml"
       - "scripts/check_architecture_registry.py"
+      - "scripts/sync_aaca_qnb_matrix_pin.py"
       - ".github/workflows/sync-architecture-registry.yml"
+  schedule:
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -175,6 +178,140 @@ jobs:
           ## Validação local
 
           ${validation_summary}
+          ${drift_section}
+          EOF
+          )"
+
+          existing_pr="$(gh pr list --repo "${TARGET_REPO}" --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing_pr}" ]]; then
+            gh pr edit "${existing_pr}" --repo "${TARGET_REPO}" --title "${pr_title}" --body "${pr_body}"
+          else
+            gh pr create \
+              --repo "${TARGET_REPO}" \
+              --base "${BASE_BRANCH}" \
+              --head "${SYNC_BRANCH}" \
+              --title "${pr_title}" \
+              --body "${pr_body}"
+          fi
+
+  sync-aaca-qnb-ssot-matrix:
+    name: Sincronizar matriz SSOT AACA-QNB (arkhe-os -> arkhe-chain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - name: Checkout de arkhe-chain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: chain
+          persist-credentials: false
+
+      - name: Checkout esparso do SSOT AACA-QNB em arkhe-os@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-os
+          ref: main
+          token: ${{ secrets.REGISTRY_SYNC_TOKEN }}
+          path: arkhe-os
+          sparse-checkout: docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json
+          persist-credentials: false
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Instalar pytest fixado
+        run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Detectar divergência SHA-256 e atualizar pin/fixture AACA-QNB
+        id: sync_aaca_qnb
+        run: |
+          set -euo pipefail
+          upstream_sha="$(git -C arkhe-os rev-parse HEAD)"
+          python3 -O chain/scripts/sync_aaca_qnb_matrix_pin.py \
+            --repo-root chain \
+            --ssot-file arkhe-os/docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json \
+            --ssot-sha "${upstream_sha}" \
+            --apply \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Validar paridade JCS (-O) e abrir/atualizar PR de ressincronização AACA-QNB
+        if: steps.sync_aaca_qnb.outputs.drift_detected == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_SYNC_TOKEN }}
+          TARGET_REPO: rafael-arkhe/arkhe-chain
+          BASE_BRANCH: main
+          SYNC_BRANCH: chore/sync-aaca-qnb-matrix-pin
+          PINNED_SHA: ${{ steps.sync_aaca_qnb.outputs.pinned_sha }}
+          PINNED_SHA256: ${{ steps.sync_aaca_qnb.outputs.pinned_sha256 }}
+          UPSTREAM_SHA: ${{ steps.sync_aaca_qnb.outputs.upstream_sha }}
+          UPSTREAM_SHA256: ${{ steps.sync_aaca_qnb.outputs.upstream_sha256 }}
+          UPSTREAM_JCS_SHA256: ${{ steps.sync_aaca_qnb.outputs.upstream_jcs_sha256 }}
+          PARITY_REPORT_FILE: /tmp/aaca-qnb-parity-report.txt
+          DRIFT_POLICY: report-in-pr
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::Segredo REGISTRY_SYNC_TOKEN ausente para abrir pull request de sincronização AACA-QNB em ${TARGET_REPO}."
+            exit 1
+          fi
+
+          ssot_abs_path="${PWD}/arkhe-os/docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json"
+          set +e
+          PYTHONPATH=chain/python \
+            ARKHE_OS_AACA_QNB_MATRIX_PATH="${ssot_abs_path}" \
+            ARKHE_REQUIRE_ARKHE_OS_SSOT_MATRIX=1 \
+            python3 -O -m pytest chain/python/reality_compiler/tests/test_aaca_qnb_matrix_parity.py -v \
+            > "${PARITY_REPORT_FILE}" 2>&1
+          parity_rc=$?
+          set -e
+
+          if [[ "${parity_rc}" -eq 0 ]]; then
+            parity_summary="- \`PYTHONPATH=python python3 -O -m pytest python/reality_compiler/tests/test_aaca_qnb_matrix_parity.py -v\` executado com sucesso (código de saída \`0\`)."
+            drift_section=""
+          else
+            echo "::warning title=AACA-QNB Parity Drift::Paridade estrita falhou após atualização automática de pin/fixture (rc=${parity_rc}); diagnóstico anexado ao PR."
+            parity_summary="- \`PYTHONPATH=python python3 -O -m pytest python/reality_compiler/tests/test_aaca_qnb_matrix_parity.py -v\` detectou deriva estrutural (código de saída \`${parity_rc}\`, política \`${DRIFT_POLICY}\`). Ajuste adicional no validador/testes pode ser necessário."
+            drift_excerpt="$(head -n 80 "${PARITY_REPORT_FILE}" | cut -c1-4000)"
+            # shellcheck disable=SC2016
+            drift_section="$(printf '\n### Diagnóstico de paridade (`python3 -O`)\n\n```text\n%s\n```\n' "${drift_excerpt}")"
+          fi
+
+          cd chain
+          sync_paths=(
+            .github/workflows/python-monorepo-ci.yml
+            python/reality_compiler/fixtures/aaca_qnb_experiment_matrix_v0_1.fixture.json
+            python/reality_compiler/tests/test_aaca_qnb_matrix_parity.py
+          )
+          if git diff --quiet -- "${sync_paths[@]}"; then
+            echo "Nenhuma alteração pendente para a matriz AACA-QNB."
+            exit 0
+          fi
+
+          git config user.name "arkhe-registry-sync[bot]"
+          git config user.email "arkhe-registry-sync[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}"
+          git add "${sync_paths[@]}"
+          git commit -s -m "ci(reality-compiler): sincronizar pin SHA-40 e fixture AACA-QNB (${UPSTREAM_SHA:0:12})"
+
+          # Nunca faz push direto na branch principal; envia apenas para a branch de PR dedicada.
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git"
+          git push --force-with-lease origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+          pr_title="ci(reality-compiler): sincronizar pin SHA-40 e fixture AACA-QNB com arkhe-os"
+          pr_body="$(cat <<EOF
+          Sincronização automática da matriz SSOT \`docs/contracts/AACA-QNB-EXPERIMENT-MATRIX-v0.1.json\` a partir de \`rafael-arkhe/arkhe-os@${UPSTREAM_SHA}\`.
+
+          ## Divergência detectada e pinos atualizados
+
+          - \`ARKHE_OS_SSOT_SHA\`: \`${PINNED_SHA}\` -> \`${UPSTREAM_SHA}\`
+          - \`ARKHE_OS_SSOT_SHA256\`: \`${PINNED_SHA256}\` -> \`${UPSTREAM_SHA256}\`
+          - Digest RFC 8785 JCS SHA-256: \`${UPSTREAM_JCS_SHA256}\`
+
+          ## Validação de paridade (\`python3 -O\`)
+
+          ${parity_summary}
           ${drift_section}
           EOF
           )"

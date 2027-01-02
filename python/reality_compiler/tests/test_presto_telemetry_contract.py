@@ -54,6 +54,7 @@ from reality_compiler.presto_telemetry_contract import (  # noqa: E402
     validate_presto_taxonomy_catalog,
     validate_proxy_record,
     validate_report_epistemic_claims,
+    validate_sdlc_presto_phase_mapping,
 )
 
 # ---------------------------------------------------------------------------
@@ -835,37 +836,42 @@ def _flags_include_multiline(flags_node: ast.AST | None) -> bool:
     return False
 
 
-def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
-    """Bloqueia bypass de trailing newline (`'7d\\n'`) em `windows_observed` nos fluxos canônico e legado."""
-    malformed_windows = ("7d\n", "30d\n", "7d\r\n", "\n7d")
-
-    for mapping_factory in (_sample_sdlc_presto_phase_mapping, _sample_arkhe_presto_phase_mapping):
-        base_payload = _sample_dora_v1_report()
-        base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
-
-        # Controle positivo: janelas canônicas permanecem válidas
-        ok_projection = project_dora_v1_report_readonly(base_payload)
-        assert ok_projection.presto_phase_mapping_validated is True
-
-        for bad_window in malformed_windows:
-            mutated = copy.deepcopy(base_payload)
-            mutated["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0]["windows_observed"] = [
-                bad_window,
-                "30d",
-            ]
-            with pytest.raises(PrestoSchemaValidationError):
-                project_dora_v1_report_readonly(mutated)
+def _has_unicode_digit_or_word_class(pattern: str) -> bool:
+    """Retorna True se o padrão regex contém classes Unicode `\\d` ou `\\w` não escapadas."""
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            if ch in {"d", "w"}:
+                return True
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+    return False
 
 
-def test_presto_modules_forbid_dollar_anchor_regex_bypass() -> None:
-    """Invariante AST: módulos PRESTO não podem usar `re.compile(...$)` sem `re.MULTILINE`."""
-    presto_dir = Path(__file__).resolve().parents[1]
-    presto_modules = sorted(presto_dir.glob("presto*.py"))
-    assert any(path.name == "presto_telemetry_contract.py" for path in presto_modules), (
-        "Módulo canônico presto_telemetry_contract.py não encontrado para auditoria AST."
-    )
+def _flags_include_ascii(flags_node: ast.AST | None) -> bool:
+    """Retorna True se a expressão de flags da chamada `re.compile` inclui `re.ASCII`/`re.A`."""
+    if flags_node is None:
+        return False
+    for subnode in ast.walk(flags_node):
+        if (
+            isinstance(subnode, ast.Attribute)
+            and isinstance(subnode.value, ast.Name)
+            and subnode.value.id == "re"
+            and subnode.attr in {"ASCII", "A"}
+        ):
+            return True
+        if isinstance(subnode, ast.Name) and subnode.id in {"ASCII", "A"}:
+            return True
+    return False
 
-    violations: list[str] = []
+
+def _iter_presto_re_compile_calls(
+    presto_modules: list[Path],
+) -> list[tuple[Path, int, str, ast.AST | None]]:
+    """Extrai chamadas literais `re.compile(pattern, flags)` dos módulos PRESTO informados."""
+    calls: list[tuple[Path, int, str, ast.AST | None]] = []
     for module_path in presto_modules:
         tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
         for node in ast.walk(tree):
@@ -896,14 +902,113 @@ def test_presto_modules_forbid_dollar_anchor_regex_bypass() -> None:
             else:
                 continue
 
-            if _has_unescaped_dollar_anchor(pattern_str) and not _flags_include_multiline(
-                flags_node
-            ):
-                violations.append(
-                    f"{module_path.name}:{node.lineno}: re.compile({pattern_str!r}) usa '$' sem "
-                    "re.MULTILINE (use '\\A...\\Z' com fullmatch para evitar bypass de '\\n')."
-                )
+            calls.append((module_path, node.lineno, pattern_str, flags_node))
+    return calls
+
+
+def test_dora_bridge_rejects_trailing_newline_in_window_key() -> None:
+    """Bloqueia bypass de trailing newline (`'7d\\n'`) em `windows_observed` nos fluxos canônico e legado."""
+    malformed_windows = ("7d\n", "30d\n", "7d\r\n", "\n7d")
+
+    # 1) Caminho direto `validate_sdlc_presto_phase_mapping()` (taxonomia canônica)
+    for bad_window in malformed_windows:
+        canonical_mapping = _sample_sdlc_presto_phase_mapping()
+        canonical_mapping["dora_metric_bindings"][0]["windows_observed"] = [bad_window, "30d"]
+        with pytest.raises(PrestoSchemaValidationError):
+            validate_sdlc_presto_phase_mapping(canonical_mapping)
+
+    # 2) Ponte `project_dora_v1_report_readonly()` nos fluxos canônico e legado `arkhe`
+    for mapping_factory in (_sample_sdlc_presto_phase_mapping, _sample_arkhe_presto_phase_mapping):
+        base_payload = _sample_dora_v1_report()
+        base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
+
+        # Controle positivo: janelas canônicas permanecem válidas
+        ok_projection = project_dora_v1_report_readonly(base_payload)
+        assert ok_projection.presto_phase_mapping_validated is True
+
+        for bad_window in malformed_windows:
+            mutated = copy.deepcopy(base_payload)
+            mutated["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0]["windows_observed"] = [
+                bad_window,
+                "30d",
+            ]
+            with pytest.raises(PrestoSchemaValidationError):
+                project_dora_v1_report_readonly(mutated)
+
+
+def test_dora_bridge_rejects_non_ascii_unicode_digits_in_window_key() -> None:
+    """Bloqueia bypass de dígitos Unicode não-ASCII (`'1\\u0667d'`) em `windows_observed`."""
+    unicode_digit_windows = ("1\u0667d", "1\uff10d", "3\u06f0d", "1\u0967d", "7\uff10d")
+
+    # Validação direta em validate_sdlc_presto_phase_mapping()
+    canonical_mapping = _sample_sdlc_presto_phase_mapping()
+    validate_sdlc_presto_phase_mapping(canonical_mapping)
+    for bad_window in unicode_digit_windows:
+        mutated_mapping = copy.deepcopy(canonical_mapping)
+        mutated_mapping["dora_metric_bindings"][0]["windows_observed"] = [bad_window, "30d"]
+        with pytest.raises(PrestoSchemaValidationError):
+            validate_sdlc_presto_phase_mapping(mutated_mapping)
+
+    # Validação via ponte somente leitura nos fluxos canônico e legado
+    for mapping_factory in (_sample_sdlc_presto_phase_mapping, _sample_arkhe_presto_phase_mapping):
+        base_payload = _sample_dora_v1_report()
+        base_payload["sdlc_presto_phase_mapping"] = mapping_factory()
+
+        ok_projection = project_dora_v1_report_readonly(base_payload)
+        assert ok_projection.presto_phase_mapping_validated is True
+
+        for bad_window in unicode_digit_windows:
+            mutated = copy.deepcopy(base_payload)
+            mutated["sdlc_presto_phase_mapping"]["dora_metric_bindings"][0]["windows_observed"] = [
+                bad_window,
+                "30d",
+            ]
+            with pytest.raises(PrestoSchemaValidationError):
+                project_dora_v1_report_readonly(mutated)
+
+
+def test_presto_modules_forbid_dollar_anchor_regex_bypass() -> None:
+    """Invariante AST: módulos PRESTO não podem usar `re.compile(...$)` sem `re.MULTILINE`."""
+    presto_dir = Path(__file__).resolve().parents[1]
+    presto_modules = sorted(presto_dir.glob("presto*.py"))
+    assert any(path.name == "presto_telemetry_contract.py" for path in presto_modules), (
+        "Módulo canônico presto_telemetry_contract.py não encontrado para auditoria AST."
+    )
+
+    violations: list[str] = []
+    for module_path, lineno, pattern_str, flags_node in _iter_presto_re_compile_calls(
+        presto_modules
+    ):
+        if _has_unescaped_dollar_anchor(pattern_str) and not _flags_include_multiline(flags_node):
+            violations.append(
+                f"{module_path.name}:{lineno}: re.compile({pattern_str!r}) usa '$' sem "
+                "re.MULTILINE (use '\\A...\\Z' com fullmatch para evitar bypass de '\\n')."
+            )
 
     assert violations == [], "Violações de âncora '$' detectadas em módulos PRESTO:\n" + "\n".join(
         violations
+    )
+
+
+def test_presto_regex_requires_ascii_flag_for_digit_classes() -> None:
+    """Invariante AST: módulos PRESTO devem exigir `re.ASCII` quando `re.compile()` usa `\\d` ou `\\w`."""
+    presto_dir = Path(__file__).resolve().parents[1]
+    presto_modules = sorted(presto_dir.glob("presto*.py"))
+    assert any(path.name == "presto_telemetry_contract.py" for path in presto_modules), (
+        "Módulo canônico presto_telemetry_contract.py não encontrado para auditoria AST."
+    )
+
+    violations: list[str] = []
+    for module_path, lineno, pattern_str, flags_node in _iter_presto_re_compile_calls(
+        presto_modules
+    ):
+        if _has_unicode_digit_or_word_class(pattern_str) and not _flags_include_ascii(flags_node):
+            violations.append(
+                f"{module_path.name}:{lineno}: re.compile({pattern_str!r}) usa '\\d' ou '\\w' sem "
+                "re.ASCII (use classes ASCII explícitas como '[0-9]' e/ou passe re.ASCII)."
+            )
+
+    assert violations == [], (
+        "Violações de classe Unicode '\\d'/'\\w' sem re.ASCII detectadas em módulos PRESTO:\n"
+        + "\n".join(violations)
     )

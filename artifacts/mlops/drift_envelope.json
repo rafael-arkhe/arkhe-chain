@@ -1,0 +1,9 @@
+{
+  "baseline_latency_p99_ms": 70.0,
+  "baseline_refusal_rate": 0.06,
+  "max_embedding_drift_psi": 0.18,
+  "max_latency_p99_ms": 95.0,
+  "max_latency_regression_pct": 10.0,
+  "max_refusal_rate_delta": 0.04,
+  "min_rag_faithfulness": 0.85
+}

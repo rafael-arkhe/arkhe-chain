@@ -1372,7 +1372,7 @@ function FaturamentoPageContent() {
                 aria-label="Filtros e exportação de faturas"
               >
                 <div className="billing-header-actions">
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                     <label
                       htmlFor="billing-invoice-status-filter"
                       className="billing-cycle-range"

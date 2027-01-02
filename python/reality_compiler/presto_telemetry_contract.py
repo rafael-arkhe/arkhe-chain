@@ -2133,7 +2133,9 @@ _PRESTO_MAPPING_VALID_ORIGINS: frozenset[str] = _PRESTO_MAPPING_NON_PRODUCTION_O
 _PRESTO_MAPPING_CLAIM_STATUSES: frozenset[str] = frozenset(
     {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
 )
-_WINDOW_KEY_PATTERN = re.compile(r"\A[1-9]\d*d\Z")
+# Invariante de contrato: chave de janela '<N>d' deve casar a string inteira com dígitos ASCII estritos
+# ([0-9], re.ASCII) sem quebra de linha (\A[1-9][0-9]*d\Z).
+_WINDOW_KEY_PATTERN = re.compile(r"\A[1-9][0-9]*d\Z", re.ASCII)
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
     {"data_origin", "metric_ids"}
@@ -2398,7 +2400,11 @@ def validate_report_epistemic_claims(
 def validate_sdlc_presto_phase_mapping(
     mapping_payload: Mapping[str, Any],
 ) -> None:
-    """Valida o bloco opcional `sdlc_presto_phase_mapping` em `dora-report.v1` (fail-closed)."""
+    """Valida o bloco opcional `sdlc_presto_phase_mapping` em `dora-report.v1` (fail-closed).
+
+    Contrato de janelas (`windows_observed`): cada chave `<N>d` exige dígitos ASCII
+    estritos (`[0-9]`, sem dígitos Unicode não-ASCII como `\\u0667` ou `\\uff10`).
+    """
     ctx = "sdlc_presto_phase_mapping"
     mapping = _require_mapping(mapping_payload, ctx)
     _validate_closed_keys(mapping, _PRESTO_MAPPING_ROOT_KEYS, _PRESTO_MAPPING_ROOT_KEYS, ctx)

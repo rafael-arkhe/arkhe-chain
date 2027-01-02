@@ -1,0 +1,11 @@
+[package]
+name = "arkhe-workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fila determinística de jobs assíncronos com OperationId idempotente (INV-ARKHE-26), lease com expiração, recuperação de falha e DLQ de 3 tentativas (A07)"
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

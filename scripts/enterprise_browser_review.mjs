@@ -16,7 +16,7 @@ const requireBrowser = createRequire(process.env.ARKHE_BROWSER_NODE_MODULES ? re
 const { chromium } = requireBrowser('playwright');
 const next = requireApp('next');
 const dataDir = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-browser-'));
-const output = join(root, 'arkhe-enterprise/validation/2026-10-23/pilot');
+const output = join(root, 'apps/arkhe-enterprise/docs/validation/2026-10-23/pilot');
 mkdirSync(output, { recursive: true });
 const origin = 'http://127.0.0.1:3011';
 process.env.ARKHE_INSTALL_ROOT = root;

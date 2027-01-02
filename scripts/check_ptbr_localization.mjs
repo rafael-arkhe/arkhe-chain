@@ -23,8 +23,8 @@ const DEFAULT_FILES = [
 ];
 
 const DEFAULT_DIRS = [
-  "stitch_arkhe_os_design_system",
-  "stitch_arkhe_cockpit_design_system",
+  "design/stitch/stitch_arkhe_os_design_system",
+  "design/stitch/stitch_arkhe_cockpit_design_system",
   "design/stitch_arkhe_monorepo_architecture",
 ];
 

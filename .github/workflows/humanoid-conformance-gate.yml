@@ -57,8 +57,8 @@ jobs:
             firmware/arkhe-safety-mcu/Cargo.toml
             kernel/arkhe-kernel/Cargo.toml
             kernel/arkhe-gate/Cargo.toml
-            integration/arkhe-mcu-audit-adapter/Cargo.toml
-            integration/arkhe-ethercat-bus/Cargo.toml
+            integrations/arkhe-mcu-audit-adapter/Cargo.toml
+            integrations/arkhe-ethercat-bus/Cargo.toml
             integrations/arkhe-python-runtime/bridge/Cargo.toml
             orchestration/arkhe-safety-daemon/Cargo.toml
             cognition/arkhe-perception/Cargo.toml

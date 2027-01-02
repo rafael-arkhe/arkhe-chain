@@ -488,6 +488,7 @@ class LocalActionGateClient:
             },
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         ).encode("utf-8")
         seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
         reply = f"approved:{action}:{step_index}"

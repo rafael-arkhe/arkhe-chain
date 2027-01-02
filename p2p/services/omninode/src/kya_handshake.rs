@@ -21,7 +21,7 @@ use thiserror::Error;
 
 use crate::pqc_transport::{
     HybridIdentityProof, HybridKemCiphertextBundle, HybridKemHandshake, HybridKemKeyPair,
-    PqcTransportPolicy, ENV_OMNINODE_PQC_STRICT, HYBRID_IDENTITY_ML_DSA_CONTEXT,
+    PqcTransportError, PqcTransportPolicy, ENV_OMNINODE_PQC_STRICT, HYBRID_IDENTITY_ML_DSA_CONTEXT,
 };
 
 const SAFE_UNIX_TIMESTAMP: u64 = 9_007_199_254_740_991;
@@ -409,12 +409,13 @@ impl KyaHandshakePolicy {
 
         let require_suspension_check =
             parse_optional_bool_var(ENV_KYA_REQUIRE_SUSPENSION_CHECK, lookup)?.unwrap_or(false);
-        let pqc_strict = parse_optional_bool_var(ENV_OMNINODE_PQC_STRICT, lookup)?.unwrap_or(false);
-        let pqc_policy = if pqc_strict {
-            PqcTransportPolicy::pqc_strict()
-        } else {
-            PqcTransportPolicy::hybrid_preferred()
-        };
+        let pqc_policy = PqcTransportPolicy::from_env_with_lookup(|var| {
+            lookup(var).map_err(|err| PqcTransportError::InvalidConfig(err.to_string()))
+        })
+        .map_err(|err| KyaHandshakeEnvError::InvalidValue {
+            var: ENV_OMNINODE_PQC_STRICT,
+            reason: err.to_string(),
+        })?;
 
         Ok(Self {
             trusted_principals,

@@ -145,8 +145,9 @@ test('Arkhe Enterprise EvidenceDialog restores trigger focus and Inspecionar but
   );
 });
 
-test('Vendored @arkhe/ui enterprise.css binds WCAG-compliant contrast tokens and fieldset reset', () => {
-  const tgzPath = join(repoRoot, 'vendor/arkhe-ui-0.1.0.tgz');
+test('Vendored @arkhe/ui enterprise.css binds WCAG-compliant contrast tokens and fieldset reset', async () => {
+  const { resolveVendoredUiTarball } = await import('../../../scripts/verify_arkhe_ui_tarball.mjs');
+  const tgzPath = resolveVendoredUiTarball(repoRoot);
   const enterpriseCss = execFileSync(
     'tar',
     ['-xOf', tgzPath, 'package/dist/styles/enterprise.css'],

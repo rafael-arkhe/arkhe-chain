@@ -717,6 +717,120 @@ def test_cli_fs_type_override_cannot_forge_g9_promotable_or_signed_attestation(
         assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in probe_neg.blocking_reasons
 
 
+def test_detect_native_filesystem_type_darwin_uses_df_posix_and_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No macOS (``darwin``), usa ``df -P`` + ``mount`` (nunca ``df -T``, que é filtro no BSD)."""
+    import subprocess
+
+    seen_cmds: list[list[str]] = []
+    mount_table = (
+        "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n"
+        "devfs on /dev (devfs, local, nobrowse)\n"
+        "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)\n"
+        "//runner@nas/My Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by runner)\n"
+    )
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        check: bool = False,
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del check, capture_output, text, timeout
+        seen_cmds.append(list(cmd))
+        assert "-T" not in cmd, "BSD df -T filtra por tipo e não imprime coluna de filesystem"
+        if cmd[:2] == ["df", "-P"]:
+            if "smb_case" in cmd[2]:
+                stdout = (
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    "//runner@nas/My Share 10000 5000 5000 50% /Volumes/My Share\n"
+                )
+            else:
+                stdout = (
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data\n"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd == ["mount"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=mount_table, stderr="")
+        raise AssertionError(f"Comando inesperado: {cmd!r}")
+
+    monkeypatch.setattr(bp_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(bp_mod.subprocess, "run", _fake_run)
+
+    apfs_dir = tmp_path / "apfs_case"
+    apfs_dir.mkdir()
+    assert detect_native_filesystem_type(str(apfs_dir)) == "apfs"
+
+    smb_dir = tmp_path / "smb_case"
+    smb_dir.mkdir()
+    assert detect_native_filesystem_type(str(smb_dir)) == "smbfs"
+    assert any(cmd[:2] == ["df", "-P"] for cmd in seen_cmds)
+    assert ["mount"] in seen_cmds
+
+
+@pytest.mark.parametrize(
+    ("raw_line", "expected"),
+    [
+        (
+            "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data",
+            ("/dev/disk3s5", "/System/Volumes/Data"),
+        ),
+        (
+            "//runner@nas/My Share 10000 5000 5000 50% /Volumes/My Share",
+            ("//runner@nas/My Share", "/Volumes/My Share"),
+        ),
+        (
+            "//runner@nas/My  Share   10000 5000 5000 50%   /Volumes/My  Share",
+            ("//runner@nas/My  Share", "/Volumes/My  Share"),
+        ),
+        (
+            "map auto_home 0 0 0 - /System/Volumes/Data/home",
+            ("map auto_home", "/System/Volumes/Data/home"),
+        ),
+        (
+            "devfs 395 395 0 - /dev",
+            ("devfs", "/dev"),
+        ),
+    ],
+)
+def test_parse_df_posix_line_accepts_canonical_spaces_and_virtual_capacity(
+    raw_line: str,
+    expected: tuple[str, str],
+) -> None:
+    """Parser determinístico ``df -P`` extrai ``(device, mount_point)`` com espaços e capacidade ``-``."""
+    assert bp_mod._parse_df_posix_line(raw_line) == expected
+
+
+@pytest.mark.parametrize(
+    "invalid_line",
+    [
+        "",
+        "   ",
+        "Filesystem 512-blocks Used Available Capacity Mounted on",
+        "/dev/disk3s5 965595304 123456789 800000000 14%",
+        "/dev/disk3s5 965595304 123456789",
+        "965595304 123456789 800000000 14% /",
+        "965595304 123456789 800000000 14% /Volumes/My Share",
+        "/dev/disk3s5 100 50 50 % /",
+        "/dev/disk3s5 -1 50 50 50% /",
+        "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data\n",
+        "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data\n/evil",
+        "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data\r",
+        "//runner@nas/My Share\n10000 5000 5000 50% /Volumes/My Share",
+    ],
+)
+def test_parse_df_posix_line_rejects_truncated_and_newline_lines_fail_closed(
+    invalid_line: str,
+) -> None:
+    """Parser determinístico ``df -P`` rejeita fail-closed linhas truncadas ou com ``\\n``/``\\r``."""
+    assert bp_mod._parse_df_posix_line(invalid_line) is None
+
+
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:
     """Garante ausência total de ``assert`` em ``homologation.py`` e ``benchmarks_and_platform_j.py``."""
     for mod in (hom_mod, bp_mod):

@@ -831,3 +831,501 @@ def test_verified_compiler_rejects_newline_in_model_identifiers() -> None:
                 authorization=auth,
                 required_scope="actuator:lab",
             )
+
+
+def test_verified_compiler_rejects_control_chars_in_model_id_expression_and_approximations() -> (
+    None
+):
+    """Rejeita fail-closed \\n, \\r e controles ASCII em model_id, expression e declared_approximations."""
+    compiler = VerifiedCompiler()
+
+    # Injeção OpenQASM 3 via newline/CR/NUL em model_id ou expression
+    injected_specs = (
+        ModelSpec(
+            model_id="mdl-qasm-1\nx q[0];",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-cr\rx q[0];",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-nl",
+            name="SafeModel",
+            expression="2.0 * x\n+ 1.0",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-cr",
+            name="SafeModel",
+            expression="2.0 * x\r+ 1.0",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+        ModelSpec(
+            model_id="mdl-qasm-expr-del",
+            name="SafeModel",
+            expression="2.0 * x\x7f",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+        ),
+    )
+
+    for bad_spec in injected_specs:
+        with pytest.raises(CompilationVerificationError):
+            compiler.compile(bad_spec, CompilationTarget.OPENQASM_3)
+
+    # Caracteres de controle em declared_approximations
+    for bad_approx in ("approx\nline2", "approx\rcr", "approx\x00nul", "approx\x1fctl"):
+        approx_spec = ModelSpec(
+            model_id="mdl-approx-ctl",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=2,
+            uses_approximation=True,
+            declared_approximations=(bad_approx,),
+        )
+        with pytest.raises(UndeclaredApproximationError):
+            compiler.compile(approx_spec, CompilationTarget.OPENQASM_3)
+
+
+def test_verified_compiler_rejects_bool_in_numeric_fields_and_qubits() -> None:
+    """Rejeita fail-closed bool em parâmetros, limites, qubits, tolerâncias, incerteza e amostras."""
+    compiler = VerifiedCompiler()
+
+    bool_specs: list[tuple[ModelSpec, CompilationTarget]] = [
+        (
+            ModelSpec(
+                model_id="mdl-bool-param",
+                name="BoolParamModel",
+                expression="k * x",
+                parameters=(("k", True),),  # type: ignore[arg-type]
+                domain_min=0.0,
+                domain_max=2.0,
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-dmin",
+                name="BoolDomainMinModel",
+                expression="2.0 * x",
+                domain_min=False,  # type: ignore[arg-type]
+                domain_max=2.0,
+            ),
+            CompilationTarget.FMI_3_0_2,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-dmax",
+                name="BoolDomainMaxModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.FMI_3_0_2,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-qubits",
+                name="BoolQubitsModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                qubits=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.OPENQASM_3,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-maxerr",
+                name="BoolMaxErrModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                max_verification_error=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-mincov",
+                name="BoolMinCovModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                min_validation_coverage=True,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-uband",
+                name="BoolUncertaintyModel",
+                expression="2.0 * x",
+                domain_min=0.0,
+                domain_max=2.0,
+                uncertainty_band=False,  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+        (
+            ModelSpec(
+                model_id="mdl-bool-sample",
+                name="BoolSampleModel",
+                expression="x",
+                domain_min=0.0,
+                domain_max=2.0,
+                reference_samples=((True, 1.0),),  # type: ignore[arg-type]
+            ),
+            CompilationTarget.MODELICA,
+        ),
+    ]
+
+    for bad_spec, target in bool_specs:
+        with pytest.raises(CompilationVerificationError):
+            compiler.compile(bad_spec, target)
+
+
+def test_verified_compiler_source_digest_commits_approximations() -> None:
+    """source_digest_sha256 deve mudar obrigatoriamente quando uses_approximation ou declared_approximations mudam."""
+    compiler = VerifiedCompiler()
+
+    exact_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=False,
+        declared_approximations=(),
+    )
+    approx_a_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("linearizacao_pequenos_angulos",),
+    )
+    approx_b_spec = ModelSpec(
+        model_id="mdl-digest-approx",
+        name="DigestApproxModel",
+        expression="2.0 * x",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("linearizacao_pequenos_angulos", "sem_atrito"),
+    )
+
+    exact_compiled = compiler.compile(exact_spec, CompilationTarget.MODELICA)
+    approx_a_compiled = compiler.compile(approx_a_spec, CompilationTarget.MODELICA)
+    approx_b_compiled = compiler.compile(approx_b_spec, CompilationTarget.MODELICA)
+
+    assert (
+        exact_compiled.receipt.source_digest_sha256
+        != approx_a_compiled.receipt.source_digest_sha256
+    )
+    assert (
+        approx_a_compiled.receipt.source_digest_sha256
+        != approx_b_compiled.receipt.source_digest_sha256
+    )
+    assert (
+        exact_compiled.receipt.source_digest_sha256
+        != approx_b_compiled.receipt.source_digest_sha256
+    )
+
+
+def test_verified_compiler_source_digest_includes_approximations_and_forbids_nan() -> None:
+    """_canonical_source_digest distingue aproximações declaradas e rejeita NaN/Infinity."""
+    from python.reality_compiler.compiler_engine import (
+        DiffPhysicsDiscoveryConfig,
+        MassSpringFrame,
+        MassSpringTrajectorySpec,
+    )
+    from python.reality_compiler.diff_physics_backend import _compute_input_digest
+
+    compiler = VerifiedCompiler()
+    base_spec = ModelSpec(
+        model_id="mdl-approx-digest",
+        name="ApproxDigestModel",
+        expression="2.0 * x + 1.0",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=False,
+        declared_approximations=(),
+    )
+    approx_spec = ModelSpec(
+        model_id="mdl-approx-digest",
+        name="ApproxDigestModel",
+        expression="2.0 * x + 1.0",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("sem_arrasto_aerodinamico",),
+    )
+    alt_approx_spec = ModelSpec(
+        model_id="mdl-approx-digest",
+        name="ApproxDigestModel",
+        expression="2.0 * x + 1.0",
+        domain_min=0.0,
+        domain_max=2.0,
+        uses_approximation=True,
+        declared_approximations=("linearizacao_pequenos_angulos",),
+    )
+
+    compiled_base = compiler.compile(base_spec, CompilationTarget.MODELICA)
+    compiled_approx = compiler.compile(approx_spec, CompilationTarget.MODELICA)
+    compiled_alt = compiler.compile(alt_approx_spec, CompilationTarget.MODELICA)
+
+    assert (
+        compiled_base.receipt.source_digest_sha256 != compiled_approx.receipt.source_digest_sha256
+    )
+    assert compiled_approx.receipt.source_digest_sha256 != compiled_alt.receipt.source_digest_sha256
+
+    # _canonical_source_digest deve rejeitar NaN/Infinity fail-closed (allow_nan=False)
+    nan_spec = ModelSpec(
+        model_id="mdl-nan-digest",
+        name="NanDigestModel",
+        expression="2.0 * x",
+        domain_min=float("nan"),
+        domain_max=2.0,
+    )
+    with pytest.raises(ValueError):
+        VerifiedCompiler._canonical_source_digest(nan_spec)
+
+    # diff_physics_backend._compute_input_digest também deve rejeitar NaN/Infinity (allow_nan=False)
+    nan_traj = MassSpringTrajectorySpec(
+        frames=tuple(
+            MassSpringFrame(time_step=i, pixels=((0.0, 0.0), (0.0, 0.0))) for i in range(3)
+        ),
+        initial_positions=((0.0, 0.0), (1.0, 0.0)),
+        initial_velocities=((0.0, 0.0), (0.0, 0.0)),
+        masses=(1.0, 1.0),
+        dt=0.05,
+    )
+    object.__setattr__(nan_traj, "dt", float("nan"))
+    with pytest.raises(ValueError):
+        _compute_input_digest(nan_traj, DiffPhysicsDiscoveryConfig())
+
+
+def test_verified_compiler_rejects_newline_injection_and_bool_as_numeric() -> None:
+    """Rejeita fail-closed newline em model_id/expression (injeção OpenQASM 3) e bool em campos numéricos/qubits."""
+    compiler = VerifiedCompiler()
+    all_targets = (
+        CompilationTarget.MODELICA,
+        CompilationTarget.FMI_3_0_2,
+        CompilationTarget.SED_ML,
+        CompilationTarget.OPENQASM_3,
+        CompilationTarget.QIR,
+    )
+
+    newline_specs = (
+        ModelSpec(
+            model_id="mdl-ok\nreset q;",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-ok\rreset q;",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-expr-nl",
+            name="SafeModel",
+            expression="2.0 * x\n# reset q;",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-expr-cr",
+            name="SafeModel",
+            expression="2.0 * x\r",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+    )
+    for bad_spec in newline_specs:
+        for target in all_targets:
+            with pytest.raises(CompilationVerificationError):
+                compiler.compile(bad_spec, target)
+
+    bool_specs = (
+        ModelSpec(
+            model_id="mdl-bool-qubits",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=True,  # type: ignore[arg-type]
+        ),
+        ModelSpec(
+            model_id="mdl-bool-param",
+            name="SafeModel",
+            expression="k * x",
+            parameters=(("k", True),),  # type: ignore[arg-type]
+            domain_min=0.0,
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-domain-min",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=False,  # type: ignore[arg-type]
+            domain_max=2.0,
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-domain-max",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=True,  # type: ignore[arg-type]
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-max-err",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            max_verification_error=True,  # type: ignore[arg-type]
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-coverage",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            min_validation_coverage=True,  # type: ignore[arg-type]
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-band",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            uncertainty_band=False,  # type: ignore[arg-type]
+            qubits=1,
+        ),
+        ModelSpec(
+            model_id="mdl-bool-sample",
+            name="SafeModel",
+            expression="2.0 * x",
+            domain_min=0.0,
+            domain_max=2.0,
+            reference_samples=((True, 2.0),),  # type: ignore[arg-type]
+            qubits=1,
+        ),
+    )
+    for bad_spec in bool_specs:
+        for target in all_targets:
+            with pytest.raises(CompilationVerificationError):
+                compiler.compile(bad_spec, target)
+
+
+def test_execution_engine_authorization_hmac_blocks_pipe_delimiter_collision() -> None:
+    """Assinatura HMAC de ActionGateAuthorization é imune à colisão de delimitador '|' entre campos."""
+    secret = "arkhe-hmac-collision-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    sig_original = ExecutionEngine.compute_authorization_signature(
+        token_id="t1",
+        scope="a|b",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    sig_shifted = ExecutionEngine.compute_authorization_signature(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    assert sig_original != sig_shifted
+
+    # Reutilizar assinatura de (token_id='t1', scope='a|b') para (token_id='t1|a', scope='b') deve falhar
+    forged_auth = ActionGateAuthorization(
+        token_id="t1|a",
+        scope="b",
+        expires_at_utc=expires_at,
+        signature_sha256=sig_original,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError, match="assinatura"):
+        engine.verify_authorization(forged_auth, required_scope="b", now_utc=fixed_now)
+
+
+def test_execution_engine_verify_authorization_rejects_whitespace_padded_scope() -> None:
+    """RC-M10/RC-I11: verify_authorization rejeita fail-closed scope ou required_scope com whitespace nas bordas."""
+    secret = "arkhe-scope-whitespace-secret"
+    engine = ExecutionEngine(signing_secret=secret)
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    expires_at = (fixed_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    padded_scope = "  lab:phys:1  "
+
+    sig_padded = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-scope-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_padded = ActionGateAuthorization(
+        token_id="tok-scope-ws-1",
+        scope=padded_scope,
+        expires_at_utc=expires_at,
+        signature_sha256=sig_padded,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope="lab:phys:1", now_utc=fixed_now)
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_padded, required_scope=padded_scope, now_utc=fixed_now)
+
+    sig_clean = ExecutionEngine.compute_authorization_signature(
+        token_id="tok-scope-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        approved_by="operator-1",
+        signing_secret=secret,
+    )
+    auth_clean = ActionGateAuthorization(
+        token_id="tok-scope-ws-2",
+        scope="lab:phys:1",
+        expires_at_utc=expires_at,
+        signature_sha256=sig_clean,
+        approved_by="operator-1",
+    )
+    with pytest.raises(UnauthorizedPhysicalExecutionError):
+        engine.verify_authorization(auth_clean, required_scope=padded_scope, now_utc=fixed_now)

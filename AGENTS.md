@@ -35,7 +35,7 @@ pre-commit run --all-files
 
 ### Manifesto Determinístico Softspace2 (`SOFTSPACE2-MANIFEST.sha256`)
 
-Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`, nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py`, em `evidence/arkhe-wormgraph/src/akg_mmr.rs` ou em `formal/spec/Softspace2KvLifecycle.{tla,cfg}` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
+Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`, nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py`, em `evidence/arkhe-wormgraph/src/akg_mmr.rs`, em `formal/spec/Softspace2KvLifecycle.{tla,cfg}`, em `scripts/verify_softspace2_contract.py` ou em `scripts/source_manifest.py` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
 
 ```bash
 python3 scripts/source_manifest.py --scope softspace2 --write
@@ -75,9 +75,9 @@ RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
     -p xclock-heartbeat-supervisor
 RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
   cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p receipt-anchor
-cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
-cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
-cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
+cargo fmt --manifest-path integrations/arkhe-p2p/Cargo.toml --check
+cargo clippy --manifest-path integrations/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path integrations/arkhe-p2p/Cargo.toml --locked
 ```
 
 ### CosmWasm (`cosmwasm-contracts`)
@@ -223,10 +223,10 @@ node --test browser/arkhe-agi-browser/tests/*.test.mjs
 
 Workflows de CI: `.github/workflows/agievm-contracts.yml` (jobs `agievm-foundry` e `agievm-downstream-quadratic-agi`, que executa `scripts/check_agievm_abi_drift.py --canonical-manifest` e as suítes Python de `agievm_verifier` e `agievm-client` em `rafael-arkhe/quadratic-agi` contra o PR candidato), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/bridge-contracts.yml` (job `bridge-contracts-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit, além de `.github/workflows/p2p-zk-contracts.yml` (job `foundry-contracts`) para `contracts/p2p`.
 
-Os 7 projetos Foundry com `.solhint.json` canônico (`contracts/agievm`, `contracts/agi-n1`, `contracts/bridges`, `contracts/p2p`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
+Os 7 projetos Foundry com `.solhint.json` canônico (`contracts/agievm`, `contracts/agi-n1`, `contracts/bridges`, `contracts/p2p`, `integrations/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
 
 ```bash
-for dir in contracts/agievm contracts/agi-n1 contracts/bridges contracts/p2p integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+for dir in contracts/agievm contracts/agi-n1 contracts/bridges contracts/p2p integrations/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
   (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
 done
 ```

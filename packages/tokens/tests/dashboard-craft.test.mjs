@@ -2572,3 +2572,377 @@ test('contrato Camada 1/Camada 2: nenhum token --craft-* em Camada 2 emite #hex 
     );
   }
 });
+
+test('slop-gate.mjs --strict falha fechado ao detectar hex não contratado em style={{ ... }} de componente .tsx', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const badFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-hex-bad-'));
+  try {
+    writeFileSync(
+      join(badFixtureDir, 'AlertBanner.tsx'),
+      [
+        'export function AlertBanner({ message }: { message: string }) {',
+        "  return <p style={{ color: '#760009' }}>{message}</p>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictBad = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combinedBad = `${strictBad.stdout}\n${strictBad.stderr}`;
+    assert.notEqual(
+      strictBad.status,
+      0,
+      `slop-gate --strict deve falhar fechado diante de style={{ color: '#760009' }} em .tsx; stdout=${strictBad.stdout} stderr=${strictBad.stderr}`,
+    );
+    assert.match(strictBad.stdout, /hardcoded:\s*1\b/, 'slop-gate deve contabilizar hardcoded: 1 para hex inline em .tsx');
+    assert.match(
+      strictBad.stdout,
+      /distinct_uncontracted_hex:\s*1\b/,
+      'slop-gate deve contabilizar distinct_uncontracted_hex: 1 para hex inline em .tsx',
+    );
+    assert.match(
+      combinedBad,
+      /G1:REJECTED_TOKEN_VIOLATION/,
+      'hex não contratado em style={{ ... }} de .tsx deve acionar G1:REJECTED_TOKEN_VIOLATION',
+    );
+  } finally {
+    rmSync(badFixtureDir, { recursive: true, force: true });
+  }
+
+  const goodFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-hex-good-'));
+  try {
+    writeFileSync(
+      join(goodFixtureDir, 'AlertBanner.tsx'),
+      [
+        'export function AlertBanner({ message }: { message: string }) {',
+        "  return <p style={{ color: 'var(--status-error-fg)', background: 'var(--status-error-bg)', border: '1px solid var(--danger)' }}>{message}</p>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      strictGood.status,
+      0,
+      `slop-gate --strict deve aprovar componente .tsx com variáveis contratadas; stdout=${strictGood.stdout} stderr=${strictGood.stderr}`,
+    );
+    assert.match(strictGood.stdout, /hardcoded:\s*0\b/, 'componente .tsx contratado deve manter hardcoded: 0');
+    assert.match(
+      strictGood.stdout,
+      /distinct_uncontracted_hex:\s*0\b/,
+      'componente .tsx contratado deve manter distinct_uncontracted_hex: 0',
+    );
+  } finally {
+    rmSync(goodFixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('slop-gate.mjs bloqueia travessão (—) em texto JSX/string de UI, mas ignora — dentro de comentários /* ... */ e // ...', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const commentsOnlyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-comments-'));
+  try {
+    writeFileSync(
+      join(commentsOnlyDir, 'LoopbackHelper.ts'),
+      [
+        '/**',
+        ' * Valida loopback local (`*.localhost` — RFC 6761) em modo fail-closed.',
+        ' */',
+        'export function formatHost(host: string): string {',
+        '  // Comentário inline com travessão — não é copy de UI',
+        "  /* Comentário de bloco — também não é copy de UI */",
+        "  const quoted = \"https://arkhe.local/ok\"; // sufixo — ignorado",
+        '  return `${host}:${quoted}`;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const commentsRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${commentsOnlyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      commentsRes.status,
+      0,
+      `slop-gate --strict deve ignorar travessão dentro de comentários /* ... */ e // ...; stdout=${commentsRes.stdout} stderr=${commentsRes.stderr}`,
+    );
+    assert.match(
+      commentsRes.stdout,
+      /em_dashes:\s*0\b/,
+      'comentários JSDoc/bloco/linha com travessão não devem incrementar em_dashes',
+    );
+  } finally {
+    rmSync(commentsOnlyDir, { recursive: true, force: true });
+  }
+
+  const jsxUiCopyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-jsx-'));
+  try {
+    writeFileSync(
+      join(jsxUiCopyDir, 'StatusNotice.tsx'),
+      [
+        'export function StatusNotice() {',
+        '  return <p>Verificação concluída — pronta para auditoria</p>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const jsxRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--report-only', '--skip-build', `--target=${jsxUiCopyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(jsxRes.status, 0, `report-only deve gerar relatório: ${jsxRes.stderr}`);
+    assert.match(
+      jsxRes.stdout,
+      /em_dashes:\s*1\b/,
+      'travessão em texto JSX de UI deve continuar sendo contabilizado em em_dashes',
+    );
+  } finally {
+    rmSync(jsxUiCopyDir, { recursive: true, force: true });
+  }
+
+  const stringUiCopyDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-emdash-string-'));
+  try {
+    writeFileSync(
+      join(stringUiCopyDir, 'CopyBanner.tsx'),
+      [
+        'export function CopyBanner() {',
+        '  const label = "https://arkhe.local — aviso de interface";',
+        '  return <p>{label}</p>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const stringRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--report-only', '--skip-build', `--target=${stringUiCopyDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(stringRes.status, 0, `report-only deve gerar relatório: ${stringRes.stderr}`);
+    assert.match(
+      stringRes.stdout,
+      /em_dashes:\s*1\b/,
+      'travessão em string de UI (mesmo após https://) deve continuar sendo contabilizado em em_dashes',
+    );
+  } finally {
+    rmSync(stringUiCopyDir, { recursive: true, force: true });
+  }
+});
+
+test('slop-gate.mjs --strict falha fechado para style={{ fontSize: 12, gap: 6 }} em .tsx e aprova escala normalizada', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const badFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-typo-bad-'));
+  try {
+    writeFileSync(
+      join(badFixtureDir, 'CompactCard.tsx'),
+      [
+        'export function CompactCard({ label }: { label: string }) {',
+        '  return <div style={{ fontSize: 12, gap: 6 }}>{label}</div>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictBad = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combinedBad = `${strictBad.stdout}\n${strictBad.stderr}`;
+    assert.notEqual(
+      strictBad.status,
+      0,
+      `slop-gate --strict deve falhar fechado diante de style={{ fontSize: 12, gap: 6 }} em .tsx; stdout=${strictBad.stdout} stderr=${strictBad.stderr}`,
+    );
+    assert.match(strictBad.stdout, /micro_text:\s*1\b/, 'slop-gate deve contabilizar micro_text: 1 para fontSize: 12 inline em .tsx');
+    assert.match(strictBad.stdout, /off_scale_spacing:\s*1\b/, 'slop-gate deve contabilizar off_scale_spacing: 1 para gap: 6 inline em .tsx');
+    assert.match(
+      combinedBad,
+      /G2:REJECTED_READABILITY/,
+      'fontSize: 12 inline em .tsx deve acionar G2:REJECTED_READABILITY em --strict',
+    );
+    assert.match(
+      combinedBad,
+      /G3:REJECTED_STRUCTURE_SLOP/,
+      'gap: 6 inline em .tsx deve acionar G3:REJECTED_STRUCTURE_SLOP em --strict',
+    );
+  } finally {
+    rmSync(badFixtureDir, { recursive: true, force: true });
+  }
+
+  const goodFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-typo-good-'));
+  try {
+    writeFileSync(
+      join(goodFixtureDir, 'CompactCard.tsx'),
+      [
+        'export function CompactCard({ label }: { label: string }) {',
+        "  return <div style={{ fontSize: 13, gap: 8, padding: '8px 12px', margin: 0 }}>{label}</div>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      strictGood.status,
+      0,
+      `slop-gate --strict deve aprovar componente .tsx com fontSize >= 13 e espaçamento múltiplo de 4px; stdout=${strictGood.stdout} stderr=${strictGood.stderr}`,
+    );
+    assert.match(strictGood.stdout, /micro_text:\s*0\b/, 'componente .tsx normalizado deve manter micro_text: 0');
+    assert.match(strictGood.stdout, /off_scale_spacing:\s*0\b/, 'componente .tsx normalizado deve manter off_scale_spacing: 0');
+  } finally {
+    rmSync(goodFixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('slop-gate.mjs ratchet inline_style_layout_typo bloqueia fontSize < 13 e espaçamento fora da grade de 4px em JSX inline e confirma migração de arkhe-intra', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (a) Fixture com fontSize < 13 e espaçamento fora da grade de 4px falha no ratchet
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-inline-layout-bad-'));
+  const badBaselinePath = join(badDir, 'baseline.json');
+  try {
+    writeFileSync(
+      badBaselinePath,
+      JSON.stringify({
+        commit: 'test',
+        target: badDir,
+        metrics: { inline_style_layout_typo: 0 },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'BadInline.tsx'),
+      [
+        'export function BadInline() {',
+        '  return (',
+        '    <div style={{ marginTop: 14, padding: "6px 10px", gap: 6 }}>',
+        '      <span style={{ fontSize: 12 }}>Micro</span>',
+        '      <small style={{ fontSize: "0.75rem" }}>Rem</small>',
+        '    </div>',
+        '  );',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const badRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const badCombined = `${badRes.stdout}\n${badRes.stderr}`;
+    assert.notEqual(
+      badRes.status,
+      0,
+      `slop-gate deve falhar no ratchet para fontSize < 13 e espaçamento fora da grade 4px inline; stdout=${badRes.stdout} stderr=${badRes.stderr}`,
+    );
+    assert.match(
+      badRes.stdout,
+      /inline_style_layout_typo:\s*5\b/,
+      'deve contabilizar 5 violações inline_style_layout_typo (marginTop:14, padding:6px 10px, gap:6, fontSize:12, fontSize:0.75rem)',
+    );
+    assert.match(
+      badCombined,
+      /G6:REJECTED_RATCHET_REGRESSION\(inline_style_layout_typo:0->5\)/,
+      'deve acusar regressão de ratchet G6 em inline_style_layout_typo',
+    );
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // (b) Fixture limpa com fontSize >= 13, múltiplos de 4px e largura dinâmica em runtime passa
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-inline-layout-good-'));
+  const goodBaselinePath = join(goodDir, 'baseline.json');
+  try {
+    writeFileSync(
+      goodBaselinePath,
+      JSON.stringify({
+        commit: 'test',
+        target: goodDir,
+        metrics: { inline_style_layout_typo: 0 },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'GoodInline.tsx'),
+      [
+        'export function GoodInline({ pct }: { pct: number }) {',
+        '  return (',
+        '    <div style={{ marginTop: 12, padding: "8px 16px", gap: 8, width: `${pct}%` }}>',
+        '      <span style={{ fontSize: 13 }}>Legível</span>',
+        '    </div>',
+        '  );',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const goodRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      goodRes.status,
+      0,
+      `slop-gate deve aprovar JSX com fontSize >= 13, grade 4px e style dinâmico; stdout=${goodRes.stdout} stderr=${goodRes.stderr}`,
+    );
+    assert.match(goodRes.stdout, /inline_style_layout_typo:\s*0\b/);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+
+  // (c) Os três arquivos migrados em apps/arkhe-intra não mantêm blocos estáticos style={{ ... }}
+  for (const relPath of [
+    'apps/arkhe-intra/app/assistente/page.tsx',
+    'apps/arkhe-intra/components/api-keys-tab.tsx',
+  ]) {
+    const src = readFileSync(join(repoRoot, relPath), 'utf8');
+    assert.equal(
+      /\bstyle\s*=\s*\{\s*\{/.test(src),
+      false,
+      `${relPath} não deve manter blocos estáticos style={{ ... }}`,
+    );
+  }
+  const usfSrc = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/usf/page.tsx'), 'utf8');
+  const usfInlineStyles = usfSrc.match(/\bstyle\s*=\s*\{\s*\{[\s\S]*?\}\s*\}/g) ?? [];
+  assert.equal(
+    usfInlineStyles.length,
+    1,
+    `apps/arkhe-intra/app/usf/page.tsx deve manter apenas o style dinâmico de barra de progresso (encontrados: ${usfInlineStyles.length})`,
+  );
+  assert.match(usfInlineStyles[0], /barWidthPct/);
+});

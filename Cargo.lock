@@ -413,6 +413,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-afir-desktop"
+version = "0.1.0"
+dependencies = [
+ "arkhe-strict-json",
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
@@ -837,6 +848,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-containers"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
@@ -1187,6 +1207,7 @@ dependencies = [
 name = "arkhe-host-dispatch"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-verify-core",
@@ -2179,6 +2200,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-safety"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
 dependencies = [
@@ -2592,6 +2622,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-state",
  "ed25519-dalek",
+ "tempfile",
 ]
 
 [[package]]
@@ -2741,6 +2772,15 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-work",
+]
+
+[[package]]
+name = "arkhe-workers"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

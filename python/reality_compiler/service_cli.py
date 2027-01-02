@@ -34,6 +34,7 @@ from reality_compiler.canonical_ids import (
     canonical_test_ids_for_criterion,
     loads_strict_json_object,
 )
+from reality_compiler.ir_contracts import require_strict_non_zero_sha256
 
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
@@ -45,6 +46,18 @@ EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
 
 _HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z", flags=re.ASCII)
+
+
+def _is_finite_non_negative_number(value: Any) -> bool:
+    """Retorna True apenas para int/float finito e não negativo (rejeita bool, NaN e ±Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
 _DIGEST_PREFIXES: tuple[str, ...] = ("sha256:", "blake3:", "0x")
 _ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
     {
@@ -588,13 +601,18 @@ class EvidenceBundleInput:
             notes_val = entry.get("notes")
             if notes_val is not None and not isinstance(notes_val, str):
                 raise InvalidPayloadError("Campo 'notes' em test_executions deve ser string.")
+            raw_ev_digest = entry.get("evidence_digest_sha256", "")
+            if not isinstance(raw_ev_digest, str):
+                raise InvalidPayloadError(
+                    "Campo 'evidence_digest_sha256' em test_executions deve ser string."
+                )
             parsed_tests.append(
                 TestExecutionEvidence(
                     test_id=str(entry.get("test_id", "")).strip(),
                     invariant_id=str(entry.get("invariant_id", "")).strip(),
                     positive_evidence=tuple(item.strip() for item in raw_pos if item.strip()),
                     negative_evidence=tuple(item.strip() for item in raw_neg if item.strip()),
-                    evidence_digest_sha256=str(entry.get("evidence_digest_sha256", "")).strip(),
+                    evidence_digest_sha256=raw_ev_digest,
                     passed=passed_val,
                     notes=notes_val,
                 )
@@ -609,13 +627,21 @@ class EvidenceBundleInput:
             seed_val = raw_lab.get("seed", 42)
             if isinstance(seed_val, bool) or not isinstance(seed_val, int):
                 raise InvalidPayloadError("Campo 'rc_lab_001.seed' deve ser um inteiro.")
+            raw_report_sha = raw_lab.get("report_sha256", "")
+            if not isinstance(raw_report_sha, str):
+                raise InvalidPayloadError("Campo 'rc_lab_001.report_sha256' deve ser string.")
+            raw_holdout_sha = raw_lab.get("holdout_commitment_sha256", "")
+            if not isinstance(raw_holdout_sha, str):
+                raise InvalidPayloadError(
+                    "Campo 'rc_lab_001.holdout_commitment_sha256' deve ser string."
+                )
             parsed_lab = RcLab001Evidence(
                 lab_id=str(raw_lab.get("lab_id", "RC-LAB-001")).strip(),
                 seed=seed_val,
                 linear_status=str(raw_lab.get("linear_status", "")).strip(),
                 quadratic_status=str(raw_lab.get("quadratic_status", "")).strip(),
-                report_sha256=str(raw_lab.get("report_sha256", "")).strip(),
-                holdout_commitment_sha256=str(raw_lab.get("holdout_commitment_sha256", "")).strip(),
+                report_sha256=raw_report_sha,
+                holdout_commitment_sha256=raw_holdout_sha,
             )
 
         raw_review = raw.get("external_independent_review")
@@ -628,11 +654,16 @@ class EvidenceBundleInput:
             _validate_allowed_keys(
                 raw_review, _ALLOWED_EXTERNAL_REVIEW_KEYS, "external_independent_review"
             )
+            raw_artifact_digest = raw_review.get("artifact_digest", "")
+            if not isinstance(raw_artifact_digest, str):
+                raise InvalidPayloadError(
+                    "Campo 'external_independent_review.artifact_digest' deve ser string."
+                )
             parsed_review = ExternalReviewEvidence(
                 status=str(raw_review.get("status", "")).strip(),
                 reviewer_id=str(raw_review.get("reviewer_id", "")).strip(),
                 generator_id=str(raw_review.get("generator_id", "")).strip(),
-                artifact_digest=str(raw_review.get("artifact_digest", "")).strip(),
+                artifact_digest=raw_artifact_digest,
                 signature=str(raw_review.get("signature", "")).strip(),
                 summary=str(raw_review.get("summary", "")).strip(),
             )
@@ -655,9 +686,7 @@ class EvidenceBundleInput:
             rc_lab_001=parsed_lab,
             external_independent_review=parsed_review,
             rc_ac21_claims=parsed_claims,
-            bundle_digest_sha256=(
-                raw_bundle_digest.strip() if isinstance(raw_bundle_digest, str) else None
-            ),
+            bundle_digest_sha256=raw_bundle_digest,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2687,12 +2716,22 @@ class Wave1DynamicBackend:
         software_formal_proof = str(payload.get("software_formal_proof", "UNVERIFIED"))
         requested_status = payload.get("requested_status")
         holdout_evidence = payload.get("holdout_evidence", payload.get("metrics"))
-        verification_threshold = float(payload.get("verification_rmse_threshold", 0.50))
-        falsification_threshold = float(payload.get("falsification_rmse_threshold", 1.00))
-
-        if verification_threshold < 0.0 or falsification_threshold < verification_threshold:
+        raw_verification_threshold = payload.get("verification_rmse_threshold", 0.50)
+        raw_falsification_threshold = payload.get("falsification_rmse_threshold", 1.00)
+        if not _is_finite_non_negative_number(
+            raw_verification_threshold
+        ) or not _is_finite_non_negative_number(raw_falsification_threshold):
             raise InvalidPayloadError(
-                "Limiares inválidos: exige 0 <= verification_rmse_threshold <= falsification_rmse_threshold."
+                "Limiares inválidos: verification_rmse_threshold e falsification_rmse_threshold "
+                "devem ser números finitos não negativos (rejeita bool/NaN/Inf/não-numérico)."
+            )
+        verification_threshold = float(raw_verification_threshold)
+        falsification_threshold = float(raw_falsification_threshold)
+
+        if falsification_threshold < verification_threshold:
+            raise InvalidPayloadError(
+                "Limiares inválidos: exige 0 <= verification_rmse_threshold <= falsification_rmse_threshold "
+                "(finitos, sem NaN/Inf)."
             )
 
         # RC-I03 / RC-I08 / RC-I15 / RC-AC21: prova formal de software nunca promove validade empírica sem holdout.
@@ -2712,32 +2751,49 @@ class Wave1DynamicBackend:
 
         sample_count = holdout_evidence.get("sample_count", 0)
         rmse = holdout_evidence.get("rmse")
-        max_abs_error = holdout_evidence.get("max_abs_error", rmse)
-        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256", "")
-        audit_token_hash = holdout_evidence.get("audit_token_hash", "")
+        raw_max_abs_error = (
+            holdout_evidence["max_abs_error"] if "max_abs_error" in holdout_evidence else rmse
+        )
+        commitment_sha256 = holdout_evidence.get("holdout_commitment_sha256")
+        audit_token_hash = holdout_evidence.get("audit_token_hash")
 
         if (
             not isinstance(sample_count, int)
             or isinstance(sample_count, bool)
             or sample_count <= 0
-            or not isinstance(commitment_sha256, str)
-            or not commitment_sha256.strip()
-            or not isinstance(audit_token_hash, str)
-            or not audit_token_hash.strip()
-            or not isinstance(rmse, (int, float))
-            or isinstance(rmse, bool)
-            or not math.isfinite(float(rmse))
+            or not _is_finite_non_negative_number(rmse)
+            or not _is_finite_non_negative_number(raw_max_abs_error)
         ):
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: evidência empírica de holdout incompleta ou sem ancoragem "
-                "criptográfica (sample_count, rmse, holdout_commitment_sha256, audit_token_hash) "
+                "FAIL_CLOSED: evidência empírica de holdout inválida "
+                "(sample_count > 0; rmse e max_abs_error finitos >= 0 sem bool/NaN/Inf) "
                 "(RC-I03/RC-I08/RC-I15/RC-AC21).",
                 error_code="EMPIRICAL_CONFLATION_BLOCKED",
                 details={"hypothesis_id": hypothesis_id},
             )
 
+        try:
+            commitment_sha256 = require_strict_non_zero_sha256(
+                commitment_sha256,
+                "holdout_commitment_sha256",
+                exc_cls=ValueError,
+            )
+            audit_token_hash = require_strict_non_zero_sha256(
+                audit_token_hash,
+                "audit_token_hash",
+                exc_cls=ValueError,
+            )
+        except ValueError as exc:
+            raise EpistemicRejectionError(
+                "FAIL_CLOSED: evidência empírica de holdout sem ancoragem criptográfica SHA-256 "
+                f"estrita (holdout_commitment_sha256, audit_token_hash) "
+                f"(RC-I03/RC-I08/RC-I15/RC-AC21): {exc}",
+                error_code="EMPIRICAL_CONFLATION_BLOCKED",
+                details={"hypothesis_id": hypothesis_id},
+            ) from exc
+
         rmse_val = float(rmse)
-        max_err_val = float(max_abs_error) if isinstance(max_abs_error, (int, float)) else rmse_val
+        max_err_val = float(raw_max_abs_error)
 
         if (
             self._eval_mod is not None
@@ -2775,8 +2831,8 @@ class Wave1DynamicBackend:
                 rmse=rmse_val,
                 max_abs_error=max_err_val,
                 sample_count=sample_count,
-                holdout_commitment_sha256=commitment_sha256.strip(),
-                audit_token_hash=audit_token_hash.strip(),
+                holdout_commitment_sha256=commitment_sha256,
+                audit_token_hash=audit_token_hash,
             )
             try:
                 record = self._revision_engine.evaluate_and_revise(
@@ -2798,8 +2854,8 @@ class Wave1DynamicBackend:
                 "software_formal_proof": record.software_formal_proof.value,
                 "rmse": rmse_val,
                 "sample_count": sample_count,
-                "holdout_commitment_sha256": commitment_sha256.strip(),
-                "audit_token_hash": audit_token_hash.strip(),
+                "holdout_commitment_sha256": commitment_sha256,
+                "audit_token_hash": audit_token_hash,
                 "negative_evidence_hash": record.negative_evidence_hash,
                 "backend_mode": "wave1_evaluation_revision",
             }
@@ -2833,8 +2889,8 @@ class Wave1DynamicBackend:
             "software_formal_proof": software_formal_proof,
             "rmse": rmse_val,
             "sample_count": sample_count,
-            "holdout_commitment_sha256": commitment_sha256.strip(),
-            "audit_token_hash": audit_token_hash.strip(),
+            "holdout_commitment_sha256": commitment_sha256,
+            "audit_token_hash": audit_token_hash,
             "negative_evidence_hash": None,
             "backend_mode": "stdlib_edge_guard",
         }
@@ -3376,7 +3432,9 @@ def _make_request_handler(
                 super().log_message(format, *args)
 
         def _send_api_response(self, response: ApiResponse) -> None:
-            raw_bytes = json.dumps(response.body, ensure_ascii=False).encode("utf-8")
+            raw_bytes = json.dumps(response.body, ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
             self.send_response(response.status_code)
             has_content_type = False
             for key, value in response.headers:
@@ -3875,12 +3933,18 @@ def main(
             cli_evidence = _load_evidence_file(args.evidence)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         report = svc.readiness(evidence=cli_evidence)
         if args.as_json:
-            out.write(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n")
+            out.write(
+                json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            )
         else:
             out.write(_format_readiness_text(report) + "\n")
         if args.strict and report.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED:
@@ -3899,7 +3963,13 @@ def main(
             error_message = (
                 exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
             )
-            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
+            err.write(
+                json.dumps(
+                    {"error": {"code": error_code, "message": error_message}},
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         serialized_bundle = (
             json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
@@ -3930,7 +4000,13 @@ def main(
             error_message = (
                 exc.message if isinstance(exc, RealityCompilerServiceError) else str(exc)
             )
-            err.write(json.dumps({"error": {"code": error_code, "message": error_message}}) + "\n")
+            err.write(
+                json.dumps(
+                    {"error": {"code": error_code, "message": error_message}},
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         serialized = json.dumps(exported, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output is not None:
@@ -3944,14 +4020,18 @@ def main(
             payload = _load_cli_payload(args.payload, inp)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         resp = svc.handle(
             ApiRequest(method="POST", path=f"{API_PREFIX}/observations", body=payload)
         )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "validate-hypothesis":
@@ -3959,14 +4039,18 @@ def main(
             payload = _load_cli_payload(args.payload, inp)
         except RealityCompilerServiceError as exc:
             err.write(
-                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+                json.dumps(
+                    {"error": {"code": exc.error_code, "message": exc.message}},
+                    allow_nan=False,
+                )
+                + "\n"
             )
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
         resp = svc.handle(
             ApiRequest(method="POST", path=f"{API_PREFIX}/hypotheses/validate", body=payload)
         )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "run-lab":
@@ -3987,7 +4071,7 @@ def main(
                 )
             )
         target_stream = out if resp.status_code < 400 else err
-        target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
+        target_stream.write(json.dumps(resp.body, ensure_ascii=False, allow_nan=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "serve":
@@ -3998,6 +4082,7 @@ def main(
                 json.dumps(
                     {"error": {"code": "INVALID_PAYLOAD", "message": str(exc)}},
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
                 + "\n"
             )
@@ -4018,6 +4103,7 @@ def main(
                     "max_body_bytes": server.max_body_bytes,
                 },
                 ensure_ascii=False,
+                allow_nan=False,
             )
             + "\n"
         )

@@ -1,0 +1,23 @@
+{
+  "name": "arkhe-vscode-inline-verifier",
+  "displayName": "Arkhe — Verificador Inline Offline",
+  "version": "0.1.0",
+  "publisher": "arkhe-local",
+  "authority": false,
+  "activationEvents": [
+    "onCommand:arkhe.verifyCurrentReceipt"
+  ],
+  "mcpBinding": {
+    "transport": "stdio",
+    "adapterPath": "integrations/verify-mcp/dist/index.js",
+    "wasmModulePath": "verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "arkhe.verifyCurrentReceipt",
+        "title": "Arkhe: Verificar recibo ou prova MMR offline"
+      }
+    ]
+  }
+}

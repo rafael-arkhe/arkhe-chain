@@ -1,5 +1,6 @@
-import { ChangeDetectionStrategy, Component, computed, inject, output, signal, afterNextRender } from '@angular/core';
+import { CUSTOM_ELEMENTS_SCHEMA, ChangeDetectionStrategy, Component, computed, inject, input, output, signal, afterNextRender } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { registerArkheElements } from '@arkhe/ui/elements';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleSelect } from '../shared/accessible-form-controls';
 
@@ -7,6 +8,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
   selector: 'app-header',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [MatIconModule, AccessibleSelect],
+  schemas: [CUSTOM_ELEMENTS_SCHEMA],
   styles: `
     .melodic-sticky-header {
       position: static;
@@ -90,12 +92,29 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
           </button>
         </div>
       </div>
+
+      <!-- Epistemic Fail-Closed Top Bar (@arkhe/ui/elements) -->
+      <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pb-2">
+        <arkhe-agi-top-bar
+          data-testid="melodic-agi-top-bar"
+          tau="HOLD"
+          freeze-gate="NOT_AUTHORIZED"
+          bitllm-health="OFFLINE"
+          [attr.p2p-connected]="p2pConnected() ? 'true' : 'false'"
+          [attr.recovery-mode]="recoveryMode() ? 'true' : 'false'"
+          node-mode="browser-outbound"
+          runtime-status="melodic-lab:browser"
+          spec-version="ARKHE::MELODIC v11 · Browser Node"
+          label="Barra epistêmica AGI do Melodic Lab"
+        ></arkhe-agi-top-bar>
+      </div>
     </header>
   `,
 })
 export class Header {
   readonly credentials = signal({ acoustid: 'consultando', acrcloud: 'consultando' });
   constructor() {
+    registerArkheElements();
     afterNextRender(() => {
       void fetch('/api/credentials/status').then(async response => {
         if (!response.ok) throw new Error();
@@ -105,6 +124,8 @@ export class Header {
     });
   }
   readonly pipeline = inject(PipelineService);
+  readonly p2pConnected = input<boolean>(false);
+  readonly recoveryMode = input<boolean>(false);
   readonly viewScript = output<void>();
   readonly viewReport = output<void>();
 

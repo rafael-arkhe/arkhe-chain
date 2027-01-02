@@ -76,6 +76,10 @@ from .nca001_adapter import (
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
 HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING = "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING"
 HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH = "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH"
+TRUST_STORE_SCHEMA = "aaca-trust-store-v0.6.16"
+HOMOLOGATION_CLI_TRUST_STORE_INVALID = "HOMOLOGATION_CLI_TRUST_STORE_INVALID"
+HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION = "HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION"
+HOMOLOGATION_CLI_ALLOWED_G9_ROLES: frozenset[str] = frozenset({"m4_gate"})
 BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
 PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
@@ -3069,6 +3073,100 @@ def _require_cli_adversarial_commit_sha_match(
     )
 
 
+def _load_cli_g9_trust_store(paths: Sequence[str]) -> AuthorityTrustStore:
+    """Carrega fail-closed um ou mais arquivos JSON de trust store restritos a G9 (papel ``m4_gate``).
+
+    Disciplina epistêmica: chaves carregadas via ``--trust-store`` na CLI autenticam
+    exclusivamente evidência de coleta de plataforma em ``G9``, sendo proibidas de
+    conceder papéis capazes de aprovar ``G12`` ou ancoragem/testemunha externa (``G2``/``G10``).
+    """
+    if not paths:
+        raise IntegrityError(f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} (nenhum caminho informado)")
+
+    store = AuthorityTrustStore()
+    registered_count = 0
+
+    for raw_path in paths:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise IntegrityError(
+                f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} (caminho inválido: {raw_path!r})"
+            )
+        ts_path = _assert_no_symlink_artifact_path(os.path.abspath(raw_path), label="trust_store")
+        doc = _read_strict_json_object(ts_path)
+        schema = doc.get("schema")
+        if schema != TRUST_STORE_SCHEMA:
+            raise IntegrityError(
+                f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                f"(schema={schema!r}, expected={TRUST_STORE_SCHEMA!r}, path={ts_path!r})"
+            )
+        principals = doc.get("principals")
+        if not isinstance(principals, dict) or not principals:
+            raise IntegrityError(
+                f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                f"(principals ausente ou vazio, path={ts_path!r})"
+            )
+        for principal_id, rec in sorted(principals.items()):
+            if not isinstance(principal_id, str) or not isinstance(rec, dict):
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(entrada de principal malformada: {principal_id!r}, path={ts_path!r})"
+                )
+            declared_pid = rec.get("principal_id")
+            if declared_pid is not None and declared_pid != principal_id:
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(principal_id divergente: key={principal_id!r}, "
+                    f"field={declared_pid!r}, path={ts_path!r})"
+                )
+            raw_roles = rec.get("roles")
+            if (
+                not isinstance(raw_roles, list)
+                or not raw_roles
+                or any(not isinstance(role, str) for role in raw_roles)
+            ):
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(roles inválidos para {principal_id!r}: {raw_roles!r}, path={ts_path!r})"
+                )
+            role_set = frozenset(raw_roles)
+            if role_set != HOMOLOGATION_CLI_ALLOWED_G9_ROLES:
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION} "
+                    f"(principal_id={principal_id!r}, roles={sorted(role_set)!r}, "
+                    f"allowed={sorted(HOMOLOGATION_CLI_ALLOWED_G9_ROLES)!r}, path={ts_path!r})"
+                )
+            active = rec.get("active", True)
+            if not isinstance(active, bool) or not active:
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(principal inativo não aceito para G9: {principal_id!r}, path={ts_path!r})"
+                )
+            if rec.get("revoked_at_anchor_seq") is not None:
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(principal revogado não aceito para G9: {principal_id!r}, path={ts_path!r})"
+                )
+            public_key_hex = rec.get("public_key_hex")
+            if not isinstance(public_key_hex, str):
+                raise IntegrityError(
+                    f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} "
+                    f"(public_key_hex ausente ou inválido para {principal_id!r}, path={ts_path!r})"
+                )
+            store.register_principal(
+                principal_id=principal_id,
+                public_key_hex=public_key_hex,
+                roles=sorted(role_set),
+                active=True,
+            )
+            registered_count += 1
+
+    if registered_count == 0:
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_TRUST_STORE_INVALID} (nenhum principal registrado)"
+        )
+    return store
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI reproduzível para consolidar artefatos locais na matriz ``G0–G12``.
 
@@ -3129,12 +3227,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Diretório contendo MANIFEST.sha256 de entrada para verificação bijetiva em G8.",
     )
+    parser.add_argument(
+        "--trust-store",
+        action="append",
+        default=None,
+        help=(
+            "Arquivo JSON de chaves públicas Ed25519 (schema aaca-trust-store-v0.6.16, "
+            "restrito ao papel m4_gate para atestações de plataforma G9). Pode ser repetido."
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if not _is_valid_commit_sha(args.commit_sha):
         raise IntegrityError(f"INVALID_CLI_COMMIT_SHA ({args.commit_sha!r})")
     if not _is_nonempty_str(args.verifier_id):
         raise IntegrityError("INVALID_CLI_VERIFIER_ID")
+
+    g9_trust_store: AuthorityTrustStore | None = (
+        _load_cli_g9_trust_store(args.trust_store) if args.trust_store else None
+    )
 
     adversarial_report: AdversarialCoverageReport | None = None
     adversarial_path: str | None = None
@@ -3311,6 +3422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     matrix_report = evaluate_homologation_matrix(
         evidence,
         g12_approval=None,
+        trust_store=g9_trust_store,
         expected_commit_sha=args.commit_sha,
         adversarial_report=adversarial_report,
         manifest_verification=manifest_verification,
@@ -3359,7 +3471,10 @@ __all__ = [
     "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES",
     "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED",
     "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING",
+    "HOMOLOGATION_CLI_ALLOWED_G9_ROLES",
     "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH",
+    "HOMOLOGATION_CLI_TRUST_STORE_INVALID",
+    "HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",
@@ -3377,6 +3492,7 @@ __all__ = [
     "REQUIRED_G9_PLATFORMS",
     "ReleaseReadinessStatus",
     "SUPPORTED_G9_REAL_FILESYSTEMS",
+    "TRUST_STORE_SCHEMA",
     "classify_g9_filesystem",
     "evaluate_homologation_matrix",
     "inspect_ledger_v0616_baseline",

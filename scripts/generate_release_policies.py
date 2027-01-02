@@ -39,8 +39,8 @@ VALUES_AZURE_REL = "ops/multicloud/charts/arkhe-service/values-azure.yaml"
 MULTICLOUD_WORKFLOW_REL = ".github/workflows/multicloud-validate.yml"
 
 ALLOWED_IMAGE_REPOSITORY = "ghcr.io/rafael-arkhe/arkhe-provenance-mcp"
-RELEASE_TAG_RE = re.compile(r"^arkhe-verify-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
-SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+RELEASE_TAG_RE = re.compile(r"\Aarkhe-verify-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\Z")
+SHA256_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 WILDCARD_OR_REGEX_RE = re.compile(r"[*?\[\]^$]")
 
 INPUTS_START = "# BEGIN GENERATED:release-policy-inputs"
@@ -81,7 +81,7 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         raise ValueError(f"Invalid JSON in release policy metadata {metadata_path}: {exc}") from exc
 
     release_tag = str(raw.get("release_tag", "")).strip()
-    if not RELEASE_TAG_RE.match(release_tag):
+    if not RELEASE_TAG_RE.fullmatch(release_tag):
         raise ValueError(
             f"Invalid release_tag {release_tag!r}: must match 'arkhe-verify-v<semver>' without wildcards"
         )
@@ -93,7 +93,7 @@ def load_release_policy_metadata(metadata_path: Path) -> ReleasePolicyMetadata:
         )
 
     image_digest = str(raw.get("image_digest", "")).strip()
-    if not SHA256_DIGEST_RE.match(image_digest):
+    if not SHA256_DIGEST_RE.fullmatch(image_digest):
         raise ValueError(
             f"Missing or malformed image_digest {image_digest!r}: must match 'sha256:<64 lowercase hex>'"
         )

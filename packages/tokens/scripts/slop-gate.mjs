@@ -80,9 +80,46 @@ const ZERO_DEFAULT_RATCHET_METRICS = new Set([
   'prose_exceeds_code',
   'facade_surfaces',
   'unverified_claims',
+  'inline_style_layout_typo',
 ]);
 const BANNED_DEFAULT_ACCENT_HEX = new Set([
   '#7c3aed', '#6d28d9', '#5b21b6', '#8b5cf6', '#a78bfa', '#a855f7', '#4f46e5', '#6366f1',
+]);
+const INLINE_STYLE_COLOR_PROPS = new Set([
+  'color',
+  'background',
+  'backgroundColor',
+  'border',
+  'borderColor',
+  'fill',
+  'stroke',
+]);
+const INLINE_STYLE_SPACING_PROPS = new Set([
+  'padding',
+  'paddingTop',
+  'paddingBottom',
+  'paddingLeft',
+  'paddingRight',
+  'paddingBlock',
+  'paddingInline',
+  'margin',
+  'marginTop',
+  'marginBottom',
+  'marginLeft',
+  'marginRight',
+  'marginBlock',
+  'marginInline',
+  'gap',
+  'rowGap',
+  'columnGap',
+]);
+const INLINE_STYLE_LAYOUT_TYPO_PROPS = new Set([
+  'fontSize',
+  ...INLINE_STYLE_SPACING_PROPS,
+]);
+const INLINE_STYLE_AUDITED_PROPS = new Set([
+  ...INLINE_STYLE_COLOR_PROPS,
+  ...INLINE_STYLE_LAYOUT_TYPO_PROPS,
 ]);
 const BANNED_TAILWIND_CLASSES = [
   'bg-indigo-', 'text-indigo-', 'bg-violet-', 'text-violet-',
@@ -160,6 +197,53 @@ function gitCommit() {
   }
 }
 
+function stripJsComments(text) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ((quote === "'" || quote === '"') && ch === '\n')) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < text.length) i += 2;
+      continue;
+    }
+
+    if (ch === '/' && next === '/' && text[i - 1] !== ':') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i++;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function collectAllowedHex(node, out = new Set()) {
   if (!node || typeof node !== 'object') return out;
   if (typeof node.$value === 'string' && /^#[0-9a-f]{3,8}$/i.test(node.$value)) {
@@ -167,6 +251,260 @@ function collectAllowedHex(node, out = new Set()) {
   }
   for (const v of Object.values(node)) collectAllowedHex(v, out);
   return out;
+}
+
+function extractInlineStyleEntries(text, allowedProps = INLINE_STYLE_COLOR_PROPS) {
+  const entries = [];
+  const styleRe = /\bstyle\s*=\s*\{\s*\{/g;
+  let match;
+  while ((match = styleRe.exec(text)) !== null) {
+    let i = match.index + match[0].length;
+    let depth = 1;
+    let quote = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    const start = i;
+
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      const next = text[i + 1];
+
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        i++;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i++;
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      i++;
+    }
+
+    if (depth !== 0) continue;
+    const body = text.slice(start, i - 1);
+    styleRe.lastIndex = i;
+
+    let segStart = 0;
+    let braceD = 0;
+    let parenD = 0;
+    let bracketD = 0;
+    quote = null;
+    inLineComment = false;
+    inBlockComment = false;
+
+    const pushSegment = (endIdx) => {
+      const seg = body
+        .slice(segStart, endIdx)
+        .replace(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '')
+        .trim();
+      if (!seg) return;
+      const propMatch = /^(?:['"])?([A-Za-z][A-Za-z0-9]*)(?:['"])?\s*:\s*([\s\S]+)$/.exec(seg);
+      if (propMatch && (!allowedProps || allowedProps.has(propMatch[1]))) {
+        entries.push({ prop: propMatch[1], value: propMatch[2] });
+      }
+    };
+
+    for (let j = 0; j < body.length; j++) {
+      const ch = body[j];
+      const next = body[j + 1];
+
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          j++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        j++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '{') braceD++;
+      else if (ch === '}') braceD = Math.max(0, braceD - 1);
+      else if (ch === '(') parenD++;
+      else if (ch === ')') parenD = Math.max(0, parenD - 1);
+      else if (ch === '[') bracketD++;
+      else if (ch === ']') bracketD = Math.max(0, bracketD - 1);
+      else if (ch === ',' && braceD === 0 && parenD === 0 && bracketD === 0) {
+        pushSegment(j);
+        segStart = j + 1;
+      }
+    }
+    pushSegment(body.length);
+  }
+  return entries;
+}
+
+function inspectInlineStyleLayoutTypoValue(prop, rawValue) {
+  const cleaned = stripJsComments(rawValue).trim();
+  if (!cleaned || cleaned.includes('${')) return null;
+
+  if (prop === 'fontSize') {
+    const numMatch = /^(\d+(?:\.\d+)?)$/.exec(cleaned);
+    if (numMatch) {
+      const px = Number(numMatch[1]);
+      if (px > 0 && px < MIN_UI_FONT_PX - 1e-6) {
+        return { kind: 'micro_text', detail: `${prop}: ${cleaned}` };
+      }
+      return null;
+    }
+    const strMatch = /^(['"`])\s*(\d+(?:\.\d+)?)\s*(px|rem)\s*\1$/i.exec(cleaned);
+    if (strMatch) {
+      const unit = strMatch[3].toLowerCase();
+      const px = unit === 'rem' ? Number(strMatch[2]) * 16 : Number(strMatch[2]);
+      if (px > 0 && px < MIN_UI_FONT_PX - 1e-6) {
+        return { kind: 'micro_text', detail: `${prop}: ${cleaned}` };
+      }
+    }
+    return null;
+  }
+
+  if (INLINE_STYLE_SPACING_PROPS.has(prop)) {
+    const numMatch = /^[-+]?(\d+(?:\.\d+)?)$/.exec(cleaned);
+    if (numMatch) {
+      const px = Number(numMatch[1]);
+      if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+        return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+      }
+      return null;
+    }
+    const strMatch = /^(['"`])([\s\S]*)\1$/.exec(cleaned);
+    if (strMatch) {
+      const inner = strMatch[2]
+        .replace(/\b(?:var|calc|clamp|min|max)\([^)]*\)/gi, ' ')
+        .trim();
+      for (const tok of inner.split(/\s+/).filter(Boolean)) {
+        const remMatch = /^[-+]?(\d+(?:\.\d+)?)rem$/i.exec(tok);
+        if (remMatch) {
+          const px = Number(remMatch[1]) * 16;
+          if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+            return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+          }
+          continue;
+        }
+        const pxMatch = /^[-+]?(\d+(?:\.\d+)?)px$/i.exec(tok);
+        if (pxMatch) {
+          const px = Number(pxMatch[1]);
+          if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+            return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function unwrapInlineLiteral(rawValue) {
+  const trimmed = rawValue.trim();
+  const quoteMatch = /^(['"`])([\s\S]*)\1$/.exec(trimmed);
+  return quoteMatch ? quoteMatch[2].trim() : trimmed;
+}
+
+function isInlineMicroFontSize(rawValue, minPx = MIN_UI_FONT_PX) {
+  const val = unwrapInlineLiteral(rawValue);
+  const numMatch = /^(\d+(?:\.\d+)?)$/.exec(val);
+  if (numMatch) {
+    const px = Number(numMatch[1]);
+    return Number.isFinite(px) && px > 0 && px < minPx;
+  }
+  const pxMatch = /^(\d+(?:\.\d+)?)px$/i.exec(val);
+  if (pxMatch) {
+    const px = Number(pxMatch[1]);
+    return Number.isFinite(px) && px > 0 && px < minPx;
+  }
+  const remMatch = /^(\d+(?:\.\d+)?)rem$/i.exec(val);
+  if (remMatch) {
+    const px = Number(remMatch[1]) * 16;
+    return Number.isFinite(px) && px > 0 && px < minPx - 1e-6;
+  }
+  return false;
+}
+
+function countInlineOffScaleSpacingTokens(rawValue, gridPx = 4) {
+  const val = unwrapInlineLiteral(rawValue);
+  const numMatch = /^[-+]?(\d+(?:\.\d+)?)$/.exec(val);
+  if (numMatch) {
+    const px = Number(numMatch[1]);
+    return Number.isFinite(px) && px > 0 && Math.round(px * 1000) % (gridPx * 1000) !== 0 ? 1 : 0;
+  }
+  const cleaned = val.replace(/\b(?:var|calc|clamp|min|max)\([^)]*\)/gi, ' ').trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  let hits = 0;
+  for (const token of tokens) {
+    const pxMatch = /^[-+]?(\d+(?:\.\d+)?)px$/i.exec(token);
+    if (pxMatch) {
+      const px = Number(pxMatch[1]);
+      if (Number.isFinite(px) && px > 0 && Math.round(px * 1000) % (gridPx * 1000) !== 0) {
+        hits++;
+      }
+      continue;
+    }
+    const remMatch = /^[-+]?(\d+(?:\.\d+)?)rem$/i.exec(token);
+    if (remMatch) {
+      const px = Number(remMatch[1]) * 16;
+      if (Number.isFinite(px) && px > 0 && Math.round(px * 1000) % (gridPx * 1000) !== 0) {
+        hits++;
+      }
+    }
+  }
+  return hits;
 }
 
 function resolveBaselineEntry(baseline, targetLabel, targetDir) {
@@ -233,6 +571,7 @@ function auditTarget(targetSpec, shared) {
   let dimTextHits = 0;
   let gradientTextHits = 0;
   let offScaleSpacing = 0;
+  let inlineStyleLayoutTypoHits = 0;
   const radiusByFile = {};
   let transitionAllHits = 0;
   let layoutAnimHits = 0;
@@ -318,6 +657,40 @@ function auditTarget(targetSpec, shared) {
   for (const file of tsxFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file);
+    for (const { prop, value } of extractInlineStyleEntries(text, INLINE_STYLE_AUDITED_PROPS)) {
+      if (INLINE_STYLE_COLOR_PROPS.has(prop)) {
+        for (const m of value.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+          const hex = m[0].toLowerCase();
+          if (BANNED_DEFAULT_ACCENT_HEX.has(hex)) {
+            appBannedPaletteHits++;
+            notes.push(`D3 ${r}: banned default accent ${hex} in inline style (${prop})`);
+          }
+          if (!allowedHex.has(hex)) {
+            hardcodedHex++;
+            uncontractedHex.add(hex);
+            notes.push(`D1 ${r}: uncontracted hex ${hex} in inline style (${prop})`);
+          }
+        }
+      } else if (INLINE_STYLE_LAYOUT_TYPO_PROPS.has(prop)) {
+        const issue = inspectInlineStyleLayoutTypoValue(prop, value);
+        if (issue) {
+          inlineStyleLayoutTypoHits++;
+          notes.push(`D2/D4 ${r}: inline style ${issue.kind} (${issue.detail})`);
+        }
+        if (prop === 'fontSize') {
+          if (isInlineMicroFontSize(value)) {
+            microTextHits++;
+            notes.push(`D2 ${r}: SLOP-I4 inline fontSize < ${MIN_UI_FONT_PX}px (${value.trim()})`);
+          }
+        } else {
+          const offScaleHits = countInlineOffScaleSpacingTokens(value);
+          if (offScaleHits > 0) {
+            offScaleSpacing += offScaleHits;
+            notes.push(`D4 ${r}: SLOP-I7/I13 off-scale inline ${prop} (${value.trim()})`);
+          }
+        }
+      }
+    }
     for (const cls of BANNED_TAILWIND_CLASSES) {
       if (text.includes(cls)) {
         if (cls.includes('zinc-500') || cls.includes('opacity-40')) dimTextHits++;
@@ -353,7 +726,7 @@ function auditTarget(targetSpec, shared) {
       sparkleHits++;
       notes.push(`D8 ${r}: Sparkles icon`);
     }
-    if (!file.endsWith('.html') && /—/.test(text)) emDashHits++;
+    if (!file.endsWith('.html') && /—/.test(stripJsComments(text))) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
 
     for (const selector of AGI_CUSTOM_ELEMENT_SELECTORS) {
@@ -616,6 +989,7 @@ function auditTarget(targetSpec, shared) {
     gradient_text: gradientTextHits,
     radius_scales_max: maxRadiusFound,
     off_scale_spacing: offScaleSpacing,
+    inline_style_layout_typo: inlineStyleLayoutTypoHits,
     transition_all: transitionAllHits,
     layout_animations: layoutAnimHits,
     banned_animations: bannedAnimationsHits,
@@ -704,12 +1078,23 @@ function auditTarget(targetSpec, shared) {
   }
 
   if (STRICT) {
-    if (current.dtcg_banned_semantic_refs > 0 || current.app_banned_palette_hits > 0) {
-      failures.push({ gate: 'G1', code: 'REJECTED_TOKEN_VIOLATION', detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}` });
+    if (
+      current.dtcg_banned_semantic_refs > 0 ||
+      current.app_banned_palette_hits > 0 ||
+      current.hardcoded > 0 ||
+      current.distinct_uncontracted_hex > 0
+    ) {
+      failures.push({
+        gate: 'G1',
+        code: 'REJECTED_TOKEN_VIOLATION',
+        detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}, hardcoded=${current.hardcoded}, distinct_uncontracted_hex=${current.distinct_uncontracted_hex}`,
+      });
     }
-    if (current.gradient_text > 0) failures.push({ gate: 'G2', code: 'REJECTED_READABILITY', detail: `gradientText=${current.gradient_text}` });
-    if (current.backdrop_blur > 0 || current.backdrop_blur_md > 0) {
-      failures.push({ gate: 'G3', code: 'REJECTED_STRUCTURE_SLOP', detail: `backdropBlur=${current.backdrop_blur}` });
+    if (current.gradient_text > 0 || current.micro_text > 0) {
+      failures.push({ gate: 'G2', code: 'REJECTED_READABILITY', detail: `gradientText=${current.gradient_text}, microText=${current.micro_text}` });
+    }
+    if (current.backdrop_blur > 0 || current.backdrop_blur_md > 0 || current.off_scale_spacing > 0) {
+      failures.push({ gate: 'G3', code: 'REJECTED_STRUCTURE_SLOP', detail: `backdropBlur=${current.backdrop_blur}, offScaleSpacing=${current.off_scale_spacing}` });
     }
     if (current.cosmetic_cosplay > 0) {
       failures.push({ gate: 'G3', code: 'REJECTED_COSMETIC_COSPLAY', detail: `cosmeticCosplay=${current.cosmetic_cosplay}` });
@@ -768,7 +1153,7 @@ function auditTarget(targetSpec, shared) {
     `    tokens: { contracted_hex_count: ${allowedHex.size}, dtcg_banned_palette_inventory: ${current.dtcg_banned_palette_inventory}, dtcg_banned_semantic_refs: ${current.dtcg_banned_semantic_refs}, app_banned_palette_hits: ${current.app_banned_palette_hits}, hardcoded: ${current.hardcoded}, distinct_uncontracted_hex: ${current.distinct_uncontracted_hex} }`,
     `    typography: { micro_text: ${current.micro_text}, tailwind_micro_text: ${current.tailwind_micro_text}, dim_text: ${current.dim_text}, gradient_text: ${current.gradient_text}, type_scale_ok: ${current.micro_text === 0} }`,
     `    color: { dtcg_default_palette: ${current.dtcg_banned_semantic_refs > 0}, app_default_palette: ${current.app_banned_palette_hits > 0}, contrast_failures: 0 }`,
-    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur}, backdrop_blur_md: ${current.backdrop_blur_md}, cosmetic_cosplay: ${current.cosmetic_cosplay} }`,
+    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, inline_style_layout_typo: ${current.inline_style_layout_typo}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur}, backdrop_blur_md: ${current.backdrop_blur_md}, cosmetic_cosplay: ${current.cosmetic_cosplay} }`,
     `    motion: { transition_all: ${current.transition_all}, layout_animations: ${current.layout_animations}, reduced_motion_ok: ${reducedMotionOk}, banned_animations: ${current.banned_animations} }`,
     `    a11y: { p0_violations: ${current.interactive_divs + current.focus_removed}, interactive_divs: ${current.interactive_divs}, focus_removed: ${current.focus_removed} }`,
     `    ownership: { dtcg_registry_present: true, dtcg_inventory_hex: ${JSON.stringify(dtcgInventory)}, dtcg_semantic_refs: ${JSON.stringify(dtcgSemanticRefs)}, prose_exceeds_code: ${current.prose_exceeds_code}, unverified_claims: ${current.unverified_claims} }`,

@@ -1,9 +1,9 @@
 [profile.default]
 src = "."
-test = "../../test/agi-n1"
+test = "../../tests/agi-n1"
 out = "out"
 libs = ["../agievm/lib"]
-allow_paths = ["../agievm", "../../test/agi-n1"]
+allow_paths = ["../agievm", "../../tests/agi-n1"]
 solc = "0.8.28"
 evm_version = "cancun"
 optimizer = true

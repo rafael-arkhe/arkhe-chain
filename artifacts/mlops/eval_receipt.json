@@ -1,0 +1,62 @@
+{
+  "metrics": {
+    "embedding_drift_psi": 0.07,
+    "fail_closed_refusal_rate": 0.07,
+    "latency_p99_ms": 74.0,
+    "rag_faithfulness": 0.92
+  },
+  "receipt": {
+    "benchmark_suite_digest": "9999999999999999999999999999999999999999999999999999999999999999",
+    "budget_ratio_e6": 250000,
+    "checkpoint_digest": "7777777777777777777777777777777777777777777777777777777777777777",
+    "constitutional_envelope": {
+      "allowed_capability_scope": [
+        "proposal_only"
+      ],
+      "max_weight_delta_bps": 500,
+      "observed_weight_delta_bps": 120,
+      "requested_capability_scope": [
+        "proposal_only"
+      ],
+      "within_constitutional_bounds": true
+    },
+    "constraint_outcomes": {
+      "fail_closed_containment": "pass",
+      "no_direct_wormgraph_write": "pass"
+    },
+    "delta_norm_e6": 20000,
+    "evaluator_key_id": "arkhe-dvc-mlops-baseline-lab",
+    "evaluator_pubkey_hex": "98ed571a0430460ed6b4fcd34670b29ddbfd73f7b7a6a0a70d92dfb86ab366cc",
+    "forgetting_estimate_e6": 5000,
+    "guardrail_policy_delta": {
+      "previous_min_quorum": 2,
+      "previous_required_invariants": [
+        "ADR-001",
+        "ADR-002"
+      ],
+      "proposed_min_quorum": 2,
+      "proposed_required_invariants": [
+        "ADR-001",
+        "ADR-002"
+      ],
+      "weakens_rejecting_guardrail": false
+    },
+    "issued_at": 1760300000,
+    "metacognitive_profile": {
+      "error_recovery": "pass",
+      "metacognitive_accuracy": "pass"
+    },
+    "parent_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+    "receipt_id": "eval-dvc-baseline-v1",
+    "schema_version": "arkhe.eval.receipt.v1",
+    "signature_hex": "40ac26e4cba98224d3a9b6c064eacda483929a661d3c3280deb9cae9421419c42f56264503f3839d46b8fd781a0ab03b322c3598647bff03cc51fb54a273d707",
+    "step_metrics": {
+      "entropy_e6": 410000,
+      "loss_after_e6": 95000,
+      "loss_before_e6": 120000,
+      "loss_delta_e6": -25000,
+      "weight_norm_e6": 2350000
+    }
+  },
+  "receipt_hash": "ff178b3418a2174e116877044a5d9664e5b6097f77b0cf9c17696590193a38e2"
+}

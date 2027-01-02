@@ -30,8 +30,8 @@ arkhe-perception = { path = "../../cognition/arkhe-perception", optional = true 
 arkhe-rag = { path = "../../cognition/arkhe-rag", optional = true }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model", optional = true }
 arkhe-learning = { path = "../../cognition/arkhe-learning", optional = true }
-arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
-arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
+arkhe-exec-adapter = { path = "../../integrations/arkhe-exec-adapter" }
+arkhe-federation-proto = { path = "../../integrations/arkhe-federation-proto" }
 arkhe-warden.workspace = true
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }

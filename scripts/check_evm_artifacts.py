@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Guarda de CI que bloqueia artefatos EVM compilados órfãos (sem fontes `.sol`)
-e valida a presença do pacote canônico `integration/arkhe-rbb/contracts`."""
+e valida a presença do pacote canônico `integrations/arkhe-rbb/contracts`."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ IGNORED_DIRS = {
 }
 
 CANONICAL_EVM_FILES = (
-    "integration/arkhe-rbb/contracts/ArkheCheckpointAnchor.sol",
-    "integration/arkhe-rbb/contracts/foundry.toml",
-    "integration/arkhe-rbb/contracts/script/DeployArkheCheckpointAnchor.s.sol",
-    "integration/arkhe-rbb/contracts/test/ArkheCheckpointAnchor.t.sol",
+    "integrations/arkhe-rbb/contracts/ArkheCheckpointAnchor.sol",
+    "integrations/arkhe-rbb/contracts/foundry.toml",
+    "integrations/arkhe-rbb/contracts/script/DeployArkheCheckpointAnchor.s.sol",
+    "integrations/arkhe-rbb/contracts/test/ArkheCheckpointAnchor.t.sol",
 )
 
 
@@ -34,7 +34,7 @@ def find_evm_artifact_violations(root: Path) -> list[str]:
         if not (root / rel).is_file():
             violations.append(f"arquivo canônico EVM ausente: {rel}")
 
-    foundry_toml = root / "integration/arkhe-rbb/contracts/foundry.toml"
+    foundry_toml = root / "integrations/arkhe-rbb/contracts/foundry.toml"
     if foundry_toml.is_file():
         text = foundry_toml.read_text(encoding="utf-8")
         if 'solc_version = "0.8.30"' not in text:

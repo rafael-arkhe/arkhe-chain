@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'contracts/agi-n1/**'
-      - 'test/agi-n1/**'
+      - 'tests/agi-n1/**'
       - 'contracts/agievm/src/AegisPolicyRegistry.sol'
       - 'contracts/agievm/src/AgiN1GateFacade.sol'
       - 'contracts/agievm/src/ECDSAVerifier.sol'
@@ -27,7 +27,7 @@ on:
       - main
     paths:
       - 'contracts/agi-n1/**'
-      - 'test/agi-n1/**'
+      - 'tests/agi-n1/**'
       - 'contracts/agievm/src/AegisPolicyRegistry.sol'
       - 'contracts/agievm/src/AgiN1GateFacade.sol'
       - 'contracts/agievm/src/ECDSAVerifier.sol'

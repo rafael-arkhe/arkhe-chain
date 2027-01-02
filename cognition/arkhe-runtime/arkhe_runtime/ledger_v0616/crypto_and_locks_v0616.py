@@ -872,7 +872,9 @@ class KernelFileLock:
                     self._fd = fd
                     self._dev_ino = (st_fd.st_dev, st_fd.st_ino)
                     self.token = uuid.uuid4().hex
-                    meta = json.dumps({"pid": os.getpid(), "token": self.token}).encode("utf-8")
+                    meta = json.dumps(
+                        {"pid": os.getpid(), "token": self.token}, allow_nan=False
+                    ).encode("utf-8")
                     os.lseek(fd, 16, os.SEEK_SET)
                     write_all_fd(fd, meta.ljust(96, b" "))
                     return self

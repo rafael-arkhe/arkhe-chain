@@ -1,6 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-use unicode_normalization::UnicodeNormalization;
 
 mod serializer;
 pub use serializer::{to_cbor_value, to_vec};
@@ -25,6 +24,7 @@ pub enum Error {
     ForbiddenType,
     DuplicateKey,
     DuplicateJsonKey(String),
+    NfcKeyCollision(String),
     InvalidJson(String),
     NotShortestEncoding,
     NonCanonicalMapOrder,
@@ -45,6 +45,9 @@ impl fmt::Display for Error {
             Self::DuplicateKey => write!(f, "duplicate map key in CBOR map"),
             Self::DuplicateJsonKey(key) => {
                 write!(f, "chave JSON duplicada rejeitada em modo estrito: {key}")
+            }
+            Self::NfcKeyCollision(key) => {
+                write!(f, "colisão Unicode NFC rejeitada em modo estrito: {key}")
             }
             Self::InvalidJson(msg) => write!(f, "payload JSON inválido: {msg}"),
             Self::NotShortestEncoding => write!(f, "non-shortest CBOR integer/length encoding"),
@@ -413,139 +416,22 @@ pub fn canonicalize(value: &CborValue) -> Result<Vec<u8>, Error> {
     encode(value)
 }
 
-/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas recursivamente
-/// em paridade semântica com `from_canonical_cbor`.
+/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas e colisões
+/// Unicode NFC recursivamente em paridade semântica com `from_canonical_cbor`.
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(
     slice: &[u8],
 ) -> Result<T, CanonicalError> {
-    let mut duplicate_key: Option<String> = None;
-    let mut deserializer = serde_json::Deserializer::from_slice(slice);
-
-    let scan_result = serde::de::DeserializeSeed::deserialize(
-        StrictJsonKeyChecker {
-            duplicate_key: &mut duplicate_key,
-        },
-        &mut deserializer,
-    );
-
-    if let Some(key) = duplicate_key {
-        return Err(CanonicalError::DuplicateJsonKey(key));
-    }
-    scan_result.map_err(|err| CanonicalError::InvalidJson(err.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|err| CanonicalError::InvalidJson(err.to_string()))?;
-
-    serde_json::from_slice(slice).map_err(|err| CanonicalError::InvalidJson(err.to_string()))
-}
-
-struct StrictJsonKeyChecker<'a> {
-    duplicate_key: &'a mut Option<String>,
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonKeyChecker<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::de::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
-    }
-
-    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_byte_buf<E>(self, _value: Vec<u8>) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::de::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        while seq
-            .next_element_seed(StrictJsonKeyChecker {
-                duplicate_key: self.duplicate_key,
-            })?
-            .is_some()
-        {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let norm_key: String = key.nfc().collect();
-            if !seen.insert(norm_key.clone()) {
-                *self.duplicate_key = Some(norm_key);
-                return Err(serde::de::Error::custom("chave JSON duplicada"));
-            }
-            map.next_value_seed(StrictJsonKeyChecker {
-                duplicate_key: self.duplicate_key,
-            })?;
+    arkhe_core::canonical::from_strict_json_slice(slice).map_err(|err| match err {
+        arkhe_core::canonical::StrictJsonError::DuplicateKey(key) => {
+            CanonicalError::DuplicateJsonKey(key)
         }
-        Ok(())
-    }
+        arkhe_core::canonical::StrictJsonError::NfcKeyCollision(key) => {
+            CanonicalError::NfcKeyCollision(key)
+        }
+        arkhe_core::canonical::StrictJsonError::InvalidJson(msg) => {
+            CanonicalError::InvalidJson(msg)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -701,8 +587,27 @@ mod tests {
     #[test]
     fn strict_json_rejects_nfc_key_collisions() {
         let nfc_dup = br#"{"caf\u00e9":1,"cafe\u0301":2}"#;
+        let err = from_strict_json_slice::<serde_json::Value>(nfc_dup)
+            .expect_err("colisão Unicode NFC/NFD deve ser rejeitada");
         assert_eq!(
-            from_strict_json_slice::<serde_json::Value>(nfc_dup),
+            err,
+            CanonicalError::NfcKeyCollision("caf\u{00e9}".to_string())
+        );
+        assert_eq!(
+            err.to_string(),
+            "colisão Unicode NFC rejeitada em modo estrito: caf\u{00e9}"
+        );
+
+        let nfd_then_nfc = br#"{"cafe\u0301":1,"caf\u00e9":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(nfd_then_nfc),
+            Err(CanonicalError::NfcKeyCollision("caf\u{00e9}".to_string()))
+        );
+
+        // Chave idêntica repetida (mesmo fora de NFC) continua sendo DuplicateJsonKey.
+        let literal_nfd_dup = "{\"cafe\u{0301}\":1,\"cafe\u{0301}\":2}";
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(literal_nfd_dup.as_bytes()),
             Err(CanonicalError::DuplicateJsonKey("caf\u{00e9}".to_string()))
         );
     }

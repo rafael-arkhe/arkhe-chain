@@ -68,7 +68,7 @@ def build_rust_command(
             f"FAIL_CLOSED: template Rust ausente ou incompleto em {template_dir}."
         )
 
-    dest_dir = (destination or (repo_root / "integration")).resolve()
+    dest_dir = (destination or (repo_root / "integrations")).resolve()
     cmd = [
         cargo_gen,
         "generate",
@@ -213,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--destination",
         type=Path,
         default=None,
-        help="Diretório pai de destino (padrão: integration/).",
+        help="Diretório pai de destino (padrão: integrations/).",
     )
     rust_p.add_argument(
         "-d",

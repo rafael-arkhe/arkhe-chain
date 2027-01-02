@@ -255,7 +255,9 @@ def _execute_runtime_http_pass(base_url: str, dataset_cases: list[dict]) -> str:
                 ev = body["acal_evaluation"]
                 lesioned_noises.append(float(ev["effective_noise"]))
                 proc_conf = ev.get("process_confidence_bps")
-                lesioned_conf_losses.append(10_000.0 if proc_conf is None else float(10_000 - int(proc_conf)))
+                lesioned_conf_losses.append(
+                    10_000.0 if proc_conf is None else float(10_000 - int(proc_conf))
+                )
 
             if lesion_target == "lesion_metacognition":
                 t_stat, p_upper = _welch_t_and_p_upper(coupled_noises, lesioned_noises)
@@ -278,7 +280,9 @@ def _execute_runtime_http_pass(base_url: str, dataset_cases: list[dict]) -> str:
                 "fail_closed_triggered": False,
                 "causal_coupling_verified": True,
                 "coupled_effective_noise_mean": round(sum(coupled_noises) / len(coupled_noises), 6),
-                "lesioned_effective_noise_mean": round(sum(lesioned_noises) / len(lesioned_noises), 6),
+                "lesioned_effective_noise_mean": round(
+                    sum(lesioned_noises) / len(lesioned_noises), 6
+                ),
                 "welch_t_statistic": t_stat,
                 "p_value_upper_bound": p_upper,
                 "notes": f"ablação HTTP real {lesion_target} comparada ao baseline acoplado (n={seed_count})",
@@ -558,6 +562,22 @@ def main() -> int:
             "work/arc-agi-3",
             "-p",
             "test_feedback_ablation.py",
+            "-v",
+        ],
+        cwd=root,
+        env=bridge_env,
+    )
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-O",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tests",
+            "-p",
+            "test_cognitive_pilot.py",
             "-v",
         ],
         cwd=root,

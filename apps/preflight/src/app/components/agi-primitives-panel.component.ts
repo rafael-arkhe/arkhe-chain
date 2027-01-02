@@ -8,10 +8,13 @@ import {
   signal,
 } from '@angular/core';
 import {
+  type ArkheAgiActionGateId,
   type ArkheAgiBitllmHealth,
   type ArkheAgiCopyDetail,
   type ArkheAgiFreezeGateStatus,
   type ArkheAgiModalKind,
+  type ArkheAgiNodeMode,
+  type ArkheAgiOperationalProfile,
   type ArkheAgiPqcStatus,
   type ArkheAgiSubmitDetail,
   type ArkheAgiTauState,
@@ -77,7 +80,11 @@ import {
         data-testid="preflight-agi-top-bar"
         [attr.tau]="agiTauState()"
         [attr.freeze-gate]="freezeGate()"
-        [attr.bitllm-health]="bitllmHealth()"></arkhe-agi-top-bar>
+        [attr.bitllm-health]="bitllmHealth()"
+        [attr.operational-profile]="effectiveOperationalProfile()"
+        [attr.p2p-connected]="p2pConnected() ? 'true' : 'false'"
+        [attr.recovery-mode]="recoveryMode() ? 'true' : 'false'"
+        [attr.node-mode]="nodeMode()"></arkhe-agi-top-bar>
 
       <arkhe-agi-evidence-inspector
         data-testid="preflight-agi-evidence-inspector"
@@ -92,6 +99,12 @@ import {
         [attr.open]="activeModalKind() ? 'true' : null"
         [attr.tau]="agiTauState()"
         [attr.freeze-gate]="freezeGate()"
+        [attr.gates-passed]="gatesPassedAttr()"
+        [attr.o06-passed]="o06Passed()"
+        [attr.o06-total]="o06Total()"
+        [attr.current-digest]="effectiveCurrentDigest()"
+        [attr.candidate-digest]="candidateDigest()"
+        [attr.confirm-step]="confirmStep()"
         (arkhe-submit)="onModalSubmit($event)"
         (arkhe-close)="closeModal()"></arkhe-agi-fail-closed-modal>
     </section>
@@ -102,19 +115,43 @@ export class AgiPrimitivesPanelComponent {
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
   readonly currentLedger = input.required<ArkheLedger>();
   readonly freezeGate = input<ArkheAgiFreezeGateStatus>('NOT_AUTHORIZED');
-  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('ONLINE');
+  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('OFFLINE');
+  readonly operationalProfile = input<ArkheAgiOperationalProfile | null>(null);
+  readonly p2pConnected = input<boolean>(false);
+  readonly recoveryMode = input<boolean>(false);
+  readonly nodeMode = input<ArkheAgiNodeMode>('browser-outbound');
   readonly pqcStatus = input<ArkheAgiPqcStatus>('HOLD');
+  readonly gatesPassed = input<readonly ArkheAgiActionGateId[]>([]);
+  readonly o06Passed = input<number>(0);
+  readonly o06Total = input<number>(48);
+  readonly currentDigest = input<string>('');
+  readonly candidateDigest = input<string>('');
+  readonly confirmStep = input<'1' | '2'>('1');
 
   readonly activeModalKind = signal<ArkheAgiModalKind | null>(null);
 
   readonly agiActionSubmitted = output<ArkheAgiSubmitDetail>();
   readonly evidenceCopied = output<ArkheAgiCopyDetail>();
 
+  readonly gatesPassedAttr = computed<string>(() => this.gatesPassed().join(','));
+
+  readonly effectiveCurrentDigest = computed<string>(
+    () => this.currentDigest().trim() || this.jcsDigest(),
+  );
+
   readonly agiTauState = computed<ArkheAgiTauState>(() => {
     const state = this.epistemicTau().state;
     if (state === 'VERIFICADO') return 'VERIFIED';
     if (state === 'NAO_DEMONSTRADO') return 'MISSING';
     return 'HOLD';
+  });
+
+  readonly effectiveOperationalProfile = computed<ArkheAgiOperationalProfile | null>(() => {
+    const requested = this.operationalProfile();
+    if (requested === null) return null;
+    if (this.recoveryMode() || requested === 'RECOVERY') return 'RECOVERY';
+    if (this.agiTauState() !== 'VERIFIED') return 'DEGRADED';
+    return requested;
   });
 
   readonly jcsDigest = computed<string>(() => {

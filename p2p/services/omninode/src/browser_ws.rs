@@ -473,12 +473,14 @@ pub fn max_browser_ws_connections_from_policy(policy: &P2pGuardPolicy) -> usize 
 }
 
 /// Inicia o servidor WebSocket do handshake autenticado do Browser Node na rota
-/// `/p2p/browser-handshake` com configuração derivada do [`P2pGuardPolicy`] do servidor.
+/// `/p2p/browser-handshake` com configuração derivada de [`P2pGuardPolicy`] e da
+/// política PQC de transporte vigente no servidor.
 pub async fn spawn_browser_handshake_ws_server(
     server: &OmniNodeServer,
     bind_addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
-    let config = BrowserWsConfig::from_guard_policy(server.guard_policy());
+    let config = BrowserWsConfig::from_guard_policy(server.guard_policy())
+        .with_pqc_policy(server.transport_policy().pqc_policy);
     spawn_browser_handshake_ws_server_with_config(server, bind_addr, config).await
 }
 

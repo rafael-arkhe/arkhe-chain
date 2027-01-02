@@ -1376,3 +1376,59 @@ fn rejects_invalid_codesign_budget_vectors_fail_closed() {
         QuantumEnvelopeError::InvalidCodesignBudget(_)
     ));
 }
+
+#[test]
+fn test_rejects_nfc_colliding_keys_in_payload_f01() {
+    let raw = PYTHON_GOLDEN_VECTORS[0].raw_json.replacen(
+        "\"counts_total\": 2,",
+        "\"caf\\u00e9\": 1, \"cafe\\u0301\": 2, \"counts_total\": 2,",
+        1,
+    );
+    let err = parse_and_validate_quantum_envelope(raw.as_bytes())
+        .expect_err("colisão de chaves Unicode NFC em payload deve falhar fechado (F0.1)");
+    assert!(matches!(err, QuantumEnvelopeError::InvalidJson(_)));
+}
+
+#[test]
+fn test_rejects_non_ascii_unicode_digits_in_rfc3339_timestamps() {
+    let arabic_indic_ts = "٢٠٢٧-٠١-٠٢T١٢:٠٠:٠٠Z";
+
+    // 1. calibration_timestamp com dígitos arábicos-índicos
+    let noisy_vector = PYTHON_GOLDEN_VECTORS
+        .iter()
+        .find(|v| v.expected_regime == QuantumExecutionRegime::LocalAerNoisy)
+        .expect("golden vector local_aer_noisy presente");
+    let mut bad_cal: serde_json::Value =
+        serde_json::from_str(noisy_vector.raw_json).expect("JSON válido");
+    bad_cal["calibration_timestamp"] = serde_json::Value::String(arabic_indic_ts.to_string());
+    let err = parse_and_validate_quantum_envelope(bad_cal.to_string().as_bytes())
+        .expect_err("calibration_timestamp com dígitos Unicode não-ASCII deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidProvenanceSignature(_)
+    ));
+
+    // 2. provenance_signature.signed_at com dígitos arábicos-índicos
+    let mut bad_signed: serde_json::Value =
+        serde_json::from_str(PYTHON_GOLDEN_VECTORS[0].raw_json).expect("JSON válido");
+    bad_signed["provenance_signature"]["signed_at"] =
+        serde_json::Value::String(arabic_indic_ts.to_string());
+    let err = parse_and_validate_quantum_envelope(bad_signed.to_string().as_bytes())
+        .expect_err("signed_at com dígitos Unicode não-ASCII deve falhar fechado");
+    assert!(matches!(
+        err,
+        QuantumEnvelopeError::InvalidProvenanceSignature(_)
+    ));
+}
+
+#[test]
+fn test_rejects_lone_surrogate_with_typed_quantum_envelope_error() {
+    let raw = PYTHON_GOLDEN_VECTORS[0].raw_json.replacen(
+        "\"counts_total\": 2,",
+        "\"bad_surrogate\": \"\\ud800\", \"counts_total\": 2,",
+        1,
+    );
+    let err = parse_and_validate_quantum_envelope(raw.as_bytes())
+        .expect_err("lone surrogate \\ud800 deve falhar fechado com QuantumEnvelopeError tipado");
+    assert!(matches!(err, QuantumEnvelopeError::InvalidJson(_)));
+}

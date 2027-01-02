@@ -85,6 +85,7 @@ jobs:
       rust_isolated: ${{ steps.filter.outputs.rust_isolated }}
       lean_formal: ${{ steps.filter.outputs.lean_formal }}
       python_runtime: ${{ steps.filter.outputs.python_runtime }}
+      arkhe_ui_tarball: ${{ steps.filter.outputs.arkhe_ui_tarball }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,6 +103,7 @@ jobs:
               echo "rust_isolated=true"
               echo "lean_formal=true"
               echo "python_runtime=true"
+              echo "arkhe_ui_tarball=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -118,11 +120,12 @@ jobs:
 
           {
             echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json|config/cognition-dependencies\.json)')"
-            echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')"
+            echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integrations/arkhe-p2p/)')"
             echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
-            echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
+            echo "rust_isolated=$(check_match '^(examples/arkhe-shmup/backend/|integrations/arkhe-kya/|integrations/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
             echo "lean_formal=$(check_match '^formal/lean-llm-agi/')"
             echo "python_runtime=$(check_match '^(scripts/|tools/|pyproject\.toml|uv\.lock|\.github/workflows/monorepo-ci\.yml)')"
+            echo "arkhe_ui_tarball=$(check_match '^(vendor/|scripts/verify_arkhe_ui_tarball\.mjs|apps/(arkhe-enterprise|arkhe-govtech|arkhe-intra|melodic-lab|preflight)/package\.json|pnpm-lock\.yaml|\.github/workflows/monorepo-ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
   rust-core:
@@ -191,7 +194,7 @@ jobs:
           cargo check --locked -p arkhe-warden -p governance-sidecar -p arkhe-kernel --all-targets
 
   rust-p2p:
-    name: Rust — Camada P2P (p2p/ e integration/arkhe-p2p)
+    name: Rust — Camada P2P (p2p/ e integrations/arkhe-p2p)
     needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_p2p == 'true'
     runs-on: ubuntu-latest
@@ -366,9 +369,9 @@ jobs:
       fail-fast: false
       matrix:
         workspace:
-          - apps/arkhe-shmup/backend
-          - integration/arkhe-kya
-          - integration/arkhe-ritual
+          - examples/arkhe-shmup/backend
+          - integrations/arkhe-kya
+          - integrations/arkhe-ritual
           - integrations/superapp-pilot
           - verification/c2pa-sidecar
     steps:
@@ -506,10 +509,65 @@ jobs:
           EOF
           )"
           printf '%s\n' "$axioms_out"
-          if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
-            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel, AacaA3LogisticConvexity)"
-            exit 1
-          fi
+          printf '%s\n' "$axioms_out" | python3 - <<'PY'
+          import re
+          import sys
+
+          ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+          FORBIDDEN_AXIOMS = {"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"}
+
+          text = sys.stdin.read()
+          if not text.strip():
+              print("::error::Saída vazia de #print axioms nas provas formais", file=sys.stderr)
+              sys.exit(1)
+
+          entries: list[str] = []
+          for raw_line in text.splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if entries and (
+                  entries[-1].endswith("depends on axioms:")
+                  or ("[" in entries[-1] and "]" not in entries[-1])
+              ):
+                  entries[-1] = f"{entries[-1]} {line}"
+              else:
+                  entries.append(line)
+
+          depends_re = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
+          no_axioms_re = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
+
+          checked = 0
+          violations: list[str] = []
+          for entry in entries:
+              if no_axioms_re.match(entry):
+                  checked += 1
+                  continue
+              match = depends_re.match(entry)
+              if not match:
+                  violations.append(f"Linha inesperada em #print axioms: {entry}")
+                  continue
+              checked += 1
+              theorem = match.group(1)
+              axioms = [ax.strip() for ax in match.group(2).split(",") if ax.strip()]
+              disallowed = [
+                  ax for ax in axioms if ax in FORBIDDEN_AXIOMS or ax not in ALLOWED_AXIOMS
+              ]
+              if disallowed:
+                  violations.append(f"{theorem}: axiomas não permitidos {disallowed}")
+
+          if checked == 0:
+              print("::error::Nenhum teorema verificado na saída de #print axioms", file=sys.stderr)
+              sys.exit(1)
+          if violations:
+              for err in violations:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          print(
+              f"OK: {checked} teoremas verificados apenas com axiomas padrão "
+              f"{sorted(ALLOWED_AXIOMS)}"
+          )
+          PY
 
   python-runtime:
     name: Python — Scripts
@@ -548,3 +606,21 @@ jobs:
           uv run --frozen --no-sync python -m unittest scripts/tests/test_evidence_harnesses.py -v
       - name: Executar testes Python de scripts (suítes não-TCB)
         run: uv run --frozen --no-sync python -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"
+
+  arkhe-ui-tarball-gate:
+    name: Contrato de Versão e Integridade (@arkhe/ui)
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.arkhe_ui_tarball == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Validar versão, SHA-256, símbolos e paridade do tarball @arkhe/ui
+        run: node scripts/verify_arkhe_ui_tarball.mjs

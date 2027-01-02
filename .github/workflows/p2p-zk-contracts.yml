@@ -33,7 +33,7 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
         with:
           manifests: |
-            integration/arkhe-p2p/Cargo.toml
+            integrations/arkhe-p2p/Cargo.toml
             kernel/arkhe-p2p-guard/Cargo.toml
             governance/arkhe-rsi-verifier/Cargo.toml
             p2p/crates/common/arkhe-zkvm-guest/Cargo.toml

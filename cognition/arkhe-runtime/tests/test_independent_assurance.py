@@ -12856,8 +12856,12 @@ def test_model_foundry_modules_forbid_raw_json_loads() -> None:
 
 
 def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
-    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace."""
+    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace interno e nas bordas."""
+    import ast
+    from pathlib import Path
+
     from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
         ModelArtifactManifestError,
     )
     from arkhe_runtime.model_artifact_manifest import (
@@ -12874,7 +12878,9 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
     )
 
     assert mam_require_non_zero_hex("a" * 64, "digest") == "a" * 64
+    assert mam_require_non_zero_hex("0x" + "a" * 64, "digest") == "a" * 64
     assert mfa_require_non_zero_hex("b" * 64, "digest") == "b" * 64
+    assert mfa_require_non_zero_hex("0x" + "b" * 64, "digest") == "b" * 64
     assert (
         mfg_require_sha256_hex("c" * 64, "digest", error_cls=ModelArtifactManifestError) == "c" * 64
     )
@@ -12883,6 +12889,11 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         "a" * 30 + "  " + "b" * 32,
         "0" * 30 + "  " + "0" * 32,
         "a" * 31 + "\t\n" + "b" * 31,
+        "a" * 64 + "\n",
+        " " + "a" * 64,
+        "\t" + "a" * 64 + "\r\n",
+        "0x" + "a" * 64 + "\n",
+        " 0x" + "a" * 64,
     ):
         with pytest.raises(ModelArtifactManifestError) as exc_mam:
             mam_require_non_zero_hex(bad_hex, "digest")
@@ -12895,6 +12906,97 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
+
+    # Whitespace nas bordas (espaço, tab, quebra de linha, com e sem prefixo 0x)
+    # deve ser rejeitado fail-closed sem .strip() em model_artifact_manifest e model_foundry_assurance.
+    for boundary_ws_hex in (
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        "\n" + "a" * 64,
+        "a" * 64 + "\n",
+        "\t" + "a" * 64,
+        "a" * 64 + "\t",
+        " \t" + "a" * 64 + "\n ",
+        " 0x" + "a" * 64,
+        "0x" + "a" * 64 + "\n",
+        "\t0x" + "a" * 64 + "\t",
+        " " + "a" * 63,
+        "a" * 63 + "\n",
+    ):
+        with pytest.raises(ModelArtifactManifestError) as exc_mam:
+            mam_require_non_zero_hex(boundary_ws_hex, "digest")
+        assert exc_mam.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelPassportValidationError) as exc_mfa:
+            mfa_require_non_zero_hex(boundary_ws_hex, "digest")
+        assert exc_mfa.value.reason == "invalid_digest"
+
+    # Guarda estrutural AST: nenhum `assert` nu em model_artifact_manifest.py ou model_foundry_assurance.py
+    # (garante que invariantes fail-closed não sejam removidos sob `python -O`).
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    bare_asserts: list[str] = []
+    for filename in ("model_artifact_manifest.py", "model_foundry_assurance.py"):
+        module_path = runtime_pkg_dir / filename
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                bare_asserts.append(f"{filename}:{node.lineno}")
+    assert not bare_asserts, (
+        "Módulos stdlib-only de manifesto/assurance não podem conter `assert` nu "
+        f"(removido sob `python -O`): {bare_asserts}"
+    )
+
+    # AiArtifactPin deve rejeitar newlines em hf_commit_sha, weights_sha256 e signature_ref
+    valid_commit = "a" * 40
+    valid_weights = "b" * 64
+    valid_sig_ref = "sig:ed25519:h5-v2-whitespace-check"
+    assert (
+        AiArtifactPin(
+            model_id="arkhe/test-model-v1",
+            hf_commit_sha=valid_commit,
+            weights_sha256=valid_weights,
+            policy_epoch=1,
+            safety_plane_epoch=1,
+            signature_ref=valid_sig_ref,
+        ).to_canonical_dict()["hf_commit_sha"]
+        == valid_commit
+    )
+
+    for pin_kwargs, expected_reason in (
+        (
+            {
+                "hf_commit_sha": valid_commit + "\n",
+                "weights_sha256": valid_weights,
+                "signature_ref": valid_sig_ref,
+            },
+            "invalid_hf_commit_sha",
+        ),
+        (
+            {
+                "hf_commit_sha": valid_commit,
+                "weights_sha256": valid_weights + "\n",
+                "signature_ref": valid_sig_ref,
+            },
+            "invalid_weights_sha256",
+        ),
+        (
+            {
+                "hf_commit_sha": valid_commit,
+                "weights_sha256": valid_weights,
+                "signature_ref": valid_sig_ref + "\n",
+            },
+            "invalid_signature_ref",
+        ),
+    ):
+        pin = AiArtifactPin(
+            model_id="arkhe/test-model-v1",
+            policy_epoch=1,
+            safety_plane_epoch=1,
+            **pin_kwargs,
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_pin:
+            pin.to_canonical_dict()
+        assert exc_pin.value.reason == expected_reason
 
 
 @pytest.mark.parametrize(
@@ -13178,3 +13280,69 @@ def test_model_passport_validation_error_normalizes_none_invariant() -> None:
 
     err_arch = ModelPassportValidationError("falha ARCH-G1", invariant="ARCH-G1")
     assert err_arch.invariant == "ARCH-G1"
+
+
+def test_evaluator_key_registry_and_pubkey_derivation_reject_non_canonical_hex_f01() -> None:
+    """Consumidor F0.1: EvaluatorKeyRegistry e pubkey_hex_from_private_hex rejeitam whitespace e hex maiúsculo."""
+    from arkhe_runtime.eval_receipt import (
+        EvaluationReceiptError,
+        pubkey_hex_from_private_hex,
+    )
+
+    # Chaves Ed25519 canônicas determinísticas com letras a-f em privada e pública
+    trusted_priv = "ab" * 32
+    trusted_pub = pubkey_hex_from_private_hex(trusted_priv)
+    assert trusted_pub.upper() != trusted_pub
+
+    revoked_priv = "cd" * 32
+    revoked_pub = pubkey_hex_from_private_hex(revoked_priv)
+    assert revoked_pub.upper() != revoked_pub
+
+    # 1. pubkey_hex_from_private_hex rejeita whitespace nas bordas e hex maiúsculo
+    for bad_priv in (
+        f"   {trusted_priv}",
+        f"{trusted_priv}   ",
+        f"\t{trusted_priv}",
+        f"{trusted_priv}\n",
+        trusted_priv.upper(),
+    ):
+        with pytest.raises(EvaluationReceiptError) as exc_priv:
+            pubkey_hex_from_private_hex(bad_priv)
+        assert exc_priv.value.reason == "invalid_private_key"
+
+    # 2. EvaluatorKeyRegistry.pin_key rejeita whitespace nas bordas e hex maiúsculo
+    registry = EvaluatorKeyRegistry()
+    for bad_pub in (
+        f"   {trusted_pub}",
+        f"{trusted_pub}   ",
+        f"\t{trusted_pub}",
+        f"{trusted_pub}\n",
+        trusted_pub.upper(),
+    ):
+        with pytest.raises(EvaluationReceiptError) as exc_pin:
+            registry.pin_key(bad_pub)
+        assert exc_pin.value.reason == "invalid_evaluator_pubkey"
+
+    # 3. is_trusted e is_revoked retornam True apenas para hex canônico estrito e False para variantes não-canônicas
+    registry.pin_key(trusted_pub)
+    registry.revoke_key(revoked_pub)
+    assert registry.is_trusted(trusted_pub) is True
+    assert registry.is_revoked(revoked_pub) is True
+
+    for bad_trusted in (
+        f"   {trusted_pub}",
+        f"{trusted_pub}   ",
+        f"\t{trusted_pub}",
+        f"{trusted_pub}\n",
+        trusted_pub.upper(),
+    ):
+        assert registry.is_trusted(bad_trusted) is False
+
+    for bad_revoked in (
+        f"   {revoked_pub}",
+        f"{revoked_pub}   ",
+        f"\t{revoked_pub}",
+        f"{revoked_pub}\n",
+        revoked_pub.upper(),
+    ):
+        assert registry.is_revoked(bad_revoked) is False
