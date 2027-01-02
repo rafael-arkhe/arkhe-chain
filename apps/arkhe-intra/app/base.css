@@ -791,3 +791,410 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* =====================================================================
+   Utilitários de espaçamento (grade 4px) e tipografia (>= 13px)
+   ===================================================================== */
+
+:root {
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+}
+
+.usf-mt-3 {
+  margin-top: var(--space-3);
+}
+
+.usf-mt-4 {
+  margin-top: var(--space-4);
+}
+
+.usf-digest-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+/* =====================================================================
+   Assistente Cognitivo Local (/assistente) — classes semânticas
+   ===================================================================== */
+
+.composer-runtime-fieldset {
+  border: 1px solid var(--arkhe-border-strong);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-4);
+  background: var(--surface);
+}
+
+.composer-runtime-legend {
+  font-size: var(--craft-font-size-min, 13px);
+  font-weight: 700;
+  padding: 0 var(--space-2);
+}
+
+.composer-runtime-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.composer-runtime-card {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border-strong);
+}
+
+.composer-runtime-card--selected {
+  border: 2px solid var(--accent, var(--arkhe-primary));
+}
+
+.composer-runtime-health {
+  font-size: var(--craft-font-size-min, 13px);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-runtime-status {
+  margin: var(--space-2) 0 0;
+  font-size: var(--craft-font-size-min, 13px);
+  color: var(--text-secondary);
+}
+
+.composer-dpg-alert {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger);
+  background: var(--status-error-bg);
+  color: var(--status-error-fg);
+}
+
+.composer-dpg-alert__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 700;
+}
+
+.composer-dpg-alert__reason {
+  margin: var(--space-2) 0 0;
+  color: var(--status-error-fg);
+}
+
+.composer-reasoning {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border-strong);
+  background: var(--surface);
+}
+
+.composer-reasoning__summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: var(--craft-font-size-min, 13px);
+}
+
+.composer-reasoning__body {
+  margin: var(--space-2) 0 0;
+  font-size: var(--craft-font-size-min, 13px);
+  white-space: pre-wrap;
+}
+
+.composer-tool-calls {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-2) 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.composer-tool-call {
+  font-size: var(--craft-font-size-min, 13px);
+  padding: 4px var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--arkhe-border-strong);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.composer-citations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.composer-citation-btn {
+  font-size: var(--craft-font-size-min, 13px);
+  padding: 4px var(--space-3);
+}
+
+.composer-message-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.composer-hint-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.composer-shortcut-hint {
+  font-size: var(--craft-font-size-min, 13px);
+  color: var(--text-secondary);
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.composer-kbd {
+  font-family: inherit;
+  font-size: var(--craft-font-size-min, 13px);
+  font-weight: 600;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--surface);
+  color: var(--text-primary);
+}
+
+.composer-submit-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.composer-submit-btn {
+  flex-shrink: 0;
+}
+
+.composer-panel-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.composer-panel-title {
+  margin: 0;
+  font-size: 16px;
+}
+
+.composer-tablist {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.composer-filter-row {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.composer-filter-btn {
+  font-size: var(--craft-font-size-min, 13px);
+  padding: 4px var(--space-2);
+}
+
+.composer-muted-copy {
+  font-size: var(--craft-font-size-min, 13px);
+  color: var(--text-secondary);
+}
+
+.composer-worm-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.composer-worm-item {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border-strong);
+  font-size: var(--craft-font-size-min, 13px);
+}
+
+.composer-worm-item--neg {
+  border-color: var(--danger);
+}
+
+.composer-worm-item__header {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 700;
+}
+
+.composer-worm-item__parent {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  margin-top: 4px;
+}
+
+.composer-worm-item__label {
+  margin: 4px 0 0;
+}
+
+.composer-timeline-list {
+  padding-left: 20px;
+  margin: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.composer-timeline-item {
+  font-size: var(--craft-font-size-min, 13px);
+}
+
+.composer-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.composer-mono--break {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  word-break: break-all;
+}
+
+.composer-trust-note {
+  margin-top: 20px;
+}
+
+.composer-evidence-stack {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.composer-evidence-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.composer-evidence-pre {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--arkhe-border-strong);
+  font-size: var(--craft-font-size-min, 13px);
+  overflow-x: auto;
+}
+
+/* =====================================================================
+   Credenciais / Chaves de API (api-keys-tab.tsx) — classes semânticas
+   ===================================================================== */
+
+.api-key-curl-block {
+  flex-basis: 100%;
+  width: 100%;
+}
+
+.api-key-curl-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.api-key-curl-title {
+  font-size: var(--craft-font-size-min, 13px);
+  font-weight: 600;
+  color: var(--arkhe-pass);
+}
+
+.api-key-curl-pre {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--arkhe-surface-lowest);
+  border: 1px solid var(--arkhe-pass-border);
+  color: var(--arkhe-on-surface);
+  overflow-x: auto;
+  font-size: var(--craft-font-size-min, 13px);
+  line-height: 1.6;
+}
+
+.api-key-provider-status {
+  margin: 4px 0 0;
+  font-size: var(--craft-font-size-min, 13px);
+}
+
+.api-key-action-dl {
+  margin: 0 0 var(--space-4);
+  font-size: var(--craft-font-size-min, 13px);
+}
+
+.api-key-action-row {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--arkhe-border);
+}
+
+.api-key-action-row--last {
+  border-bottom: 0;
+}
+
+.api-key-action-dt {
+  color: var(--arkhe-on-surface-variant);
+}
+
+.api-key-action-dd {
+  margin: 0;
+}
+
+.api-key-action-dd--strong {
+  margin: 0;
+  font-weight: 600;
+}
+
+.api-key-revoke-alert {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--arkhe-fail-bg);
+  color: var(--arkhe-fail);
+  font-size: var(--craft-font-size-min, 13px);
+  line-height: 1.5;
+}
+
+.api-key-rotate-copy {
+  margin: 0 0 var(--space-4);
+  font-size: var(--craft-font-size-min, 13px);
+  color: var(--arkhe-on-surface-variant);
+  line-height: 1.5;
+}
+
+.api-key-rotate-label {
+  display: block;
+  font-size: var(--craft-font-size-min, 13px);
+  font-weight: 500;
+  margin-bottom: var(--space-4);
+}
+
+.api-key-rotate-select {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-2);
+}

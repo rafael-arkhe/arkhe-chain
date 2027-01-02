@@ -23,7 +23,6 @@ import ctypes
 import math
 import os
 import platform
-import re
 import subprocess
 import sys
 import tempfile
@@ -82,6 +81,11 @@ from .ledger_v0616 import AnchorAuthorityService, LedgerV0616, register_new_ledg
 from .nca001_adapter import (
     verify_platform_attestation,
     write_v0617_sha256_manifest,
+)
+
+PLATFORM_J_TRUST_STORE_ENTRY_FILENAME: str = "platform_j_trust_store_entry.json"
+EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL: str = (
+    "EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL"
 )
 
 # ---------------------------------------------------------------------------
@@ -800,7 +804,58 @@ def run_benchmarks_k1_k24(
 # ---------------------------------------------------------------------------
 
 
-_DF_POSIX_LINE_RE = re.compile(r"^(?P<device>.+?)\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(?P<mount>.+)$")
+def _is_ascii_digits(token: str) -> bool:
+    """Retorna ``True`` se ``token`` for não vazio e contiver apenas dígitos ASCII ``0-9``."""
+    return bool(token) and token.isascii() and token.isdigit()
+
+
+def _is_df_capacity_token(token: str) -> bool:
+    """Retorna ``True`` para coluna de capacidade POSIX ``df -P`` (``<int>%`` ou ``-``)."""
+    if token == "-":
+        return True
+    return len(token) >= 2 and token.endswith("%") and _is_ascii_digits(token[:-1])
+
+
+def _parse_df_posix_line(line: str) -> tuple[str, str] | None:
+    """Extrai ``(device, mount_point)`` de uma linha ``df -P`` sem regex.
+
+    Rejeita fail-closed linhas contendo ``\\n``/``\\r`` ou truncadas e localiza a
+    quádrupla canônica ``(<int>, <int>, <int>, <int>%|'-')`` preservando espaços
+    internos em ``device`` e ``mount_point``.
+    """
+    if "\n" in line or "\r" in line:
+        return None
+
+    tokens: list[tuple[int, int, str]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not line[i].isspace():
+            i += 1
+        tokens.append((start, i, line[start:i]))
+
+    if len(tokens) < 6:
+        return None
+
+    for idx in range(1, len(tokens) - 4):
+        if (
+            _is_ascii_digits(tokens[idx][2])
+            and _is_ascii_digits(tokens[idx + 1][2])
+            and _is_ascii_digits(tokens[idx + 2][2])
+            and _is_df_capacity_token(tokens[idx + 3][2])
+        ):
+            device = line[tokens[0][0] : tokens[idx - 1][1]]
+            mount_point = line[tokens[idx + 4][0] : tokens[-1][1]]
+            if device and mount_point:
+                return (device, mount_point)
+            return None
+
+    return None
 
 
 def _parse_darwin_mount_table(mount_stdout: str) -> list[tuple[str, str, str]]:
@@ -854,10 +909,9 @@ def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
         )
         df_lines = [ln.strip() for ln in df_proc.stdout.splitlines() if ln.strip()]
         if df_proc.returncode == 0 and len(df_lines) >= 2:
-            match = _DF_POSIX_LINE_RE.match(df_lines[-1])
-            if match is not None:
-                df_device = match.group("device").strip()
-                df_mount = match.group("mount").strip()
+            parsed = _parse_df_posix_line(df_lines[-1])
+            if parsed is not None:
+                df_device, df_mount = parsed
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -894,6 +948,11 @@ def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
             best_mount = mnt
             best_fs = fs_type
     return best_fs
+
+
+def _detect_native_os_name() -> Literal["posix", "nt"]:
+    """Retorna o identificador canônico de SO (``posix`` ou ``nt``) para atestação G9."""
+    return "nt" if os.name == "nt" else "posix"
 
 
 def detect_native_filesystem_type(path: str) -> str | None:
@@ -1282,7 +1341,7 @@ def collect_native_platform_j_evidence(
         )
     )
 
-    os_name: Literal["posix", "nt"] = "nt" if os.name == "nt" else "posix"
+    os_name: Literal["posix", "nt"] = _detect_native_os_name()
     result = PlatformNativeProbeResult.build(
         os_name=os_name,
         platform_info=platform.platform(),
@@ -1350,6 +1409,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Gera chave Ed25519 efêmera local para assinar SignedPlatformAttestation.",
     )
+    parser.add_argument(
+        "--emit-trust-store-entry",
+        action="store_true",
+        help=(
+            "Exporta entrada pública Ed25519 (somente chave pública, escopo G9/m4_gate) "
+            f"em {PLATFORM_J_TRUST_STORE_ENTRY_FILENAME} para consumo via homologation --trust-store."
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     out_dir = os.path.abspath(args.output_dir)
@@ -1359,6 +1426,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.work_dir is not None
         else tempfile.mkdtemp(prefix="arkhe_k_j_")
     )
+
+    if args.emit_trust_store_entry and (not args.sign_ephemeral or args.mode == "benchmarks"):
+        raise IntegrityError(
+            f"{EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL} "
+            f"(mode={args.mode!r}, sign_ephemeral={args.sign_ephemeral!r})"
+        )
 
     exit_code = 0
     if args.mode in ("benchmarks", "all"):
@@ -1378,7 +1451,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         signer: PrincipalSigner | None = None
         ts: AuthorityTrustStore | None = None
         if args.sign_ephemeral:
-            signer = PrincipalSigner.generate("cli-platform-j-m4-gate", "m4_gate")
+            safe_verifier = re.sub(r"[^A-Za-z0-9._:-]+", "-", args.verifier_id.strip()).strip("-")[
+                :64
+            ]
+            ephemeral_principal_id = (
+                f"cli-platform-j-m4-gate:{safe_verifier}"
+                if safe_verifier
+                else "cli-platform-j-m4-gate"
+            )
+            signer = PrincipalSigner.generate(ephemeral_principal_id, "m4_gate")
             ts = AuthorityTrustStore()
             ts.register_principal(
                 principal_id=signer.principal_id,
@@ -1397,6 +1478,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.path.join(out_dir, "platform_j1_j12_probe.json"),
             canonical_bytes(probe_result.to_dict()),
         )
+        if args.emit_trust_store_entry and ts is not None:
+            write_atomic_replace(
+                os.path.join(out_dir, PLATFORM_J_TRUST_STORE_ENTRY_FILENAME),
+                canonical_bytes(ts.to_dict()),
+            )
         if not probe_result.g9_promotable:
             exit_code = 1
 
@@ -1406,7 +1492,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "BENCHMARK_K1_K24_IDS",
+    "EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL",
     "PLATFORM_J1_J12_IDS",
+    "PLATFORM_J_TRUST_STORE_ENTRY_FILENAME",
     "collect_native_platform_j_evidence",
     "detect_native_filesystem_type",
     "detect_quadratic_regression",

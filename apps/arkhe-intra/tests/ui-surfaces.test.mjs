@@ -122,6 +122,11 @@ import {
   isPlaceholderSha256Digest,
   usfRepositorySnapshot,
 } from '../lib/development.mjs';
+import {
+  REQUIRED_UI_ELEMENT_SYMBOLS,
+  resolveVendoredUiTarball,
+  verifyArkheUiTarball,
+} from '../../../scripts/verify_arkhe_ui_tarball.mjs';
 
 function makeTestSha256Digest(label) {
   return `sha256:${createHash('sha256').update(label).digest('hex')}`;
@@ -129,7 +134,7 @@ function makeTestSha256Digest(label) {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+const uiTarball = resolveVendoredUiTarball(repoRoot);
 
 function readFromUiTarball(memberPath) {
   return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
@@ -10040,5 +10045,21 @@ test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile
   assert.equal(libSrc.includes('ficam adiados para etapa posterior'), false);
   assert.equal(shellSrc.includes('Sonda Rust adiada'), false);
   assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
+});
+
+test('@arkhe/ui vendored tarball: contrato de versão >= 0.1.1, integridade SHA-256, símbolos elements e paridade nos 5 consumidores + pnpm-lock.yaml', () => {
+  const verified = verifyArkheUiTarball(repoRoot);
+  assert.equal(verified.manifest.package, '@arkhe/ui');
+  assert.equal(verified.manifest.sourceRepo, 'rafael-arkhe/arkhe');
+  assert.match(String(verified.manifest.sourceCommit), /^[0-9a-f]{40}$/);
+  assert.notEqual(verified.manifest.tarball, 'arkhe-ui-0.1.0.tgz');
+
+  const elementsJs = readFromUiTarball('package/dist/elements.js');
+  for (const symbol of REQUIRED_UI_ELEMENT_SYMBOLS) {
+    assert.ok(
+      elementsJs.includes(symbol),
+      `package/dist/elements.js deve exportar/conter o símbolo ${symbol}`,
+    );
+  }
 });
 

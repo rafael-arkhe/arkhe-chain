@@ -451,9 +451,14 @@ def classify_verdict(
     if invalid_input is not None:
         return invalid_input
 
-    assert checks is not None
-    assert validation_results is not None
-    assert isinstance(historical_status, HistoricalEvidence)
+    if checks is None:
+        raise ValueError("checks não pode ser None após validate_classify_inputs")
+    if validation_results is None:
+        raise ValueError("validation_results não pode ser None após validate_classify_inputs")
+    if not isinstance(historical_status, HistoricalEvidence):
+        raise TypeError(
+            "historical_status deve ser HistoricalEvidence após validate_classify_inputs"
+        )
 
     failed_set: set[str] = set()
     unavailable_set: set[str] = set()

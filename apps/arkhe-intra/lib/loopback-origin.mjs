@@ -12,11 +12,13 @@ export const AGI_LOCALHOST_RESOLVER_NOTE_PT_BR =
 export const FORBIDDEN_SAME_ORIGIN_THIRD_PARTY_PROXY_PREFIXES = Object.freeze([
   '/vscode',
   '/code-server',
+  '/ide-proxy',
   '/jupyter',
   '/rstudio',
   '/ide',
   '/third-party',
   '/proxy',
+  '/_proxy',
 ]);
 
 const LOOPBACK_DIRECT_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);

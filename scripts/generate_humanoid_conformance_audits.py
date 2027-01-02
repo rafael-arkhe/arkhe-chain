@@ -34,6 +34,7 @@ if str(REPO_ROOT / "cognition" / "arkhe-runtime") not in sys.path:
 
 from conformance_attestation import (  # noqa: E402
     collect_runner_environment,
+    loads_strict_json,
     resolve_git_head_sha,
     utc_now_iso,
 )
@@ -512,7 +513,7 @@ def generate_perception_report(
         if csv_file.exists():
             out_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(csv_file, out_dir / "perception_latency_breakdown.csv")
-        report = json.loads(report_file.read_text(encoding="utf-8"))
+        report = loads_strict_json(report_file.read_text(encoding="utf-8"))
         if not ok and report.get("overall_status") == "PASS":
             report["overall_status"] = "FAIL"
         report["runner_environment"] = collect_runner_environment(
@@ -554,7 +555,8 @@ def main(argv: list[str] | None = None) -> int:
             commit_sha, generated_at, hardware_profile=args.hardware_profile
         )
         (args.output_dir / "aae_conformance_report.json").write_text(
-            json.dumps(aae_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            json.dumps(aae_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
 
     if "mgate" in args.components:
@@ -562,7 +564,8 @@ def main(argv: list[str] | None = None) -> int:
             commit_sha, generated_at, hardware_profile=args.hardware_profile
         )
         (args.output_dir / "mgate_conformance_report.json").write_text(
-            json.dumps(mgate_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            json.dumps(mgate_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
 
     if "containment" in args.components:
@@ -570,7 +573,8 @@ def main(argv: list[str] | None = None) -> int:
             commit_sha, generated_at, hardware_profile=args.hardware_profile
         )
         (args.output_dir / "containment_conformance_report.json").write_text(
-            json.dumps(cg_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            json.dumps(cg_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
 
     if "perception" in args.components:
@@ -584,7 +588,8 @@ def main(argv: list[str] | None = None) -> int:
             hardware_profile=args.hardware_profile,
         )
         (args.output_dir / "perception_conformance_report.json").write_text(
-            json.dumps(pc_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            json.dumps(pc_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
 
     print(
