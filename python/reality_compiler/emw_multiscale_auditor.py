@@ -66,6 +66,10 @@ class RozanovViolationError(EmwAuditError):
     """Lançada quando a integral de reflexão viola o limite físico de Rozanov."""
 
 
+class OperationalQualificationError(EmwAuditError):
+    """Lançada quando amostra de bancada (ex.: parafina FCN@CAs) ou sem qualificação ambiental completa tenta promoção operacional (EMW-I05)."""
+
+
 # ---------------------------------------------------------------------------
 # Enumerações e Contratos de Dados (Guardrail 3 — Interface antes da implementação)
 # ---------------------------------------------------------------------------
@@ -76,6 +80,67 @@ class EmwSourceFormat(str, Enum):
 
     TOUCHSTONE_S2P = "touchstone_s2p"
     CST_FEM_CSV = "cst_fem_csv"
+
+
+class TestMatrixType(str, Enum):
+    """Matriz física de ensaio do absorvedor EMW (invariante EMW-I05).
+
+    Distingue explicitamente compósitos de bancada dispersos em parafina (ex.: FCN@CAs em linha
+    coaxial VNA, doi:10.1016/j.jallcom.2026.193449) ou cupons de laboratório de revestimentos
+    estruturais qualificados em ambiente operacional.
+    """
+
+    UNSPECIFIED_SIMULATION = "unspecified_simulation"
+    PARAFFIN_LAB_COMPOSITE = "paraffin_lab_composite"
+    EPOXY_LAB_COUPON = "epoxy_lab_coupon"
+    STRUCTURAL_COATING_QUALIFIED = "structural_coating_qualified"
+
+
+@dataclass(frozen=True)
+class EnvironmentalQualificationStatus:
+    """Evidência de qualificação ambiental e industrial exigida pelo invariante EMW-I05."""
+
+    thermal_cycling_qualified: bool = False
+    humidity_qualified: bool = False
+    oxidation_resistance_qualified: bool = False
+    industrial_tolerance_qualified: bool = False
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "thermal_cycling_qualified",
+            "humidity_qualified",
+            "oxidation_resistance_qualified",
+            "industrial_tolerance_qualified",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, bool):
+                raise EmwAuditError(
+                    f"environmental_qualification.{field_name} deve ser booleano; recebido {value!r}."
+                )
+
+    @property
+    def is_fully_qualified(self) -> bool:
+        """Verdadeiro somente quando todos os 4 requisitos ambientais/industriais estão aprovados."""
+        return (
+            self.thermal_cycling_qualified
+            and self.humidity_qualified
+            and self.oxidation_resistance_qualified
+            and self.industrial_tolerance_qualified
+        )
+
+    @property
+    def missing_qualifications(self) -> tuple[str, ...]:
+        """Lista ordenada dos requisitos ambientais/industriais ainda não qualificados."""
+        missing: list[str] = []
+        if not self.thermal_cycling_qualified:
+            missing.append("thermal_cycling_qualified")
+        if not self.humidity_qualified:
+            missing.append("humidity_qualified")
+        if not self.oxidation_resistance_qualified:
+            missing.append("oxidation_resistance_qualified")
+        if not self.industrial_tolerance_qualified:
+            missing.append("industrial_tolerance_qualified")
+        return tuple(missing)
 
 
 @dataclass(frozen=True)
@@ -101,6 +166,11 @@ class MultiscaleEmwSpec:
     uncertainty_atomic: float = 0.0
     uncertainty_microstructural: float = 0.0
     uncertainty_macroscopic: float = 0.0
+    test_matrix_type: TestMatrixType = TestMatrixType.UNSPECIFIED_SIMULATION
+    environmental_qualification: EnvironmentalQualificationStatus = (
+        EnvironmentalQualificationStatus()
+    )
+    claim_operational_qualification: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.design_id, str) or not self.design_id.strip():
@@ -152,6 +222,41 @@ class MultiscaleEmwSpec:
             self, "uncertainty_microstructural", float(self.uncertainty_microstructural)
         )
         object.__setattr__(self, "uncertainty_macroscopic", float(self.uncertainty_macroscopic))
+
+        if isinstance(self.test_matrix_type, TestMatrixType):
+            resolved_matrix = self.test_matrix_type
+        elif isinstance(self.test_matrix_type, str):
+            try:
+                resolved_matrix = TestMatrixType(self.test_matrix_type.strip().lower())
+            except ValueError as exc:
+                raise EmwAuditError(
+                    f"test_matrix_type desconhecido: {self.test_matrix_type!r}."
+                ) from exc
+        else:
+            raise EmwAuditError(
+                f"test_matrix_type inválido: esperado TestMatrixType ou str; recebido {type(self.test_matrix_type).__name__}."
+            )
+        object.__setattr__(self, "test_matrix_type", resolved_matrix)
+
+        if not isinstance(self.environmental_qualification, EnvironmentalQualificationStatus):
+            raise EmwAuditError(
+                "environmental_qualification deve ser instância de EnvironmentalQualificationStatus."
+            )
+        if not isinstance(self.claim_operational_qualification, bool):
+            raise EmwAuditError("claim_operational_qualification deve ser booleano.")
+
+    @property
+    def is_bench_matrix(self) -> bool:
+        """Verdadeiro para amostras de bancada (parafina ou cupom epóxi laboratorial)."""
+        return self.test_matrix_type in {
+            TestMatrixType.PARAFFIN_LAB_COMPOSITE,
+            TestMatrixType.EPOXY_LAB_COUPON,
+        }
+
+    @property
+    def is_structurally_qualified_matrix(self) -> bool:
+        """Verdadeiro somente para revestimento/componente estrutural qualificado."""
+        return self.test_matrix_type is TestMatrixType.STRUCTURAL_COATING_QUALIFIED
 
     @property
     def thickness_m(self) -> float:
@@ -221,6 +326,8 @@ class TouchstoneAuditResult:
     reality_ir_node: EpistemicNode
     reality_ir_graph: RealityIRGraph
     envelope_digest_sha256: str
+    test_matrix_type: TestMatrixType = TestMatrixType.UNSPECIFIED_SIMULATION
+    operational_qualification_authorized: bool = False
 
 
 @runtime_checkable
@@ -1135,11 +1242,14 @@ __all__ = [
     "EmwMultiscaleAuditor",
     "EmwMultiscaleAuditorProtocol",
     "EmwSourceFormat",
+    "EnvironmentalQualificationStatus",
     "MultiscaleEmwSpec",
+    "OperationalQualificationError",
     "PassivityViolationError",
     "RozanovCheckResult",
     "RozanovViolationError",
     "SParameterSample",
+    "TestMatrixType",
     "TouchstoneAuditResult",
     "TouchstoneParseError",
     "check_rozanov_limit",
