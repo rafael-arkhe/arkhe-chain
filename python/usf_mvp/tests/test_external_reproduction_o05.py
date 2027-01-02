@@ -496,3 +496,50 @@ def test_zero_assert_nodes_in_production_module() -> None:
         f"Encontrado(s) nó(s) assert em código de produção (proibido sob python3 -O): "
         f"linhas {[n.lineno for n in assert_nodes]}"
     )
+
+
+def test_strict_digest_and_hex_reject_trailing_newline_and_uniform_placeholders(
+    tmp_path: Path,
+) -> None:
+    """Rejeita fail-closed digests uniformes e newline final em payload, artefatos e veredictos O-05."""
+    bundle, _public_raw, public_pem, _artifacts_dir = _make_signed_fixture(tmp_path)
+
+    for bad_digest in (
+        f"{bundle['payload_jcs_digest']}\n",
+        f"sha256:{'0' * 64}",
+        f"sha256:{'a' * 64}",
+        f"sha256:{'f' * 64}",
+    ):
+        tampered_payload = copy.deepcopy(bundle)
+        tampered_payload["payload_jcs_digest"] = bad_digest
+        report_payload = verify_reproduction_bundle(
+            tampered_payload,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_payload.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_payload.failure_code == O05FailureCode.PAYLOAD_DIGEST_MISMATCH.value
+        assert "Formato inválido de payload_jcs_digest" in report_payload.reason
+
+        tampered_verdict = copy.deepcopy(bundle)
+        tampered_verdict["payload"]["verdicts"][0]["verdict_jcs_digest"] = bad_digest
+        report_verdict = verify_reproduction_bundle(
+            tampered_verdict,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_verdict.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_verdict.failure_code == O05FailureCode.VERDICT_REPRODUCTION_MISMATCH.value
+        assert "Formato inválido de verdict_jcs_digest" in report_verdict.reason
+
+    valid_art_hex = bundle["payload"]["artifacts"][0]["sha256"]
+    for bad_hex in (f"{valid_art_hex}\n", valid_art_hex.upper()):
+        tampered_art = copy.deepcopy(bundle)
+        tampered_art["payload"]["artifacts"][0]["sha256"] = bad_hex
+        report_art = verify_reproduction_bundle(
+            tampered_art,
+            public_key=public_pem,
+            verifier_id="verificador-externo-strict-01",
+        )
+        assert report_art.status == VerificationStatus.VERIFICATION_FAILED
+        assert report_art.failure_code == O05FailureCode.ARTIFACT_INTEGRITY_FAILURE.value
