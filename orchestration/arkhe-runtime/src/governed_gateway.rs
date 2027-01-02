@@ -4010,7 +4010,7 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let dir =
-            std::env::temp_dir().join(format!("arkhe-gov-gw-strict-json-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("arkhe-gov-gw-strict-json-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let policy_pk = hex::encode(
