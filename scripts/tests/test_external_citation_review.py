@@ -9,7 +9,12 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from grade_external_citation_review import grade, parse, validate_submission_metadata
+from grade_external_citation_review import (
+    _is_placeholder_identifier,
+    grade,
+    parse,
+    validate_submission_metadata,
+)
 from prepare_external_citation_review import PUBLIC_FILES, prepare
 
 
@@ -188,6 +193,90 @@ class ExternalReviewTests(unittest.TestCase):
                 self.submission.write_text(
                     base_submission[:-1] + extra_fields + "}", encoding="utf-8"
                 )
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+    def test_non_object_submission_raises_value_error_and_cli_exits_2_invalid_submission(self):
+        script_path = Path(__file__).parents[1] / "grade_external_citation_review.py"
+        for idx, raw_payload in enumerate(("[]", '"str"', "123")):
+            with self.subTest(payload=raw_payload):
+                parsed = json.loads(raw_payload)
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(parsed)
+
+                self.submission.write_text(raw_payload, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.grade()
+
+                output_path = self.root / f"invalid-submission-{idx}.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script_path),
+                        "--package-dir",
+                        str(self.package),
+                        "--responses",
+                        str(self.responses),
+                        "--submission",
+                        str(self.submission),
+                        "--implementation-file",
+                        str(self.implementation),
+                        "--output",
+                        str(output_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+                self.assertTrue(output_path.is_file())
+                report = json.loads(output_path.read_text(encoding="utf-8"))
+                self.assertEqual(report["conformance"], "INVALID_SUBMISSION")
+                self.assertFalse(report["reviewer_code_executed"])
+                self.assertFalse(report["organizational_independence_verified"])
+
+    def test_invalid_reviewer_id_and_organization_are_rejected(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        non_string_values = (True, 123, ["a"], {"b": 1})
+        whitespace_values = ("", "   ", "\t\n")
+        placeholder_values = ("TODO", "TBD", "N/A", "placeholder", "xxx")
+
+        for placeholder in placeholder_values:
+            with self.subTest(helper_placeholder=placeholder):
+                self.assertTrue(_is_placeholder_identifier(placeholder))
+
+        for field in ("reviewer_id", "organization"):
+            for bad_value in (*non_string_values, *whitespace_values, *placeholder_values):
+                with self.subTest(field=field, value=bad_value):
+                    mutated = dict(base)
+                    mutated[field] = bad_value
+                    with self.assertRaises(ValueError):
+                        validate_submission_metadata(mutated)
+                    self.submission.write_text(json.dumps(mutated), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        self.grade()
+
+    def test_organizer_self_test_rejects_contradictory_independence_flags(self):
+        base = json.loads(self.submission.read_text(encoding="utf-8"))
+        cases = (
+            (True, False),
+            (False, True),
+            (True, True),
+        )
+        for no_prior_access, org_independent in cases:
+            with self.subTest(
+                no_prior_implementation_access=no_prior_access,
+                organization_independent_of_original_authors=org_independent,
+            ):
+                mutated = dict(base)
+                mutated.update(
+                    submission_kind="ORGANIZER_SELF_TEST",
+                    no_prior_implementation_access=no_prior_access,
+                    organization_independent_of_original_authors=org_independent,
+                )
+                with self.assertRaises(ValueError):
+                    validate_submission_metadata(mutated)
+                self.submission.write_text(json.dumps(mutated), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     self.grade()
 

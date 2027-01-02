@@ -8,7 +8,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-_PLACEHOLDER_EXACT = frozenset(
+_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
     {
         "todo",
         "tbd",
@@ -30,6 +30,8 @@ _PLACEHOLDER_EXACT = frozenset(
         "indefinido",
         "indefinida",
         "placeholder",
+        "sem observações",
+        "sem observacoes",
         "nenhuma",
         "nenhum",
         "a definir",
@@ -172,7 +174,9 @@ def result_rows(path):
     return rows
 
 
-def _is_placeholder_identifier(value):
+def _is_placeholder_identifier(value: str) -> bool:
+    if not isinstance(value, str):
+        return True
     stripped = re.sub(r"\s+", " ", value.strip()).casefold()
     if not stripped:
         return True
@@ -190,7 +194,7 @@ def _is_placeholder_identifier(value):
     return False
 
 
-def validate_submission_metadata(claimed):
+def validate_submission_metadata(claimed: object) -> dict:
     if not isinstance(claimed, dict):
         raise ValueError("submission metadata must be a JSON object")
     submission_kind = claimed.get("submission_kind")
@@ -213,7 +217,9 @@ def validate_submission_metadata(claimed):
     for key in ("reviewer_id", "organization"):
         value = claimed.get(key)
         if type(value) is not str or not value.strip() or _is_placeholder_identifier(value):
-            raise ValueError("reviewer identity and organization declaration required")
+            raise ValueError(
+                f"reviewer identity and organization declaration required (invalid {key})"
+            )
     return claimed
 
 
