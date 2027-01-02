@@ -622,15 +622,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_strict_json_object(raw: str | bytes) -> dict[str, Any]:
+    """Interpreta um objeto JSON estrito (F0.1) a partir de str ou bytes UTF-8."""
+    if not isinstance(raw, (str, bytes)):
+        raise ValueError("A entrada JSON deve ser str ou bytes.")
+    decoded = raw.decode("utf-8", errors="strict") if isinstance(raw, bytes) else raw
+    parsed = json.loads(decoded)
+    if not isinstance(parsed, dict):
+        raise ValueError("O registro deve ser um objeto JSON (mapeamento chave-valor).")
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do validador de revisão de operador E01."""
     parser = _build_parser()
     args = parser.parse_args(argv)
 
     try:
-        raw_text = args.review_path.read_text(encoding="utf-8")
-        payload = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
+        raw_bytes = args.review_path.read_bytes()
+        payload = parse_strict_json_object(raw_bytes)
+    except (OSError, ValueError) as exc:
         result = ReviewValidationResult(
             valid=False,
             status=None,
