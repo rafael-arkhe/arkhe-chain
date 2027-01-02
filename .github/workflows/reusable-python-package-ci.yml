@@ -23,6 +23,10 @@ on:
         description: "Argumentos opcionais para uv sync --frozen (ex.: --extra cpsat)"
         type: string
         default: ""
+      pytest_args:
+        description: "Argumentos opcionais para pytest (ex.: -m 'not quantum')"
+        type: string
+        default: ""
       timeout_minutes:
         description: "Tempo limite em minutos para o job de CI Python"
         type: number
@@ -220,9 +224,19 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
         env:
           TESTS_PATH: ${{ needs.compile.outputs.tests_path }}
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
         run: |
           set -euo pipefail
-          uv run --frozen --no-sync pytest "${TESTS_PATH}" --import-mode=importlib -v
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            mapfile -d '' -t extra_pytest_args < <(python3 -c 'import os, shlex, sys; sys.stdout.write("".join(arg + "\0" for arg in shlex.split(os.environ["PYTEST_ARGS"])))')
+          else
+            extra_pytest_args=()
+          fi
+          if (( ${#extra_pytest_args[@]} > 0 )); then
+            uv run --frozen --no-sync pytest "${TESTS_PATH}" --import-mode=importlib -v "${extra_pytest_args[@]}"
+          else
+            uv run --frozen --no-sync pytest "${TESTS_PATH}" --import-mode=importlib -v
+          fi
 
   package:
     name: "4. package — Python (${{ inputs.package_dir }})"
