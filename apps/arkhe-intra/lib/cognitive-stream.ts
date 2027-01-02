@@ -165,7 +165,8 @@ export function isValidJcsSha256(value: unknown): value is string {
 /**
  * Valida em modo fail-closed se uma URL aponta exclusivamente para loopback local
  * (`127.0.0.1`, `::1`, `localhost` ou subdomínios válidos `*.localhost` — RFC 6761)
- * sobre HTTP (sem saída para a rede externa e sem proxy terceiro na mesma origem).
+ * sobre HTTP nas portas autorizadas (`7778` ou `11434`), sem saída para a rede externa
+ * e sem proxy terceiro na mesma origem.
  */
 export function isLocalLoopbackUrl(rawUrl: string): boolean {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;

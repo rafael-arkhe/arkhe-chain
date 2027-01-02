@@ -9149,6 +9149,12 @@ test('Cognitive Composer (/assistente): CognitiveStreamEventV1, seletor BitLLM/O
   // 1. Loopback estrito e default fail-closed do seletor de runtime
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:7778/health'), true);
   assert.equal(isLocalLoopbackUrl('http://127.0.0.1:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:7778/v1/cognitive/stream'), true);
+  assert.equal(isLocalLoopbackUrl('http://audit.localhost:11434/api/tags'), true);
+  assert.equal(isLocalLoopbackUrl('http://[::1]:7778/health'), true);
+  assert.equal(isLocalLoopbackUrl('http://.localhost:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost.evil.com:7778/health'), false);
+  assert.equal(isLocalLoopbackUrl('http://studio.localhost:3003/vscode'), false);
   assert.equal(isLocalLoopbackUrl('https://api.openai.com/v1/chat'), false);
   assert.equal(isLocalLoopbackUrl('http://0.0.0.0:7778/health'), false);
   assert.throws(() => assertLocalLoopbackUrl('https://evil.example/stream'), /fail-closed/i);
@@ -9652,6 +9658,23 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.equal(natEval.dcutrHolePunchCapable, false);
   assert.equal(natEval.natWarningCode, p2p.SYMMETRIC_NAT_HOLE_PUNCH_LIMIT);
   assert.equal(natEval.rejectedRelays.length, 1);
+
+  // SA-I13: subdominios *.localhost aceitos em loopback quando allowLoopbackWs=true; malformados rejeitados
+  const loopbackSubdomainEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://node1.p2p.localhost:9001/relay', 'ws://[::1]:9002/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(loopbackSubdomainEval.allowed, true);
+  assert.equal(loopbackSubdomainEval.validRelays.length, 2);
+
+  const malformedLoopbackEval = p2p.evaluateP2TransportAndNat({
+    relayUrls: ['ws://.localhost:9001/relay', 'ws://node1.localhost.evil.com:9001/relay'],
+    natType: 'open',
+    allowLoopbackWs: true,
+  });
+  assert.equal(malformedLoopbackEval.allowed, false);
+  assert.equal(malformedLoopbackEval.rejectedRelays.length, 2);
 
   const keyPair = await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const pubKeyRaw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey));
