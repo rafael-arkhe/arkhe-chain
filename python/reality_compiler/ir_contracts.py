@@ -772,6 +772,39 @@ def sha256_jcs_digest(value: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_ZERO_SHA256_HEX: str = "0" * 64
+
+
+def require_strict_non_zero_sha256(
+    value: Any,
+    field_name: str,
+    *,
+    exc_cls: type[Exception] = CanonicalizationError,
+) -> str:
+    """Valida em modo fail-closed (F0.1) um digest SHA-256 hexadecimal minúsculo estrito e não nulo.
+
+    Rejeita valores não-string, espaços/quebras de linha, letras maiúsculas, prefixo ``0x``,
+    comprimento diferente de 64 caracteres hexadecimais minúsculos e o digest nulo (``"0" * 64``).
+    Stdlib-only e sem ``assert`` (seguro sob ``python -O``).
+    """
+    if not isinstance(value, str):
+        raise exc_cls(
+            f"FAIL_CLOSED: campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo "
+            f"estrito de 64 caracteres (sem espaços/prefixos); recebido tipo {type(value).__name__}."
+        )
+    if len(value) != 64 or any(ch not in _HEX_LOWER_CHARS for ch in value):
+        raise exc_cls(
+            f"FAIL_CLOSED: campo {field_name!r} deve ser digest SHA-256 hexadecimal minúsculo "
+            f"estrito de 64 caracteres (sem espaços, maiúsculas ou prefixo '0x'); recebido {value!r}."
+        )
+    if value == _ZERO_SHA256_HEX:
+        raise exc_cls(
+            f"FAIL_CLOSED: campo {field_name!r} rejeita digest SHA-256 nulo (all-zeros)."
+        )
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Estruturas de dados imutáveis (dataclass(frozen=True))
 # ---------------------------------------------------------------------------
