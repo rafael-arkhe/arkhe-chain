@@ -5231,156 +5231,133 @@ def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
     assert "comparability_audit_receipt_digest_mismatch" in verdict_mismatch.reasons
 
 
-def test_mlops_hex_regex_anchors_reject_trailing_newline() -> None:
-    """Fail-closed: `_HEX_40_RE` e `_HEX_64_RE` usam âncoras `\\A...\\Z` e rejeitam `\\n` final."""
-    from arkhe_runtime.mlops_tracking import _HEX_40_RE, _HEX_64_RE
-
-    assert _HEX_40_RE.match("a" * 40) is not None
-    assert _HEX_64_RE.match("a" * 64) is not None
-    assert _HEX_40_RE.match("a" * 40 + "\n") is None
-    assert _HEX_64_RE.match("a" * 64 + "\n") is None
-    assert _HEX_40_RE.search("a" * 40 + "\n") is None
-    assert _HEX_64_RE.search("a" * 64 + "\n") is None
-
-
-@pytest.mark.parametrize(
-    "padded_hex",
-    [
-        " " + "a" * 64,
-        "a" * 64 + " ",
-        "a" * 64 + "\n",
-        "\t" + "a" * 64 + "\r\n",
-        " 0x" + "a" * 64,
-        "0x" + "a" * 64 + "\n",
-    ],
-)
-def test_require_non_zero_hex_rejects_outer_whitespace_padding(padded_hex: str) -> None:
-    """Fail-closed: `_require_non_zero_hex` rejeita espaços e quebras de linha nas bordas."""
-    from arkhe_runtime.mlops_tracking import MlopsTrackingError, _require_non_zero_hex
-
-    with pytest.raises(MlopsTrackingError) as exc:
-        _require_non_zero_hex(padded_hex, "weights_sha256")
-    assert exc.value.reason == "invalid_weights_sha256"
-
-
-@pytest.mark.parametrize(
-    ("length", "padded_hex"),
-    [
-        (40, " " + "b" * 40),
-        (40, "b" * 40 + " "),
-        (40, "b" * 40 + "\n"),
-        (40, "\t" + "b" * 40 + "\r\n"),
-        (64, " " + "c" * 64),
-        (64, "c" * 64 + " "),
-        (64, "c" * 64 + "\n"),
-        (64, "\t" + "c" * 64 + "\r\n"),
-    ],
-)
-def test_validate_hex_digest_and_mlflow_tag_schema_reject_whitespace_padding(
-    length: int,
-    padded_hex: str,
-) -> None:
-    """Fail-closed: `_validate_hex_digest` e `MlflowTagSchema` rejeitam padding de whitespace."""
-    from arkhe_runtime.mlops_tracking import _validate_hex_digest
-
-    with pytest.raises(MlopsConfigError):
-        _validate_hex_digest(padded_hex, length=length, field_name="digest")
-
-    valid_commit = "b" * 40
-    valid_manifest = "c" * 64
-    if length == 40:
-        with pytest.raises(MlopsConfigError):
-            MlflowTagSchema(
-                repo="arkhe-chain",
-                git_commit=padded_hex,
-                dvc_manifest_sha256=valid_manifest,
-                dvc_remote="local-minio",
-                dvc_bucket_url="s3://arkhe-mlops/dvc",
-            )
-    else:
-        with pytest.raises(MlopsConfigError):
-            MlflowTagSchema(
-                repo="arkhe-chain",
-                git_commit=valid_commit,
-                dvc_manifest_sha256=padded_hex,
-                dvc_remote="local-minio",
-                dvc_bucket_url="s3://arkhe-mlops/dvc",
-            )
-
-
-_INVALID_S3_URL_VECTORS: tuple[tuple[str, str], ...] = (
-    ("empty_bucket_only", "s3://"),
-    ("empty_bucket_with_path", "s3:///dvc"),
-    ("userinfo_user_and_pass", "s3://alice:secret@arkhe-mlops/dvc"),
-    ("userinfo_empty_at", "s3://@arkhe-mlops/dvc"),
-    ("port_in_bucket", "s3://arkhe-mlops:9000/dvc"),
-    ("query_param", "s3://arkhe-mlops/dvc?token=abc"),
-    ("query_bare", "s3://arkhe-mlops/dvc?"),
-    ("fragment_value", "s3://arkhe-mlops/dvc#section"),
-    ("fragment_bare", "s3://arkhe-mlops/dvc#"),
-    ("internal_whitespace", "s3://arkhe-mlops/dvc /evil"),
-    ("dot_bucket", "s3://./dvc"),
-    ("dotdot_bucket", "s3://../dvc"),
-    ("missing_double_slash", "s3:arkhe-mlops/dvc"),
-    ("wrong_scheme_https", "https://arkhe-mlops/dvc"),
-    ("malformed_ipv6_bracket", "s3://[::1/dvc"),
+_MALFORMED_S3_URLS = (
+    "s3://",
+    "s3:///",
+    "s3:///dvc",
+    "s3://bucket\r\nX-Injected: 1",
+    "s3://user:pass@bucket/path",
+    "s3://@arkhe-mlops/dvc",
+    "s3://bucket/path?query=1#frag",
+    "s3://arkhe-mlops/dvc?token=abc",
+    "s3://arkhe-mlops/dvc?",
+    "s3://arkhe-mlops/dvc#section",
+    "s3://arkhe-mlops/dvc#",
+    "s3://bucket/path with spaces",
+    "s3://INVALID_BUCKET/prefix",
+    "s3://INVALID-BUCKET/prefix",
+    "s3://bucket:9000/path",
+    "s3://bad..bucket/path",
+    "s3://./dvc",
+    "s3://../dvc",
+    "S3://arkhe-mlops/dvc",
+    "s3://a/prefix",
+    "s3:arkhe-mlops/dvc",
+    "https://arkhe-mlops/dvc",
+    "s3://[::1/dvc",
+    "s3://arkhe-mlops/dvc\x80evil",
 )
 
 
 @pytest.mark.parametrize(
-    ("vector_name", "bad_s3_url"),
-    (
-        *_INVALID_S3_URL_VECTORS,
-        ("newline_continuation", "s3://arkhe-mlops/dvc\n        evil"),
-    ),
-    ids=[*[name for name, _ in _INVALID_S3_URL_VECTORS], "newline_continuation"],
+    "bad_url",
+    (*_MALFORMED_S3_URLS, "s3://arkhe-mlops/dvc\n", " s3://arkhe-mlops/dvc "),
 )
-def test_load_dvc_remote_config_rejects_malformed_s3_urls(
-    tmp_path: Path,
-    vector_name: str,
-    bad_s3_url: str,
-) -> None:
-    """Fail-closed: `load_dvc_remote_config` valida URL S3 via `urlsplit` e rejeita vetores inválidos."""
-    del vector_name
-    cfg_path = tmp_path / "config"
-    cfg_path.write_text(
-        "[core]\n"
-        "    remote = local-minio\n"
-        "['remote \"local-minio\"']\n"
-        f"    url = {bad_s3_url}\n"
-        "    endpointurl = http://127.0.0.1:9000\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(MlopsConfigError):
-        load_dvc_remote_config(cfg_path)
-
-
-@pytest.mark.parametrize(
-    ("vector_name", "bad_s3_url"),
-    (
-        *_INVALID_S3_URL_VECTORS,
-        ("leading_space", " s3://arkhe-mlops/dvc"),
-        ("trailing_space", "s3://arkhe-mlops/dvc "),
-        ("trailing_newline", "s3://arkhe-mlops/dvc\n"),
-    ),
-    ids=[
-        *[name for name, _ in _INVALID_S3_URL_VECTORS],
-        "leading_space",
-        "trailing_space",
-        "trailing_newline",
-    ],
-)
-def test_mlflow_tag_schema_rejects_malformed_s3_bucket_urls(
-    vector_name: str,
-    bad_s3_url: str,
-) -> None:
-    """Fail-closed: `MlflowTagSchema` valida `dvc_bucket_url` via `urlsplit` e rejeita vetores inválidos."""
-    del vector_name
+def test_mlflow_tag_schema_rejects_malformed_s3_urls(bad_url: str) -> None:
+    """Teste consumidor fail-closed: MlflowTagSchema rejeita URLs S3 malformadas."""
+    valid_hash = hashlib.sha256(b"manifest-s3-check").hexdigest()
     with pytest.raises(MlopsConfigError):
         MlflowTagSchema(
             repo="arkhe-chain",
             git_commit="b" * 40,
-            dvc_manifest_sha256="c" * 64,
+            dvc_manifest_sha256=valid_hash,
             dvc_remote="local-minio",
-            dvc_bucket_url=bad_s3_url,
+            dvc_bucket_url=bad_url,
+            eval_gate_status="pending",
         )
+
+
+@pytest.mark.parametrize("bad_url", _MALFORMED_S3_URLS)
+def test_load_dvc_remote_config_rejects_malformed_s3_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    """Teste consumidor fail-closed: load_dvc_remote_config rejeita URLs S3 malformadas."""
+    # Em formato INI, linhas de continuação mais indentadas que a chave preservam a quebra de linha no valor.
+    ini_url_value = bad_url.replace("\n", "\n        ")
+    bad_cfg = tmp_path / "config"
+    bad_cfg.write_text(
+        "[core]\n"
+        "    remote = local-minio\n"
+        "['remote \"local-minio\"']\n"
+        f"    url = {ini_url_value}\n"
+        "    endpointurl = http://127.0.0.1:9000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MlopsConfigError):
+        load_dvc_remote_config(bad_cfg)
+
+
+def test_hex_validation_rejects_trailing_newline_and_whitespace() -> None:
+    """Teste fail-closed: validação hex F0.1 rejeita newline, whitespace e maiúsculas sem strip silencioso."""
+    from arkhe_runtime.mlops_tracking import (
+        MlopsTrackingError,
+        _require_non_zero_hex,
+        _validate_hex_digest,
+    )
+
+    valid_64 = "a" * 64
+    valid_40 = "b" * 40
+    assert _require_non_zero_hex(valid_64, "digest") == valid_64
+    assert _validate_hex_digest(valid_64, length=64, field_name="digest") == valid_64
+    assert _validate_hex_digest(valid_40, length=40, field_name="git_commit") == valid_40
+
+    bad_hex_64_cases = (
+        "a" * 64 + "\n",
+        "a" * 64 + "\r",
+        "  " + "a" * 64 + "\t",
+        "\t" + "a" * 64 + "\r\n",
+        " " + "a" * 64,
+        "a" * 64 + " ",
+        " 0x" + "a" * 64,
+        "0x" + "a" * 64 + "\n",
+        "A" * 64,
+    )
+    for bad_hex in bad_hex_64_cases:
+        with pytest.raises(MlopsTrackingError) as exc_req:
+            _require_non_zero_hex(bad_hex, "digest")
+        assert exc_req.value.reason == "invalid_digest"
+
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_hex, length=64, field_name="dvc_manifest_sha256")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=valid_40,
+                dvc_manifest_sha256=bad_hex,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )
+
+    bad_hex_40_cases = (
+        "a" * 40 + "\n",
+        "a" * 40 + "\r",
+        "  " + "a" * 40 + "\t",
+        "\t" + "a" * 40 + "\r\n",
+        " " + "a" * 40,
+        "a" * 40 + " ",
+        "A" * 40,
+    )
+    for bad_commit in bad_hex_40_cases:
+        with pytest.raises(MlopsConfigError):
+            _validate_hex_digest(bad_commit, length=40, field_name="git_commit")
+
+        with pytest.raises(MlopsConfigError):
+            MlflowTagSchema(
+                repo="arkhe-chain",
+                git_commit=bad_commit,
+                dvc_manifest_sha256=valid_64,
+                dvc_remote="local-minio",
+                dvc_bucket_url="s3://arkhe-mlops/dvc",
+            )
