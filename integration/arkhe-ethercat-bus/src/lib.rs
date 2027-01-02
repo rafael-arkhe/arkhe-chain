@@ -75,9 +75,11 @@ pub use ros2_bridge::{
     DEFAULT_ROS2_NONCE_TTL_MS, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
     ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+pub use safety_mcu::LocalSimMcuAuditSigner;
 pub use safety_mcu::{
-    safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
-    SafetyMcuEtherCatBridge,
+    safety_limits_from_actuator_map, FailClosedMcuAuditSigner, McuAuditSigner, McuAuditSignerError,
+    SafetyMcuBusError, SafetyMcuCycleReport, SafetyMcuEtherCatBridge,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
