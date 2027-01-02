@@ -1,10 +1,11 @@
 """Testes de consumidor e validação fail-closed VVUQ para `emw_thz_tomography_photonics` (Frentes 9–11).
 
 Verifica:
-- Mapeamento explícito por frente ao par modular SSOT em `rafael-arkhe/arkhe-os`
-  (`ARKHE-EMW-THZ-TOMOGRAPHY-v0.1` para Frente 9 e `ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1`
-  para Frentes 10–11) via `FRONT_TO_CANONICAL_CONTRACT_ID` e
-  `canonical_contract_id_for_front(front)` (`resolve_canonical_contract_id`);
+- Mapeamento explícito por frente ao contrato monolítico SSOT em `rafael-arkhe/arkhe-os`
+  (`ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1`, cobrindo Frentes 9–11 e `THZ-TP-I01..I06`)
+  via `FRONT_TO_CANONICAL_CONTRACT_ID` e `canonical_contract_id_for_front(front)`
+  (`resolve_canonical_contract_id`), além de depreciação explícita dos símbolos legados
+  do par modular removido;
 - Frente 9: bloqueio de confocal cromático como Radon THz-CT, `OPTICAL_LSPR`/`OPTICAL_SPP`
   em metais THz, lentes difrativas planares/meta-guias como metassuperfícies subwavelength,
   DL-CT (`CNN-PGD`/`X-CTReNet`) sem contenção e prontidão clínica para PoC 2x2 / 780 nm;
@@ -30,11 +31,11 @@ _PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
 if _PYTHON_ROOT not in sys.path:
     sys.path.insert(0, _PYTHON_ROOT)
 
+import reality_compiler.emw_thz_tomography_photonics_contracts as thz_contracts_mod  # noqa: E402
 from reality_compiler.emw_thz_tomography_photonics_contracts import (  # noqa: E402
-    EMW_THZ_TOMOGRAPHY_CONTRACT_ID,
+    EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
     EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_IDS,
     EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID,
-    EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID,
     FRONT_9_NARRATIVE_REVIEW_ENVELOPE,
     FRONT_10_POLYMER_ABSTRACT_ONLY_ENVELOPE,
     FRONT_11_VO2_QCL_ABSTRACT_SIM_ENVELOPE,
@@ -265,14 +266,20 @@ def _make_front11_exp_artifact(
 
 
 def test_front_to_canonical_contract_id_matches_arkhe_os_ssot() -> None:
-    """Garante paridade por frente com os dois contratos modulares SSOT em `arkhe-os`."""
-    assert EMW_THZ_TOMOGRAPHY_CONTRACT_ID == "ARKHE-EMW-THZ-TOMOGRAPHY-v0.1"
-    assert EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID == "ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1"
-    assert EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_IDS == (
-        "ARKHE-EMW-THZ-TOMOGRAPHY-v0.1",
-        "ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1",
-    )
+    """Garante paridade por frente com o contrato monolítico SSOT em `arkhe-os`."""
+    assert EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID == "ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1"
+    assert EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_IDS == ("ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1",)
     assert set(FRONT_TO_CANONICAL_CONTRACT_ID.keys()) == set(ThzTomographyPhotonicsFront)
+
+    # Símbolos legados do par modular removido não constam em __all__ e emitem DeprecationWarning
+    for legacy_symbol in (
+        "EMW_THZ_TOMOGRAPHY_CONTRACT_ID",
+        "EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID",
+    ):
+        assert legacy_symbol not in thz_contracts_mod.__all__
+        with pytest.warns(DeprecationWarning, match=legacy_symbol):
+            deprecated_value = getattr(thz_contracts_mod, legacy_symbol)
+        assert deprecated_value == EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID
 
     # Mapa deve ser imutável (MappingProxyType)
     with pytest.raises(TypeError):
@@ -290,21 +297,21 @@ def test_front_to_canonical_contract_id_matches_arkhe_os_ssot() -> None:
     cases = (
         (
             ThzTomographyPhotonicsFront.FRONT_9_THZ_METASURFACE_TOMOGRAPHY,
-            EMW_THZ_TOMOGRAPHY_CONTRACT_ID,
+            EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
             _make_front9_review_artifact(),
             _make_front9_exp_artifact(),
             0.2,
         ),
         (
             ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING,
-            EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID,
+            EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
             _make_front10_abstract_artifact(),
             _make_front10_exp_artifact(),
             0.2,
         ),
         (
             ThzTomographyPhotonicsFront.FRONT_11_VO2_TUNED_THZ_QCL,
-            EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID,
+            EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
             _make_front11_sim_artifact(),
             _make_front11_exp_artifact(),
             1.0,
@@ -353,6 +360,13 @@ def test_front_to_canonical_contract_id_matches_arkhe_os_ssot() -> None:
             schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
             assert schema_doc["x-arkhe-contract"]["contract_id"] == contract_id
             assert schema_doc["properties"]["contract_id"]["const"] == contract_id
+        for removed_name in (
+            "ARKHE-EMW-THZ-TOMOGRAPHY-v0.1.json",
+            "ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1.json",
+        ):
+            assert not (sibling_contracts_dir / removed_name).exists(), (
+                f"Contrato modular removido não deve coexistir em arkhe-os: {removed_name}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +386,7 @@ def test_front9_rejects_confocal_as_radon_optical_lspr_and_unbounded_dl_ct() -> 
             "claimed_modality": "RADON_THZ_CT",
         }
     )
-    with pytest.raises(OntologyValidationError, match="THZ-TOMO-I03"):
+    with pytest.raises(OntologyValidationError, match="THZ-TP-I02"):
         validator.validate_artifact(_make_front9_review_artifact(envelope=bad_confocal))
 
     # OPTICAL_LSPR em estrutura metálica THz
@@ -383,7 +397,7 @@ def test_front9_rejects_confocal_as_radon_optical_lspr_and_unbounded_dl_ct() -> 
             "resonance_mechanism": "OPTICAL_LSPR",
         }
     )
-    with pytest.raises(OntologyValidationError, match="THZ-TOMO-I04"):
+    with pytest.raises(OntologyValidationError, match="THZ-TP-I01"):
         validator.validate_artifact(_make_front9_review_artifact(envelope=bad_lspr))
 
     # DL-CT (X-CTReNet) sem quantificação de incerteza
@@ -394,7 +408,7 @@ def test_front9_rejects_confocal_as_radon_optical_lspr_and_unbounded_dl_ct() -> 
             "dl_uncertainty_quantification_present": False,
         }
     )
-    with pytest.raises(OntologyValidationError, match="THZ-TOMO-I05"):
+    with pytest.raises(OntologyValidationError, match="THZ-TP-I03"):
         validator.validate_artifact(_make_front9_review_artifact(envelope=bad_dl))
 
 
@@ -406,7 +420,7 @@ def test_front10_and_front11_reject_abstract_only_promotions_and_cpo_encroachmen
     bad_poly_ready = ThzPolymerWaveguideEnvelope(
         **{**FRONT_10_POLYMER_ABSTRACT_ONLY_ENVELOPE.__dict__, "thz_component_ready": True}
     )
-    with pytest.raises(EpistemicLaunderingError, match="THZ-WQ-I03"):
+    with pytest.raises(EpistemicLaunderingError, match="THZ-TP-I04"):
         validator.validate_artifact(_make_front10_abstract_artifact(envelope=bad_poly_ready))
 
     # Frente 10: invasão do escopo óptico telecom CPO/TFLN
@@ -416,14 +430,14 @@ def test_front10_and_front11_reject_abstract_only_promotions_and_cpo_encroachmen
             "optical_telecom_cpo_tfln_scope_claimed": True,
         }
     )
-    with pytest.raises(OntologyValidationError, match="THZ-WQ-I03"):
+    with pytest.raises(OntologyValidationError, match="THZ-TP-I05"):
         validator.validate_artifact(_make_front10_abstract_artifact(envelope=bad_poly_cpo))
 
     # Frente 11: simulação abstract-only de QCL VO2 promovida a H4+
     bad_qcl_h4 = Vo2TunedThzQclEnvelope(
         **{**FRONT_11_VO2_QCL_ABSTRACT_SIM_ENVELOPE.__dict__, "h4_plus_hardware_qualified": True}
     )
-    with pytest.raises(EpistemicLaunderingError, match="THZ-WQ-I04"):
+    with pytest.raises(EpistemicLaunderingError, match="THZ-TP-I04"):
         validator.validate_artifact(_make_front11_sim_artifact(envelope=bad_qcl_h4))
 
 
@@ -443,11 +457,15 @@ def test_anti_laundering_promotion_vvuq_and_zero_assert_in_production_module() -
     )
     promoted = validator.promote_to_empirical_evidence(exp_f11, observation_record=obs)
     assert promoted.category is EpistemicCategory.EVIDENCE
-    assert json.loads(promoted.metadata_jcs)["contract_id"] == EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID
+    assert (
+        json.loads(promoted.metadata_jcs)["contract_id"] == EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID
+    )
 
     # Rejeita promoção de artefatos numéricos/abstract-only e FORBIDDEN_PROMOTION_SOURCES
     with pytest.raises(EpistemicLaunderingError):
-        validator.promote_to_empirical_evidence(_make_front11_sim_artifact(), observation_record=obs)
+        validator.promote_to_empirical_evidence(
+            _make_front11_sim_artifact(), observation_record=obs
+        )
 
     for forbidden_cat in FORBIDDEN_PROMOTION_SOURCES:
         bad_cat = ThzTomographyPhotonicsArtifact(
