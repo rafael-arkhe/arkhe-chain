@@ -23,7 +23,6 @@ import ctypes
 import math
 import os
 import platform
-import re
 import subprocess
 import sys
 import tempfile
@@ -800,7 +799,58 @@ def run_benchmarks_k1_k24(
 # ---------------------------------------------------------------------------
 
 
-_DF_POSIX_LINE_RE = re.compile(r"^(?P<device>.+?)\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(?P<mount>.+)$")
+def _is_ascii_digits(token: str) -> bool:
+    """Retorna ``True`` se ``token`` for não vazio e contiver apenas dígitos ASCII ``0-9``."""
+    return bool(token) and token.isascii() and token.isdigit()
+
+
+def _is_df_capacity_token(token: str) -> bool:
+    """Retorna ``True`` para coluna de capacidade POSIX ``df -P`` (``<int>%`` ou ``-``)."""
+    if token == "-":
+        return True
+    return len(token) >= 2 and token.endswith("%") and _is_ascii_digits(token[:-1])
+
+
+def _parse_df_posix_line(line: str) -> tuple[str, str] | None:
+    """Extrai ``(device, mount_point)`` de uma linha ``df -P`` sem regex.
+
+    Rejeita fail-closed linhas contendo ``\\n``/``\\r`` ou truncadas e localiza a
+    quádrupla canônica ``(<int>, <int>, <int>, <int>%|'-')`` preservando espaços
+    internos em ``device`` e ``mount_point``.
+    """
+    if "\n" in line or "\r" in line:
+        return None
+
+    tokens: list[tuple[int, int, str]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not line[i].isspace():
+            i += 1
+        tokens.append((start, i, line[start:i]))
+
+    if len(tokens) < 6:
+        return None
+
+    for idx in range(1, len(tokens) - 4):
+        if (
+            _is_ascii_digits(tokens[idx][2])
+            and _is_ascii_digits(tokens[idx + 1][2])
+            and _is_ascii_digits(tokens[idx + 2][2])
+            and _is_df_capacity_token(tokens[idx + 3][2])
+        ):
+            device = line[tokens[0][0] : tokens[idx - 1][1]]
+            mount_point = line[tokens[idx + 4][0] : tokens[-1][1]]
+            if device and mount_point:
+                return (device, mount_point)
+            return None
+
+    return None
 
 
 def _parse_darwin_mount_table(mount_stdout: str) -> list[tuple[str, str, str]]:
@@ -854,10 +904,9 @@ def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
         )
         df_lines = [ln.strip() for ln in df_proc.stdout.splitlines() if ln.strip()]
         if df_proc.returncode == 0 and len(df_lines) >= 2:
-            match = _DF_POSIX_LINE_RE.match(df_lines[-1])
-            if match is not None:
-                df_device = match.group("device").strip()
-                df_mount = match.group("mount").strip()
+            parsed = _parse_df_posix_line(df_lines[-1])
+            if parsed is not None:
+                df_device, df_mount = parsed
     except (OSError, subprocess.SubprocessError):
         pass
 
