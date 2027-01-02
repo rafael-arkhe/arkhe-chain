@@ -252,6 +252,7 @@ def test_ibm_and_azure_qpu_stubs_fail_closed_without_credentials_and_validate_wr
         )
 
 
+@pytest.mark.quantum
 def test_qiskit_and_aer_adapters_emit_validated_envelopes() -> None:
     qiskit = pytest.importorskip("qiskit")
     from arkhe_rf.qpe_estimator import run_qpe
@@ -874,11 +875,16 @@ def test_codesign_budget_negative_vectors_fail_closed(
         validate_quantum_execution_envelope(env, schema_path=SCHEMA_PATH)
 
 
+@pytest.mark.quantum
 def test_qg2_arkhe_rf_modules_emit_valid_timing_breakdown_and_codesign_budget() -> None:
     """Teste consumidor: adaptadores, QPE e pipeline QML em arkhe-rf emitem QG-2/QNT-08 válido."""
     import numpy as np
-    from qiskit import QuantumCircuit
-    from qiskit_aer.noise import NoiseModel, depolarizing_error
+
+    qiskit = pytest.importorskip("qiskit")
+    qiskit_aer_noise = pytest.importorskip("qiskit_aer.noise")
+    QuantumCircuit = qiskit.QuantumCircuit
+    NoiseModel = qiskit_aer_noise.NoiseModel
+    depolarizing_error = qiskit_aer_noise.depolarizing_error
 
     from arkhe_rf.qpe_estimator import run_qpe, run_qpe_with_plasma_noise
     from arkhe_rf.quantum_envelope import (
