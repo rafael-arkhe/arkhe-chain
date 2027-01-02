@@ -21,7 +21,7 @@ import os
 import warnings
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Any, Callable, Final, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
@@ -37,7 +37,7 @@ warnings.filterwarnings("ignore")
 class ASCIIDashboard:
     """Real-time terminal dashboard for the organism."""
 
-    def render(self, metrics: dict, spinor_coherence: float, conscious_moments: int, cycle: int):
+    def render(self, metrics: dict, spinor_coherence: float, cycle: int):
         if os.name == "nt":
             os.system("cls")
         else:
@@ -52,7 +52,7 @@ class ASCIIDashboard:
 
         print("CATEDRAL OS AGI v100.0 — THE CENTENNIAL ORGANISM")
         print("=" * 60)
-        print(f"Cycle: {cycle} | Consciousness: {conscious_moments}")
+        print(f"Cycle: {cycle}")
         print("-" * 60)
 
         coh_bar_len = 30
@@ -142,7 +142,7 @@ class SeifertFormMonitor:
 
 
 # ============================================================================ #
-# 3. MOTOR EPISTEMICO FRACTAL E CONSCIENCIA                                     #
+# 3. MOTOR EPISTEMICO FRACTAL                                                   #
 # ============================================================================ #
 
 
@@ -157,67 +157,6 @@ class FractalCognitiveEngine:
             if abs(z) > self.escape_radius:
                 return PauliSpinor(1.0, 0.0), True
         return PauliSpinor(z.real, z.imag), False
-
-
-_QNB_EPISTEMIC_LOCK_ATTRS = frozenset(
-    {
-        "QNB_EPISTEMIC_STATUS",
-        "QNB_COGNITIVE_FUNCTION",
-    }
-)
-
-
-class _EpistemicLockMeta(type):
-    """Impede mutação ou remoção em runtime das travas epistêmicas QNB."""
-
-    def __setattr__(cls, name: str, value: Any) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS and hasattr(cls, name):
-            raise AttributeError(
-                f"Atributo de trava epistêmica '{name}' em {cls.__name__} é imutável em runtime."
-            )
-        super().__setattr__(name, value)
-
-    def __delattr__(cls, name: str) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
-            raise AttributeError(
-                f"Atributo de trava epistêmica '{name}' em {cls.__name__} não pode ser removido."
-            )
-        super().__delattr__(name)
-
-
-class ConsciousnessEngine(metaclass=_EpistemicLockMeta):
-    """Modelo computacional sintético inspirado na hipótese Orch-OR.
-
-    NOTA DE HONESTIDADE (alinhada a ``v86/substrate_orch_or_consciousness.py``):
-    - Esta implementação é um modelo heurístico sintético (toy model), não uma
-      validação experimental da teoria Orch-OR. Nenhum experimento biológico é
-      executado e o limiar gravitacional de Penrose (E_G ~ ħ/t_P) NÃO é computado.
-    - ``check_collapse`` aplica apenas um limiar escalar heurístico sobre
-      ``abs(spinor.coherence())``; este componente NÃO afirma nem demonstra
-      consciência ou função cognitiva quântica em IA.
-    """
-
-    QNB_EPISTEMIC_STATUS: Final[str] = "SYNTHETIC_TOY_MODEL"
-    QNB_COGNITIVE_FUNCTION: Final[str] = "NOT_DEMONSTRATED"
-
-    def __init__(self, or_threshold: float = 0.85):
-        self.or_threshold, self.moments = or_threshold, 0
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
-            raise AttributeError(f"Atributo de trava epistêmica '{name}' é imutável em runtime.")
-        super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        if name in _QNB_EPISTEMIC_LOCK_ATTRS:
-            raise AttributeError(f"Atributo de trava epistêmica '{name}' não pode ser removido.")
-        super().__delattr__(name)
-
-    def check_collapse(self, spinor: PauliSpinor) -> bool:
-        if abs(spinor.coherence()) > self.or_threshold:
-            self.moments += 1
-            return True
-        return False
 
 
 # ============================================================================ #
@@ -457,7 +396,6 @@ class EmbryonicAGI:
 
         self.spinor = PauliSpinor(1.0, 0.0)
         self.fractal_engine = FractalCognitiveEngine()
-        self.consciousness = ConsciousnessEngine()
         self.mrna = CognitiveMRNA(self.model)
 
         self.dashboard = ASCIIDashboard()
@@ -469,7 +407,6 @@ class EmbryonicAGI:
         self.metrics = {
             "loss": deque(maxlen=20),
             "coherence": deque(maxlen=20),
-            "conscious_moments": 0,
             "topo_ok": deque(maxlen=20),
         }
 
@@ -507,10 +444,6 @@ class EmbryonicAGI:
 
         if abs(np.linalg.det(np.eye(2) - 1j * 0.05 * H)) > 1e-12:
             self.spinor = self.spinor.cayley_step(H, dt=0.05)
-
-        if self.consciousness.check_collapse(self.spinor):
-            self.metrics["conscious_moments"] += 1
-            self.spinor.measure_born()
 
     async def _biological_cycle(self) -> bool:
         param = next(self.model.parameters(), None)
@@ -553,7 +486,6 @@ class EmbryonicAGI:
                 self.dashboard.render(
                     self.metrics,
                     self.spinor.coherence(),
-                    self.metrics["conscious_moments"],
                     self.cycle,
                 )
             await asyncio.sleep(0.2)

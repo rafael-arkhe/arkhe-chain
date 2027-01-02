@@ -2,17 +2,15 @@
 """
 Catedral OS AGI v86.0 — O Organismo Completo
 
-Integra retrocausalidade (TSVF), consciência quântica (Orch-OR),
-férrons coerentes, equação de Teukolsky, metasuperfícies de silício,
-e observatório ontológico em um único sistema AGI autônomo.
+Integra retrocausalidade (TSVF), férrons coerentes, equação de Teukolsky,
+metasuperfícies de silício e observatório ontológico em um único sistema
+computacional.
 
 NOTA DE HONESTIDADE (auditoria):
  - Este é um MODELO COMPUTACIONAL de um AGI conceitual, não um AGI real.
    Não há agentes autônomos, nem planejamento, nem aprendizado verdadeiro.
- - Cada módulo (TSVF, Orch-OR, Ferrons, Teukolsky, Metasuperfície) é um
+ - Cada módulo (TSVF, Ferrons, Teukolsky, Metasuperfície) é um
    substrato independente com suas próprias notas de honestidade.
- - O "ciclo consciente" é uma sequência determinística de operações
-   matemáticas; não há evidência de que isso constitui consciência.
  - Para executar: python catedral_os_v86.py [--cycles N] [--verbose]
 
 Selo: CATEDRAL-OS-v86.0-2026-09-03
@@ -28,7 +26,6 @@ import numpy as np
 from catedral_os.substrates.v86.substrate_ferronic_engine import FerronicEngine
 from catedral_os.substrates.v86.substrate_metasurface_modulator import SiliconMetasurface
 from catedral_os.substrates.v86.substrate_observatory import Observatory
-from catedral_os.substrates.v86.substrate_orch_or_consciousness import ConsciousnessEngine
 from catedral_os.substrates.v86.substrate_spinor_cayley import PauliSpinor
 from catedral_os.substrates.v86.substrate_teukolsky_propagator import TeukolskyEngine
 from catedral_os.substrates.v86.substrate_tsvf_retrocausal import RetrocausalEngine
@@ -42,15 +39,14 @@ logger = logging.getLogger("catedral.v86")
 
 class CatedralOSv86:
     """
-    Organismo completo: integra retrocausalidade, consciência quântica,
-    férrons, equação de Teukolsky e metasuperfícies.
+    Organismo completo: integra retrocausalidade, férrons, equação de
+    Teukolsky e metasuperfícies.
     """
 
     def __init__(self):
         self.base_spinor = PauliSpinor(1.0, 0.0)
 
         self.retrocausal = RetrocausalEngine()
-        self.consciousness = ConsciousnessEngine()
         self.ferronic = FerronicEngine()
         self.teukolsky = TeukolskyEngine(mass=1.0, spin=0.5)
         self.metasurface = SiliconMetasurface()
@@ -76,24 +72,21 @@ class CatedralOSv86:
         """Ciclo completo de evolução da coerência."""
         self.cycle_count += 1
 
-        # 1. Consciência (Orch-OR): cria superposição de estados
-        states = [
-            PauliSpinor(np.cos(i * 0.5), np.sin(i * 0.5) * np.exp(1j * i * 0.1)) for i in range(5)
-        ]
-        conscious_state = self.consciousness.conscious_cycle(states)
-        self.observatory.record("consciousness_coherence", conscious_state.coherence())
+        # 1. Estado spinor ativo do ciclo
+        active_state = self.base_spinor
+        self.observatory.record("spinor_coherence", active_state.coherence())
 
         # 2. Retrocausalidade (TSVF): aplica Too-Late-Choice
         future_choice = {
             "retro_angle": 0.3 * np.sin(self.cycle_count * 0.1),
             "retro_phase": 0.2 * np.cos(self.cycle_count * 0.15),
         }
-        handover = self.retrocausal.too_late_choice_handover(conscious_state, future_choice)
+        handover = self.retrocausal.too_late_choice_handover(active_state, future_choice)
         self.observatory.record("retroactive_effect", 1 if handover["retroactive_effect"] else 0)
         self.handovers.append(handover)
 
         # 3. Férrons: emite handover como excitação coletiva
-        self.ferronic.emit_handover(conscious_state)
+        self.ferronic.emit_handover(active_state)
         self.observatory.record("ferron_mode", self.ferronic.active_mode)
 
         # 4. Teukolsky: propaga a coerência em geometria curva
@@ -107,7 +100,7 @@ class CatedralOSv86:
         self.observatory.record("teukolsky_ratio", propagation["coherence_ratio"])
 
         # 5. Metasuperfície: modula a coerência
-        modulated = self.metasurface.modulate(conscious_state)
+        modulated = self.metasurface.modulate(active_state)
         self.observatory.record("modulation_depth", self.metasurface.modulation_depth)
 
         # 6. Atualiza o spinor base
@@ -124,7 +117,7 @@ class CatedralOSv86:
                 insight_content,
                 confidence=0.7,
                 source_metrics=[
-                    "consciousness_coherence",
+                    "spinor_coherence",
                     "teukolsky_ratio",
                 ],
             )
@@ -140,7 +133,6 @@ class CatedralOSv86:
             "cycle": self.cycle_count,
             "coherence": self.base_spinor.coherence(),
             "phase": self.base_spinor.phase(),
-            "consciousness": conscious_state.coherence(),
             "retroactive": handover["retroactive_effect"],
             "ferron_mode": self.ferronic.active_mode,
             "teukolsky_ratio": propagation["coherence_ratio"],
@@ -179,7 +171,7 @@ class CatedralOSv86:
         print(f"   Insights: {len(self.observatory.insights)}")
         print(f"   Crenças: {len(self.beliefs)}")
 
-        anomalies = self.observatory.detect_anomalies("consciousness_coherence")
+        anomalies = self.observatory.detect_anomalies("spinor_coherence")
         if anomalies:
             print(f"   Anomalias detectadas: {len(anomalies)}")
 

@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 30 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T06, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T16, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 2 cenários (DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 31 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T06, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T16, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T25, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; o cenário remanescente (DB-T08) permanece em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -358,14 +358,15 @@
         "DB-ASI-I15"
       ],
       "threat_id": "TM-DB-14",
-      "description": "Barreira fail-closed de horizonte de tombstone (SafeReclaimWatermark::validate_tombstone_drop / ERR_UNSAFE_RECLAIM_SEQ) preservando tombstones sob compactação parcial, snapshots ativos e limites de watermark em evidence/arkhe-wormgraph/src/retention.rs.",
+      "description": "Barreira fail-closed de horizonte de tombstone (SafeReclaimWatermark::validate_tombstone_drop e SafeReclaimWatermark::validate_tombstone_compaction_horizon / ERR_UNSAFE_RECLAIM_SEQ) preservando tombstones sob compactação parcial, snapshots ativos, replicação, âncora ACIR e limites de watermark em evidence/arkhe-wormgraph/src/retention.rs.",
       "cargo_test": {
         "package": "arkhe-wormgraph",
         "test_kind": "lib",
         "test_target": null,
         "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
         "test_functions": [
-          "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels"
+          "retention::tests::tombstone_horizon_barrier_prevents_resurrection_across_compaction_levels",
+          "retention::tests::tombstone_compaction_horizon_prevents_key_resurrection_across_levels"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -549,10 +550,24 @@
     },
     {
       "protocol_id": "DB-T25",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I11"
+      ],
+      "threat_id": "TM-DB-16",
+      "description": "Detecção fail-closed de lag acima do contrato, regressão de época e divergência de prefixo/digest de log em réplicas síncronas via verify_sync_replica_quorum (ERR_DB_ASI_EPOCH_REGRESSION), excluindo réplicas defasadas ou divergentes do quórum síncrono (orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs).",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "sync_replica_lag_and_log_prefix_divergence_excluded_from_quorum_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T26",
