@@ -2363,7 +2363,7 @@ def _validate_s3_bucket_url(url: str, field_name: str) -> str:
     """Valida URL de bucket S3 (`s3://<bucket>[/<prefix>]`) em modo fail-closed."""
     if not isinstance(url, str) or not url:
         raise MlopsConfigError(f"Campo '{field_name}' deve ser uma URL S3 não vazia.")
-    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+    if any(c.isspace() or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in url):
         raise MlopsConfigError(
             f"Campo '{field_name}' não pode conter espaços ou caracteres de controle: {url!r}."
         )
@@ -2371,7 +2371,12 @@ def _validate_s3_bucket_url(url: str, field_name: str) -> str:
         raise MlopsConfigError(
             f"Campo '{field_name}' deve usar esquema estrito 's3://' sem query nem fragmento: {url!r}."
         )
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise MlopsConfigError(
+            f"Campo '{field_name}' contém URL S3 malformada: {url!r} ({exc})."
+        ) from exc
     if (
         parsed.scheme != "s3"
         or parsed.username is not None

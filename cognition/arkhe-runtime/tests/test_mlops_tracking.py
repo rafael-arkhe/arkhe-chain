@@ -5234,16 +5234,28 @@ def test_drift_envelope_consumes_granular_adapter_jcs_receipts(
 _MALFORMED_S3_URLS = (
     "s3://",
     "s3:///",
+    "s3:///dvc",
     "s3://bucket\r\nX-Injected: 1",
     "s3://user:pass@bucket/path",
+    "s3://@arkhe-mlops/dvc",
     "s3://bucket/path?query=1#frag",
+    "s3://arkhe-mlops/dvc?token=abc",
+    "s3://arkhe-mlops/dvc?",
+    "s3://arkhe-mlops/dvc#section",
+    "s3://arkhe-mlops/dvc#",
     "s3://bucket/path with spaces",
     "s3://INVALID_BUCKET/prefix",
     "s3://INVALID-BUCKET/prefix",
     "s3://bucket:9000/path",
     "s3://bad..bucket/path",
+    "s3://./dvc",
+    "s3://../dvc",
     "S3://arkhe-mlops/dvc",
     "s3://a/prefix",
+    "s3:arkhe-mlops/dvc",
+    "https://arkhe-mlops/dvc",
+    "s3://[::1/dvc",
+    "s3://arkhe-mlops/dvc\x80evil",
 )
 
 
@@ -5304,7 +5316,11 @@ def test_hex_validation_rejects_trailing_newline_and_whitespace() -> None:
         "a" * 64 + "\n",
         "a" * 64 + "\r",
         "  " + "a" * 64 + "\t",
+        "\t" + "a" * 64 + "\r\n",
         " " + "a" * 64,
+        "a" * 64 + " ",
+        " 0x" + "a" * 64,
+        "0x" + "a" * 64 + "\n",
         "A" * 64,
     )
     for bad_hex in bad_hex_64_cases:
@@ -5328,6 +5344,9 @@ def test_hex_validation_rejects_trailing_newline_and_whitespace() -> None:
         "a" * 40 + "\n",
         "a" * 40 + "\r",
         "  " + "a" * 40 + "\t",
+        "\t" + "a" * 40 + "\r\n",
+        " " + "a" * 40,
+        "a" * 40 + " ",
         "A" * 40,
     )
     for bad_commit in bad_hex_40_cases:
