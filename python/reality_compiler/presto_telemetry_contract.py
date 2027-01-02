@@ -2133,7 +2133,7 @@ _PRESTO_MAPPING_VALID_ORIGINS: frozenset[str] = _PRESTO_MAPPING_NON_PRODUCTION_O
 _PRESTO_MAPPING_CLAIM_STATUSES: frozenset[str] = frozenset(
     {"forbidden_proxy_only", "unverified_out_of_scope", "production_uptime_claimed"}
 )
-_WINDOW_KEY_PATTERN = re.compile(r"\A[1-9]\d*d\Z")
+_WINDOW_KEY_PATTERN = re.compile(r"\A[1-9][0-9]*d\Z", re.ASCII)
 _CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
 _CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
     {"data_origin", "metric_ids"}

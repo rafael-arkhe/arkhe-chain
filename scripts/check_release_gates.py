@@ -79,7 +79,7 @@ from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
-PINNED_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
+PINNED_SHA_RE = re.compile(r"@[0-9a-f]{40}\Z")
 WINDOWS_REUSABLE_WORKFLOW_REL = ".github/workflows/reusable-windows-build-and-sign.yml"
 SALESFORCE_PROMOTE_WORKFLOW_REL = ".github/workflows/salesforce-promote.yml"
 REUSABLE_RELEASE_TRAIN_GATE_USES = "./.github/workflows/release-train-gate.yml"
@@ -133,7 +133,7 @@ FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS: tuple[str, ...] = (
 )
 MIN_LANDLOCK_ABI_VERSION = 4
 ZERO_SHA256 = "0" * 64
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 REQUIRED_SANDBOX_QUALIFICATION_FIELDS: tuple[str, ...] = (
     "schema",
@@ -386,7 +386,7 @@ def validate_target_sandbox_qualification(
     barrier_digest = raw.get("barrier_qualification_sha256")
     if (
         not isinstance(barrier_digest, str)
-        or not HEX64_RE.match(barrier_digest)
+        or not HEX64_RE.fullmatch(barrier_digest)
         or barrier_digest == ZERO_SHA256
     ):
         _append_sandbox_error(

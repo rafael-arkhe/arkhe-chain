@@ -375,21 +375,26 @@ class RepoHygieneGuardTests(unittest.TestCase):
             _init_temp_git_repo(repo, excluded_fixtures)
             self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
-            _init_temp_git_repo(repo, {"mobile/App.kt": "package mobile\n"})
-            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+        for rel, content in (
+            ("mobile/App.kt", "package mobile\n"),
+            ("build.gradle.kts", "plugins {}\n"),
+            ("analysis.R", "summary(cars)\n"),
+        ):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                _init_temp_git_repo(repo, {rel: content})
+                self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
-            allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
-            allowlist.parent.mkdir(parents=True, exist_ok=True)
-            allowlist.write_text("lang-inventory:mobile/App.kt\n", encoding="utf-8")
-            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+                allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
+                allowlist.parent.mkdir(parents=True, exist_ok=True)
+                allowlist.write_text(f"lang-inventory:{rel}\n", encoding="utf-8")
+                self.assertEqual(crh.main(["--root", str(repo)]), 0)
 
-            allowlist.write_text(
-                "lang-inventory:mobile/App.kt\nlang-inventory:mobile/Deleted.kt\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+                allowlist.write_text(
+                    f"lang-inventory:{rel}\nlang-inventory:mobile/Deleted.kt\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
     def test_regex_dollar_match_ast_guard_rejects_vulnerable_snippet(self) -> None:
         vulnerable = (
