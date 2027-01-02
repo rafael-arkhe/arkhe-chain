@@ -13,6 +13,25 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
 import verify_cognition_benchmarks as bench  # noqa: E402
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
+PERCEPTION_ISOLATED_TEST_CONTRACT: tuple[str, ...] = (
+    "test",
+    "-p",
+    "arkhe-perception",
+    "--locked",
+    "--",
+    "--test-threads=1",
+)
+
+
+def _validate_perception_test_command(cmd: list[str]) -> None:
+    """Garante fail-closed que arkhe-perception execute isolado com --test-threads=1."""
+    if len(cmd) < 2 or tuple(cmd[1:]) != PERCEPTION_ISOLATED_TEST_CONTRACT:
+        raise ValueError(
+            "Contrato de isolamento RT violado para arkhe-perception: "
+            f"esperado {PERCEPTION_ISOLATED_TEST_CONTRACT!r}, obtido {tuple(cmd[1:])!r}"
+        )
 
 
 def _http_json(
@@ -22,7 +41,11 @@ def _http_json(
     payload: dict | None = None,
     timeout: float = 5.0,
 ) -> tuple[int, dict]:
-    data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    data = (
+        None
+        if payload is None
+        else json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
     req = urllib.request.Request(
         f"{base_url}{path}",
         data=data,
@@ -31,11 +54,13 @@ def _http_json(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, loads_strict_json_object(
+                resp.read().decode("utf-8"), context=f"HTTP {resp.status} {path}"
+            )
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
         try:
-            body = json.loads(raw)
+            body = loads_strict_json_object(raw, context=f"HTTP {err.code} {path}")
         except json.JSONDecodeError:
             body = {"raw": raw}
         return err.code, body
@@ -138,7 +163,9 @@ def _build_anti_mimicry_payload(attack_kind: str, seed: int) -> dict:
 
 
 def _canonical_sha256(obj: object) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -337,7 +364,9 @@ def _execute_runtime_http_pass(base_url: str, dataset_cases: list[dict]) -> str:
     }
     return (
         "\n".join(
-            json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            json.dumps(
+                rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
             for rec in [*out_records, summary]
         )
         + "\n"
@@ -361,7 +390,7 @@ def run_acal_runtime_http_anti_mimicry(
         raise SystemExit(f"FAIL binário arkhe-runtime ausente após build: {binary}")
 
     dataset_cases = [
-        json.loads(line)
+        loads_strict_json_object(line, context=str(dataset_path))
         for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
@@ -428,6 +457,50 @@ def run_acal_runtime_http_anti_mimicry(
     return run_a
 
 
+def build_cargo_test_commands(cargo: str) -> list[list[str]]:
+    """Retorna a sequência ordenada de comandos Cargo da conformidade cognitiva."""
+    return [
+        [cargo, "test", "-p", "arkhe-cognition-sdk", "--locked"],
+        [
+            cargo,
+            "test",
+            "-p",
+            "arkhe-agi-invariant-plane",
+            "-p",
+            "arkhe-learning",
+            "-p",
+            "arkhe-metacognition",
+            "-p",
+            "arkhe-world-model",
+            "-p",
+            "arkhe-perception-posix",
+            "-p",
+            "arkhe-rag",
+            "-p",
+            "arkhe-agent",
+            "--locked",
+        ],
+        [cargo, "test", "-p", "arkhe-perception", "--locked", "--", "--test-threads=1"],
+        [cargo, "test", "-p", "arkhe-cognition-bridge", "--locked"],
+        [cargo, "build", "-p", "arkhe-python-bridge", "--locked"],
+        [
+            cargo,
+            "test",
+            "-p",
+            "arkhe-runtime",
+            "--test",
+            "cognition_conformance",
+            "--test",
+            "acal_metrics_e2e",
+            "--test",
+            "canonical_agi_pipeline",
+            "--test",
+            "acal_provenance_binding",
+            "--locked",
+        ],
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Executa conformidade cognitiva em memória e perfil HTTP anti-mimetismo ACAL."
@@ -462,59 +535,10 @@ def main() -> int:
 
     subprocess.check_call([sys.executable, str(root / "scripts/check_boundaries.py")])
 
-    subprocess.check_call(
-        [cargo, "test", "-p", "arkhe-cognition-sdk", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [
-            cargo,
-            "test",
-            "-p",
-            "arkhe-agi-invariant-plane",
-            "-p",
-            "arkhe-learning",
-            "-p",
-            "arkhe-metacognition",
-            "-p",
-            "arkhe-world-model",
-            "-p",
-            "arkhe-perception",
-            "-p",
-            "arkhe-perception-posix",
-            "-p",
-            "arkhe-rag",
-            "-p",
-            "arkhe-agent",
-            "--locked",
-        ],
-        cwd=root,
-        env=bridge_env,
-    )
-    subprocess.check_call(
-        [cargo, "test", "-p", "arkhe-cognition-bridge", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [cargo, "build", "-p", "arkhe-python-bridge", "--locked"], cwd=root, env=bridge_env
-    )
-    subprocess.check_call(
-        [
-            cargo,
-            "test",
-            "-p",
-            "arkhe-runtime",
-            "--test",
-            "cognition_conformance",
-            "--test",
-            "acal_metrics_e2e",
-            "--test",
-            "canonical_agi_pipeline",
-            "--test",
-            "acal_provenance_binding",
-            "--locked",
-        ],
-        cwd=root,
-        env=bridge_env,
-    )
+    for cmd in build_cargo_test_commands(cargo):
+        if "arkhe-perception" in cmd:
+            _validate_perception_test_command(cmd)
+        subprocess.check_call(cmd, cwd=root, env=bridge_env)
 
     py_runtime_dir = root / "cognition/arkhe-runtime"
     py_env = os.environ.copy()

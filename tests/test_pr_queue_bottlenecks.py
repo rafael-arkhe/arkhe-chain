@@ -1545,6 +1545,7 @@ DENYLIST_DORA_SHAS = frozenset(
     {
         "da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49",
         "aa95bcbe907f760b990cd5e2db96addb2f72449b",
+        "455e57f2468cb7fea51671059a34c870baf2712c",
     }
 )
 

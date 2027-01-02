@@ -34,6 +34,7 @@ use arkhe_exec_adapter::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
+pub use arkhe_wormgraph::retention::ERR_UNSAFE_RECLAIM_SEQ;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,6 +181,8 @@ pub enum DispatchOutboxError {
     NotFound(String),
     #[error("FAIL_CLOSED: erro de persistência no outbox durável: {0}")]
     Storage(String),
+    #[error("{0}")]
+    UnsafeWalTruncation(String),
 }
 
 /// Contrato de outbox durável para o despacho HTTP direto em [`ExecAdapterCapabilityExecutor`].
@@ -686,6 +689,22 @@ pub enum OutboxActorCommand {
     InjectBloomFilterBitCorruption {
         idempotency_key: String,
         reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
+    /// Saturação determinística dos bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] do actor (preservando checksums BLAKE3 válidos) sem
+    /// inserir a chave no armazenamento autoritativo, para validar falso positivo (`DB-T14`).
+    SaturateBloomFilterForKey {
+        idempotency_key: String,
+        reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
+    /// Solicita compactação/truncamento explícito do WAL do outbox até
+    /// `requested_truncate_seq`, enforçando em modo fail-closed a barreira
+    /// `min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / [`ERR_UNSAFE_RECLAIM_SEQ`]).
+    CompactWalBounded {
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, DispatchOutboxError>>,
     },
 }
 
@@ -1224,6 +1243,26 @@ impl OutboxWalActor {
                     let result = self.handle_inject_bloom_filter_bit_corruption(&idempotency_key);
                     let _ = reply.send(result);
                 }
+                OutboxActorCommand::SaturateBloomFilterForKey {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let result = self.handle_saturate_bloom_filter_for_key(&idempotency_key);
+                    let _ = reply.send(result);
+                }
+                OutboxActorCommand::CompactWalBounded {
+                    requested_truncate_seq,
+                    checkpoint_seq,
+                    replication_ack_seq,
+                    reply,
+                } => {
+                    let result = self.handle_compact_wal_bounded(
+                        requested_truncate_seq,
+                        checkpoint_seq,
+                        replication_ack_seq,
+                    );
+                    let _ = reply.send(result);
+                }
             }
         }
     }
@@ -1263,6 +1302,36 @@ impl OutboxWalActor {
         let bit_index = self.bloom_filter.probe_positions(idempotency_key)[0];
         self.bloom_filter.flip_bit_without_rechecksum(bit_index);
         Ok(bit_index)
+    }
+
+    fn handle_saturate_bloom_filter_for_key(
+        &mut self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        if self.entries.contains_key(idempotency_key) {
+            return Err(DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: chave {idempotency_key} já existe no armazenamento autoritativo; saturação de falso positivo exige chave ausente"
+            )));
+        }
+        let saturated_bits = self.bloom_filter.probe_positions(idempotency_key).len();
+        self.bloom_filter.insert(idempotency_key);
+        Ok(saturated_bits)
+    }
+
+    fn handle_compact_wal_bounded(
+        &mut self,
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+    ) -> Result<u64, DispatchOutboxError> {
+        let safe_reclaim_seq = arkhe_wormgraph::retention::validate_wal_truncation(
+            requested_truncate_seq,
+            checkpoint_seq,
+            replication_ack_seq,
+        )
+        .map_err(|err| DispatchOutboxError::UnsafeWalTruncation(err.to_string()))?;
+        self.compact_atomic()?;
+        Ok(safe_reclaim_seq)
     }
 
     fn rollback_entry(
@@ -1982,6 +2051,41 @@ impl FileDurableDispatchOutbox {
         let idempotency_key = idempotency_key.to_owned();
         self.send_command(|reply| OutboxActorCommand::InjectBloomFilterBitCorruption {
             idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Satura determinísticamente os bits de sondagem de `idempotency_key` no
+    /// [`ChecksummedBloomFilter`] mantido pelo [`OutboxWalActor`] (atualizando os
+    /// checksums BLAKE3 dos blocos tocados) sem inserir a chave no armazenamento
+    /// autoritativo, permitindo validar em testes consumidores o descarte de falso
+    /// positivo sem leitura fantasma (`DB-T14`).
+    pub async fn saturate_bloom_filter_for_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(|reply| OutboxActorCommand::SaturateBloomFilterForKey {
+            idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Solicita compactação/truncamento explícito do WAL do outbox até
+    /// `requested_truncate_seq`, acoplando a barreira fail-closed
+    /// `min(checkpoint_seq, replication_ack_seq)` (`DB-T22` / [`ERR_UNSAFE_RECLAIM_SEQ`]).
+    pub async fn compact_wal_bounded(
+        &self,
+        requested_truncate_seq: u64,
+        checkpoint_seq: u64,
+        replication_ack_seq: u64,
+    ) -> Result<u64, DispatchOutboxError> {
+        self.send_command(|reply| OutboxActorCommand::CompactWalBounded {
+            requested_truncate_seq,
+            checkpoint_seq,
+            replication_ack_seq,
             reply,
         })
         .await
@@ -2727,6 +2831,7 @@ impl AsyncCapabilityExecutor for FencedBrokerDispatchExecutor {
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await.map_err(|e| {
             format!("FAIL_CLOSED: falha ao enfileirar intenção no broker isolado: {e}")
@@ -2869,6 +2974,7 @@ impl<
             admission_digest,
             closed_mandate: None,
             authenticated_nonce: None,
+            agi_protocol_envelope: None,
         };
         let enqueued = self.queue.enqueue(&job).await?;
         serde_json::to_vec(&json!({

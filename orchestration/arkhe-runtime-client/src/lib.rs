@@ -1,16 +1,31 @@
 //! SDK cliente compartilhado e contratos tipados para o `arkhe-runtime`.
 //!
 //! Centraliza os DTOs canônicos (`ProposedWork`, `WorkIntent`, `TelemetryInput`,
-//! `SignedHostTelemetryBundle`, `SimpleWorkRequest`, `CognitionHandoffRequest`,
+//! `SignedHostTelemetryBundle`, `CognitionHandoffRequest`,
 //! `FederatedWorkRequest`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`),
 //! autenticação delegada HMAC-SHA256 (`RuntimeCredentialProvider`) e o cliente
-//! assíncrono `ArkheRuntimeClient` para `/v1/work`, `/v1/work/simple`,
+//! assíncrono `ArkheRuntimeClient` para `/v1/work`,
 //! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}`,
 //! `/v1/objects/{kind}/{digest}` e `/v1/acal/snapshot`.
 
 #![deny(unsafe_code)]
 
+pub mod agi_protocol;
 pub mod http_egress;
+
+pub use agi_protocol::{
+    build_scoped_dispatch_envelope, compute_aos_intent_k_idem, verify_actor_binding,
+    AgiProtocolDispatchEnvelope, AgiProtocolError, AgiProtocolRejectionCode, AgiProtocolVerifier,
+    AosCausalityRecord, AosIdentityBindingRecord, AosIntentRecord, AosRiskTier, AuthTokenReference,
+    CausalFrontierRef, CausalOrderBasis, EffectLedgerRef, GenerationFencingGuard,
+    HybridLogicalClock, IdempotencyKeyDerivation, IdentityBindingScope, IdentityBindingScopeKind,
+    IdentityLifecycleState, ImmutableCoreContractRefs, OutboxStatus, ProtocolIdentityClaim,
+    ProtocolIdentityType, StatefulAgiProtocolVerifier, TraceCorrelation, TransactionalOutboxRecord,
+    VerifiedAgiProtocolEnvelope, AOS_CAUSALITY_CONTRACT_ID, AOS_CAUSALITY_SCHEMA_VERSION,
+    AOS_CORE_AUTH_CONTRACT_ID, AOS_CORE_EFFECT_CONTRACT_ID, AOS_CORE_RECOVERY_CONTRACT_ID,
+    AOS_IDENTITY_BINDING_CONTRACT_ID, AOS_IDENTITY_BINDING_SCHEMA_VERSION, AOS_INTENT_CONTRACT_ID,
+    AOS_INTENT_K_IDEM_DOMAIN_SEPARATOR, AOS_INTENT_SCHEMA_VERSION, USF_FREEZE_GATE_CODE,
+};
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -857,6 +872,24 @@ impl std::fmt::Display for TauEpistemicLabel {
     }
 }
 
+impl std::str::FromStr for TauEpistemicLabel {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            "REPORTADO" => Ok(Self::Reportado),
+            "DERIVADO" => Ok(Self::Derivado),
+            "HIPÓTESE" => Ok(Self::Hipotese),
+            "INCONCLUSIVO" => Ok(Self::Inconclusivo),
+            "NÃO ENCONTRADO" => Ok(Self::NaoEncontrado),
+            other => Err(format!(
+                "rótulo epistêmico τ inválido ou auto-autorizante `{other}` (esperado um de: {})",
+                Self::ALLOWED_SUBMISSION_LABELS.join(", ")
+            )),
+        }
+    }
+}
+
 /// Valida em modo fail-closed o identificador lexical P9 (`adapter_manifest_id`).
 ///
 /// Aceita apenas identificadores ASCII canônicos de 1 a 128 bytes compostos por
@@ -896,21 +929,18 @@ pub struct ProposedWork {
     pub tau_epistemic_label: Option<TauEpistemicLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_manifest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agi_protocol_envelope: Option<AgiProtocolDispatchEnvelope>,
 }
 
 impl ProposedWork {
-    /// Constrói um `ProposedWork` canônico a partir de prompt, capacidade e ator.
-    ///
-    /// Gera digests determinísticos BLAKE3 para `target`, `parameters_digest` e
-    /// `request_identity`, e inclui telemetria inicial para avaliação cognitiva.
-    #[must_use]
-    pub fn from_prompt(
+    fn build_prompt_intent_and_worker(
         requested_by: impl Into<String>,
         prompt: &str,
         capability: &str,
         trust_anchor: Option<&str>,
         claimed_created_at: i64,
-    ) -> Self {
+    ) -> (WorkIntent, WorkerExecutionRecord) {
         let actor = requested_by.into();
         let intent_type = map_capability_to_intent_type(capability);
         let target_input = format!(
@@ -948,19 +978,90 @@ impl ProposedWork {
             execution_id: format!("client:{}", output_digest.to_hex()),
             formal_invariant_proof: None,
         };
+        (intent, worker_record)
+    }
+
+    /// Constrói um `ProposedWork` canônico a partir de prompt, capacidade e ator.
+    ///
+    /// Gera digests determinísticos BLAKE3 para `target`, `parameters_digest` e
+    /// `request_identity`.
+    #[must_use]
+    pub fn from_prompt(
+        requested_by: impl Into<String>,
+        prompt: &str,
+        capability: &str,
+        trust_anchor: Option<&str>,
+        claimed_created_at: i64,
+    ) -> Self {
+        let (intent, worker_record) = Self::build_prompt_intent_and_worker(
+            requested_by,
+            prompt,
+            capability,
+            trust_anchor,
+            claimed_created_at,
+        );
         Self {
             intent,
             worker_record: Some(worker_record),
-            telemetry: Some(TelemetryInput {
-                external_goal: Some(capability.trim().to_string()),
-                ..TelemetryInput::default()
-            }),
+            telemetry: None,
             telemetry_attestation: None,
             review_decision: None,
             human_review: None,
             tau_epistemic_label: None,
             adapter_manifest_id: None,
+            agi_protocol_envelope: None,
         }
+    }
+
+    /// Constrói um `ProposedWork` protegido canônico em modo fail-closed.
+    ///
+    /// Exige explicitamente `tau_epistemic_label`, `adapter_manifest_id` válido sob P9,
+    /// `AgiProtocolDispatchEnvelope` verificado (`P9 -> P8 -> P7-HLC -> P6`) e
+    /// `Option<TelemetryInput>` explícito (sem injeção de `TelemetryInput::default()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_from_protected_prompt(
+        requested_by: impl Into<String>,
+        prompt: &str,
+        capability: &str,
+        trust_anchor: Option<&str>,
+        claimed_created_at: i64,
+        tau_epistemic_label: TauEpistemicLabel,
+        adapter_manifest_id: impl Into<String>,
+        agi_protocol_envelope: AgiProtocolDispatchEnvelope,
+        telemetry: Option<TelemetryInput>,
+    ) -> Result<Self, RuntimeClientError> {
+        let manifest_id = adapter_manifest_id.into();
+        validate_adapter_manifest_id(&manifest_id)?;
+        StatefulAgiProtocolVerifier::new().verify_chain(
+            &agi_protocol_envelope,
+            agi_protocol_envelope.observed_physical_ms,
+        )?;
+
+        let (intent, worker_record) = Self::build_prompt_intent_and_worker(
+            requested_by,
+            prompt,
+            capability,
+            trust_anchor,
+            claimed_created_at,
+        );
+        Ok(Self {
+            intent,
+            worker_record: Some(worker_record),
+            telemetry,
+            telemetry_attestation: None,
+            review_decision: None,
+            human_review: None,
+            tau_epistemic_label: Some(tau_epistemic_label),
+            adapter_manifest_id: Some(manifest_id),
+            agi_protocol_envelope: Some(agi_protocol_envelope),
+        })
+    }
+
+    /// Anexa um `AgiProtocolDispatchEnvelope` canônico (`P9 -> P8 -> P7-HLC -> P6`) à submissão `POST /v1/work`.
+    #[must_use]
+    pub fn with_agi_protocol_envelope(mut self, envelope: AgiProtocolDispatchEnvelope) -> Self {
+        self.agi_protocol_envelope = Some(envelope);
+        self
     }
 
     /// Anexa um rótulo epistêmico `τ` não auto-autorizante à submissão `POST /v1/work`.
@@ -995,30 +1096,6 @@ impl ProposedWork {
     }
 }
 
-/// Contrato canônico aceito por `POST /v1/work/simple` no `arkhe-runtime`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SimpleWorkRequest {
-    pub prompt: String,
-    pub capability: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust_anchor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phi_c: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_effect: Option<String>,
-}
-
 /// Subestrutura observacional de monitoramento ACAL aninhada em `acal_summary.acal_monitoring`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalMonitoringSummary {
@@ -1038,7 +1115,7 @@ pub struct AcalMonitoringSummary {
     pub metacognition_active: Option<bool>,
 }
 
-/// Resumo observacional ACAL retornado em `acal_summary` por `POST /v1/work` e `POST /v1/work/simple`.
+/// Resumo observacional ACAL retornado em `acal_summary` por `POST /v1/work`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1110,36 +1187,6 @@ impl AcalSummary {
                 .and_then(|m| m.metacognition_active)
         })
     }
-}
-
-/// Resposta tipada retornada por `POST /v1/work/simple`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimpleWorkResponse {
-    pub record_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formal_verdict: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_receipt_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_evaluation: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_summary: Option<AcalSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_snapshot: Option<AcalSnapshot>,
 }
 
 /// Envelope canônico aceito por `POST /v1/cognition/handoff` no `arkhe-runtime`.
@@ -1465,6 +1512,8 @@ pub enum RuntimeClientError {
     InvalidObjectKind(String),
     #[error("adapter_manifest_id inválido: {0}")]
     InvalidAdapterManifestId(String),
+    #[error("envelope do protocolo AGI inválido: {0}")]
+    InvalidAgiProtocolEnvelope(#[from] AgiProtocolError),
     #[error("erro de configuração de credencial do arkhe-runtime: {0}")]
     CredentialError(String),
     #[error("autenticação rejeitada pelo arkhe-runtime: {0}")]
@@ -1709,34 +1758,6 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(work), actor)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp, self.policy.max_response_bytes).await
-    }
-
-    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple`.
-    pub async fn submit_simple_work(
-        &self,
-        req: &SimpleWorkRequest,
-    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
-        self.submit_simple_work_for_actor(&self.default_actor, req)
-            .await
-    }
-
-    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple` autenticando como `actor`.
-    pub async fn submit_simple_work_for_actor(
-        &self,
-        actor: &str,
-        req: &SimpleWorkRequest,
-    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
-        let url = format!("{}/v1/work/simple", self.base_url);
-        let resp = self
-            .apply_auth(self.http.post(&url).json(req), actor)
             .await?
             .send()
             .await
@@ -2085,7 +2106,7 @@ mod tests {
         assert_eq!(decoded.intent.requested_by, "operator-1");
         assert_eq!(decoded.intent.intent_type, WorkIntentType::Simulate);
         assert!(decoded.worker_record.is_some());
-        assert!(decoded.telemetry.is_some());
+        assert!(decoded.telemetry.is_none());
     }
 
     #[test]
@@ -2829,52 +2850,55 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
-                post(
-                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| {
-                        let key_simple = key_simple.clone();
-                        let redirect_location_simple = redirect_location_simple.clone();
-                        async move {
-                            if !verify_hdr(&headers, &key_simple, "tui-operator") {
-                                return (
-                                    StatusCode::UNAUTHORIZED,
-                                    [(LOCATION, String::new())],
-                                    serde_json::json!({"error": "unauth"}).to_string(),
-                                );
-                            }
-                            if req.prompt == "__trigger_redirect_302__" {
-                                return (
-                                    StatusCode::FOUND,
-                                    [(LOCATION, redirect_location_simple)],
-                                    String::new(),
-                                );
-                            }
-                            if req.prompt == "__trigger_oversized__" {
-                                let huge = "z".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
-                                return (
-                                    StatusCode::OK,
-                                    [(LOCATION, String::new())],
-                                    serde_json::json!({
-                                        "record_hash": "aa".repeat(32),
-                                        "formal_verdict": "OK",
-                                        "output": huge,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            (
+                "/v1/work",
+                post(move |headers: HeaderMap, Json(req): Json<ProposedWork>| {
+                    let key_simple = key_simple.clone();
+                    let redirect_location_simple = redirect_location_simple.clone();
+                    async move {
+                        if !verify_hdr(&headers, &key_simple, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(LOCATION, String::new())],
+                                serde_json::json!({"error": "unauth"}).to_string(),
+                            );
+                        }
+                        let goal = req
+                            .telemetry
+                            .as_ref()
+                            .and_then(|t| t.external_goal.as_deref())
+                            .unwrap_or_default();
+                        if goal == "__trigger_redirect_302__" {
+                            return (
+                                StatusCode::FOUND,
+                                [(LOCATION, redirect_location_simple)],
+                                String::new(),
+                            );
+                        }
+                        if goal == "__trigger_oversized__" {
+                            let huge = "z".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
+                            return (
                                 StatusCode::OK,
                                 [(LOCATION, String::new())],
                                 serde_json::json!({
                                     "record_hash": "aa".repeat(32),
                                     "formal_verdict": "OK",
-                                    "output": format!("ack:{}", req.prompt),
+                                    "output": huge,
                                 })
                                 .to_string(),
-                            )
+                            );
                         }
-                    },
-                ),
+                        (
+                            StatusCode::OK,
+                            [(LOCATION, String::new())],
+                            serde_json::json!({
+                                "record_hash": "aa".repeat(32),
+                                "formal_verdict": "OK",
+                                "output": format!("ack:{goal}"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
             )
             .route(
                 "/v1/cognition/handoff",
@@ -2933,37 +2957,34 @@ mod tests {
             ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "tui-operator")
                 .unwrap();
 
-        let simple = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "verificar status".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(simple.output.as_deref(), Some("ack:verificar status"));
+        let mut simulate_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "verificar status",
+            "simulate",
+            None,
+            1_735_689_600,
+        );
+        simulate_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("simulate".into()),
+            ..TelemetryInput::default()
+        });
+        let work_resp = client.submit_work(&simulate_work).await.unwrap();
+        assert_eq!(work_resp.output.as_deref(), Some("ack:simulate"));
 
         // HTTP 302 com credencial delegada HMAC não deve seguir redirect nem vazar Authorization.
+        let mut redirect_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "redirect",
+            "__trigger_redirect_302__",
+            None,
+            1_735_689_601,
+        );
+        redirect_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("__trigger_redirect_302__".into()),
+            ..TelemetryInput::default()
+        });
         let redirect_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "__trigger_redirect_302__".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&redirect_work)
             .await
             .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
         assert!(
@@ -2983,19 +3004,19 @@ mod tests {
         );
 
         // Resposta > 2 MiB deve ser rejeitada antes de alocar ilimitadamente.
+        let mut oversized_work = ProposedWork::from_prompt(
+            "tui-operator",
+            "oversized",
+            "__trigger_oversized__",
+            None,
+            1_735_689_602,
+        );
+        oversized_work.telemetry = Some(TelemetryInput {
+            external_goal: Some("__trigger_oversized__".into()),
+            ..TelemetryInput::default()
+        });
         let oversized_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "__trigger_oversized__".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&oversized_work)
             .await
             .expect_err("resposta > 2 MiB deve ser rejeitada");
         assert!(
@@ -3103,8 +3124,8 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
-                post(move |Json(_req): Json<SimpleWorkRequest>| {
+                "/v1/work",
+                post(move |Json(_req): Json<ProposedWork>| {
                     let snap = snap_for_simple.clone();
                     async move {
                         (
@@ -3139,41 +3160,36 @@ mod tests {
 
         let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
 
-        let simple = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "auditar acal".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+        let work_resp = client
+            .submit_work(&ProposedWork::from_prompt(
+                "acal-auditor",
+                "auditar acal",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .unwrap();
-        assert!(simple.acal_evaluation.is_some());
+        assert!(work_resp.acal_evaluation.is_some());
         assert_eq!(
-            simple
+            work_resp
                 .acal_summary
                 .as_ref()
                 .and_then(AcalSummary::resolved_tau_label),
             Some("DERIVADO")
         );
-        let simple_snap = simple
+        let work_snap = work_resp
             .acal_snapshot
             .expect("acal_snapshot deve ser preservado");
-        assert_eq!(simple_snap.resolved_tau_label(), Some("DERIVADO"));
-        assert!(simple_snap.is_degraded());
-        assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
+        assert_eq!(work_snap.resolved_tau_label(), Some("DERIVADO"));
+        assert!(work_snap.is_degraded());
+        assert_eq!(work_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
         assert_eq!(fetched.resolved_tau_label(), Some("DERIVADO"));
         assert!(fetched.is_degraded());
         assert_eq!(fetched.degraded_modules(), vec!["metacognition"]);
-        assert_eq!(fetched, simple_snap);
+        assert_eq!(fetched, work_snap);
 
         server.abort();
     }
@@ -3206,22 +3222,6 @@ mod tests {
             }
         });
 
-        let simple: SimpleWorkResponse = serde_json::from_value(payload.clone()).unwrap();
-        assert_eq!(
-            simple
-                .acal_summary
-                .as_ref()
-                .and_then(AcalSummary::resolved_tau_label),
-            Some("HIPÓTESE")
-        );
-        assert_eq!(
-            simple
-                .acal_snapshot
-                .as_ref()
-                .map(|s| s.metacognition_active),
-            Some(false)
-        );
-
         let work: WorkExecutionResponse = serde_json::from_value(payload).unwrap();
         assert_eq!(
             work.acal_summary
@@ -3234,7 +3234,7 @@ mod tests {
             Some(false)
         );
 
-        let minimal: SimpleWorkResponse =
+        let minimal: WorkExecutionResponse =
             serde_json::from_value(serde_json::json!({ "record_hash": "cc".repeat(32) })).unwrap();
         assert!(minimal.acal_summary.is_none());
         assert!(minimal.acal_snapshot.is_none());
@@ -3384,7 +3384,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
+                "/v1/work",
                 post(|| async {
                     (
                         StatusCode::FOUND,
@@ -3435,18 +3435,13 @@ mod tests {
                 .unwrap();
 
         let err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "não seguir 302".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "não seguir 302",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .expect_err("redirecionamento 302 com Authorization deve ser bloqueado");
         assert!(
@@ -3490,7 +3485,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/work/simple",
+                "/v1/work",
                 post(move || {
                     let body = oversized_json.clone();
                     async move { (StatusCode::OK, Json(body)) }
@@ -3529,18 +3524,13 @@ mod tests {
             ArkheRuntimeClient::with_policy(format!("http://{addr}"), None, tight_policy).unwrap();
 
         let simple_err = client
-            .submit_simple_work(&SimpleWorkRequest {
-                prompt: "payload grande".into(),
-                capability: "simulate".into(),
-                trust_anchor: None,
-                telemetry: None,
-                telemetry_attestation: None,
-                worker_record: None,
-                review_decision: None,
-                human_review: None,
-                phi_c: None,
-                declared_effect: None,
-            })
+            .submit_work(&ProposedWork::from_prompt(
+                "tui-operator",
+                "payload grande",
+                "simulate",
+                None,
+                1_735_689_600,
+            ))
             .await
             .expect_err("resposta JSON acima do teto deve falhar fechado");
         assert!(
@@ -3791,5 +3781,88 @@ mod tests {
                 "adapter_manifest_id inválido `{invalid_id}` deve ser rejeitado"
             );
         }
+    }
+
+    #[test]
+    fn try_from_protected_prompt_requires_valid_manifest_and_envelope_without_synthetic_telemetry()
+    {
+        let envelope = build_scoped_dispatch_envelope(
+            "arkhe-capability-broker",
+            "auth-dec-protected-001",
+            "payment-gateway",
+            "payment",
+            "tenant-prod",
+            1_735_689_600_000,
+            1,
+            1,
+        );
+
+        let work = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "AOS.UCF.ADAPTER:ARKHE-BROKER-01",
+            envelope.clone(),
+            None,
+        )
+        .expect("proposta protegida canônica deve ser construída");
+
+        assert_eq!(work.tau_epistemic_label, Some(TauEpistemicLabel::Derivado));
+        assert_eq!(
+            work.adapter_manifest_id.as_deref(),
+            Some("AOS.UCF.ADAPTER:ARKHE-BROKER-01")
+        );
+        assert!(work.agi_protocol_envelope.is_some());
+        assert!(
+            work.telemetry.is_none(),
+            "try_from_protected_prompt não pode injetar TelemetryInput::default()"
+        );
+
+        // adapter_manifest_id inválido deve falhar fechado.
+        let bad_manifest = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "../invalid",
+            envelope.clone(),
+            None,
+        );
+        assert!(matches!(
+            bad_manifest,
+            Err(RuntimeClientError::InvalidAdapterManifestId(_))
+        ));
+
+        // AgiProtocolDispatchEnvelope fora de VERIFIED_IN_SCOPE deve falhar fechado.
+        let mut unverified_envelope = envelope;
+        unverified_envelope.identity_binding.binding_lifecycle_state =
+            IdentityLifecycleState::Authenticated;
+        let bad_envelope = ProposedWork::try_from_protected_prompt(
+            "arkhe-capability-broker",
+            "liquidar pagamento AP2",
+            "payment",
+            Some("policy:ap2-v1"),
+            1_735_689_600,
+            TauEpistemicLabel::Derivado,
+            "AOS.UCF.ADAPTER:ARKHE-BROKER-01",
+            unverified_envelope,
+            None,
+        );
+        assert!(matches!(
+            bad_envelope,
+            Err(RuntimeClientError::InvalidAgiProtocolEnvelope(_))
+        ));
+
+        // TauEpistemicLabel::from_str aceita rótulos canônicos e rejeita auto-autorizantes.
+        assert_eq!(
+            "HIPÓTESE".parse::<TauEpistemicLabel>().unwrap(),
+            TauEpistemicLabel::Hipotese
+        );
+        assert!("CONFIRMADO".parse::<TauEpistemicLabel>().is_err());
     }
 }

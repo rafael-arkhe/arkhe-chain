@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 19 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T11, DB-T12, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T20, DB-T21, DB-T23, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 13 cenários (incluindo DB-T08 e DB-T13) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 28 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T05, DB-T07, DB-T09, DB-T10, DB-T11, DB-T12, DB-T13, DB-T14, DB-T14b, DB-T15, DB-T17, DB-T18, DB-T19, DB-T20, DB-T21, DB-T22, DB-T23, DB-T24, DB-T26, DB-T27, DB-T28, DB-T29, DB-T30 e DB-T31 possuem testes Rust dedicados e semanticamente alinhados; os demais 4 cenários (incluindo DB-T08 e DB-T25) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -98,10 +98,25 @@
     },
     {
       "protocol_id": "DB-T05",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I04",
+        "DB-ASI-I05"
+      ],
+      "threat_id": "TM-DB-05",
+      "description": "Isolamento MVCC concorrente no AttestationLedger em modo WAL garantindo que leitores em snapshot somente-leitura e no ledger principal observem exclusivamente estado confirmado sem dirty reads de transações em voo ou abortadas (ROLLBACK).",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_mvcc_snapshot_blocks_uncommitted_dirty_reads"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T06",
@@ -112,10 +127,25 @@
     },
     {
       "protocol_id": "DB-T07",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I04",
+        "DB-ASI-I08"
+      ],
+      "threat_id": "TM-DB-04",
+      "description": "Isolamento de snapshot WAL concorrente no AttestationLedger bloqueando phantom reads em consultas repetidas de intervalo sobre committed_formal_state e replay_journal enquanto thread paralela confirma novas inserções no mesmo intervalo.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T08",
@@ -126,17 +156,48 @@
     },
     {
       "protocol_id": "DB-T09",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I06",
+        "DB-ASI-I07"
+      ],
+      "threat_id": "TM-DB-06",
+      "description": "Validação JCS estrita (RFC 8785 / B22) em verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs rejeitando fail-closed valores não finitos (NaN, Infinity, +Infinity, -Infinity, overflow 1e309 com ERR_B22_P06_NON_FINITE) e colisão de chaves pós-normalização Unicode NFC (escaped e UTF-8 literal com ERR_B22_P03_DUPLICATE_KEY) pré-commit sem emitir JCS nem SHA-256.",
+      "cargo_test": {
+        "package": "arkhe-verify-core",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs",
+        "test_functions": [
+          "aaca_f02_verifier::tests::jcs_strict_rejects_nan_infinity_and_nfc_key_collision",
+          "aaca_f02_verifier::tests::rust_b22_jcs_rejects_nan_infinity_and_nfc_key_collisions"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T10",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I10"
+      ],
+      "threat_id": "TM-DB-07",
+      "description": "Validação fail-closed de contrato de schema via PRAGMA table_info e AttestationLedger::verify_schema_contract (LedgerError::SchemaDriftViolation) em init_connection e open_read_only_snapshot rejeitando tabela ausente, coluna removida, tipo incompatível, relaxamento de NOT NULL, perda de PRIMARY KEY ou coluna inesperada sem mutar bancos corrompidos.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_init_rejects_schema_drift_and_incompatible_migration_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T11",
@@ -186,17 +247,48 @@
     },
     {
       "protocol_id": "DB-T13",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para detecção de envenenamento de índice secundário via checagem autoritativa)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I05",
+        "DB-ASI-I10"
+      ],
+      "threat_id": "TM-DB-10",
+      "description": "Detecção fail-closed de envenenamento de índice secundário (instance_index) em WalQuarantineLedgerStore::active_entries_for_instance via checagem autoritativa contra entries emitindo ERR_DB_ASI_INDEX_TABLE_DRIFT (orchestration/arkhe-runtime/src/federation_wal.rs).",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "orchestration/arkhe-runtime/src/federation_wal.rs",
+        "test_functions": [
+          "federation_wal::tests::wal_quarantine_ledger_secondary_index_poisoning_triggers_err_db_asi_index_table_drift"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T14",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I14",
+        "DB-ASI-I10"
+      ],
+      "threat_id": "TM-DB-10",
+      "description": "Saturação determinística do ChecksummedBloomFilter (filtro compacto e actor real do outbox) para chave ausente dispara consulta ao storage autoritativo e retorna FilterLookupOutcome::FalsePositiveCleared e get_entry == None com zero leitura fantasma.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "outbox_bloom_filter_false_positive_clears_against_authoritative_storage",
+          "outbox_actor_bloom_false_positive_clears_via_authoritative_store"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T14b",
@@ -295,10 +387,25 @@
     },
     {
       "protocol_id": "DB-T19",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I04",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-09",
+      "description": "Snapshot somente-leitura via AttestationLedger::open_read_only_snapshot (OpenFlags::SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON) bloqueia fail-closed todas as mutações preservando leituras e estado intactos.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_read_only_snapshot_rejects_all_mutations_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T20",
@@ -346,10 +453,25 @@
     },
     {
       "protocol_id": "DB-T22",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I03",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-13",
+      "description": "Barreira fail-closed validate_wal_truncation (ERR_UNSAFE_RECLAIM_SEQ) acoplada ao comando CompactWalBounded do actor WAL do FileDurableDispatchOutbox bloqueia truncamento acima de min(checkpoint_seq, replication_ack_seq) preservando segmentos intactos.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T23",
@@ -376,10 +498,24 @@
     },
     {
       "protocol_id": "DB-T24",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I13"
+      ],
+      "threat_id": "TM-DB-18",
+      "description": "Restauração Point-in-Time (restore_point_in_time) com wrapper de backup serializado em disco e manifesto de digest duplo SHA-256/BLAKE3 restaurando o estado MMR exato no ponto alvo e rejeitando fail-closed corrupção de 1 byte com ERR_DB_ASI_RECOVERY_DIVERGENCE (evidence/arkhe-wormgraph/src/regenerate.rs).",
+      "cargo_test": {
+        "package": "arkhe-wormgraph",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "evidence/arkhe-wormgraph/src/regenerate.rs",
+        "test_functions": [
+          "regenerate::tests::pitr_restores_exact_state_and_rejects_one_byte_corrupted_serialized_backup"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T25",

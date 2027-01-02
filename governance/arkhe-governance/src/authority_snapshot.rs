@@ -93,6 +93,34 @@ pub enum AuthoritySnapshotError {
     JurisdictionNotPermitted(String),
 }
 
+impl crate::P2CanonicalError for AuthoritySnapshotError {
+    fn p2_canonical_code(&self) -> crate::P2CanonicalErrorCode {
+        match self {
+            Self::KillSwitchEngaged { .. } | Self::Expired => {
+                crate::P2CanonicalErrorCode::RevokedAtUse
+            }
+            Self::TrustStoreFreshness(err)
+            | Self::ConstitutionBundle(err)
+            | Self::MandateBundle(err) => err.p2_canonical_code(),
+            Self::MandateContainment(err) => err.p2_canonical_code(),
+            Self::DevKeyForbiddenInProduction
+            | Self::UnsignedSnapshot
+            | Self::JurisdictionNotPermitted(_) => crate::P2CanonicalErrorCode::BypassAttemptDenied,
+            Self::ConstitutionSchema(_)
+            | Self::MandateSchema(_)
+            | Self::KillSwitchUnavailable(_)
+            | Self::InvalidWorkloadIdentity(_)
+            | Self::SchemaMismatch { .. }
+            | Self::PolicyDigestMismatch { .. }
+            | Self::MalformedWindow
+            | Self::NotYetValid
+            | Self::TrustStoreRequired
+            | Self::UnknownSignerKey(_)
+            | Self::InvalidSignature => crate::P2CanonicalErrorCode::TargetAuthRejected,
+        }
+    }
+}
+
 /// Snapshot canônico e assinado da autoridade raiz da Camada 0 (SSOT Rust ↔ Python).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

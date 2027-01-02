@@ -123,7 +123,7 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
 )
-from arkhe_runtime.f01_jcs_core import is_strict_hex
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 from arkhe_runtime.inner_probing import (
     INNER_PROBE_BASIS_POINTS_MAX as INNER_PROBE_BASIS_POINTS_MAX,
 )
@@ -2616,8 +2616,12 @@ class Camada0ConstitutionAnchor:
 
 
 CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
-_CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_strict_constitutional_receipt_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str) and value.startswith("sha256:") and is_strict_sha256_hex(value[7:])
+    )
 
 
 def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
@@ -2674,8 +2678,8 @@ class ConstitutionalReceipt:
         return (
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
-            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
-            and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
+            and is_strict_sha256_hex(self.constitution_sha256)
+            and _is_strict_constitutional_receipt_digest(self.receipt_digest)
         )
 
 
@@ -2751,13 +2755,9 @@ def verify_constitutional_receipt_digest(
     constitution_path: Path | None = None,
 ) -> bool:
     """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
-    if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
-        receipt_digest
-    ):
+    if not _is_strict_constitutional_receipt_digest(receipt_digest):
         return False
-    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
-        constitution_sha256
-    ):
+    if not is_strict_sha256_hex(constitution_sha256):
         return False
     if not isinstance(declared_effect, str) or not declared_effect.strip():
         return False

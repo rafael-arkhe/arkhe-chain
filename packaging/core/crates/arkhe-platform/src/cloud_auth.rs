@@ -7,6 +7,10 @@
 //! stored or handled here; customers own their `trust.json` trust roots.
 
 use crate::{valid_id, valid_key, CallerAuthKey, CallerToken};
+use arkhe_core::pqc_auth::{
+    sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65, verify_hybrid_ed25519_ml_dsa_65,
+    verify_ml_dsa_65, PqcAuthProfile, TokenAlg, FIPS204_CTX_AUTH_CLOUD_JWT_V1, MLDSA65_PK_LEN,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -230,7 +234,111 @@ pub struct OidcClaims {
     pub roles: Vec<String>,
 }
 
-/// Sign an EdDSA (Ed25519) OIDC JWT for testing or operator issuance.
+/// Entrada JWK cripto-ágil para verificação de JWTs OIDC/SSO (Ed25519 legado, híbrido ou ML-DSA-65).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PqcJwk {
+    pub kid: String,
+    pub alg: TokenAlg,
+    #[serde(default)]
+    pub ed25519_public_key_hex: Option<String>,
+    #[serde(default)]
+    pub ml_dsa_65_public_key_hex: Option<String>,
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+/// Configuração OIDC/SSO cripto-ágil com política explícita [`PqcAuthProfile`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PqcOidcConfig {
+    pub schema: String,
+    pub issuer: String,
+    pub audience: String,
+    #[serde(default)]
+    pub clock_skew_seconds: i64,
+    #[serde(default)]
+    pub profile: PqcAuthProfile,
+    pub jwks: Vec<PqcJwk>,
+}
+
+impl PqcOidcConfig {
+    /// Converte uma [`OidcConfig`] legada (Ed25519) para [`PqcOidcConfig`] sob o `profile` informado.
+    pub fn from_legacy(config: &OidcConfig, profile: PqcAuthProfile) -> Self {
+        Self {
+            schema: config.schema.clone(),
+            issuer: config.issuer.clone(),
+            audience: config.audience.clone(),
+            clock_skew_seconds: config.clock_skew_seconds,
+            profile,
+            jwks: config
+                .jwks
+                .iter()
+                .map(|j| PqcJwk {
+                    kid: j.kid.clone(),
+                    alg: TokenAlg::ED25519_LEGACY_PRE_2028,
+                    ed25519_public_key_hex: Some(j.public_key_hex.clone()),
+                    ml_dsa_65_public_key_hex: None,
+                    active: j.active,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.schema != OIDC_CONFIG_SCHEMA {
+            anyhow::bail!("oidc config schema is not {OIDC_CONFIG_SCHEMA}");
+        }
+        if self.issuer.trim().is_empty() || self.audience.trim().is_empty() {
+            anyhow::bail!("oidc issuer and audience must be non-empty");
+        }
+        if self.clock_skew_seconds < 0 || self.clock_skew_seconds > 300 {
+            anyhow::bail!("oidc clock_skew_seconds must be 0..=300");
+        }
+        if self.jwks.is_empty() {
+            anyhow::bail!("oidc config must contain at least one JWK");
+        }
+        for jwk in &self.jwks {
+            if !valid_key(&jwk.kid) {
+                anyhow::bail!("invalid jwk kid");
+            }
+            match jwk.alg {
+                TokenAlg::ED25519_LEGACY_PRE_2028 => {
+                    let pk = jwk
+                        .ed25519_public_key_hex
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("ed25519_public_key_hex ausente"))?;
+                    parse_ed25519_pub(pk)?;
+                }
+                TokenAlg::ML_DSA_65 => {
+                    let pk = jwk
+                        .ml_dsa_65_public_key_hex
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("ml_dsa_65_public_key_hex ausente"))?;
+                    parse_mldsa65_pub(pk)?;
+                }
+                TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+                    let ed_pk = jwk
+                        .ed25519_public_key_hex
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("ed25519_public_key_hex ausente"))?;
+                    let pqc_pk = jwk
+                        .ml_dsa_65_public_key_hex
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("ml_dsa_65_public_key_hex ausente"))?;
+                    parse_ed25519_pub(ed_pk)?;
+                    parse_mldsa65_pub(pqc_pk)?;
+                }
+                TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => {
+                    anyhow::bail!("RS256 não é suportado em PqcOidcConfig interno");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sign an EdDSA (Ed25519) OIDC JWT for testing or operator issuance (legado pré-2028).
 pub fn sign_oidc_jwt(kid: &str, claims: &OidcClaims, seed: [u8; 32]) -> anyhow::Result<String> {
     if !valid_key(kid)
         || !valid_id(&claims.tenant)
@@ -240,7 +348,7 @@ pub fn sign_oidc_jwt(kid: &str, claims: &OidcClaims, seed: [u8; 32]) -> anyhow::
         anyhow::bail!("oidc jwt fields out of range");
     }
     let header = JwtHeader {
-        alg: "EdDSA".to_string(),
+        alg: TokenAlg::ED25519_LEGACY_PRE_2028.jws_alg().to_string(),
         typ: "JWT".to_string(),
         kid: kid.to_string(),
     };
@@ -253,10 +361,85 @@ pub fn sign_oidc_jwt(kid: &str, claims: &OidcClaims, seed: [u8; 32]) -> anyhow::
     Ok(format!("{signing_input}.{s_b64}"))
 }
 
-/// Verify an EdDSA (Ed25519) OIDC JWT against [`OidcConfig`] at `now_unix`.
+/// Assina um JWT OIDC no perfil híbrido `Ed25519+ML-DSA-65` sob [`FIPS204_CTX_AUTH_CLOUD_JWT_V1`].
+pub fn sign_oidc_jwt_hybrid(
+    kid: &str,
+    claims: &OidcClaims,
+    ed25519_seed: [u8; 32],
+    mldsa65_sk: &[u8],
+) -> anyhow::Result<String> {
+    if !valid_key(kid)
+        || !valid_id(&claims.tenant)
+        || !valid_id(&claims.seat)
+        || !valid_key(&claims.jti)
+    {
+        anyhow::bail!("oidc jwt fields out of range");
+    }
+    let header = JwtHeader {
+        alg: TokenAlg::HYBRID_ED25519_ML_DSA_65.jws_alg().to_string(),
+        typ: "JWT".to_string(),
+        kid: kid.to_string(),
+    };
+    let h_b64 = b64url_encode(&serde_json::to_vec(&header)?);
+    let p_b64 = b64url_encode(&serde_json::to_vec(claims)?);
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let sig = sign_hybrid_ed25519_ml_dsa_65(
+        &ed25519_seed,
+        mldsa65_sk,
+        signing_input.as_bytes(),
+        FIPS204_CTX_AUTH_CLOUD_JWT_V1,
+    )
+    .map_err(|e| anyhow::anyhow!("falha ao assinar JWT híbrido: {e}"))?;
+    let s_b64 = b64url_encode(&sig);
+    Ok(format!("{signing_input}.{s_b64}"))
+}
+
+/// Assina um JWT OIDC em `ML-DSA-65` puro sob [`FIPS204_CTX_AUTH_CLOUD_JWT_V1`].
+pub fn sign_oidc_jwt_ml_dsa_65(
+    kid: &str,
+    claims: &OidcClaims,
+    mldsa65_sk: &[u8],
+) -> anyhow::Result<String> {
+    if !valid_key(kid)
+        || !valid_id(&claims.tenant)
+        || !valid_id(&claims.seat)
+        || !valid_key(&claims.jti)
+    {
+        anyhow::bail!("oidc jwt fields out of range");
+    }
+    let header = JwtHeader {
+        alg: TokenAlg::ML_DSA_65.jws_alg().to_string(),
+        typ: "JWT".to_string(),
+        kid: kid.to_string(),
+    };
+    let h_b64 = b64url_encode(&serde_json::to_vec(&header)?);
+    let p_b64 = b64url_encode(&serde_json::to_vec(claims)?);
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let sig = sign_ml_dsa_65(
+        mldsa65_sk,
+        signing_input.as_bytes(),
+        FIPS204_CTX_AUTH_CLOUD_JWT_V1,
+    )
+    .map_err(|e| anyhow::anyhow!("falha ao assinar JWT ML-DSA-65: {e}"))?;
+    let s_b64 = b64url_encode(&sig);
+    Ok(format!("{signing_input}.{s_b64}"))
+}
+
+/// Verify an EdDSA (Ed25519) OIDC JWT against [`OidcConfig`] at `now_unix` (modo transicional pré-2028).
 pub fn verify_oidc_jwt(
     jwt: &str,
     config: &OidcConfig,
+    now_unix: i64,
+) -> anyhow::Result<OidcClaims> {
+    let pqc_cfg = PqcOidcConfig::from_legacy(config, PqcAuthProfile::transitional());
+    verify_oidc_jwt_with_profile(jwt, &pqc_cfg, now_unix)
+}
+
+/// Verifica um JWT OIDC cripto-ágil (`ML-DSA-65`, `Ed25519+ML-DSA-65` ou `EdDSA` pré-2028)
+/// contra [`PqcOidcConfig`] aplicando [`PqcAuthProfile`] em modo fail-closed.
+pub fn verify_oidc_jwt_with_profile(
+    jwt: &str,
+    config: &PqcOidcConfig,
     now_unix: i64,
 ) -> anyhow::Result<OidcClaims> {
     let parts: Vec<&str> = jwt.split('.').collect();
@@ -268,20 +451,73 @@ pub fn verify_oidc_jwt(
     let sig_bytes = b64url_decode(parts[2])?;
 
     let header: JwtHeader = serde_json::from_slice(&header_bytes)?;
-    if header.alg != "EdDSA" || header.typ != "JWT" {
+    if header.typ != "JWT" {
         anyhow::bail!("unsupported jwt alg or typ");
     }
+    let alg = TokenAlg::from_jws_alg(&header.alg)
+        .map_err(|_| anyhow::anyhow!("unsupported jwt alg or typ"))?;
+    config
+        .profile
+        .enforce_algorithm(alg, Some(&config.issuer), now_unix)
+        .map_err(|e| anyhow::anyhow!("política PQC rejeitou JWT: {e}"))?;
+
     let jwk = config
         .jwks
         .iter()
-        .find(|j| j.kid == header.kid && j.active)
+        .find(|j| j.kid == header.kid && j.active && j.alg == alg)
         .ok_or_else(|| anyhow::anyhow!("unknown or inactive jwk kid {}", header.kid))?;
-    let vk = parse_ed25519_pub(&jwk.public_key_hex)?;
-    let sig = Signature::from_slice(&sig_bytes)
-        .map_err(|_| anyhow::anyhow!("invalid jwt signature length"))?;
+
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    vk.verify_strict(signing_input.as_bytes(), &sig)
-        .map_err(|_| anyhow::anyhow!("jwt signature verification failed"))?;
+    match alg {
+        TokenAlg::ED25519_LEGACY_PRE_2028 => {
+            let pk_hex = jwk
+                .ed25519_public_key_hex
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("jwk sem chave pública Ed25519"))?;
+            let vk = parse_ed25519_pub(pk_hex)?;
+            let sig = Signature::from_slice(&sig_bytes)
+                .map_err(|_| anyhow::anyhow!("invalid jwt signature length"))?;
+            vk.verify_strict(signing_input.as_bytes(), &sig)
+                .map_err(|_| anyhow::anyhow!("jwt signature verification failed"))?;
+        }
+        TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+            let ed_pk_hex = jwk
+                .ed25519_public_key_hex
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("jwk híbrido sem chave pública Ed25519"))?;
+            let pqc_pk_hex = jwk
+                .ml_dsa_65_public_key_hex
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("jwk híbrido sem chave pública ML-DSA-65"))?;
+            let ed_vk = parse_ed25519_pub(ed_pk_hex)?;
+            let pqc_pk = parse_mldsa65_pub(pqc_pk_hex)?;
+            verify_hybrid_ed25519_ml_dsa_65(
+                &ed_vk.to_bytes(),
+                &pqc_pk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_CLOUD_JWT_V1,
+            )
+            .map_err(|e| anyhow::anyhow!("jwt hybrid signature verification failed: {e}"))?;
+        }
+        TokenAlg::ML_DSA_65 => {
+            let pqc_pk_hex = jwk
+                .ml_dsa_65_public_key_hex
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("jwk ML-DSA-65 sem chave pública"))?;
+            let pqc_pk = parse_mldsa65_pub(pqc_pk_hex)?;
+            verify_ml_dsa_65(
+                &pqc_pk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_CLOUD_JWT_V1,
+            )
+            .map_err(|e| anyhow::anyhow!("jwt ML-DSA-65 signature verification failed: {e}"))?;
+        }
+        TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => {
+            anyhow::bail!("RS256 não suportado em verify_oidc_jwt_with_profile");
+        }
+    }
 
     let claims: OidcClaims = serde_json::from_slice(&payload_bytes)?;
     if claims.iss != config.issuer || claims.aud != config.audience {
@@ -658,6 +894,14 @@ fn parse_ed25519_pub(hex_str: &str) -> anyhow::Result<VerifyingKey> {
     Ok(VerifyingKey::from_bytes(&arr)?)
 }
 
+fn parse_mldsa65_pub(hex_str: &str) -> anyhow::Result<Vec<u8>> {
+    let bytes = hex::decode(hex_str)?;
+    if bytes.len() != MLDSA65_PK_LEN {
+        anyhow::bail!("ml-dsa-65 public key must be {MLDSA65_PK_LEN} bytes");
+    }
+    Ok(bytes)
+}
+
 /// RFC 4648 base64url encoding without padding.
 pub fn b64url_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -759,6 +1003,78 @@ mod tests {
         parts[1] = b64url_encode(&serde_json::to_vec(&bad_claims).unwrap());
         let tampered = parts.join(".");
         assert!(verify_oidc_jwt(&tampered, &cfg, 1_700_000_100).is_err());
+    }
+
+    #[test]
+    fn oidc_jwt_accepts_hybrid_and_mldsa65_and_rejects_ed25519_under_pqc_strict() {
+        let ed_seed = [0x44u8; 32];
+        let ed_pub_hex = hex::encode(SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes());
+        let (pqc_pk, pqc_sk) = arkhe_core::pqc_auth::keygen_ml_dsa_65_from_seed(&[0x55u8; 32]);
+        let pqc_pub_hex = hex::encode(&pqc_pk);
+
+        let strict_cfg = PqcOidcConfig {
+            schema: OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            profile: PqcAuthProfile::pqc_strict(),
+            jwks: vec![
+                PqcJwk {
+                    kid: "idp-ed25519-legacy".into(),
+                    alg: TokenAlg::ED25519_LEGACY_PRE_2028,
+                    ed25519_public_key_hex: Some(ed_pub_hex.clone()),
+                    ml_dsa_65_public_key_hex: None,
+                    active: true,
+                },
+                PqcJwk {
+                    kid: "idp-hybrid-2028".into(),
+                    alg: TokenAlg::HYBRID_ED25519_ML_DSA_65,
+                    ed25519_public_key_hex: Some(ed_pub_hex),
+                    ml_dsa_65_public_key_hex: Some(pqc_pub_hex.clone()),
+                    active: true,
+                },
+                PqcJwk {
+                    kid: "idp-mldsa65-2028".into(),
+                    alg: TokenAlg::ML_DSA_65,
+                    ed25519_public_key_hex: None,
+                    ml_dsa_65_public_key_hex: Some(pqc_pub_hex),
+                    active: true,
+                },
+            ],
+        };
+        strict_cfg.validate().unwrap();
+
+        let claims = OidcClaims {
+            iss: strict_cfg.issuer.clone(),
+            aud: strict_cfg.audience.clone(),
+            sub: "user-pqc-1".into(),
+            jti: "jti-pqc-1".into(),
+            iat: 1_830_297_700,
+            nbf: Some(1_830_297_700),
+            exp: 1_830_301_300,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["verifier".into()],
+        };
+
+        let hybrid_jwt =
+            sign_oidc_jwt_hybrid("idp-hybrid-2028", &claims, ed_seed, &pqc_sk).unwrap();
+        assert_eq!(
+            verify_oidc_jwt_with_profile(&hybrid_jwt, &strict_cfg, 1_830_297_800).unwrap(),
+            claims
+        );
+
+        let mldsa_jwt = sign_oidc_jwt_ml_dsa_65("idp-mldsa65-2028", &claims, &pqc_sk).unwrap();
+        assert_eq!(
+            verify_oidc_jwt_with_profile(&mldsa_jwt, &strict_cfg, 1_830_297_800).unwrap(),
+            claims
+        );
+
+        // Ed25519 isolado deve falhar fechado sob pqc_strict mesmo antes de 2028.
+        let legacy_jwt = sign_oidc_jwt("idp-ed25519-legacy", &claims, ed_seed).unwrap();
+        let err = verify_oidc_jwt_with_profile(&legacy_jwt, &strict_cfg, 1_830_297_800)
+            .expect_err("Ed25519 isolado deve ser rejeitado sob pqc_strict");
+        assert!(err.to_string().contains("pqc_strict"));
     }
 
     #[test]

@@ -848,356 +848,6 @@ async fn pos_healthz_reports_p4_encryption_enforcement() {
     let _ = std::fs::remove_dir_all(&optout_dir);
 }
 
-struct LoopbackKuboState {
-    blobs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
-    pinned: std::sync::Mutex<Vec<String>>,
-    tamper_cat_bit: std::sync::atomic::AtomicBool,
-}
-
-async fn read_loopback_http_request(
-    socket: &mut tokio::net::TcpStream,
-) -> Option<(String, String, Vec<u8>)> {
-    use tokio::io::AsyncReadExt;
-
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end;
-    loop {
-        let n = socket.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
-        }
-    }
-
-    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
-    let mut lines = header_str.lines();
-    let req_line = lines.next()?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
-
-    let mut content_length: usize = 0;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    while buf.len() < header_end + content_length {
-        let n = socket.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-
-    let body = buf[header_end..header_end + content_length].to_vec();
-    Some((method, path, body))
-}
-
-fn extract_loopback_multipart_file(body: &[u8]) -> Option<Vec<u8>> {
-    let header_sep = body.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let rest = &body[header_sep + 4..];
-    let tail_pos = rest.windows(4).rposition(|w| w == b"\r\n--")?;
-    Some(rest[..tail_pos].to_vec())
-}
-
-fn loopback_query_arg(path: &str, key: &str) -> Option<String> {
-    let (_, query) = path.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-async fn write_loopback_http_response(
-    socket: &mut tokio::net::TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-) {
-    use tokio::io::AsyncWriteExt;
-
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = socket.write_all(header.as_bytes()).await;
-    let _ = socket.write_all(body).await;
-    let _ = socket.shutdown().await;
-}
-
-async fn spawn_loopback_kubo_server() -> (String, Arc<LoopbackKuboState>) {
-    use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("vincular servidor Kubo loopback");
-    let addr = listener.local_addr().expect("endereço loopback Kubo");
-    let state = Arc::new(LoopbackKuboState {
-        blobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-        pinned: std::sync::Mutex::new(Vec::new()),
-        tamper_cat_bit: AtomicBool::new(false),
-    });
-
-    let server_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let st = Arc::clone(&server_state);
-            tokio::spawn(async move {
-                let Some((_method, path, body)) = read_loopback_http_request(&mut socket).await
-                else {
-                    return;
-                };
-                if path.starts_with("/api/v0/add") {
-                    let Some(file_bytes) = extract_loopback_multipart_file(&body) else {
-                        write_loopback_http_response(
-                            &mut socket,
-                            "400 Bad Request",
-                            "text/plain",
-                            b"bad",
-                        )
-                        .await;
-                        return;
-                    };
-                    let digest_hex = hex::encode(Sha256::digest(&file_bytes));
-                    let cid = format!("bafkrei{}", &digest_hex[..32]);
-                    let size = file_bytes.len();
-                    st.blobs.lock().unwrap().insert(cid.clone(), file_bytes);
-                    let json = format!(r#"{{"Hash":"{cid}","Size":"{size}"}}"#);
-                    write_loopback_http_response(
-                        &mut socket,
-                        "200 OK",
-                        "application/json",
-                        json.as_bytes(),
-                    )
-                    .await;
-                } else if path.starts_with("/api/v0/pin/add") {
-                    let Some(cid) = loopback_query_arg(&path, "arg") else {
-                        write_loopback_http_response(
-                            &mut socket,
-                            "400 Bad Request",
-                            "text/plain",
-                            b"arg",
-                        )
-                        .await;
-                        return;
-                    };
-                    st.pinned.lock().unwrap().push(cid.clone());
-                    let json = format!(r#"{{"Pins":["{cid}"]}}"#);
-                    write_loopback_http_response(
-                        &mut socket,
-                        "200 OK",
-                        "application/json",
-                        json.as_bytes(),
-                    )
-                    .await;
-                } else if path.starts_with("/api/v0/cat") {
-                    let Some(cid) = loopback_query_arg(&path, "arg") else {
-                        write_loopback_http_response(
-                            &mut socket,
-                            "400 Bad Request",
-                            "text/plain",
-                            b"arg",
-                        )
-                        .await;
-                        return;
-                    };
-                    let maybe = st.blobs.lock().unwrap().get(&cid).cloned();
-                    match maybe {
-                        Some(mut bytes) => {
-                            if st.tamper_cat_bit.load(Ordering::SeqCst) && !bytes.is_empty() {
-                                bytes[0] ^= 0x01;
-                            }
-                            write_loopback_http_response(
-                                &mut socket,
-                                "200 OK",
-                                "application/octet-stream",
-                                &bytes,
-                            )
-                            .await;
-                        }
-                        None => {
-                            write_loopback_http_response(
-                                &mut socket,
-                                "404 Not Found",
-                                "text/plain",
-                                b"missing",
-                            )
-                            .await;
-                        }
-                    }
-                } else {
-                    write_loopback_http_response(
-                        &mut socket,
-                        "404 Not Found",
-                        "text/plain",
-                        b"unknown",
-                    )
-                    .await;
-                }
-            });
-        }
-    });
-
-    (format!("http://127.0.0.1:{}", addr.port()), state)
-}
-
-/// Teste de consumidor obrigatório (`KuboIpfsClient` + verificação SHA-256 + `DealVerdict::Hold`):
-/// Se o acoplamento de `KuboIpfsClient` (pinning, verificação de digest SHA-256/BLAKE3-256 em
-/// `fetch_verified_ciphertext` ou `DealVerdict::Hold` explícito para consultas Filecoin) for
-/// removido do `ChunkStorage` do `omninode`, este teste falha imediatamente.
-#[tokio::test]
-async fn omninode_kubo_pin_and_digest_verification_rejects_corrupted_ciphertext() {
-    use omninode_service::storage::{IpfsPinningConfig, P4StorageMode};
-    use sha2::{Digest, Sha256};
-    use std::sync::atomic::Ordering;
-
-    let (kubo_url, kubo_state) = spawn_loopback_kubo_server().await;
-    let (dir, db_path) = unique_temp_db("kubo-pin-digest");
-
-    let key = [0x4Du8; XCHACHA20_KEY_BYTES];
-    let plaintext = b"payload-confidencial-p4-kubo-pinning-sha256-omninode";
-    let codec = XChaCha20Poly1305ChunkCodec;
-    let (envelope, ciphertext) = codec
-        .seal_chunk(&key, plaintext)
-        .expect("selagem XChaCha20-Poly1305 válida");
-    let expected_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
-
-    // 1. Sem Kubo acoplado, operações de pinning/leitura IPFS falham fechadas.
-    let unconfigured = ChunkStorage::open_with_mode(&db_path, P4StorageMode::StrictAead)
-        .expect("abrir ChunkStorage P4 sem Kubo");
-    assert!(!unconfigured.has_ipfs_pinning());
-    assert!(matches!(
-        unconfigured
-            .pin_encrypted_chunk(&envelope, &ciphertext)
-            .await,
-        Err(ChunkStorageError::IpfsPinning(_))
-    ));
-    assert!(matches!(
-        unconfigured
-            .fetch_verified_ciphertext(&envelope, &expected_sha256)
-            .await,
-        Err(ChunkStorageError::IpfsPinning(_))
-    ));
-
-    // 2. Endpoint HTTP em claro sem allow_cleartext_loopback é rejeitado fail-closed.
-    let strict_cfg = IpfsPinningConfig::new(&kubo_url);
-    assert!(matches!(
-        unconfigured.clone().with_ipfs_pinning(&strict_cfg),
-        Err(ChunkStorageError::IpfsPinning(_))
-    ));
-
-    // 3. Acoplamento Kubo válido em loopback: pinning + digest SHA-256 + leitura verificada.
-    let loopback_cfg = IpfsPinningConfig::new(&kubo_url).with_allow_cleartext_loopback(true);
-    let storage = unconfigured
-        .with_ipfs_pinning(&loopback_cfg)
-        .expect("acoplar KuboIpfsClient loopback ao ChunkStorage");
-    assert!(storage.has_ipfs_pinning());
-
-    let pin_result = storage
-        .pin_encrypted_chunk(&envelope, &ciphertext)
-        .await
-        .expect("pin_encrypted_chunk deve enviar e fixar ciphertext no Kubo loopback");
-    assert_eq!(pin_result.receipt.pin_status, PinStatus::Pinned);
-    assert!(!pin_result.receipt.cid.is_empty());
-    assert_eq!(pin_result.ciphertext_sha256, expected_sha256);
-    assert!(
-        kubo_state
-            .pinned
-            .lock()
-            .unwrap()
-            .contains(&pin_result.receipt.cid),
-        "servidor Kubo loopback deve registrar /api/v0/pin/add para o CID retornado"
-    );
-
-    let mut pinned_envelope = envelope.clone();
-    pinned_envelope.cid = pin_result.receipt.cid.clone();
-    pinned_envelope.pin_status = pin_result.receipt.pin_status.clone();
-
-    let fetched = storage
-        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
-        .await
-        .expect("fetch_verified_ciphertext válido deve suceder");
-    assert_eq!(fetched, ciphertext);
-    let decrypted = codec
-        .open_chunk(&key, &pinned_envelope, &fetched)
-        .expect("ciphertext baixado do Kubo deve decifrar para o plaintext original");
-    assert_eq!(decrypted, plaintext);
-
-    // 4. Corrupção de 1 bit no ciphertext retornado pelo Kubo (/api/v0/cat) deve ser rejeitada.
-    kubo_state.tamper_cat_bit.store(true, Ordering::SeqCst);
-    let err_corrupted = storage
-        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
-        .await
-        .expect_err("fetch_verified_ciphertext deve rejeitar ciphertext corrompido pelo Kubo");
-    assert!(
-        matches!(err_corrupted, ChunkStorageError::EncryptedChunkRejected(_)),
-        "esperado EncryptedChunkRejected para ciphertext corrompido, obtido: {err_corrupted:?}"
-    );
-
-    // 5. Divergência no digest SHA-256 esperado deve ser rejeitada fail-closed mesmo com BLAKE3 íntegro.
-    kubo_state.tamper_cat_bit.store(false, Ordering::SeqCst);
-    let mut wrong_sha256 = pin_result.ciphertext_sha256;
-    wrong_sha256[0] ^= 0xFF;
-    let err_sha256 = storage
-        .fetch_verified_ciphertext(&pinned_envelope, &wrong_sha256)
-        .await
-        .expect_err("fetch_verified_ciphertext deve rejeitar divergência de digest SHA-256");
-    assert!(
-        matches!(err_sha256, ChunkStorageError::IpfsDigestMismatch { .. }),
-        "esperado IpfsDigestMismatch para digest SHA-256 divergente, obtido: {err_sha256:?}"
-    );
-
-    // 6. Consultas Filecoin retornam DealVerdict::Hold explícito até a fase 2.
-    let filecoin_query = FilecoinDealQuery {
-        deal_id: 77,
-        expected_piece_cid: "baga6ea4seaqexamplepiececid000000000000000000000000000000000"
-            .to_string(),
-        expected_piece_size: Some(2048),
-        expected_provider: None,
-        current_epoch: Some(200),
-        inclusion_proof: None,
-    };
-    assert_eq!(
-        storage.query_filecoin_deal_verdict(&pinned_envelope, &filecoin_query),
-        DealVerdict::Hold,
-        "consultas Filecoin devem retornar DealVerdict::Hold explícito até a fase 2"
-    );
-
-    // 7. Wiring em main.rs bloqueia fail-closed quando OMNINODE_IPFS_API_URL usa HTTP em claro
-    //    sem OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK=true.
-    let bin = env!("CARGO_BIN_EXE_omninode-service");
-    let output = std::process::Command::new(bin)
-        .arg("--allow-volatile-state")
-        .env("OMNINODE_IPFS_API_URL", &kubo_url)
-        .env_remove("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK")
-        .output()
-        .expect("executar omninode-service com OMNINODE_IPFS_API_URL em claro");
-    assert!(
-        !output.status.success(),
-        "omninode-service deve falhar fechado quando OMNINODE_IPFS_API_URL em claro não autoriza loopback"
-    );
-
-    drop(storage);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 mod p4_kubo_lotus_helpers {
     use arkhe_p2p::p4_storage::{hash_merkle_pair, MerkleInclusionProof, MerkleSide, MerkleStep};
     use std::collections::HashMap;
@@ -1946,4 +1596,434 @@ async fn omninode_pins_encrypted_chunk_to_kubo_and_verifies_lotus_deal_fail_clos
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&daemon_dir);
+}
+
+/// Teste consumidor obrigatório (P4 fonte única de verdade):
+/// Valida que `P4DistributedConfig::from_env()` + `KuboLotusP4Backend::from_config()` com
+/// `OMNINODE_IPFS_API_URL` + `OMNINODE_LOTUS_RPC_URL` constrói exatamente 1 backend P4 distribuído,
+/// expõe `health_snapshot().p4_storage_backend == "kubo_ipfs_lotus_filecoin"`, aceita fallback
+/// compatível dos aliases legados `OMNINODE_IPFS_*` e falha fechado se divergirem das variáveis
+/// canônicas `OMNINODE_P4_*`.
+#[tokio::test]
+async fn p4_distributed_config_from_env_builds_single_kubo_lotus_backend_and_health_snapshot() {
+    use omninode_service::health::OmniNodeHealthMonitor;
+    use omninode_service::p4_distributed::KuboLotusP4Backend;
+    use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+    use omninode_service::storage::{
+        P4DistributedConfig, P4StorageMode, OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+        OMNINODE_IPFS_API_URL_ENV, OMNINODE_IPFS_MAX_BYTES_ENV, OMNINODE_LOTUS_RPC_URL_ENV,
+        OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, OMNINODE_P4_MAX_STORAGE_BYTES_ENV,
+    };
+    use std::collections::HashMap;
+    use std::process::Command;
+    use std::sync::{atomic::Ordering, Mutex, OnceLock};
+
+    static ENV_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn capture(keys: &[&'static str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect::<Vec<_>>();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    // 1. Contrato determinístico de variáveis canônicas, fallback compatível e rejeição de divergência.
+    let lookup_from = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| Ok(map.get(k).cloned())
+    };
+
+    let legacy_fallback = P4DistributedConfig::from_env_with_lookup(lookup_from(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "65536"),
+    ]))
+    .expect("aliases legados OMNINODE_IPFS_* devem funcionar como fallback compatível");
+    assert!(legacy_fallback.allow_cleartext_loopback);
+    assert_eq!(legacy_fallback.max_storage_bytes, 65536);
+
+    let err_loopback_divergence = P4DistributedConfig::from_env_with_lookup(lookup_from(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "false"),
+    ]))
+    .expect_err("divergência entre OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK deve falhar fechado");
+    assert!(
+        err_loopback_divergence.contains("FAIL_CLOSED"),
+        "erro esperado com FAIL_CLOSED, obtido: {err_loopback_divergence}"
+    );
+
+    let err_max_bytes_divergence = P4DistributedConfig::from_env_with_lookup(lookup_from(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "65536"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "32768"),
+    ]))
+    .expect_err("divergência entre OMNINODE_P4_MAX_STORAGE_BYTES e OMNINODE_IPFS_MAX_BYTES deve falhar fechado");
+    assert!(
+        err_max_bytes_divergence.contains("FAIL_CLOSED"),
+        "erro esperado com FAIL_CLOSED, obtido: {err_max_bytes_divergence}"
+    );
+
+    // 2. Fluxo real P4DistributedConfig::from_env() + KuboLotusP4Backend::from_config() com Kubo + Lotus.
+    let (kubo_url, kubo_state) = p4_kubo_lotus_helpers::spawn_loopback_kubo_server().await;
+    let active_deal_json = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"Proposal":{{"PieceCID":{{"/":"{}"}},"PieceSize":4096,"Provider":"f01234","StartEpoch":100,"EndEpoch":10000}},"State":{{"SectorStartEpoch":120,"LastUpdatedEpoch":500,"SlashEpoch":-1}}}}}}"#,
+        p4_kubo_lotus_helpers::SAMPLE_PIECE_CID
+    );
+    let lotus_url =
+        p4_kubo_lotus_helpers::spawn_loopback_lotus_rpc(Arc::new(Mutex::new(active_deal_json)))
+            .await;
+
+    let env_cfg = {
+        let _lock = ENV_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let _guard = EnvVarGuard::capture(&[
+            OMNINODE_IPFS_API_URL_ENV,
+            OMNINODE_LOTUS_RPC_URL_ENV,
+            OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+            OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+            OMNINODE_P4_MAX_STORAGE_BYTES_ENV,
+            OMNINODE_IPFS_MAX_BYTES_ENV,
+        ]);
+        std::env::set_var(OMNINODE_IPFS_API_URL_ENV, &kubo_url);
+        std::env::set_var(OMNINODE_LOTUS_RPC_URL_ENV, &lotus_url);
+        std::env::set_var(OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true");
+        std::env::remove_var(OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV);
+        std::env::set_var(OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "131072");
+        std::env::remove_var(OMNINODE_IPFS_MAX_BYTES_ENV);
+        P4DistributedConfig::from_env()
+            .expect("P4DistributedConfig::from_env deve aceitar configuração Kubo+Lotus válida")
+    };
+
+    assert_eq!(env_cfg.ipfs_api_url.as_deref(), Some(kubo_url.as_str()));
+    assert_eq!(env_cfg.lotus_rpc_url.as_deref(), Some(lotus_url.as_str()));
+    assert!(env_cfg.allow_cleartext_loopback);
+    assert_eq!(env_cfg.max_storage_bytes, 131_072);
+
+    let backend = KuboLotusP4Backend::from_config(&env_cfg)
+        .expect("KuboLotusP4Backend::from_config deve construir backend único")
+        .expect("backend P4 distribuído deve estar ativo");
+    let server = OmniNodeServer::new(
+        ChunkStorage::in_memory_with_mode(P4StorageMode::StrictAead)
+            .expect("ChunkStorage em memória P4 estrito"),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        libp2p_identity::Keypair::generate_ed25519(),
+        Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+    )
+    .with_distributed_p4_backend(Arc::new(backend));
+
+    assert!(server.has_distributed_p4_backend());
+    assert!(server.is_filecoin_lotus_configured());
+
+    let health_snapshot = OmniNodeHealthMonitor::new(&server).health_snapshot();
+    assert_eq!(
+        health_snapshot.p4_storage_backend,
+        "kubo_ipfs_lotus_filecoin"
+    );
+    assert!(health_snapshot.p4_ipfs_kubo_configured);
+    assert!(health_snapshot.p4_filecoin_lotus_configured);
+
+    // 3. Uma operação PutEncryptedChunk realiza exatamente 1 ciclo /add + /pin/add no único cliente Kubo.
+    let plaintext = b"payload-unico-backend-p4-kubo-lotus";
+    let local_cid = CidV1::from_bytes(plaintext).to_string_repr();
+    let key = [0x6Cu8; XCHACHA20_KEY_BYTES];
+    let (valid_env, valid_ct) =
+        seal_encrypted_payload(&key, plaintext).expect("selar payload XChaCha20-Poly1305");
+    let put_resp = server
+        .handle_request(OmniNodeRequest::PutEncryptedChunk {
+            cid: local_cid,
+            envelope: valid_env,
+            ciphertext: valid_ct,
+        })
+        .await;
+    assert!(
+        matches!(put_resp, OmniNodeResponse::EncryptedChunkStored { .. }),
+        "esperado EncryptedChunkStored pelo backend P4 único, obtido: {put_resp:?}"
+    );
+    assert_eq!(
+        kubo_state.pinned.lock().unwrap().len(),
+        1,
+        "apenas 1 backend P4 deve fixar o chunk no Kubo (sem KuboIpfsClient duplicado)"
+    );
+    assert_eq!(
+        kubo_state.requests_received.load(Ordering::SeqCst),
+        2,
+        "PutEncryptedChunk deve emitir exatamente 2 chamadas HTTP (/add + /pin/add) ao único backend P4"
+    );
+
+    // 4. Binário omninode-service rejeita HTTP em claro sem permissão explícita de loopback.
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let denied = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env(OMNINODE_IPFS_API_URL_ENV, &kubo_url)
+        .env_remove(OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV)
+        .env_remove(OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV)
+        .output()
+        .expect("executar omninode-service com OMNINODE_IPFS_API_URL em claro");
+    assert!(
+        !denied.status.success(),
+        "omninode-service deve falhar fechado quando OMNINODE_IPFS_API_URL usa HTTP em claro sem opt-in de loopback"
+    );
+}
+
+/// Teste de consumidor e negativo *fail-closed* para consistência de variáveis de ambiente P4:
+/// 1. `P4DistributedConfig::from_lookup` aceita os nomes canônicos (`OMNINODE_P4_*`) e os aliases
+///    legados (`OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK`, `OMNINODE_IPFS_MAX_BYTES`);
+/// 2. Valores idênticos entre nome canônico e alias são aceitos;
+/// 3. Qualquer conflito ou valor malformado entre os dois nomes falha fechado (`FAIL_CLOSED`).
+#[test]
+fn p4_distributed_config_accepts_ipfs_aliases_and_fails_closed_on_conflict() {
+    use arkhe_p2p::p4_storage::DEFAULT_MAX_STORAGE_BYTES;
+    use omninode_service::storage::{
+        P4DistributedConfig, OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, OMNINODE_IPFS_API_URL_ENV,
+        OMNINODE_IPFS_MAX_BYTES_ENV, OMNINODE_LOTUS_RPC_URL_ENV,
+        OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, OMNINODE_P4_MAX_STORAGE_BYTES_ENV,
+    };
+    use std::collections::HashMap;
+
+    let make_lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| -> Result<Option<String>, String> { Ok(map.get(key).cloned()) }
+    };
+
+    // 1. Apenas aliases legados OMNINODE_IPFS_* -> aceitos por P4DistributedConfig.
+    let alias_only = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "65536"),
+    ]))
+    .expect("aliases OMNINODE_IPFS_* devem ser aceitos por P4DistributedConfig");
+    assert_eq!(
+        alias_only.ipfs_api_url.as_deref(),
+        Some("http://127.0.0.1:5001")
+    );
+    assert!(alias_only.allow_cleartext_loopback);
+    assert_eq!(alias_only.max_storage_bytes, 65_536);
+
+    // 2. Apenas nomes canônicos OMNINODE_P4_* -> aceitos normalmente.
+    let primary_only = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_LOTUS_RPC_URL_ENV, "http://127.0.0.1:1234/rpc/v0"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "1"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "131072"),
+    ]))
+    .expect("variáveis canônicas OMNINODE_P4_* devem ser aceitas");
+    assert!(primary_only.allow_cleartext_loopback);
+    assert_eq!(primary_only.max_storage_bytes, 131_072);
+
+    // 3. Ambos definidos com valores idênticos (incluindo representações booleanas equivalentes) -> aceitos.
+    let consistent_both = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "1"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "32768"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "32768"),
+    ]))
+    .expect("valores idênticos entre nome canônico e alias devem ser aceitos");
+    assert!(consistent_both.allow_cleartext_loopback);
+    assert_eq!(consistent_both.max_storage_bytes, 32_768);
+
+    // 4. Conflito em allow_cleartext_loopback -> falha fechado (FAIL_CLOSED).
+    let err_bool_conflict = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "false"),
+    ]))
+    .expect_err("conflito entre OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK deve falhar fechado");
+    assert!(
+        err_bool_conflict.contains("FAIL_CLOSED") && err_bool_conflict.contains("conflito"),
+        "esperado erro FAIL_CLOSED de conflito booleano, obtido: {err_bool_conflict}"
+    );
+
+    // 5. Conflito em max_storage_bytes / max_bytes -> falha fechado (FAIL_CLOSED).
+    let err_bytes_conflict = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_IPFS_API_URL_ENV, "http://127.0.0.1:5001"),
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "4096"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "8192"),
+    ]))
+    .expect_err("conflito entre OMNINODE_P4_MAX_STORAGE_BYTES e OMNINODE_IPFS_MAX_BYTES deve falhar fechado");
+    assert!(
+        err_bytes_conflict.contains("FAIL_CLOSED") && err_bytes_conflict.contains("conflito"),
+        "esperado erro FAIL_CLOSED de conflito de tamanho máximo, obtido: {err_bytes_conflict}"
+    );
+
+    // 6. Alias malformado mesmo quando a variável canônica é válida -> falha fechado.
+    let err_malformed_alias_bool = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK_ENV, "true"),
+        (OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV, "talvez"),
+    ]))
+    .expect_err("alias booleano malformado deve falhar fechado mesmo com canônico válido");
+    assert!(
+        err_malformed_alias_bool.contains(OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV),
+        "erro deve identificar a variável inválida, obtido: {err_malformed_alias_bool}"
+    );
+
+    let err_malformed_alias_bytes = P4DistributedConfig::from_lookup(make_lookup(&[
+        (OMNINODE_P4_MAX_STORAGE_BYTES_ENV, "4096"),
+        (OMNINODE_IPFS_MAX_BYTES_ENV, "nao-inteiro"),
+    ]))
+    .expect_err("alias numérico malformado deve falhar fechado mesmo com canônico válido");
+    assert!(
+        err_malformed_alias_bytes.contains(OMNINODE_IPFS_MAX_BYTES_ENV),
+        "erro deve identificar a variável inválida, obtido: {err_malformed_alias_bytes}"
+    );
+
+    // 7. Alias fora do intervalo permitido (0 ou > DEFAULT_MAX_STORAGE_BYTES) -> falha fechado.
+    assert!(
+        P4DistributedConfig::from_lookup(make_lookup(&[(OMNINODE_IPFS_MAX_BYTES_ENV, "0")]))
+            .is_err(),
+        "OMNINODE_IPFS_MAX_BYTES=0 deve falhar fechado"
+    );
+    let over_limit = (DEFAULT_MAX_STORAGE_BYTES + 1).to_string();
+    assert!(
+        P4DistributedConfig::from_lookup(make_lookup(&[(
+            OMNINODE_IPFS_MAX_BYTES_ENV,
+            over_limit.as_str()
+        )]))
+        .is_err(),
+        "OMNINODE_IPFS_MAX_BYTES acima do limite padrão deve falhar fechado"
+    );
+}
+
+/// Teste de consumidor E2E no binário real `omninode-service`:
+/// 1. Boot com aliases legados (`OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK=true` e
+///    `OMNINODE_IPFS_MAX_BYTES=65536`) acopla o backend distribuído Kubo+Lotus em `/healthz`
+///    sem emitir o log contraditório do caminho redundante removido de `main.rs`;
+/// 2. Boot com conflito entre `OMNINODE_P4_*` e `OMNINODE_IPFS_*` falha fechado no startup.
+#[tokio::test]
+async fn omninode_binary_honors_p4_ipfs_aliases_without_contradictory_log_and_rejects_conflicts() {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    let (kubo_url, _kubo_state) = p4_kubo_lotus_helpers::spawn_loopback_kubo_server().await;
+    let lotus_url =
+        p4_kubo_lotus_helpers::spawn_loopback_lotus_rpc(Arc::new(Mutex::new("{}".to_string())))
+            .await;
+
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let health_addr = reserve_loopback_addr();
+    let (dir, _) = unique_temp_db("daemon-p4-env-aliases");
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário para teste de aliases P4");
+
+    // 1. Boot usando exclusivamente os aliases OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_MAX_BYTES.
+    let mut child = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("alias-identity.key"))
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_LOTUS_RPC_URL", &lotus_url)
+        .env_remove("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK")
+        .env_remove("OMNINODE_P4_MAX_STORAGE_BYTES")
+        .env("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_IPFS_MAX_BYTES", "65536")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar omninode-service com aliases OMNINODE_IPFS_*");
+
+    wait_for_readyz(health_addr, std::time::Duration::from_secs(10)).await;
+    let (status, body) = http_get_json(health_addr, "/healthz")
+        .await
+        .expect("consultar /healthz com aliases OMNINODE_IPFS_*");
+    assert_eq!(status, 200);
+    assert_eq!(body["p4_storage_backend"], "kubo_ipfs_lotus_filecoin");
+    assert_eq!(body["p4_ipfs_kubo_configured"], true);
+    assert_eq!(body["p4_filecoin_lotus_configured"], true);
+
+    terminate_child(&mut child);
+    let output = child
+        .wait_with_output()
+        .expect("coletar stdout/stderr do omninode-service");
+    let combined_logs = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined_logs.contains("Cliente KuboIpfsClient acoplado ao ChunkStorage"),
+        "caminho redundante IpfsPinningConfig não deve mais ser executado nem logar mensagem contraditória no boot; logs:\n{combined_logs}"
+    );
+    assert!(
+        !combined_logs.contains("DealVerdict::Hold até fase 2"),
+        "log contraditório de Filecoin em DealVerdict::Hold até fase 2 não deve mais aparecer no boot; logs:\n{combined_logs}"
+    );
+
+    // 2. Conflito entre OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK e OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK -> fail-closed.
+    let conflict_bool = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("conflict-bool.key"))
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK", "false")
+        .output()
+        .expect("executar omninode-service com conflito booleano de env vars P4");
+    assert!(
+        !conflict_bool.status.success(),
+        "omninode-service deve falhar fechado diante de conflito em allow_cleartext_loopback"
+    );
+    let stderr_bool = String::from_utf8_lossy(&conflict_bool.stderr);
+    assert!(
+        stderr_bool.contains("FAIL_CLOSED") && stderr_bool.contains("conflito"),
+        "stderr deve reportar conflito FAIL_CLOSED, obtido: {stderr_bool}"
+    );
+
+    // 3. Conflito entre OMNINODE_P4_MAX_STORAGE_BYTES e OMNINODE_IPFS_MAX_BYTES -> fail-closed.
+    let conflict_bytes = Command::new(bin)
+        .args([
+            "--allow-volatile-state",
+            "--allow-insecure-no-kya-handshake",
+        ])
+        .env("OMNINODE_PORT", "0")
+        .env("OMNINODE_IDENTITY_KEY_PATH", dir.join("conflict-bytes.key"))
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env("OMNINODE_P4_ALLOW_CLEARTEXT_LOOPBACK", "true")
+        .env("OMNINODE_P4_MAX_STORAGE_BYTES", "4096")
+        .env("OMNINODE_IPFS_MAX_BYTES", "8192")
+        .output()
+        .expect("executar omninode-service com conflito de max_bytes P4");
+    assert!(
+        !conflict_bytes.status.success(),
+        "omninode-service deve falhar fechado diante de conflito em max_storage_bytes/max_bytes"
+    );
+    let stderr_bytes = String::from_utf8_lossy(&conflict_bytes.stderr);
+    assert!(
+        stderr_bytes.contains("FAIL_CLOSED") && stderr_bytes.contains("conflito"),
+        "stderr deve reportar conflito FAIL_CLOSED, obtido: {stderr_bytes}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

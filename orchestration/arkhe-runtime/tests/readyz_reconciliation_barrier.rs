@@ -131,6 +131,7 @@ fn build_restarted_runtime_router(
         cognition_orchestrator: None,
         trusted_evaluator_keys: HashMap::new(),
         acal_monitor: Arc::new(AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     });
 
     build_router_with_readiness(state, readiness_gate)

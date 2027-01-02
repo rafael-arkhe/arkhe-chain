@@ -678,6 +678,7 @@ fn build_test_live_state(pipeline: Arc<LiveDispatchPipeline>) -> Arc<LiveState> 
         cognition_orchestrator: None,
         trusted_evaluator_keys: HashMap::new(),
         acal_monitor: Arc::new(AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     })
 }
 
@@ -2836,6 +2837,341 @@ async fn outbox_append_partial_anchor_failure_preserves_wal_and_anchor_consisten
     assert_eq!(
         reopened.get_entry(&key_2).await.unwrap().unwrap().state,
         EffectLedgerState::Commit
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
+async fn outbox_bloom_filter_false_positive_clears_against_authoritative_storage() {
+    use arkhe_runtime::exec_dispatch::{
+        ChecksummedBloomFilter, FilterLookupOutcome, OutboxWalTailAnchor,
+    };
+
+    // DB-T14 (DB-ASI-I14, DB-ASI-I10 / TM-DB-10):
+    // 1. Persiste uma entrada real no storage autoritativo do outbox (FileDurableDispatchOutbox).
+    let outbox_path = temp_outbox_path("db-t14-bloom-false-positive");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t14-fp-14";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("abertura do outbox durável para DB-T14 deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let persisted_intent = local_intent("db-t14-alice", b"req-db-t14-persisted-1");
+    let persisted_key = deterministic_idempotency_key(&persisted_intent);
+    executor
+        .execute(&persisted_intent)
+        .await
+        .expect("entrada persistida deve confirmar Commit no outbox autoritativo");
+
+    let absent_key = "db-t14-absent-key-never-persisted";
+    assert!(
+        outbox
+            .get_entry(absent_key)
+            .await
+            .expect("consulta autoritativa no outbox deve suceder")
+            .is_none(),
+        "chave ausente não pode existir no storage autoritativo do outbox"
+    );
+
+    // 2. Satura deterministicamente um ChecksummedBloomFilter compacto (64 bits, k=4)
+    //    inserindo chaves distintas (incluindo persisted_key, nunca absent_key) até
+    //    forçar um falso positivo genuíno: may_contain(absent_key) == Ok(true).
+    let mut compact_filter =
+        ChecksummedBloomFilter::new(64, 4).expect("construção do filtro compacto de 64 bits");
+    compact_filter.insert(&persisted_key);
+
+    let mut saturated = false;
+    for idx in 0..512usize {
+        let filler_key = format!("db-t14-saturate-key-{idx}");
+        assert_ne!(filler_key, absent_key);
+        compact_filter.insert(&filler_key);
+        if compact_filter
+            .may_contain(absent_key)
+            .expect("filtro íntegro não deve reportar corrupção")
+        {
+            saturated = true;
+            break;
+        }
+    }
+    assert!(
+        saturated,
+        "filtro compacto de 64 bits deve saturar deterministicamente para produzir falso positivo"
+    );
+    compact_filter.verify_integrity().expect(
+        "filtro saturado deve manter integridade de checksum intacta (falso positivo puro)",
+    );
+    assert_eq!(compact_filter.may_contain(absent_key), Ok(true));
+
+    // 3. Carrega o snapshot autoritativo do outbox em disco e confirma que
+    //    lookup_with_authoritative_fallback(absent_key, ...) consulta o storage autoritativo
+    //    e limpa o falso positivo retornando FilterLookupOutcome::FalsePositiveCleared (zero leitura fantasma).
+    let authoritative_entries = load_outbox_file(&outbox_path)
+        .expect("storage autoritativo do outbox deve ser legível")
+        .entries;
+    assert!(authoritative_entries.contains_key(&persisted_key));
+    assert!(!authoritative_entries.contains_key(absent_key));
+
+    let mut authoritative_lookups = 0usize;
+    let fp_outcome = compact_filter.lookup_with_authoritative_fallback(absent_key, |k| {
+        authoritative_lookups += 1;
+        authoritative_entries.get(k).cloned()
+    });
+    assert_eq!(
+        authoritative_lookups, 1,
+        "falso positivo do filtro Bloom deve obrigatoriamente disparar consulta ao storage autoritativo"
+    );
+    assert!(
+        matches!(fp_outcome, FilterLookupOutcome::FalsePositiveCleared),
+        "esperado FilterLookupOutcome::FalsePositiveCleared (zero leitura fantasma), obtido: {fp_outcome:?}"
+    );
+
+    // 4. Controle positivo no mesmo filtro saturado: chave realmente persistida retorna AuthoritativeHit.
+    let hit_outcome = compact_filter.lookup_with_authoritative_fallback(&persisted_key, |k| {
+        authoritative_entries.get(k).cloned()
+    });
+    assert!(
+        matches!(
+            hit_outcome,
+            FilterLookupOutcome::AuthoritativeHit(ref entry)
+                if entry.idempotency_key == persisted_key && entry.state == EffectLedgerState::Commit
+        ),
+        "chave realmente persistida deve retornar AuthoritativeHit, obtido: {hit_outcome:?}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
+async fn outbox_actor_bloom_false_positive_clears_via_authoritative_store() {
+    use arkhe_runtime::exec_dispatch::{FilterLookupOutcome, OutboxWalTailAnchor};
+
+    let outbox_path = temp_outbox_path("db-t14-actor-bloom-false-positive");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t14-actor-11";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("abertura do outbox com filtro Bloom deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t14-actor-alice", b"req-db-t14-actor-1");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser persistido e indexado no ChecksummedBloomFilter");
+
+    let absent_key = "absent-key-db-t14-false-positive-target";
+    assert!(
+        outbox
+            .get_entry(absent_key)
+            .await
+            .expect("get_entry inicial para chave ausente deve suceder")
+            .is_none(),
+        "chave ausente não pode existir antes da saturação do filtro Bloom"
+    );
+
+    // 1. Satura os bits de sondagem de `absent_key` no ChecksummedBloomFilter interno do actor
+    //    mantendo checksums BLAKE3 válidos, sem inserir a chave no armazenamento autoritativo.
+    let saturated_bits = outbox
+        .saturate_bloom_filter_for_key(absent_key)
+        .await
+        .expect("saturação determinística do filtro Bloom para chave ausente deve suceder");
+    assert!(
+        saturated_bits > 0,
+        "saturação deve marcar ao menos um bit de sondagem no filtro Bloom"
+    );
+
+    // 2. Consulta diagnóstica confirma falso positivo descartado contra o storage autoritativo
+    //    (sem erro de corrupção e sem leitura fantasma).
+    let outcome = outbox
+        .lookup_entry_with_filter_diagnostics(absent_key)
+        .await
+        .expect("consulta diagnóstica após saturação deve suceder");
+    assert_eq!(
+        outcome,
+        FilterLookupOutcome::FalsePositiveCleared,
+        "falso positivo no filtro Bloom íntegro deve retornar FalsePositiveCleared via storage autoritativo"
+    );
+
+    // 3. Caminho padrão get_entry() retorna None sem leitura fantasma.
+    let entry_via_get = outbox
+        .get_entry(absent_key)
+        .await
+        .expect("get_entry após saturação deve suceder");
+    assert!(
+        entry_via_get.is_none(),
+        "get_entry nunca pode retornar leitura fantasma em falso positivo do filtro Bloom"
+    );
+
+    // 4. Chave existente permanece íntegra e saturação sobre chave existente falha fechado.
+    let existing_outcome = outbox
+        .lookup_entry_with_filter_diagnostics(&key_1)
+        .await
+        .expect("consulta diagnóstica de chave existente deve suceder");
+    assert!(
+        matches!(
+            existing_outcome,
+            FilterLookupOutcome::AuthoritativeHit(ref entry)
+                if entry.idempotency_key == key_1 && entry.state == EffectLedgerState::Commit
+        ),
+        "chave existente deve continuar retornando AuthoritativeHit, obtido: {existing_outcome:?}"
+    );
+    let err_existing = outbox
+        .saturate_bloom_filter_for_key(&key_1)
+        .await
+        .expect_err("saturação de falso positivo sobre chave existente deve falhar fechado");
+    assert!(
+        err_existing.to_string().contains("FAIL_CLOSED"),
+        "erro esperado com prefixo FAIL_CLOSED, obtido: {err_existing}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
+async fn outbox_wal_truncation_blocked_above_min_checkpoint_and_replication_ack_seq() {
+    use arkhe_runtime::exec_dispatch::{OutboxWalTailAnchor, ERR_UNSAFE_RECLAIM_SEQ};
+
+    let outbox_path = temp_outbox_path("db-t22-wal-truncation-barrier");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t22-19";
+    let compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 100,
+    };
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, compaction)
+            .expect("abertura do outbox com compactação sob demanda deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    // Gera 2 operações completas (Prepare->Execute + Execute->Commit = 4 registros WAL, 2 obsoletos).
+    let intent_1 = local_intent("db-t22-alice", b"req-db-t22-1");
+    let intent_2 = local_intent("db-t22-bob", b"req-db-t22-2");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    let key_2 = deterministic_idempotency_key(&intent_2);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser efetivado no outbox");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve ser efetivado no outbox");
+
+    let pre_loaded = load_outbox_file(&outbox_path).expect("carregar WAL pré-compactação");
+    assert_eq!(pre_loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(pre_loaded.entries.len(), 2);
+    assert_eq!(pre_loaded.wal_record_count, 4);
+    assert_eq!(pre_loaded.obsolete_records, 2);
+    let wal_bytes_before = fs::read(&outbox_path).expect("ler bytes originais do WAL");
+    let anchor_bytes_before = fs::read(&anchor_path).expect("ler bytes originais do sidecar");
+
+    // 1. Bloqueio quando requested_truncate_seq > checkpoint_seq (checkpoint_seq < replication_ack_seq).
+    let err_above_checkpoint = outbox
+        .compact_wal_bounded(4, 3, 10)
+        .await
+        .expect_err("truncamento WAL acima de checkpoint_seq deve falhar fechado");
+    assert!(
+        matches!(
+            &err_above_checkpoint,
+            DispatchOutboxError::UnsafeWalTruncation(msg)
+                if msg.contains("FAIL_CLOSED") && msg.contains(ERR_UNSAFE_RECLAIM_SEQ)
+        ),
+        "esperado UnsafeWalTruncation com FAIL_CLOSED e ERR_UNSAFE_RECLAIM_SEQ, obtido: {err_above_checkpoint:?}"
+    );
+    assert_eq!(
+        fs::read(&outbox_path).expect("ler WAL após bloqueio #1"),
+        wal_bytes_before,
+        "WAL em disco deve permanecer byte-a-byte intacto quando truncamento é bloqueado"
+    );
+    assert_eq!(
+        fs::read(&anchor_path).expect("ler sidecar após bloqueio #1"),
+        anchor_bytes_before,
+        "sidecar .anchor.json deve permanecer byte-a-byte intacto quando truncamento é bloqueado"
+    );
+
+    // 2. Bloqueio quando requested_truncate_seq > replication_ack_seq (replication_ack_seq < checkpoint_seq).
+    let err_above_repl = outbox
+        .compact_wal_bounded(4, 10, 2)
+        .await
+        .expect_err("truncamento WAL acima de replication_ack_seq deve falhar fechado");
+    assert!(
+        matches!(
+            &err_above_repl,
+            DispatchOutboxError::UnsafeWalTruncation(msg)
+                if msg.contains("FAIL_CLOSED") && msg.contains(ERR_UNSAFE_RECLAIM_SEQ)
+        ),
+        "esperado UnsafeWalTruncation com FAIL_CLOSED e ERR_UNSAFE_RECLAIM_SEQ, obtido: {err_above_repl:?}"
+    );
+    assert_eq!(
+        fs::read(&outbox_path).expect("ler WAL após bloqueio #2"),
+        wal_bytes_before,
+        "WAL em disco deve permanecer intacto quando replication_ack_seq segura a barreira"
+    );
+
+    // 3. Controle positivo: requested_truncate_seq == min(checkpoint_seq, replication_ack_seq) permite compactação.
+    let safe_seq = outbox.compact_wal_bounded(4, 4, 6).await.expect(
+        "truncamento WAL na fronteira segura min(checkpoint_seq, replication_ack_seq) deve suceder",
+    );
+    assert_eq!(safe_seq, 4);
+
+    let post_loaded = load_outbox_file(&outbox_path).expect("carregar WAL pós-compactação");
+    assert_eq!(post_loaded.format, OutboxStorageFormat::AppendOnlyWal);
+    assert_eq!(post_loaded.entries.len(), 2);
+    assert_eq!(post_loaded.wal_record_count, 2);
+    assert_eq!(post_loaded.obsolete_records, 0);
+
+    // 4. Reabertura do outbox pós-compactação confirma integridade das entradas e da âncora da cauda.
+    drop(executor);
+    drop(outbox);
+    let reopened = FileDurableDispatchOutbox::open_with_compaction(&outbox_path, compaction)
+        .expect("reabertura do outbox após compactação segura deve suceder");
+    assert_eq!(
+        reopened
+            .get_entry(&key_1)
+            .await
+            .expect("consultar key_1 pós-compactação")
+            .map(|e| e.state),
+        Some(EffectLedgerState::Commit)
+    );
+    assert_eq!(
+        reopened
+            .get_entry(&key_2)
+            .await
+            .expect("consultar key_2 pós-compactação")
+            .map(|e| e.state),
+        Some(EffectLedgerState::Commit)
     );
 
     server_handle.abort();

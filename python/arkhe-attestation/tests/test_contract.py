@@ -584,3 +584,156 @@ def test_sidecar_attester_ipc_rejects_oversized_response():
             RuntimeError, match="FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo"
         ):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "oversized"})
+
+
+def test_verify_attestation_signature_rejects_malleable_hex():
+    pytest.importorskip("cryptography")
+    from arkhe_attestation.solidity import (
+        DEFAULT_MODEL_ADDRESS,
+        SidecarEd25519Attester,
+        verify_attestation_signature,
+    )
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x67] * 32))
+    attester = SidecarEd25519Attester(private_key=sk)
+    att = attester.attest_transition(
+        proposal_id="hex-strict-001",
+        model_hash_before="0x" + "11" * 32,
+        model_hash_after="0x" + "22" * 32,
+        model_address=DEFAULT_MODEL_ADDRESS,
+    )
+
+    assert verify_attestation_signature(att, expected_pubkey_hex=attester.pubkey_hex) is True
+
+    sig = att.signature_hex
+    pk = att.signer_pubkey_hex
+
+    for bad_sig in (
+        f" {sig}",
+        f"{sig} ",
+        f"0x {sig}",
+        f"{sig[:64]} {sig[64:]}",
+        f"{sig[:64]}\t{sig[64:]}",
+        f"{sig[:64]}\n{sig[64:]}",
+        sig[:120] + (" " * 8),
+        sig[:120],
+        sig + "00",
+        sig.upper(),
+        "0x" + sig.upper(),
+        "0X" + sig,
+    ):
+        assert (
+            verify_attestation_signature(
+                replace(att, signature_hex=bad_sig),
+                expected_pubkey_hex=attester.pubkey_hex,
+            )
+            is False
+        )
+        assert verify_attestation_signature(replace(att, signature_hex=bad_sig)) is False
+
+    for bad_pk in (
+        f" {pk}",
+        f"{pk} ",
+        f"{pk}\t",
+        f"{pk}\n",
+        f"0x {pk}",
+        f"{pk[:32]} {pk[32:]}",
+        f"{pk[:32]}\t{pk[32:]}",
+        f"{pk[:32]}\n{pk[32:]}",
+        pk[:56] + (" " * 8),
+        pk[:60],
+        pk + "00",
+        pk.upper(),
+        "0x" + pk.upper(),
+        "0X" + pk,
+    ):
+        assert verify_attestation_signature(replace(att, signer_pubkey_hex=bad_pk)) is False
+        assert (
+            verify_attestation_signature(
+                replace(att, signer_pubkey_hex=bad_pk),
+                expected_pubkey_hex=attester.pubkey_hex,
+            )
+            is False
+        )
+        assert verify_attestation_signature(att, expected_pubkey_hex=bad_pk) is False
+
+    assert (
+        verify_attestation_signature(
+            replace(att, proposal_digest_hex="0x" + att.proposal_digest_hex[2:].upper()),
+            expected_pubkey_hex=attester.pubkey_hex,
+        )
+        is False
+    )
+
+
+def test_parse_ed25519_signature_hex_rejects_whitespace_and_uppercase():
+    pytest.importorskip("cryptography")
+    from arkhe_attestation.solidity import _parse_ed25519_signature_hex
+
+    valid_sig_hex = "ab" * 64
+    assert _parse_ed25519_signature_hex(valid_sig_hex) == bytes([0xAB] * 64)
+    assert _parse_ed25519_signature_hex("0x" + valid_sig_hex) == bytes([0xAB] * 64)
+
+    for bad_sig in (
+        "0x" + ("aa" * 30) + (" " * 8) + ("bb" * 30),
+        ("aa" * 30) + (" " * 8) + ("bb" * 30),
+        ("aa" * 31) + "\t\t\t\t" + ("bb" * 31),
+        ("aa" * 31) + "\n\r\x0b\x0c" + ("bb" * 31),
+        "0x" + ("aa" * 30) + ("\t" * 4) + ("\n" * 4) + ("bb" * 30),
+        "0x " + ("aa" * 63) + "a",
+        ("aa" * 32) + " " + ("bb" * 32),
+        " " + valid_sig_hex,
+        valid_sig_hex + "\n",
+        "\t0x" + valid_sig_hex,
+        "",
+        "0x",
+        "aa" * 60,
+        "aa" * 63,
+        "aa" * 65,
+        "zz" + ("aa" * 63),
+        "aa" * 63 + "çç",
+        "0x" + ("AA" * 64),
+        "AA" * 64,
+        "0X" + valid_sig_hex,
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _parse_ed25519_signature_hex(bad_sig)
+
+
+def test_parse_ed25519_pubkey_hex_rejects_whitespace_and_uppercase():
+    pytest.importorskip("cryptography")
+    from arkhe_attestation.solidity import _parse_ed25519_pubkey_hex
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x68] * 32))
+    pk_bytes = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    pk_hex = pk_bytes.hex()
+
+    assert _parse_ed25519_pubkey_hex(pk_hex) == pk_bytes
+    assert _parse_ed25519_pubkey_hex("0x" + pk_hex) == pk_bytes
+
+    for bad_pk in (
+        "0x" + ("aa" * 14) + (" " * 8) + ("bb" * 14),
+        ("11" * 14) + (" " * 8) + ("22" * 14),
+        ("11" * 15) + "\t\n\r\x0c" + ("22" * 15),
+        "0x " + ("11" * 31) + "1",
+        f"{pk_hex[:32]} {pk_hex[32:]}",
+        f"{pk_hex[:32]}\t{pk_hex[32:]}",
+        f"{pk_hex[:32]}\n{pk_hex[32:]}",
+        f" {pk_hex}",
+        f"{pk_hex}\n",
+        f"{pk_hex}\r\n",
+        "",
+        "0x",
+        "11" * 30,
+        "11" * 31,
+        "11" * 33,
+        "gg" + ("11" * 31),
+        pk_hex.upper(),
+        "0x" + pk_hex.upper(),
+        "0X" + pk_hex,
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _parse_ed25519_pubkey_hex(bad_pk)

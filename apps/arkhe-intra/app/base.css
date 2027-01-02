@@ -123,6 +123,307 @@
 }
 
 /* =====================================================================
+   Top Bar Epistêmica e Paleta de Comandos (Cmd/Ctrl+K) — WCAG 2.2 AA
+   ===================================================================== */
+
+.epistemic-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+}
+
+.epistemic-topbar__pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.epistemic-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.epistemic-badge__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-md);
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.epistemic-badge--verified {
+  background: var(--status-verified-bg);
+  color: var(--status-verified-fg);
+  border-color: var(--status-verified-border);
+}
+
+.epistemic-badge--warning {
+  background: var(--status-partial-bg);
+  color: var(--status-partial-fg);
+  border-color: var(--status-partial-border);
+}
+
+.epistemic-badge--error {
+  background: var(--status-error-bg);
+  color: var(--status-error-fg);
+  border-color: var(--status-error-border);
+}
+
+.epistemic-authority-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-low);
+  color: var(--arkhe-on-surface);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.epistemic-command-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-input-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.epistemic-command-trigger:hover {
+  background: var(--arkhe-surface-low);
+  border-color: var(--arkhe-primary);
+}
+
+.epistemic-command-trigger:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
+}
+
+.epistemic-command-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-low);
+  color: var(--arkhe-on-surface);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+  line-height: 1.2;
+}
+
+.command-palette-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.command-palette-dialog {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100dvh - 104px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  overflow: hidden;
+}
+
+.command-palette-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--arkhe-border);
+}
+
+.command-palette-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.command-palette-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--arkhe-on-surface);
+}
+
+.command-palette-subtitle {
+  margin: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+  color: var(--arkhe-on-surface-variant, var(--arkhe-on-surface));
+  overflow-wrap: anywhere;
+}
+
+.command-palette-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-low);
+  color: var(--arkhe-on-surface);
+}
+
+.command-palette-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--arkhe-on-surface);
+  font-size: 0.9375rem;
+  outline: none;
+}
+
+.command-palette-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--status-error-border);
+  background: var(--status-error-bg);
+  color: var(--status-error-fg);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.command-palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  overflow-y: auto;
+}
+
+.command-palette-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--arkhe-on-surface);
+  text-align: left;
+  cursor: pointer;
+}
+
+.command-palette-option--active,
+.command-palette-option:hover {
+  border-color: var(--arkhe-primary);
+  background: var(--arkhe-surface-low);
+}
+
+.command-palette-option:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+}
+
+.command-palette-option[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.command-palette-option__main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.command-palette-option__label {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--arkhe-on-surface);
+}
+
+.command-palette-option__desc {
+  font-size: 0.75rem;
+  color: var(--arkhe-on-surface-variant, var(--arkhe-on-surface));
+}
+
+.command-palette-option__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.command-palette-category {
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.command-palette-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+  background: var(--status-error-bg);
+  color: var(--status-error-fg);
+  border: 1px solid var(--status-error-border);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.command-palette-empty {
+  margin: 0;
+  padding: 16px;
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--arkhe-on-surface);
+}
+
+/* =====================================================================
    Home: Cards interativos de métricas (.metrics > a.metric-card)
    WCAG 2.2 SC 1.4.11 (>= 3:1), SC 2.4.7 / 2.4.11 e SC 2.5.8 (>= 24px)
    ===================================================================== */

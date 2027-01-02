@@ -16,6 +16,10 @@ use crate::{
 };
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
+    pqc_auth::{
+        sign_hybrid_ed25519_ml_dsa_65, sign_ml_dsa_65, verify_hybrid_ed25519_ml_dsa_65,
+        verify_ml_dsa_65, PqcAuthProfile, TokenAlg, FIPS204_CTX_AUTH_AP2_JWS_V1, MLDSA65_PK_LEN,
+    },
     Digest32,
 };
 use arkhe_runtime_client::{
@@ -198,10 +202,19 @@ struct VerifiedSdJwt {
     claims: Map<String, Value>,
 }
 
-fn verify_eddsa_jws(
+/// Chave pública cripto-ágil de verificação JWS AP2 (`Ed25519`, `ML-DSA-65` ou híbrida).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ap2JwsVerifyingKey {
+    pub ed25519: Option<[u8; 32]>,
+    pub ml_dsa_65: Option<Vec<u8>>,
+}
+
+fn verify_jws_with_profile(
     compact: &str,
-    expected_key: &[u8; 32],
+    expected_key: &Ap2JwsVerifyingKey,
     allowed_typs: &[&str],
+    profile: &PqcAuthProfile,
+    now: i64,
 ) -> Result<Map<String, Value>, String> {
     let parts: Vec<&str> = compact.split('.').collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
@@ -210,9 +223,15 @@ fn verify_eddsa_jws(
     let header_bytes = b64url_decode(parts[0])?;
     let header: Map<String, Value> =
         serde_json::from_slice(&header_bytes).map_err(|_| "JSON de cabeçalho JWS inválido")?;
-    if header.get("alg").and_then(Value::as_str) != Some("EdDSA") {
-        return Err("algoritmo JWS não suportado; EdDSA é obrigatório".into());
-    }
+    let alg_str = header
+        .get("alg")
+        .and_then(Value::as_str)
+        .ok_or("algoritmo JWS ausente")?;
+    let alg = TokenAlg::from_jws_alg(alg_str)
+        .map_err(|_| format!("algoritmo JWS não suportado: {alg_str}"))?;
+    profile
+        .enforce_algorithm(alg, None, now)
+        .map_err(|e| format!("algoritmo JWS rejeitado pela política PQC: {e}"))?;
     if !allowed_typs.is_empty() {
         let typ = header
             .get("typ")
@@ -223,13 +242,55 @@ fn verify_eddsa_jws(
         }
     }
     let sig_bytes = b64url_decode(parts[2])?;
-    let sig = Signature::from_slice(&sig_bytes)
-        .map_err(|_| "comprimento de assinatura Ed25519 inválido")?;
-    let vk = VerifyingKey::from_bytes(expected_key)
-        .map_err(|_| "chave pública Ed25519 de verificação inválida")?;
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    vk.verify_strict(signing_input.as_bytes(), &sig)
-        .map_err(|_| "falha na verificação da assinatura Ed25519 do JWS")?;
+    match alg {
+        TokenAlg::ED25519_LEGACY_PRE_2028 => {
+            let expected_ed = expected_key
+                .ed25519
+                .as_ref()
+                .ok_or("chave pública Ed25519 ausente para JWS EdDSA")?;
+            let sig = Signature::from_slice(&sig_bytes)
+                .map_err(|_| "comprimento de assinatura Ed25519 inválido")?;
+            let vk = VerifyingKey::from_bytes(expected_ed)
+                .map_err(|_| "chave pública Ed25519 de verificação inválida")?;
+            vk.verify_strict(signing_input.as_bytes(), &sig)
+                .map_err(|_| "falha na verificação da assinatura Ed25519 do JWS")?;
+        }
+        TokenAlg::HYBRID_ED25519_ML_DSA_65 => {
+            let expected_ed = expected_key
+                .ed25519
+                .as_ref()
+                .ok_or("chave pública Ed25519 ausente para JWS híbrido")?;
+            let expected_pqc = expected_key
+                .ml_dsa_65
+                .as_deref()
+                .ok_or("chave pública ML-DSA-65 ausente para JWS híbrido")?;
+            verify_hybrid_ed25519_ml_dsa_65(
+                expected_ed,
+                expected_pqc,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_AP2_JWS_V1,
+            )
+            .map_err(|e| format!("falha na verificação híbrida do JWS: {e}"))?;
+        }
+        TokenAlg::ML_DSA_65 => {
+            let expected_pqc = expected_key
+                .ml_dsa_65
+                .as_deref()
+                .ok_or("chave pública ML-DSA-65 ausente para JWS ML-DSA-65")?;
+            verify_ml_dsa_65(
+                expected_pqc,
+                signing_input.as_bytes(),
+                &sig_bytes,
+                FIPS204_CTX_AUTH_AP2_JWS_V1,
+            )
+            .map_err(|e| format!("falha na verificação ML-DSA-65 do JWS: {e}"))?;
+        }
+        TokenAlg::RS256_EXTERNAL_IDP_TRANSITIONAL => {
+            return Err("RS256 não é aceito em JWS AP2".into());
+        }
+    }
     let payload_bytes = b64url_decode(parts[1])?;
     serde_json::from_slice(&payload_bytes).map_err(|_| "JSON de payload JWS inválido".into())
 }
@@ -251,30 +312,70 @@ fn peek_jws_iss(compact: &str) -> Result<String, String> {
     Ok(iss.to_owned())
 }
 
-fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], String> {
+fn extract_holder_verifying_key(
+    payload: &Map<String, Value>,
+) -> Result<Ap2JwsVerifyingKey, String> {
     let jwk = payload
         .get("cnf")
         .and_then(Value::as_object)
         .and_then(|cnf| cnf.get("jwk"))
         .and_then(Value::as_object)
         .ok_or("chave de vinculação do titular cnf.jwk ausente")?;
-    if jwk.get("kty").and_then(Value::as_str) != Some("OKP")
-        || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519")
-    {
-        return Err("cnf.jwk deve ser OKP/Ed25519".into());
+    let kty = jwk.get("kty").and_then(Value::as_str).unwrap_or("");
+    let crv = jwk.get("crv").and_then(Value::as_str).unwrap_or("");
+    match (kty, crv) {
+        ("OKP", "Ed25519") => {
+            let x = jwk
+                .get("x")
+                .and_then(Value::as_str)
+                .ok_or("campo cnf.jwk.x ausente")?;
+            let raw = b64url_decode(x)?;
+            let ed25519: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".to_string())?;
+            let ml_dsa_65 = match jwk.get("mldsa65_pk").and_then(Value::as_str) {
+                Some(b64) => {
+                    let pk = b64url_decode(b64)?;
+                    if pk.len() != MLDSA65_PK_LEN {
+                        return Err(format!(
+                            "cnf.jwk.mldsa65_pk deve decodificar para {MLDSA65_PK_LEN} bytes"
+                        ));
+                    }
+                    Some(pk)
+                }
+                None => None,
+            };
+            Ok(Ap2JwsVerifyingKey {
+                ed25519: Some(ed25519),
+                ml_dsa_65,
+            })
+        }
+        ("AKP", "ML-DSA-65") => {
+            let pub_b64 = jwk
+                .get("pub")
+                .or_else(|| jwk.get("mldsa65_pk"))
+                .and_then(Value::as_str)
+                .ok_or("campo cnf.jwk.pub ausente para ML-DSA-65")?;
+            let pk = b64url_decode(pub_b64)?;
+            if pk.len() != MLDSA65_PK_LEN {
+                return Err(format!(
+                    "cnf.jwk.pub deve decodificar para {MLDSA65_PK_LEN} bytes"
+                ));
+            }
+            Ok(Ap2JwsVerifyingKey {
+                ed25519: None,
+                ml_dsa_65: Some(pk),
+            })
+        }
+        _ => Err("cnf.jwk deve ser OKP/Ed25519 (opcionalmente híbrido) ou AKP/ML-DSA-65".into()),
     }
-    let x = jwk
-        .get("x")
-        .and_then(Value::as_str)
-        .ok_or("campo cnf.jwk.x ausente")?;
-    let raw = b64url_decode(x)?;
-    raw.try_into()
-        .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".into())
 }
 
 fn verify_sd_jwt(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
+    trusted_issuer_mldsa65: &BTreeMap<String, Vec<u8>>,
+    profile: &PqcAuthProfile,
     expected_aud: &str,
     now: i64,
 ) -> Result<VerifiedSdJwt, String> {
@@ -293,13 +394,21 @@ fn verify_sd_jwt(
     let disclosures = &segments[1..segments.len() - 1];
 
     let iss = peek_jws_iss(issuer_jwt)?;
-    let issuer_key = trusted_issuers
-        .get(&iss)
-        .ok_or_else(|| format!("emissor SD-JWT não confiável: {iss}"))?;
-    let payload = verify_eddsa_jws(
+    let issuer_ed = trusted_issuers.get(&iss).copied();
+    let issuer_pqc = trusted_issuer_mldsa65.get(&iss).cloned();
+    if issuer_ed.is_none() && issuer_pqc.is_none() {
+        return Err(format!("emissor SD-JWT não confiável: {iss}"));
+    }
+    let issuer_key = Ap2JwsVerifyingKey {
+        ed25519: issuer_ed,
+        ml_dsa_65: issuer_pqc,
+    };
+    let payload = verify_jws_with_profile(
         issuer_jwt,
-        issuer_key,
+        &issuer_key,
         &["dc+sd-jwt", "sd+jwt", "ap2+sd-jwt"],
+        profile,
+        now,
     )?;
 
     let vct = payload
@@ -395,8 +504,8 @@ fn verify_sd_jwt(
     }
 
     // Verify Key Binding JWT (kb+jwt) over the exact presentation prefix ending with '~'.
-    let holder_key = extract_holder_ed25519_key(&payload)?;
-    let kb_payload = verify_eddsa_jws(kb_jwt, &holder_key, &["kb+jwt"])?;
+    let holder_key = extract_holder_verifying_key(&payload)?;
+    let kb_payload = verify_jws_with_profile(kb_jwt, &holder_key, &["kb+jwt"], profile, now)?;
     let kb_aud = kb_payload
         .get("aud")
         .and_then(Value::as_str)
@@ -772,7 +881,10 @@ pub struct Ap2RoleVerifier {
     role_id: String,
     role_signer: Arc<dyn WerSigner>,
     trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
+    trusted_issuer_mldsa65_keys: BTreeMap<String, Vec<u8>>,
     trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
+    trusted_checkout_mldsa65_keys: BTreeMap<String, Vec<u8>>,
+    pqc_profile: PqcAuthProfile,
     challenge_ttl_secs: i64,
     /// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
@@ -828,10 +940,49 @@ impl Ap2RoleVerifier {
             role_id,
             role_signer,
             trusted_issuer_keys,
+            trusted_issuer_mldsa65_keys: BTreeMap::new(),
             trusted_checkout_keys,
+            trusted_checkout_mldsa65_keys: BTreeMap::new(),
+            pqc_profile: PqcAuthProfile::transitional(),
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
             nonce_store,
         })
+    }
+
+    /// Configura o perfil de transição PQC ([`PqcAuthProfile`]) para verificação de JWS/SD-JWT AP2.
+    pub fn with_pqc_profile(mut self, profile: PqcAuthProfile) -> Self {
+        self.pqc_profile = profile;
+        self
+    }
+
+    /// Registra uma chave pública ML-DSA-65 confiável para um emissor SD-JWT AP2.
+    pub fn with_trusted_issuer_mldsa65_key(
+        mut self,
+        iss: impl Into<String>,
+        pk: Vec<u8>,
+    ) -> Result<Self, String> {
+        if pk.len() != MLDSA65_PK_LEN {
+            return Err(format!(
+                "chave pública ML-DSA-65 do emissor deve ter {MLDSA65_PK_LEN} bytes"
+            ));
+        }
+        self.trusted_issuer_mldsa65_keys.insert(iss.into(), pk);
+        Ok(self)
+    }
+
+    /// Registra uma chave pública ML-DSA-65 confiável para um emissor `checkout_jwt` AP2.
+    pub fn with_trusted_checkout_mldsa65_key(
+        mut self,
+        iss: impl Into<String>,
+        pk: Vec<u8>,
+    ) -> Result<Self, String> {
+        if pk.len() != MLDSA65_PK_LEN {
+            return Err(format!(
+                "chave pública ML-DSA-65 do checkout deve ter {MLDSA65_PK_LEN} bytes"
+            ));
+        }
+        self.trusted_checkout_mldsa65_keys.insert(iss.into(), pk);
+        Ok(self)
     }
 
     pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
@@ -930,6 +1081,8 @@ impl Ap2RoleVerifier {
         let closed = verify_sd_jwt(
             &req.closed_sd_jwt,
             &self.trusted_issuer_keys,
+            &self.trusted_issuer_mldsa65_keys,
+            &self.pqc_profile,
             &self.role_id,
             req.now,
         )?;
@@ -941,6 +1094,8 @@ impl Ap2RoleVerifier {
                 let open = verify_sd_jwt(
                     open_token,
                     &self.trusted_issuer_keys,
+                    &self.trusted_issuer_mldsa65_keys,
+                    &self.pqc_profile,
                     &self.role_id,
                     req.now,
                 )?;
@@ -955,11 +1110,25 @@ impl Ap2RoleVerifier {
 
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
         let checkout_iss = peek_jws_iss(&req.checkout_jwt)?;
-        let checkout_key = self
-            .trusted_checkout_keys
+        let checkout_ed = self.trusted_checkout_keys.get(&checkout_iss).copied();
+        let checkout_pqc = self
+            .trusted_checkout_mldsa65_keys
             .get(&checkout_iss)
-            .ok_or_else(|| format!("emissor de checkout não confiável: {checkout_iss}"))?;
-        let checkout_claims = verify_eddsa_jws(&req.checkout_jwt, checkout_key, &[])?;
+            .cloned();
+        if checkout_ed.is_none() && checkout_pqc.is_none() {
+            return Err(format!("emissor de checkout não confiável: {checkout_iss}"));
+        }
+        let checkout_key = Ap2JwsVerifyingKey {
+            ed25519: checkout_ed,
+            ml_dsa_65: checkout_pqc,
+        };
+        let checkout_claims = verify_jws_with_profile(
+            &req.checkout_jwt,
+            &checkout_key,
+            &[],
+            &self.pqc_profile,
+            req.now,
+        )?;
         let checkout_sha256 = sha256(req.checkout_jwt.as_bytes());
 
         // Extract payment execution fields strictly from verified SD-JWT claims.
@@ -1743,6 +1912,66 @@ pub fn sign_eddsa_jws(
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
+/// Assina um JWS compacto no perfil híbrido `Ed25519+ML-DSA-65` sob [`FIPS204_CTX_AUTH_AP2_JWS_V1`].
+pub fn sign_hybrid_jws(
+    typ: Option<&str>,
+    payload: &Value,
+    ed25519_key: &SigningKey,
+    mldsa65_sk: &[u8],
+) -> Result<String, String> {
+    let mut header = Map::new();
+    header.insert(
+        "alg".into(),
+        Value::String(TokenAlg::HYBRID_ED25519_ML_DSA_65.jws_alg().into()),
+    );
+    if let Some(t) = typ {
+        header.insert("typ".into(), Value::String(t.into()));
+    }
+    let header_b64 = b64url_encode(
+        &serde_json::to_vec(&Value::Object(header)).map_err(|e| format!("header encode: {e}"))?,
+    );
+    let payload_b64 =
+        b64url_encode(&serde_json::to_vec(payload).map_err(|e| format!("payload encode: {e}"))?);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let sig = sign_hybrid_ed25519_ml_dsa_65(
+        &ed25519_key.to_bytes(),
+        mldsa65_sk,
+        signing_input.as_bytes(),
+        FIPS204_CTX_AUTH_AP2_JWS_V1,
+    )
+    .map_err(|e| format!("falha ao assinar JWS híbrido: {e}"))?;
+    Ok(format!("{signing_input}.{}", b64url_encode(&sig)))
+}
+
+/// Assina um JWS compacto em `ML-DSA-65` puro sob [`FIPS204_CTX_AUTH_AP2_JWS_V1`].
+pub fn sign_ml_dsa_65_jws(
+    typ: Option<&str>,
+    payload: &Value,
+    mldsa65_sk: &[u8],
+) -> Result<String, String> {
+    let mut header = Map::new();
+    header.insert(
+        "alg".into(),
+        Value::String(TokenAlg::ML_DSA_65.jws_alg().into()),
+    );
+    if let Some(t) = typ {
+        header.insert("typ".into(), Value::String(t.into()));
+    }
+    let header_b64 = b64url_encode(
+        &serde_json::to_vec(&Value::Object(header)).map_err(|e| format!("header encode: {e}"))?,
+    );
+    let payload_b64 =
+        b64url_encode(&serde_json::to_vec(payload).map_err(|e| format!("payload encode: {e}"))?);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let sig = sign_ml_dsa_65(
+        mldsa65_sk,
+        signing_input.as_bytes(),
+        FIPS204_CTX_AUTH_AP2_JWS_V1,
+    )
+    .map_err(|e| format!("falha ao assinar JWS ML-DSA-65: {e}"))?;
+    Ok(format!("{signing_input}.{}", b64url_encode(&sig)))
+}
+
 /// Build an RFC 9901 selective disclosure string (`base64url([salt, name, value])`) and its SHA-256 digest.
 pub fn make_sd_disclosure(
     salt: &str,
@@ -1826,5 +2055,39 @@ mod pgbouncer_pool_tests {
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "PgAp2NonceStore deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
         );
+    }
+
+    #[test]
+    fn ap2_jws_accepts_hybrid_and_mldsa65_and_rejects_ed25519_under_pqc_strict() {
+        let ed_sk = SigningKey::from_bytes(&[0x41u8; 32]);
+        let ed_pk = ed_sk.verifying_key().to_bytes();
+        let (pqc_pk, pqc_sk) = arkhe_core::pqc_auth::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+        let payload = serde_json::json!({
+            "iss": "https://checkout.arkhe.cloud",
+            "payee": "merchant-1",
+            "currency": "BRL",
+            "amount_minor": 1000
+        });
+        let vk = Ap2JwsVerifyingKey {
+            ed25519: Some(ed_pk),
+            ml_dsa_65: Some(pqc_pk),
+        };
+        let strict = PqcAuthProfile::pqc_strict();
+        let now = 1_830_297_700;
+
+        let hybrid = sign_hybrid_jws(Some("ap2+sd-jwt"), &payload, &ed_sk, &pqc_sk).unwrap();
+        let claims_h =
+            verify_jws_with_profile(&hybrid, &vk, &["ap2+sd-jwt"], &strict, now).unwrap();
+        assert_eq!(claims_h["payee"], "merchant-1");
+
+        let mldsa = sign_ml_dsa_65_jws(Some("ap2+sd-jwt"), &payload, &pqc_sk).unwrap();
+        let claims_p = verify_jws_with_profile(&mldsa, &vk, &["ap2+sd-jwt"], &strict, now).unwrap();
+        assert_eq!(claims_p["currency"], "BRL");
+
+        // Ed25519 isolado deve falhar fechado sob pqc_strict.
+        let legacy = sign_eddsa_jws(Some("ap2+sd-jwt"), &payload, &ed_sk).unwrap();
+        let err = verify_jws_with_profile(&legacy, &vk, &["ap2+sd-jwt"], &strict, now)
+            .expect_err("EdDSA isolado deve falhar fechado sob pqc_strict");
+        assert!(err.contains("pqc_strict"));
     }
 }

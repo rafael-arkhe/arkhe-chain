@@ -135,9 +135,10 @@ def export_salesforce_bundle(
     cosign_bundle_path: str | None = None,
     executed_at_utc: str | None = None,
 ) -> dict[str, Any]:
-    raw = json.loads(validation_json_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Salesforce validation.json must be a JSON object")
+    raw = ev.loads_strict_json_object(
+        validation_json_path.read_text(encoding="utf-8"),
+        context=str(validation_json_path),
+    )
     assessment = raw.get("assessment", {}) if isinstance(raw.get("assessment"), dict) else {}
 
     sandbox_org_id = str(raw.get("sandbox_org_id") or "")
@@ -257,9 +258,10 @@ def export_podman_bundle(
     cosign_bundle_path: str | None = None,
     executed_at_utc: str | None = None,
 ) -> dict[str, Any]:
-    raw = json.loads(report_json_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Podman verification report must be a JSON object")
+    raw = ev.loads_strict_json_object(
+        report_json_path.read_text(encoding="utf-8"),
+        context=str(report_json_path),
+    )
 
     vectors = raw.get("vectors", [])
     if isinstance(vectors, list) and vectors:
@@ -435,7 +437,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.out.write_text(
+        json.dumps(bundle, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     print(
         f"PASS: exported verified {args.kind} ledger bundle to {args.out} (payload_sha256={verify_res['payload_sha256']})"
     )

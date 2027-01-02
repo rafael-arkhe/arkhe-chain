@@ -1,5 +1,10 @@
 """Pacote governado de validação quântica, QEC [[5,1,3]], estimadores S2 e síntese Grover do Arkhe."""
 
+from arkhe_rf.quantum_envelope import (
+    compute_provenance_payload_sha256,
+    validate_quantum_execution_envelope,
+)
+
 from arkhe_quantum_validator.circuit_513_encoding import (
     QEC_513_BACKEND_NAME,
     QEC_513_EXECUTION_REGIME,
@@ -54,8 +59,6 @@ from arkhe_quantum_validator.grover_corrected import (
     run_grover,
 )
 from arkhe_quantum_validator.statevector_oracle import (
-    DEFAULT_QAOA_C4_EDGES,
-    DEFAULT_VQE_H2_HAMILTONIAN,
     ORACLE_BACKEND_NAME,
     ORACLE_EXECUTION_REGIME,
     ORACLE_PROVIDER,
@@ -72,13 +75,9 @@ from arkhe_quantum_validator.statevector_oracle import (
     StatevectorOracleProtocol,
     build_bloch_circuit,
     build_oracle_envelope,
-    build_qaoa_circuit,
     build_qft_circuit,
     build_qrng_circuit,
     build_teleportation_circuit,
-    build_vqe_ansatz_circuit,
-    compute_oracle_provenance_payload_sha256,
-    validate_oracle_envelope,
 )
 from arkhe_quantum_validator.validator_v3 import QuantumResilienceValidatorV3
 from arkhe_quantum_validator.variational_benchmarks import (
@@ -111,10 +110,8 @@ __all__ = [
     "CatalogBenchmarkResult",
     "CircuitSpec",
     "DEFAULT_MAXCUT_4V_EDGES",
-    "DEFAULT_QAOA_C4_EDGES",
     "DEFAULT_QAOA_MIN_APPROXIMATION_RATIO",
     "DEFAULT_SEED",
-    "DEFAULT_VQE_H2_HAMILTONIAN",
     "DEFAULT_VQE_TOLERANCE",
     "EMULATOR_513_OPENQASM3",
     "EMULATOR_BACKEND_NAME",
@@ -165,18 +162,16 @@ __all__ = [
     "build_h2_sto3g_2q_hamiltonian",
     "build_ising_1d_2q_hamiltonian",
     "build_oracle_envelope",
-    "build_qaoa_circuit",
     "build_qaoa_maxcut_circuit",
     "build_qft_circuit",
     "build_qrng_circuit",
     "build_readout_mitigation_matrix_per_basis",
     "build_teleportation_circuit",
-    "build_vqe_ansatz_circuit",
     "build_vqe_hardware_efficient_ansatz",
     "circuit_513_to_openqasm3",
     "collect_shadows_batch",
     "collect_shadows_numpy",
-    "compute_oracle_provenance_payload_sha256",
+    "compute_provenance_payload_sha256",
     "estimate_S2",
     "estimate_purity_randomized_pauli",
     "estimate_s2_v2_2",
@@ -195,7 +190,7 @@ __all__ = [
     "run_grover",
     "run_qaoa_maxcut_benchmark",
     "run_vqe_benchmark",
-    "validate_oracle_envelope",
+    "validate_quantum_execution_envelope",
     "verify_513_stabilizers",
     "verify_state",
 ]

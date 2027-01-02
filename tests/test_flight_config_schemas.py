@@ -19,6 +19,7 @@ import copy
 import json
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ NORMALIZER_SCRIPT = ROOT / "scripts" / "flight_config_normalizer.py"
 
 sys.path.insert(0, str(ROOT))
 from scripts import flight_config_normalizer as normalizer  # noqa: E402
+from scripts import verify_fpv_gate_parity as parity_verifier  # noqa: E402
 
 VALID_BETAFLIGHT_DIFF_ALL = """\
 # diff all
@@ -109,6 +111,7 @@ def test_all_flight_config_schemas_are_valid_draft_2020_12_and_strictly_closed()
         normalizer.FC_PROFILE_SCHEMA,
         normalizer.RADIO_PROFILE_SCHEMA,
         normalizer.BUNDLE_SCHEMA,
+        normalizer.PARITY_VECTORS_SCHEMA,
     }
     assert {p.name for p in schema_files} == expected
 
@@ -344,8 +347,10 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
     base_diff = bundle["base_valid_diff_all"]
     diff_vectors = bundle["diff_all_vectors"]
     radio_vectors = bundle["radio_profile_vectors"]
+    bundle_vectors = bundle["bundle_vectors"]
     assert diff_vectors, "Contrato canônico deve conter vetores de diff all."
     assert radio_vectors, "Contrato canônico deve conter vetores de perfil de rádio ELRS."
+    assert bundle_vectors, "Contrato canônico deve conter vetores de acoplamento FC↔Rádio."
 
     for vec in diff_vectors:
         vec_id = vec["id"]
@@ -401,6 +406,78 @@ def test_normalizer_parity_with_canonical_vectors() -> None:
                 forged_errors = normalizer.validate_profile(forged, normalizer.RADIO_PROFILE_SCHEMA)
                 assert forged_errors, (
                     f"[{vec_id}] schema deve rejeitar mesmo com major_version_match adulterado."
+                )
+        else:
+            pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
+
+    base_fc_profile = normalizer.normalize_diff_all(base_diff)
+    base_radio_profile = _valid_radio_profile()
+    base_bench_safety = {
+        "props_removed": True,
+        "smoke_stopper_used": True,
+        "vtx_antenna_connected": True,
+        "failsafe_bench_verified": True,
+    }
+
+    for vec in bundle_vectors:
+        vec_id = vec["id"]
+        fc_profile = copy.deepcopy(base_fc_profile)
+        radio_profile = copy.deepcopy(base_radio_profile)
+
+        if "fc_arm_range" in vec:
+            start, end = vec["fc_arm_range"]
+            fc_profile["modes"]["arm"]["range_start"] = start
+            fc_profile["modes"]["arm"]["range_end"] = end
+        if "fc_additional_mode_range" in vec:
+            start, end = vec["fc_additional_mode_range"]
+            fc_profile["modes"]["additional_modes"][0]["range_start"] = start
+            fc_profile["modes"]["additional_modes"][0]["range_end"] = end
+        if "fc_source_format" in vec:
+            fc_profile["source_format"] = vec["fc_source_format"]
+        if "fc_serial_rx_uarts" in vec:
+            fc_profile["receiver"]["serial_rx_uarts"] = vec["fc_serial_rx_uarts"]
+        for field_name in vec.get("fc_delete_fields", []):
+            fc_profile.pop(field_name, None)
+        if "radio_arm_switch" in vec:
+            radio_profile["arm_switch"].update(vec["radio_arm_switch"])
+
+        bundle_payload = {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": fc_profile,
+            "radio": radio_profile,
+            "bench_safety": copy.deepcopy(base_bench_safety),
+        }
+
+        expected = vec["expected"]
+        if expected == "parse_error":
+            raw_bundle = json.dumps(bundle_payload, ensure_ascii=False)
+            if "raw_json_prefix" in vec:
+                raw_bundle = vec["raw_json_prefix"] + raw_bundle
+            if "raw_json_replace" in vec:
+                old, new = vec["raw_json_replace"]
+                assert old in raw_bundle, f"[{vec_id}] trecho alvo ausente no JSON base: {old!r}"
+                raw_bundle = raw_bundle.replace(old, new, 1)
+            with pytest.raises(normalizer.FlightConfigValidationError) as exc_info:
+                normalizer._parse_strict_json_bundle(raw_bundle)
+            assert "FAIL_CLOSED" in str(exc_info.value), (
+                f"[{vec_id}] erro F0.1 de parsing deve ser fail-closed: {exc_info.value}"
+            )
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert needle in str(exc_info.value), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {exc_info.value}"
+                )
+            continue
+
+        errors = normalizer.validate_profile(bundle_payload, normalizer.BUNDLE_SCHEMA)
+        if expected == "valid":
+            assert errors == [], f"[{vec_id}] pacote integrado válido rejeitado: {errors}"
+        elif expected == "schema_error":
+            assert errors, f"[{vec_id}] pacote integrado inseguro aceito com errors=[]."
+            needle = vec.get("expected_error_substring")
+            if needle:
+                assert any(needle in err for err in errors), (
+                    f"[{vec_id}] esperado erro contendo {needle!r}, obtido: {errors}"
                 )
         else:
             pytest.fail(f"[{vec_id}] resultado esperado desconhecido: {expected!r}")
@@ -668,3 +745,839 @@ def test_validate_profile_rejects_inverted_lipo_thresholds_and_arm_range() -> No
     bundle_errors = normalizer.validate_profile(bundle_inverted, normalizer.BUNDLE_SCHEMA)
     assert bundle_errors
     assert any("flight_controller.battery.warning_cell_voltage" in err for err in bundle_errors)
+
+
+def test_cli_validate_bundle_fails_closed_on_arm_coupling_mismatch(tmp_path: Path) -> None:
+    valid_bundle: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    valid_file = tmp_path / "valid_bundle.json"
+    valid_file.write_text(json.dumps(valid_bundle, indent=2), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(valid_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    parsed = json.loads(ok_proc.stdout)
+    assert parsed["schema_version"] == "arkhe.flight-config.bundle.v1"
+
+    stdin_ok = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=json.dumps(valid_bundle),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stdin_ok.returncode == 0, stdin_ok.stderr
+
+    # 1. armed_us fora da faixa ativa do FC ([1800, 2100] vs armed_us=1750)
+    mismatch_armed = copy.deepcopy(valid_bundle)
+    mismatch_armed["flight_controller"]["modes"]["arm"]["range_start"] = 1800
+    mismatch_armed["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    mismatch_armed["radio"]["arm_switch"]["armed_us"] = 1750
+    mismatch_armed_file = tmp_path / "mismatch_armed_bundle.json"
+    mismatch_armed_file.write_text(json.dumps(mismatch_armed, indent=2), encoding="utf-8")
+
+    fail_armed = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(mismatch_armed_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_armed.returncode != 0
+    assert "FAIL_CLOSED:" in fail_armed.stderr
+    assert "bundle.arm_coupling" in fail_armed.stderr
+
+    # 2. disarmed_us dentro da faixa ativa do FC ([900, 2100] vs disarmed_us=1000)
+    mismatch_disarmed = copy.deepcopy(valid_bundle)
+    mismatch_disarmed["flight_controller"]["modes"]["arm"]["range_start"] = 900
+    mismatch_disarmed["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    mismatch_disarmed["radio"]["arm_switch"]["disarmed_us"] = 1000
+    mismatch_disarmed_file = tmp_path / "mismatch_disarmed_bundle.json"
+    mismatch_disarmed_file.write_text(json.dumps(mismatch_disarmed, indent=2), encoding="utf-8")
+
+    fail_disarmed = subprocess.run(
+        [
+            sys.executable,
+            str(NORMALIZER_SCRIPT),
+            str(mismatch_disarmed_file),
+            "--validate-bundle",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_disarmed.returncode != 0
+    assert "FAIL_CLOSED:" in fail_disarmed.stderr
+    assert "bundle.arm_coupling" in fail_disarmed.stderr
+
+    # 3. JSON malformado e flags mutuamente exclusivas devem falhar fechado
+    bad_json_file = tmp_path / "bad_bundle.json"
+    bad_json_file.write_text("{not-json", encoding="utf-8")
+    fail_json = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(bad_json_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_json.returncode != 0
+    assert "FAIL_CLOSED:" in fail_json.stderr
+
+    conflict_flags = subprocess.run(
+        [
+            sys.executable,
+            str(NORMALIZER_SCRIPT),
+            str(valid_file),
+            "--validate",
+            "--validate-bundle",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict_flags.returncode != 0
+
+
+def test_bundle_rejects_inverted_always_armed_and_unreachable_arm_switch() -> None:
+    def _make_bundle(
+        *,
+        range_start: int = 1700,
+        range_end: int = 2100,
+        disarmed_us: int = 1000,
+        armed_us: int = 2000,
+        fc_aux_channel: str = "AUX1",
+        radio_aux_channel: str = "AUX1",
+    ) -> dict[str, Any]:
+        fc_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+        fc_profile["modes"]["arm"] = {
+            "aux_channel": fc_aux_channel,
+            "range_start": range_start,
+            "range_end": range_end,
+        }
+        radio_profile = normalizer.normalize_radio_profile(
+            edgetx_version="2.10.4",
+            elrs_tx_version="3.4.3",
+            elrs_rx_version="3.3.2",
+            arm_aux_channel=radio_aux_channel,
+            arm_switch_name="SA",
+            disarmed_us=disarmed_us,
+            armed_us=armed_us,
+        )
+        return {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": fc_profile,
+            "radio": radio_profile,
+            "bench_safety": {
+                "props_removed": True,
+                "smoke_stopper_used": True,
+                "vtx_antenna_connected": True,
+                "failsafe_bench_verified": True,
+            },
+        }
+
+    # Controle: acoplamento válido (incluindo limite exato armed_us == range_start)
+    assert normalizer.validate_profile(_make_bundle(), normalizer.BUNDLE_SCHEMA) == []
+    assert normalizer.validate_profile(_make_bundle(armed_us=1700), normalizer.BUNDLE_SCHEMA) == []
+
+    # 1. Always-armed: disarmed_us (1000) cai dentro da faixa ARM do FC [900, 2100]
+    always_armed_bundle = _make_bundle(range_start=900, range_end=2100)
+    always_armed_errors = normalizer.validate_profile(always_armed_bundle, normalizer.BUNDLE_SCHEMA)
+    assert always_armed_errors, "Bundle always-armed deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in always_armed_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(always_armed_bundle, normalizer.BUNDLE_SCHEMA)
+
+    # 2. Chave invertida: faixa ARM do FC [900, 1300] ativa em disarmed_us=1000 e inativa em armed_us=2000
+    inverted_bundle = _make_bundle(range_start=900, range_end=1300)
+    inverted_errors = normalizer.validate_profile(inverted_bundle, normalizer.BUNDLE_SCHEMA)
+    assert inverted_errors, "Bundle com chave ARM invertida deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in inverted_errors)
+    assert any("armed_us" in err for err in inverted_errors)
+
+    # 3. Limite inclusivo: disarmed_us == range_start (1300) ainda aciona ARM e deve falhar
+    boundary_disarmed_bundle = _make_bundle(range_start=1300, range_end=2100, disarmed_us=1300)
+    boundary_errors = normalizer.validate_profile(
+        boundary_disarmed_bundle, normalizer.BUNDLE_SCHEMA
+    )
+    assert boundary_errors, "disarmed_us igual a range_start deve ser rejeitado fail-closed."
+    assert any("disarmed_us" in err for err in boundary_errors)
+
+    # 4. Posição armada inalcançável: faixa ARM do FC [1400, 1600] não cobre armed_us=2000
+    unreachable_bundle = _make_bundle(range_start=1400, range_end=1600)
+    unreachable_errors = normalizer.validate_profile(unreachable_bundle, normalizer.BUNDLE_SCHEMA)
+    assert unreachable_errors, "Bundle com posição armada inalcançável deve ser rejeitado."
+    assert any("armed_us" in err for err in unreachable_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(unreachable_bundle, normalizer.BUNDLE_SCHEMA)
+
+    # 5. Divergência de canal AUX entre FC e rádio deve ser rejeitada no acoplamento
+    mismatched_aux_bundle = _make_bundle(fc_aux_channel="AUX1", radio_aux_channel="AUX2")
+    mismatched_aux_errors = normalizer.validate_profile(
+        mismatched_aux_bundle, normalizer.BUNDLE_SCHEMA
+    )
+    assert mismatched_aux_errors, "Divergência de canal AUX entre FC e rádio deve falhar."
+    assert any("aux_channel" in err for err in mismatched_aux_errors)
+    coupling_errors = normalizer._validate_bundle_arm_coupling(
+        mismatched_aux_bundle["flight_controller"],
+        mismatched_aux_bundle["radio"],
+    )
+    assert coupling_errors, (
+        "_validate_bundle_arm_coupling deve rejeitar divergência de aux_channel."
+    )
+    assert any("aux_channel" in err for err in coupling_errors)
+
+
+def test_manual_json_betaflight_requires_serial_rx_and_dshot() -> None:
+    def _manual_betaflight_profile() -> dict[str, Any]:
+        return {
+            "schema_version": "arkhe.flight-config.fc-profile.v1",
+            "source_format": "manual_json",
+            "firmware": {
+                "family": "Betaflight",
+                "version": "4.5.1",
+                "board": "STM32F405",
+            },
+            "receiver": {
+                "protocol": "CRSF",
+                "channel_map": "AETR",
+                "aux_channel_order": "1234",
+                "serial_rx_uarts": [0],
+            },
+            "motor_protocol": "DSHOT600",
+            "failsafe": {
+                "procedure": "DROP",
+            },
+            "modes": {
+                "arm": {
+                    "aux_channel": "AUX1",
+                    "range_start": 1700,
+                    "range_end": 2100,
+                }
+            },
+        }
+
+    # Controle: manual_json Betaflight completo com Serial RX e DShot deve passar
+    valid_manual_bf = _manual_betaflight_profile()
+    assert normalizer.validate_profile(valid_manual_bf, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 1. manual_json Betaflight sem motor_protocol deve falhar fail-closed
+    missing_dshot = copy.deepcopy(valid_manual_bf)
+    del missing_dshot["motor_protocol"]
+    dshot_errors = normalizer.validate_profile(missing_dshot, normalizer.FC_PROFILE_SCHEMA)
+    assert dshot_errors, "manual_json Betaflight sem motor_protocol deve ser rejeitado."
+    assert any("motor_protocol" in err for err in dshot_errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(missing_dshot, normalizer.FC_PROFILE_SCHEMA)
+
+    # 2. manual_json Betaflight sem receiver.serial_rx_uarts deve falhar fail-closed
+    missing_serial_rx = copy.deepcopy(valid_manual_bf)
+    del missing_serial_rx["receiver"]["serial_rx_uarts"]
+    missing_rx_errors = normalizer.validate_profile(missing_serial_rx, normalizer.FC_PROFILE_SCHEMA)
+    assert missing_rx_errors, "manual_json Betaflight sem serial_rx_uarts deve ser rejeitado."
+    assert any("serial_rx_uarts" in err for err in missing_rx_errors)
+
+    # 3. manual_json Betaflight com receiver.serial_rx_uarts vazio deve falhar fail-closed
+    empty_serial_rx = copy.deepcopy(valid_manual_bf)
+    empty_serial_rx["receiver"]["serial_rx_uarts"] = []
+    empty_rx_errors = normalizer.validate_profile(empty_serial_rx, normalizer.FC_PROFILE_SCHEMA)
+    assert empty_rx_errors, "manual_json Betaflight com serial_rx_uarts=[] deve ser rejeitado."
+    assert any("receiver.serial_rx_uarts" in err for err in empty_rx_errors)
+
+    # 4. Betaflight sem source_format (omitido) também não pode contornar Serial RX / DShot
+    omitted_source_format = copy.deepcopy(valid_manual_bf)
+    del omitted_source_format["source_format"]
+    del omitted_source_format["motor_protocol"]
+    omitted_source_format["receiver"]["serial_rx_uarts"] = []
+    omitted_errors = normalizer.validate_profile(
+        omitted_source_format, normalizer.FC_PROFILE_SCHEMA
+    )
+    assert omitted_errors, (
+        "Betaflight sem source_format não pode contornar requisitos DShot/Serial RX."
+    )
+    assert any("motor_protocol" in err for err in omitted_errors)
+    assert any("receiver.serial_rx_uarts" in err for err in omitted_errors)
+
+    # 5. Controle negativo de escopo: manual_json iNav sem motor_protocol/serial_rx_uarts segue válido
+    manual_inav = copy.deepcopy(valid_manual_bf)
+    manual_inav["firmware"]["family"] = "iNav"
+    manual_inav["firmware"]["version"] = "7.1.2"
+    manual_inav["firmware"]["board"] = "MATEKF405SE"
+    del manual_inav["motor_protocol"]
+    del manual_inav["receiver"]["serial_rx_uarts"]
+    assert normalizer.validate_profile(manual_inav, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_validate_profile_rejects_float_zero_arm_coupling_and_inverted_range() -> None:
+    """Rejeita float .0 em campos inteiros (FCN-FLOAT-BYPASS-01..04 e defesa em profundidade)."""
+
+    def _make_bundle() -> dict[str, Any]:
+        return {
+            "schema_version": "arkhe.flight-config.bundle.v1",
+            "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+            "radio": _valid_radio_profile(),
+            "bench_safety": {
+                "props_removed": True,
+                "smoke_stopper_used": True,
+                "vtx_antenna_connected": True,
+                "failsafe_bench_verified": True,
+            },
+        }
+
+    # Controle: pacote com inteiros estritos segue válido
+    assert normalizer.validate_profile(_make_bundle(), normalizer.BUNDLE_SCHEMA) == []
+
+    # FCN-FLOAT-BYPASS-01: always-armed com float .0 (range_start=900.0, range_end=2100)
+    always_armed_float = _make_bundle()
+    always_armed_float["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    always_armed_float["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    err_01 = normalizer.validate_profile(always_armed_float, normalizer.BUNDLE_SCHEMA)
+    assert err_01, "FCN-FLOAT-BYPASS-01: always-armed com float 900.0 deve ser rejeitado."
+    assert any("range_start" in err for err in err_01)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(always_armed_float, normalizer.BUNDLE_SCHEMA)
+
+    # FCN-FLOAT-BYPASS-02: chave invertida com float .0 (900.0..1300.0)
+    inverted_switch_float = _make_bundle()
+    inverted_switch_float["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    inverted_switch_float["flight_controller"]["modes"]["arm"]["range_end"] = 1300.0
+    err_02 = normalizer.validate_profile(inverted_switch_float, normalizer.BUNDLE_SCHEMA)
+    assert err_02, "FCN-FLOAT-BYPASS-02: chave ARM invertida com float .0 deve ser rejeitada."
+    assert any("range_start" in err or "range_end" in err for err in err_02)
+
+    # FCN-FLOAT-BYPASS-03: posição armada inalcançável com float .0 (1800.0..2100.0, armed_us=1700.0)
+    unreachable_float = _make_bundle()
+    unreachable_float["flight_controller"]["modes"]["arm"]["range_start"] = 1800.0
+    unreachable_float["flight_controller"]["modes"]["arm"]["range_end"] = 2100.0
+    unreachable_float["radio"]["arm_switch"]["armed_us"] = 1700.0
+    err_03 = normalizer.validate_profile(unreachable_float, normalizer.BUNDLE_SCHEMA)
+    assert err_03, (
+        "FCN-FLOAT-BYPASS-03: armed_us=1700.0 fora de [1800.0, 2100.0] deve ser rejeitado."
+    )
+    assert any("armed_us" in err for err in err_03)
+
+    # FCN-FLOAT-BYPASS-04: faixa invertida com float .0 (2000.0..1000.0) em modes.arm e additional_modes
+    inverted_arm_float = _make_bundle()
+    inverted_arm_float["flight_controller"]["modes"]["arm"]["range_start"] = 2000.0
+    inverted_arm_float["flight_controller"]["modes"]["arm"]["range_end"] = 1000.0
+    err_04_fc = normalizer.validate_profile(
+        inverted_arm_float["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_04_fc, "FCN-FLOAT-BYPASS-04: modes.arm [2000.0, 1000.0] deve falhar no perfil FC."
+    err_04_bundle = normalizer.validate_profile(inverted_arm_float, normalizer.BUNDLE_SCHEMA)
+    assert err_04_bundle, "FCN-FLOAT-BYPASS-04: modes.arm [2000.0, 1000.0] deve falhar no bundle."
+
+    inverted_add_float = _make_bundle()
+    inverted_add_float["flight_controller"]["modes"]["additional_modes"][0]["range_start"] = 2000.0
+    inverted_add_float["flight_controller"]["modes"]["additional_modes"][0]["range_end"] = 1000.0
+    err_04_add = normalizer.validate_profile(
+        inverted_add_float["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_04_add, "FCN-FLOAT-BYPASS-04: additional_modes [2000.0, 1000.0] deve ser rejeitado."
+    assert any("additional_modes.0" in err for err in err_04_add)
+
+    # Outros campos inteiros com float .0: serial_rx_uarts, tx_major/rx_major, disarmed_us
+    float_uart = _make_bundle()
+    float_uart["flight_controller"]["receiver"]["serial_rx_uarts"] = [0.0]
+    err_uart = normalizer.validate_profile(
+        float_uart["flight_controller"], normalizer.FC_PROFILE_SCHEMA
+    )
+    assert err_uart, "receiver.serial_rx_uarts=[0.0] deve ser rejeitado como inteiro estrito."
+    assert any("serial_rx_uarts" in err for err in err_uart)
+
+    float_major = _make_bundle()
+    float_major["radio"]["link"]["tx_major"] = 3.0
+    float_major["radio"]["link"]["rx_major"] = 3.0
+    err_major = normalizer.validate_profile(float_major["radio"], normalizer.RADIO_PROFILE_SCHEMA)
+    assert err_major, "radio.link.tx_major/rx_major como float 3.0 deve ser rejeitado."
+    assert any("tx_major" in err or "rx_major" in err for err in err_major)
+
+    float_disarmed = _make_bundle()
+    float_disarmed["radio"]["arm_switch"]["disarmed_us"] = 1000.0
+    err_disarmed = normalizer.validate_profile(float_disarmed, normalizer.BUNDLE_SCHEMA)
+    assert err_disarmed, "radio.arm_switch.disarmed_us=1000.0 deve ser rejeitado."
+    assert any("disarmed_us" in err for err in err_disarmed)
+
+    # Defesa em profundidade direta nos helpers de invariantes cruzados e acoplamento
+    assert normalizer._validate_crossfield_invariants(inverted_arm_float["flight_controller"])
+    assert normalizer._validate_crossfield_invariants(inverted_add_float["flight_controller"])
+    assert normalizer._validate_bundle_arm_coupling(
+        always_armed_float["flight_controller"], always_armed_float["radio"]
+    )
+    assert normalizer._validate_bundle_arm_coupling(
+        unreachable_float["flight_controller"], unreachable_float["radio"]
+    )
+    assert normalizer._validate_bundle_arm_coupling(
+        float_disarmed["flight_controller"], float_disarmed["radio"]
+    )
+
+
+def test_cli_validate_bundle_rejects_duplicate_keys_and_nfd_strings(tmp_path: Path) -> None:
+    """Impõe disciplina F0.1 em --validate-bundle (FCN-F01-DUPKEYS-05, FCN-F01-NFD-06 e float .0)."""
+    valid_bundle: dict[str, Any] = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    base_json = json.dumps(valid_bundle, indent=2, ensure_ascii=False)
+
+    # Controle: bundle NFC sem chaves duplicadas passa com rc == 0
+    control_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=base_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert control_proc.returncode == 0, control_proc.stderr
+
+    # FCN-F01-DUPKEYS-05: chaves JSON duplicadas contraditórias em bench_safety, failsafe, link e arm_switch
+    duplicate_key_cases = [
+        (
+            "bench_safety",
+            '"props_removed": true',
+            '"props_removed": false, "props_removed": true',
+        ),
+        (
+            "failsafe",
+            '"procedure": "DROP"',
+            '"procedure": "HOLD", "procedure": "DROP"',
+        ),
+        (
+            "link",
+            '"tx_major": 3',
+            '"tx_major": 2, "tx_major": 3',
+        ),
+        (
+            "arm_switch",
+            '"disarmed_us": 1000',
+            '"disarmed_us": 1900, "disarmed_us": 1000',
+        ),
+    ]
+    for label, target, replacement in duplicate_key_cases:
+        assert target in base_json, f"Alvo {target!r} ausente no JSON base para {label}."
+        dup_json = base_json.replace(target, replacement, 1)
+        dup_file = tmp_path / f"dup_{label}.json"
+        dup_file.write_text(dup_json, encoding="utf-8")
+
+        proc = subprocess.run(
+            [sys.executable, str(NORMALIZER_SCRIPT), str(dup_file), "--validate-bundle"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"FCN-F01-DUPKEYS-05 ({label}): chave duplicada contraditória deveria falhar."
+        )
+        assert "FAIL_CLOSED:" in proc.stderr
+        assert "duplicada" in proc.stderr
+        with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+            normalizer._parse_strict_json_bundle(dup_json)
+
+    # Chave duplicada via stdin em modes.arm.range_start
+    dup_arm_json = base_json.replace(
+        '"range_start": 1700',
+        '"range_start": 900,\n        "range_start": 1700',
+        1,
+    )
+    dup_stdin_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=dup_arm_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dup_stdin_proc.returncode != 0, "Chave range_start duplicada deve falhar via stdin."
+    assert "FAIL_CLOSED:" in dup_stdin_proc.stderr
+    assert "duplicada" in dup_stdin_proc.stderr
+
+    # FCN-F01-NFD-06: string fora de Unicode NFC em firmware.board (literal UTF-8 e escape \uXXXX)
+    nfd_board = unicodedata.normalize("NFD", "STM32F405-é")
+    assert not unicodedata.is_normalized("NFC", nfd_board)
+
+    nfd_bundle = copy.deepcopy(valid_bundle)
+    nfd_bundle["flight_controller"]["firmware"]["board"] = nfd_board
+
+    nfd_literal_json = json.dumps(nfd_bundle, indent=2, ensure_ascii=False)
+    nfd_literal_file = tmp_path / "nfd_board_literal.json"
+    nfd_literal_file.write_text(nfd_literal_json, encoding="utf-8")
+
+    proc_nfd_literal = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(nfd_literal_file), "--validate-bundle"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nfd_literal.returncode != 0, (
+        "FCN-F01-NFD-06: firmware.board em NFD literal deveria falhar."
+    )
+    assert "FAIL_CLOSED:" in proc_nfd_literal.stderr
+    assert "NFC" in proc_nfd_literal.stderr
+
+    # Escape JSON \u0065\u0301 também decodifica para NFD e deve falhar
+    nfd_escaped_json = json.dumps(nfd_bundle, indent=2, ensure_ascii=True)
+    proc_nfd_escaped = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_nfd_escaped.returncode != 0, (
+        "FCN-F01-NFD-06: firmware.board em NFD escapado (\\uXXXX) deveria falhar."
+    )
+    assert "FAIL_CLOSED:" in proc_nfd_escaped.stderr
+    assert "NFC" in proc_nfd_escaped.stderr
+
+    # Chave JSON fora de NFC via CLI (escapada) e diretamente no parser F0.1
+    nfd_escaped_key_json = base_json.replace('"board":', '"board_e\\u0301":', 1)
+    nfd_key_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+        cwd=ROOT,
+        input=nfd_escaped_key_json,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nfd_key_proc.returncode != 0, "Chave JSON NFD escapada deve falhar fechado."
+    assert "FAIL_CLOSED:" in nfd_key_proc.stderr
+    assert "NFC" in nfd_key_proc.stderr
+
+    nfd_key = unicodedata.normalize("NFD", "chave_é")
+    nfd_key_json = json.dumps({nfd_key: "valor"}, ensure_ascii=False)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer._parse_strict_json_bundle(nfd_key_json)
+
+    # Bypass float .0 via CLI --validate-bundle (always-armed, invertida, inalcançável e faixa invertida)
+    float_bypass_cases: list[tuple[str, dict[str, Any]]] = []
+
+    always_armed_f = copy.deepcopy(valid_bundle)
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    always_armed_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100
+    float_bypass_cases.append(("always_armed_float", always_armed_f))
+
+    inverted_switch_f = copy.deepcopy(valid_bundle)
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_start"] = 900.0
+    inverted_switch_f["flight_controller"]["modes"]["arm"]["range_end"] = 1300.0
+    float_bypass_cases.append(("inverted_switch_float", inverted_switch_f))
+
+    unreachable_f = copy.deepcopy(valid_bundle)
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_start"] = 1800.0
+    unreachable_f["flight_controller"]["modes"]["arm"]["range_end"] = 2100.0
+    unreachable_f["radio"]["arm_switch"]["armed_us"] = 1700.0
+    float_bypass_cases.append(("unreachable_armed_float", unreachable_f))
+
+    inverted_additional_f = copy.deepcopy(valid_bundle)
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_start"] = (
+        2000.0
+    )
+    inverted_additional_f["flight_controller"]["modes"]["additional_modes"][0]["range_end"] = 1000.0
+    float_bypass_cases.append(("inverted_additional_mode_float", inverted_additional_f))
+
+    for case_name, payload in float_bypass_cases:
+        proc = subprocess.run(
+            [sys.executable, str(NORMALIZER_SCRIPT), "-", "--validate-bundle"],
+            cwd=ROOT,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"[{case_name}] bypass float .0 deveria falhar na CLI."
+        assert "FAIL_CLOSED:" in proc.stderr, f"[{case_name}] stderr sem FAIL_CLOSED: {proc.stderr}"
+        assert "integer" in proc.stderr, (
+            f"[{case_name}] esperado erro de tipo integer: {proc.stderr}"
+        )
+
+
+def test_rejects_arm_inverted_dir_and_isolated_fc_always_armed_range() -> None:
+    """Rejeita dir != 0 na diretiva aux de ARM e faixa always-armed [1000, 2000] em FC_PROFILE_SCHEMA."""
+    # 1. dir=1 na diretiva aux de ARM deve falhar fail-closed na normalização
+    diff_dir1 = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        "aux 0 0 0 1700 2100 1 0",
+    )
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="dir=1"):
+        normalizer.normalize_diff_all(diff_dir1)
+
+    # 2. Last-write-wins: sobrescrever slot 0 de ARM de dir=0 para dir=1 deve falhar
+    diff_lww_to_dir1 = f"{VALID_BETAFLIGHT_DIFF_ALL.rstrip()}\naux 0 0 0 1700 2100 1 0\n"
+    with pytest.raises(normalizer.FlightConfigNormalizationError, match="FAIL_CLOSED:"):
+        normalizer.normalize_diff_all(diff_lww_to_dir1)
+
+    # 3. Last-write-wins: sobrescrever slot 0 de dir=1 para dir=0 restaura perfil válido
+    diff_lww_fixed = f"{diff_dir1.rstrip()}\naux 0 0 0 1700 2100 0 0\n"
+    fixed_profile = normalizer.normalize_diff_all(diff_lww_fixed)
+    assert normalizer.validate_profile(fixed_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+    # 4. Faixa ARM cobrindo [1000, 2000] ou sem margem desarmada (start >= 1300 ou end <= 1700)
+    #    deve falhar no FC_PROFILE_SCHEMA isolado (diff all e manual_json)
+    for start, end in (
+        (900, 2100),
+        (1000, 2000),
+        (900, 2000),
+        (1000, 2100),
+        (1100, 1900),
+        (1200, 1800),
+        (1299, 1701),
+    ):
+        diff_always_armed = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "aux 0 0 0 1700 2100 0 0",
+            f"aux 0 0 0 {start} {end} 0 0",
+        )
+        fc_profile = normalizer.normalize_diff_all(diff_always_armed)
+        errors = normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+        assert errors, f"Faixa always-armed [{start}, {end}] deveria falhar em FC_PROFILE_SCHEMA."
+        assert any("always-armed" in err for err in errors)
+        with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+            normalizer.validate_or_raise(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+
+    # 5. Controles de fronteira com margem desarmada válida (start >= 1300 ou end <= 1700) passam
+    for start, end in ((1300, 2100), (900, 1700)):
+        diff_valid_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "aux 0 0 0 1700 2100 0 0",
+            f"aux 0 0 0 {start} {end} 0 0",
+        )
+        fc_profile = normalizer.normalize_diff_all(diff_valid_margin)
+        assert normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (900, 1999),
+        (1001, 2100),
+        (1100, 1800),
+        (1299, 1701),
+    ],
+)
+def test_rejects_arm_range_without_disarmed_margin_in_parity_with_fpv_gate(
+    start: int, end: int
+) -> None:
+    """Rejeita faixas ARM que violam `start >= 1300 or end <= 1700` em FC_PROFILE_SCHEMA."""
+    diff_no_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        f"aux 0 0 0 {start} {end} 0 0",
+    )
+    fc_profile = normalizer.normalize_diff_all(diff_no_margin)
+    errors = normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+    assert errors, f"Faixa ARM [{start}, {end}] sem margem desarmada deveria falhar."
+    assert any("margem desarmada" in err and "always-armed" in err for err in errors)
+    with pytest.raises(normalizer.FlightConfigValidationError, match="FAIL_CLOSED:"):
+        normalizer.validate_or_raise(fc_profile, normalizer.FC_PROFILE_SCHEMA)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (1300, 2100),
+        (900, 1700),
+        (1700, 2100),
+    ],
+)
+def test_accepts_arm_range_on_valid_disarmed_margin_boundaries(start: int, end: int) -> None:
+    """Aceita faixas ARM que preservam `start >= 1300 or end <= 1700` no perfil FC isolado."""
+    diff_valid_margin = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        f"aux 0 0 0 {start} {end} 0 0",
+    )
+    fc_profile = normalizer.normalize_diff_all(diff_valid_margin)
+    assert normalizer.validate_profile(fc_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_parity_vectors_pin_cd805df_and_exact_arkhe_fpv_gate_rule_ids() -> None:
+    """Verifica pinagem em arkhe-fpv-gate@cd805df e rule_ids exatos emitidos por betaflight_elrs.rs."""
+    bundle = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    assert (
+        bundle["canonical_authority"]["pinned_commit"] == "cd805df053dc9a5b1576838542b06705cb620407"
+    )
+
+    by_id = {vec["id"]: vec for vec in bundle["diff_all_vectors"]}
+    expected_rules = {
+        "bf_bypass_aux_arm_inverted_dir1": "BF_AUX_ARM_INVERTED_LOGIC",
+        "bf_bypass_aux_arm_always_armed_900_2100": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_always_armed_1000_2000": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_900_1999": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_1001_2100": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_no_margin_1100_1800": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_missing_disarmed_margin_1100_1900": "BF_AUX_ARM_ALWAYS_ARMED",
+        "bf_bypass_aux_arm_multiple_slots_same_aux1": "BF_AUX_ARM_MULTIPLE_SLOTS",
+        "bf_bypass_aux_arm_secondary_channel_aux2": "BF_AUX_ARM_MULTIPLE_SLOTS",
+        "bf_bypass_vbat_min_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
+        "bf_bypass_vbat_warning_cell_voltage_too_low": "BF_VBAT_CELL_LIMITS",
+        "bf_bypass_vbat_warning_below_min": "BF_VBAT_CELL_LIMITS",
+    }
+    for vec_id, expected_rule in expected_rules.items():
+        assert vec_id in by_id, f"Vetor obrigatório ausente: {vec_id}"
+        assert by_id[vec_id]["arkhe_fpv_gate_rule"] == expected_rule, (
+            f"[{vec_id}] esperado rule_id={expected_rule!r}, "
+            f"obtido={by_id[vec_id].get('arkhe_fpv_gate_rule')!r}"
+        )
+
+
+def test_parity_vectors_closed_rule_catalog_and_schema_reject_unknown_rules() -> None:
+    """Valida o conjunto fechado `canonical_rule_ids` e rejeição fail-closed de regras desconhecidas."""
+    schema_path = SCHEMAS_DIR / normalizer.PARITY_VECTORS_SCHEMA
+    assert schema_path.is_file(), f"Schema de vetores de paridade ausente: {schema_path}"
+
+    vectors_doc = json.loads(PARITY_VECTORS_PATH.read_text(encoding="utf-8"))
+    schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    # 1. Documento canônico atual passa integralmente no schema fechado e no verificador de catálogo
+    assert parity_verifier.validate_parity_vectors_document(vectors_doc, schema_doc) == []
+
+    canonical_rules = vectors_doc["canonical_rule_ids"]
+    assert canonical_rules == sorted(set(canonical_rules))
+    assert "BF_AUX_ARM_INVERTED_LOGIC" in canonical_rules
+    assert "BF_AUX_ARM_ALWAYS_ARMED" in canonical_rules
+    assert "BF_AUX_ARM_MULTIPLE_SLOTS" in canonical_rules
+    assert "BF_VBAT_CELL_LIMITS" in canonical_rules
+
+    # 2. Todo vetor que referencia `arkhe_fpv_gate_rule` pertence ao conjunto fechado
+    canonical_rule_set = set(canonical_rules)
+    referenced_rules: set[str] = set()
+    for section in ("diff_all_vectors", "radio_profile_vectors", "bundle_vectors"):
+        for vec in vectors_doc[section]:
+            if "arkhe_fpv_gate_rule" in vec:
+                rule_id = vec["arkhe_fpv_gate_rule"]
+                assert rule_id in canonical_rule_set, (
+                    f"[{section}:{vec['id']}] rule_id `{rule_id}` fora do catálogo fechado."
+                )
+                referenced_rules.add(rule_id)
+    assert referenced_rules, "Esperado ao menos um vetor referenciando `arkhe_fpv_gate_rule`."
+
+    # 3. Mutação negativa: regra inexistente/legada no vetor deve ser rejeitada pelo schema e verificador
+    for bad_rule in ("BF_VBAT_MIN_CELL_VOLTAGE", "BF_VBAT_WARNING_CELL_VOLTAGE", "BF_UNKNOWN_RULE"):
+        mutated = copy.deepcopy(vectors_doc)
+        mutated["diff_all_vectors"][1]["arkhe_fpv_gate_rule"] = bad_rule
+        schema_errors = list(Draft202012Validator(schema_doc).iter_errors(mutated))
+        assert schema_errors, f"Schema deveria rejeitar `arkhe_fpv_gate_rule={bad_rule!r}`."
+        verifier_errors = parity_verifier.validate_parity_vectors_document(mutated, schema_doc)
+        assert verifier_errors, f"Verificador deveria rejeitar `arkhe_fpv_gate_rule={bad_rule!r}`."
+
+    # 4. Mutação negativa: regra desconhecida inserida em `canonical_rule_ids` deve ser rejeitada
+    mutated_catalog = copy.deepcopy(vectors_doc)
+    mutated_catalog["canonical_rule_ids"].append("BF_INVENTED_RULE")
+    assert list(Draft202012Validator(schema_doc).iter_errors(mutated_catalog)), (
+        "Schema fechado deve rejeitar regra desconhecida em `canonical_rule_ids`."
+    )
+    assert parity_verifier.validate_parity_vectors_document(mutated_catalog, schema_doc)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_payload"),
+    [
+        ("duplicate_key", '{"a": 1, "a": 2}'),
+        ("duplicate_nfc_key", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+        ("non_finite_nan", '{"a": NaN}'),
+        ("non_finite_infinity", '{"a": Infinity}'),
+        ("non_finite_neg_infinity", '{"a": -Infinity}'),
+        ("non_object_root", "[1, 2, 3]"),
+    ],
+)
+def test_verify_fpv_gate_parity_load_json_rejects_non_strict_json_fail_closed(
+    tmp_path: Path,
+    case_id: str,
+    raw_payload: str,
+) -> None:
+    """Garante que `_load_json` rejeita fail-closed chaves duplicadas e literais não finitos (AACA/F0.1)."""
+    malformed_path = tmp_path / f"{case_id}.json"
+    malformed_path.write_text(raw_payload, encoding="utf-8")
+
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier._load_json(malformed_path)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_stdout"),
+    [
+        ("duplicate_key", '{"passed": true, "passed": false, "failed_rule_ids": []}'),
+        ("duplicate_nested_key", '{"passed": true, "meta": {"a": 1, "a": 2}}'),
+        ("non_finite_nan", '{"passed": true, "score": NaN, "failed_rule_ids": []}'),
+        ("non_finite_infinity", '{"passed": true, "score": Infinity, "failed_rule_ids": []}'),
+        ("non_finite_neg_infinity", '{"passed": true, "score": -Infinity, "failed_rule_ids": []}'),
+    ],
+)
+def test_verify_fpv_gate_parity_stdout_parser_rejects_non_strict_json_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    raw_stdout: str,
+) -> None:
+    """Garante que o parser do stdout de `arkhe-fpv-gate` rejeita fail-closed chaves duplicadas e NaN/Infinity."""
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier._parse_gate_stdout_json(raw_stdout, context=case_id)
+
+    fake_binary = tmp_path / "arkhe-fpv-gate"
+    fake_binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    minimal_vectors_valid = {
+        "base_valid_diff_all": VALID_BETAFLIGHT_DIFF_ALL,
+        "diff_all_vectors": [{"id": "valid_vec", "expected": "valid"}],
+        "radio_profile_vectors": [],
+    }
+    monkeypatch.setattr(
+        parity_verifier,
+        "_invoke_arkhe_fpv_gate",
+        lambda _bin, _diff, _radio: subprocess.CompletedProcess(
+            args=[str(fake_binary)],
+            returncode=0,
+            stdout=raw_stdout,
+            stderr="",
+        ),
+    )
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier.run_differential_binary_audit(minimal_vectors_valid, fake_binary)
+
+    minimal_vectors_rule = {
+        "base_valid_diff_all": VALID_BETAFLIGHT_DIFF_ALL,
+        "diff_all_vectors": [],
+        "radio_profile_vectors": [
+            {
+                "id": "radio_mismatch",
+                "elrs_tx_version": "3.4.3",
+                "elrs_rx_version": "2.5.1",
+                "expected": "schema_error",
+                "arkhe_fpv_gate_rule": "ELRS_MAJOR_VERSION_MISMATCH",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        parity_verifier,
+        "_invoke_arkhe_fpv_gate",
+        lambda _bin, _diff, _radio: subprocess.CompletedProcess(
+            args=[str(fake_binary)],
+            returncode=2,
+            stdout=raw_stdout,
+            stderr="",
+        ),
+    )
+    with pytest.raises(parity_verifier.ParityVerificationError, match="FAIL_CLOSED:"):
+        parity_verifier.run_differential_binary_audit(minimal_vectors_rule, fake_binary)

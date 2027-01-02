@@ -15,8 +15,9 @@ use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
     audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     ipc::{
-        send_health_probe, send_ipc_command, serve_unix_socket, SafetyIpcCommand,
-        SafetyIpcResponse, SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT,
+        default_safety_ipc_limits, send_health_probe, send_ipc_command, serve_unix_socket,
+        serve_unix_socket_with_limits, SafetyIpcCommand, SafetyIpcResponse, SafetyPlaneConfig,
+        MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT, SAFETY_IPC_WRITE_TIMEOUT,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
@@ -1603,5 +1604,150 @@ fn safety_plane_cached_metrics_increment_without_rebuilding_per_tick() {
 
     let _ = provider_a.shutdown();
     let _ = provider_b.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_unix_socket_with_limits_enforces_max_concurrent_clients_and_write_timeout_fail_closed(
+) {
+    use arkhe_safety_transport::{write_strict_line_with_timeout, TransportError, UdsServerLimits};
+    use tokio::io::AsyncReadExt;
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-ipc-limits-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste de limites");
+    let socket_path = dir.join("safety.sock");
+
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let (journal, _audit_writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+
+    let engine = {
+        let _provider_guard = METER_PROVIDER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::new(
+            common::build_test_engine(
+                SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![uid],
+                    limits: HashMap::new(),
+                    initial_joints: vec![],
+                    verifying_key: None,
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: None,
+                    capabilities: vec![],
+                },
+                Arc::new(SystemMonotonicClock::new()),
+                key,
+                journal,
+            )
+            .expect("construir engine de segurança"),
+        )
+    };
+
+    // 1. Limite inválido (max_concurrent_clients == 0) deve falhar fechado antes de escutar.
+    let zero_limits = UdsServerLimits {
+        max_concurrent_clients: 0,
+        ..default_safety_ipc_limits()
+    };
+    assert!(
+        serve_unix_socket_with_limits(&socket_path, Arc::clone(&engine), zero_limits)
+            .await
+            .is_err(),
+        "serve_unix_socket_with_limits deve rejeitar max_concurrent_clients=0 fail-closed"
+    );
+
+    // 2. Semáforo de concorrência com max_concurrent_clients=2 rejeita 3ª conexão fail-closed.
+    let limits = UdsServerLimits {
+        max_concurrent_clients: 2,
+        idle_read_timeout: Duration::from_millis(300),
+        max_line_bytes: MAX_SAFETY_IPC_LINE_BYTES,
+    };
+    let handle = serve_unix_socket_with_limits(&socket_path, Arc::clone(&engine), limits)
+        .await
+        .expect("subir servidor Unix IPC com limites");
+
+    let mut stalled_peers = Vec::new();
+    for _ in 0..2 {
+        let mut peer = UnixStream::connect(&socket_path)
+            .await
+            .expect("conectar peer que ocupa permit do semáforo");
+        peer.write_all(br#"{"command":"status""#)
+            .await
+            .expect("enviar prefixo parcial sem delimitador");
+        peer.flush().await.expect("flush do prefixo parcial");
+        stalled_peers.push(peer);
+    }
+
+    // Dá tempo ao loop accept para adquirir os 2 permits do semáforo.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3ª conexão simultânea deve ser derrubada fail-closed sem receber resposta ok=true.
+    let mut excess = UnixStream::connect(&socket_path)
+        .await
+        .expect("abrir 3ª conexão para testar saturação do semáforo");
+    let _ = excess.write_all(b"{\"command\":\"health\"}\n").await;
+    let mut excess_buf = Vec::new();
+    let excess_read = tokio::time::timeout(
+        Duration::from_millis(250),
+        excess.read_to_end(&mut excess_buf),
+    )
+    .await;
+    let rejected_fail_closed = match excess_read {
+        Ok(Ok(0)) => true,
+        Ok(Ok(_)) => !String::from_utf8_lossy(&excess_buf).contains("\"ok\":true"),
+        Ok(Err(ref err)) => matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        Err(_) => false,
+    };
+    assert!(
+        rejected_fail_closed,
+        "3ª conexão acima de max_concurrent_clients=2 deve ser derrubada fail-closed; res={excess_read:?}, buf={:?}",
+        String::from_utf8_lossy(&excess_buf)
+    );
+    drop(excess);
+
+    // 3. Peer que não drena leitura libera permit após timeout e novo cliente legítimo é atendido.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    drop(stalled_peers);
+
+    let recovered = send_ipc_command(&socket_path, &SafetyIpcCommand::Status)
+        .await
+        .expect("após liberação dos permits, novo cliente deve ser atendido");
+    assert_eq!(
+        SAFETY_IPC_WRITE_TIMEOUT,
+        Duration::from_secs(2),
+        "SAFETY_IPC_WRITE_TIMEOUT deve ser 2s"
+    );
+    assert!(
+        !recovered.code.is_empty(),
+        "resposta pós-recuperação deve estar estruturada"
+    );
+
+    // 4. Verificação direta do primitivo compartilhado contra peer que não drena leitura.
+    let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+    let payload = vec![b'Z'; 512];
+    let write_err =
+        write_strict_line_with_timeout(&mut writer, &payload, Duration::from_millis(40))
+            .await
+            .expect_err("escrita em peer sem dreno de leitura deve expirar com WriteTimeout");
+    assert_eq!(write_err, TransportError::WriteTimeout { timeout_ms: 40 });
+
+    handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

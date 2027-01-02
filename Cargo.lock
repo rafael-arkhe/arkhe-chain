@@ -557,7 +557,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
- "jsonwebtoken",
+ "jsonwebtoken 12.0.0",
  "metrics",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -592,9 +592,11 @@ dependencies = [
  "arkhe-observability",
  "arkhe-pqc-core",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
  "arkhe-supervisor",
  "arkhe-tee",
  "arkhe-telemetry",
+ "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
  "clap",
@@ -651,6 +653,8 @@ dependencies = [
  "arkhe-observability",
  "arkhe-probes",
  "arkhe-runtime",
+ "arkhe-runtime-client",
+ "arkhe-safety-transport",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -935,7 +939,7 @@ dependencies = [
  "arkhe-verify-core",
  "base64 0.22.1",
  "hex",
- "jsonwebtoken",
+ "jsonwebtoken 12.0.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -953,6 +957,7 @@ dependencies = [
  "arkhe-mcu-audit-adapter",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-transport",
  "arkhe-wormgraph",
  "blake3",
  "clap",
@@ -1061,6 +1066,7 @@ name = "arkhe-flow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-strict-json",
  "clap",
  "ed25519-dalek",
  "hex",
@@ -1508,7 +1514,7 @@ dependencies = [
  "arkhe-p2p",
  "blake3",
  "hex",
- "jsonwebtoken",
+ "jsonwebtoken 12.0.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1852,6 +1858,7 @@ dependencies = [
  "anyhow",
  "arkhe-pix-bcb",
  "arkhe-pix-bcb-native",
+ "arkhe-safety-transport",
  "arkhe-verify-core",
  "base64 0.22.1",
  "clap",
@@ -1867,6 +1874,7 @@ dependencies = [
  "serde_json",
  "signature 2.2.0",
  "thiserror 2.0.21",
+ "tokio",
  "x509-cert 0.2.5",
 ]
 
@@ -1898,6 +1906,7 @@ name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-core",
  "arkhe-observability",
  "async-nats",
  "axum 0.8.9",
@@ -1942,6 +1951,7 @@ name = "arkhe-pqc-core"
 version = "0.2.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
+ "fips203",
  "fips204",
  "fips205",
  "rand_core 0.6.4",
@@ -2107,6 +2117,7 @@ dependencies = [
  "arkhe-rag",
  "arkhe-runtime-client",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
  "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -2289,9 +2300,11 @@ dependencies = [
 name = "arkhe-safety-transport"
 version = "0.1.0"
 dependencies = [
+ "arkhe-safety-protocol",
  "ed25519-dalek",
  "hex",
  "rustix 1.1.7",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2451,6 +2464,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "arkhe-strict-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2621,6 +2644,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-pqc-core",
  "arkhe-spdx-eval",
+ "arkhe-strict-json",
  "arkhe-tee",
  "arkhe-verify-primitives",
  "blake3",
@@ -2684,8 +2708,10 @@ dependencies = [
 name = "arkhe-warden"
 version = "0.1.0"
 dependencies = [
+ "arkhe-pqc-core",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
+ "arkhe-strict-json",
  "arkhe-telemetry",
  "async-trait",
  "blake3",
@@ -2736,6 +2762,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-sql",
+ "arkhe-strict-json",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -3315,7 +3342,7 @@ dependencies = [
  "axum 0.8.9",
  "futures",
  "http",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "nonempty",
  "reqwest 0.12.28",
  "serde",
@@ -5290,6 +5317,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fips203"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8bdb6454f692ca2a2b45cd554c6828c639d7f9c968cf83a678899ec4443a280"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "fips204"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5674,10 +5713,13 @@ dependencies = [
  "arkhe-governance-journal",
  "arkhe-health",
  "arkhe-heartbeat-bridge",
+ "arkhe-kya-primitives",
+ "arkhe-kya-status",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-safety-transport",
  "arkhe-telemetry",
  "arkhe-warden",
  "arkhe-zkvm-prover",
@@ -6815,6 +6857,23 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_asn1",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "12.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "js-sys",
+ "pem 4.0.0",
+ "serde",
+ "serde_json",
+ "signature 3.0.0",
+ "simple_asn1",
+ "zeroize",
 ]
 
 [[package]]
@@ -8264,12 +8323,14 @@ dependencies = [
  "arkhe-p2p",
  "arkhe-p2p-core",
  "arkhe-p2p-guard",
+ "arkhe-pqc-core",
  "arkhe-spice",
  "arkhe-tee",
  "arkhe-telemetry",
  "arkhe-zkvm-prover",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "bs58",
  "chrono",
  "ed25519-dalek",
@@ -8304,6 +8365,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "wtransport",
+ "x25519-dalek",
 ]
 
 [[package]]

@@ -14,7 +14,6 @@ Códigos de saída canônicos:
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import subprocess
@@ -26,8 +25,11 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ARKHE_RUNTIME_DIR = REPO_ROOT / "cognition" / "arkhe-runtime"
+PYTHON_MONOREPO_DIR = REPO_ROOT / "python"
 if str(ARKHE_RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(ARKHE_RUNTIME_DIR))
+if str(PYTHON_MONOREPO_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_MONOREPO_DIR))
 
 from arkhe_runtime.aaca_algorithm_card import (  # noqa: E402
     ALGORITHM_CARD_SCHEMA_VERSION,
@@ -64,6 +66,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import strict_json_loads  # noqa: E402
 from arkhe_runtime.mlops_tracking import (  # noqa: E402
     DRIFT_ENVELOPE_SCHEMA_VERSION,
     DriftCheckVerdict,
@@ -72,13 +75,24 @@ from arkhe_runtime.mlops_tracking import (  # noqa: E402
     MlflowOrLocalTracker,
     MlopsConfigError,
     MlopsTrackingError,
+    PrestoClaimAndStatReceipt,
     compute_dvc_manifest_sha256,
     evaluate_drift_envelope,
+    evaluate_presto_claim_boundary,
 )
 from arkhe_runtime.presto_leakage_gate import (  # noqa: E402
     PrestoAuditReceipt,
     PrestoLeakageGateError,
     audit_presto_sdlc_payload,
+)
+from reality_compiler.metric_comparability_contract import (  # noqa: E402
+    MetricComparabilityError,
+    MetricComparabilityReceipt,
+    audit_metric_comparability_payload,
+)
+from reality_compiler.presto_stat_validation import (  # noqa: E402
+    PrestoValidationError,
+    compare_nested_cv_vs_fixed,
 )
 
 CLI_CONTRACT_VERSION = "arkhe.mlops.record-eval-cli.v1"
@@ -104,10 +118,65 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "min_conformal_coverage_under_shift",
         "require_algorithm_card_digest",
         "require_presto_leakage_audit",
+        "require_presto_claim_boundary",
         "sdlc_predictive_model",
         "max_presto_recoverable_r2",
         "required_circular_ablation_features",
+        "presto_dataset_kind",
+        "presto_claimed_scope",
+        "comparability_audit_receipt_digest",
         "schema_version",
+    }
+)
+
+_ALLOWED_PRESTO_STAT_INPUT_FIELDS: frozenset[str] = frozenset(
+    {
+        "dataset_name",
+        "features",
+        "target",
+        "fixed_param",
+        "candidate_params",
+        "outer_folds",
+        "inner_folds",
+        "seed",
+        "bootstrap_resamples",
+        "bootstrap_block_size",
+        "confidence_level",
+        "benchmark_name",
+    }
+)
+
+_ALLOWED_PRESTO_STAT_RECEIPT_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "dataset_name",
+        "seed",
+        "outer_folds",
+        "inner_folds",
+        "fixed_mean_r2",
+        "nested_mean_r2",
+        "reversal_detected",
+        "paired_bootstrap_ci",
+        "moving_block_bootstrap_ci",
+        "passed",
+        "reason_codes",
+        "receipt_digest",
+    }
+)
+
+_ALLOWED_BOOTSTRAP_CI_FIELDS: frozenset[str] = frozenset(
+    {
+        "method",
+        "seed",
+        "n_samples",
+        "n_resamples",
+        "block_size",
+        "confidence_level",
+        "point_estimate",
+        "ci_lower",
+        "ci_upper",
+        "standard_error",
+        "statistically_significant",
     }
 )
 
@@ -293,6 +362,45 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--presto-claim-scope",
+        "--presto-claimed-scope",
+        dest="presto_claim_scope",
+        default=None,
+        help=(
+            "Escopo epistêmico PRESTO declarado (ex.: DESCRIPTIVE_PROXY_CORRELATION, "
+            "BENCHMARK_DIAGNOSTIC, SYNTHETIC_STRESS_TEST, CI_OBSERVATIONAL_TELEMETRY, "
+            "PRODUCTION_UPTIME_CAUSAL)."
+        ),
+    )
+    parser.add_argument(
+        "--presto-dataset-kind",
+        default=None,
+        help=(
+            "Tipo de dataset proxy/sintético PRESTO (travis_torrent, perfherder, "
+            "ghalogs, squad ou synthetic_gaussian_copula)."
+        ),
+    )
+    parser.add_argument(
+        "--presto-stat-receipt-json",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho opcional de JSON de recibo/entrada estatística PRESTO "
+            "(nested-CV + moving-block/paired-difference bootstrap)."
+        ),
+    )
+    parser.add_argument(
+        "--comparability-audit-json",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho opcional de JSON de auditoria de comparabilidade de métricas "
+            "(contrato SSOT unificado do Eixo 4: 7718 granularidade/holdout, 7733/7734 domínio "
+            "composto/splits purgados, 7729 confiabilidade de alarme, 7444 sync-drop/verdade "
+            "terrestre, app16042024 wall-clock vs FLOPs/hardware e s25123762 estratificação)."
+        ),
+    )
+    parser.add_argument(
         "--tracking-uri",
         default=None,
         help="URI opcional do servidor MLflow (sobrepõe MLFLOW_TRACKING_URI).",
@@ -305,10 +413,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise ValueError(f"Constante JSON não finita proibida sob JCS (RFC 8785): {constant!r}")
-
-
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise MlopsTrackingError(
@@ -316,10 +420,7 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
             reason=f"missing_{label}_file",
         )
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
+        parsed = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise MlopsTrackingError(
             f"Falha ao ler JSON de {label} em '{path}': {exc}",
@@ -721,7 +822,12 @@ def _load_and_audit_calibration_evidence(
         raw.get("eval_nonconformity_scores", []),
         field_name="eval_nonconformity_scores",
     )
-    assert cal_scores is not None and eval_scores is not None
+    if cal_scores is None or eval_scores is None:
+        raise MlopsTrackingError(
+            "CalibrationShiftEvidence exige listas não nulas em "
+            "'calibration_nonconformity_scores' e 'eval_nonconformity_scores'.",
+            reason="missing_conformal_scores",
+        )
 
     evidence = CalibrationShiftEvidence(
         confidences=tuple(raw_confidences),
@@ -795,6 +901,302 @@ def _load_and_audit_presto_payload(
     return verdict.compute_receipt_digest(), verdict
 
 
+def _validate_bootstrap_ci_block(
+    raw_ci: Any,
+    *,
+    expected_method: str,
+    field_name: str,
+) -> dict[str, Any]:
+    if not isinstance(raw_ci, Mapping):
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' deve ser objeto JSON de intervalo bootstrap PRESTO.",
+            reason=f"invalid_{field_name}",
+        )
+    unknown_keys = sorted(set(raw_ci.keys()) - _ALLOWED_BOOTSTRAP_CI_FIELDS)
+    if unknown_keys:
+        raise MlopsTrackingError(
+            f"Campos desconhecidos em {field_name}: {', '.join(unknown_keys)}.",
+            reason=f"unknown_{field_name}_fields",
+        )
+    method = raw_ci.get("method")
+    if method != expected_method:
+        raise MlopsTrackingError(
+            f"Campo '{field_name}.method' deve ser {expected_method!r}; recebido {method!r}.",
+            reason=f"invalid_{field_name}_method",
+        )
+    for num_key in ("point_estimate", "ci_lower", "ci_upper", "confidence_level"):
+        val = raw_ci.get(num_key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise MlopsTrackingError(
+                f"Campo '{field_name}.{num_key}' deve ser número finito; recebido {val!r}.",
+                reason=f"invalid_{field_name}_{num_key}",
+            )
+    ci_lower = float(raw_ci["ci_lower"])
+    ci_upper = float(raw_ci["ci_upper"])
+    if ci_lower > ci_upper + 1e-12:
+        raise MlopsTrackingError(
+            f"Intervalo bootstrap inválido em '{field_name}': ci_lower ({ci_lower}) > ci_upper ({ci_upper}).",
+            reason=f"invalid_{field_name}_bounds",
+        )
+    n_resamples = raw_ci.get("n_resamples")
+    if isinstance(n_resamples, bool) or not isinstance(n_resamples, int) or n_resamples < 10:
+        raise MlopsTrackingError(
+            f"Campo '{field_name}.n_resamples' deve ser inteiro >= 10; recebido {n_resamples!r}.",
+            reason=f"invalid_{field_name}_n_resamples",
+        )
+    sig = raw_ci.get("statistically_significant")
+    if not isinstance(sig, bool):
+        raise MlopsTrackingError(
+            f"Campo '{field_name}.statistically_significant' deve ser booleano.",
+            reason=f"invalid_{field_name}_statistically_significant",
+        )
+    if expected_method == "moving_block":
+        block_size = raw_ci.get("block_size")
+        if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+            raise MlopsTrackingError(
+                f"Campo '{field_name}.block_size' deve ser inteiro >= 1; recebido {block_size!r}.",
+                reason=f"invalid_{field_name}_block_size",
+            )
+    canonical_ci: dict[str, Any] = {
+        "ci_lower": round(ci_lower, 6),
+        "ci_upper": round(ci_upper, 6),
+        "confidence_level": round(float(raw_ci["confidence_level"]), 6),
+        "method": expected_method,
+        "n_resamples": int(n_resamples),
+        "point_estimate": round(float(raw_ci["point_estimate"]), 6),
+        "statistically_significant": sig,
+    }
+    if "block_size" in raw_ci:
+        canonical_ci["block_size"] = raw_ci["block_size"]
+    if "n_samples" in raw_ci:
+        canonical_ci["n_samples"] = raw_ci["n_samples"]
+    if "seed" in raw_ci:
+        canonical_ci["seed"] = raw_ci["seed"]
+    if "standard_error" in raw_ci:
+        se = raw_ci["standard_error"]
+        if isinstance(se, bool) or not isinstance(se, (int, float)) or not math.isfinite(se):
+            raise MlopsTrackingError(
+                f"Campo '{field_name}.standard_error' deve ser finito.",
+                reason=f"invalid_{field_name}_standard_error",
+            )
+        canonical_ci["standard_error"] = round(float(se), 6)
+    return canonical_ci
+
+
+def _load_and_audit_presto_stat_receipt(
+    stat_receipt_path: Path,
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Carrega e audita recibo estatístico PRESTO (nested-CV + bootstrap) em modo fail-closed.
+
+    Aceita tanto entrada bruta (`features` + `target`, recomputando via
+    `reality_compiler.presto_stat_validation.compare_nested_cv_vs_fixed`) quanto
+    recibo estruturado fechado contendo resultados de nested-CV e intervalos bootstrap.
+    """
+    raw = _read_json_object(stat_receipt_path, label="presto_stat_receipt")
+
+    if "features" in raw or "target" in raw:
+        unknown_keys = sorted(set(raw.keys()) - _ALLOWED_PRESTO_STAT_INPUT_FIELDS)
+        if unknown_keys:
+            raise MlopsTrackingError(
+                f"Campos desconhecidos na entrada estatística PRESTO: {', '.join(unknown_keys)}.",
+                reason="unknown_presto_stat_input_fields",
+            )
+        features = raw.get("features")
+        target = raw.get("target")
+        candidate_params = raw.get("candidate_params")
+        dataset_name = raw.get("dataset_name")
+        if (
+            not isinstance(features, Mapping)
+            or not isinstance(target, list)
+            or not isinstance(candidate_params, list)
+            or not isinstance(dataset_name, str)
+            or not dataset_name.strip()
+        ):
+            raise MlopsTrackingError(
+                "Entrada estatística PRESTO exige 'dataset_name', 'features', 'target' e 'candidate_params'.",
+                reason="invalid_presto_stat_input",
+            )
+        report = compare_nested_cv_vs_fixed(
+            features=features,
+            target=target,
+            dataset_name=dataset_name.strip(),
+            fixed_param=raw.get("fixed_param", 0.1),
+            candidate_params=candidate_params,
+            outer_folds=raw.get("outer_folds", 5),
+            inner_folds=raw.get("inner_folds", 3),
+            seed=raw.get("seed", 42),
+            bootstrap_resamples=raw.get("bootstrap_resamples", 500),
+            bootstrap_block_size=raw.get("bootstrap_block_size", 2),
+            confidence_level=raw.get("confidence_level", 0.95),
+            benchmark_name=raw.get("benchmark_name"),
+        )
+        canonical_body: dict[str, Any] = {
+            "dataset_name": report.dataset_name,
+            "fixed_mean_r2": round(report.fixed_mean_r2, 6),
+            "inner_folds": report.inner_folds,
+            "moving_block_bootstrap_ci": {
+                "block_size": report.moving_block_bootstrap_ci.block_size,
+                "ci_lower": round(report.moving_block_bootstrap_ci.ci_lower, 6),
+                "ci_upper": round(report.moving_block_bootstrap_ci.ci_upper, 6),
+                "confidence_level": round(report.moving_block_bootstrap_ci.confidence_level, 6),
+                "method": report.moving_block_bootstrap_ci.method,
+                "n_resamples": report.moving_block_bootstrap_ci.n_resamples,
+                "n_samples": report.moving_block_bootstrap_ci.n_samples,
+                "point_estimate": round(report.moving_block_bootstrap_ci.point_estimate, 6),
+                "seed": report.moving_block_bootstrap_ci.seed,
+                "standard_error": round(report.moving_block_bootstrap_ci.standard_error, 6),
+                "statistically_significant": report.moving_block_bootstrap_ci.statistically_significant,
+            },
+            "nested_mean_r2": round(report.nested_mean_r2, 6),
+            "outer_folds": report.outer_folds,
+            "paired_bootstrap_ci": {
+                "block_size": report.paired_bootstrap_ci.block_size,
+                "ci_lower": round(report.paired_bootstrap_ci.ci_lower, 6),
+                "ci_upper": round(report.paired_bootstrap_ci.ci_upper, 6),
+                "confidence_level": round(report.paired_bootstrap_ci.confidence_level, 6),
+                "method": report.paired_bootstrap_ci.method,
+                "n_resamples": report.paired_bootstrap_ci.n_resamples,
+                "n_samples": report.paired_bootstrap_ci.n_samples,
+                "point_estimate": round(report.paired_bootstrap_ci.point_estimate, 6),
+                "seed": report.paired_bootstrap_ci.seed,
+                "standard_error": round(report.paired_bootstrap_ci.standard_error, 6),
+                "statistically_significant": report.paired_bootstrap_ci.statistically_significant,
+            },
+            "reason_codes": [code.value for code in report.reason_codes],
+            "reversal_detected": report.reversal_detected,
+            "seed": report.seed,
+        }
+        digest = sha256_jcs_canonical(canonical_body)
+        failure_reasons: list[str] = []
+        if report.inner_cv_multicollinearity_failures:
+            failure_reasons.append("presto_inner_cv_multicollinearity_failure")
+        if report.within_benchmark_bounds is False:
+            failure_reasons.append("presto_out_of_benchmark_r2_bounds")
+        return digest, len(failure_reasons) == 0, tuple(failure_reasons)
+
+    unknown_keys = sorted(set(raw.keys()) - _ALLOWED_PRESTO_STAT_RECEIPT_FIELDS)
+    if unknown_keys:
+        raise MlopsTrackingError(
+            f"Campos desconhecidos em recibo estatístico PRESTO: {', '.join(unknown_keys)}.",
+            reason="unknown_presto_stat_receipt_fields",
+        )
+    dataset_name = raw.get("dataset_name")
+    if not isinstance(dataset_name, str) or not dataset_name.strip():
+        raise MlopsTrackingError(
+            "Recibo estatístico PRESTO exige 'dataset_name' não vazio.",
+            reason="invalid_presto_stat_receipt_dataset_name",
+        )
+    outer_folds = raw.get("outer_folds")
+    inner_folds = raw.get("inner_folds")
+    if (
+        isinstance(outer_folds, bool)
+        or not isinstance(outer_folds, int)
+        or outer_folds < 2
+        or isinstance(inner_folds, bool)
+        or not isinstance(inner_folds, int)
+        or inner_folds < 2
+    ):
+        raise MlopsTrackingError(
+            "Recibo estatístico PRESTO exige 'outer_folds' e 'inner_folds' inteiros >= 2.",
+            reason="invalid_presto_stat_receipt_folds",
+        )
+    for num_key in ("fixed_mean_r2", "nested_mean_r2"):
+        val = raw.get(num_key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise MlopsTrackingError(
+                f"Recibo estatístico PRESTO exige '{num_key}' finito; recebido {val!r}.",
+                reason=f"invalid_presto_stat_receipt_{num_key}",
+            )
+    reversal_detected = raw.get("reversal_detected")
+    if not isinstance(reversal_detected, bool):
+        raise MlopsTrackingError(
+            "Recibo estatístico PRESTO exige 'reversal_detected' booleano.",
+            reason="invalid_presto_stat_receipt_reversal",
+        )
+    paired_ci = _validate_bootstrap_ci_block(
+        raw.get("paired_bootstrap_ci"),
+        expected_method="paired_difference",
+        field_name="paired_bootstrap_ci",
+    )
+    moving_block_ci = _validate_bootstrap_ci_block(
+        raw.get("moving_block_bootstrap_ci"),
+        expected_method="moving_block",
+        field_name="moving_block_bootstrap_ci",
+    )
+    raw_passed = raw.get("passed", True)
+    if not isinstance(raw_passed, bool):
+        raise MlopsTrackingError(
+            "Campo 'passed' do recibo estatístico PRESTO deve ser booleano.",
+            reason="invalid_presto_stat_receipt_passed",
+        )
+    raw_reason_codes = raw.get("reason_codes", [])
+    if not isinstance(raw_reason_codes, list) or not all(
+        isinstance(item, str) and item.strip() for item in raw_reason_codes
+    ):
+        raise MlopsTrackingError(
+            "Campo 'reason_codes' do recibo estatístico PRESTO deve ser lista de strings.",
+            reason="invalid_presto_stat_receipt_reason_codes",
+        )
+    body_for_digest: dict[str, Any] = {
+        "dataset_name": dataset_name.strip(),
+        "fixed_mean_r2": round(float(raw["fixed_mean_r2"]), 6),
+        "inner_folds": int(inner_folds),
+        "moving_block_bootstrap_ci": moving_block_ci,
+        "nested_mean_r2": round(float(raw["nested_mean_r2"]), 6),
+        "outer_folds": int(outer_folds),
+        "paired_bootstrap_ci": paired_ci,
+        "passed": raw_passed,
+        "reason_codes": [item.strip() for item in raw_reason_codes],
+        "reversal_detected": reversal_detected,
+    }
+    if "seed" in raw:
+        seed_val = raw["seed"]
+        if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+            raise MlopsTrackingError(
+                "Campo 'seed' do recibo estatístico PRESTO deve ser inteiro.",
+                reason="invalid_presto_stat_receipt_seed",
+            )
+        body_for_digest["seed"] = int(seed_val)
+    if "schema_version" in raw:
+        schema_val = raw["schema_version"]
+        if not isinstance(schema_val, str) or not schema_val.strip():
+            raise MlopsTrackingError(
+                "Campo 'schema_version' do recibo estatístico PRESTO deve ser string não vazia.",
+                reason="invalid_presto_stat_receipt_schema_version",
+            )
+        body_for_digest["schema_version"] = schema_val.strip()
+
+    computed_digest = sha256_jcs_canonical(body_for_digest)
+    declared_digest = raw.get("receipt_digest")
+    if declared_digest is not None:
+        if (
+            not isinstance(declared_digest, str)
+            or declared_digest.strip().lower() != computed_digest
+        ):
+            raise MlopsTrackingError(
+                "Adulteração detectada: receipt_digest do recibo estatístico PRESTO diverge "
+                "do digest canônico JCS calculado.",
+                reason="presto_stat_validation_receipt_digest_mismatch",
+            )
+    failure_reasons_tuple = (
+        ()
+        if raw_passed
+        else tuple(
+            item.strip().lower() for item in raw_reason_codes if item.strip().upper() != "OK"
+        )
+    )
+    return computed_digest, raw_passed, failure_reasons_tuple
+
+
+def _load_and_audit_comparability_payload(
+    comparability_audit_path: Path,
+) -> tuple[str, MetricComparabilityReceipt]:
+    """Carrega e audita payload unificado de comparabilidade de métricas (Eixo 4: 7718/7733/7734/7729/7444/app16042024/s25123762)."""
+    raw = _read_json_object(comparability_audit_path, label="comparability_audit")
+    receipt = audit_metric_comparability_payload(raw)
+    return receipt.receipt_digest, receipt
+
+
 def load_drift_envelope(envelope_path: Path) -> DriftEnvelope:
     """Carrega e valida um `DriftEnvelope` JSON em modo fail-closed."""
     raw = _read_json_object(envelope_path, label="envelope")
@@ -827,6 +1229,10 @@ def build_eval_run_record_from_receipt(
     algorithm_card_digest: str | None = None,
     calibration_shift_evidence_digest: str | None = None,
     presto_audit_receipt_digest: str | None = None,
+    presto_dataset_kind: str | None = None,
+    presto_claimed_scope: str | None = None,
+    presto_stat_validation_receipt_digest: str | None = None,
+    comparability_audit_receipt_digest: str | None = None,
     extra_artifact_digests: Mapping[str, str] | None = None,
 ) -> EvalRunRecord:
     """Converte `EvaluationReceipt` verificado em `EvalRunRecord` canônico."""
@@ -907,6 +1313,10 @@ def build_eval_run_record_from_receipt(
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         presto_audit_receipt_digest=presto_audit_receipt_digest,
+        presto_dataset_kind=presto_dataset_kind,
+        presto_claimed_scope=presto_claimed_scope,
+        presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
+        comparability_audit_receipt_digest=comparability_audit_receipt_digest,
         artifact_digests=artifact_digests,
         tags=tags,
     )
@@ -931,6 +1341,11 @@ def ingest_eval_receipt(
     algorithm_card_json_path: Path | None = None,
     calibration_evidence_json_path: Path | None = None,
     presto_audit_json_path: Path | None = None,
+    presto_claim_scope: str | None = None,
+    presto_dataset_kind: str | None = None,
+    presto_claimed_scope: str | None = None,
+    presto_stat_receipt_json_path: Path | None = None,
+    comparability_audit_json_path: Path | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
     checked_at: int | None = None,
@@ -1000,6 +1415,65 @@ def ingest_eval_receipt(
         extra_metrics["presto_max_recoverable_r2"] = float(presto_verdict.max_recoverable_r2)
         extra_artifact_digests["presto_audit_receipt_sha256"] = presto_audit_receipt_digest
 
+    presto_stat_validation_receipt_digest: str | None = None
+    presto_stat_passed = True
+    presto_stat_failure_reasons: tuple[str, ...] = ()
+    if presto_stat_receipt_json_path is not None:
+        (
+            presto_stat_validation_receipt_digest,
+            presto_stat_passed,
+            presto_stat_failure_reasons,
+        ) = _load_and_audit_presto_stat_receipt(presto_stat_receipt_json_path)
+        extra_artifact_digests["presto_stat_validation_receipt_sha256"] = (
+            presto_stat_validation_receipt_digest
+        )
+
+    comparability_audit_receipt_digest: str | None = None
+    comparability_verdict: MetricComparabilityReceipt | None = None
+    if comparability_audit_json_path is not None:
+        (
+            comparability_audit_receipt_digest,
+            comparability_verdict,
+        ) = _load_and_audit_comparability_payload(comparability_audit_json_path)
+        extra_metrics["comparability_audit_passed"] = 1.0 if comparability_verdict.passed else 0.0
+        extra_artifact_digests["comparability_audit_receipt_sha256"] = (
+            comparability_audit_receipt_digest
+        )
+    elif isinstance(wrapper_meta.get("comparability_audit_receipt_digest"), str):
+        comparability_audit_receipt_digest = wrapper_meta["comparability_audit_receipt_digest"]
+
+    resolved_presto_dataset_kind = (
+        presto_dataset_kind
+        if presto_dataset_kind is not None
+        else wrapper_meta.get("presto_dataset_kind")
+    )
+    resolved_presto_claimed_scope = (
+        presto_claim_scope
+        if presto_claim_scope is not None
+        else (
+            presto_claimed_scope
+            if presto_claimed_scope is not None
+            else wrapper_meta.get("presto_claimed_scope")
+        )
+    )
+
+    presto_claim_verdict: PrestoClaimAndStatReceipt | None = None
+    if (
+        resolved_presto_claimed_scope is not None
+        or resolved_presto_dataset_kind is not None
+        or presto_stat_validation_receipt_digest is not None
+        or envelope.require_presto_claim_boundary
+        or envelope.sdlc_predictive_model
+    ):
+        presto_claim_verdict = evaluate_presto_claim_boundary(
+            model_or_report_id=receipt.receipt_id,
+            dataset_kind=resolved_presto_dataset_kind,
+            claimed_scope=resolved_presto_claimed_scope,
+            stat_validation_passed=presto_stat_passed,
+            stat_receipt_digest=presto_stat_validation_receipt_digest,
+            stat_failure_reasons=presto_stat_failure_reasons,
+        )
+
     resolved_commit_sha = _resolve_commit_sha(commit_sha, wrapper_meta)
     resolved_model_id = (
         model_id
@@ -1023,6 +1497,10 @@ def ingest_eval_receipt(
         algorithm_card_digest=algorithm_card_digest,
         calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         presto_audit_receipt_digest=presto_audit_receipt_digest,
+        presto_dataset_kind=resolved_presto_dataset_kind,
+        presto_claimed_scope=resolved_presto_claimed_scope,
+        presto_stat_validation_receipt_digest=presto_stat_validation_receipt_digest,
+        comparability_audit_receipt_digest=comparability_audit_receipt_digest,
         extra_artifact_digests=extra_artifact_digests,
     )
 
@@ -1039,12 +1517,16 @@ def ingest_eval_receipt(
         envelope,
         checked_at=effective_checked_at,
         presto_verdict=presto_verdict,
+        presto_claim_verdict=presto_claim_verdict,
+        comparability_verdict=comparability_verdict,
     )
     persisted_verdict = tracker.evaluate_drift(
         record,
         envelope,
         checked_at=effective_checked_at,
         presto_verdict=presto_verdict,
+        presto_claim_verdict=presto_claim_verdict,
+        comparability_verdict=comparability_verdict,
     )
     if persisted_verdict.compute_verdict_digest() != direct_verdict.compute_verdict_digest():
         raise MlopsTrackingError(
@@ -1083,6 +1565,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             algorithm_card_json_path=args.algorithm_card_json,
             calibration_evidence_json_path=args.calibration_evidence_json,
             presto_audit_json_path=args.presto_audit_json,
+            presto_claim_scope=args.presto_claim_scope,
+            presto_dataset_kind=args.presto_dataset_kind,
+            presto_stat_receipt_json_path=args.presto_stat_receipt_json,
+            comparability_audit_json_path=args.comparability_audit_json,
             tracking_uri=args.tracking_uri,
             require_mlflow=args.require_mlflow,
         )
@@ -1091,9 +1577,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         CalibrationConformalError,
         EvaluationReceiptError,
         ExperimentContractError,
+        MetricComparabilityError,
         MlopsConfigError,
         MlopsTrackingError,
         PrestoLeakageGateError,
+        PrestoValidationError,
     ) as exc:
         sys.stderr.write(f"FAIL_CLOSED: {exc}\n")
         return EXIT_CONTRACT_ERROR

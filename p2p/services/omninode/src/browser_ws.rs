@@ -40,6 +40,10 @@ use tokio_tungstenite::tungstenite::{
     Message as WsMessage,
 };
 
+use crate::pqc_transport::{
+    build_tls13_server_config, HybridIdentityProof, PqcTransportError, PqcTransportPolicy,
+    HYBRID_IDENTITY_ML_DSA_CONTEXT,
+};
 use crate::server::OmniNodeServer;
 
 /// Versão canônica do protocolo de handshake autenticado do Browser Node (`@arkhe/p2p-browser-sdk`).
@@ -92,13 +96,16 @@ pub struct RelayHandshakeChallenge {
     pub challenge_signature_hex: String,
 }
 
-/// Resposta de autenticação assinada pela chave Ed25519 não-extraível do Browser Node.
+/// Resposta de autenticação assinada pela chave Ed25519 não-extraível do Browser Node
+/// (e opcionalmente por prova híbrida `Ed25519 + ML-DSA-65`, obrigatória sob `pqc_strict`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayAuthenticateMessage {
     pub did: String,
     pub nonce: String,
     pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_hybrid_proof: Option<HybridIdentityProof>,
 }
 
 /// Recibo de autenticação assinado em Ed25519 pelo `omninode` contendo apenas peers verificados.
@@ -118,6 +125,8 @@ pub struct RelayHandshakeReceipt {
     pub verified_peer_count: usize,
     pub server_time: String,
     pub receipt_signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_verified: Option<bool>,
 }
 
 /// Erro estruturado fail-closed retornado pelo `omninode` durante o handshake WebSocket.
@@ -164,6 +173,8 @@ pub struct BrowserWsConfig {
     pub handshake_timeout: Duration,
     /// Timeout de inatividade para conexões já autenticadas.
     pub idle_timeout: Duration,
+    /// Política PQC híbrida (`X25519MLKEM768` no WSS/TLS 1.3 + prova `Ed25519 + ML-DSA-65`).
+    pub pqc_policy: PqcTransportPolicy,
 }
 
 impl Default for BrowserWsConfig {
@@ -172,6 +183,7 @@ impl Default for BrowserWsConfig {
             max_frame_bytes: MAX_BROWSER_WS_FRAME_BYTES,
             handshake_timeout: DEFAULT_BROWSER_WS_HANDSHAKE_TIMEOUT,
             idle_timeout: DEFAULT_BROWSER_WS_IDLE_TIMEOUT,
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
     }
 }
@@ -186,7 +198,15 @@ impl BrowserWsConfig {
             max_frame_bytes: MAX_BROWSER_WS_FRAME_BYTES,
             handshake_timeout: DEFAULT_BROWSER_WS_HANDSHAKE_TIMEOUT,
             idle_timeout: Duration::from_secs(idle_secs),
+            pqc_policy: PqcTransportPolicy::hybrid_preferred(),
         }
+    }
+
+    /// Configura a política PQC híbrida aplicada ao servidor WebSocket `/p2p/browser-handshake`.
+    #[must_use]
+    pub const fn with_pqc_policy(mut self, pqc_policy: PqcTransportPolicy) -> Self {
+        self.pqc_policy = pqc_policy;
+        self
     }
 
     /// Retorna o limite efetivo de bytes por frame/mensagem limitado a 64 KiB.
@@ -219,6 +239,7 @@ pub enum BrowserWsRejectionReason {
     InvalidJson,
     InvalidFrame,
     AuthFailed,
+    PqcDowngradeRejected,
     ProtocolError,
 }
 
@@ -237,6 +258,7 @@ impl BrowserWsRejectionReason {
             Self::InvalidJson => "invalid_json",
             Self::InvalidFrame => "invalid_frame",
             Self::AuthFailed => "auth_failed",
+            Self::PqcDowngradeRejected => "pqc_downgrade_rejected",
             Self::ProtocolError => "protocol_error",
         }
     }
@@ -255,6 +277,7 @@ pub struct BrowserWsRejectionSnapshot {
     pub invalid_json: u64,
     pub invalid_frame: u64,
     pub auth_failed: u64,
+    pub pqc_downgrade_rejected: u64,
     pub protocol_error: u64,
 }
 
@@ -272,6 +295,7 @@ impl BrowserWsRejectionSnapshot {
             + self.invalid_json
             + self.invalid_frame
             + self.auth_failed
+            + self.pqc_downgrade_rejected
             + self.protocol_error
     }
 }
@@ -289,6 +313,7 @@ pub struct BrowserWsRejectionCounters {
     invalid_json: AtomicU64,
     invalid_frame: AtomicU64,
     auth_failed: AtomicU64,
+    pqc_downgrade_rejected: AtomicU64,
     protocol_error: AtomicU64,
 }
 
@@ -327,6 +352,9 @@ impl BrowserWsRejectionCounters {
             BrowserWsRejectionReason::AuthFailed => {
                 self.auth_failed.fetch_add(1, Ordering::Relaxed);
             }
+            BrowserWsRejectionReason::PqcDowngradeRejected => {
+                self.pqc_downgrade_rejected.fetch_add(1, Ordering::Relaxed);
+            }
             BrowserWsRejectionReason::ProtocolError => {
                 self.protocol_error.fetch_add(1, Ordering::Relaxed);
             }
@@ -362,9 +390,25 @@ impl BrowserWsRejectionCounters {
             invalid_json: self.invalid_json.load(Ordering::Relaxed),
             invalid_frame: self.invalid_frame.load(Ordering::Relaxed),
             auth_failed: self.auth_failed.load(Ordering::Relaxed),
+            pqc_downgrade_rejected: self.pqc_downgrade_rejected.load(Ordering::Relaxed),
             protocol_error: self.protocol_error.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Constrói um [`rustls::ServerConfig`] TLS 1.3 com KEM híbrido (`X25519MLKEM768` via
+/// `aws_lc_rs`) para terminação WSS (`wss://.../p2p/browser-handshake`).
+pub fn build_browser_wss_tls_server_config(
+    cert_chain: Vec<rustls_pki_types::CertificateDer<'static>>,
+    private_key: rustls_pki_types::PrivateKeyDer<'static>,
+    pqc_policy: &PqcTransportPolicy,
+) -> Result<rustls::ServerConfig, PqcTransportError> {
+    build_tls13_server_config(
+        cert_chain,
+        private_key,
+        vec![b"http/1.1".to_vec()],
+        pqc_policy,
+    )
 }
 
 /// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeChallenge`].
@@ -1046,6 +1090,43 @@ async fn handle_browser_handshake_connection(
         return;
     }
 
+    let pqc_verified = if let Some(pqc_proof) = auth.pqc_hybrid_proof.as_ref() {
+        if let Err(err) = pqc_proof.verify(
+            &handshake_transcript,
+            HYBRID_IDENTITY_ML_DSA_CONTEXT,
+            Some(&client_pub_bytes),
+        ) {
+            metrics.record(
+                BrowserWsRejectionReason::AuthFailed,
+                peer_ip,
+                "prova de identidade híbrida Ed25519+ML-DSA-65 inválida em authenticate",
+            );
+            send_ws_error(
+                &mut ws_tx,
+                "INVALID_PQC_PROOF",
+                format!("Prova híbrida PQC do Browser Node inválida (fail-closed): {err}"),
+            )
+            .await;
+            return;
+        }
+        Some(true)
+    } else if config.pqc_policy.is_pqc_strict() || config.pqc_policy.require_hybrid_identity_proof {
+        metrics.record(
+            BrowserWsRejectionReason::PqcDowngradeRejected,
+            peer_ip,
+            "downgrade clássico rejeitado em /p2p/browser-handshake sob pqc_strict",
+        );
+        send_ws_error(
+            &mut ws_tx,
+            "PQC_DOWNGRADE_REJECTED",
+            "Prova de identidade híbrida Ed25519+ML-DSA-65 obrigatória sob pqc_strict (fail-closed).",
+        )
+        .await;
+        return;
+    } else {
+        None
+    };
+
     // 4. Emitir `RelayHandshakeReceipt` assinado listando apenas peers verificados do libp2p_transport.
     let mut sess_bytes = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut sess_bytes);
@@ -1080,6 +1161,7 @@ async fn handle_browser_handshake_connection(
         verified_peer_count,
         server_time,
         receipt_signature_hex,
+        pqc_verified,
     };
     if !send_ws_json(&mut ws_tx, &receipt).await {
         return;
@@ -1837,6 +1919,7 @@ mod tests {
             max_frame_bytes: MAX_BROWSER_WS_FRAME_BYTES,
             handshake_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_millis(120),
+            ..BrowserWsConfig::default()
         };
         let (ws_addr, shutdown_tx, ws_handle) = server
             .spawn_browser_handshake_ws_server_with_config(

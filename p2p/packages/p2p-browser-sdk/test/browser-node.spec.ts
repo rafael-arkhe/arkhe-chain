@@ -11,7 +11,11 @@ import { fileURLToPath } from "node:url";
 import {
   ArkheBrowserP2PClient,
   BROWSER_NODE_LIMITATIONS,
+  DEFAULT_IDENTITY_KEY_SLOT,
   FailClosedBrowserP2PError,
+  IDENTITY_PUBLIC_KEY_LENGTHS,
+  IDENTITY_SCHEMA_VERSION,
+  LEGACY_ED25519_KEY_SLOT,
   P2P_BROWSER_HANDSHAKE_PATH,
   P2P_BROWSER_INVARIANTS,
   WebCryptoBrowserIdentityStore,
@@ -24,8 +28,11 @@ import {
   encodeEd25519PeerId,
   hexToBytes,
   type HonestNetworkTelemetry,
+  type IdentityAlgorithm,
   type P2PTransportAdapter,
   type P2PTransportConnection,
+  type PqcIdentityProvider,
+  type PqcKeyMaterial,
   type RelayInboundMessage,
   type RelayOutboundMessage,
   type SignedP2PFrame,
@@ -1123,3 +1130,412 @@ test("pos_handshake_against_live_omninode_ws_server", async () => {
     await cleanup();
   }
 });
+
+function createInMemoryIndexedDbFactory(): {
+  factory: IDBFactory;
+  stores: Map<string, Map<string, unknown>>;
+} {
+  const databases = new Map<string, Map<string, Map<string, unknown>>>();
+
+  const getStoreMap = (dbName: string, storeName: string): Map<string, unknown> => {
+    let dbStores = databases.get(dbName);
+    if (!dbStores) {
+      dbStores = new Map();
+      databases.set(dbName, dbStores);
+    }
+    let store = dbStores.get(storeName);
+    if (!store) {
+      store = new Map();
+      dbStores.set(storeName, store);
+    }
+    return store;
+  };
+
+  const factory = {
+    open(dbName: string, _version?: number) {
+      let dbStores = databases.get(dbName);
+      const needsUpgrade = !dbStores;
+      if (!dbStores) {
+        dbStores = new Map();
+        databases.set(dbName, dbStores);
+      }
+
+      const db = {
+        objectStoreNames: {
+          contains(name: string) {
+            return dbStores!.has(name);
+          },
+        },
+        createObjectStore(name: string) {
+          if (!dbStores!.has(name)) {
+            dbStores!.set(name, new Map());
+          }
+          return {};
+        },
+        transaction(storeName: string, _mode: IDBTransactionMode) {
+          const storeMap = getStoreMap(dbName, storeName);
+          const tx: {
+            objectStore: (name: string) => unknown;
+            oncomplete: ((ev: Event) => void) | null;
+            onerror: ((ev: Event) => void) | null;
+          } = {
+            oncomplete: null,
+            onerror: null,
+            objectStore(_name: string) {
+              return {
+                get(key: string) {
+                  const req: {
+                    result?: unknown;
+                    onsuccess: ((ev: Event) => void) | null;
+                    onerror: ((ev: Event) => void) | null;
+                  } = {
+                    result: storeMap.get(key),
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  queueMicrotask(() => {
+                    req.onsuccess?.({} as Event);
+                    tx.oncomplete?.({} as Event);
+                  });
+                  return req;
+                },
+                put(value: unknown, key: string) {
+                  storeMap.set(key, value);
+                  queueMicrotask(() => tx.oncomplete?.({} as Event));
+                  return {};
+                },
+                delete(key: string) {
+                  storeMap.delete(key);
+                  queueMicrotask(() => tx.oncomplete?.({} as Event));
+                  return {};
+                },
+              };
+            },
+          };
+          return tx;
+        },
+        close() {
+          // no-op em memória
+        },
+      };
+
+      const request: {
+        result: unknown;
+        onupgradeneeded: ((ev: Event) => void) | null;
+        onsuccess: ((ev: Event) => void) | null;
+        onerror: ((ev: Event) => void) | null;
+      } = {
+        result: db,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+
+      queueMicrotask(() => {
+        if (needsUpgrade) {
+          request.onupgradeneeded?.({} as Event);
+        }
+        request.onsuccess?.({} as Event);
+      });
+
+      return request;
+    },
+  } as unknown as IDBFactory;
+
+  return {
+    factory,
+    stores: {
+      get: (dbName: string) => databases.get(dbName)?.get("identities"),
+    } as unknown as Map<string, Map<string, unknown>>,
+  };
+}
+
+function createTestMlDsa65Provider(): PqcIdentityProvider {
+  return {
+    algorithm: "ML_DSA_65",
+    async generateKeyMaterial(): Promise<PqcKeyMaterial> {
+      const publicKeyRaw = new Uint8Array(randomBytes(IDENTITY_PUBLIC_KEY_LENGTHS.ML_DSA_65));
+      const privateKeyHandle = new Uint8Array(randomBytes(64));
+      return {
+        algorithm: "ML_DSA_65",
+        publicKeyRaw,
+        privateKeyHandle,
+      };
+    },
+    async sign(payload: Uint8Array, material: PqcKeyMaterial): Promise<Uint8Array> {
+      const tag = createHash("sha256")
+        .update("ml-dsa-65-test-domain-v1")
+        .update(material.publicKeyRaw)
+        .update(payload)
+        .digest();
+      return new Uint8Array(tag);
+    },
+    async verify(
+      payload: Uint8Array,
+      signature: Uint8Array,
+      publicKeyRaw: Uint8Array
+    ): Promise<boolean> {
+      if (publicKeyRaw.length !== IDENTITY_PUBLIC_KEY_LENGTHS.ML_DSA_65) {
+        return false;
+      }
+      const expected = createHash("sha256")
+        .update("ml-dsa-65-test-domain-v1")
+        .update(publicKeyRaw)
+        .update(payload)
+        .digest();
+      return (
+        signature.length === expected.length &&
+        signature.every((byte, idx) => byte === expected[idx])
+      );
+    },
+  };
+}
+
+test("test_pqc_identity_store_hybrid_and_ml_dsa_65_persistence", async () => {
+  const { factory } = createInMemoryIndexedDbFactory();
+  const pqcProvider = createTestMlDsa65Provider();
+  const hybridDb = `arkhe-pqc-hybrid-${Date.now()}`;
+
+  // 1. Persistência e recarga de identidade HYBRID_ED25519_ML_DSA_65 (1984B composta).
+  const store1 = new WebCryptoBrowserIdentityStore({
+    dbName: hybridDb,
+    algorithm: "HYBRID_ED25519_ML_DSA_65",
+    pqcProvider,
+    indexedDbFactory: factory,
+  });
+  const hybrid1 = await store1.getOrCreateIdentity();
+  assert.equal(hybrid1.schemaVersion, IDENTITY_SCHEMA_VERSION);
+  assert.equal(hybrid1.algorithm, "HYBRID_ED25519_ML_DSA_65");
+  assert.equal(hybrid1.keyAlgorithm, "HYBRID_ED25519_ML_DSA_65");
+  assert.equal(hybrid1.extractable, false);
+  assert.equal(hybrid1.storageBackend, "indexeddb");
+  assert.equal(hybrid1.publicKeyRaw.length, IDENTITY_PUBLIC_KEY_LENGTHS.ED25519);
+  assert.equal(hybrid1.pqcPublicKeyRaw?.length, IDENTITY_PUBLIC_KEY_LENGTHS.ML_DSA_65);
+  assert.equal(
+    hybrid1.compositePublicKeyRaw.length,
+    IDENTITY_PUBLIC_KEY_LENGTHS.HYBRID_ED25519_ML_DSA_65
+  );
+  assert.equal(/privateKeyHandle|privateKey|secret|pkcs8|jwk/i.test(JSON.stringify(hybrid1)), false);
+
+  const payload = new TextEncoder().encode("arkhe-pqc-hybrid-persistence-check");
+  const hybridSig = await store1.sign(payload);
+  assert.ok(hybridSig.length > 64, "Assinatura híbrida deve combinar Ed25519 (64B) + ML-DSA-65.");
+  assert.equal(await store1.verify(payload, hybridSig), true);
+  assert.equal(
+    await store1.verify(payload, hybridSig, hybrid1.compositePublicKeyRaw),
+    true
+  );
+
+  // Adulteração da porção PQC DEVE falhar fechado.
+  const tamperedHybridSig = new Uint8Array(hybridSig);
+  tamperedHybridSig[tamperedHybridSig.length - 1] ^= 0xff;
+  assert.equal(await store1.verify(payload, tamperedHybridSig), false);
+
+  // Recarga em nova instância deve recuperar exatamente a mesma identidade híbrida.
+  const store2 = new WebCryptoBrowserIdentityStore({
+    dbName: hybridDb,
+    algorithm: "HYBRID_ED25519_ML_DSA_65",
+    pqcProvider,
+    indexedDbFactory: factory,
+  });
+  const hybrid2 = await store2.getOrCreateIdentity();
+  assert.equal(hybrid2.did, hybrid1.did);
+  assert.equal(hybrid2.pqcPublicKeyHex, hybrid1.pqcPublicKeyHex);
+  assert.deepEqual(hybrid2.compositePublicKeyRaw, hybrid1.compositePublicKeyRaw);
+  assert.equal(await store2.verify(payload, hybridSig), true);
+
+  // 2. Persistência e recarga de identidade ML_DSA_65 pura (1952B).
+  const mldsaDb = `arkhe-pqc-mldsa-${Date.now()}`;
+  const pqcStore1 = new WebCryptoBrowserIdentityStore({
+    dbName: mldsaDb,
+    algorithm: "ML_DSA_65",
+    pqcProvider,
+    indexedDbFactory: factory,
+  });
+  const pqcId1 = await pqcStore1.getOrCreateIdentity();
+  assert.equal(pqcId1.schemaVersion, IDENTITY_SCHEMA_VERSION);
+  assert.equal(pqcId1.algorithm, "ML_DSA_65");
+  assert.match(pqcId1.did, /^did:arkhe:ml-dsa-65:[0-9a-f]{64}$/);
+  assert.equal(pqcId1.publicKeyRaw.length, IDENTITY_PUBLIC_KEY_LENGTHS.ML_DSA_65);
+  assert.equal(pqcId1.compositePublicKeyRaw.length, IDENTITY_PUBLIC_KEY_LENGTHS.ML_DSA_65);
+
+  const pqcSig = await pqcStore1.sign(payload);
+  const pqcStore2 = new WebCryptoBrowserIdentityStore({
+    dbName: mldsaDb,
+    algorithm: "ML_DSA_65",
+    pqcProvider,
+    indexedDbFactory: factory,
+  });
+  const pqcId2 = await pqcStore2.getOrCreateIdentity();
+  assert.equal(pqcId2.did, pqcId1.did);
+  assert.equal(pqcId2.publicKeyHex, pqcId1.publicKeyHex);
+  assert.equal(await pqcStore2.verify(payload, pqcSig), true);
+});
+
+test("test_pqc_identity_store_legacy_ed25519_migration_without_data_loss", async () => {
+  const { factory, stores } = createInMemoryIndexedDbFactory();
+  const dbName = `arkhe-legacy-v1-migration-${Date.now()}`;
+
+  // Semeia registro legado v1 exatamente no slot antigo `primary-ed25519`.
+  const legacyKeyPair = (await crypto.subtle.generateKey(
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    false,
+    ["sign", "verify"]
+  )) as CryptoKeyPair;
+  const legacyCreatedAt = "2026-12-01T10:15:30.000Z";
+  const legacyPubRaw = new Uint8Array(
+    await crypto.subtle.exportKey("raw", legacyKeyPair.publicKey)
+  );
+  const legacyPubHex = bytesToHex(legacyPubRaw);
+
+  await new Promise<void>((resolve) => {
+    const req = factory.open(dbName, 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("identities");
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction("identities", "readwrite");
+      tx.objectStore("identities").put(
+        { keyPair: legacyKeyPair, createdAt: legacyCreatedAt },
+        LEGACY_ED25519_KEY_SLOT
+      );
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+    };
+  });
+
+  // 1. Leitura via WebCryptoBrowserIdentityStore DEVE migrar v1 -> v2 sem perda de dados.
+  const store = new WebCryptoBrowserIdentityStore({
+    dbName,
+    pqcProvider: createTestMlDsa65Provider(),
+    indexedDbFactory: factory,
+  });
+  const migrated = await store.getOrCreateIdentity();
+  assert.equal(migrated.schemaVersion, IDENTITY_SCHEMA_VERSION);
+  assert.equal(migrated.algorithm, "ED25519");
+  assert.equal(migrated.keyAlgorithm, "Ed25519");
+  assert.equal(migrated.publicKeyHex, legacyPubHex);
+  assert.equal(migrated.createdAt, legacyCreatedAt);
+  assert.equal(migrated.migratedFromLegacy, true);
+  assert.equal(migrated.storageBackend, "indexeddb");
+  await store.assertNonExtractable();
+
+  const rawStoreMap = stores.get(dbName);
+  assert.ok(rawStoreMap?.has(DEFAULT_IDENTITY_KEY_SLOT), "Slot v2 primary-identity deve estar populado.");
+  assert.equal(rawStoreMap?.has(LEGACY_ED25519_KEY_SLOT), false, "Slot legado primary-ed25519 deve ser limpo após migração.");
+
+  // 2. Promoção in-place para HYBRID_ED25519_ML_DSA_65 preserva DID, chave Ed25519 e createdAt.
+  const upgraded = await store.upgradeToHybrid();
+  assert.equal(upgraded.algorithm, "HYBRID_ED25519_ML_DSA_65");
+  assert.equal(upgraded.did, migrated.did);
+  assert.equal(upgraded.publicKeyHex, legacyPubHex);
+  assert.equal(upgraded.createdAt, legacyCreatedAt);
+  assert.equal(upgraded.compositePublicKeyRaw.length, IDENTITY_PUBLIC_KEY_LENGTHS.HYBRID_ED25519_ML_DSA_65);
+
+  // Recarga confirma persistência híbrida após promoção.
+  const reloadedStore = new WebCryptoBrowserIdentityStore({
+    dbName,
+    pqcProvider: createTestMlDsa65Provider(),
+    indexedDbFactory: factory,
+  });
+  const reloaded = await reloadedStore.getOrCreateIdentity();
+  assert.equal(reloaded.algorithm, "HYBRID_ED25519_ML_DSA_65");
+  assert.equal(reloaded.did, migrated.did);
+  assert.equal(reloaded.pqcPublicKeyHex, upgraded.pqcPublicKeyHex);
+});
+
+test("test_pqc_identity_store_fail_closed_invalid_algorithm_and_key_length", async () => {
+  const { factory } = createInMemoryIndexedDbFactory();
+
+  // 1. Algoritmo fora do conjunto fechado DEVE falhar fechado no construtor.
+  assert.throws(
+    () =>
+      new WebCryptoBrowserIdentityStore({
+        algorithm: "RSA_2048" as IdentityAlgorithm,
+        enableIndexedDb: false,
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "UNSUPPORTED_IDENTITY_ALGORITHM");
+      return true;
+    }
+  );
+
+  // 2. Algoritmo PQC sem PqcIdentityProvider DEVE falhar fechado.
+  const missingProviderStore = new WebCryptoBrowserIdentityStore({
+    algorithm: "HYBRID_ED25519_ML_DSA_65",
+    enableIndexedDb: false,
+  });
+  await assert.rejects(
+    () => missingProviderStore.getOrCreateIdentity(),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "PQC_PROVIDER_UNAVAILABLE");
+      return true;
+    }
+  );
+
+  // 3. Chave pública ML_DSA_65 com comprimento inválido (!= 1952) DEVE falhar fechado.
+  const badLenProvider: PqcIdentityProvider = {
+    ...createTestMlDsa65Provider(),
+    async generateKeyMaterial(): Promise<PqcKeyMaterial> {
+      return {
+        algorithm: "ML_DSA_65",
+        publicKeyRaw: new Uint8Array(32), // comprimento inválido para ML-DSA-65
+      };
+    },
+  };
+  const badLenStore = new WebCryptoBrowserIdentityStore({
+    algorithm: "ML_DSA_65",
+    pqcProvider: badLenProvider,
+    enableIndexedDb: false,
+  });
+  await assert.rejects(
+    () => badLenStore.getOrCreateIdentity(),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "INVALID_IDENTITY_KEY_MATERIAL");
+      return true;
+    }
+  );
+
+  // 4. Registro corrompido em IndexedDB com algoritmo desconhecido DEVE falhar fechado.
+  const poisonedDb = `arkhe-poisoned-idb-${Date.now()}`;
+  await new Promise<void>((resolve) => {
+    const req = factory.open(poisonedDb, 2);
+    req.onupgradeneeded = () => req.result.createObjectStore("identities");
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction("identities", "readwrite");
+      tx.objectStore("identities").put(
+        {
+          schemaVersion: IDENTITY_SCHEMA_VERSION,
+          algorithm: "ML_DSA_44",
+          createdAt: new Date().toISOString(),
+        },
+        DEFAULT_IDENTITY_KEY_SLOT
+      );
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+    };
+  });
+
+  const poisonedStore = new WebCryptoBrowserIdentityStore({
+    dbName: poisonedDb,
+    indexedDbFactory: factory,
+  });
+  await assert.rejects(
+    () => poisonedStore.getOrCreateIdentity(),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "UNSUPPORTED_IDENTITY_ALGORITHM");
+      return true;
+    }
+  );
+});
+

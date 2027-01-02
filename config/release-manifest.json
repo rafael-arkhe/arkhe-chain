@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "2efc2056b8a0f73ba733b684c74f52f33e68073e2122cf0e3ef919e724152e01"
+    "manifest_content_sha256": "1dd052464f50f67466c194e96495e5fb590bd21cd959ca574199a5f06916d871"
   },
   "interfaces": [
     {
@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "32fc9744f3b515b3209c5bd96759aab7dba0738a18efd55c4c3197d0e8860728",
-          "size_bytes": 33852
+          "sha256": "b2c54f776ead4d3a275955a7798e3d32c6ba0a67ff41224c699717d7922b01ca",
+          "size_bytes": 31365
         },
         {
           "id": "arkhe-ask-openapi",
@@ -319,8 +319,8 @@
           "id": "mcp-server-entrypoint",
           "path": "integrations/mcp-server/src/index.js",
           "kind": "mcp-server-source",
-          "sha256": "03523a82c039cacaeb8933dc4561b698666100aec8ddb53e2f539006f9cdcf4b",
-          "size_bytes": 14740
+          "sha256": "a7abfb3e4f4e3432e6156ef398dc509635d522120e29c17efaa49ed99e56dc53",
+          "size_bytes": 15147
         },
         {
           "id": "verify-mcp-package",

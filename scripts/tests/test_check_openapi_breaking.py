@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import re
@@ -29,6 +30,7 @@ SOLANA_SWAP_SPEC_REL = "orchestration/arkhe-runtime/config/solana-swap-openapi.j
 RUNTIME_HTTP_ROUTES_PATH = REPO_ROOT / "orchestration/arkhe-runtime/src/http_routes.rs"
 SERVING_SPEC_REL = "integrations/arkhe-python-runtime/openapi.json"
 AACA_EVIDENCE_SPEC_REL = "schemas/aaca/aaca-evidence-api.openapi.v1.json"
+RELEASE_MANIFEST_REL = "config/release-manifest.json"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -160,12 +162,18 @@ def test_default_specs_include_runtime_and_solana_swap() -> None:
     assert runtime_doc["openapi"] == "3.1.0"
     routes_src = RUNTIME_HTTP_ROUTES_PATH.read_text(encoding="utf-8")
     declared_routes = re.findall(r'\.route\("([^"]+)"', routes_src)
-    assert len(declared_routes) == 20, (
-        f"esperadas 20 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
+    assert len(declared_routes) == 19, (
+        f"esperadas 19 rotas core em http_routes.rs, encontradas {len(declared_routes)}"
     )
-    missing_routes = [route for route in declared_routes if route not in runtime_doc["paths"]]
+    declared_route_set = set(declared_routes)
+    documented_routes = set(runtime_doc["paths"].keys())
+    missing_routes = [route for route in declared_routes if route not in documented_routes]
     assert not missing_routes, (
         f"rotas de http_routes.rs ausentes em {RUNTIME_SPEC_REL}: {missing_routes}"
+    )
+    phantom_routes = sorted(documented_routes - declared_route_set)
+    assert not phantom_routes, (
+        f"rotas fantasmas em {RUNTIME_SPEC_REL} ausentes em http_routes.rs: {phantom_routes}"
     )
 
     for immutable_route in (
@@ -188,6 +196,48 @@ def test_default_specs_include_runtime_and_solana_swap() -> None:
 
     solana_doc = _load_real_spec(SOLANA_SWAP_SPEC_REL)
     assert solana_doc["openapi"] == "3.1.0"
+
+
+def test_runtime_openapi_synced_with_release_manifest() -> None:
+    """Falha fechado se `orchestration/arkhe-runtime/openapi.json` divergir de `config/release-manifest.json`."""
+    manifest_path = REPO_ROOT / RELEASE_MANIFEST_REL
+    if not manifest_path.is_file():
+        raise AssertionError(f"Manifesto de release ausente: {manifest_path}")
+
+    runtime_spec_path = REPO_ROOT / RUNTIME_SPEC_REL
+    if not runtime_spec_path.is_file():
+        raise AssertionError(f"Especificação OpenAPI do runtime ausente: {runtime_spec_path}")
+
+    raw_bytes = runtime_spec_path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    actual_size_bytes = len(raw_bytes)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    matching_artifacts = [
+        artifact
+        for iface in manifest.get("interfaces", [])
+        if isinstance(iface, dict)
+        for artifact in iface.get("artifacts", [])
+        if isinstance(artifact, dict) and artifact.get("path") == RUNTIME_SPEC_REL
+    ]
+    if not matching_artifacts:
+        raise AssertionError(
+            f"Artefato `{RUNTIME_SPEC_REL}` não encontrado em `{RELEASE_MANIFEST_REL}`. "
+            "Execute `python3 scripts/unified_release_packaging.py --generate --check`."
+        )
+
+    for artifact in matching_artifacts:
+        expected_sha256 = artifact.get("sha256")
+        expected_size_bytes = artifact.get("size_bytes")
+        if expected_sha256 != actual_sha256 or expected_size_bytes != actual_size_bytes:
+            raise AssertionError(
+                f"Drift detectado entre `{RUNTIME_SPEC_REL}` e `{RELEASE_MANIFEST_REL}` "
+                f"(id={artifact.get('id')!r}): esperado sha256={expected_sha256} "
+                f"({expected_size_bytes} B), obtido sha256={actual_sha256} "
+                f"({actual_size_bytes} B). Execute "
+                "`python3 scripts/unified_release_packaging.py --generate --check` "
+                "para ressincronizar `config/release-manifest.json`."
+            )
 
 
 def test_all_default_specs_enforce_rfc9457_problem_details() -> None:
@@ -408,6 +458,9 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
 
     def test_default_specs_include_runtime_and_solana_swap(self) -> None:
         test_default_specs_include_runtime_and_solana_swap()
+
+    def test_runtime_openapi_synced_with_release_manifest(self) -> None:
+        test_runtime_openapi_synced_with_release_manifest()
 
     def test_all_default_specs_enforce_rfc9457_problem_details(self) -> None:
         test_all_default_specs_enforce_rfc9457_problem_details()

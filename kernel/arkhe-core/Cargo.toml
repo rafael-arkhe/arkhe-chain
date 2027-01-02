@@ -11,6 +11,8 @@ egress = ["dep:reqwest", "dep:tokio"]
 egress-blocking = ["egress", "reqwest/blocking"]
 egress-ureq = ["dep:ureq"]
 rfc0002-attestation = ["dep:ed25519-dalek", "dep:arkhe-pqc-core", "dep:hex", "dep:rand"]
+# Interface cripto-ágil de autenticação pós-quântica (Lote 4A: ML-DSA-65 / híbrido Ed25519+ML-DSA-65).
+pqc-auth = ["dep:ed25519-dalek", "dep:arkhe-pqc-core", "dep:hex"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
 legacy-fips204-context-audit = ["arkhe-pqc-core?/legacy-fips204-context-audit"]

@@ -8,13 +8,17 @@ from arkhe_rf import QISKIT_OK
 if not QISKIT_OK:
     pytest.skip("Qiskit não disponível (extra 'quantum')", allow_module_level=True)
 
+from arkhe_rf.quantum_envelope import (  # noqa: E402
+    QuantumEnvelopeError,
+    build_quantum_execution_envelope,
+    compute_circuit_ir_hash,
+    validate_quantum_execution_envelope,
+)
 from arkhe_rf.quantum_pipeline import (  # noqa: E402
     QuantumKernel,
     QuantumSVMPipeline,
     VQClassifier,
     _wrap_transform,
-    assert_non_authority_envelope,
-    build_quantum_execution_envelope,
     compare_quantum_classical,
 )
 
@@ -198,80 +202,101 @@ def test_quantum_classes_do_not_mutate_global_numpy_rng():
 
 def test_assert_non_authority_envelope_contract_fail_closed():
     """Contrato fail-closed bloqueia authority_eligible=True, regimes inválidos e ruído incoerente."""
+    circuit_hash = compute_circuit_ir_hash("OPENQASM 3.0; qubit[1] q; h q[0];")
     valid = build_quantum_execution_envelope(
-        execution_regime="ideal_simulator",
-        backend="qiskit.quantum_info.Statevector",
+        execution_regime="local_aer_ideal",
+        provider="qiskit_statevector_sampler",
+        backend_name="statevector_exact",
+        sdk_version="qiskit==2.0.0",
+        circuit_ir_format="openqasm3",
+        circuit_hash=circuit_hash,
         seed=7,
-        shots=None,
-        noise_model="none",
+        shots=1,
+        calibration_timestamp=None,
+        noise_model_applied=False,
     )
     assert valid["authority_eligible"] is False
-    assert valid["execution_regime"] == "ideal_simulator"
+    assert valid["execution_regime"] == "local_aer_ideal"
     assert valid["sdk_version"].startswith("qiskit==")
 
-    # Promover authority_eligible=True deve falhar com ValueError.
-    with pytest.raises(ValueError, match="authority_eligible"):
-        assert_non_authority_envelope({**valid, "authority_eligible": True})
-    with pytest.raises(ValueError, match="authority_eligible"):
+    # Promover authority_eligible=True deve falhar com QuantumEnvelopeError.
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
+        validate_quantum_execution_envelope({**valid, "authority_eligible": True})
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
         build_quantum_execution_envelope(
-            execution_regime="ideal_simulator",
-            backend="qiskit.quantum_info.Statevector",
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_exact",
+            sdk_version="qiskit==2.0.0",
+            circuit_ir_format="openqasm3",
+            circuit_hash=circuit_hash,
+            seed=7,
+            shots=1,
             authority_eligible=True,
         )
 
     # Regime desconhecido ou ausente falha de forma fechada.
-    with pytest.raises(ValueError, match="execution_regime"):
-        assert_non_authority_envelope({**valid, "execution_regime": "magic_qpu"})
+    with pytest.raises(QuantumEnvelopeError, match="execution_regime"):
+        validate_quantum_execution_envelope({**valid, "execution_regime": "magic_qpu"})
 
-    # Ideal simulator não pode declarar noise_model != 'none'; noisy não pode declarar 'none'.
-    with pytest.raises(ValueError, match="noise_model"):
-        assert_non_authority_envelope({**valid, "noise_model": "depolarizing"})
-    with pytest.raises(ValueError, match="noise_model"):
-        assert_non_authority_envelope({**valid, "execution_regime": "noisy_simulator", "noise_model": "none"})
+    # Ideal não pode declarar noise_model_applied=True; noisy não pode declarar False.
+    with pytest.raises(QuantumEnvelopeError, match="noise_model_applied"):
+        validate_quantum_execution_envelope({**valid, "noise_model_applied": True})
+    with pytest.raises(QuantumEnvelopeError, match="noise_model_applied"):
+        validate_quantum_execution_envelope(
+            {
+                **valid,
+                "execution_regime": "local_aer_noisy",
+                "provider": "qiskit_aer_simulator",
+                "noise_model_applied": False,
+            }
+        )
 
     # Campos obrigatórios ausentes ou shots inválidos falham.
     incomplete = dict(valid)
     incomplete.pop("sdk_version")
-    with pytest.raises(ValueError, match="ausentes"):
-        assert_non_authority_envelope(incomplete)
-    with pytest.raises(ValueError, match="shots"):
-        assert_non_authority_envelope({**valid, "shots": 0})
+    with pytest.raises(QuantumEnvelopeError, match="ausentes"):
+        validate_quantum_execution_envelope(incomplete)
+    with pytest.raises(QuantumEnvelopeError, match="shots"):
+        validate_quantum_execution_envelope({**valid, "shots": 0})
 
 
 def test_quantum_reports_expose_regime_and_deny_execution_authority():
-    """Teste consumidor: QuantumSVMPipeline.report() e VQClassifier.report() expõem envelope não-autoritativo."""
+    """Teste consumidor: QuantumSVMPipeline.report() e VQClassifier.report() expõem envelope canônico."""
     X, y = _labeled_binary(n=36, dim=4, seed=17)
 
     q = QuantumSVMPipeline(n_qubits=4, reps=1, seed=17)
     q.fit(X, y)
     q_rep = q.report(X, y)
-    assert "execution_envelope" in q_rep
-    q_env = assert_non_authority_envelope(q_rep["execution_envelope"])
-    assert q_env["execution_regime"] == "ideal_simulator"
-    assert q_env["backend"] == "qiskit.quantum_info.Statevector"
+    assert "execution_envelope" not in q_rep
+    assert "quantum_execution_envelope" in q_rep
+    q_env = validate_quantum_execution_envelope(q_rep["quantum_execution_envelope"])
+    assert q_env["execution_regime"] == "local_aer_ideal"
+    assert q_env["backend_name"] == "statevector_exact"
     assert q_env["sdk_version"].startswith("qiskit==")
     assert q_env["seed"] == 17
-    assert q_env["shots"] is None
-    assert q_env["noise_model"] == "none"
+    assert q_env["shots"] == 1
+    assert q_env["noise_model_applied"] is False
     assert q_env["authority_eligible"] is False
 
     v = VQClassifier(n_qubits=3, reps=1, seed=19)
     v.fit(X[:, :3], y, maxiter=20)
     v_rep = v.report(X[:, :3], y)
-    assert "execution_envelope" in v_rep
-    v_env = assert_non_authority_envelope(v_rep["execution_envelope"])
-    assert v_env["execution_regime"] == "ideal_simulator"
-    assert v_env["backend"] == "qiskit.quantum_info.Statevector"
+    assert "execution_envelope" not in v_rep
+    assert "quantum_execution_envelope" in v_rep
+    v_env = validate_quantum_execution_envelope(v_rep["quantum_execution_envelope"])
+    assert v_env["execution_regime"] == "local_aer_ideal"
+    assert v_env["backend_name"] == "statevector_exact"
     assert v_env["sdk_version"].startswith("qiskit==")
     assert v_env["seed"] == 19
-    assert v_env["shots"] is None
-    assert v_env["noise_model"] == "none"
+    assert v_env["shots"] == 1
+    assert v_env["noise_model_applied"] is False
     assert v_env["authority_eligible"] is False
     assert v_rep["fitted"] is True
     assert "acc_test" in v_rep
 
-    # Qualquer tentativa de elevar authority_eligible nos relatórios falha com ValueError.
-    with pytest.raises(ValueError, match="authority_eligible"):
-        assert_non_authority_envelope({**q_env, "authority_eligible": True})
-    with pytest.raises(ValueError, match="authority_eligible"):
-        assert_non_authority_envelope({**v_env, "authority_eligible": True})
+    # Qualquer tentativa de elevar authority_eligible nos relatórios falha com QuantumEnvelopeError.
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
+        validate_quantum_execution_envelope({**q_env, "authority_eligible": True})
+    with pytest.raises(QuantumEnvelopeError, match="authority_eligible"):
+        validate_quantum_execution_envelope({**v_env, "authority_eligible": True})

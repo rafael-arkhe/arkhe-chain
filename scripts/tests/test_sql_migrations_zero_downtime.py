@@ -456,13 +456,9 @@ $$ LANGUAGE plpgsql;
             "multicloud-validate.yml deve invocar scripts/check_sql_migrations_zero_downtime.py com --check-rust-uuid-v4",
         )
 
-    def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
-        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
-        self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
-
-        # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
-        pr_paths: set[str] = set()
+    def _extract_multicloud_pr_paths(self, wf: str) -> list[str]:
+        # Extrai explicitamente as entradas sob on.pull_request.paths preservando duplicatas sem depender de PyYAML.
+        pr_paths: list[str] = []
         in_on = False
         in_pull_request = False
         in_paths = False
@@ -495,7 +491,15 @@ $$ LANGUAGE plpgsql;
                     continue
                 if stripped.startswith("- "):
                     item = stripped[2:].strip().strip("'\"")
-                    pr_paths.add(item)
+                    pr_paths.append(item)
+        return pr_paths
+
+    def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
+        self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
+
+        pr_paths = set(self._extract_multicloud_pr_paths(wf))
 
         self.assertIn(
             "evidence/aaca-evidence-api/migrations/**",
@@ -516,6 +520,46 @@ $$ LANGUAGE plpgsql;
             self.assertTrue(
                 covered,
                 f"multicloud-validate.yml on.pull_request.paths omite cobertura para '{rust_dir}'",
+            )
+
+    def test_ci_workflow_rust_persistence_dirs_parity_without_duplicates(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        pr_paths_list = self._extract_multicloud_pr_paths(wf)
+        self.assertTrue(
+            pr_paths_list,
+            "multicloud-validate.yml deve declarar entradas em on.pull_request.paths",
+        )
+
+        seen_paths: set[str] = set()
+        duplicate_paths: list[str] = []
+        for entry in pr_paths_list:
+            if entry in seen_paths:
+                duplicate_paths.append(entry)
+            seen_paths.add(entry)
+        self.assertEqual(
+            duplicate_paths,
+            [],
+            f"multicloud-validate.yml on.pull_request.paths contém entradas duplicadas: {duplicate_paths}",
+        )
+
+        self.assertEqual(
+            len(linter.DEFAULT_RUST_PERSISTENCE_DIRS),
+            len(set(linter.DEFAULT_RUST_PERSISTENCE_DIRS)),
+            "DEFAULT_RUST_PERSISTENCE_DIRS não deve conter diretórios duplicados",
+        )
+
+        for rust_dir in linter.DEFAULT_RUST_PERSISTENCE_DIRS:
+            self.assertTrue(
+                (ROOT / rust_dir).is_dir(),
+                f"Diretório de persistência Rust '{rust_dir}' não existe no repositório",
+            )
+            covered = any(
+                p == f"{rust_dir}/**" or (p.endswith("/**") and rust_dir.startswith(p[:-2]))
+                for p in pr_paths_list
+            )
+            self.assertTrue(
+                covered,
+                f"multicloud-validate.yml on.pull_request.paths não cobre '{rust_dir}' de DEFAULT_RUST_PERSISTENCE_DIRS",
             )
 
     def test_rejects_duplicate_index_definition(self) -> None:
@@ -1136,6 +1180,77 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
         expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
         self.assertEqual(
             storage_suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
+    def test_aaca_evidences_pqc_algorithms_migration_and_lock_contract(self) -> None:
+        mig_rel = "evidence/aaca-evidence-api/migrations/20270101000002_aaca_evidences_pqc_algorithms.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET LOCAL lock_timeout = '5s';", mig_sql)
+        self.assertIn("chk_aaca_evidences_signature_algorithm_pqc", mig_sql)
+        self.assertIn("('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65')", mig_sql)
+        self.assertIn("NOT VALID;", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_aaca_evidences_signature_algorithm_pqc;", mig_sql)
+        self.assertIn("DROP CONSTRAINT IF EXISTS aaca_evidences_signature_algorithm_check;", mig_sql)
+        self.assertIn("ALTER TABLE aaca_evidences ENABLE ROW LEVEL SECURITY;", mig_sql)
+        self.assertIn("ALTER TABLE aaca_evidences FORCE ROW LEVEL SECURITY;", mig_sql)
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        suite = lock_data["suites"]["aaca-evidence-api"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
+    def test_ritual_destination_keys_pqc_migration_and_lock_contract(self) -> None:
+        mig_rel = "integration/arkhe-ritual/migrations/20270101000005_ritual_destination_keys_pqc.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET LOCAL lock_timeout = '5s';", mig_sql)
+        self.assertIn("ADD COLUMN IF NOT EXISTS key_algorithm TEXT DEFAULT 'ED25519' NOT NULL;", mig_sql)
+        self.assertIn(
+            "('ED25519', 'ML_DSA_65', 'HYBRID_ED25519_ML_DSA_65', 'ML_KEM_1024')",
+            mig_sql,
+        )
+        self.assertIn("octet_length(public_key) = 32", mig_sql)
+        self.assertIn("octet_length(public_key) = 1952", mig_sql)
+        self.assertIn("octet_length(public_key) = 1984", mig_sql)
+        self.assertIn("octet_length(public_key) = 1568", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_ritual_destination_keys_algorithm;", mig_sql)
+        self.assertIn("VALIDATE CONSTRAINT chk_ritual_destination_keys_public_key_len;", mig_sql)
+        self.assertIn("DROP CONSTRAINT IF EXISTS ritual_destination_keys_public_key_check;", mig_sql)
+        self.assertIn("ALTER TABLE ritual_destination_keys ENABLE ROW LEVEL SECURITY;", mig_sql)
+        self.assertIn("ALTER TABLE ritual_destination_keys FORCE ROW LEVEL SECURITY;", mig_sql)
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        suite = lock_data["suites"]["arkhe-ritual"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            suite["migrations"].get(mig_path.name),
             expected_sha,
             f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
         )

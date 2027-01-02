@@ -374,6 +374,7 @@ async fn http_review_required_blocks_without_approval() {
         action_input_hex: hex::encode(b"sensitive-draft-A"),
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (status, body) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &exec_req).await;
 
@@ -438,6 +439,7 @@ async fn http_exact_approval_allows_once() {
         action_input_hex: hex::encode(b"payload-A"),
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (status_pending, val_pending) =
         post_json(&app, "/v1/governed/execute", Some(TOKEN), &req_a_unapproved).await;
@@ -473,6 +475,7 @@ async fn http_exact_approval_allows_once() {
         action_input_hex: hex::encode(b"payload-B-different"),
         context_refs_hex: seeded_causal_refs(),
         approval: Some(approval_a.clone()),
+        agi_protocol_envelope: None,
     };
     let (status_b, val_b) = post_json(
         &app,
@@ -565,6 +568,7 @@ async fn http_allowed_action_executes_and_verifies() {
         action_input_hex: hex::encode(b"direct-allowed-doc"),
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
 
     // Unauthenticated request is refused before touching the kernel.
@@ -623,6 +627,7 @@ async fn http_expired_policy_blocks_at_gateway() {
         action_input_hex: hex::encode(b"after-expiry"),
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (status, val) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &req).await;
 
@@ -708,6 +713,7 @@ async fn http_invalid_signature_blocks_at_gateway() {
         action_input_hex: hex::encode(b"sim-under-bad-v2"),
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (s3, val3) = post_json(&app, "/v1/governed/execute", Some(TOKEN), &sim_req).await;
     assert_eq!(s3, StatusCode::FORBIDDEN);
@@ -995,6 +1001,7 @@ async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
         claimed_created_at: NOW,
         context_refs_hex: seeded_causal_refs(),
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (exec_status, exec_body) =
         post_json(&app, "/v1/governed/execute", Some(TOKEN), &exec_req).await;
@@ -1192,6 +1199,7 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
         claimed_created_at: NOW,
         context_refs_hex: vec![],
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (status_missing, body_missing) = post_json(
         &app,
@@ -1233,6 +1241,7 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
             format!("blake3:{}", parent_a.to_hex()),
         ],
         approval: None,
+        agi_protocol_envelope: None,
     };
     let (_status_with, body_with) =
         post_json(&app, "/v1/governed/execute", Some(TOKEN), &req_with_parents).await;
@@ -1411,6 +1420,7 @@ async fn governed_execute_rejects_forged_context_ref_in_mounted_production_route
             action_input_hex: hex::encode(b"forged-causal-ref-payload"),
             context_refs_hex: vec![format!("blake3:{}", forged_parent.to_hex())],
             approval: None,
+            agi_protocol_envelope: None,
         },
     )
     .await;
@@ -1461,6 +1471,7 @@ async fn governed_execute_rejects_forged_context_ref_in_mounted_production_route
             action_input_hex: hex::encode(b"valid-causal-ref-payload"),
             context_refs_hex: vec![format!("blake3:{}", valid_parent.to_hex())],
             approval: None,
+            agi_protocol_envelope: None,
         },
     )
     .await;
@@ -1486,4 +1497,188 @@ async fn governed_execute_rejects_forged_context_ref_in_mounted_production_route
     );
 
     state.shutdown().await;
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[tokio::test]
+async fn build_mounted_router_rejects_duplicate_keys_in_trust_store_signing_keys_and_capabilities()
+{
+    use arkhe_runtime::{
+        governed_executor::{
+            AllowlistedCapabilitiesConfig, AllowlistedCapabilityEntry, CapabilityTarget,
+        },
+        governed_gateway::{
+            build_mounted_router_with_options, GovernedMountConfig, GovernedSigningKeysConfig,
+            GovernedTrustStoreConfig, TrustAnchorEntry,
+        },
+        policy::TrustStoreLoadOptions,
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let dir = TestTempDir::new("prod-router-strict-json");
+    let trust_path = dir.path().join("trust_store.json");
+    let keys_path = dir.path().join("signing_keys.json");
+    let caps_path = dir.path().join("capabilities.json");
+
+    let policy_pub_hex = hex::encode(policy_signer().verifying_key().to_bytes());
+    let receipt_key_hex = hex::encode(receipt_signer().to_bytes());
+    let checkpoint_key_hex = hex::encode(checkpoint_signer().to_bytes());
+
+    let valid_trust_json = serde_json::to_string_pretty(&GovernedTrustStoreConfig {
+        policy_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: policy_pub_hex.clone(),
+        }],
+        operator_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: policy_pub_hex.clone(),
+        }],
+        reviewer_trust: vec![],
+        contester_trust: vec![],
+        corrector_trust: vec![],
+        resolver_trust: vec![],
+        revocation_epoch: Some(2),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 5),
+    })
+    .unwrap();
+    let valid_keys_json = serde_json::to_string_pretty(&GovernedSigningKeysConfig {
+        receipt_key_id: RECEIPT_KEY_ID.into(),
+        receipt_signing_key_hex: receipt_key_hex.clone(),
+        checkpoint_key_id: CHECKPOINT_KEY_ID.into(),
+        checkpoint_signing_key_hex: checkpoint_key_hex.clone(),
+    })
+    .unwrap();
+    let valid_caps_json = serde_json::to_string_pretty(&AllowlistedCapabilitiesConfig {
+        capabilities: vec![AllowlistedCapabilityEntry {
+            intent_type: WorkIntentType::DraftDocument,
+            target: CapabilityTarget::LocalEcho,
+        }],
+    })
+    .unwrap();
+
+    let mount_cfg = GovernedMountConfig {
+        activation_db_path: dir.path().join("activation.sqlite"),
+        dispatch_db_path: dir.path().join("dispatch.sqlite"),
+        trust_store_path: trust_path.clone(),
+        signing_keys_path: keys_path.clone(),
+        capabilities_path: Some(caps_path.clone()),
+        token: TOKEN.into(),
+        actor: ACTOR.into(),
+        operator_token: TOKEN.into(),
+        operator_id: "operator:strict-json-test".into(),
+    };
+
+    let try_build = || {
+        let worm = Arc::new(WormGraph::new());
+        build_mounted_router_with_options(
+            &mount_cfg,
+            Some(Arc::clone(&worm) as Arc<dyn EvidenceCommitter>),
+            Arc::clone(&worm) as Arc<dyn EvidenceReader>,
+            Arc::new(AllowAllTestWarden),
+            TrustStoreLoadOptions::production(now),
+        )
+    };
+
+    // 1. Chave duplicada `revocation_epoch` em ARKHE_GOVERNED_TRUST_STORE deve falhar fechado.
+    let dup_trust_json = format!(
+        r#"{{
+            "policy_trust": [{{"key_id": "{POLICY_KEY_ID}", "public_key_hex": "{policy_pub_hex}"}}],
+            "operator_trust": [{{"key_id": "{POLICY_KEY_ID}", "public_key_hex": "{policy_pub_hex}"}}],
+            "revocation_epoch": 1,
+            "revocation_epoch": 2,
+            "min_revocation_epoch": 2,
+            "snapshot_ttl_seconds": 300,
+            "snapshot_fetched_at": {}
+        }}"#,
+        now - 5
+    );
+    std::fs::write(&trust_path, &dup_trust_json).unwrap();
+    std::fs::write(&keys_path, &valid_keys_json).unwrap();
+    std::fs::write(&caps_path, &valid_caps_json).unwrap();
+    let trust_err = match try_build() {
+        Ok(_) => panic!("revocation_epoch duplicado em ARKHE_GOVERNED_TRUST_STORE deve falhar"),
+        Err(err) => err,
+    };
+    assert!(
+        trust_err.contains("ARKHE_GOVERNED_TRUST_STORE")
+            && trust_err.contains("duplicate JSON object key"),
+        "erro deve citar ARKHE_GOVERNED_TRUST_STORE e duplicate JSON object key, obtido: {trust_err}"
+    );
+
+    // 2. Chave duplicada `receipt_signing_key_hex` em ARKHE_GOVERNED_SIGNING_KEYS deve falhar fechado.
+    let dup_keys_json = format!(
+        r#"{{
+            "receipt_key_id": "{RECEIPT_KEY_ID}",
+            "receipt_signing_key_hex": "{receipt_key_hex}",
+            "receipt_signing_key_hex": "{checkpoint_key_hex}",
+            "checkpoint_key_id": "{CHECKPOINT_KEY_ID}",
+            "checkpoint_signing_key_hex": "{checkpoint_key_hex}"
+        }}"#
+    );
+    std::fs::write(&trust_path, &valid_trust_json).unwrap();
+    std::fs::write(&keys_path, &dup_keys_json).unwrap();
+    std::fs::write(&caps_path, &valid_caps_json).unwrap();
+    let keys_err = match try_build() {
+        Ok(_) => {
+            panic!("receipt_signing_key_hex duplicado em ARKHE_GOVERNED_SIGNING_KEYS deve falhar")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        keys_err.contains("ARKHE_GOVERNED_SIGNING_KEYS")
+            && keys_err.contains("duplicate JSON object key"),
+        "erro deve citar ARKHE_GOVERNED_SIGNING_KEYS e duplicate JSON object key, obtido: {keys_err}"
+    );
+
+    // 3. Chave duplicada em AllowlistedCapabilitiesConfig deve falhar fechado.
+    let dup_caps_json = r#"{
+        "capabilities": [
+            {
+                "intent_type": "draft_document",
+                "target": {
+                    "kind": "local_echo",
+                    "kind": "local_echo"
+                }
+            }
+        ]
+    }"#;
+    std::fs::write(&trust_path, &valid_trust_json).unwrap();
+    std::fs::write(&keys_path, &valid_keys_json).unwrap();
+    std::fs::write(&caps_path, dup_caps_json).unwrap();
+    let dup_caps_err = match try_build() {
+        Ok(_) => panic!("chave duplicada em AllowlistedCapabilitiesConfig deve falhar"),
+        Err(err) => err,
+    };
+    assert!(
+        dup_caps_err.contains("invalid capabilities config")
+            && dup_caps_err.contains("duplicate JSON object key"),
+        "erro deve citar invalid capabilities config e duplicate JSON object key, obtido: {dup_caps_err}"
+    );
+
+    // 4. Campo desconhecido em CapabilityTarget dentro de AllowlistedCapabilitiesConfig deve falhar fechado.
+    let unknown_field_caps_json = r#"{
+        "capabilities": [
+            {
+                "intent_type": "draft_document",
+                "target": {
+                    "kind": "local_echo",
+                    "unexpected_field": "forged"
+                }
+            }
+        ]
+    }"#;
+    std::fs::write(&caps_path, unknown_field_caps_json).unwrap();
+    let unknown_caps_err = match try_build() {
+        Ok(_) => panic!("campo desconhecido em CapabilityTarget deve falhar"),
+        Err(err) => err,
+    };
+    assert!(
+        unknown_caps_err.contains("invalid capabilities config"),
+        "erro deve citar invalid capabilities config, obtido: {unknown_caps_err}"
+    );
 }

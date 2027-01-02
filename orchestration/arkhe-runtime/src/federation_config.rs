@@ -365,25 +365,27 @@ fn read_json_or_file_env(json_var: &str, file_var: &str) -> Result<String, Strin
     ))
 }
 
+fn parse_local_workload_identity_json(raw: &str) -> Result<WorkloadIdentityBinding, String> {
+    let parsed: WorkloadIdentityBindingJson = arkhe_verify_core::from_json_str_strict(raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
+        })?;
+    parsed.into_validated_binding("FederationConfig.local_workload_identity")
+}
+
 fn load_local_workload_identity_from_env() -> Result<WorkloadIdentityBinding, String> {
     let raw = read_json_or_file_env(
         "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
         "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
     )?;
-    let parsed: WorkloadIdentityBindingJson = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
-    })?;
-    parsed.into_validated_binding("FederationConfig.local_workload_identity")
+    parse_local_workload_identity_json(&raw)
 }
 
-fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, String> {
-    let raw = read_json_or_file_env(
-        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
-        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
-    )?;
-    let parsed: Vec<WorkloadIdentityBindingJson> = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
-    })?;
+fn parse_trusted_workloads_json(raw: &str) -> Result<Vec<WorkloadIdentityBinding>, String> {
+    let parsed: Vec<WorkloadIdentityBindingJson> = arkhe_verify_core::from_json_str_strict(raw)
+        .map_err(|e| {
+            format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
+        })?;
     if parsed.is_empty() {
         return Err(
             "FAIL_CLOSED: ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve conter ao menos um workload confiável".into(),
@@ -393,6 +395,14 @@ fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, Str
         .into_iter()
         .map(|entry| entry.into_validated_binding("FederationConfig.trusted_workloads"))
         .collect()
+}
+
+fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, String> {
+    let raw = read_json_or_file_env(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
+    )?;
+    parse_trusted_workloads_json(&raw)
 }
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
@@ -1394,5 +1404,95 @@ mod tests {
             .expect("configuração atestada válida deve passar");
         assert_eq!(got_local, &local);
         assert_eq!(got_trusted.len(), 2);
+    }
+
+    #[test]
+    fn workload_identity_loaders_reject_duplicate_json_keys() {
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl EnvGuard {
+            fn capture(vars: &[&'static str]) -> Self {
+                let saved = vars.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+                for &k in vars {
+                    std::env::remove_var(k);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = EnvGuard::capture(&[
+            "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+            "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
+            "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+            "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
+        ]);
+
+        let dup_local_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x33u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        std::env::set_var("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON", &dup_local_json);
+        let local_err = load_local_workload_identity_from_env().expect_err(
+            "binary_sha256 duplicado em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado",
+        );
+        assert!(
+            local_err.contains("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON")
+                && local_err.contains("duplicate JSON object key"),
+            "erro deve citar ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON e duplicate JSON object key, obtido: {local_err}"
+        );
+
+        let dup_trusted_json = format!(
+            r#"[{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}]"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x33u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        std::env::set_var("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON", &dup_trusted_json);
+        let trusted_err = load_trusted_workloads_from_env().expect_err(
+            "binary_sha256 duplicado em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado",
+        );
+        assert!(
+            trusted_err.contains("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON")
+                && trusted_err.contains("duplicate JSON object key"),
+            "erro deve citar ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON e duplicate JSON object key, obtido: {trusted_err}"
+        );
+    }
+
+    #[test]
+    fn workload_identity_env_parsers_reject_duplicate_json_keys() {
+        let digest_a = hex::encode([0x11u8; 32]);
+        let digest_b = hex::encode([0x22u8; 32]);
+        let dup_local = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{digest_a}","binary_sha256":"{digest_b}","trusted_base_manifest_digest":"{digest_b}","compiler_version":"rustc-1.100.1"}}"#
+        );
+        let err_local = parse_local_workload_identity_json(&dup_local).expect_err(
+            "chave duplicada em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado",
+        );
+        assert!(
+            err_local.contains("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON"),
+            "erro deve citar ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {err_local}"
+        );
+
+        let dup_trusted = format!("[{dup_local}]");
+        let err_trusted = parse_trusted_workloads_json(&dup_trusted).expect_err(
+            "chave duplicada em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado",
+        );
+        assert!(
+            err_trusted.contains("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON"),
+            "erro deve citar ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {err_trusted}"
+        );
     }
 }

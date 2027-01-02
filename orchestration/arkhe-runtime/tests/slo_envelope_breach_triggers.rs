@@ -119,6 +119,7 @@ fn build_test_live_state() -> Arc<LiveState> {
         cognition_orchestrator: None,
         trusted_evaluator_keys: HashMap::new(),
         acal_monitor: Arc::new(AcalMonitorService::new()),
+        agi_protocol_verifier: None,
     })
 }
 

@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
-import { api, resolveGovernanceAccessState } from '@/lib/client';
+import { api, ApiError, formatUiError, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
   advanceRpcIdempotencyStep,
@@ -99,6 +99,7 @@ import {
   type UsfQuarantineState,
   type UsfRpcEnvelopePresetId,
   type UsfRpcValidationScenario,
+  type UsfSubmissionAcceptedResponse,
   type UsfSyscallTraceEntry,
   type UsfTemporaryLease,
   type UsfViewId,
@@ -248,6 +249,8 @@ function UsfUnifiedStudioContent() {
   const [execFormLab, setExecFormLab] = useState('USF-EXEC-002');
   const [execFormProfile, setExecFormProfile] = useState('usf-exec-strict-v2 (13 dimensões)');
   const [execFormScope, setExecFormScope] = useState('usf://project/proj-alpha-kernel');
+  const [execSubmitting, setExecSubmitting] = useState(false);
+  const [execFeedback, setExecFeedback] = useState<{ error: boolean; message: string } | null>(null);
 
   // Visão 2: Grafo DAG (25 Labs)
   const [graphSelectedId, setGraphSelectedId] = useState('USF-SYS-002');
@@ -3161,6 +3164,32 @@ function UsfUnifiedStudioContent() {
             agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
             repositorySnapshot={repoSnapshot.data ?? null}
             isOnline={isOnline}
+            requestedView={
+              searchParams.get('agiView') === 'cognition' ||
+              searchParams.get('agiView') === 'containment' ||
+              searchParams.get('agiView') === 'evaluation' ||
+              searchParams.get('agiView') === 'governance'
+                ? (searchParams.get('agiView') as
+                    | 'cognition'
+                    | 'containment'
+                    | 'evaluation'
+                    | 'governance')
+                : null
+            }
+            requestedModal={
+              searchParams.get('agiModal') === 'agi-dispatch-action' ||
+              searchParams.get('agiModal') === 'agi-containment-control' ||
+              searchParams.get('agiModal') === 'agi-evidence-inspector' ||
+              searchParams.get('agiModal') === 'agi-model-promotion'
+                ? (searchParams.get('agiModal') as
+                    | 'agi-dispatch-action'
+                    | 'agi-containment-control'
+                    | 'agi-evidence-inspector'
+                    | 'agi-model-promotion')
+                : null
+            }
+            activeFoundryView={activeView}
+            onSelectFoundryView={selectView}
           />
 
           {/* ================================================================
@@ -3168,20 +3197,57 @@ function UsfUnifiedStudioContent() {
              ================================================================ */}
           <SlideOverDialog
             open={execModalOpen}
-            onOpenChange={setExecModalOpen}
+            onOpenChange={open => {
+              setExecModalOpen(open);
+              if (!open) setExecFeedback(null);
+            }}
             eyebrow="MEDIAÇÃO OBRIGATÓRIA · USF-FND-003"
             title="Solicitar Execução Isolada"
-            description="A interface não possui autoridade de segurança; o pedido é encaminhado ao Policy Engine USF-FND-003."
+            description="A interface não possui autoridade de segurança; o pedido é submetido a POST /api/usf sob verificação criptográfica backend de τ (FC-10)."
           >
             <form
               className="usf-form-stack"
-              onSubmit={event => {
+              onSubmit={async event => {
                 event.preventDefault();
-                setActiveExecCount(prev => prev + 1);
-                setExecModalOpen(false);
-                setLiveMessage(
-                  `Solicitação de execução isolada para ${execFormLab} submetida ao ${USF_POLICY_ENGINE_ID}.`,
-                );
+                if (execSubmitting) return;
+                setExecSubmitting(true);
+                setExecFeedback(null);
+                try {
+                  const response = await api<UsfSubmissionAcceptedResponse>(
+                    'usf',
+                    {
+                      labId: execFormLab,
+                      isolationProfile: execFormProfile,
+                      projectScope: execFormScope,
+                    },
+                    'POST',
+                  );
+                  if (response?.dispatched === true && response.tau === 'VERIFIED') {
+                    setActiveExecCount(prev => prev + 1);
+                    setExecModalOpen(false);
+                    setLiveMessage(
+                      `Solicitação de execução isolada para ${execFormLab} aceita por POST /api/usf (dispatchId: ${response.dispatchId}).`,
+                    );
+                  } else {
+                    const fallbackMsg =
+                      'Submissão bloqueada em modo fail-closed: o backend não confirmou τ = VERIFIED (zero despacho).';
+                    setExecFeedback({ error: true, message: fallbackMsg });
+                    setLiveMessage(fallbackMsg);
+                  }
+                } catch (cause) {
+                  const baseMessage = formatUiError(
+                    cause,
+                    'Submissão rejeitada em modo fail-closed por POST /api/usf (TARGET_AUTH_REJECTED · τ = INVALID · zero despacho).',
+                  );
+                  const errorMessage =
+                    cause instanceof ApiError && cause.code === 'TARGET_AUTH_REJECTED'
+                      ? `${baseMessage} (τ = INVALID · zero despacho).`
+                      : baseMessage;
+                  setExecFeedback({ error: true, message: errorMessage });
+                  setLiveMessage(errorMessage);
+                } finally {
+                  setExecSubmitting(false);
+                }
               }}
             >
               <label>
@@ -3213,12 +3279,16 @@ function UsfUnifiedStudioContent() {
                   required
                 />
               </label>
+              {execFeedback ? (
+                <Notice error={execFeedback.error}>{execFeedback.message}</Notice>
+              ) : null}
               <Notice>
-                {USF_NO_SECURITY_AUTHORITY_LABEL}: nenhuma permissão é concedida localmente.
+                {USF_NO_SECURITY_AUTHORITY_LABEL}: nenhuma permissão é concedida localmente e
+                POST /api/usf rejeita qualquer submissão sem assinatura criptográfica backend de τ.
               </Notice>
               <div className="usf-filters">
-                <button type="submit" className="button">
-                  Submeter ao {USF_POLICY_ENGINE_ID}
+                <button type="submit" className="button" disabled={execSubmitting}>
+                  {execSubmitting ? 'Submetendo...' : `Submeter ao ${USF_POLICY_ENGINE_ID}`}
                 </button>
                 <button
                   type="button"

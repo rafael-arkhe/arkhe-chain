@@ -118,6 +118,28 @@ fn strict_json_rejects_duplicate_keys_nfc_collisions_trailing_and_unknown_fields
         Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
     );
 
+    let utf8_nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(utf8_nfc_collision.as_bytes()),
+        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
+    );
+
+    for non_finite in [
+        br#"{"v":NaN}"#.as_slice(),
+        br#"{"v":Infinity}"#.as_slice(),
+        br#"{"v":-Infinity}"#.as_slice(),
+        br#"{"v":+Infinity}"#.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                from_strict_json_slice::<serde_json::Value>(non_finite),
+                Err(StrictJsonError::InvalidJson(_))
+            ),
+            "valor não finito deve ser rejeitado por from_strict_json_slice: {:?}",
+            std::str::from_utf8(non_finite)
+        );
+    }
+
     assert!(matches!(
         from_strict_json_slice::<serde_json::Value>(br#"{"a":1} {"b":2}"#),
         Err(StrictJsonError::InvalidJson(_))

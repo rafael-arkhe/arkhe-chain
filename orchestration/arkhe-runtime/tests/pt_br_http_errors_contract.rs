@@ -229,16 +229,16 @@ fn dispatch_executor_unavailable_error_is_localized_in_pt_br() {
         "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
     );
     assert!(
-        msg.contains("DualRollout") && msg.contains("fail-closed"),
-        "mensagem pt-BR esperada com DualRollout e fail-closed, obtido: {msg}"
+        msg.contains("AsyncDaemon") && msg.contains("fail-closed"),
+        "mensagem pt-BR esperada com AsyncDaemon e fail-closed, obtido: {msg}"
     );
     let msg_en = arkhe_l10n::t_for(
         arkhe_l10n::Locale::EnUs,
         "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
     );
     assert!(
-        msg_en.contains("DualRollout") && msg_en.contains("fail-closed"),
-        "expected en-US message with DualRollout and fail-closed, got: {msg_en}"
+        msg_en.contains("AsyncDaemon") && msg_en.contains("fail-closed"),
+        "expected en-US message with AsyncDaemon and fail-closed, got: {msg_en}"
     );
 }
 
