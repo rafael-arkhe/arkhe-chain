@@ -15,6 +15,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
 STATIC_AUDIT_SCRIPT = SCRIPTS_DIR / "static_audit.py"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+PYTHON_MONOREPO_CI_PATH = REPO_ROOT / ".github" / "workflows" / "python-monorepo-ci.yml"
 
 COGNITION_CRATES = (
     "arkhe-perception",
@@ -516,6 +517,150 @@ class TestStaticAudit(unittest.TestCase):
         )
         for rel in forbidden_in_allowlist:
             self.assertNotIn(rel, static_audit.DIRECT_PG_CONNECTION_ALLOWLIST)
+
+    def test_python_monorepo_ci_covers_ledger_v0617_python_o_and_platform_j_dispatch(
+        self,
+    ) -> None:
+        """Exige que `python-monorepo-ci.yml` execute as 3 suítes LedgerV0616/G9/K1–K24 sob `python -O`
+        e exponha o job `workflow_dispatch` da Matriz J em macOS/Windows vinculado a `$GITHUB_SHA`.
+        """
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        workflow_audit = importlib.import_module("check_workflow_permissions")
+
+        raw_yaml = PYTHON_MONOREPO_CI_PATH.read_text(encoding="utf-8")
+        workflow = workflow_audit.load_yaml_document(raw_yaml)
+        self.assertIsInstance(workflow, dict)
+        jobs = workflow.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+
+        # 1. Job Linux (`uv-workspace-and-native`) deve executar as 3 suítes sob `python -O -m pytest`.
+        uv_job = jobs.get("uv-workspace-and-native")
+        self.assertIsInstance(
+            uv_job,
+            dict,
+            msg="Job `uv-workspace-and-native` não encontrado em python-monorepo-ci.yml.",
+        )
+        uv_steps = uv_job.get("steps", [])
+        self.assertIsInstance(uv_steps, list)
+
+        required_python_o_suites = (
+            "cognition/arkhe-runtime/tests/test_ledger_v0616.py",
+            "cognition/arkhe-runtime/tests/test_ledger_v0617_homologation_matrix.py",
+            "cognition/arkhe-runtime/tests/test_ledger_v0617_benchmarks_k_and_platform_j.py",
+        )
+        python_o_runs = [
+            str(step.get("run", ""))
+            for step in uv_steps
+            if isinstance(step, dict) and "python -O -m pytest" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            python_o_runs,
+            msg="Nenhum passo `python -O -m pytest` encontrado em `uv-workspace-and-native`.",
+        )
+        for suite_path in required_python_o_suites:
+            matched = any(
+                re.search(
+                    rf"python\s+-O\s+-m\s+pytest\b[\s\S]*?{re.escape(suite_path)}",
+                    run_block,
+                )
+                is not None
+                for run_block in python_o_runs
+            )
+            self.assertTrue(
+                matched,
+                msg=(
+                    f"Suíte `{suite_path}` deve ser executada sob `python -O -m pytest` "
+                    "no job `uv-workspace-and-native` de `.github/workflows/python-monorepo-ci.yml`."
+                ),
+            )
+
+        # 2. Job opcional da Matriz J disparado exclusivamente via `workflow_dispatch` em macOS/Windows.
+        matrix_j_jobs = [
+            (job_id, job_cfg)
+            for job_id, job_cfg in jobs.items()
+            if isinstance(job_cfg, dict)
+            and any(
+                "benchmarks_and_platform_j" in str(step.get("run", ""))
+                for step in job_cfg.get("steps", [])
+                if isinstance(step, dict)
+            )
+        ]
+        self.assertEqual(
+            len(matrix_j_jobs),
+            1,
+            msg=(
+                "`.github/workflows/python-monorepo-ci.yml` deve expor exatamente 1 job "
+                "executando `benchmarks_and_platform_j` para a Matriz J multi-OS."
+            ),
+        )
+        job_id, matrix_j_job = matrix_j_jobs[0]
+
+        if_expr = str(matrix_j_job.get("if", "")).strip()
+        self.assertRegex(
+            if_expr,
+            r"^(?:\$\{\{\s*)?github\.event_name\s*==\s*['\"]workflow_dispatch['\"](?:\s*\}\})?$",
+            msg=(
+                f"Job `{job_id}` deve ser disparado exclusivamente via `workflow_dispatch` "
+                f"(sem `schedule`, `push` ou `pull_request`), obtido: {if_expr!r}."
+            ),
+        )
+
+        self.assertEqual(
+            matrix_j_job.get("permissions"),
+            {"contents": "read"},
+            msg=f"Job `{job_id}` deve declarar permissões mínimas `contents: read`.",
+        )
+
+        runs_on = str(matrix_j_job.get("runs-on", ""))
+        self.assertIn(
+            "matrix.os",
+            runs_on,
+            msg=f"Job `{job_id}` deve usar `runs-on: ${{{{ matrix.os }}}}`.",
+        )
+        strategy = matrix_j_job.get("strategy", {})
+        matrix = strategy.get("matrix", {}) if isinstance(strategy, dict) else {}
+        matrix_os = matrix.get("os", []) if isinstance(matrix, dict) else []
+        self.assertEqual(
+            set(matrix_os),
+            {"macos-latest", "windows-latest"},
+            msg=(
+                f"Job `{job_id}` deve declarar matriz de runners `macos-latest` e `windows-latest`, "
+                f"obtido: {matrix_os!r}."
+            ),
+        )
+
+        probe_steps = [
+            step
+            for step in matrix_j_job.get("steps", [])
+            if isinstance(step, dict) and "benchmarks_and_platform_j" in str(step.get("run", ""))
+        ]
+        self.assertTrue(
+            probe_steps,
+            msg=f"Job `{job_id}` deve conter passo para benchmarks_and_platform_j.",
+        )
+        probe_run = str(probe_steps[0].get("run", ""))
+        self.assertRegex(
+            probe_run,
+            r"python\s+-O\b[\s\S]*benchmarks_and_platform_j",
+            msg=f"Job `{job_id}` deve executar `benchmarks_and_platform_j` sob `python -O`.",
+        )
+        self.assertRegex(
+            probe_run,
+            r"--commit-sha\s+[\"']?\$\{?GITHUB_SHA\}?[\"']?",
+            msg=f"Job `{job_id}` deve vincular `--commit-sha` a `$GITHUB_SHA`.",
+        )
+
+        upload_steps = [
+            step
+            for step in matrix_j_job.get("steps", [])
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        self.assertTrue(
+            upload_steps,
+            msg=f"Job `{job_id}` deve publicar artefatos da Matriz J via `actions/upload-artifact`.",
+        )
 
 
 class TestAacaV0617PlatformMatrixWorkflowContract(unittest.TestCase):
