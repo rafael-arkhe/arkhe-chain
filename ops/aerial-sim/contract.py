@@ -525,7 +525,9 @@ class EpisodeOutputContract:
                 f"max_position_error_m ({max_err}) não pode ser menor que "
                 f"mean_position_error_m ({mean_err})."
             )
-        _require_finite_float(self.max_tilt_observed_rad, "max_tilt_observed_rad", minimum=0.0)
+        max_tilt = _require_finite_float(
+            self.max_tilt_observed_rad, "max_tilt_observed_rad", minimum=0.0
+        )
         object.__setattr__(
             self, "final_position_m", _require_vec(self.final_position_m, "final_position_m", 3)
         )
@@ -535,6 +537,61 @@ class EpisodeOutputContract:
         ):
             raise ValueError(
                 "episode_sha256 deve ser hash SHA-256 hexadecimal minúsculo de 64 caracteres."
+            )
+
+        # Invariante de integridade fail-closed: métricas agregadas <-> telemetria
+        errors = [sample.position_error_m for sample in self.telemetry]
+        expected_mean_err = round(sum(errors) / len(errors), 6)
+        expected_max_err = round(max(errors), 6)
+        expected_max_tilt = round(
+            max(max(abs(sample.rpy_rad[0]), abs(sample.rpy_rad[1])) for sample in self.telemetry),
+            6,
+        )
+        expected_final_pos = self.telemetry[-1].position_m
+
+        if not math.isclose(mean_err, expected_mean_err, rel_tol=0.0, abs_tol=1e-5):
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: mean_position_error_m "
+                f"({mean_err}) difere da telemetria ({expected_mean_err})."
+            )
+        if not math.isclose(max_err, expected_max_err, rel_tol=0.0, abs_tol=1e-5):
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: max_position_error_m "
+                f"({max_err}) difere da telemetria ({expected_max_err})."
+            )
+        if not math.isclose(max_tilt, expected_max_tilt, rel_tol=0.0, abs_tol=1e-5):
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: max_tilt_observed_rad "
+                f"({max_tilt}) difere da telemetria ({expected_max_tilt})."
+            )
+        for axis_idx, (actual_coord, expected_coord) in enumerate(
+            zip(self.final_position_m, expected_final_pos, strict=True)
+        ):
+            if not math.isclose(actual_coord, expected_coord, rel_tol=0.0, abs_tol=1e-5):
+                raise ValueError(
+                    "EpisodeOutputContract inconsistente: "
+                    f"final_position_m[{axis_idx}] ({actual_coord}) difere de "
+                    f"telemetry[-1].position_m[{axis_idx}] ({expected_coord})."
+                )
+
+        # Invariante criptográfico fail-closed: recomputar digest SHA-256 canônico
+        body_for_hash = {
+            "schema_version": self.schema_version,
+            "backend": self.backend,
+            "input_contract": self.input_contract.to_dict(),
+            "steps_executed": self.steps_executed,
+            "mean_position_error_m": round(mean_err, 6),
+            "max_position_error_m": round(max_err, 6),
+            "max_tilt_observed_rad": round(max_tilt, 6),
+            "final_position_m": [round(v, 6) for v in self.final_position_m],
+            "failsafe": self.failsafe.to_dict(),
+            "telemetry": [sample.to_dict() for sample in self.telemetry],
+        }
+        expected_sha256 = compute_payload_sha256(body_for_hash)
+        if self.episode_sha256 != expected_sha256:
+            raise ValueError(
+                "EpisodeOutputContract inconsistente: episode_sha256 "
+                f"({self.episode_sha256}) difere do digest canônico ({expected_sha256})."
             )
 
         # Invariante cruzado fail-closed: input_contract <-> failsafe <-> telemetry

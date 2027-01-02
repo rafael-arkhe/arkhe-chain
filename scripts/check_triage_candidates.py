@@ -1,9 +1,13 @@
 """Check the current unsigned deliverable without treating it as an approved deployment."""
 
-import json
 import os
 import subprocess
 from pathlib import Path
+
+try:
+    from prepare_triage_review import parse_strict_json
+except ImportError:
+    from scripts.prepare_triage_review import parse_strict_json
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,7 +37,7 @@ def verify_triage_candidates(
             text=True,
             cwd=root,
         )
-        actual_digest = json.loads(result.stdout)[field]
+        actual_digest = parse_strict_json(result.stdout)[field]
         expected_digest = (directory / identity_file).read_text(encoding="utf-8").strip()
         if actual_digest != expected_digest:
             raise ValueError(
@@ -43,7 +47,7 @@ def verify_triage_candidates(
         raise ValueError("Candidate unexpectedly contains a real approval file")
     if (registry / "public-keys.sig").exists():
         raise ValueError("Administrative signature must be reviewed separately")
-    candidate = json.loads((registry / "public-keys.json").read_text(encoding="utf-8"))
+    candidate = parse_strict_json((registry / "public-keys.json").read_text(encoding="utf-8"))
     if not (
         candidate["keys"] == []
         and not isinstance(candidate["threshold"], bool)

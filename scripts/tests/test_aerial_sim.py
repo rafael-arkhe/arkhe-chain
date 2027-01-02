@@ -465,23 +465,16 @@ class TestAerialSimContract(unittest.TestCase):
             altitude_drop_m=0.2,
             thrust_cutoff_verified=True,
         )
-        valid_out = contract_mod.EpisodeOutputContract(
-            schema_version=contract_mod.CONTRACT_SCHEMA_VERSION,
+        valid_out = contract_mod.EpisodeOutputContract.build(
             backend="unit-test-backend",
             input_contract=cfg_loss,
-            steps_executed=2,
-            mean_position_error_m=0.0,
-            max_position_error_m=0.0,
-            max_tilt_observed_rad=0.0,
-            final_position_m=(0.0, 0.0, 1.0),
-            failsafe=failsafe_loss_ok,
             telemetry=telemetry_loss_ok,
-            episode_sha256=valid_hash,
+            failsafe=failsafe_loss_ok,
         )
-        self.assertEqual(valid_out.episode_sha256, valid_hash)
+        self.assertRegex(valid_out.episode_sha256, r"^[0-9a-f]{64}$")
 
-        # 1. episode_sha256 não-hexadecimal, maiúsculo ou com quebra de linha falha fechado
-        for bad_hash in ("z" * 64, "A" * 64, valid_hash + "\n", "0" * 63):
+        # 1. episode_sha256 não-hexadecimal, maiúsculo, com quebra de linha ou forjado falha fechado
+        for bad_hash in ("z" * 64, "A" * 64, valid_hash + "\n", "0" * 63, valid_hash):
             with self.subTest(bad_hash=bad_hash):
                 with self.assertRaises(ValueError):
                     contract_mod.EpisodeOutputContract(
@@ -489,10 +482,10 @@ class TestAerialSimContract(unittest.TestCase):
                         backend="unit-test-backend",
                         input_contract=cfg_loss,
                         steps_executed=2,
-                        mean_position_error_m=0.0,
-                        max_position_error_m=0.0,
-                        max_tilt_observed_rad=0.0,
-                        final_position_m=(0.0, 0.0, 1.0),
+                        mean_position_error_m=valid_out.mean_position_error_m,
+                        max_position_error_m=valid_out.max_position_error_m,
+                        max_tilt_observed_rad=valid_out.max_tilt_observed_rad,
+                        final_position_m=valid_out.final_position_m,
                         failsafe=failsafe_loss_ok,
                         telemetry=telemetry_loss_ok,
                         episode_sha256=bad_hash,
@@ -762,6 +755,106 @@ class TestAerialSimContract(unittest.TestCase):
                 telemetry=unlatched_telemetry,
                 failsafe=loss_failsafe,
             )
+
+    def test_episode_output_contract_rejects_tampered_metrics_and_forged_digest(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(steps=2, link_loss_step=None)
+        telemetry = (
+            contract_mod.TelemetrySample(
+                step=0,
+                sim_time_s=1.0 / 48.0,
+                position_m=(0.0, 0.0, 0.9),
+                target_position_m=(0.0, 0.0, 1.0),
+                velocity_mps=(0.0, 0.0, 0.1),
+                rpy_rad=(0.05, -0.02, 0.0),
+                commanded_rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                position_error_m=0.1,
+                link_active=True,
+                failsafe_triggered=False,
+            ),
+            contract_mod.TelemetrySample(
+                step=1,
+                sim_time_s=2.0 / 48.0,
+                position_m=(0.05, -0.03, 0.7),
+                target_position_m=(0.0, 0.0, 1.0),
+                velocity_mps=(0.0, 0.0, -0.1),
+                rpy_rad=(0.04, -0.12, 0.0),
+                commanded_rpm=(14_000.0, 14_000.0, 14_000.0, 14_000.0),
+                position_error_m=0.3,
+                link_active=True,
+                failsafe_triggered=False,
+            ),
+        )
+        failsafe = contract_mod.FailsafeSummary(
+            injected=False,
+            link_loss_step=None,
+            first_cutoff_step=None,
+            cutoff_latency_steps=None,
+            max_rpm_after_link_loss=None,
+            altitude_at_link_loss_m=None,
+            min_altitude_after_link_loss_m=None,
+            altitude_drop_m=None,
+            thrust_cutoff_verified=False,
+        )
+        valid_contract = contract_mod.EpisodeOutputContract.build(
+            backend="unit-test-backend",
+            input_contract=cfg,
+            telemetry=telemetry,
+            failsafe=failsafe,
+        )
+
+        # Controle positivo: reconstrução direta com métricas consistentes e digest canônico passa
+        rebuilt = contract_mod.EpisodeOutputContract(
+            schema_version=valid_contract.schema_version,
+            backend=valid_contract.backend,
+            input_contract=valid_contract.input_contract,
+            steps_executed=valid_contract.steps_executed,
+            mean_position_error_m=valid_contract.mean_position_error_m,
+            max_position_error_m=valid_contract.max_position_error_m,
+            max_tilt_observed_rad=valid_contract.max_tilt_observed_rad,
+            final_position_m=valid_contract.final_position_m,
+            failsafe=valid_contract.failsafe,
+            telemetry=valid_contract.telemetry,
+            episode_sha256=valid_contract.episode_sha256,
+        )
+        self.assertEqual(rebuilt, valid_contract)
+
+        def _forged_digest_for(overrides: dict[str, Any]) -> str:
+            body = valid_contract.to_dict()
+            body.pop("episode_sha256")
+            for k, v in overrides.items():
+                if k == "final_position_m":
+                    body[k] = [round(c, 6) for c in v]
+                else:
+                    body[k] = round(v, 6)
+            return contract_mod.compute_payload_sha256(body)
+
+        tampered_cases: list[tuple[str, dict[str, Any], bool]] = [
+            ("tampered_mean_position_error_m", {"mean_position_error_m": 0.01}, True),
+            ("tampered_max_position_error_m", {"max_position_error_m": 0.99}, True),
+            ("tampered_max_tilt_observed_rad", {"max_tilt_observed_rad": 0.01}, True),
+            ("tampered_final_position_m", {"final_position_m": (0.0, 0.0, 1.0)}, True),
+            ("forged_episode_sha256", {"episode_sha256": "0123456789abcdef" * 4}, False),
+        ]
+        for label, overrides, recompute_sha in tampered_cases:
+            with self.subTest(case=label):
+                kwargs: dict[str, Any] = {
+                    "schema_version": valid_contract.schema_version,
+                    "backend": valid_contract.backend,
+                    "input_contract": valid_contract.input_contract,
+                    "steps_executed": valid_contract.steps_executed,
+                    "mean_position_error_m": valid_contract.mean_position_error_m,
+                    "max_position_error_m": valid_contract.max_position_error_m,
+                    "max_tilt_observed_rad": valid_contract.max_tilt_observed_rad,
+                    "final_position_m": valid_contract.final_position_m,
+                    "failsafe": valid_contract.failsafe,
+                    "telemetry": valid_contract.telemetry,
+                    "episode_sha256": valid_contract.episode_sha256,
+                }
+                kwargs.update(overrides)
+                if recompute_sha:
+                    kwargs["episode_sha256"] = _forged_digest_for(overrides)
+                with self.assertRaises(ValueError):
+                    contract_mod.EpisodeOutputContract(**kwargs)
 
 
 class TestDeterministicEpisodeRunnerStdlib(unittest.TestCase):

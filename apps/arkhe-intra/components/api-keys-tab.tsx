@@ -345,17 +345,6 @@ export function ApiKeysTab() {
         className="sr-only"
         role="status"
         aria-live="polite"
-        style={{
-          position: 'absolute',
-          width: '1px',
-          height: '1px',
-          padding: 0,
-          margin: '-1px',
-          overflow: 'hidden',
-          clip: 'rect(0, 0, 0, 0)',
-          whiteSpace: 'nowrap',
-          border: 0,
-        }}
       >
         {copyAnnouncement}
       </span>
@@ -417,18 +406,9 @@ export function ApiKeysTab() {
               <X size={16} />
             </button>
           </div>
-          <div className="token-curl-block" style={{ flexBasis: '100%', width: '100%' }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '12px',
-                marginBottom: '8px',
-                flexWrap: 'wrap',
-              }}
-            >
-              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--arkhe-pass)' }}>
+          <div className="token-curl-block api-key-curl-block">
+            <div className="api-key-curl-header">
+              <span className="api-key-curl-title">
                 Exemplo rápido para POST /v1/verify
               </span>
               <button
@@ -440,20 +420,7 @@ export function ApiKeysTab() {
                 <span>{curlCopy.status === 'copied' ? 'Curl copiado' : 'Copiar curl'}</span>
               </button>
             </div>
-            <pre
-              className="mono"
-              style={{
-                margin: 0,
-                padding: '12px 14px',
-                borderRadius: '8px',
-                background: 'var(--arkhe-surface-lowest)',
-                border: '1px solid var(--arkhe-pass-border)',
-                color: 'var(--arkhe-on-surface)',
-                overflowX: 'auto',
-                fontSize: '12px',
-                lineHeight: 1.6,
-              }}
-            >
+            <pre className="mono api-key-curl-pre">
               <code>
                 {buildVerifyCurlSnippet(
                   secretVisible ? reveal.secret : maskSecret(reveal.secret),
@@ -565,7 +532,7 @@ export function ApiKeysTab() {
           <div>
             <h2>Chaves de API do tenant</h2>
             {secretProvider ? (
-              <p className="api-key-col-muted" style={{ margin: '4px 0 0', fontSize: '12px' }}>
+              <p className="api-key-col-muted api-key-provider-status">
                 {secretProvider.provider === 'infisical' && secretProvider.enabled
                   ? secretProvider.ready
                     ? `Cofre Infisical ativo (${secretProvider.environment ?? 'produção'} · ${secretProvider.secretPath ?? '/arkhe/api-keys'})`
@@ -822,35 +789,24 @@ export function ApiKeysTab() {
       >
         {pendingAction ? (
           <>
-            <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
-                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Nome</dt>
-                <dd style={{ margin: 0, fontWeight: 600 }}>{pendingAction.item.name}</dd>
+            <dl className="api-key-action-dl">
+              <div className="api-key-action-row">
+                <dt className="api-key-action-dt">Nome</dt>
+                <dd className="api-key-action-dd--strong">{pendingAction.item.name}</dd>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
-                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Prefixo</dt>
-                <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.keyPrefix}...</dd>
+              <div className="api-key-action-row">
+                <dt className="api-key-action-dt">Prefixo</dt>
+                <dd className="mono api-key-action-dd">{pendingAction.item.keyPrefix}...</dd>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0' }}>
-                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Assento</dt>
-                <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.seat}</dd>
+              <div className="api-key-action-row api-key-action-row--last">
+                <dt className="api-key-action-dt">Assento</dt>
+                <dd className="mono api-key-action-dd">{pendingAction.item.seat}</dd>
               </div>
             </dl>
 
             {pendingAction.mode === 'revoke' ? (
               <>
-                <p
-                  role="alert"
-                  style={{
-                    margin: '0 0 18px',
-                    padding: '12px 14px',
-                    borderRadius: '8px',
-                    background: 'var(--arkhe-fail-bg)',
-                    color: 'var(--arkhe-fail)',
-                    fontSize: '13px',
-                    lineHeight: 1.5,
-                  }}
-                >
+                <p role="alert" className="api-key-revoke-alert">
                   Esta ação é irreversível. A chave perderá o acesso imediatamente para chamadas em{' '}
                   <code>POST /v1/verify</code> e não poderá ser reativada.
                 </p>
@@ -875,13 +831,13 @@ export function ApiKeysTab() {
               </>
             ) : (
               <>
-                <p style={{ margin: '0 0 14px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
+                <p className="api-key-rotate-copy">
                   Uma nova chave ativa será emitida imediatamente. Escolha por quanto tempo a chave
                   anterior permanecerá válida durante a migração.
                 </p>
                 <label
                   htmlFor="api-key-rotate-grace"
-                  style={{ display: 'block', fontSize: '13px', fontWeight: 500, marginBottom: '16px' }}
+                  className="api-key-rotate-label"
                 >
                   Janela de carência da chave atual
                   <select
@@ -890,7 +846,7 @@ export function ApiKeysTab() {
                     value={String(rotateGraceSeconds)}
                     disabled={busy}
                     onChange={event => setRotateGraceSeconds(Number(event.target.value))}
-                    style={{ display: 'block', width: '100%', marginTop: '6px' }}
+                    className="api-key-rotate-select"
                   >
                     {ROTATE_GRACE_OPTIONS.map(option => (
                       <option key={option.value} value={String(option.value)}>

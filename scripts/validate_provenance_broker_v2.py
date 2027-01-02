@@ -13,7 +13,7 @@ import jsonschema
 from compare_provenance_broker import host_input, node_decisions
 from provenance_broker_decision import decide, digest
 from provenance_broker_host import FrozenHost
-from validate_provenance_broker import load, ordered_unique
+from validate_provenance_broker import _require, decode_strict_hex, load, ordered_unique
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "tests/provenance-broker/v3.1"
@@ -25,28 +25,40 @@ def main():
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     manifest = load(DATA / "manifest.json")
-    assert (
+    decode_strict_hex(manifest["v1_manifest_sha256"], expected_bytes=32, label="v1_manifest_sha256")
+    _require(
         hashlib.sha256((BASE / "manifest.json").read_bytes()).hexdigest()
-        == manifest["v1_manifest_sha256"]
+        == manifest["v1_manifest_sha256"],
+        "v1 manifest sha256 mismatch",
     )
     for inventory in [load(BASE / "manifest.json"), manifest]:
         for rel, sha in inventory["files"].items():
+            decode_strict_hex(sha, expected_bytes=32, label=f"manifest sha256 ({rel})")
             path = ROOT / rel
-            assert path.resolve().is_relative_to(ROOT.resolve())
-            assert hashlib.sha256(path.read_bytes()).hexdigest() == sha, rel
+            _require(path.resolve().is_relative_to(ROOT.resolve()), f"path escapes ROOT: {rel}")
+            _require(hashlib.sha256(path.read_bytes()).hexdigest() == sha, rel)
     profile = load(ROOT / "schemas/provenance-broker/profile-v2.json")
     schema = load(ROOT / "schemas/provenance-broker/fixture-v2.schema.json")
     jsonschema.Draft202012Validator.check_schema(schema)
     validator = jsonschema.Draft202012Validator(schema)
     fixtures = [load(p) for p in sorted((DATA / "fixtures").glob("*.json"))]
-    assert len(fixtures) == manifest["fixture_count"]
+    _require(len(fixtures) == manifest["fixture_count"], "extension fixture_count mismatch")
     node = node_decisions([host_input(f) for f in fixtures])
     rows = []
     for f, alternate in zip(fixtures, node, strict=True):
         errors = sorted("/".join(str(v) for v in e.absolute_path) for e in validator.iter_errors(f))
-        assert errors == sorted(f["expected_schema_error_paths"]), (f["fixture_id"], errors)
-        assert f["independent_review"] == {"status": "pending"}
-        assert len(json.dumps(f).encode()) <= profile["limits"]["fixture_bytes"]
+        _require(
+            errors == sorted(f["expected_schema_error_paths"]),
+            f"schema error paths mismatch: {(f['fixture_id'], errors)}",
+        )
+        _require(
+            f["independent_review"] == {"status": "pending"},
+            f"{f['fixture_id']}: independent_review must be pending",
+        )
+        _require(
+            len(json.dumps(f).encode()) <= profile["limits"]["fixture_bytes"],
+            f"{f['fixture_id']}: fixture_bytes limit exceeded",
+        )
         ordered_unique(f["chunks"], lambda c: c["chunk_id"])
         body = f["observations"]["bundle"]["body"]
         ordered_unique(body["source_authorizations"], lambda a: a["chunk_id"])
@@ -55,26 +67,44 @@ def main():
             ordered_unique(grant["constituent_refs"])
         refs = sorted(c["record_hash"] for c in f["chunks"])
         sem = f["observations"]["semantic"]["body"]
-        assert sem["claim_digest"] == digest("CLAIM", f["candidate"]["claim"])
-        assert sem["support_set_digest"] == digest("SUPPORT", refs) and sem["support_refs"] == refs
+        _require(
+            sem["claim_digest"] == digest("CLAIM", f["candidate"]["claim"]),
+            f"{f['fixture_id']}: claim_digest mismatch",
+        )
+        _require(
+            sem["support_set_digest"] == digest("SUPPORT", refs) and sem["support_refs"] == refs,
+            f"{f['fixture_id']}: support_set mismatch",
+        )
         expected = {k: v for k, v in f["expected_output"].items() if k != "material_errors"}
         data = host_input(f)
         actual = decide(data)
-        assert actual == expected, f["fixture_id"] + ": Python mismatch"
-        assert alternate == expected, f["fixture_id"] + ": Node mismatch"
+        _require(actual == expected, f["fixture_id"] + ": Python mismatch")
+        _require(alternate == expected, f["fixture_id"] + ": Node mismatch")
         host = FrozenHost(data, profile).evaluate_and_release(data["candidate"])
-        assert host["host_audit"] == expected, f["fixture_id"] + ": host mismatch"
+        _require(host["host_audit"] == expected, f["fixture_id"] + ": host mismatch")
         if expected["delivery"]["outcome"] == "Release":
-            assert host["agent_payload"] == expected["released_payload"]
+            _require(
+                host["agent_payload"] == expected["released_payload"],
+                f"{f['fixture_id']}: released agent_payload mismatch",
+            )
         else:
-            assert host["agent_payload"]["chunks"] == [] and "claim" not in host["agent_payload"]
+            _require(
+                host["agent_payload"]["chunks"] == [] and "claim" not in host["agent_payload"],
+                f"{f['fixture_id']}: blocked delivery must not release chunks or claim",
+            )
         if f["fixture_id"] == "V2-ROLLBACK-VALID-OLD-PROOF":
             # Crypto proof is valid. Only removal of the independent freshness pin changes admission.
             relaxed = deepcopy(data)
             relaxed["anchors"]["minimum_leaf_count"] = 1
             unpinned = FrozenHost(relaxed, profile).evaluate_and_release(relaxed["candidate"])
-            assert unpinned["host_audit"]["decision"] == "Admit"
-            assert actual["applied_rule"] == "STATE_UNAVAILABLE"
+            _require(
+                unpinned["host_audit"]["decision"] == "Admit",
+                "V2-ROLLBACK-VALID-OLD-PROOF: unpinned control must admit",
+            )
+            _require(
+                actual["applied_rule"] == "STATE_UNAVAILABLE",
+                "V2-ROLLBACK-VALID-OLD-PROOF: pinned rule must be STATE_UNAVAILABLE",
+            )
         rows.append(
             {
                 "fixture_id": f["fixture_id"],

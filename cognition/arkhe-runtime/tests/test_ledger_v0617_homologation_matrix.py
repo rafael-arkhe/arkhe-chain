@@ -2976,3 +2976,265 @@ def test_homologation_cli_rejects_commitless_or_mismatched_adversarial_json(
     )
     assert rc_flag == 0
     assert (out_ok_flag / "homologation_matrix_report.json").is_file()
+
+
+def test_homologation_cli_g9_signed_platform_matrix_with_trust_store_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1 (E2E CLI sob python3 -O): benchmarks_and_platform_j --sign-ephemeral --emit-trust-store-entry -> homologation --trust-store.
+
+    Verifica:
+      1. Cadeia CLI completa para as 4 plataformas reais (linux_ext4, linux_xfs, macos_apfs, windows_ntfs)
+         promove G9 == TESTED_PASS (4/4) mantendo G12 == BLOCKED, g12_homologated is False,
+         G2/G10 não promovidos e agi_status == NOT_DEMONSTRATED.
+      2. Omissão de --trust-store falha fechado em G9 (BLOCKED, 0/4 plataformas em TESTED_PASS),
+         mesmo quando platform_j_trust_store_entry.json está presente dentro de --artifacts-dir.
+      3. --trust-store corrompido (JSON inválido, symlink, papel proibido G12/G2/G10 ou chave divergente)
+         falha fechado sem promover G9 ou G12.
+      4. --emit-trust-store-entry sem --sign-ephemeral falha fechado.
+    """
+    from arkhe_runtime.ledger_v0616 import benchmarks_and_platform_j as bpj_mod
+
+    platforms: tuple[tuple[str, str, str], ...] = (
+        ("linux_ext4", "ext4", "posix"),
+        ("linux_xfs", "xfs", "posix"),
+        ("macos_apfs", "apfs", "posix"),
+        ("windows_ntfs", "ntfs", "nt"),
+    )
+
+    # 1. Negativo: --emit-trust-store-entry sem --sign-ephemeral falha fechado
+    with pytest.raises(
+        IntegrityError, match=bpj_mod.EMIT_TRUST_STORE_ENTRY_REQUIRES_SIGN_EPHEMERAL
+    ):
+        bpj_mod.main(
+            [
+                "--mode",
+                "platform-j",
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--work-dir",
+                str(tmp_path / "no_sign_work"),
+                "--output-dir",
+                str(tmp_path / "no_sign_out"),
+                "--verifier-id",
+                "ci-github-actions-linux_ext4",
+                "--emit-trust-store-entry",
+            ]
+        )
+
+    artifact_dirs: list[Path] = []
+    trust_store_files: list[Path] = []
+
+    for plat_id, fs_name, target_os in platforms:
+        work_dir = tmp_path / f"work_{plat_id}"
+        out_dir = tmp_path / f"out_{plat_id}"
+        monkeypatch.setattr(
+            bpj_mod,
+            "detect_native_filesystem_type",
+            lambda _path, _fs=fs_name: _fs,
+        )
+        monkeypatch.setattr(
+            bpj_mod,
+            "_detect_native_os_name",
+            lambda _os=target_os: _os,
+        )
+        rc_probe = bpj_mod.main(
+            [
+                "--mode",
+                "platform-j",
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--work-dir",
+                str(work_dir),
+                "--output-dir",
+                str(out_dir),
+                "--verifier-id",
+                f"ci-github-actions-{plat_id}",
+                "--sign-ephemeral",
+                "--emit-trust-store-entry",
+            ]
+        )
+        assert rc_probe == 0
+        ts_entry_file = out_dir / bpj_mod.PLATFORM_J_TRUST_STORE_ENTRY_FILENAME
+        assert ts_entry_file.is_file()
+        ts_doc = strict_json_loads(ts_entry_file.read_text(encoding="utf-8"))
+        assert isinstance(ts_doc, dict)
+        assert ts_doc["schema"] == hom_mod.TRUST_STORE_SCHEMA
+        assert len(ts_doc["principals"]) == 1
+        principal_rec = next(iter(ts_doc["principals"].values()))
+        assert principal_rec["roles"] == ["m4_gate"]
+        assert "private_key" not in str(ts_doc).lower()
+        mf_in = verify_v0617_sha256_manifest(str(out_dir))
+        assert bpj_mod.PLATFORM_J_TRUST_STORE_ENTRY_FILENAME in mf_in.verified_files
+        assert not mf_in.unmanifested_files
+        artifact_dirs.append(out_dir)
+        trust_store_files.append(ts_entry_file)
+
+    monkeypatch.undo()
+
+    # 2. Caminho feliz: consolidação CLI com --artifacts-dir + --trust-store para as 4 plataformas
+    out_consolidated = tmp_path / "consolidated_pass"
+    cli_args: list[str] = ["--commit-sha", _COMMIT_SHA]
+    for art_dir in artifact_dirs:
+        cli_args.extend(["--artifacts-dir", str(art_dir)])
+    for ts_file in trust_store_files:
+        cli_args.extend(["--trust-store", str(ts_file)])
+    cli_args.extend(
+        [
+            "--output-dir",
+            str(out_consolidated),
+            "--verifier-id",
+            "ci-github-actions-aaca-v0617-evidence-only",
+        ]
+    )
+    rc_consolidate = hom_mod.main(cli_args)
+    assert rc_consolidate == 0
+
+    mf_out = verify_v0617_sha256_manifest(str(out_consolidated))
+    assert mf_out.verified_files
+    assert not mf_out.unmanifested_files
+    assert not mf_out.warnings
+
+    report = strict_json_loads(
+        (out_consolidated / "homologation_matrix_report.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(report, dict)
+    assert report["gates"]["G9"]["state"] == ChecklistItemState.TESTED_PASS.value
+    for plat_id, _fs_name, _target_os in platforms:
+        assert report["g9_platform_matrix"][plat_id] == ChecklistItemState.TESTED_PASS.value
+    assert report["gates"]["G12"]["state"] == ChecklistItemState.BLOCKED.value
+    assert report["g12_homologated"] is False
+    assert report["gates"]["G2"]["state"] != ChecklistItemState.TESTED_PASS.value
+    assert report["gates"]["G10"]["state"] != ChecklistItemState.TESTED_PASS.value
+    assert report["agi_status"] == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 3. Negativo: omitir --trust-store mantém G9 BLOCKED (0/4 TESTED_PASS), sem auto-trust
+    out_no_ts = tmp_path / "consolidated_no_trust_store"
+    no_ts_args: list[str] = ["--commit-sha", _COMMIT_SHA]
+    for art_dir in artifact_dirs:
+        no_ts_args.extend(["--artifacts-dir", str(art_dir)])
+    no_ts_args.extend(["--output-dir", str(out_no_ts)])
+    rc_no_ts = hom_mod.main(no_ts_args)
+    assert rc_no_ts == 0
+    report_no_ts = strict_json_loads(
+        (out_no_ts / "homologation_matrix_report.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(report_no_ts, dict)
+    assert report_no_ts["gates"]["G9"]["state"] == ChecklistItemState.BLOCKED.value
+    for plat_id, _fs_name, _target_os in platforms:
+        assert report_no_ts["g9_platform_matrix"][plat_id] == ChecklistItemState.BLOCKED.value
+        assert (
+            f"G9_PLATFORM_ATTESTATION_INVALID:{plat_id}"
+            in report_no_ts["gates"]["G9"]["blocking_reasons"]
+        )
+    assert report_no_ts["gates"]["G12"]["state"] == ChecklistItemState.BLOCKED.value
+    assert report_no_ts["g12_homologated"] is False
+
+    # 4. Negativo: --trust-store corrompido (JSON malformado) falha fechado antes de gravar relatório
+    corrupted_ts = tmp_path / "corrupted_trust_store.json"
+    corrupted_ts.write_text("{not-valid-json", encoding="utf-8")
+    out_corrupted = tmp_path / "consolidated_corrupted"
+    with pytest.raises(IntegrityError):
+        hom_mod.main(
+            [
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--artifacts-dir",
+                str(artifact_dirs[0]),
+                "--trust-store",
+                str(corrupted_ts),
+                "--output-dir",
+                str(out_corrupted),
+            ]
+        )
+    assert not (out_corrupted / "homologation_matrix_report.json").exists()
+
+    # 5. Negativo: --trust-store via symlink falha fechado (CWE-59)
+    symlink_ts = tmp_path / "symlink_trust_store.json"
+    os.symlink(trust_store_files[0], symlink_ts)
+    out_symlink = tmp_path / "consolidated_symlink"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--artifacts-dir",
+                str(artifact_dirs[0]),
+                "--trust-store",
+                str(symlink_ts),
+                "--output-dir",
+                str(out_symlink),
+            ]
+        )
+    assert not (out_symlink / "homologation_matrix_report.json").exists()
+
+    # 6. Negativo: disciplina epistêmica — papel fora de m4_gate (G12/G2/G10) falha fechado
+    for forbidden_role in ("recovery_approver", "adjudicator", "anchor_authority"):
+        rogue_signer = PrincipalSigner.generate(f"rogue-{forbidden_role}", forbidden_role)
+        rogue_ts = AuthorityTrustStore()
+        rogue_ts.register_principal(
+            principal_id=rogue_signer.principal_id,
+            public_key_hex=rogue_signer.public_key_hex(),
+            roles=[forbidden_role],
+            active=True,
+        )
+        rogue_file = tmp_path / f"rogue_{forbidden_role}_ts.json"
+        write_atomic_replace(str(rogue_file), canonical_bytes(rogue_ts.to_dict()))
+        out_rogue = tmp_path / f"consolidated_rogue_{forbidden_role}"
+        with pytest.raises(
+            IntegrityError, match=hom_mod.HOMOLOGATION_CLI_TRUST_STORE_SCOPE_VIOLATION
+        ):
+            hom_mod.main(
+                [
+                    "--commit-sha",
+                    _COMMIT_SHA,
+                    "--artifacts-dir",
+                    str(artifact_dirs[0]),
+                    "--trust-store",
+                    str(rogue_file),
+                    "--output-dir",
+                    str(out_rogue),
+                ]
+            )
+        assert not (out_rogue / "homologation_matrix_report.json").exists()
+
+    # 7. Negativo: chave pública Ed25519 válida mas divergente bloqueia G9 fail-closed
+    wrong_key_signer = PrincipalSigner.generate("cli-platform-j-m4-gate:wrong-key", "m4_gate")
+    wrong_ts = AuthorityTrustStore()
+    wrong_ts.register_principal(
+        principal_id=wrong_key_signer.principal_id,
+        public_key_hex=wrong_key_signer.public_key_hex(),
+        roles=["m4_gate"],
+        active=True,
+    )
+    wrong_ts_file = tmp_path / "wrong_key_trust_store.json"
+    write_atomic_replace(str(wrong_ts_file), canonical_bytes(wrong_ts.to_dict()))
+    out_wrong_key = tmp_path / "consolidated_wrong_key"
+    rc_wrong = hom_mod.main(
+        [
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--artifacts-dir",
+            str(artifact_dirs[0]),
+            "--artifacts-dir",
+            str(artifact_dirs[1]),
+            "--artifacts-dir",
+            str(artifact_dirs[2]),
+            "--artifacts-dir",
+            str(artifact_dirs[3]),
+            "--trust-store",
+            str(wrong_ts_file),
+            "--output-dir",
+            str(out_wrong_key),
+        ]
+    )
+    assert rc_wrong == 0
+    report_wrong = strict_json_loads(
+        (out_wrong_key / "homologation_matrix_report.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(report_wrong, dict)
+    assert report_wrong["gates"]["G9"]["state"] == ChecklistItemState.BLOCKED.value
+    for plat_id, _fs_name, _target_os in platforms:
+        assert report_wrong["g9_platform_matrix"][plat_id] == ChecklistItemState.BLOCKED.value
+    assert report_wrong["gates"]["G12"]["state"] == ChecklistItemState.BLOCKED.value

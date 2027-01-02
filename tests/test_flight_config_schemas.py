@@ -2123,3 +2123,108 @@ def test_betaflight_requires_dshot600_and_angle_while_inav_retains_dshot_enum() 
     inav_pwm = copy.deepcopy(inav_base)
     inav_pwm["motor_protocol"] = "PWM"
     assert normalizer.validate_profile(inav_pwm, normalizer.FC_PROFILE_SCHEMA)
+
+
+def test_betaflight_rejects_inav_rx_serial_provider_alias_while_inav_accepts_it() -> None:
+    """Betaflight exige `serialrx_provider` estrito; alias iNav `rx_serial_provider` falha fechado."""
+    # 1. Substituir serialrx_provider por rx_serial_provider em Betaflight deve falhar no schema
+    bf_alias_only = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "set serialrx_provider = CRSF",
+        "set rx_serial_provider = CRSF",
+    )
+    profile_alias = normalizer.normalize_diff_all(bf_alias_only)
+    assert "protocol" not in profile_alias["receiver"]
+    alias_errors = normalizer.validate_profile(profile_alias, normalizer.FC_PROFILE_SCHEMA)
+    assert alias_errors, "Betaflight com apenas `rx_serial_provider = CRSF` deve falhar fechado."
+    assert any("receiver" in err and "protocol" in err for err in alias_errors)
+
+    # 2. rx_serial_provider não pode sobrescrever serialrx_provider inseguro em Betaflight
+    bf_override_attempt = (
+        VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set serialrx_provider = CRSF",
+            "set serialrx_provider = SBUS",
+        ).rstrip()
+        + "\nset rx_serial_provider = CRSF\n"
+    )
+    profile_override = normalizer.normalize_diff_all(bf_override_attempt)
+    assert profile_override["receiver"]["protocol"] == "SBUS"
+    override_errors = normalizer.validate_profile(profile_override, normalizer.FC_PROFILE_SCHEMA)
+    assert override_errors
+    assert any("receiver.protocol" in err for err in override_errors)
+
+    # 3. Mesmo antes do cabeçalho `# Betaflight / ...`, rx_serial_provider é ignorado em Betaflight
+    bf_before_header = "set rx_serial_provider = CRSF\n" + "\n".join(
+        line for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines() if "serialrx_provider" not in line
+    )
+    profile_before = normalizer.normalize_diff_all(bf_before_header)
+    assert "protocol" not in profile_before["receiver"]
+    assert normalizer.validate_profile(profile_before, normalizer.FC_PROFILE_SCHEMA)
+
+    # 4. Controle positivo: iNav continua aceitando `rx_serial_provider = CRSF`
+    inav_profile = normalizer.normalize_diff_all(VALID_INAV_DIFF_ALL)
+    assert inav_profile["receiver"]["protocol"] == "CRSF"
+    assert normalizer.validate_profile(inav_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+@pytest.mark.parametrize("forged_arm_name", ["ARM", "arm", "Arm", " ARM ", "\tarm\n"])
+def test_rejects_duplicate_arm_in_additional_modes_via_schema_and_crossfield(
+    forged_arm_name: str,
+) -> None:
+    """manual_json e bundle com ARM duplicado em additional_modes devem falhar no schema e invariantes."""
+    base_fc = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    base_fc["source_format"] = "manual_json"
+    forged_fc = copy.deepcopy(base_fc)
+    forged_fc["modes"]["additional_modes"].append(
+        {
+            "mode_name": forged_arm_name,
+            "aux_channel": "AUX2",
+            "range_start": 1700,
+            "range_end": 2100,
+        }
+    )
+
+    # 1. Defesa em profundidade diretamente no JSON Schema Draft 2020-12
+    fc_schema = json.loads((SCHEMAS_DIR / normalizer.FC_PROFILE_SCHEMA).read_text(encoding="utf-8"))
+    raw_schema_errors = list(Draft202012Validator(fc_schema).iter_errors(forged_fc))
+    assert raw_schema_errors, (
+        f"JSON Schema Draft 2020-12 deve rejeitar mode_name={forged_arm_name!r} em additional_modes."
+    )
+
+    # 2. Invariante cross-field em _validate_crossfield_invariants()
+    cross_errors = normalizer._validate_crossfield_invariants(forged_fc)
+    assert cross_errors, (
+        f"_validate_crossfield_invariants deve rejeitar mode_name={forged_arm_name!r}."
+    )
+    assert any("modes.additional_modes.1.mode_name" in err for err in cross_errors)
+
+    # 3. validate_profile() para FC_PROFILE_SCHEMA e BUNDLE_SCHEMA
+    fc_errors = normalizer.validate_profile(forged_fc, normalizer.FC_PROFILE_SCHEMA)
+    assert fc_errors
+    assert any("additional_modes" in err for err in fc_errors)
+
+    forged_bundle = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": forged_fc,
+        "radio": _valid_radio_profile(),
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    bundle_errors = normalizer.validate_profile(forged_bundle, normalizer.BUNDLE_SCHEMA)
+    assert bundle_errors
+    assert any("flight_controller.modes.additional_modes" in err for err in bundle_errors)
+
+    # 4. Controle positivo: modo PREARM em additional_modes permanece permitido
+    prearm_fc = copy.deepcopy(base_fc)
+    prearm_fc["modes"]["additional_modes"].append(
+        {
+            "mode_name": "PREARM",
+            "aux_channel": "AUX3",
+            "range_start": 1700,
+            "range_end": 2100,
+        }
+    )
+    assert normalizer.validate_profile(prearm_fc, normalizer.FC_PROFILE_SCHEMA) == []

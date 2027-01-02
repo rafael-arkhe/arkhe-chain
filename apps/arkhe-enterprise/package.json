@@ -18,7 +18,7 @@
   "dependencies": {
     "@arkhe/i18n-pt-br": "workspace:*",
     "@arkhe/tokens": "workspace:*",
-    "@arkhe/ui": "file:../../vendor/arkhe-ui-0.1.0.tgz",
+    "@arkhe/ui": "file:../../vendor/arkhe-ui-0.1.1.tgz",
     "@tanstack/react-query": "5.90.5",
     "lucide-react": "1.46.0",
     "next": "15.5.28",
