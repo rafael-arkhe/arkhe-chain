@@ -3825,6 +3825,52 @@ def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_p
     assert l_pd.verify_chain()["verified"] is True
 
 
+def test_consumer_rejects_trailing_newline_in_ledger_v0616_and_orch_v0617() -> None:
+    """Regressão fail-closed: ledger_v0616 e orch_m1_m4_recovery_v0617 rejeitam '\\n' final."""
+    import importlib.util
+
+    valid_hex64 = "a" * 64
+
+    # 1. arkhe_runtime.ledger_v0616.crypto_and_locks_v0616
+    assert cl_mod.validate_identifier("obs-1", "principal_id") == "obs-1"
+    assert cl_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert cl_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
+    with pytest.raises(IntegrityError, match="INVALID_IDENTIFIER"):
+        cl_mod.validate_identifier("obs-1\n", "principal_id")
+    with pytest.raises(IntegrityError, match="INVALID_IDENTIFIER"):
+        PrincipalSigner.generate("obs-1\n", "observer")
+
+    assert cl_mod.is_hex64(valid_hex64) is True
+    assert cl_mod.is_hex64(valid_hex64 + "\n") is False
+    assert cl_mod.HEX64_RE.match(valid_hex64 + "\n") is None
+    ts_v0616 = AuthorityTrustStore()
+    with pytest.raises(IntegrityError, match="INVALID_ED25519_PUBKEY_HEX"):
+        ts_v0616.register_principal("obs-1", valid_hex64 + "\n", ["observer"])
+
+    # 2. orch_m1_m4_recovery_v0617.py (módulo autônomo na raiz do repositório)
+    repo_root = Path(__file__).resolve().parents[3]
+    orch_path = repo_root / "orch_m1_m4_recovery_v0617.py"
+    spec = importlib.util.spec_from_file_location("orch_m1_m4_recovery_v0617", orch_path)
+    assert spec is not None and spec.loader is not None
+    orch_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(orch_mod)
+
+    assert orch_mod.validate_identifier("obs-1", "principal_id") == "obs-1"
+    assert orch_mod.SAFE_ID_RE.match("obs-1\n") is None
+    assert orch_mod.SAFE_ID_RE.fullmatch("obs-1\n") is None
+    with pytest.raises(orch_mod.IntegrityError, match="INVALID_IDENTIFIER"):
+        orch_mod.validate_identifier("obs-1\n", "principal_id")
+    with pytest.raises(orch_mod.IntegrityError, match="INVALID_IDENTIFIER"):
+        orch_mod.PrincipalSigner.generate("obs-1\n", "observer")
+
+    assert orch_mod.is_hex64(valid_hex64) is True
+    assert orch_mod.is_hex64(valid_hex64 + "\n") is False
+    assert orch_mod.HEX64_RE.match(valid_hex64 + "\n") is None
+    ts_v0617 = orch_mod.AuthorityTrustStore()
+    with pytest.raises(orch_mod.IntegrityError, match="INVALID_ED25519_PUBKEY_HEX"):
+        ts_v0617.register_principal("obs-1", valid_hex64 + "\n", ["observer"])
+
+
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ev_dir = os.path.join(base_dir, "evidence")
