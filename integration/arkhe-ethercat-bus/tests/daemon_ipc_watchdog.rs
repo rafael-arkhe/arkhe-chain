@@ -168,15 +168,100 @@ fn send_req(stream: &mut UnixStream, req: &IpcRequest) -> IpcResponse {
 #[test]
 fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualification() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("ethercat.sock");
+    let nested_dir = dir.path().join("restricted_run");
+    let sock = nested_dir.join("ethercat.sock");
 
     let signing_key = SigningKey::from_bytes(&[77u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
+    // 0a. Configuração de produção (`simulate == false`) sem chave MCU válida deve falhar fechado
+    //     com `DaemonError::InvalidMcuSigningKey` (ausente ou toda zero).
+    for bad_key in [None, Some([0u8; 32])] {
+        let mut prod_cfg = DaemonConfig::hardware(
+            dir.path().join("prod_missing_key.sock"),
+            "eth0".into(),
+            "eth1".into(),
+            "eth2".into(),
+            "eth3".into(),
+            verifying_key,
+        );
+        prod_cfg.realtime = false;
+        prod_cfg.mcu_signing_key = bad_key;
+        let err = match EtherCatDaemonHandle::spawn(prod_cfg) {
+            Ok(handle) => {
+                handle.shutdown();
+                panic!("DaemonConfig de produção sem chave MCU válida deve falhar fechado: {bad_key:?}");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DaemonError::InvalidMcuSigningKey),
+            "esperado DaemonError::InvalidMcuSigningKey para {bad_key:?}, obtido {err:?}"
+        );
+    }
+
+    // 0b. `socket_path` apontando para arquivo regular existente deve ser rejeitado fail-closed
+    //     sem remover o arquivo original.
+    let regular_file = dir.path().join("regular_not_a_socket");
+    std::fs::write(&regular_file, b"sentinel-regular-file").unwrap();
+    let err_regular = match EtherCatDaemonHandle::spawn(DaemonConfig::simulation(
+        regular_file.clone(),
+        verifying_key,
+    )) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("socket_path em arquivo regular deve ser rejeitado fail-closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err_regular, DaemonError::SocketBind { .. }),
+        "esperado DaemonError::SocketBind para arquivo regular, obtido {err_regular:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"sentinel-regular-file",
+        "arquivo regular existente não pode ser removido ou sobrescrito no bind UDS"
+    );
+
+    // 0c. `socket_path` apontando para symlink deve ser rejeitado fail-closed sem remover o symlink.
+    let symlink_target = dir.path().join("symlink_target_file");
+    std::fs::write(&symlink_target, b"sentinel-symlink-target").unwrap();
+    let symlink_sock = dir.path().join("symlink_ethercat.sock");
+    std::os::unix::fs::symlink(&symlink_target, &symlink_sock).unwrap();
+    let err_symlink = match EtherCatDaemonHandle::spawn(DaemonConfig::simulation(
+        symlink_sock.clone(),
+        verifying_key,
+    )) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("socket_path em symlink deve ser rejeitado fail-closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err_symlink, DaemonError::SocketBind { .. }),
+        "esperado DaemonError::SocketBind para symlink, obtido {err_symlink:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&symlink_sock)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink existente em socket_path não pode ser removido no bind UDS"
+    );
+    assert_eq!(
+        std::fs::read(&symlink_target).unwrap(),
+        b"sentinel-symlink-target",
+        "alvo de symlink não pode ser alterado"
+    );
+
     let daemon = EtherCatDaemonHandle::spawn(DaemonConfig::simulation(sock.clone(), verifying_key))
         .expect("daemon de simulação deve iniciar");
 
-    // Permissões do socket restrito devem ser 0600
+    // Diretório pai dedicado deve ter permissão 0700 e socket restrito deve ser 0600
+    let parent_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(parent_mode, 0o700);
     let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
