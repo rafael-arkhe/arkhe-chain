@@ -16,6 +16,11 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     ignore:
+      # hmac >= 0.13.0 exige digest 0.11 / sha2 0.11 e quebra o acoplamento com a
+      # família RustCrypto sha2 0.10 / digest 0.10 no workspace; liberar apenas
+      # em migração coordenada para sha2 0.11 / digest 0.11.
+      - dependency-name: "hmac"
+        versions: [">= 0.13.0"]
       # Crates de telemetria travadas por LOCKED_TELEMETRY_AND_EVAL_DEPS em
       # scripts/check_telemetry_deps.py; bumps minor/patch devem ser sincronizados
       # explicitamente com Cargo.lock (mantendo atualizações de segurança sob revisão).
