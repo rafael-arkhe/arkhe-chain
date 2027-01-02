@@ -3793,6 +3793,26 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_exc_reg)
             self.assertIn("path inválido", str(exc_ctx.exception))
 
+    def test_strict_anchor_regexes_reject_trailing_newline(self) -> None:
+        """Garante que SHA256_RE, GIT_REV_RE, ISO_DATE_RE e SEMVER_TAG_RE rejeitam \\n final."""
+        cases = [
+            ("SHA256_RE", check_architecture_registry.SHA256_RE, "a" * 64),
+            ("GIT_REV_RE", check_architecture_registry.GIT_REV_RE, "b" * 40),
+            ("ISO_DATE_RE", check_architecture_registry.ISO_DATE_RE, "2026-12-31"),
+            ("SEMVER_TAG_RE", check_architecture_registry.SEMVER_TAG_RE, "v1.2.3-rc.1"),
+        ]
+        for name, pattern, valid_value in cases:
+            with self.subTest(regex=name):
+                self.assertIsNotNone(pattern.fullmatch(valid_value))
+                self.assertIsNone(
+                    pattern.match(valid_value + "\n"),
+                    msg=f"{name}.match() deveria rejeitar quebra de linha final",
+                )
+                self.assertIsNone(
+                    pattern.fullmatch(valid_value + "\n"),
+                    msg=f"{name}.fullmatch() deveria rejeitar quebra de linha final",
+                )
+
 
 def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
