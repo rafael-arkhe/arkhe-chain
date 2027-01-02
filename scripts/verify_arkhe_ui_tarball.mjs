@@ -27,6 +27,13 @@ export const REQUIRED_UI_ELEMENT_SYMBOLS = [
   'showModal',
 ];
 
+export const REQUIRED_UI_ELEMENT_DTS_SYMBOLS = [
+  'deriveArkheAgiOperationalProfile',
+  'p2p-connected',
+  'recovery-mode',
+  'ARKHE_AGI_OPERATIONAL_PROFILES',
+];
+
 function parseCoreSemver(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9a-f]{7,40})?$/.exec(version);
   if (!match) return null;
@@ -162,9 +169,12 @@ export function verifyArkheUiTarball(repoRoot) {
         `Símbolo obrigatório "${symbol}" ausente em package/dist/elements.js de vendor/${manifest.tarball}`,
       );
     }
-    if (!elementsDts.includes(symbol)) {
+  }
+
+  for (const dtsSymbol of REQUIRED_UI_ELEMENT_DTS_SYMBOLS) {
+    if (!elementsDts.includes(dtsSymbol)) {
       throw new Error(
-        `Declaração TypeScript obrigatória "${symbol}" ausente em package/dist/types/elements/index.d.ts de vendor/${manifest.tarball}`,
+        `Declaração TypeScript obrigatória "${dtsSymbol}" ausente em package/dist/types/elements/index.d.ts de vendor/${manifest.tarball}`,
       );
     }
   }

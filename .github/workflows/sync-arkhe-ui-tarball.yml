@@ -1,0 +1,184 @@
+name: Sincronizar Tarball Versionado (@arkhe/ui)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arkhe_ref:
+        description: "Branch, tag ou SHA de rafael-arkhe/arkhe para empacotar @arkhe/ui"
+        required: false
+        default: "main"
+        type: string
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-arkhe-ui-tarball:
+    name: Empacotar e sincronizar @arkhe/ui de rafael-arkhe/arkhe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout de arkhe-chain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout de rafael-arkhe/arkhe (origem de @arkhe/ui)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          ref: ${{ inputs.arkhe_ref || 'main' }}
+          path: upstream-arkhe
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+
+      - name: Setup Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Compilar, empacotar e sincronizar tarball versionado @arkhe/ui
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git -C upstream-arkhe rev-parse HEAD)"
+          SHORT_SHA="${SOURCE_SHA:0:12}"
+
+          pushd upstream-arkhe/arkhe-ui >/dev/null
+          npm ci
+          npm run build
+          PACK_DIR="$(mktemp -d)"
+          TARBALL_FILE="$(npm pack --pack-destination "${PACK_DIR}" | tail -n 1)"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          popd >/dev/null
+
+          if [[ ! -f "${PACK_DIR}/${TARBALL_FILE}" ]]; then
+            echo "::error::Falha ao gerar tarball de @arkhe/ui (${TARBALL_FILE})."
+            exit 1
+          fi
+
+          rm -f vendor/arkhe-ui-*.tgz
+          cp "${PACK_DIR}/${TARBALL_FILE}" "vendor/${TARBALL_FILE}"
+          rm -rf "${PACK_DIR}"
+
+          TARBALL_SHA256="$(sha256sum "vendor/${TARBALL_FILE}" | awk '{print $1}')"
+          MANIFEST_VERSION="${PKG_VERSION}+${SHORT_SHA}"
+
+          node - "${MANIFEST_VERSION}" "${SOURCE_SHA}" "${TARBALL_FILE}" "${TARBALL_SHA256}" <<'NODE'
+          const fs = require('node:fs');
+          const [version, sourceCommit, tarball, sha256] = process.argv.slice(2);
+          const manifest = {
+            package: '@arkhe/ui',
+            version,
+            sourceRepo: 'rafael-arkhe/arkhe',
+            sourceCommit,
+            tarball,
+            sha256,
+            requiredElementSymbols: [
+              'deriveArkheAgiOperationalProfile',
+              'p2p-connected',
+              'recovery-mode',
+              'ARKHE_AGI_OPERATIONAL_PROFILES',
+              'showModal',
+            ],
+          };
+          fs.writeFileSync('vendor/arkhe-ui.manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+
+          const consumers = [
+            'apps/arkhe-enterprise/package.json',
+            'apps/arkhe-govtech/package.json',
+            'apps/arkhe-intra/package.json',
+            'apps/melodic-lab/package.json',
+            'apps/preflight/package.json',
+          ];
+          const expectedSpec = `file:../../vendor/${tarball}`;
+          for (const rel of consumers) {
+            const pkg = JSON.parse(fs.readFileSync(rel, 'utf8'));
+            pkg.dependencies['@arkhe/ui'] = expectedSpec;
+            fs.writeFileSync(rel, JSON.stringify(pkg, null, 2) + '\n');
+          }
+          NODE
+
+          pnpm install --lockfile-only
+          node scripts/verify_arkhe_ui_tarball.mjs
+
+          {
+            echo "source_sha=${SOURCE_SHA}"
+            echo "version=${MANIFEST_VERSION}"
+            echo "tarball=${TARBALL_FILE}"
+            echo "sha256=${TARBALL_SHA256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Abrir ou atualizar pull request de sincronização
+        env:
+          GH_TOKEN: ${{ secrets.ARKHE_UI_SYNC_TOKEN }}
+          SOURCE_SHA: ${{ steps.sync.outputs.source_sha }}
+          MANIFEST_VERSION: ${{ steps.sync.outputs.version }}
+          TARBALL_FILE: ${{ steps.sync.outputs.tarball }}
+          TARBALL_SHA256: ${{ steps.sync.outputs.sha256 }}
+          SYNC_BRANCH: chore/sync-arkhe-ui-tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf upstream-arkhe
+
+          if git status --porcelain -- vendor/ apps/*/package.json pnpm-lock.yaml | grep -q .; then
+            echo "Mudanças detectadas para @arkhe/ui ${MANIFEST_VERSION}."
+          else
+            echo "Nenhuma alteração necessária: @arkhe/ui já está sincronizado."
+            exit 0
+          fi
+
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::notice::Segredo ARKHE_UI_SYNC_TOKEN não configurado; sincronização validada localmente sem abrir PR."
+            exit 0
+          fi
+
+          git config user.name "arkhe-ui-sync[bot]"
+          git config user.email "arkhe-ui-sync[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}"
+          git add -u vendor/
+          git add -f "vendor/${TARBALL_FILE}" vendor/arkhe-ui.manifest.json
+          git add apps/arkhe-enterprise/package.json apps/arkhe-govtech/package.json apps/arkhe-intra/package.json apps/melodic-lab/package.json apps/preflight/package.json pnpm-lock.yaml
+          git commit -m "chore(ui): sincronizar @arkhe/ui ${MANIFEST_VERSION}"
+
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force-with-lease origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+          pr_title="chore(ui): sincronizar tarball versionado @arkhe/ui ${MANIFEST_VERSION}"
+          pr_body="$(cat <<EOF
+          Sincronização automatizada de \`@arkhe/ui\` a partir de \`rafael-arkhe/arkhe@${SOURCE_SHA}\`.
+
+          - **Versão:** \`${MANIFEST_VERSION}\`
+          - **Tarball:** \`vendor/${TARBALL_FILE}\`
+          - **SHA-256:** \`${TARBALL_SHA256}\`
+          - **Validação:** \`node scripts/verify_arkhe_ui_tarball.mjs\` aprovado.
+          EOF
+          )"
+
+          existing_pr="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing_pr}" ]]; then
+            gh pr edit "${existing_pr}" --repo "${GITHUB_REPOSITORY}" --title "${pr_title}" --body "${pr_body}"
+          else
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base main \
+              --head "${SYNC_BRANCH}" \
+              --title "${pr_title}" \
+              --body "${pr_body}"
+          fi
