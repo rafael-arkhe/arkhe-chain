@@ -64,6 +64,7 @@ def test_k_noisy_stays_in_register_range():
 # ------------------------- circuito QPE (qiskit opcional) -----------------
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_run_qpe_recovers_well_aligned_phase():
     r = run_qpe(0.25, n_est=6, shots=2048)
@@ -72,12 +73,14 @@ def test_run_qpe_recovers_well_aligned_phase():
     assert r["n_est"] == 6
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_run_qpe_recovers_close_phase():
     r = run_qpe(0.3, n_est=5, shots=4096)
     assert r["phi_estimated"] == pytest.approx(0.3, abs=1 / 32)
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_plasma_noise_degrades_qpe_output():
     clean = run_qpe_with_plasma_noise(0.25, n_est=6, density_perturb=0.0)
@@ -94,6 +97,7 @@ def test_plasma_noise_degrades_qpe_output():
     assert noisy["authority_eligible"] is False
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 @pytest.mark.parametrize(
     ("phase", "expected_approx"),
@@ -122,6 +126,7 @@ def test_qpe_non_dyadic_confidence_matches_empirical_shots(phase: float, expecte
     assert r["seed"] == 42
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_noisy_simulator_degrades_confidence_vs_ideal():
     ideal = run_qpe_with_plasma_noise(
@@ -163,6 +168,7 @@ def test_qpe_noisy_simulator_degrades_confidence_vs_ideal():
     assert noisy_a["confidence"] == pytest.approx(noisy_b["confidence"], abs=1e-12)
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_noisy_simulator_monotonic_confidence_drop():
     levels = [
@@ -204,6 +210,7 @@ def test_qpe_noisy_simulator_monotonic_confidence_drop():
     assert "plasma_noise" in with_plasma
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
     with pytest.raises(NotImplementedError, match="qpu_hardware"):
@@ -216,6 +223,7 @@ def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
         run_qpe(0.25, n_est=4, shots=64, simulation_mode="noisy_simulator", readout_error=0.8)
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_provenance_and_authority_boundary():
     required_fields = {
@@ -258,6 +266,7 @@ def test_qpe_provenance_and_authority_boundary():
     assert noisy["confidence"] < raw["confidence"] < 1.0
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
     """run_qpe e run_qpe_with_plasma_noise devem expor quantum_execution_envelope canônico não-autoritativo."""
@@ -296,6 +305,7 @@ def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
         validate_quantum_execution_envelope({**noisy_env, "authority_eligible": True})
 
 
+@pytest.mark.quantum
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
 def test_run_qpe_with_plasma_noise_updates_canonical_envelope_to_noisy():
     """Teste consumidor fail-closed: density_perturb > 0 promove o envelope canônico para local_aer_noisy."""

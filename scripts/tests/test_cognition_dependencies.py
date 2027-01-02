@@ -135,6 +135,157 @@ class CognitionDependenciesTests(unittest.TestCase):
                 "FAIL lockfile-integrity: cargo metadata --locked failed (exit 101)", output
             )
 
+    def test_check_boundaries_rejects_duplicate_keys_and_non_finite_allowlist_f01(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["cognition/worker"]\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/worker/src").mkdir(parents=True)
+            (tmp_root / "cognition/worker/Cargo.toml").write_text(
+                '[package]\nname = "worker"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/worker/src/lib.rs").write_text(
+                "pub fn ok() {}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "work/arkhe-work").mkdir(parents=True)
+            (tmp_root / "work/arkhe-work/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-work"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "config").mkdir(parents=True)
+
+            valid_metadata_json = json.dumps(
+                {
+                    "packages": [
+                        {
+                            "id": "worker",
+                            "name": "worker",
+                            "version": "1.0.0",
+                            "source": None,
+                            "manifest_path": str(tmp_root / "cognition/worker/Cargo.toml"),
+                        },
+                        {
+                            "id": "arkhe-strict-json",
+                            "name": "arkhe-strict-json",
+                            "version": "0.1.0",
+                            "source": None,
+                            "manifest_path": str(tmp_root / "kernel/arkhe-strict-json/Cargo.toml"),
+                        },
+                    ],
+                    "resolve": {
+                        "nodes": [
+                            {"id": "worker", "dependencies": ["arkhe-strict-json"]},
+                            {"id": "arkhe-strict-json", "dependencies": []},
+                        ]
+                    },
+                }
+            )
+            valid_tree_output = (
+                "worker v1.0.0 (/tmp/cognition/worker)\n"
+                "arkhe-strict-json v0.1.0 (/tmp/kernel/arkhe-strict-json)\n"
+            )
+            allowlist_path = tmp_root / "config/cognition-dependencies.json"
+
+            def run_with_payloads(metadata_payload: str, allowlist_payload: str) -> list[str]:
+                allowlist_path.write_text(allowlist_payload, encoding="utf-8")
+
+                def fake_check_output(cmd, **_kwargs):
+                    if cmd[:2] == ["cargo", "metadata"]:
+                        return metadata_payload
+                    if cmd[:2] == ["cargo", "tree"]:
+                        return valid_tree_output
+                    raise AssertionError(f"unexpected subprocess command: {cmd!r}")
+
+                with mock.patch.object(
+                    check_boundaries.subprocess, "check_output", side_effect=fake_check_output
+                ):
+                    return check_boundaries.check_boundaries(tmp_root)
+
+            clean_allowlist = json.dumps(
+                {
+                    "worker": {
+                        "version": "1.0.0",
+                        "source": None,
+                        "manifest": "cognition/worker/Cargo.toml",
+                    },
+                    "arkhe-strict-json": {
+                        "version": "0.1.0",
+                        "source": None,
+                        "manifest": "kernel/arkhe-strict-json/Cargo.toml",
+                    },
+                }
+            )
+            self.assertEqual(run_with_payloads(valid_metadata_json, clean_allowlist), [])
+
+            # 1. Duplicate key shadowing in config/cognition-dependencies.json must fail-closed.
+            duplicate_key_allowlist = (
+                "{\n"
+                '  "worker": {"version": "1.0.0", "source": null, "manifest": "cognition/worker/Cargo.toml"},\n'
+                '  "arkhe-strict-json": {"version": "9.9.9", "source": "git+evil", "manifest": "evil/Cargo.toml"},\n'
+                '  "arkhe-strict-json": {"version": "0.1.0", "source": null, "manifest": "kernel/arkhe-strict-json/Cargo.toml"}\n'
+                "}\n"
+            )
+            dup_errors = run_with_payloads(valid_metadata_json, duplicate_key_allowlist)
+            self.assertTrue(
+                dup_errors,
+                "check_boundaries() must fail-closed on duplicate keys in config/cognition-dependencies.json",
+            )
+            self.assertTrue(
+                any("strict-json-f01" in err and "jcs_duplicate_key" in err for err in dup_errors),
+                f"expected strict-json-f01 duplicate-key failure, got: {dup_errors!r}",
+            )
+
+            # 2. Non-finite NaN constant in config/cognition-dependencies.json must fail-closed.
+            nan_allowlist = (
+                "{\n"
+                '  "worker": {"version": "1.0.0", "source": null, "manifest": "cognition/worker/Cargo.toml", "score": NaN},\n'
+                '  "arkhe-strict-json": {"version": "0.1.0", "source": null, "manifest": "kernel/arkhe-strict-json/Cargo.toml"}\n'
+                "}\n"
+            )
+            nan_errors = run_with_payloads(valid_metadata_json, nan_allowlist)
+            self.assertTrue(
+                nan_errors,
+                "check_boundaries() must fail-closed on non-finite NaN in config/cognition-dependencies.json",
+            )
+            self.assertTrue(
+                any(
+                    "strict-json-f01" in err and "invalid_jcs_non_finite_number" in err
+                    for err in nan_errors
+                ),
+                f"expected strict-json-f01 non-finite failure, got: {nan_errors!r}",
+            )
+
+            # 3. Duplicate key in cargo metadata JSON must also fail-closed.
+            duplicate_metadata_json = '{"packages": [], ' + valid_metadata_json[1:]
+            meta_errors = run_with_payloads(duplicate_metadata_json, clean_allowlist)
+            self.assertTrue(
+                meta_errors,
+                "check_boundaries() must fail-closed on duplicate keys in cargo metadata output",
+            )
+            self.assertTrue(
+                any("strict-json-f01" in err and "jcs_duplicate_key" in err for err in meta_errors),
+                f"expected strict-json-f01 cargo metadata failure, got: {meta_errors!r}",
+            )
+
+            # 4. Non-finite Infinity constant in cargo metadata JSON must also fail-closed.
+            inf_metadata_json = valid_metadata_json[:-1] + ', "x_non_finite": Infinity}'
+            inf_meta_errors = run_with_payloads(inf_metadata_json, clean_allowlist)
+            self.assertTrue(
+                inf_meta_errors,
+                "check_boundaries() must fail-closed on non-finite Infinity in cargo metadata output",
+            )
+            self.assertTrue(
+                any(
+                    "strict-json-f01" in err and "invalid_jcs_non_finite_number" in err
+                    for err in inf_meta_errors
+                ),
+                f"expected strict-json-f01 non-finite cargo metadata failure, got: {inf_meta_errors!r}",
+            )
+
     def test_ignores_non_cognition_dev_dependencies(self):
         self.metadata["packages"].extend(
             [
@@ -672,162 +823,6 @@ class CognitionDependenciesTests(unittest.TestCase):
             re.search(files_pattern, "verification/crates/arkhe-verify-core/Cargo.toml"),
             "check-boundaries pre-commit hook files regex must match verification/crates/ crates",
         )
-
-    def test_check_boundaries_rejects_duplicate_keys_and_non_finite_allowlist_f01(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_root = Path(tmp)
-            (tmp_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["cognition/worker"]\n',
-                encoding="utf-8",
-            )
-            (tmp_root / "cognition/worker/src").mkdir(parents=True)
-            (tmp_root / "cognition/worker/Cargo.toml").write_text(
-                '[package]\nname = "worker"\nversion = "1.0.0"\n',
-                encoding="utf-8",
-            )
-            (tmp_root / "cognition/worker/src/lib.rs").write_text(
-                "pub fn ok() {}\n",
-                encoding="utf-8",
-            )
-            (tmp_root / "work/arkhe-work").mkdir(parents=True)
-            (tmp_root / "work/arkhe-work/Cargo.toml").write_text(
-                '[package]\nname = "arkhe-work"\nversion = "0.1.0"\n',
-                encoding="utf-8",
-            )
-            (tmp_root / "config").mkdir(parents=True)
-
-            manifest_path = str(tmp_root / "cognition/worker/Cargo.toml")
-            valid_metadata = json.dumps(
-                {
-                    "packages": [
-                        {
-                            "id": "worker",
-                            "name": "worker",
-                            "version": "1.0.0",
-                            "source": None,
-                            "manifest_path": manifest_path,
-                        }
-                    ],
-                    "resolve": {"nodes": [{"id": "worker", "dependencies": []}]},
-                }
-            )
-            valid_allowlist = json.dumps(
-                {
-                    "worker": {
-                        "version": "1.0.0",
-                        "source": None,
-                        "manifest": "cognition/worker/Cargo.toml",
-                    }
-                }
-            )
-            valid_tree = f"worker v1.0.0 ({tmp_root / 'cognition/worker'})\n"
-
-            def _run_with_payloads(
-                metadata_text: str, allowlist_text: str
-            ) -> tuple[list[str], int]:
-                (tmp_root / "config/cognition-dependencies.json").write_text(
-                    allowlist_text,
-                    encoding="utf-8",
-                )
-
-                def _fake_check_output(cmd, **_kwargs):
-                    if cmd[:2] == ["cargo", "metadata"]:
-                        return metadata_text
-                    if cmd[:2] == ["cargo", "tree"]:
-                        return valid_tree
-                    raise AssertionError(f"unexpected subprocess command: {cmd}")
-
-                buf = io.StringIO()
-                with (
-                    mock.patch.object(
-                        check_boundaries.subprocess,
-                        "check_output",
-                        side_effect=_fake_check_output,
-                    ),
-                    redirect_stdout(buf),
-                ):
-                    errors = check_boundaries.check_boundaries(tmp_root)
-                    rc = check_boundaries.main(tmp_root)
-                return errors, rc
-
-            # 1. Chave duplicada em config/cognition-dependencies.json (shadowing de allowlist).
-            dup_allowlist = (
-                '{"worker": {"version": "9.9.9", "source": "git+evil"}, '
-                '"worker": {"version": "1.0.0", "source": null, '
-                '"manifest": "cognition/worker/Cargo.toml"}}'
-            )
-            dup_errors, dup_rc = _run_with_payloads(valid_metadata, dup_allowlist)
-            self.assertTrue(
-                dup_errors,
-                "check_boundaries deve rejeitar chave duplicada em config/cognition-dependencies.json",
-            )
-            self.assertTrue(
-                any("strict-json-f01" in err for err in dup_errors),
-                f"erro de chave duplicada na allowlist deve sinalizar strict-json-f01: {dup_errors}",
-            )
-            self.assertEqual(dup_rc, 1)
-
-            # 2. Literal numérico não-finito (NaN) em config/cognition-dependencies.json.
-            nan_allowlist = (
-                '{"worker": {"version": "1.0.0", "source": null, '
-                '"manifest": "cognition/worker/Cargo.toml"}, '
-                '"extra": {"score": NaN}}'
-            )
-            nan_errors, nan_rc = _run_with_payloads(valid_metadata, nan_allowlist)
-            self.assertTrue(
-                nan_errors,
-                "check_boundaries deve rejeitar NaN em config/cognition-dependencies.json",
-            )
-            self.assertTrue(
-                any("strict-json-f01" in err for err in nan_errors),
-                f"erro de literal NaN na allowlist deve sinalizar strict-json-f01: {nan_errors}",
-            )
-            self.assertEqual(nan_rc, 1)
-
-            # 3. Chave duplicada na saída JSON de cargo metadata.
-            dup_metadata = (
-                '{"packages": [], "packages": '
-                + json.dumps(
-                    [
-                        {
-                            "id": "worker",
-                            "name": "worker",
-                            "version": "1.0.0",
-                            "source": None,
-                            "manifest_path": manifest_path,
-                        }
-                    ]
-                )
-                + ', "resolve": {"nodes": [{"id": "worker", "dependencies": []}]}}'
-            )
-            dup_meta_errors, dup_meta_rc = _run_with_payloads(dup_metadata, valid_allowlist)
-            self.assertTrue(
-                dup_meta_errors,
-                "check_boundaries deve rejeitar chave duplicada em cargo metadata",
-            )
-            self.assertTrue(
-                any("strict-json-f01" in err for err in dup_meta_errors),
-                f"erro de chave duplicada em cargo metadata deve sinalizar strict-json-f01: {dup_meta_errors}",
-            )
-            self.assertEqual(dup_meta_rc, 1)
-
-            # 4. Literal numérico não-finito (Infinity) na saída JSON de cargo metadata.
-            inf_metadata = valid_metadata[:-1] + ', "x_non_finite": Infinity}'
-            inf_meta_errors, inf_meta_rc = _run_with_payloads(inf_metadata, valid_allowlist)
-            self.assertTrue(
-                inf_meta_errors,
-                "check_boundaries deve rejeitar Infinity em cargo metadata",
-            )
-            self.assertTrue(
-                any("strict-json-f01" in err for err in inf_meta_errors),
-                f"erro de literal Infinity em cargo metadata deve sinalizar strict-json-f01: {inf_meta_errors}",
-            )
-            self.assertEqual(inf_meta_rc, 1)
-
-            # 5. Controle positivo: payloads JSON estritos válidos devem passar.
-            ok_errors, ok_rc = _run_with_payloads(valid_metadata, valid_allowlist)
-            self.assertEqual(ok_errors, [])
-            self.assertEqual(ok_rc, 0)
 
     def test_cognition_boundary_scripts_forbid_bare_json_loads(self):
         """Guarda AST: scripts de fronteira cognitiva não podem chamar json.loads/json.load nu."""
