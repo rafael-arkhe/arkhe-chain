@@ -11,8 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Verificador independente somente de testes (test-only) para o corpus
@@ -24,25 +27,27 @@ import (
 //   - Mantém PARSERS_NOT_AUTHORIZED = true e IMPLEMENTATION_NOT_AUTHORIZED = true.
 
 const (
-	polyglotCborPackageID       = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
-	polyglotCborDraftStatus     = "FIXTURE_PACKAGE_DRAFT"
-	polyglotCborSSOTRepo        = "rafael-arkhe/arkhe-os"
-	polyglotCborSSOTRef         = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
-	polyglotCborMaxProfileDepth = 32
-	polyglotCborMaxSyntaxDepth  = 64
-	polyglotCborMaxTimestampMS  = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
-	polyglotFrameMagic          = "ARKHEIPC"
-	polyglotFrameDomain         = "ARKHE:POLYGLOT:FRAME:V1\x00"
-	polyglotFrameHeaderLen      = 84
-	polyglotFrameDigestLen      = 32
-	polyglotFrameMaxPayloadLen  = 16_777_216
-	polyglotMaxExtensions       = 32
-	polyglotMaxCausalParents    = 256
-	polyglotGolden289BHex       = "aa63736571182a646d657461a3016861726b68652d6f73026d706f6c79676c6f742d76302e3103850017181819010020646e6f7465784761726b68652d706f6c79676c6f742d63626f722d6331346e2d312d676f6c64656e2d78787878787878787878787878787878787878787878787878787878787878787878787878656964313238500194b1a0000170008000000000000001667375627365746f414f532d43424f522d4331344e2d316770726f66696c657141524b48452d43424f522d4331344e2d3167756e69636f64656631382e302e30696469676573743235365820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9696e65675f636865636b27696e66635f70726f62656a636166c3a92dd788d789"
-	polyglotGolden289BSHA256    = "01cb27e2171a5be1854115207f007889d608f2cdf5a1dd5cb63d623fe4a80aab"
-	polyglotGoldenIPC153BHex    = "41524b4845495043000100000000005400000000000000250194b1a0000170008000000000000101000000010194b1a00001700080000000000002010194b1a00001700080000000000000010000000000000001a40101026770696e673132330365636166c3a9045000112233445566778899aabbccddeeffc92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
-	polyglotGoldenIPC153BSHA256 = "5c937afd22227f75a39dcb9b112626e526e2a203eb1faa303f62e48b120754c2"
-	polyglotGoldenIPC153BDigest = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
+	polyglotCborPackageID          = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
+	polyglotCborDraftStatus        = "FIXTURE_PACKAGE_DRAFT"
+	polyglotCborSSOTRepo           = "rafael-arkhe/arkhe-os"
+	polyglotCborSSOTRef            = "rafael-arkhe/arkhe-os#654@075fb299bf93a41eaa43e971ebcebeb29b73f0a0"
+	polyglotCborMaxProfileDepth    = 32
+	polyglotCborMaxSyntaxDepth     = 64
+	polyglotCborMaxTimestampMS     = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
+	polyglotFrameMagic             = "ARKHEIPC"
+	polyglotFrameDomain            = "ARKHE:POLYGLOT:FRAME:V1\x00"
+	polyglotFrameHeaderLen         = 84
+	polyglotFrameDigestLen         = 32
+	polyglotFrameMaxPayloadLen     = 16_777_216
+	polyglotMaxExtensions          = 32
+	polyglotMaxCausalParents       = 256
+	polyglotGolden289BHex          = "aa63736571182a646d657461a3016861726b68652d6f73026d706f6c79676c6f742d76302e3103850017181819010020646e6f7465784761726b68652d706f6c79676c6f742d63626f722d6331346e2d312d676f6c64656e2d78787878787878787878787878787878787878787878787878787878787878787878787878656964313238500194b1a0000170008000000000000001667375627365746f414f532d43424f522d4331344e2d316770726f66696c657141524b48452d43424f522d4331344e2d3167756e69636f64656631382e302e30696469676573743235365820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9696e65675f636865636b27696e66635f70726f62656a636166c3a92dd788d789"
+	polyglotGolden289BSHA256       = "01cb27e2171a5be1854115207f007889d608f2cdf5a1dd5cb63d623fe4a80aab"
+	polyglotGoldenIPC153BHex       = "41524b4845495043000100000000005400000000000000250194b1a0000170008000000000000101000000010194b1a00001700080000000000002010194b1a00001700080000000000000010000000000000001a40101026770696e673132330365636166c3a9045000112233445566778899aabbccddeeffc92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
+	polyglotGoldenIPC153BSHA256    = "5c937afd22227f75a39dcb9b112626e526e2a203eb1faa303f62e48b120754c2"
+	polyglotGoldenIPC153BDigest    = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
+	polyglotUCD18NormBaseVersion   = "15.0.0"
+	polyglotUCD18ScalarTableSHA256 = "5760e05e245a7f8e776477895af94f3db2c668f1c74f2ddae9b070158debf558"
 )
 
 type cborProfile uint8
@@ -93,93 +98,192 @@ type cborValue struct {
 	Bool  bool
 }
 
-// canonicalCombiningClass retorna o Canonical Combining Class (CCC) relevante
-// para a sonda Unicode 18.0.0 NFC (U+05C8 CCC=10, U+05C9 CCC=21) e marcas
-// combinantes comuns U+0300..U+036F.
-func canonicalCombiningClass(r rune) uint8 {
-	switch r {
-	case 0x05C8: // Unicode 18.0.0 HEBREW POINT (CCC=10)
-		return 10
-	case 0x05C9: // Unicode 18.0.0 HEBREW POINT (CCC=21)
-		return 21
-	case 0x0327, 0x0328: // COMBINING CEDILLA / OGONEK (CCC=202)
-		return 202
-	case 0x0316, 0x0317, 0x0318, 0x0319, 0x031C, 0x031D, 0x031E, 0x031F,
-		0x0320, 0x0323, 0x0324, 0x0325, 0x0326, 0x0329, 0x032A, 0x032B,
-		0x032C, 0x032D, 0x032E, 0x032F, 0x0330, 0x0331, 0x0332, 0x0333:
-		return 220
-	}
-	if r >= 0x0300 && r <= 0x0314 {
-		return 230
-	}
-	return 0
+// Overlay explícito e auditado das deltas Unicode 15.0.0 -> 18.0.0 sobre
+// golang.org/x/text/unicode/norm (norm.Version == "15.0.0"), verificado contra
+// AOS-JSON-C14N-1-UCD-18.0.0-NFC-TABLE.json (SHA-256 110134b26873862f...) e
+// digest escalar ARKHE/AOS-JSON-C14N-1/NFC-TABLE/v1 (5760e05e245a7f8e...),
+// sem duplicar a tabela UCD completa em arkhe-chain.
+var ucd18DeltaCCC = map[rune]uint8{
+	0x05C8: 10, 0x05C9: 21,
+	0x0897: 230,
+	0x1ACF: 230, 0x1AD0: 230, 0x1AD1: 230, 0x1AD2: 230, 0x1AD3: 230,
+	0x1AD4: 230, 0x1AD5: 230, 0x1AD6: 230, 0x1AD7: 230, 0x1AD8: 230,
+	0x1AD9: 230, 0x1ADA: 230, 0x1ADB: 230, 0x1ADC: 230, 0x1ADD: 220,
+	0x1ADE: 230, 0x1ADF: 230, 0x1AE0: 230, 0x1AE1: 230, 0x1AE2: 230,
+	0x1AE3: 230, 0x1AE4: 230, 0x1AE5: 230, 0x1AE6: 220, 0x1AE7: 230,
+	0x1AE8: 230, 0x1AE9: 230, 0x1AEA: 230, 0x1AEB: 234, 0x1AEC: 230,
+	0x1AED: 230, 0x1AEE: 220, 0x1AEF: 220, 0x1AF0: 230,
+	0x10D69: 230, 0x10D6A: 230, 0x10D6B: 230, 0x10D6C: 230, 0x10D6D: 230,
+	0x10ECB: 230, 0x10ECC: 220, 0x10ECD: 220, 0x10ECE: 230, 0x10ECF: 230,
+	0x10EF0: 220, 0x10EF1: 220, 0x10EF2: 220, 0x10EF3: 230, 0x10EF4: 220,
+	0x10EF5: 230, 0x10EF6: 220, 0x10EF7: 230, 0x10EF8: 230, 0x10EF9: 230,
+	0x10EFA: 220, 0x10EFB: 220,
+	0x113CE: 9, 0x113CF: 9, 0x113D0: 9,
+	0x1612F: 9,
+	0x1D127: 220, 0x1D128: 220,
+	0x1D250: 216, 0x1D251: 216, 0x1D252: 216,
+	0x1D25B: 1, 0x1D25C: 1,
+	0x1D25F: 216, 0x1D280: 216, 0x1D281: 216,
+	0x1E5EE: 230, 0x1E5EF: 220,
+	0x1E6E3: 230, 0x1E6E6: 230, 0x1E6EE: 230, 0x1E6EF: 230, 0x1E6F5: 230,
 }
 
-// hasCanonicalNFCComposition indica pares (base, combining) que possuem forma
-// pré-composta canônica em Unicode NFC (ex.: 'e' + U+0301 -> 'é').
-func hasCanonicalNFCComposition(base, comb rune) bool {
-	switch comb {
-	case 0x0300: // grave
-		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u':
-			return true
-		}
-	case 0x0301: // acute
-		switch base {
-		case 'A', 'C', 'E', 'I', 'O', 'U', 'Y', 'a', 'c', 'e', 'i', 'o', 'u', 'y':
-			return true
-		}
-	case 0x0302: // circumflex
-		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u':
-			return true
-		}
-	case 0x0303: // tilde
-		switch base {
-		case 'A', 'N', 'O', 'a', 'n', 'o':
-			return true
-		}
-	case 0x0308: // diaeresis
-		switch base {
-		case 'A', 'E', 'I', 'O', 'U', 'Y', 'a', 'e', 'i', 'o', 'u', 'y':
-			return true
-		}
-	case 0x0327: // cedilla
-		switch base {
-		case 'C', 'c':
-			return true
-		}
-	}
-	return false
+var ucd18DeltaDecomp = map[rune][]rune{
+	0x105C9: {0x105D2, 0x0307},
+	0x105E4: {0x105DA, 0x0307},
+	0x11383: {0x11382, 0x113C9},
+	0x11385: {0x11384, 0x113BB},
+	0x1138E: {0x1138B, 0x113C2},
+	0x11391: {0x11390, 0x113C9},
+	0x113C5: {0x113C2, 0x113C2},
+	0x113C7: {0x113C2, 0x113B8},
+	0x113C8: {0x113C2, 0x113C9},
+	0x16121: {0x1611E, 0x1611E},
+	0x16122: {0x1611E, 0x16129},
+	0x16123: {0x1611E, 0x1611F},
+	0x16124: {0x16129, 0x1611F},
+	0x16125: {0x1611E, 0x16120},
+	0x16126: {0x1611E, 0x1611E, 0x1611F},
+	0x16127: {0x1611E, 0x16129, 0x1611F},
+	0x16128: {0x1611E, 0x1611E, 0x16120},
+	0x16D68: {0x16D67, 0x16D67},
+	0x16D69: {0x16D63, 0x16D67},
+	0x16D6A: {0x16D63, 0x16D67, 0x16D67},
 }
 
-// isStrictUnicode18NFC verifica se s está em UTF-8 NFC (Unicode 18.0.0) sem
-// auto-normalizar: rejeita ordem canônica de CCC invertida (ex.: U+05C9 U+05C8)
-// e sequências decompostas NFD que possuem composição NFC (ex.: 'e' + U+0301).
+var ucd18DeltaComp = map[[2]rune]rune{
+	{0x105D2, 0x0307}:  0x105C9,
+	{0x105DA, 0x0307}:  0x105E4,
+	{0x11382, 0x113C9}: 0x11383,
+	{0x11384, 0x113BB}: 0x11385,
+	{0x1138B, 0x113C2}: 0x1138E,
+	{0x11390, 0x113C9}: 0x11391,
+	{0x113C2, 0x113B8}: 0x113C7,
+	{0x113C2, 0x113C2}: 0x113C5,
+	{0x113C2, 0x113C9}: 0x113C8,
+	{0x1611E, 0x1611E}: 0x16121,
+	{0x1611E, 0x1611F}: 0x16123,
+	{0x1611E, 0x16120}: 0x16125,
+	{0x1611E, 0x16129}: 0x16122,
+	{0x16121, 0x1611F}: 0x16126,
+	{0x16121, 0x16120}: 0x16128,
+	{0x16122, 0x1611F}: 0x16127,
+	{0x16129, 0x1611F}: 0x16124,
+	{0x16D63, 0x16D67}: 0x16D69,
+	{0x16D67, 0x16D67}: 0x16D68,
+	{0x16D69, 0x16D67}: 0x16D6A,
+}
+
+var ucd18DeltaRunes = func() map[rune]struct{} {
+	m := make(map[rune]struct{}, len(ucd18DeltaCCC)+len(ucd18DeltaDecomp)+len(ucd18DeltaComp)*2)
+	for r := range ucd18DeltaCCC {
+		m[r] = struct{}{}
+	}
+	for r := range ucd18DeltaDecomp {
+		m[r] = struct{}{}
+	}
+	for pair := range ucd18DeltaComp {
+		m[pair[0]] = struct{}{}
+		if pair[1] != 0x0307 {
+			m[pair[1]] = struct{}{}
+		}
+	}
+	return m
+}()
+
+func unicode18CCC(r rune) uint8 {
+	if v, ok := ucd18DeltaCCC[r]; ok {
+		return v
+	}
+	return norm.NFC.PropertiesString(string(r)).CCC()
+}
+
+func normalizeUnicode18NFC(s string) string {
+	isASCII := true
+	hasDelta := false
+	for _, r := range s {
+		if r >= 0x80 {
+			isASCII = false
+		}
+		if _, ok := ucd18DeltaRunes[r]; ok {
+			hasDelta = true
+		}
+	}
+	if isASCII {
+		return s
+	}
+	if !hasDelta {
+		return norm.NFC.String(s)
+	}
+
+	// 1. Decomposição canônica (NFD), incluindo Hangul algorítmico via norm.NFD.
+	decomposed := make([]rune, 0, len(s))
+	for _, r := range s {
+		if seq, ok := ucd18DeltaDecomp[r]; ok {
+			decomposed = append(decomposed, seq...)
+		} else {
+			for _, dr := range norm.NFD.String(string(r)) {
+				decomposed = append(decomposed, dr)
+			}
+		}
+	}
+
+	// 2. Ordenação canônica por Canonical_Combining_Class (estável).
+	for i := 0; i < len(decomposed); {
+		if unicode18CCC(decomposed[i]) == 0 {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(decomposed) && unicode18CCC(decomposed[j]) != 0 {
+			j++
+		}
+		if j-i > 1 {
+			sort.SliceStable(decomposed[i:j], func(a, b int) bool {
+				return unicode18CCC(decomposed[i+a]) < unicode18CCC(decomposed[i+b])
+			})
+		}
+		i = j
+	}
+
+	// 3. Composição canônica (UAX #15 D117).
+	out := make([]rune, 0, len(decomposed))
+	starterIdx := -1
+	lastCCC := -1
+	for _, cp := range decomposed {
+		ccc := int(unicode18CCC(cp))
+		if starterIdx != -1 && (lastCCC < ccc || lastCCC == 0) {
+			starter := out[starterIdx]
+			if composed, ok := ucd18DeltaComp[[2]rune{starter, cp}]; ok {
+				out[starterIdx] = composed
+				continue
+			}
+			composedStr := norm.NFC.String(string([]rune{starter, cp}))
+			if utf8.RuneCountInString(composedStr) == 1 {
+				composedRune, _ := utf8.DecodeRuneInString(composedStr)
+				out[starterIdx] = composedRune
+				continue
+			}
+		}
+		if ccc == 0 {
+			starterIdx = len(out)
+		}
+		lastCCC = ccc
+		out = append(out, cp)
+	}
+	return string(out)
+}
+
+// isStrictUnicode18NFC verifica se s está em UTF-8 NFC completo sob Unicode 18.0.0
+// (REJECT_NON_NFC_NEVER_AUTO_NORMALIZE) e rejeita explicitamente BOM UTF-8 (U+FEFF).
 func isStrictUnicode18NFC(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
 	}
-	var lastStarter rune
-	var hasStarter bool
-	var prevCCC uint8
-	for _, r := range s {
-		ccc := canonicalCombiningClass(r)
-		if ccc == 0 {
-			lastStarter = r
-			hasStarter = true
-			prevCCC = 0
-			continue
-		}
-		if prevCCC > ccc {
-			return false
-		}
-		if hasStarter && prevCCC == 0 && hasCanonicalNFCComposition(lastStarter, r) {
-			return false
-		}
-		prevCCC = ccc
+	if strings.ContainsRune(s, '\uFEFF') {
+		return false
 	}
-	return true
+	return normalizeUnicode18NFC(s) == s
 }
 
 func appendCBORHead(dst []byte, major byte, val uint64) []byte {
@@ -1224,6 +1328,30 @@ func validatePolyglotCorpusDir(corpusDir string) error {
 func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 	corpusDir := filepath.Join("..", "..", "docs", "contracts", "vectors", "arkhe-polyglot-cbor-corpus-v0.1")
 
+	t.Run("Unicode18ScalarTableDigestParity", func(t *testing.T) {
+		if norm.Version != polyglotUCD18NormBaseVersion {
+			t.Fatalf("versão base inesperada em golang.org/x/text/unicode/norm: esperado=%s obtido=%s", polyglotUCD18NormBaseVersion, norm.Version)
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte("ARKHE/AOS-JSON-C14N-1/NFC-TABLE/v1\x00"))
+		var buf [4]byte
+		for cp := rune(0); cp <= 0x10FFFF; cp++ {
+			if cp >= 0xD800 && cp <= 0xDFFF {
+				continue
+			}
+			n := utf8.EncodeRune(buf[:], cp)
+			ch := string(buf[:n])
+			nfc := normalizeUnicode18NFC(ch)
+			if nfc != ch {
+				_, _ = fmt.Fprintf(h, "%06X:%s\n", cp, hex.EncodeToString([]byte(nfc)))
+			}
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != polyglotUCD18ScalarTableSHA256 {
+			t.Fatalf("digest escalar Unicode 18.0.0 NFC diverge do SSOT: esperado=%s obtido=%s", polyglotUCD18ScalarTableSHA256, got)
+		}
+	})
+
 	t.Run("Corpus34FixturesAndAmendments", func(t *testing.T) {
 		if err := validatePolyglotCorpusDir(corpusDir); err != nil {
 			t.Fatalf("falha na conformidade do corpus CBOR poliglota v0.1: %v", err)
@@ -1406,11 +1534,32 @@ func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 				id:           "PL-T004",
 				expectedCode: "ERR_CBOR_NON_NFC_UTF8",
 				run: func() error {
-					// UTF-8 inválido + forma Unicode não-NFC ('\u05c9\u05c8' UCD 18.0.0 e 'e\u0301').
+					// UTF-8 inválido + BOM (U+FEFF) + forma Unicode 18.0.0 não-NFC
+					// ('\u05c9\u05c8', U+212B, U+2126, 'o\u0304', 'n\u0301', '\u1100\u1161' e 'e\u0301').
 					_, utf8Err := decodeDeterministicCBOR(mustHex("63fffe80"), cborProfileArkhe)
 					expectErrCode("PL-T004.utf8", utf8Err, "ERR_CBOR_INVALID_UTF8")
-					_, ucd18Err := decodeDeterministicCBOR(mustHex("64d789d788"), cborProfileArkhe)
-					expectErrCode("PL-T004.ucd18", ucd18Err, "ERR_CBOR_NON_NFC_UTF8")
+					probes := []struct {
+						label string
+						hex   string
+					}{
+						{"PL-T004.ucd18", "64d789d788"},
+						{"PL-T004.bom_feff", "63efbbbf"},
+						{"PL-T004.angstrom_212b", "63e284ab"},
+						{"PL-T004.ohm_2126", "63e284a6"},
+						{"PL-T004.o_macron_nfd", "636fcc84"},
+						{"PL-T004.n_acute_nfd", "636ecc81"},
+						{"PL-T004.hangul_jamo_nfd", "66e18480e185a1"},
+					}
+					for _, probe := range probes {
+						_, probeErr := decodeDeterministicCBOR(mustHex(probe.hex), cborProfileArkhe)
+						expectErrCode(probe.label, probeErr, "ERR_CBOR_NON_NFC_UTF8")
+					}
+					// Formas NFC canônicas correspondentes (U+00C5, U+03A9, U+014D, U+0144, U+AC00) devem ser aceitas.
+					for _, validHex := range []string{"62c385", "62cea9", "62c58d", "62c584", "63eab080"} {
+						if _, okErr := decodeDeterministicCBOR(mustHex(validHex), cborProfileArkhe); okErr != nil {
+							t.Fatalf("PL-T004: forma NFC válida %s foi rejeitada: %v", validHex, okErr)
+						}
+					}
 					_, err := decodeDeterministicCBOR(mustHex("6365cc81"), cborProfileArkhe)
 					return err
 				},
