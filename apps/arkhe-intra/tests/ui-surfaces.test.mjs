@@ -9821,3 +9821,129 @@ test('Standalone App AGI P2P (P0-P8) & DePIN (ARKHE-JOB-PROTOCOL-v0.1): fail-clo
   assert.ok(studioSrc.includes('handleP2pContainmentRequest'));
 });
 
+test('EpistemicTopBar espelha os 5 Perfis Operacionais (deriveOperationalProfile) e bloqueia mutações em RECOVERY/DEGRADED', async () => {
+  const topbar = await import('../lib/epistemic-topbar.ts');
+
+  // 1. LOCAL_ONLINE
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_ONLINE',
+  );
+
+  // 2. LOCAL_OFFLINE (fallback fail-closed sem BitLLM nem P2P)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'OFFLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'NOT_AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'LOCAL_OFFLINE',
+  );
+
+  // 3. DISTRIBUTED_CONNECTED
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DISTRIBUTED_CONNECTED',
+  );
+
+  // 4. DEGRADED (tau != VERIFIED, BitLLM DEGRADED ou Freeze Gate FROZEN)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'HOLD',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'DEGRADED',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: false,
+      tau: 'VERIFIED',
+      freezeGate: 'FROZEN',
+      recoveryMode: false,
+    }),
+    'DEGRADED',
+  );
+
+  // 5. RECOVERY (precedência máxima, bloqueia mutações mesmo com tau VERIFIED)
+  assert.equal(
+    topbar.deriveOperationalProfile({
+      bitllmHealth: 'ONLINE',
+      p2pConnected: true,
+      tau: 'VERIFIED',
+      freezeGate: 'AUTHORIZED',
+      recoveryMode: true,
+    }),
+    'RECOVERY',
+  );
+
+  const recoveryState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: true,
+    recoveryMode: true,
+  });
+  assert.equal(recoveryState.operationalProfile, 'RECOVERY');
+  assert.equal(recoveryState.mutatingActionsLocked, true);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      recoveryState,
+    ),
+    false,
+  );
+
+  const onlineState = topbar.createFailClosedEpistemicTopBarState({
+    tau: 'VERIFIED',
+    freezeGate: 'AUTHORIZED',
+    bitLlmStatus: 'ONLINE',
+    p2pConnected: false,
+    recoveryMode: false,
+  });
+  assert.equal(onlineState.operationalProfile, 'LOCAL_ONLINE');
+  assert.equal(onlineState.mutatingActionsLocked, false);
+  assert.equal(
+    topbar.canExecuteCommandPaletteAction(
+      { disabled: false, requiresVerifiedTau: true },
+      onlineState,
+    ),
+    true,
+  );
+
+  // Garante remoção de comentários obsoletos sobre diferimento de Tauri IPC
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const libSrc = readFileSync(join(root, 'lib/epistemic-topbar.ts'), 'utf8');
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(libSrc.includes('ficam adiados para etapa posterior'), false);
+  assert.equal(shellSrc.includes('Sonda Rust adiada'), false);
+  assert.equal(libSrc.includes('UNPROBED_OFFLINE'), false);
+});
+

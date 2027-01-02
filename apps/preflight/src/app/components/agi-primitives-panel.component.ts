@@ -8,6 +8,7 @@ import {
   signal,
 } from '@angular/core';
 import {
+  type ArkheAgiActionGateId,
   type ArkheAgiBitllmHealth,
   type ArkheAgiCopyDetail,
   type ArkheAgiFreezeGateStatus,
@@ -92,6 +93,12 @@ import {
         [attr.open]="activeModalKind() ? 'true' : null"
         [attr.tau]="agiTauState()"
         [attr.freeze-gate]="freezeGate()"
+        [attr.gates-passed]="gatesPassedAttr()"
+        [attr.o06-passed]="o06Passed()"
+        [attr.o06-total]="o06Total()"
+        [attr.current-digest]="effectiveCurrentDigest()"
+        [attr.candidate-digest]="candidateDigest()"
+        [attr.confirm-step]="confirmStep()"
         (arkhe-submit)="onModalSubmit($event)"
         (arkhe-close)="closeModal()"></arkhe-agi-fail-closed-modal>
     </section>
@@ -102,13 +109,25 @@ export class AgiPrimitivesPanelComponent {
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
   readonly currentLedger = input.required<ArkheLedger>();
   readonly freezeGate = input<ArkheAgiFreezeGateStatus>('NOT_AUTHORIZED');
-  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('ONLINE');
+  readonly bitllmHealth = input<ArkheAgiBitllmHealth>('OFFLINE');
   readonly pqcStatus = input<ArkheAgiPqcStatus>('HOLD');
+  readonly gatesPassed = input<readonly ArkheAgiActionGateId[]>([]);
+  readonly o06Passed = input<number>(0);
+  readonly o06Total = input<number>(48);
+  readonly currentDigest = input<string>('');
+  readonly candidateDigest = input<string>('');
+  readonly confirmStep = input<'1' | '2'>('1');
 
   readonly activeModalKind = signal<ArkheAgiModalKind | null>(null);
 
   readonly agiActionSubmitted = output<ArkheAgiSubmitDetail>();
   readonly evidenceCopied = output<ArkheAgiCopyDetail>();
+
+  readonly gatesPassedAttr = computed<string>(() => this.gatesPassed().join(','));
+
+  readonly effectiveCurrentDigest = computed<string>(
+    () => this.currentDigest().trim() || this.jcsDigest(),
+  );
 
   readonly agiTauState = computed<ArkheAgiTauState>(() => {
     const state = this.epistemicTau().state;
