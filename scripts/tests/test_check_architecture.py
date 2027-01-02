@@ -14,6 +14,7 @@ from check_architecture import (  # noqa: E402
     ADR_DECISION_SCHEMA_REL_PATH,
     ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
     ADR_TEMPLATE_REL_PATH,
+    ALLOWED_ROOT_FILES,
     CANONICAL_RING_PREFIXES,
     CANONICAL_RING_RANKS,
     CANONICAL_RINGS,
@@ -35,6 +36,7 @@ from check_architecture import (  # noqa: E402
     check_packaging_verification_primitives,
     check_policy_authority_gate_boundary,
     check_pure_verifier_dependencies,
+    check_root_files_allowlist,
     check_rust_members_against_registry,
     check_slo_budgets_parity,
     check_verify_wasm_strict_json_boundary,
@@ -2375,6 +2377,46 @@ class FourRingDagAllowlistTests(unittest.TestCase):
                 any("kernel/arkhe-chain" in err and "ContainmentGate" in err for err in errors),
                 msg=f"expected ungated chain policy authority error, got: {errors}",
             )
+
+
+class RootFilesAllowlistTests(unittest.TestCase):
+    def test_real_repo_passes_root_files_allowlist(self):
+        """A raiz do repositório deve conter apenas arquivos da allowlist canônica."""
+        self.assertEqual(check_root_files_allowlist(ROOT), [])
+
+    def test_rejects_loose_root_files_and_dated_reports(self):
+        """Criar .pdf/.png/.zip/.py avulso ou relatório datado na raiz deve falhar fechado imediatamente."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            # Arquivos padrão permitidos na raiz passam.
+            for allowed in ("README.md", "Cargo.toml", "package.json", "MANIFEST.sha256"):
+                self.assertIn(allowed, ALLOWED_ROOT_FILES)
+                (tmp_root / allowed).write_text("ok\n", encoding="utf-8")
+            (tmp_root / "docs").mkdir()
+            self.assertEqual(check_root_files_allowlist(tmp_root), [])
+
+            forbidden_cases = [
+                ("relatorio-avulso.pdf", ".pdf"),
+                ("captura-avulsa.png", ".png"),
+                ("bundle-design.zip", ".zip"),
+                ("script_solto.py", ".py"),
+                ("REVISAO-AUDIT-2026-10-26.md", "relatório datado"),
+                ("inventario-20261026.json", "relatório datado"),
+                ("arquivo-desconhecido.txt", "não permitido"),
+            ]
+            for filename, expected_fragment in forbidden_cases:
+                with self.subTest(filename=filename):
+                    candidate = tmp_root / filename
+                    candidate.write_text("conteudo\n", encoding="utf-8")
+                    try:
+                        errs = check_root_files_allowlist(tmp_root)
+                        self.assertEqual(
+                            len(errs), 1, msg=f"esperado 1 erro para {filename}, obtido: {errs}"
+                        )
+                        self.assertIn(filename, errs[0])
+                        self.assertIn(expected_fragment, errs[0])
+                    finally:
+                        candidate.unlink()
 
 
 if __name__ == "__main__":

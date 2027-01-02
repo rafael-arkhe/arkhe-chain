@@ -286,6 +286,8 @@ jobs:
         run: |
           node --test apps/arkhe-intra/tests/csp-report.test.mjs
           node --test apps/arkhe-intra/tests/xss-gate.test.mjs
+      - name: Run UI surfaces & Radix drawers/a11y contract tests (@arkhe/intra)
+        run: node --test apps/arkhe-intra/tests/ui-surfaces.test.mjs apps/arkhe-intra/tests/radix-drawers-live-announcer.test.mjs
       - name: Install Playwright Chromium (@arkhe/intra)
         run: pnpm --filter @arkhe/intra exec playwright install --with-deps chromium
       - name: Run Trusted Types E2E evidence probe (Chromium)

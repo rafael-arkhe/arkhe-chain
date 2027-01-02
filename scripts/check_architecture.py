@@ -3802,6 +3802,7 @@ def main():
     errors.extend(check_slo_budgets_parity(ROOT))
     errors.extend(check_adr_catalog(ROOT))
     errors.extend(check_verify_wasm_strict_json_boundary(ROOT))
+    errors.extend(check_root_files_allowlist(ROOT))
     if errors:
         for error in errors:
             print("FAIL " + error)
@@ -3809,6 +3810,85 @@ def main():
     print(
         f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {total_migrations} immutable migrations; historical and packaged boundaries preserved"
     )
+
+
+ALLOWED_ROOT_FILES = frozenset(
+    {
+        ".dockerignore",
+        ".env.example",
+        ".git-blame-ignore-revs",
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".lighthouserc.json",
+        ".npmrc",
+        ".pre-commit-config.yaml",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSING.md",
+        "MANIFEST.sha256",
+        "Makefile",
+        "README.md",
+        "architecture-registry.toml",
+        "arkhe-chain.properties",
+        "deny.toml",
+        "design.md",
+        "docker-compose.yml",
+        "dvc.yaml",
+        "genesis.md",
+        "golden-vectors-v1.json",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "pyproject.toml",
+        "rust-toolchain.toml",
+        "uv.lock",
+    }
+)
+FORBIDDEN_ROOT_EXTENSIONS = frozenset({".pdf", ".png", ".zip", ".py"})
+DATED_ROOT_REPORT_RE = re.compile(r"(?:\b\d{4}-\d{2}-\d{2}\b|\b20\d{6}\b)")
+
+
+def check_root_files_allowlist(root: Path = ROOT) -> list[str]:
+    """Fail closed when loose files (.pdf, .png, .zip, .py, dated reports, or non-allowlisted files) appear in repo root."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return [f"root allowlist: diretório raiz inexistente: {root_path}"]
+
+    errors: list[str] = []
+    for entry in sorted(root_path.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if name in ALLOWED_ROOT_FILES:
+            continue
+        suffix = entry.suffix.lower()
+        if suffix == ".pdf":
+            errors.append(
+                f"root allowlist: documento .pdf avulso proibido na raiz '{name}' (mover para docs/audits/ ou docs/)"
+            )
+        elif suffix in {".png", ".zip"}:
+            errors.append(
+                f"root allowlist: artefato visual/bundle '{suffix}' avulso proibido na raiz '{name}' (mover para design/ ou docs/audits/)"
+            )
+        elif suffix == ".py":
+            errors.append(
+                f"root allowlist: script .py avulso proibido na raiz '{name}' (mover para scripts/)"
+            )
+        elif DATED_ROOT_REPORT_RE.search(name):
+            errors.append(
+                f"root allowlist: relatório datado avulso proibido na raiz '{name}' (mover para docs/audits/)"
+            )
+        else:
+            errors.append(
+                f"root allowlist: arquivo avulso não permitido na raiz '{name}' (mover para pasta canônica apropriada)"
+            )
+    return errors
 
 
 def check_verify_wasm_strict_json_boundary(root: Path) -> list[str]:
