@@ -500,6 +500,40 @@ def test_freeze_gate_o06_fail_closed_invariants(tmp_path: Path) -> None:
     assert ws_report.passed is True
 
 
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        canonical_jcs_digest({"item_id": "F-01", "domain": "F", "status": "VERIFIED"}) + "\n",
+        "sha256:" + "0" * 64,
+        "sha256:" + "a" * 64,
+        "sha256:" + "f" * 64,
+    ],
+)
+def test_freeze_gate_o06_rejects_trailing_newline_and_uniform_placeholder_digests(
+    bad_digest: str,
+) -> None:
+    """Trava O-06 (USF-I02) rejeita evidence_digest com '\\n' final ou placeholder uniforme."""
+    full_evidences = _make_full_o06_evidences()
+    mutated = (replace(full_evidences[0], evidence_digest=bad_digest), *full_evidences[1:])
+
+    report = evaluate_freeze_gate_o06(
+        mutated,
+        negative_domain_removal_test_passed=True,
+    )
+    assert report.authorized is False
+    assert report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert "F-01" in report.invalid_item_ids
+    assert any(err.code == ParityErrorCode.CHECKLIST_EVIDENCE_INVALID for err in report.errors)
+
+    with pytest.raises(UsfError) as exc_info:
+        evaluate_freeze_gate_o06(
+            mutated,
+            negative_domain_removal_test_passed=True,
+            fail_closed=True,
+        )
+    assert exc_info.value.code == ErrorCode.POLICY_DENIED
+
+
 @pytest.mark.parametrize("removed_domain", AGI_VERIFIABLE_DOMAINS)
 def test_freeze_gate_o06_fails_closed_when_any_domain_removed(removed_domain: str) -> None:
     """Teste negativo parametrizado O-06: remover qualquer um dos 8 domínios falha fechado."""

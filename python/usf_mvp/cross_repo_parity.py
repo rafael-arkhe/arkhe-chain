@@ -1468,8 +1468,10 @@ def evaluate_freeze_gate_o06(
             reasons.append("verifier_id e producer_id devem ser não vazios")
         elif verifier_clean == producer_clean:
             reasons.append("violação V-02: verifier_id não pode ser igual a producer_id")
-        if not is_strict_sha256_digest(ev.evidence_digest):
+        if not is_strict_sha256_digest(ev.evidence_digest, reject_uniform=False):
             reasons.append("evidence_digest deve obedecer ao formato sha256:<64-hex>")
+        elif not is_strict_sha256_digest(ev.evidence_digest):
+            reasons.append("violação USF-I02: evidence_digest placeholder uniforme proibido")
 
         if reasons:
             invalid_items.add(ev.item_id)

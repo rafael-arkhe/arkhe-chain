@@ -4,23 +4,24 @@ import numpy as np
 import pytest
 
 from arkhe_rf import QISKIT_OK
-
-if not QISKIT_OK:
-    pytest.skip("Qiskit não disponível (extra 'quantum')", allow_module_level=True)
-
-from arkhe_rf.quantum_envelope import (  # noqa: E402
+from arkhe_rf.quantum_envelope import (
     QuantumEnvelopeError,
     build_quantum_execution_envelope,
     compute_circuit_ir_hash,
     validate_quantum_execution_envelope,
 )
-from arkhe_rf.quantum_pipeline import (  # noqa: E402
+from arkhe_rf.quantum_pipeline import (
     QuantumKernel,
     QuantumSVMPipeline,
     VQClassifier,
     _wrap_transform,
     compare_quantum_classical,
 )
+
+pytestmark = [
+    pytest.mark.quantum,
+    pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')"),
+]
 
 
 def _labeled_binary(n=240, dim=8, seed=0):

@@ -47,6 +47,8 @@ from usf_mvp.external_reproduction_o05 import (
     VerificationStatus,
     build_signed_reproduction_bundle,
     canonical_jcs_digest,
+    is_strict_lower_hex,
+    is_strict_sha256_digest,
     strict_json_loads,
     verify_reproduction_bundle,
 )
@@ -502,6 +504,14 @@ def test_strict_digest_and_hex_reject_trailing_newline_and_uniform_placeholders(
     tmp_path: Path,
 ) -> None:
     """Rejeita fail-closed digests uniformes e newline final em payload, artefatos e veredictos O-05."""
+    valid_hex = hashlib.sha256(b"o05-digest-anchor-test").hexdigest()
+    valid_digest = f"sha256:{valid_hex}"
+    assert is_strict_lower_hex(valid_hex, length=64) is True
+    assert is_strict_lower_hex(f"{valid_hex}\n", length=64) is False
+    assert is_strict_sha256_digest(valid_digest) is True
+    assert is_strict_sha256_digest(f"{valid_digest}\n") is False
+    assert is_strict_sha256_digest(f"sha256:{'0' * 64}") is False
+
     bundle, _public_raw, public_pem, _artifacts_dir = _make_signed_fixture(tmp_path)
 
     for bad_digest in (

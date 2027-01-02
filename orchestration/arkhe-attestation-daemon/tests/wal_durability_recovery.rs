@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use arkhe_attestation_daemon::{
-    AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilityPolicy,
-    SqliteDurabilitySnapshot,
+    verify_serializable_write_skew, AttestationLedger, LedgerError, PersistedFormalState,
+    SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::AttestedAgiState;
@@ -1729,4 +1729,245 @@ fn ledger_wal_snapshot_blocks_phantom_reads_across_repeated_range_queries() {
     assert!(ro_after
         .has_replayed(op_phantom_2)
         .expect("op_phantom_2 deve estar visível no novo snapshot RO"));
+}
+
+#[test]
+fn ledger_ssi_blocks_write_skew_rw_antidependency_cycle_fail_closed() {
+    // 1. Ciclo clássico de write skew (R(tx1) ∩ W(tx2) ≠ ∅ e R(tx2) ∩ W(tx1) ≠ ∅)
+    //    deve abortar tx2 de forma determinística e fail-closed.
+    let classic_err = verify_serializable_write_skew(
+        "tx-1",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect_err("ciclo clássico de write skew deve falhar fechado com SerializationConflict");
+    assert!(
+        matches!(
+            &classic_err,
+            LedgerError::SerializationConflict {
+                tx1_id,
+                tx2_id,
+                detail,
+            } if tx1_id == "tx-1"
+                && tx2_id == "tx-2"
+                && detail.contains("scope-ssi-a")
+                && detail.contains("scope-ssi-b")
+        ) && classic_err.to_string().contains("FAIL_CLOSED")
+            && classic_err.to_string().contains("DB-T06"),
+        "esperado SerializationConflict com FAIL_CLOSED e DB-T06, obtido: {classic_err:?}"
+    );
+
+    // 2. Ciclo assimétrico de rw-antidependência (tx-a lê k1/escreve k2; tx-b lê k2/escreve k1).
+    let asymmetric_err = verify_serializable_write_skew(
+        "tx-a",
+        &["oncall:alice"],
+        &["oncall:bob"],
+        "tx-b",
+        &["oncall:bob"],
+        &["oncall:alice"],
+    )
+    .expect_err("ciclo assimétrico de rw-antidependência deve falhar fechado");
+    assert!(
+        matches!(
+            &asymmetric_err,
+            LedgerError::SerializationConflict {
+                tx1_id,
+                tx2_id,
+                ..
+            } if tx1_id == "tx-a" && tx2_id == "tx-b"
+        ) && asymmetric_err.to_string().contains("FAIL_CLOSED"),
+        "esperado SerializationConflict para ciclo assimétrico, obtido: {asymmetric_err:?}"
+    );
+
+    // 3. Entradas inválidas (ID de transação ou chave vazia/em branco) devem falhar fechado.
+    let empty_tx_err = verify_serializable_write_skew(
+        "   ",
+        &["scope-ssi-a"],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect_err("identificador de transação vazio deve falhar fechado");
+    assert!(matches!(
+        empty_tx_err,
+        LedgerError::SerializationConflict { .. }
+    ));
+
+    let empty_key_err = verify_serializable_write_skew(
+        "tx-1",
+        &[""],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect_err("chave vazia no conjunto de leitura/escrita deve falhar fechado");
+    assert!(matches!(
+        empty_key_err,
+        LedgerError::SerializationConflict { .. }
+    ));
+
+    // 4. Controles positivos serializáveis (sem ciclo de rw-antidependência):
+    //    4a. Conjuntos disjuntos.
+    verify_serializable_write_skew(
+        "tx-1",
+        &["scope-ssi-a"],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect("transações disjuntas são serializáveis");
+
+    //    4b. Antidependência unidirecional (tx-1 -> tx-2): R(tx1) ∩ W(tx2) ≠ ∅, R(tx2) ∩ W(tx1) = ∅.
+    verify_serializable_write_skew(
+        "tx-1",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect("antidependência unidirecional tx1 -> tx2 é serializável");
+
+    //    4c. Antidependência unidirecional reversa (tx-2 -> tx-1): R(tx2) ∩ W(tx1) ≠ ∅, R(tx1) ∩ W(tx2) = ∅.
+    verify_serializable_write_skew(
+        "tx-1",
+        &["scope-ssi-a"],
+        &["scope-ssi-a"],
+        "tx-2",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &["scope-ssi-b"],
+    )
+    .expect("antidependência unidirecional tx2 -> tx1 é serializável");
+
+    //    4d. Leitores concorrentes somente-leitura.
+    verify_serializable_write_skew(
+        "tx-ro-1",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &[],
+        "tx-ro-2",
+        &["scope-ssi-a", "scope-ssi-b"],
+        &[],
+    )
+    .expect("transações concorrentes somente-leitura são serializáveis");
+
+    // 5. Fluxo real integrado no AttestationLedger (SQLite WAL):
+    //    Invariante conjunto: ao menos um dos dois escopos ("scope-ssi-a" ou "scope-ssi-b")
+    //    deve permanecer com safety_e6 >= 950_000.
+    //    Ambas as transações leem o snapshot inicial (ambos 950_000) e tentam reduzir escopos
+    //    distintos para 800_000. Apenas tx-1 confirma; tx-2 é abortada pelo detector SSI antes
+    //    do commit, preservando o invariante conjunto.
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para DB-T06");
+    let db_path = tmp.path().join("ssi_write_skew_isolation.sqlite");
+    let ledger = AttestationLedger::open(&db_path).expect("abrir ledger em modo WAL");
+
+    let genesis_a = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    let genesis_b = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("scope-ssi-a", genesis_a)
+        .expect("semear gênese scope-ssi-a"));
+    assert!(ledger
+        .seed_genesis_if_empty("scope-ssi-b", genesis_b)
+        .expect("semear gênese scope-ssi-b"));
+
+    // Snapshot concorrente lido por tx-1 e tx-2 antes de qualquer commit: ambos veem safety_e6 = 950_000.
+    let snap_a_for_tx1 = ledger
+        .latest_formal_state("scope-ssi-a")
+        .expect("tx-1 lê scope-ssi-a")
+        .expect("scope-ssi-a existe");
+    let snap_b_for_tx1 = ledger
+        .latest_formal_state("scope-ssi-b")
+        .expect("tx-1 lê scope-ssi-b")
+        .expect("scope-ssi-b existe");
+    let snap_a_for_tx2 = ledger
+        .latest_formal_state("scope-ssi-a")
+        .expect("tx-2 lê scope-ssi-a")
+        .expect("scope-ssi-a existe");
+    let snap_b_for_tx2 = ledger
+        .latest_formal_state("scope-ssi-b")
+        .expect("tx-2 lê scope-ssi-b")
+        .expect("scope-ssi-b existe");
+    assert!(snap_a_for_tx1.state.safety_e6 >= 950_000 && snap_b_for_tx1.state.safety_e6 >= 950_000);
+    assert!(snap_a_for_tx2.state.safety_e6 >= 950_000 && snap_b_for_tx2.state.safety_e6 >= 950_000);
+
+    let tx1_read_set = ["scope-ssi-a", "scope-ssi-b"];
+    let tx1_write_set = ["scope-ssi-a"];
+    let tx2_read_set = ["scope-ssi-a", "scope-ssi-b"];
+    let tx2_write_set = ["scope-ssi-b"];
+
+    let op_tx1 = make_digest(b"SSI:OP", b"tx-1");
+    let op_tx2 = make_digest(b"SSI:OP", b"tx-2");
+    let lowered_a = make_state(800_000, 900_000, 800_000, 0, 1_770_000_100);
+    let lowered_b = make_state(800_000, 900_000, 800_000, 0, 1_770_000_101);
+
+    // tx-1 confirma primeiro sua escrita em scope-ssi-a.
+    ledger
+        .commit_attestation_atomically(
+            "scope-ssi-a",
+            op_tx1,
+            make_digest(b"SSI:REQ", b"tx-1"),
+            make_digest(b"SSI:INTENT", b"tx-1"),
+            1_770_000_100,
+            1_770_000_400,
+            lowered_a,
+        )
+        .expect("tx-1 deve confirmar no ledger");
+
+    // Antes de confirmar tx-2 em scope-ssi-b, a barreira SSI detecta o ciclo rw-antidependência
+    // e aborta tx-2 fail-closed, impedindo a violação do invariante conjunto.
+    let ssi_gate = verify_serializable_write_skew(
+        "tx-1",
+        &tx1_read_set,
+        &tx1_write_set,
+        "tx-2",
+        &tx2_read_set,
+        &tx2_write_set,
+    );
+    assert!(
+        matches!(ssi_gate, Err(LedgerError::SerializationConflict { .. })),
+        "barreira SSI deve abortar tx-2 antes do commit: {ssi_gate:?}"
+    );
+    if ssi_gate.is_ok() {
+        ledger
+            .commit_attestation_atomically(
+                "scope-ssi-b",
+                op_tx2,
+                make_digest(b"SSI:REQ", b"tx-2"),
+                make_digest(b"SSI:INTENT", b"tx-2"),
+                1_770_000_101,
+                1_770_000_401,
+                lowered_b,
+            )
+            .expect("commit de tx-2 não deveria ocorrer sob write skew");
+    }
+
+    let final_a = ledger
+        .latest_formal_state("scope-ssi-a")
+        .expect("ler estado final de scope-ssi-a")
+        .expect("scope-ssi-a presente");
+    let final_b = ledger
+        .latest_formal_state("scope-ssi-b")
+        .expect("ler estado final de scope-ssi-b")
+        .expect("scope-ssi-b presente");
+
+    assert_eq!(final_a, lowered_a);
+    assert_eq!(final_b, genesis_b);
+    assert!(
+        final_a.state.safety_e6 >= 950_000 || final_b.state.safety_e6 >= 950_000,
+        "invariante conjunto deve ser preservado após aborto SSI de tx-2"
+    );
+    assert!(ledger
+        .has_replayed(op_tx1)
+        .expect("op_tx1 confirmada deve constar no replay_journal"));
+    assert!(
+        !ledger
+            .has_replayed(op_tx2)
+            .expect("op_tx2 abortada por SSI não pode constar no replay_journal"),
+        "tx-2 abortada por conflito de serialização não pode persistir no replay_journal"
+    );
 }
