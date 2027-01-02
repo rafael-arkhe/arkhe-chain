@@ -7,9 +7,10 @@ Perfis `RealityIR.Physical` do domínio EMW (ver ``python/reality_compiler/READM
 - Frentes 1–7 e 9–11 (6/6 famílias canônicas): ativas e protegidas por gate ``python -O`` no CI em
   ``emw_multiscale_auditor.py``, ``emw_thz_contracts.py``, ``emw_spintronics_contracts.py``,
   ``emw_kaband_correlated_contracts.py`` e ``emw_thz_tomography_photonics_contracts.py``, alinhadas
-  aos contratos SSOT em ``arkhe-os`` (``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5,
-  ``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7 e
-  ``ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1`` para as Frentes 9–11).
+  aos pares modulares SSOT em ``arkhe-os`` (``ARKHE-EMW-KABAND-MTM-ANTENNA-v0.1`` para a Frente 5,
+  ``ARKHE-EMW-CORRELATED-PHASES-v0.1`` para as Frentes 6–7,
+  ``ARKHE-EMW-THZ-TOMOGRAPHY-v0.1`` para a Frente 9 e
+  ``ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1`` para as Frentes 10–11).
 """
 
 from __future__ import annotations

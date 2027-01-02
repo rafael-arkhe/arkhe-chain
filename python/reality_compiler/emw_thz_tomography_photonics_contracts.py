@@ -1,32 +1,65 @@
 """Contratos de domínio `emw_thz_tomography_photonics` para o Reality Compiler (Frentes 9–11).
 
-Espelha a 6ª família contratual SSOT fechada em ``rafael-arkhe/arkhe-os``
-(``ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1``) no perfil executável
-``RealityIR.Physical``, cobrindo os invariantes fail-closed ``THZ-TP-I01..I06``
-com zero ``assert`` em produção e regex ancorada exclusivamente em ``\\A...\\Z``
-com ``re.fullmatch`` (seguro sob ``python -O``).
+Espelha o par modular SSOT consolidado em ``rafael-arkhe/arkhe-os``
+(``ARKHE-EMW-THZ-TOMOGRAPHY-v0.1`` para a Frente 9 e
+``ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1`` para as Frentes 10–11) no perfil executável
+``RealityIR.Physical``, definindo estruturas imutáveis (``dataclass(frozen=True)``),
+protocolos ``runtime_checkable``, mapeamento explícito por frente via
+``canonical_contract_id_for_front(front)`` e validação fail-closed (com zero usos de
+``assert``, seguro sob ``python -O``) para:
+
+- Frente 9 (Tomografia THz por metassuperfícies, ``ARKHE-EMW-THZ-TOMOGRAPHY-v0.1``):
+  terminologia física THz exata (ressonâncias geométricas ou spoof SPPs em estruturas
+  metálicas THz, proibindo ``OPTICAL_LSPR``/``OPTICAL_SPP``; modos Mie, Fabry-Pérot,
+  Huygens ou q-BIC em metassuperfícies dielétricas), separação entre seccionamento
+  confocal cromático e tomografia computadorizada Radon (``RADON_THZ_CT``), separação
+  entre lentes difrativas planares/meta-guias e metassuperfícies subcomprimento de onda,
+  contenção de reconstrução por aprendizado profundo (``CNN-PGD``, ``X-CTReNet``) e
+  bloqueio de prontidão clínica/industrial para fantomas simples, arranjos PoC ``2x2``
+  ou análogos ópticos em ``780 nm``;
+- Frente 10 (Guias de onda poliméricos THz, acopladores planares sintonizáveis e
+  ressonadores em anel poliméricos de alto Q, ``ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1``):
+  bloqueio fail-closed de promoção de relatórios ``abstract-only`` (sem fator Q, perda
+  de inserção em dB/cm, faixa de sintonia, espectros brutos ou tolerâncias de fabricação)
+  a prontidão de componente THz, preservando separação estrita do escopo óptico telecom
+  CPO/TFLN (``3GLRNV1z9q4``);
+- Frente 11 (QCL THz monomodo sintonizado por ``VO2``, ``ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1``):
+  separação entre simulações numéricas ``abstract-only`` (DBRs assimétricos ``~41 GHz``
+  discreto, grade de saída de 2ª ordem, região ``VO2`` ``~9 GHz`` contínuo) e epitaxia
+  fabricada, medição de SMSR (``>= 20 dB``), histerese de chaveamento elétrico,
+  contenção de runaway térmico e qualificação de hardware ``H4+``.
+
+Reutiliza diretamente ``DataOrigin``, ``EpistemicCategory``, ``FORBIDDEN_PROMOTION_SOURCES``,
+``PROTECTED_EMPIRICAL_CATEGORIES``, ``SYNTHETIC_ORIGINS`` e ``RealityExtension.PHYSICAL``
+de ``reality_compiler.ir_contracts``.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from reality_compiler.canonical_ids import loads_strict_json_object
 from reality_compiler.ir_contracts import (
+    DIMENSIONLESS,
     FORBIDDEN_PROMOTION_SOURCES,
     PROTECTED_EMPIRICAL_CATEGORIES,
     SYNTHETIC_ORIGINS,
+    CalibrationMetadata,
     DataOrigin,
+    DimensionalMismatchError,
+    DimensionVector,
     EpistemicCategory,
     EpistemicLaunderingError,
     EpistemicMaturity,
     EpistemicNode,
     EpistemicParser,
+    MeasurementQuantity,
     OntologyRegistry,
     OntologyValidationError,
     RawObservationRecord,
@@ -37,262 +70,281 @@ from reality_compiler.ir_contracts import (
 )
 
 # ---------------------------------------------------------------------------
-# Constantes normativas da 6ª família EMW/THz (Frentes 9–11)
+# Constantes normativas do perfil `emw_thz_tomography_photonics` (Frentes 9–11)
 # ---------------------------------------------------------------------------
 
 EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID = "emw_thz_tomography_photonics"
 EMW_THZ_TOMOGRAPHY_PHOTONICS_SCHEMA_VERSION = "0.1.0"
-EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID = "ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1"
-LOOP_ID = "jAXBUDt-oNI"
+EMW_THZ_TOMOGRAPHY_CONTRACT_ID = "ARKHE-EMW-THZ-TOMOGRAPHY-v0.1"
+EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID = "ARKHE-EMW-THZ-WAVEGUIDE-QCL-v0.1"
+EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_IDS: tuple[str, str] = (
+    EMW_THZ_TOMOGRAPHY_CONTRACT_ID,
+    EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID,
+)
 
 TARGET_EXTENSION: RealityExtension = RealityExtension.PHYSICAL
 PHYSICAL_MEASUREMENT_SYMBOL_TYPE = "PhysicalMeasurement"
 
-IDENTIFIER_REGEX = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/+-]{2,}\Z")
+# Limites físicos THz (alinhados ao SSOT modular em arkhe-os)
+THZ_BAND_MIN_THZ = 0.1
+THZ_BAND_MAX_THZ = 30.0
+MIN_QUALIFIED_QCL_SMSR_DB = 20.0
+ROOM_TEMPERATURE_THRESHOLD_K = 300.0
+VO2_QCL_REFERENCE_DBR_DISCRETE_TUNING_GHZ = 41.0
+VO2_QCL_REFERENCE_CONTINUOUS_TUNING_GHZ = 9.0
 
-STRICT_SEPARATION_FROM: tuple[str, ...] = (
-    "3GLRNV1z9q4",
-    "MT50apLf6HA",
-    "ARKHE-HARDWARE-RD-ARCHITECTURE-v0.1",
-    "ARKHE-HARDWARE-RD-DOMAINS-MATURITY-v0.1",
-    "ARKHE-HARDWARE-RD-METROLOGY-HSE-EVIDENCE-v0.1",
-    "ARKHE-HARDWARE-RD-SUPPLY-CHAIN-BOUNDARY-v0.1",
+METALLIC_THZ_ALLOWED_MODES: frozenset[str] = frozenset({"GEOMETRIC_RESONANCE", "SPOOF_SPP"})
+FORBIDDEN_THZ_OPTICAL_PLASMON_MODES: frozenset[str] = frozenset({"OPTICAL_LSPR", "OPTICAL_SPP"})
+DIELECTRIC_THZ_ALLOWED_MODES: frozenset[str] = frozenset(
+    {"DIELECTRIC_MIE", "FABRY_PEROT", "HUYGENS", "Q_BIC"}
 )
-REQUIRED_SEPARATION_LOOPS: frozenset[str] = frozenset({"3GLRNV1z9q4", "MT50apLf6HA"})
-
-METALLIC_MATERIALS: frozenset[str] = frozenset({"Au", "Cu", "Al", "Ag", "METALLIC_CONDUCTOR"})
-DIELECTRIC_MATERIALS: frozenset[str] = frozenset(
-    {"Si", "GaAs", "TiO2", "CERAMIC", "POLYMER_DIELECTRIC"}
+NON_METASURFACE_OPTICAL_TAXONOMIES: frozenset[str] = frozenset(
+    {"PLANAR_DIFFRACTIVE_LENS", "META_WAVEGUIDE"}
+)
+NON_QUALIFIED_TOMOGRAPHY_SCOPES: frozenset[str] = frozenset(
+    {
+        "SIMPLE_PHANTOM",
+        "POC_2X2_ARRAY",
+        "OPTICAL_ANALOGUE_780NM",
+        "NARROWBAND_BENCH_ELEMENT",
+    }
+)
+PLACEHOLDER_STRINGS: frozenset[str] = frozenset(
+    {"", "none", "null", "n/a", "na", "tbd", "todo", "unknown", "placeholder", "-"}
 )
 
-FORBIDDEN_SOLVER_TOKENS_FOR_EXPERIMENT: tuple[str, ...] = (
+# Vetores dimensionais SI
+DIM_FREQUENCY: DimensionVector = DimensionVector(time=Fraction(-1))
+DIM_TEMPERATURE: DimensionVector = DimensionVector(temperature=Fraction(1))
+DIM_ATTENUATION_PER_LENGTH: DimensionVector = DimensionVector(length=Fraction(-1))
+
+THZ_TO_HZ_SCALE = 1e12
+GHZ_TO_HZ_SCALE = 1e9
+
+SUPPORTED_METRIC_UNITS: Mapping[str, tuple[DimensionVector, float]] = MappingProxyType(
+    {
+        "THz": (DIM_FREQUENCY, THZ_TO_HZ_SCALE),
+        "GHz": (DIM_FREQUENCY, GHZ_TO_HZ_SCALE),
+        "dB": (DIMENSIONLESS, 1.0),
+        "dB/cm": (DIM_ATTENUATION_PER_LENGTH, 100.0),
+        "K": (DIM_TEMPERATURE, 1.0),
+        "1": (DIMENSIONLESS, 1.0),
+    }
+)
+
+ALLOWED_EXPERIMENTAL_ORIGINS: frozenset[DataOrigin] = frozenset(
+    {
+        DataOrigin.EXPERIMENT,
+        DataOrigin.SENSOR,
+    }
+)
+FORBIDDEN_EXPERIMENTAL_ORIGINS: frozenset[DataOrigin] = frozenset(
+    {
+        DataOrigin.SIMULATION,
+        DataOrigin.THEORETICAL,
+        DataOrigin.SYNTHETIC,
+        DataOrigin.DERIVED,
+        DataOrigin.UNKNOWN,
+    }
+)
+NUMERICAL_OR_THEORETICAL_ORIGINS: frozenset[DataOrigin] = frozenset(
+    {
+        DataOrigin.SIMULATION,
+        DataOrigin.THEORETICAL,
+    }
+)
+
+FORBIDDEN_SYNTHETIC_METADATA_TOKENS: tuple[str, ...] = (
     "cst",
     "hfss",
     "comsol",
     "lumerical",
     "meep",
-    "fem",
     "fdtd",
-    "full_wave",
-    "full-wave",
+    "fem",
     "simulation",
     "simulated",
-    "numerical_only",
+    "synthetic",
     "abstract_only",
+    "abstract-only",
     "narrative_review",
-)
-
-PLACEHOLDER_STRINGS: frozenset[str] = frozenset(
-    {"", "none", "null", "n/a", "na", "tbd", "todo", "unknown", "placeholder", "-"}
+    "narrative-review",
 )
 
 
 # ---------------------------------------------------------------------------
-# Exceções tipadas fail-closed (THZ-TP-I01..I05)
-# ---------------------------------------------------------------------------
-
-
-class ThzTomographyPhotonicsContractError(OntologyValidationError):
-    """Erro base fail-closed para violações do contrato ARKHE-EMW-THZ-TOMOGRAPHY-PHOTONICS-v0.1."""
-
-
-class ThzTerminologyViolationError(ThzTomographyPhotonicsContractError):
-    """Violação de THZ-TP-I01 (terminologia física THz em estruturas metálicas/dielétricas)."""
-
-
-class ThzModalityConflationError(ThzTomographyPhotonicsContractError):
-    """Violação de THZ-TP-I02 (conflação de modalidades tomográficas ou classes ópticas)."""
-
-
-class ThzDlCtGovernanceError(ThzTomographyPhotonicsContractError):
-    """Violação de THZ-TP-I03 (governança obrigatória de pipelines DL-CT CNN-PGD / X-CTReNet)."""
-
-
-class ThzAbstractReviewPromotionError(EpistemicLaunderingError):
-    """Violação de THZ-TP-I04 (promoção ou omissão de lacunas em NARRATIVE_REVIEW / ABSTRACT_ONLY)."""
-
-
-class ThzScopeBoundaryViolationError(ThzTomographyPhotonicsContractError):
-    """Violação de THZ-TP-I05 (omissão de strict_separation_from 3GLRNV1z9q4 / MT50apLf6HA)."""
-
-
-# ---------------------------------------------------------------------------
-# Enumerações fechadas das Frentes 9–11
+# Enumerações físicas e mapeamento SSOT por frente (Frentes 9–11)
 # ---------------------------------------------------------------------------
 
 
 class ThzTomographyPhotonicsFront(str, Enum):
-    """Frentes científicas cobertas pela 6ª família contratual EMW/THz."""
+    """Frente científica auditada no perfil `emw_thz_tomography_photonics`."""
 
-    FRONT_9_THZ_TOMOGRAPHY_METASURFACE = "FRONT_9_THZ_TOMOGRAPHY_METASURFACE"
-    FRONT_10_THZ_POLYMER_WAVEGUIDE_RING = "FRONT_10_THZ_POLYMER_WAVEGUIDE_RING"
-    FRONT_11_THZ_VO2_QCL = "FRONT_11_THZ_VO2_QCL"
-
-
-class ThzStructureMaterialClass(str, Enum):
-    """Classe física do material ressonante em THz."""
-
-    METALLIC = "METALLIC"
-    DIELECTRIC = "DIELECTRIC"
+    FRONT_9_THZ_METASURFACE_TOMOGRAPHY = "front_9_thz_metasurface_tomography"
+    FRONT_10_THZ_POLYMER_WAVEGUIDE_RING = "front_10_thz_polymer_waveguide_ring"
+    FRONT_11_VO2_TUNED_THZ_QCL = "front_11_vo2_tuned_thz_qcl"
 
 
-class ThzResonanceMechanism(str, Enum):
-    """Mecanismos físicos de ressonância (inclui tokens proibidos para detecção fail-closed)."""
-
-    GEOMETRIC_RESONANCE = "geometric_resonance"
-    SPOOF_SPP = "spoof_spp"
-    MIE = "mie"
-    FABRY_PEROT = "fabry_perot"
-    HUYGENS = "huygens"
-    Q_BIC = "q_bic"
-    OPTICAL_LSPR = "optical_lspr"
-    OPTICAL_SPP = "optical_spp"
-
-
-class ThzTomographyPhysicalMechanism(str, Enum):
-    """Mecanismo físico de aquisição tomográfica na Frente 9."""
-
-    RADON_PROJECTION_ROTATION = "RADON_PROJECTION_ROTATION"
-    CHROMATIC_CONFOCAL_AXIAL_MULTIPLEXING = "CHROMATIC_CONFOCAL_AXIAL_MULTIPLEXING"
-    TIME_OF_FLIGHT_REFLECTION = "TIME_OF_FLIGHT_REFLECTION"
-    SYNTHETIC_APERTURE_HOLOGRAPHY = "SYNTHETIC_APERTURE_HOLOGRAPHY"
-
-
-class ThzDeclaredModality(str, Enum):
-    """Modalidade tomográfica declarada."""
-
-    RADON_THZ_CT = "radon_thz_ct"
-    CHROMATIC_CONFOCAL_DEPTH_SECTIONING = "chromatic_confocal_depth_sectioning"
-    THZ_TOF_IMAGING = "thz_tof_imaging"
-    THZ_HOLOGRAPHIC_TOMOGRAPHY = "thz_holographic_tomography"
-
-
-class ThzOpticsPhysicalType(str, Enum):
-    """Tipo físico do elemento óptico THz."""
-
-    SUBWAVELENGTH_META_ATOM_ARRAY = "SUBWAVELENGTH_META_ATOM_ARRAY"
-    PLANAR_DIFFRACTIVE_LENS = "PLANAR_DIFFRACTIVE_LENS"
-    META_WAVEGUIDE = "META_WAVEGUIDE"
-    BULK_REFRACTIVE_OPTICS = "BULK_REFRACTIVE_OPTICS"
-
-
-class ThzDeclaredOpticsClass(str, Enum):
-    """Classe óptica declarada."""
-
-    SUBWAVELENGTH_METASURFACE = "subwavelength_metasurface"
-    PLANAR_DIFFRACTIVE_LENS = "planar_diffractive_lens"
-    META_WAVEGUIDE = "meta_waveguide"
-    BULK_OPTICS = "bulk_optics"
-
-
-class ThzDlCtArchitecture(str, Enum):
-    """Arquitetura de reconstrução DL-CT na Frente 9."""
-
-    NONE = "NONE"
-    CNN_PGD = "CNN_PGD"
-    X_CTRENET = "X_CTRENET"
-    HYBRID_UNROLLED_DL_CT = "HYBRID_UNROLLED_DL_CT"
-
-
-class ThzEvidenceOrigin(str, Enum):
-    """Origem epistêmica fechada da evidência nas Frentes 9–11."""
-
-    NARRATIVE_REVIEW = "NARRATIVE_REVIEW"
-    ABSTRACT_ONLY = "ABSTRACT_ONLY"
-    FULL_WAVE_SIMULATION = "FULL_WAVE_SIMULATION"
-    NUMERICAL_SIMULATION_ONLY = "NUMERICAL_SIMULATION_ONLY"
-    THZ_TDS_EXPERIMENTAL = "THZ_TDS_EXPERIMENTAL"
-    VNA_EXPERIMENTAL = "VNA_EXPERIMENTAL"
-    QCL_CRYO_BENCH_EXPERIMENTAL = "QCL_CRYO_BENCH_EXPERIMENTAL"
-
-
-METALLIC_ALLOWED_MECHANISMS: frozenset[ThzResonanceMechanism] = frozenset(
+FRONT_TO_CANONICAL_CONTRACT_ID: Mapping[ThzTomographyPhotonicsFront, str] = MappingProxyType(
     {
-        ThzResonanceMechanism.GEOMETRIC_RESONANCE,
-        ThzResonanceMechanism.SPOOF_SPP,
-    }
-)
-DIELECTRIC_ALLOWED_MECHANISMS: frozenset[ThzResonanceMechanism] = frozenset(
-    {
-        ThzResonanceMechanism.MIE,
-        ThzResonanceMechanism.FABRY_PEROT,
-        ThzResonanceMechanism.HUYGENS,
-        ThzResonanceMechanism.Q_BIC,
-    }
-)
-FORBIDDEN_THZ_OPTICAL_MECHANISMS: frozenset[ThzResonanceMechanism] = frozenset(
-    {
-        ThzResonanceMechanism.OPTICAL_LSPR,
-        ThzResonanceMechanism.OPTICAL_SPP,
+        ThzTomographyPhotonicsFront.FRONT_9_THZ_METASURFACE_TOMOGRAPHY: (
+            EMW_THZ_TOMOGRAPHY_CONTRACT_ID
+        ),
+        ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING: (
+            EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID
+        ),
+        ThzTomographyPhotonicsFront.FRONT_11_VO2_TUNED_THZ_QCL: (
+            EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID
+        ),
     }
 )
 
-DL_CT_REQUIRES_GOVERNANCE: frozenset[ThzDlCtArchitecture] = frozenset(
+
+def canonical_contract_id_for_front(front: ThzTomographyPhotonicsFront) -> str:
+    """Retorna o ``contract_id`` canônico do par modular SSOT em ``arkhe-os`` para a frente."""
+    if (
+        not isinstance(front, ThzTomographyPhotonicsFront)
+        or front not in FRONT_TO_CANONICAL_CONTRACT_ID
+    ):
+        raise OntologyValidationError(
+            f"Frente sem contract_id canônico registrado no SSOT modular: {front!r}."
+        )
+    return FRONT_TO_CANONICAL_CONTRACT_ID[front]
+
+
+resolve_canonical_contract_id = canonical_contract_id_for_front
+
+
+class ThzTomographyPhotonicsBackend(str, Enum):
+    """Backend numérico/teórico/abstract-only ou bancada experimental das Frentes 9–11."""
+
+    # Frente 9 — Tomografia THz por metassuperfícies
+    CST_FULL_WAVE = "cst_full_wave"
+    COMSOL_FEM_FULL_WAVE = "comsol_fem_full_wave"
+    FDTD_FULL_WAVE = "fdtd_full_wave"
+    DL_RECONSTRUCTION_SIMULATED = "dl_reconstruction_simulated"
+    ANALYTICAL_OPTICAL_MODEL = "analytical_optical_model"
+    NARRATIVE_REVIEW_SYNTHESIS = "narrative_review_synthesis"
+    THZ_TDS_TOMOGRAPHY_EXPERIMENTAL = "thz_tds_tomography_experimental"
+    THZ_CW_RADON_CT_EXPERIMENTAL = "thz_cw_radon_ct_experimental"
+    THZ_CHROMATIC_CONFOCAL_EXPERIMENTAL = "thz_chromatic_confocal_experimental"
+
+    # Frente 10 — Guias poliméricos THz / acopladores / ressonadores em anel
+    ABSTRACT_ONLY_SUMMARY = "abstract_only_summary"
+    FEM_FDTD_FULL_WAVE = "fem_fdtd_full_wave"
+    COUPLED_MODE_THEORY = "coupled_mode_theory"
+    THZ_TDS_WAVEGUIDE_EXPERIMENTAL = "thz_tds_waveguide_experimental"
+
+    # Frente 11 — QCL THz monomodo sintonizado por VO2
+    ABSTRACT_ONLY_NUMERICAL_SIMULATION = "abstract_only_numerical_simulation"
+    CRYOGENIC_QCL_FTIR_EXPERIMENTAL = "cryogenic_qcl_ftir_experimental"
+
+
+class ThzTomographyPhotonicsVvuqVerdict(str, Enum):
+    """Resultado determinístico da comparação VVUQ entre envelope numérico e experimento."""
+
+    CONSISTENT_WITHIN_ENVELOPE = "CONSISTENT_WITHIN_ENVELOPE"
+    DISCREPANT_OUT_OF_ENVELOPE = "DISCREPANT_OUT_OF_ENVELOPE"
+
+
+FRONT_9_NUMERICAL_BACKENDS: frozenset[ThzTomographyPhotonicsBackend] = frozenset(
     {
-        ThzDlCtArchitecture.CNN_PGD,
-        ThzDlCtArchitecture.X_CTRENET,
-        ThzDlCtArchitecture.HYBRID_UNROLLED_DL_CT,
+        ThzTomographyPhotonicsBackend.CST_FULL_WAVE,
+        ThzTomographyPhotonicsBackend.COMSOL_FEM_FULL_WAVE,
+        ThzTomographyPhotonicsBackend.FDTD_FULL_WAVE,
+        ThzTomographyPhotonicsBackend.DL_RECONSTRUCTION_SIMULATED,
+        ThzTomographyPhotonicsBackend.ANALYTICAL_OPTICAL_MODEL,
+        ThzTomographyPhotonicsBackend.NARRATIVE_REVIEW_SYNTHESIS,
+    }
+)
+FRONT_10_NUMERICAL_BACKENDS: frozenset[ThzTomographyPhotonicsBackend] = frozenset(
+    {
+        ThzTomographyPhotonicsBackend.ABSTRACT_ONLY_SUMMARY,
+        ThzTomographyPhotonicsBackend.FEM_FDTD_FULL_WAVE,
+        ThzTomographyPhotonicsBackend.COUPLED_MODE_THEORY,
+    }
+)
+FRONT_11_NUMERICAL_BACKENDS: frozenset[ThzTomographyPhotonicsBackend] = frozenset(
+    {
+        ThzTomographyPhotonicsBackend.ABSTRACT_ONLY_NUMERICAL_SIMULATION,
+        ThzTomographyPhotonicsBackend.FEM_FDTD_FULL_WAVE,
+    }
+)
+NUMERICAL_OR_THEORETICAL_BACKENDS: frozenset[ThzTomographyPhotonicsBackend] = (
+    FRONT_9_NUMERICAL_BACKENDS | FRONT_10_NUMERICAL_BACKENDS | FRONT_11_NUMERICAL_BACKENDS
+)
+EXPERIMENTAL_BACKENDS: frozenset[ThzTomographyPhotonicsBackend] = frozenset(
+    {
+        ThzTomographyPhotonicsBackend.THZ_TDS_TOMOGRAPHY_EXPERIMENTAL,
+        ThzTomographyPhotonicsBackend.THZ_CW_RADON_CT_EXPERIMENTAL,
+        ThzTomographyPhotonicsBackend.THZ_CHROMATIC_CONFOCAL_EXPERIMENTAL,
+        ThzTomographyPhotonicsBackend.THZ_TDS_WAVEGUIDE_EXPERIMENTAL,
+        ThzTomographyPhotonicsBackend.CRYOGENIC_QCL_FTIR_EXPERIMENTAL,
     }
 )
 
-NON_AUTHORITY_EVIDENCE_ORIGINS: frozenset[ThzEvidenceOrigin] = frozenset(
+FRONT_ALLOWED_BACKENDS: Mapping[
+    ThzTomographyPhotonicsFront, frozenset[ThzTomographyPhotonicsBackend]
+] = MappingProxyType(
     {
-        ThzEvidenceOrigin.NARRATIVE_REVIEW,
-        ThzEvidenceOrigin.ABSTRACT_ONLY,
-        ThzEvidenceOrigin.FULL_WAVE_SIMULATION,
-        ThzEvidenceOrigin.NUMERICAL_SIMULATION_ONLY,
-    }
-)
-ABSTRACT_OR_REVIEW_ORIGINS: frozenset[ThzEvidenceOrigin] = frozenset(
-    {
-        ThzEvidenceOrigin.NARRATIVE_REVIEW,
-        ThzEvidenceOrigin.ABSTRACT_ONLY,
-    }
-)
-EXPERIMENTAL_EVIDENCE_ORIGINS: frozenset[ThzEvidenceOrigin] = frozenset(
-    {
-        ThzEvidenceOrigin.THZ_TDS_EXPERIMENTAL,
-        ThzEvidenceOrigin.VNA_EXPERIMENTAL,
-        ThzEvidenceOrigin.QCL_CRYO_BENCH_EXPERIMENTAL,
-    }
-)
-
-EVIDENCE_ORIGIN_TO_DATA_ORIGIN: Mapping[ThzEvidenceOrigin, DataOrigin] = MappingProxyType(
-    {
-        ThzEvidenceOrigin.NARRATIVE_REVIEW: DataOrigin.THEORETICAL,
-        ThzEvidenceOrigin.ABSTRACT_ONLY: DataOrigin.THEORETICAL,
-        ThzEvidenceOrigin.FULL_WAVE_SIMULATION: DataOrigin.SIMULATION,
-        ThzEvidenceOrigin.NUMERICAL_SIMULATION_ONLY: DataOrigin.SIMULATION,
-        ThzEvidenceOrigin.THZ_TDS_EXPERIMENTAL: DataOrigin.EXPERIMENT,
-        ThzEvidenceOrigin.VNA_EXPERIMENTAL: DataOrigin.EXPERIMENT,
-        ThzEvidenceOrigin.QCL_CRYO_BENCH_EXPERIMENTAL: DataOrigin.EXPERIMENT,
+        ThzTomographyPhotonicsFront.FRONT_9_THZ_METASURFACE_TOMOGRAPHY: (
+            FRONT_9_NUMERICAL_BACKENDS
+            | frozenset(
+                {
+                    ThzTomographyPhotonicsBackend.THZ_TDS_TOMOGRAPHY_EXPERIMENTAL,
+                    ThzTomographyPhotonicsBackend.THZ_CW_RADON_CT_EXPERIMENTAL,
+                    ThzTomographyPhotonicsBackend.THZ_CHROMATIC_CONFOCAL_EXPERIMENTAL,
+                }
+            )
+        ),
+        ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING: (
+            FRONT_10_NUMERICAL_BACKENDS
+            | frozenset({ThzTomographyPhotonicsBackend.THZ_TDS_WAVEGUIDE_EXPERIMENTAL})
+        ),
+        ThzTomographyPhotonicsFront.FRONT_11_VO2_TUNED_THZ_QCL: (
+            FRONT_11_NUMERICAL_BACKENDS
+            | frozenset({ThzTomographyPhotonicsBackend.CRYOGENIC_QCL_FTIR_EXPERIMENTAL})
+        ),
     }
 )
 
-MANDATORY_DISCLOSED_GAPS_BY_FRONT: Mapping[ThzTomographyPhotonicsFront, frozenset[str]] = (
+BACKEND_ALLOWED_ORIGINS: Mapping[ThzTomographyPhotonicsBackend, frozenset[DataOrigin]] = (
     MappingProxyType(
         {
-            ThzTomographyPhotonicsFront.FRONT_9_THZ_TOMOGRAPHY_METASURFACE: frozenset(
-                {
-                    "simple_phantoms_and_poc_only",
-                    "no_clinical_or_industrial_qualification",
-                }
+            ThzTomographyPhotonicsBackend.CST_FULL_WAVE: frozenset({DataOrigin.SIMULATION}),
+            ThzTomographyPhotonicsBackend.COMSOL_FEM_FULL_WAVE: frozenset({DataOrigin.SIMULATION}),
+            ThzTomographyPhotonicsBackend.FDTD_FULL_WAVE: frozenset({DataOrigin.SIMULATION}),
+            ThzTomographyPhotonicsBackend.DL_RECONSTRUCTION_SIMULATED: frozenset(
+                {DataOrigin.SIMULATION}
             ),
-            ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING: frozenset(
-                {
-                    "full_bibliographic_citation",
-                    "q_factor_values",
-                    "insertion_loss_db_per_cm",
-                    "polymer_fabrication_tolerances",
-                }
+            ThzTomographyPhotonicsBackend.ANALYTICAL_OPTICAL_MODEL: frozenset(
+                {DataOrigin.THEORETICAL}
             ),
-            ThzTomographyPhotonicsFront.FRONT_11_THZ_VO2_QCL: frozenset(
-                {
-                    "full_bibliographic_citation",
-                    "output_power_and_smsr",
-                    "spectral_linewidth",
-                    "vo2_electrical_thermal_cycling",
-                }
+            ThzTomographyPhotonicsBackend.NARRATIVE_REVIEW_SYNTHESIS: frozenset(
+                {DataOrigin.THEORETICAL}
+            ),
+            ThzTomographyPhotonicsBackend.ABSTRACT_ONLY_SUMMARY: frozenset(
+                {DataOrigin.THEORETICAL}
+            ),
+            ThzTomographyPhotonicsBackend.ABSTRACT_ONLY_NUMERICAL_SIMULATION: frozenset(
+                {DataOrigin.SIMULATION}
+            ),
+            ThzTomographyPhotonicsBackend.FEM_FDTD_FULL_WAVE: frozenset({DataOrigin.SIMULATION}),
+            ThzTomographyPhotonicsBackend.COUPLED_MODE_THEORY: frozenset({DataOrigin.THEORETICAL}),
+            ThzTomographyPhotonicsBackend.THZ_TDS_TOMOGRAPHY_EXPERIMENTAL: (
+                ALLOWED_EXPERIMENTAL_ORIGINS
+            ),
+            ThzTomographyPhotonicsBackend.THZ_CW_RADON_CT_EXPERIMENTAL: (
+                ALLOWED_EXPERIMENTAL_ORIGINS
+            ),
+            ThzTomographyPhotonicsBackend.THZ_CHROMATIC_CONFOCAL_EXPERIMENTAL: (
+                ALLOWED_EXPERIMENTAL_ORIGINS
+            ),
+            ThzTomographyPhotonicsBackend.THZ_TDS_WAVEGUIDE_EXPERIMENTAL: (
+                ALLOWED_EXPERIMENTAL_ORIGINS
+            ),
+            ThzTomographyPhotonicsBackend.CRYOGENIC_QCL_FTIR_EXPERIMENTAL: (
+                ALLOWED_EXPERIMENTAL_ORIGINS
             ),
         }
     )
@@ -300,484 +352,815 @@ MANDATORY_DISCLOSED_GAPS_BY_FRONT: Mapping[ThzTomographyPhotonicsFront, frozense
 
 
 # ---------------------------------------------------------------------------
-# Estruturas de dados imutáveis (dataclass(frozen=True))
+# Utilitários de validação fail-closed (zero `assert`)
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class ThzPhysicsTerminologySpec:
-    """Especificação de terminologia física THz (THZ-TP-I01)."""
-
-    structure_material_class: ThzStructureMaterialClass
-    material_identity: str
-    resonance_mechanism: ThzResonanceMechanism
-    freq_min_thz: float
-    freq_max_thz: float
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise OntologyValidationError(
+            f"Campo obrigatório {field_name!r} deve ser string não-vazia; recebido {value!r}."
+        )
+    return value.strip()
 
 
-@dataclass(frozen=True)
-class ThzTomographyModalitySpec:
-    """Especificação de modalidade tomográfica e classe óptica na Frente 9 (THZ-TP-I02)."""
-
-    physical_mechanism: ThzTomographyPhysicalMechanism
-    declared_modality: ThzDeclaredModality
-    optics_physical_type: ThzOpticsPhysicalType
-    declared_optics_class: ThzDeclaredOpticsClass
-    freq_min_ghz: float
-    freq_max_ghz: float
-
-
-@dataclass(frozen=True)
-class ThzDlCtGovernanceSpec:
-    """Especificação de governança DL-CT na Frente 9 (THZ-TP-I03)."""
-
-    pipeline_architecture: ThzDlCtArchitecture
-    uncertainty_quantification: bool
-    ood_detection: bool
-    physics_constraints_enforced: bool
-    human_in_the_loop_required: bool
-    simple_phantom_or_poc_only: bool
-    clinical_or_industrial_qualified: bool
-
-
-@dataclass(frozen=True)
-class ThzPolymerWaveguideSpec:
-    """Especificação de guias poliméricos e anéis de alto Q em THz na Frente 10."""
-
-    component_type: str
-    q_factor_reported: float | None = None
-    insertion_loss_db_per_cm_reported: float | None = None
-    polymer_tolerances_reported: bool = False
-    full_bibliographic_citation_present: bool = False
-
-
-@dataclass(frozen=True)
-class ThzVo2QclSpec:
-    """Especificação de QCL THz monomodo sintonizado por VO2 na Frente 11."""
-
-    discrete_dbr_tuning_ghz: float
-    vo2_continuous_tuning_ghz: float
-    second_order_grating_outcoupler: bool = True
-    output_power_and_smsr_measured: bool = False
-    spectral_linewidth_measured: bool = False
-    vo2_electrical_thermal_cycling_tested: bool = False
-    full_bibliographic_citation_present: bool = False
-
-
-@dataclass(frozen=True)
-class ThzScopeBoundarySpec:
-    """Declaração explícita de fronteiras de não-duplicação (THZ-TP-I05)."""
-
-    strict_separation_from: tuple[str, ...] = STRICT_SEPARATION_FROM
-    telecom_cpo_tfln_excluded: bool = True
-    hardware_h4_plus_qualification_excluded: bool = True
-
-
-@dataclass(frozen=True)
-class ThzTomographyPhotonicsArtifact:
-    """Artefato imutável de entrada para validação e emissão em ``RealityIR.Physical``."""
-
-    artifact_id: str
-    front: ThzTomographyPhotonicsFront
-    reference_citation: str
-    evidence_origin: ThzEvidenceOrigin
-    epistemic_category: EpistemicCategory
-    maturity: EpistemicMaturity
-    source_id: str
-    metric_value: float
-    metric_uncertainty: float
-    metric_unit: str
-    physics_terminology: ThzPhysicsTerminologySpec
-    authority_eligible: bool = False
-    component_qualified: bool = False
-    sample_fabrication_id: str | None = None
-    instrument_calibration_ref: str | None = None
-    tomography_modality: ThzTomographyModalitySpec | None = None
-    dl_ct_governance: ThzDlCtGovernanceSpec | None = None
-    polymer_waveguide: ThzPolymerWaveguideSpec | None = None
-    vo2_qcl: ThzVo2QclSpec | None = None
-    disclosed_gaps: tuple[str, ...] = ()
-    scope_boundary: ThzScopeBoundarySpec = ThzScopeBoundarySpec()
-
-
-@dataclass(frozen=True)
-class ThzTomographyPhotonicsEmissionResult:
-    """Resultado determinístico da emissão em ``RealityIR.Physical`` com digest JCS."""
-
-    node: EpistemicNode
-    contract_id: str
-    profile_id: str
-    front: ThzTomographyPhotonicsFront
-    canonical_payload_jcs: str
-    jcs_digest_sha256: str
-    strict_separation_from: tuple[str, ...]
-
-
-# ---------------------------------------------------------------------------
-# Protocolos de interface (Interface antes da Implementação)
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class ThzTomographyPhotonicsValidatorProtocol(Protocol):
-    """Protocolo de validação fail-closed para os invariantes THZ-TP-I01..I06."""
-
-    def validate_artifact(self, artifact: ThzTomographyPhotonicsArtifact) -> DataOrigin:
-        """Valida fail-closed o artefato e retorna o ``DataOrigin`` canônico."""
-        ...
-
-
-@runtime_checkable
-class ThzTomographyPhotonicsEmitterProtocol(Protocol):
-    """Protocolo de emissão determinística em ``RealityIR.Physical`` com digest JCS."""
-
-    def emit_reality_ir_physical(
-        self,
-        artifact: ThzTomographyPhotonicsArtifact,
-        *,
-        observation_record: RawObservationRecord | None = None,
-    ) -> ThzTomographyPhotonicsEmissionResult:
-        """Emite ``EpistemicNode`` em ``RealityExtension.PHYSICAL`` com digest SHA-256 JCS."""
-        ...
-
-
-# ---------------------------------------------------------------------------
-# Helpers puros de validação fail-closed (zero assert, regex \A...\Z + fullmatch)
-# ---------------------------------------------------------------------------
+def _require_non_placeholder_str(value: Any, field_name: str, *, min_length: int = 4) -> str:
+    text = _require_non_empty_str(value, field_name)
+    if len(text) < min_length or text.lower() in PLACEHOLDER_STRINGS:
+        raise OntologyValidationError(
+            f"Campo obrigatório {field_name!r} não pode ser placeholder ou curto demais: {value!r}."
+        )
+    return text
 
 
 def _require_finite_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ThzTomographyPhotonicsContractError(
-            f"Campo {field_name!r} exige valor numérico finito; recebido {value!r}."
+        raise OntologyValidationError(
+            f"Campo numérico {field_name!r} inválido; recebido {value!r}."
         )
-    result = float(value)
-    if not math.isfinite(result):
-        raise ThzTomographyPhotonicsContractError(
-            f"Campo {field_name!r} rejeita valor não-finito: {value!r}."
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise OntologyValidationError(
+            f"Campo numérico {field_name!r} deve ser finito; recebido {value!r}."
         )
-    return result
+    return numeric
 
 
-def _is_valid_non_placeholder_id(value: Any, *, min_length: int = 4) -> bool:
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    if len(stripped) < min_length:
-        return False
-    return stripped.lower() not in PLACEHOLDER_STRINGS
+def _require_supported_unit(unit: str, field_name: str = "metric_unit") -> tuple[DimensionVector, float]:
+    if unit not in SUPPORTED_METRIC_UNITS:
+        raise DimensionalMismatchError(
+            f"Unidade {unit!r} em {field_name!r} não suportada; aceitas: "
+            f"{sorted(SUPPORTED_METRIC_UNITS.keys())}."
+        )
+    return SUPPORTED_METRIC_UNITS[unit]
 
 
 # ---------------------------------------------------------------------------
-# Validador fail-closed e emissor RealityIR.Physical com digest JCS
+# Envelopes imutáveis por frente (Frentes 9, 10 e 11)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThzMetasurfaceTomographyEnvelope:
+    """Envelope físico fechado da Frente 9 (Tomografia THz por metassuperfícies)."""
+
+    structure_class: str
+    material_system: str
+    optical_element_taxonomy: str
+    claimed_as_subwavelength_metasurface: bool
+    resonance_mechanism: str
+    f_min_thz: float
+    f_max_thz: float
+    physical_acquisition_mode: str
+    claimed_modality: str
+    demonstration_scope: str
+    clinical_or_industrial_ct_ready: bool
+    dl_reconstruction_used: bool
+    dl_architecture_family: str
+    dl_uncertainty_quantification_present: bool
+    dl_ood_detection_enabled: bool
+    dl_physics_consistency_enforced: bool
+    dl_human_in_the_loop_required: bool
+    dl_hallucination_risk_disclosed: bool
+    metric_name: str
+    metric_value: float
+    metric_uncertainty: float
+    metric_unit: str
+
+    def to_physical_measurement_payload(self) -> dict[str, Any]:
+        """Retorna payload estrito compatível com o shape SHACL fechado ``PhysicalMeasurement``."""
+        return {
+            "value": self.metric_value,
+            "uncertainty": self.metric_uncertainty,
+            "unit": self.metric_unit,
+        }
+
+
+@dataclass(frozen=True)
+class ThzPolymerWaveguideEnvelope:
+    """Envelope físico fechado da Frente 10 (Guias poliméricos THz e anéis de alto Q)."""
+
+    polymer_material: str
+    structure_type: str
+    bibliographic_completeness: str
+    f_min_thz: float
+    f_max_thz: float
+    q_factor_measured: float | None
+    insertion_loss_db_per_cm: float | None
+    tuning_range_ghz: float | None
+    raw_spectra_archived: bool
+    fabrication_tolerance_um: float | None
+    thz_component_ready: bool
+    optical_telecom_cpo_tfln_scope_claimed: bool
+    metric_name: str
+    metric_value: float
+    metric_uncertainty: float
+    metric_unit: str
+
+    def to_physical_measurement_payload(self) -> dict[str, Any]:
+        """Retorna payload estrito compatível com o shape SHACL fechado ``PhysicalMeasurement``."""
+        return {
+            "value": self.metric_value,
+            "uncertainty": self.metric_uncertainty,
+            "unit": self.metric_unit,
+        }
+
+
+@dataclass(frozen=True)
+class Vo2TunedThzQclEnvelope:
+    """Envelope físico fechado da Frente 11 (QCL THz monomodo sintonizado por VO2)."""
+
+    bibliographic_completeness: str
+    f_min_thz: float
+    f_max_thz: float
+    asymmetric_dbr_discrete_tuning_ghz: float
+    second_order_grating_output_coupler: bool
+    vo2_continuous_tuning_ghz: float
+    epitaxy_fabricated: bool
+    epitaxy_wafer_id: str | None
+    operating_temperature_k: float | None
+    room_temperature_claimed: bool
+    smsr_measured_db: float | None
+    electrical_switching_hysteresis_characterized: bool
+    thermal_runaway_bounded: bool
+    h4_plus_hardware_qualified: bool
+    metric_name: str
+    metric_value: float
+    metric_uncertainty: float
+    metric_unit: str
+
+    def to_physical_measurement_payload(self) -> dict[str, Any]:
+        """Retorna payload estrito compatível com o shape SHACL fechado ``PhysicalMeasurement``."""
+        return {
+            "value": self.metric_value,
+            "uncertainty": self.metric_uncertainty,
+            "unit": self.metric_unit,
+        }
+
+
+ThzTomographyPhotonicsEnvelope = (
+    ThzMetasurfaceTomographyEnvelope
+    | ThzPolymerWaveguideEnvelope
+    | Vo2TunedThzQclEnvelope
+)
+
+FRONT_EXPECTED_ENVELOPE_TYPE: Mapping[ThzTomographyPhotonicsFront, type[Any]] = MappingProxyType(
+    {
+        ThzTomographyPhotonicsFront.FRONT_9_THZ_METASURFACE_TOMOGRAPHY: (
+            ThzMetasurfaceTomographyEnvelope
+        ),
+        ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING: (
+            ThzPolymerWaveguideEnvelope
+        ),
+        ThzTomographyPhotonicsFront.FRONT_11_VO2_TUNED_THZ_QCL: Vo2TunedThzQclEnvelope,
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Regras de mapeamento, artefato canônico e resultado de comparação VVUQ
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThzTomographyPhotonicsMappingRule:
+    """Regra normativa imutável de mapeamento de um artefato Frentes 9–11 para RealityIR."""
+
+    backend: ThzTomographyPhotonicsBackend
+    allowed_origins: frozenset[DataOrigin]
+    target_extension: RealityExtension
+    target_symbol_type: str
+    can_promote_to_empirical_evidence: bool
+    requires_observation_record: bool
+
+
+THZ_TOMOGRAPHY_PHOTONICS_MAPPING_RULES: Mapping[
+    ThzTomographyPhotonicsBackend, ThzTomographyPhotonicsMappingRule
+] = MappingProxyType(
+    {
+        backend: ThzTomographyPhotonicsMappingRule(
+            backend=backend,
+            allowed_origins=BACKEND_ALLOWED_ORIGINS[backend],
+            target_extension=TARGET_EXTENSION,
+            target_symbol_type=PHYSICAL_MEASUREMENT_SYMBOL_TYPE,
+            can_promote_to_empirical_evidence=backend in EXPERIMENTAL_BACKENDS,
+            requires_observation_record=backend in EXPERIMENTAL_BACKENDS,
+        )
+        for backend in ThzTomographyPhotonicsBackend
+    }
+)
+
+
+@dataclass(frozen=True)
+class ThzTomographyPhotonicsArtifact:
+    """Artefato imutável de evidência/simulação das Frentes 9–11 para o Reality Compiler."""
+
+    artifact_id: str
+    front: ThzTomographyPhotonicsFront
+    backend: ThzTomographyPhotonicsBackend
+    origin: DataOrigin
+    epistemic_category: EpistemicCategory
+    maturity: EpistemicMaturity
+    envelope: ThzTomographyPhotonicsEnvelope
+    source_id: str
+    reference_id: str
+    sample_fabrication_id: str | None = None
+    observed_at_utc: str | None = None
+    calibration: CalibrationMetadata | None = None
+    metadata_jcs: str = "{}"
+    profile_id: str = EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID
+
+    def parsed_metadata(self) -> dict[str, Any]:
+        return loads_strict_json_object(self.metadata_jcs, context="metadata_jcs")
+
+
+@dataclass(frozen=True)
+class ThzTomographyPhotonicsVvuqComparisonResult:
+    """Resultado imutável e auditável da comparação VVUQ numérico vs experimental."""
+
+    numerical_artifact_id: str
+    experimental_artifact_id: str
+    front: ThzTomographyPhotonicsFront
+    numerical_backend: ThzTomographyPhotonicsBackend
+    experimental_backend: ThzTomographyPhotonicsBackend
+    metric_name: str
+    metric_unit: str
+    metric_delta: float
+    combined_metric_uncertainty: float
+    effective_tolerance: float
+    verdict: ThzTomographyPhotonicsVvuqVerdict
+    reasons: tuple[str, ...]
+    comparison_digest_sha256: str
+
+
+# ---------------------------------------------------------------------------
+# Protocolos runtime_checkable (interface antes da implementação)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ThzTomographyPhotonicsMapperProtocol(Protocol):
+    """Protocolo de mapeamento de artefatos Frentes 9–11 para RealityIR.Physical."""
+
+    def to_measurement_quantity(
+        self, artifact: ThzTomographyPhotonicsArtifact
+    ) -> MeasurementQuantity: ...
+
+    def to_physical_measurement_node(
+        self,
+        artifact: ThzTomographyPhotonicsArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+    ) -> EpistemicNode: ...
+
+
+@runtime_checkable
+class ThzTomographyPhotonicsValidatorProtocol(Protocol):
+    """Protocolo de validação, promoção epistêmica e comparação VVUQ (Frentes 9–11)."""
+
+    def validate_artifact(
+        self, artifact: ThzTomographyPhotonicsArtifact
+    ) -> ThzTomographyPhotonicsMappingRule: ...
+
+    def promote_to_empirical_evidence(
+        self,
+        artifact: ThzTomographyPhotonicsArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+        target_maturity: EpistemicMaturity = EpistemicMaturity.VERIFIED_IN_SCOPE,
+    ) -> EpistemicNode: ...
+
+    def compare_numerical_vs_experimental(
+        self,
+        numerical_artifact: ThzTomographyPhotonicsArtifact,
+        experimental_artifact: ThzTomographyPhotonicsArtifact,
+        *,
+        max_metric_delta: float = 1.0,
+    ) -> ThzTomographyPhotonicsVvuqComparisonResult: ...
+
+
+# ---------------------------------------------------------------------------
+# Envelopes de referência não-autoritativos (Frentes 9, 10 e 11)
+# ---------------------------------------------------------------------------
+
+FRONT_9_NARRATIVE_REVIEW_ENVELOPE = ThzMetasurfaceTomographyEnvelope(
+    structure_class="DIELECTRIC_THZ",
+    material_system="High-Resistivity-Si",
+    optical_element_taxonomy="SUBWAVELENGTH_META_ATOM_METASURFACE",
+    claimed_as_subwavelength_metasurface=True,
+    resonance_mechanism="DIELECTRIC_MIE",
+    f_min_thz=0.3,
+    f_max_thz=1.8,
+    physical_acquisition_mode="CHROMATIC_CONFOCAL_DEPTH_SECTIONING",
+    claimed_modality="CHROMATIC_CONFOCAL_DEPTH_SECTIONING",
+    demonstration_scope="SIMPLE_PHANTOM",
+    clinical_or_industrial_ct_ready=False,
+    dl_reconstruction_used=True,
+    dl_architecture_family="CNN_PGD",
+    dl_uncertainty_quantification_present=True,
+    dl_ood_detection_enabled=True,
+    dl_physics_consistency_enforced=True,
+    dl_human_in_the_loop_required=True,
+    dl_hallucination_risk_disclosed=True,
+    metric_name="center_frequency_thz",
+    metric_value=1.05,
+    metric_uncertainty=0.05,
+    metric_unit="THz",
+)
+
+FRONT_10_POLYMER_ABSTRACT_ONLY_ENVELOPE = ThzPolymerWaveguideEnvelope(
+    polymer_material="TOPAS-COC",
+    structure_type="HIGH_Q_POLYMER_RING_RESONATOR",
+    bibliographic_completeness="ABSTRACT_ONLY",
+    f_min_thz=0.2,
+    f_max_thz=1.0,
+    q_factor_measured=None,
+    insertion_loss_db_per_cm=None,
+    tuning_range_ghz=None,
+    raw_spectra_archived=False,
+    fabrication_tolerance_um=None,
+    thz_component_ready=False,
+    optical_telecom_cpo_tfln_scope_claimed=False,
+    metric_name="center_frequency_thz",
+    metric_value=0.60,
+    metric_uncertainty=0.05,
+    metric_unit="THz",
+)
+
+FRONT_11_VO2_QCL_ABSTRACT_SIM_ENVELOPE = Vo2TunedThzQclEnvelope(
+    bibliographic_completeness="ABSTRACT_ONLY",
+    f_min_thz=2.95,
+    f_max_thz=3.05,
+    asymmetric_dbr_discrete_tuning_ghz=VO2_QCL_REFERENCE_DBR_DISCRETE_TUNING_GHZ,
+    second_order_grating_output_coupler=True,
+    vo2_continuous_tuning_ghz=VO2_QCL_REFERENCE_CONTINUOUS_TUNING_GHZ,
+    epitaxy_fabricated=False,
+    epitaxy_wafer_id=None,
+    operating_temperature_k=None,
+    room_temperature_claimed=False,
+    smsr_measured_db=None,
+    electrical_switching_hysteresis_characterized=False,
+    thermal_runaway_bounded=False,
+    h4_plus_hardware_qualified=False,
+    metric_name="vo2_continuous_tuning_ghz",
+    metric_value=VO2_QCL_REFERENCE_CONTINUOUS_TUNING_GHZ,
+    metric_uncertainty=0.5,
+    metric_unit="GHz",
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers internos de validação por frente (zero `assert`, seguro sob `-O`)
+# ---------------------------------------------------------------------------
+
+
+def _validate_thz_band(f_min_thz: Any, f_max_thz: Any) -> tuple[float, float]:
+    f_min = _require_finite_float(f_min_thz, "f_min_thz")
+    f_max = _require_finite_float(f_max_thz, "f_max_thz")
+    if not (THZ_BAND_MIN_THZ <= f_min < f_max <= THZ_BAND_MAX_THZ):
+        raise OntologyValidationError(
+            f"Banda THz fora do envelope [{THZ_BAND_MIN_THZ}, {THZ_BAND_MAX_THZ}] THz "
+            f"ou f_min >= f_max: [{f_min}, {f_max}]."
+        )
+    return f_min, f_max
+
+
+def _validate_metric_fields(
+    metric_name: Any,
+    metric_value: Any,
+    metric_uncertainty: Any,
+    metric_unit: Any,
+) -> tuple[str, float, float, str]:
+    name = _require_non_empty_str(metric_name, "metric_name")
+    val = _require_finite_float(metric_value, "metric_value")
+    unc = _require_finite_float(metric_uncertainty, "metric_uncertainty")
+    if unc < 0.0:
+        raise OntologyValidationError(f"metric_uncertainty deve ser >= 0; recebido {unc!r}.")
+    unit = _require_non_empty_str(metric_unit, "metric_unit")
+    _require_supported_unit(unit, "metric_unit")
+    return name, val, unc, unit
+
+
+def _validate_front_9_envelope(
+    env: ThzMetasurfaceTomographyEnvelope,
+    *,
+    is_experimental: bool,
+) -> None:
+    _validate_thz_band(env.f_min_thz, env.f_max_thz)
+    _validate_metric_fields(
+        env.metric_name,
+        env.metric_value,
+        env.metric_uncertainty,
+        env.metric_unit,
+    )
+    _require_non_empty_str(env.material_system, "material_system")
+
+    if env.structure_class == "METALLIC_THZ":
+        if env.resonance_mechanism not in METALLIC_THZ_ALLOWED_MODES:
+            raise OntologyValidationError(
+                "THZ-TOMO-I04: estrutura metálica THz exige GEOMETRIC_RESONANCE ou SPOOF_SPP; "
+                f"mecanismo inválido {env.resonance_mechanism!r} "
+                "(OPTICAL_LSPR/OPTICAL_SPP proibidos em metais THz)."
+            )
+    elif env.structure_class == "DIELECTRIC_THZ":
+        if env.resonance_mechanism not in DIELECTRIC_THZ_ALLOWED_MODES:
+            raise OntologyValidationError(
+                "THZ-TOMO-I04: metassuperfície dielétrica THz exige DIELECTRIC_MIE, "
+                f"FABRY_PEROT, HUYGENS ou Q_BIC; recebido {env.resonance_mechanism!r}."
+            )
+    else:
+        raise OntologyValidationError(f"structure_class inválido: {env.structure_class!r}.")
+
+    if (
+        env.optical_element_taxonomy in NON_METASURFACE_OPTICAL_TAXONOMIES
+        and env.claimed_as_subwavelength_metasurface
+    ):
+        raise OntologyValidationError(
+            f"THZ-TOMO-I03: {env.optical_element_taxonomy} não pode declarar "
+            "claimed_as_subwavelength_metasurface=True."
+        )
+
+    if (
+        env.physical_acquisition_mode == "CHROMATIC_CONFOCAL_DEPTH_SECTIONING"
+        and env.claimed_modality == "RADON_THZ_CT"
+    ):
+        raise OntologyValidationError(
+            "THZ-TOMO-I03: seccionamento confocal cromático "
+            "(CHROMATIC_CONFOCAL_DEPTH_SECTIONING) não pode ser classificado como RADON_THZ_CT."
+        )
+    if env.physical_acquisition_mode != env.claimed_modality:
+        raise OntologyValidationError(
+            f"THZ-TOMO-I03: physical_acquisition_mode={env.physical_acquisition_mode!r} "
+            f"diverge de claimed_modality={env.claimed_modality!r}."
+        )
+
+    if env.demonstration_scope in NON_QUALIFIED_TOMOGRAPHY_SCOPES:
+        if env.clinical_or_industrial_ct_ready:
+            raise OntologyValidationError(
+                f"THZ-TOMO-I06: demonstration_scope={env.demonstration_scope!r} proíbe "
+                "clinical_or_industrial_ct_ready=True."
+            )
+
+    if not is_experimental and env.clinical_or_industrial_ct_ready:
+        raise EpistemicLaunderingError(
+            "THZ-TOMO-I01: origem numérica/teórica não pode declarar "
+            "clinical_or_industrial_ct_ready=True."
+        )
+
+    if env.dl_reconstruction_used:
+        if env.dl_architecture_family == "NONE":
+            raise OntologyValidationError(
+                "THZ-TOMO-I05: dl_reconstruction_used=True exige dl_architecture_family != 'NONE'."
+            )
+        if not (
+            env.dl_uncertainty_quantification_present
+            and env.dl_ood_detection_enabled
+            and env.dl_physics_consistency_enforced
+            and env.dl_human_in_the_loop_required
+            and env.dl_hallucination_risk_disclosed
+        ):
+            raise OntologyValidationError(
+                "THZ-TOMO-I05: reconstrução por aprendizado profundo (DL-CT) sem UQ, OOD, "
+                "consistência física, HITL e divulgação de alucinação rejeitada fail-closed."
+            )
+    elif env.dl_architecture_family != "NONE":
+        raise OntologyValidationError(
+            "THZ-TOMO-I05: dl_reconstruction_used=False exige dl_architecture_family='NONE'."
+        )
+
+
+def _validate_front_10_envelope(
+    env: ThzPolymerWaveguideEnvelope,
+    *,
+    is_experimental: bool,
+) -> None:
+    _validate_thz_band(env.f_min_thz, env.f_max_thz)
+    _validate_metric_fields(
+        env.metric_name,
+        env.metric_value,
+        env.metric_uncertainty,
+        env.metric_unit,
+    )
+    _require_non_empty_str(env.polymer_material, "polymer_material")
+
+    if env.optical_telecom_cpo_tfln_scope_claimed:
+        raise OntologyValidationError(
+            "THZ-WQ-I03: guias poliméricos THz não podem reivindicar escopo óptico telecom "
+            "CPO/TFLN (3GLRNV1z9q4)."
+        )
+
+    if env.q_factor_measured is not None:
+        q_val = _require_finite_float(env.q_factor_measured, "q_factor_measured")
+        if q_val <= 0.0:
+            raise OntologyValidationError(f"THZ-WQ-I05: q_factor_measured deve ser > 0 ({q_val}).")
+    if env.insertion_loss_db_per_cm is not None:
+        loss_val = _require_finite_float(env.insertion_loss_db_per_cm, "insertion_loss_db_per_cm")
+        if loss_val < 0.0:
+            raise OntologyValidationError(
+                f"THZ-WQ-I05: insertion_loss_db_per_cm deve ser >= 0 ({loss_val})."
+            )
+    if env.tuning_range_ghz is not None:
+        tun_val = _require_finite_float(env.tuning_range_ghz, "tuning_range_ghz")
+        if tun_val < 0.0:
+            raise OntologyValidationError(f"THZ-WQ-I05: tuning_range_ghz deve ser >= 0 ({tun_val}).")
+    if env.fabrication_tolerance_um is not None:
+        tol_val = _require_finite_float(env.fabrication_tolerance_um, "fabrication_tolerance_um")
+        if tol_val <= 0.0:
+            raise OntologyValidationError(
+                f"THZ-WQ-I05: fabrication_tolerance_um deve ser > 0 ({tol_val})."
+            )
+
+    if is_experimental and env.bibliographic_completeness == "ABSTRACT_ONLY":
+        raise EpistemicLaunderingError(
+            "THZ-WQ-I02: origem experimental proíbe bibliographic_completeness='ABSTRACT_ONLY'."
+        )
+
+    if env.thz_component_ready:
+        if not is_experimental or env.bibliographic_completeness == "ABSTRACT_ONLY":
+            raise EpistemicLaunderingError(
+                "THZ-WQ-I03: guia/ressonador polimérico THz em abstract-only ou simulação "
+                "não pode declarar thz_component_ready=True."
+            )
+        if (
+            env.q_factor_measured is None
+            or env.insertion_loss_db_per_cm is None
+            or env.tuning_range_ghz is None
+            or env.fabrication_tolerance_um is None
+            or not env.raw_spectra_archived
+        ):
+            raise OntologyValidationError(
+                "THZ-WQ-I03: thz_component_ready=True exige Q, perda (dB/cm), faixa de sintonia, "
+                "tolerância de fabricação e raw_spectra_archived=True."
+            )
+
+
+def _validate_front_11_envelope(
+    env: Vo2TunedThzQclEnvelope,
+    *,
+    is_experimental: bool,
+) -> None:
+    _validate_thz_band(env.f_min_thz, env.f_max_thz)
+    _validate_metric_fields(
+        env.metric_name,
+        env.metric_value,
+        env.metric_uncertainty,
+        env.metric_unit,
+    )
+    dbr_ghz = _require_finite_float(
+        env.asymmetric_dbr_discrete_tuning_ghz, "asymmetric_dbr_discrete_tuning_ghz"
+    )
+    vo2_ghz = _require_finite_float(env.vo2_continuous_tuning_ghz, "vo2_continuous_tuning_ghz")
+    if dbr_ghz < 0.0 or vo2_ghz < 0.0:
+        raise OntologyValidationError(
+            f"THZ-WQ-I05: faixas de sintonia do QCL devem ser >= 0 (dbr={dbr_ghz}, vo2={vo2_ghz})."
+        )
+
+    if is_experimental and env.bibliographic_completeness == "ABSTRACT_ONLY":
+        raise EpistemicLaunderingError(
+            "THZ-WQ-I02: origem experimental proíbe bibliographic_completeness='ABSTRACT_ONLY'."
+        )
+
+    if not is_experimental or env.bibliographic_completeness == "ABSTRACT_ONLY":
+        if env.epitaxy_fabricated or env.h4_plus_hardware_qualified or env.room_temperature_claimed:
+            raise EpistemicLaunderingError(
+                "THZ-WQ-I04: simulação numérica ou abstract-only de QCL VO2 não pode declarar "
+                "epitaxy_fabricated=True, room_temperature_claimed=True nem "
+                "h4_plus_hardware_qualified=True."
+            )
+
+    if env.epitaxy_fabricated:
+        _require_non_placeholder_str(env.epitaxy_wafer_id, "epitaxy_wafer_id")
+
+    if env.room_temperature_claimed:
+        if (
+            not env.epitaxy_fabricated
+            or env.operating_temperature_k is None
+            or _require_finite_float(env.operating_temperature_k, "operating_temperature_k")
+            < ROOM_TEMPERATURE_THRESHOLD_K
+        ):
+            raise OntologyValidationError(
+                "THZ-WQ-I04: room_temperature_claimed=True exige epitaxy_fabricated=True e "
+                "operating_temperature_k >= 300 K."
+            )
+
+    if env.h4_plus_hardware_qualified:
+        if (
+            not env.epitaxy_fabricated
+            or env.operating_temperature_k is None
+            or _require_finite_float(env.operating_temperature_k, "operating_temperature_k") <= 0.0
+            or env.smsr_measured_db is None
+            or _require_finite_float(env.smsr_measured_db, "smsr_measured_db")
+            < MIN_QUALIFIED_QCL_SMSR_DB
+            or not env.electrical_switching_hysteresis_characterized
+            or not env.thermal_runaway_bounded
+        ):
+            raise OntologyValidationError(
+                "THZ-WQ-I04: h4_plus_hardware_qualified=True exige epitaxia fabricada, "
+                "operating_temperature_k > 0, smsr_measured_db >= 20 dB, "
+                "electrical_switching_hysteresis_characterized=True e thermal_runaway_bounded=True."
+            )
+
+
+def _extract_envelope_metadata(envelope: ThzTomographyPhotonicsEnvelope) -> dict[str, Any]:
+    if isinstance(envelope, ThzMetasurfaceTomographyEnvelope):
+        return {
+            "structure_class": envelope.structure_class,
+            "resonance_mechanism": envelope.resonance_mechanism,
+            "physical_acquisition_mode": envelope.physical_acquisition_mode,
+            "claimed_modality": envelope.claimed_modality,
+            "demonstration_scope": envelope.demonstration_scope,
+            "clinical_or_industrial_ct_ready": envelope.clinical_or_industrial_ct_ready,
+            "dl_reconstruction_used": envelope.dl_reconstruction_used,
+        }
+    if isinstance(envelope, ThzPolymerWaveguideEnvelope):
+        return {
+            "polymer_material": envelope.polymer_material,
+            "structure_type": envelope.structure_type,
+            "bibliographic_completeness": envelope.bibliographic_completeness,
+            "thz_component_ready": envelope.thz_component_ready,
+            "optical_telecom_cpo_tfln_scope_claimed": (
+                envelope.optical_telecom_cpo_tfln_scope_claimed
+            ),
+        }
+    return {
+        "bibliographic_completeness": envelope.bibliographic_completeness,
+        "asymmetric_dbr_discrete_tuning_ghz": envelope.asymmetric_dbr_discrete_tuning_ghz,
+        "vo2_continuous_tuning_ghz": envelope.vo2_continuous_tuning_ghz,
+        "epitaxy_fabricated": envelope.epitaxy_fabricated,
+        "h4_plus_hardware_qualified": envelope.h4_plus_hardware_qualified,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Validador e Mapeador Canônico `emw_thz_tomography_photonics` (Frentes 9–11)
 # ---------------------------------------------------------------------------
 
 
 class ThzTomographyPhotonicsValidator:
-    """Validador fail-closed (THZ-TP-I01..I06) e emissor ``RealityIR.Physical`` para Frentes 9–11."""
+    """Validador fail-closed e mapeador do perfil ``emw_thz_tomography_photonics`` (Frentes 9–11).
+
+    Implementa ``ThzTomographyPhotonicsMapperProtocol`` e
+    ``ThzTomographyPhotonicsValidatorProtocol`` com zero usos de ``assert`` (seguro sob ``-O``).
+    """
 
     def __init__(
         self,
         *,
         parser: EpistemicParser | None = None,
-        ontology_registry: OntologyRegistry | None = None,
+        shacl: ShaclShapeValidator | None = None,
+        registry: OntologyRegistry | None = None,
     ) -> None:
-        self._parser = parser if parser is not None else EpistemicParser()
-        registry = (
-            ontology_registry
-            if ontology_registry is not None
-            else OntologyRegistry(load_defaults=True)
-        )
-        self._shacl = ShaclShapeValidator(registry)
+        self._parser = parser or EpistemicParser()
+        self._shacl = shacl or ShaclShapeValidator(registry or OntologyRegistry())
 
-    def _validate_physics_terminology(self, phys: ThzPhysicsTerminologySpec) -> None:
-        if not isinstance(phys, ThzPhysicsTerminologySpec):
-            raise ThzTerminologyViolationError(
-                "THZ-TP-I01: physics_terminology deve ser ThzPhysicsTerminologySpec."
+    def validate_artifact(
+        self, artifact: ThzTomographyPhotonicsArtifact
+    ) -> ThzTomographyPhotonicsMappingRule:
+        """Valida integralmente um artefato das Frentes 9–11 de forma fail-closed."""
+        if not isinstance(artifact, ThzTomographyPhotonicsArtifact):
+            raise OntologyValidationError(
+                f"Artefato inválido: esperado ThzTomographyPhotonicsArtifact, "
+                f"recebido {type(artifact).__name__}."
             )
-        if phys.resonance_mechanism in FORBIDDEN_THZ_OPTICAL_MECHANISMS:
-            raise ThzTerminologyViolationError(
-                f"THZ-TP-I01: mecanismo óptico proibido em THz: {phys.resonance_mechanism.value!r} "
-                "(usar geometric_resonance ou spoof_spp para estruturas metálicas)."
+        _require_non_empty_str(artifact.artifact_id, "artifact_id")
+        _require_non_empty_str(artifact.source_id, "source_id")
+        _require_non_empty_str(artifact.reference_id, "reference_id")
+        if artifact.profile_id != EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID:
+            raise OntologyValidationError(
+                f"profile_id inválido: esperado {EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID!r}, "
+                f"recebido {artifact.profile_id!r}."
             )
-        if phys.structure_material_class is ThzStructureMaterialClass.METALLIC:
-            if phys.material_identity not in METALLIC_MATERIALS:
-                raise ThzTerminologyViolationError(
-                    f"THZ-TP-I01: material {phys.material_identity!r} incompatível com METALLIC."
-                )
-            if phys.resonance_mechanism not in METALLIC_ALLOWED_MECHANISMS:
-                raise ThzTerminologyViolationError(
-                    "THZ-TP-I01: estrutura metálica THz exige geometric_resonance ou spoof_spp; "
-                    f"recebido {phys.resonance_mechanism.value!r}."
-                )
-        elif phys.structure_material_class is ThzStructureMaterialClass.DIELECTRIC:
-            if phys.material_identity not in DIELECTRIC_MATERIALS:
-                raise ThzTerminologyViolationError(
-                    f"THZ-TP-I01: material {phys.material_identity!r} incompatível com DIELECTRIC."
-                )
-            if phys.resonance_mechanism not in DIELECTRIC_ALLOWED_MECHANISMS:
-                raise ThzTerminologyViolationError(
-                    "THZ-TP-I01: estrutura dielétrica THz exige mie, fabry_perot, huygens ou q_bic; "
-                    f"recebido {phys.resonance_mechanism.value!r}."
+        canonical_contract_id_for_front(artifact.front)
+
+        if artifact.backend not in FRONT_ALLOWED_BACKENDS[artifact.front]:
+            raise OntologyValidationError(
+                f"Backend {artifact.backend.value!r} incompatível com frente "
+                f"{artifact.front.value!r}."
+            )
+        expected_env_cls = FRONT_EXPECTED_ENVELOPE_TYPE[artifact.front]
+        if not isinstance(artifact.envelope, expected_env_cls):
+            raise OntologyValidationError(
+                f"Envelope incompatível com frente {artifact.front.value!r}: esperado "
+                f"{expected_env_cls.__name__}, recebido {type(artifact.envelope).__name__}."
+            )
+
+        rule = THZ_TOMOGRAPHY_PHOTONICS_MAPPING_RULES[artifact.backend]
+        if artifact.origin not in rule.allowed_origins:
+            raise EpistemicLaunderingError(
+                f"Spoofing de origem rejeitado: backend {artifact.backend.value!r} não aceita "
+                f"DataOrigin={artifact.origin.value!r}."
+            )
+
+        is_experimental = artifact.backend in EXPERIMENTAL_BACKENDS
+        if not is_experimental:
+            if artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES:
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering: backend não-experimental "
+                    f"{artifact.backend.value!r} não pode emitir categoria protegida "
+                    f"{artifact.epistemic_category.value}."
                 )
         else:
-            raise ThzTerminologyViolationError(
-                f"THZ-TP-I01: structure_material_class inválido: {phys.structure_material_class!r}."
+            if artifact.origin not in ALLOWED_EXPERIMENTAL_ORIGINS:
+                raise EpistemicLaunderingError(
+                    f"Backend experimental {artifact.backend.value!r} exige DataOrigin "
+                    f"experimental; recebido {artifact.origin.value!r}."
+                )
+            _require_non_placeholder_str(artifact.sample_fabrication_id, "sample_fabrication_id")
+            if artifact.calibration is None:
+                raise OntologyValidationError(
+                    f"Artefato experimental {artifact.artifact_id!r} exige CalibrationMetadata."
+                )
+            _require_non_placeholder_str(
+                artifact.calibration.instrument_id, "calibration.instrument_id"
             )
-
-        f_min = _require_finite_float(phys.freq_min_thz, "freq_min_thz")
-        f_max = _require_finite_float(phys.freq_max_thz, "freq_max_thz")
-        if f_min <= 0.0 or f_max <= f_min or f_max > 30.0:
-            raise ThzTerminologyViolationError(
-                f"THZ-TP-I01: faixa THz inválida [{f_min}, {f_max}] THz."
+            _require_non_placeholder_str(
+                artifact.calibration.certificate_ref, "calibration.certificate_ref"
             )
-
-    def _validate_tomography_modality(
-        self,
-        front: ThzTomographyPhotonicsFront,
-        tomo: ThzTomographyModalitySpec | None,
-    ) -> None:
-        if front is ThzTomographyPhotonicsFront.FRONT_9_THZ_TOMOGRAPHY_METASURFACE and tomo is None:
-            raise ThzModalityConflationError(
-                "THZ-TP-I02: Frente 9 exige ThzTomographyModalitySpec."
-            )
-        if tomo is None:
-            return
-        if not isinstance(tomo, ThzTomographyModalitySpec):
-            raise ThzModalityConflationError(
-                "THZ-TP-I02: tomography_modality deve ser ThzTomographyModalitySpec."
-            )
-        if (
-            tomo.physical_mechanism
-            is ThzTomographyPhysicalMechanism.CHROMATIC_CONFOCAL_AXIAL_MULTIPLEXING
-            and tomo.declared_modality
-            is not ThzDeclaredModality.CHROMATIC_CONFOCAL_DEPTH_SECTIONING
-        ):
-            raise ThzModalityConflationError(
-                "THZ-TP-I02: multiplexação axial confocal cromática (175–525 GHz) "
-                "não pode ser classificada como radon_thz_ct "
-                f"(recebido {tomo.declared_modality.value!r})."
-            )
-        if (
-            tomo.optics_physical_type
-            in (ThzOpticsPhysicalType.PLANAR_DIFFRACTIVE_LENS, ThzOpticsPhysicalType.META_WAVEGUIDE)
-            and tomo.declared_optics_class is ThzDeclaredOpticsClass.SUBWAVELENGTH_METASURFACE
-        ):
-            raise ThzModalityConflationError(
-                f"THZ-TP-I02: {tomo.optics_physical_type.value} não pode ser classificado como "
-                "subwavelength_metasurface."
-            )
-        f_min = _require_finite_float(tomo.freq_min_ghz, "freq_min_ghz")
-        f_max = _require_finite_float(tomo.freq_max_ghz, "freq_max_ghz")
-        if f_min <= 0.0 or f_max <= f_min:
-            raise ThzModalityConflationError(f"THZ-TP-I02: faixa GHz inválida [{f_min}, {f_max}].")
-
-    def _validate_dl_ct_governance(
-        self,
-        evidence_origin: ThzEvidenceOrigin,
-        dl_ct: ThzDlCtGovernanceSpec | None,
-    ) -> None:
-        if dl_ct is None:
-            return
-        if not isinstance(dl_ct, ThzDlCtGovernanceSpec):
-            raise ThzDlCtGovernanceError(
-                "THZ-TP-I03: dl_ct_governance deve ser ThzDlCtGovernanceSpec."
-            )
-        if dl_ct.pipeline_architecture in DL_CT_REQUIRES_GOVERNANCE:
-            required_flags = (
-                ("uncertainty_quantification", dl_ct.uncertainty_quantification),
-                ("ood_detection", dl_ct.ood_detection),
-                ("physics_constraints_enforced", dl_ct.physics_constraints_enforced),
-                ("human_in_the_loop_required", dl_ct.human_in_the_loop_required),
-            )
-            for flag_name, flag_val in required_flags:
-                if flag_val is not True:
-                    raise ThzDlCtGovernanceError(
-                        f"THZ-TP-I03: pipeline {dl_ct.pipeline_architecture.value} exige "
-                        f"{flag_name}=True."
+            source_lower = artifact.source_id.lower()
+            inst_lower = artifact.calibration.instrument_id.lower()
+            meta_lower = artifact.metadata_jcs.lower()
+            for tok in FORBIDDEN_SYNTHETIC_METADATA_TOKENS:
+                if tok in source_lower or tok in inst_lower or tok in meta_lower:
+                    raise EpistemicLaunderingError(
+                        f"Bloqueio anti-laundering: token sintético/solver/abstract ({tok!r}) "
+                        f"detectado em artefato experimental {artifact.artifact_id!r}."
                     )
-        if (
-            evidence_origin is ThzEvidenceOrigin.NARRATIVE_REVIEW
-            or dl_ct.simple_phantom_or_poc_only is True
-        ) and dl_ct.clinical_or_industrial_qualified is not False:
-            raise ThzDlCtGovernanceError(
-                "THZ-TP-I03: clinical_or_industrial_qualified deve ser False em revisão narrativa "
-                "ou phantoms simples/PoC."
-            )
 
-    def _validate_scope_boundary(self, scope: ThzScopeBoundarySpec) -> None:
-        if not isinstance(scope, ThzScopeBoundarySpec):
-            raise ThzScopeBoundaryViolationError(
-                "THZ-TP-I05: scope_boundary deve ser ThzScopeBoundarySpec."
-            )
-        missing_loops = sorted(REQUIRED_SEPARATION_LOOPS - set(scope.strict_separation_from))
-        if missing_loops:
-            raise ThzScopeBoundaryViolationError(
-                f"THZ-TP-I05: strict_separation_from omitiu fronteiras obrigatórias: {missing_loops}."
-            )
-        if scope.telecom_cpo_tfln_excluded is not True:
-            raise ThzScopeBoundaryViolationError(
-                "THZ-TP-I05: telecom_cpo_tfln_excluded deve ser True (3GLRNV1z9q4)."
-            )
-        if scope.hardware_h4_plus_qualification_excluded is not True:
-            raise ThzScopeBoundaryViolationError(
-                "THZ-TP-I05: hardware_h4_plus_qualification_excluded deve ser True (MT50apLf6HA)."
-            )
+        artifact.parsed_metadata()
 
-    def validate_artifact(self, artifact: ThzTomographyPhotonicsArtifact) -> DataOrigin:
-        """Valida fail-closed todos os invariantes THZ-TP-I01..I06 e retorna DataOrigin."""
-        if not isinstance(artifact, ThzTomographyPhotonicsArtifact):
-            raise ThzTomographyPhotonicsContractError(
-                f"Artefato inválido: esperado ThzTomographyPhotonicsArtifact, recebido {type(artifact).__name__}."
-            )
-        if (
-            not isinstance(artifact.artifact_id, str)
-            or IDENTIFIER_REGEX.fullmatch(artifact.artifact_id) is None
-        ):
-            raise ThzTomographyPhotonicsContractError(
-                f"artifact_id inválido (THZ-TP-I06 \\A...\\Z): {artifact.artifact_id!r}."
-            )
-        if (
-            not isinstance(artifact.source_id, str)
-            or IDENTIFIER_REGEX.fullmatch(artifact.source_id) is None
-        ):
-            raise ThzTomographyPhotonicsContractError(
-                f"source_id inválido (THZ-TP-I06 \\A...\\Z): {artifact.source_id!r}."
-            )
-        if (
-            not isinstance(artifact.reference_citation, str)
-            or len(artifact.reference_citation.strip()) < 5
-        ):
-            raise ThzTomographyPhotonicsContractError("reference_citation inválido ou vazio.")
+        if isinstance(artifact.envelope, ThzMetasurfaceTomographyEnvelope):
+            _validate_front_9_envelope(artifact.envelope, is_experimental=is_experimental)
+        elif isinstance(artifact.envelope, ThzPolymerWaveguideEnvelope):
+            _validate_front_10_envelope(artifact.envelope, is_experimental=is_experimental)
+        else:
+            _validate_front_11_envelope(artifact.envelope, is_experimental=is_experimental)
 
-        _require_finite_float(artifact.metric_value, "metric_value")
-        m_unc = _require_finite_float(artifact.metric_uncertainty, "metric_uncertainty")
-        if m_unc < 0.0:
-            raise ThzTomographyPhotonicsContractError("metric_uncertainty deve ser >= 0.")
-        if not isinstance(artifact.metric_unit, str) or not artifact.metric_unit.strip():
-            raise ThzTomographyPhotonicsContractError("metric_unit não pode ser vazio.")
+        return rule
 
-        # THZ-TP-I01
-        self._validate_physics_terminology(artifact.physics_terminology)
+    def to_measurement_quantity(
+        self, artifact: ThzTomographyPhotonicsArtifact
+    ) -> MeasurementQuantity:
+        """Converte métrica principal de um artefato Frentes 9–11 em ``MeasurementQuantity``."""
+        self.validate_artifact(artifact)
+        env = artifact.envelope
+        dim, scale_to_si = _require_supported_unit(env.metric_unit)
+        return MeasurementQuantity(
+            value=env.metric_value,
+            unit=env.metric_unit,
+            dimension=dim,
+            uncertainty=env.metric_uncertainty,
+            calibration=artifact.calibration,
+            scale_to_si=scale_to_si,
+        )
 
-        # THZ-TP-I02
-        self._validate_tomography_modality(artifact.front, artifact.tomography_modality)
-
-        # THZ-TP-I03
-        self._validate_dl_ct_governance(artifact.evidence_origin, artifact.dl_ct_governance)
-
-        # THZ-TP-I04
-        if artifact.front is ThzTomographyPhotonicsFront.FRONT_10_THZ_POLYMER_WAVEGUIDE_RING:
-            if artifact.polymer_waveguide is None:
-                raise ThzAbstractReviewPromotionError(
-                    "THZ-TP-I04: Frente 10 exige polymer_waveguide."
-                )
-        if artifact.front is ThzTomographyPhotonicsFront.FRONT_11_THZ_VO2_QCL:
-            if artifact.vo2_qcl is None:
-                raise ThzAbstractReviewPromotionError("THZ-TP-I04: Frente 11 exige vo2_qcl.")
-
-        if artifact.evidence_origin in NON_AUTHORITY_EVIDENCE_ORIGINS:
-            if artifact.authority_eligible is not False:
-                raise ThzAbstractReviewPromotionError(
-                    f"THZ-TP-I04: origem {artifact.evidence_origin.value} proíbe authority_eligible=True."
-                )
-            if artifact.component_qualified is not False:
-                raise ThzAbstractReviewPromotionError(
-                    f"THZ-TP-I04: origem {artifact.evidence_origin.value} proíbe component_qualified=True."
-                )
-            if artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES:
-                raise ThzAbstractReviewPromotionError(
-                    f"THZ-TP-I04: origem {artifact.evidence_origin.value} não pode emitir categoria "
-                    f"empírica protegida {artifact.epistemic_category.value}."
-                )
-
-        if artifact.evidence_origin in ABSTRACT_OR_REVIEW_ORIGINS:
-            required_gaps = MANDATORY_DISCLOSED_GAPS_BY_FRONT[artifact.front]
-            missing_gaps = sorted(required_gaps - set(artifact.disclosed_gaps))
-            if missing_gaps:
-                raise ThzAbstractReviewPromotionError(
-                    f"THZ-TP-I04: registro {artifact.evidence_origin.value} na frente "
-                    f"{artifact.front.value} omitiu lacunas obrigatórias: {missing_gaps}."
-                )
-
-        if artifact.evidence_origin in EXPERIMENTAL_EVIDENCE_ORIGINS:
-            if not _is_valid_non_placeholder_id(artifact.sample_fabrication_id):
-                raise ThzAbstractReviewPromotionError(
-                    "THZ-TP-I04: origem experimental exige sample_fabrication_id válido."
-                )
-            if not _is_valid_non_placeholder_id(artifact.instrument_calibration_ref):
-                raise ThzAbstractReviewPromotionError(
-                    "THZ-TP-I04: origem experimental exige instrument_calibration_ref válido."
-                )
-            src_lower = artifact.source_id.lower()
-            matched_tokens = [
-                tok for tok in FORBIDDEN_SOLVER_TOKENS_FOR_EXPERIMENT if tok in src_lower
-            ]
-            if matched_tokens:
-                raise ThzAbstractReviewPromotionError(
-                    "THZ-TP-I04: origem experimental rejeita solver/revisão em source_id: "
-                    f"{matched_tokens}."
-                )
-
-        # THZ-TP-I05
-        self._validate_scope_boundary(artifact.scope_boundary)
-
-        return EVIDENCE_ORIGIN_TO_DATA_ORIGIN[artifact.evidence_origin]
-
-    def emit_reality_ir_physical(
+    def to_physical_measurement_node(
         self,
         artifact: ThzTomographyPhotonicsArtifact,
         *,
         observation_record: RawObservationRecord | None = None,
-    ) -> ThzTomographyPhotonicsEmissionResult:
-        """Valida fail-closed e emite ``EpistemicNode`` em ``RealityIR.Physical`` com digest JCS."""
-        data_origin = self.validate_artifact(artifact)
+    ) -> EpistemicNode:
+        """Mapeia ``ThzTomographyPhotonicsArtifact`` para ``EpistemicNode`` em ``RealityExtension.PHYSICAL``."""
+        rule = self.validate_artifact(artifact)
         if (
-            artifact.evidence_origin in EXPERIMENTAL_EVIDENCE_ORIGINS
+            rule.requires_observation_record
             and artifact.epistemic_category is EpistemicCategory.EVIDENCE
             and observation_record is None
         ):
-            raise ThzAbstractReviewPromotionError(
-                f"THZ-TP-I04: artefato experimental {artifact.artifact_id!r} em EVIDENCE "
-                "exige RawObservationRecord íntegro."
+            raise EpistemicLaunderingError(
+                f"Artefato experimental {artifact.artifact_id!r} em "
+                "EpistemicCategory.EVIDENCE exige RawObservationRecord íntegro."
             )
 
-        canonical_record: dict[str, Any] = {
-            "contract_id": EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
-            "profile_id": EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID,
-            "schema_version": EMW_THZ_TOMOGRAPHY_PHOTONICS_SCHEMA_VERSION,
-            "loop_id": LOOP_ID,
-            "artifact_id": artifact.artifact_id,
-            "front": artifact.front.value,
-            "evidence_origin": artifact.evidence_origin.value,
-            "data_origin": data_origin.value,
-            "authority_eligible": artifact.authority_eligible,
-            "component_qualified": artifact.component_qualified,
-            "structure_material_class": artifact.physics_terminology.structure_material_class.value,
-            "material_identity": artifact.physics_terminology.material_identity,
-            "resonance_mechanism": artifact.physics_terminology.resonance_mechanism.value,
-            "disclosed_gaps": sorted(set(artifact.disclosed_gaps)),
-            "strict_separation_from": list(artifact.scope_boundary.strict_separation_from),
-        }
-        canonical_payload_jcs = canonicalize_jcs(canonical_record)
-        jcs_digest = sha256_jcs_digest(canonical_record)
-
-        node_metadata = dict(canonical_record)
-        node_metadata["jcs_digest_sha256"] = jcs_digest
+        node_metadata: dict[str, Any] = artifact.parsed_metadata()
+        node_metadata.update(
+            {
+                "profile_id": artifact.profile_id,
+                "contract_id": canonical_contract_id_for_front(artifact.front),
+                "schema_version": EMW_THZ_TOMOGRAPHY_PHOTONICS_SCHEMA_VERSION,
+                "artifact_id": artifact.artifact_id,
+                "front": artifact.front.value,
+                "backend": artifact.backend.value,
+                "reference_id": artifact.reference_id,
+                **_extract_envelope_metadata(artifact.envelope),
+            }
+        )
+        if artifact.sample_fabrication_id is not None:
+            node_metadata["sample_fabrication_id"] = artifact.sample_fabrication_id
+        if artifact.observed_at_utc is not None:
+            node_metadata["observed_at_utc"] = artifact.observed_at_utc
+        if artifact.calibration is not None:
+            node_metadata["calibration_instrument_id"] = artifact.calibration.instrument_id
+            node_metadata["calibrated_at_utc"] = artifact.calibration.calibrated_at_utc
 
         node = self._parser.parse_node(
             node_id=artifact.artifact_id,
             category=artifact.epistemic_category,
             maturity=artifact.maturity,
-            extension=TARGET_EXTENSION,
-            symbol_type=PHYSICAL_MEASUREMENT_SYMBOL_TYPE,
-            payload={
-                "value": float(artifact.metric_value),
-                "uncertainty": float(artifact.metric_uncertainty),
-                "unit": artifact.metric_unit,
-            },
-            origin=data_origin,
-            is_synthetic=data_origin in SYNTHETIC_ORIGINS,
+            extension=rule.target_extension,
+            symbol_type=rule.target_symbol_type,
+            payload=artifact.envelope.to_physical_measurement_payload(),
+            origin=artifact.origin,
+            is_synthetic=artifact.origin in SYNTHETIC_ORIGINS,
             source_id=artifact.source_id,
             observation_record=observation_record,
             metadata=node_metadata,
@@ -787,15 +1170,7 @@ class ThzTomographyPhotonicsValidator:
             frozenset({RealityExtension.PHYSICAL}),
             fail_closed=True,
         )
-        return ThzTomographyPhotonicsEmissionResult(
-            node=node,
-            contract_id=EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID,
-            profile_id=EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID,
-            front=artifact.front,
-            canonical_payload_jcs=canonical_payload_jcs,
-            jcs_digest_sha256=jcs_digest,
-            strict_separation_from=artifact.scope_boundary.strict_separation_from,
-        )
+        return node
 
     def promote_to_empirical_evidence(
         self,
@@ -804,26 +1179,48 @@ class ThzTomographyPhotonicsValidator:
         observation_record: RawObservationRecord | None = None,
         target_maturity: EpistemicMaturity = EpistemicMaturity.VERIFIED_IN_SCOPE,
     ) -> EpistemicNode:
-        """Promove artefato experimental válido para ``EpistemicCategory.EVIDENCE``; bloqueia revisões/abstracts."""
+        """Promove artefato experimental válido das Frentes 9–11 a ``EpistemicCategory.EVIDENCE``."""
         if not isinstance(artifact, ThzTomographyPhotonicsArtifact):
-            raise ThzTomographyPhotonicsContractError("Artefato inválido para promoção.")
-        if artifact.evidence_origin not in EXPERIMENTAL_EVIDENCE_ORIGINS:
-            raise ThzAbstractReviewPromotionError(
-                f"THZ-TP-I04: origem {artifact.evidence_origin.value} "
-                f"(artefato {artifact.artifact_id!r}) não pode ser promovida a EVIDENCE experimental."
+            raise OntologyValidationError(
+                f"Artefato inválido para promoção a EVIDENCE: {type(artifact).__name__}."
+            )
+        if (
+            artifact.origin in FORBIDDEN_EXPERIMENTAL_ORIGINS
+            or artifact.origin not in ALLOWED_EXPERIMENTAL_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: DataOrigin={artifact.origin.value!r} "
+                f"(backend={artifact.backend.value!r}, artefato={artifact.artifact_id!r}) "
+                "não pode ser promovido a EpistemicCategory.EVIDENCE experimental."
+            )
+        if artifact.backend in NUMERICAL_OR_THEORETICAL_BACKENDS:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: backend numérico/teórico/abstract "
+                f"{artifact.backend.value!r} não pode ser promovido a EVIDENCE experimental."
             )
         if artifact.epistemic_category in FORBIDDEN_PROMOTION_SOURCES:
-            raise ThzAbstractReviewPromotionError(
-                f"THZ-TP-I04: categoria {artifact.epistemic_category.value} pertence a "
-                "FORBIDDEN_PROMOTION_SOURCES e não pode ser promovida a EVIDENCE."
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: categoria {artifact.epistemic_category.value} "
+                "pertence a FORBIDDEN_PROMOTION_SOURCES."
+            )
+
+        rule = self.validate_artifact(artifact)
+        if not rule.can_promote_to_empirical_evidence:
+            raise EpistemicLaunderingError(
+                f"Regra de mapeamento bloqueia promoção do artefato {artifact.artifact_id!r}."
             )
         if observation_record is None:
-            raise ThzAbstractReviewPromotionError(
-                "THZ-TP-I04: promoção para EVIDENCE exige RawObservationRecord íntegro."
+            raise EpistemicLaunderingError(
+                f"Promoção do artefato experimental {artifact.artifact_id!r} exige "
+                "RawObservationRecord íntegro."
             )
-        emission = self.emit_reality_ir_physical(artifact, observation_record=observation_record)
+
+        base_node = self.to_physical_measurement_node(
+            artifact,
+            observation_record=observation_record,
+        )
         promoted = self._parser.promote_node(
-            emission.node,
+            base_node,
             EpistemicCategory.EVIDENCE,
             target_maturity=target_maturity,
         )
@@ -834,54 +1231,165 @@ class ThzTomographyPhotonicsValidator:
         )
         return promoted
 
+    def compare_numerical_vs_experimental(
+        self,
+        numerical_artifact: ThzTomographyPhotonicsArtifact,
+        experimental_artifact: ThzTomographyPhotonicsArtifact,
+        *,
+        max_metric_delta: float = 1.0,
+    ) -> ThzTomographyPhotonicsVvuqComparisonResult:
+        """Compara envelope numérico/teórico contra medição experimental (VVUQ, Frentes 9–11)."""
+        tol_metric = _require_finite_float(max_metric_delta, "max_metric_delta")
+        if tol_metric < 0.0:
+            raise ValueError(f"max_metric_delta deve ser >= 0; recebido {tol_metric!r}.")
+
+        self.validate_artifact(numerical_artifact)
+        self.validate_artifact(experimental_artifact)
+
+        if (
+            numerical_artifact.backend not in NUMERICAL_OR_THEORETICAL_BACKENDS
+            or numerical_artifact.origin not in NUMERICAL_OR_THEORETICAL_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Primeiro artefato da comparação VVUQ exige backend numérico/teórico com "
+                "DataOrigin em {simulation, theoretical}."
+            )
+        if (
+            experimental_artifact.backend not in EXPERIMENTAL_BACKENDS
+            or experimental_artifact.origin not in ALLOWED_EXPERIMENTAL_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Comparação VVUQ rejeita numérico-vs-numérico: segundo artefato exige backend "
+                "experimental com DataOrigin em {experiment, sensor}."
+            )
+        if numerical_artifact.front is not experimental_artifact.front:
+            raise OntologyValidationError(
+                f"Frentes incompatíveis na comparação VVUQ: "
+                f"{numerical_artifact.front.value} != {experimental_artifact.front.value}."
+            )
+
+        num_env = numerical_artifact.envelope
+        exp_env = experimental_artifact.envelope
+        if num_env.metric_name != exp_env.metric_name or num_env.metric_unit != exp_env.metric_unit:
+            raise DimensionalMismatchError(
+                f"Métricas incompatíveis na comparação VVUQ: "
+                f"{num_env.metric_name} [{num_env.metric_unit}] vs "
+                f"{exp_env.metric_name} [{exp_env.metric_unit}]."
+            )
+
+        metric_delta = abs(exp_env.metric_value - num_env.metric_value)
+        combined_unc = math.hypot(num_env.metric_uncertainty, exp_env.metric_uncertainty)
+        effective_tol = tol_metric + combined_unc
+
+        reasons: list[str] = []
+        if metric_delta > effective_tol:
+            reasons.append(
+                f"Delta de {num_env.metric_name} ({metric_delta:.4f} {num_env.metric_unit}) "
+                f"excede tolerância efetiva ({effective_tol:.4f} {num_env.metric_unit})."
+            )
+
+        verdict = (
+            ThzTomographyPhotonicsVvuqVerdict.CONSISTENT_WITHIN_ENVELOPE
+            if not reasons
+            else ThzTomographyPhotonicsVvuqVerdict.DISCREPANT_OUT_OF_ENVELOPE
+        )
+
+        digest_payload = {
+            "profile_id": EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID,
+            "contract_id": canonical_contract_id_for_front(numerical_artifact.front),
+            "numerical_artifact_id": numerical_artifact.artifact_id,
+            "experimental_artifact_id": experimental_artifact.artifact_id,
+            "front": numerical_artifact.front.value,
+            "numerical_backend": numerical_artifact.backend.value,
+            "experimental_backend": experimental_artifact.backend.value,
+            "metric_name": num_env.metric_name,
+            "metric_unit": num_env.metric_unit,
+            "metric_delta": metric_delta,
+            "combined_metric_uncertainty": combined_unc,
+            "effective_tolerance": effective_tol,
+            "verdict": verdict.value,
+            "reasons": reasons,
+        }
+        comparison_digest = sha256_jcs_digest(digest_payload)
+
+        return ThzTomographyPhotonicsVvuqComparisonResult(
+            numerical_artifact_id=numerical_artifact.artifact_id,
+            experimental_artifact_id=experimental_artifact.artifact_id,
+            front=numerical_artifact.front,
+            numerical_backend=numerical_artifact.backend,
+            experimental_backend=experimental_artifact.backend,
+            metric_name=num_env.metric_name,
+            metric_unit=num_env.metric_unit,
+            metric_delta=metric_delta,
+            combined_metric_uncertainty=combined_unc,
+            effective_tolerance=effective_tol,
+            verdict=verdict,
+            reasons=tuple(reasons),
+            comparison_digest_sha256=comparison_digest,
+        )
 
 __all__ = [
-    "ABSTRACT_OR_REVIEW_ORIGINS",
-    "DIELECTRIC_ALLOWED_MECHANISMS",
-    "DIELECTRIC_MATERIALS",
-    "DL_CT_REQUIRES_GOVERNANCE",
-    "EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_ID",
+    "ALLOWED_EXPERIMENTAL_ORIGINS",
+    "BACKEND_ALLOWED_ORIGINS",
+    "DIELECTRIC_THZ_ALLOWED_MODES",
+    "DIMENSIONLESS",
+    "DIM_ATTENUATION_PER_LENGTH",
+    "DIM_FREQUENCY",
+    "DIM_TEMPERATURE",
+    "EMW_THZ_TOMOGRAPHY_CONTRACT_ID",
+    "EMW_THZ_TOMOGRAPHY_PHOTONICS_CONTRACT_IDS",
     "EMW_THZ_TOMOGRAPHY_PHOTONICS_PROFILE_ID",
     "EMW_THZ_TOMOGRAPHY_PHOTONICS_SCHEMA_VERSION",
-    "EVIDENCE_ORIGIN_TO_DATA_ORIGIN",
-    "EXPERIMENTAL_EVIDENCE_ORIGINS",
-    "FORBIDDEN_SOLVER_TOKENS_FOR_EXPERIMENT",
-    "FORBIDDEN_THZ_OPTICAL_MECHANISMS",
-    "IDENTIFIER_REGEX",
-    "LOOP_ID",
-    "MANDATORY_DISCLOSED_GAPS_BY_FRONT",
-    "METALLIC_ALLOWED_MECHANISMS",
-    "METALLIC_MATERIALS",
-    "NON_AUTHORITY_EVIDENCE_ORIGINS",
+    "EMW_THZ_WAVEGUIDE_QCL_CONTRACT_ID",
+    "EXPERIMENTAL_BACKENDS",
+    "FORBIDDEN_EXPERIMENTAL_ORIGINS",
+    "FORBIDDEN_PROMOTION_SOURCES",
+    "FORBIDDEN_SYNTHETIC_METADATA_TOKENS",
+    "FORBIDDEN_THZ_OPTICAL_PLASMON_MODES",
+    "FRONT_9_NARRATIVE_REVIEW_ENVELOPE",
+    "FRONT_9_NUMERICAL_BACKENDS",
+    "FRONT_10_NUMERICAL_BACKENDS",
+    "FRONT_10_POLYMER_ABSTRACT_ONLY_ENVELOPE",
+    "FRONT_11_NUMERICAL_BACKENDS",
+    "FRONT_11_VO2_QCL_ABSTRACT_SIM_ENVELOPE",
+    "FRONT_ALLOWED_BACKENDS",
+    "FRONT_EXPECTED_ENVELOPE_TYPE",
+    "FRONT_TO_CANONICAL_CONTRACT_ID",
+    "GHZ_TO_HZ_SCALE",
+    "METALLIC_THZ_ALLOWED_MODES",
+    "MIN_QUALIFIED_QCL_SMSR_DB",
+    "NON_METASURFACE_OPTICAL_TAXONOMIES",
+    "NON_QUALIFIED_TOMOGRAPHY_SCOPES",
+    "NUMERICAL_OR_THEORETICAL_BACKENDS",
+    "NUMERICAL_OR_THEORETICAL_ORIGINS",
     "PHYSICAL_MEASUREMENT_SYMBOL_TYPE",
     "PLACEHOLDER_STRINGS",
-    "REQUIRED_SEPARATION_LOOPS",
-    "STRICT_SEPARATION_FROM",
+    "PROTECTED_EMPIRICAL_CATEGORIES",
+    "ROOM_TEMPERATURE_THRESHOLD_K",
+    "SUPPORTED_METRIC_UNITS",
+    "SYNTHETIC_ORIGINS",
     "TARGET_EXTENSION",
-    "ThzAbstractReviewPromotionError",
-    "ThzDeclaredModality",
-    "ThzDeclaredOpticsClass",
-    "ThzDlCtArchitecture",
-    "ThzDlCtGovernanceError",
-    "ThzDlCtGovernanceSpec",
-    "ThzEvidenceOrigin",
-    "ThzModalityConflationError",
-    "ThzOpticsPhysicalType",
-    "ThzPhysicsTerminologySpec",
-    "ThzPolymerWaveguideSpec",
-    "ThzResonanceMechanism",
-    "ThzScopeBoundarySpec",
-    "ThzScopeBoundaryViolationError",
-    "ThzStructureMaterialClass",
-    "ThzTerminologyViolationError",
-    "ThzTomographyModalitySpec",
+    "THZ_BAND_MAX_THZ",
+    "THZ_BAND_MIN_THZ",
+    "THZ_TOMOGRAPHY_PHOTONICS_MAPPING_RULES",
+    "THZ_TO_HZ_SCALE",
+    "VO2_QCL_REFERENCE_CONTINUOUS_TUNING_GHZ",
+    "VO2_QCL_REFERENCE_DBR_DISCRETE_TUNING_GHZ",
+    "ThzMetasurfaceTomographyEnvelope",
+    "ThzPolymerWaveguideEnvelope",
     "ThzTomographyPhotonicsArtifact",
-    "ThzTomographyPhotonicsContractError",
-    "ThzTomographyPhotonicsEmissionResult",
-    "ThzTomographyPhotonicsEmitterProtocol",
+    "ThzTomographyPhotonicsBackend",
+    "ThzTomographyPhotonicsEnvelope",
     "ThzTomographyPhotonicsFront",
+    "ThzTomographyPhotonicsMapperProtocol",
+    "ThzTomographyPhotonicsMappingRule",
     "ThzTomographyPhotonicsValidator",
     "ThzTomographyPhotonicsValidatorProtocol",
-    "ThzTomographyPhysicalMechanism",
-    "ThzVo2QclSpec",
+    "ThzTomographyPhotonicsVvuqComparisonResult",
+    "ThzTomographyPhotonicsVvuqVerdict",
+    "Vo2TunedThzQclEnvelope",
+    "canonical_contract_id_for_front",
+    "canonicalize_jcs",
+    "resolve_canonical_contract_id",
+    "sha256_jcs_digest",
 ]
