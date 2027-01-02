@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -213,7 +217,38 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
             "scripts/verify_lake_module_coverage.py --package . "
             "--require-lean --require-canonical-manifest"
         )
-        for workflow_text in (formal_yml, monorepo_yml):
+        axiom_checker_re = re.compile(
+            r'AXIOMS_OUT="\$axioms_out"\s+python3\s+-\s+<<\'PY\'\n(.*?)\n\s*PY\b',
+            re.DOTALL,
+        )
+        valid_axioms_output = (
+            "'Boundary.BoundarySystem.cycle_reduces_stress' depends on axioms: "
+            "[propext, Classical.choice, Quot.sound]\n"
+            "'Boundary.agi_kernel_safety_margin_and_utility_drop_bounds' depends on axioms:\n"
+            "  [propext,\n"
+            "   Classical.choice,\n"
+            "   Quot.sound]\n"
+            "'LLM.cosine_self' does not depend on any axioms\n"
+        )
+        rejected_samples = {
+            "sorryAx": "'AGI.demo' depends on axioms: [propext, sorryAx]\n",
+            "Lean.ofReduceBool": (
+                "'AGI.demo' depends on axioms: [propext, Lean.ofReduceBool]\n"
+            ),
+            "Lean.trustCompiler": (
+                "'AGI.demo' depends on axioms: [propext, Lean.trustCompiler]\n"
+            ),
+            "non-standard": (
+                "'AGI.demo' depends on axioms: [propext, Custom.uncheckedAxiom]\n"
+            ),
+            "empty": "",
+            "unexpected-line": "warning: declaration uses 'sorry'\n",
+        }
+
+        for workflow_name, workflow_text in (
+            ("formal.yml", formal_yml),
+            ("monorepo-ci.yml", monorepo_yml),
+        ):
             self.assertIn(gate_cmd, workflow_text)
             self.assertLess(workflow_text.index(gate_cmd), workflow_text.index("lake build"))
             for module_import in (
@@ -237,7 +272,67 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
                 "#print axioms AacaA3LogisticConvexity.hessianQuadraticForm_pos_of_l2_pos",
                 workflow_text,
             )
-            self.assertIn("sorryAx", workflow_text)
+            for token in (
+                "propext",
+                "Classical.choice",
+                "Quot.sound",
+                "sorryAx",
+                "Lean.ofReduceBool",
+                "Lean.trustCompiler",
+            ):
+                self.assertIn(
+                    token,
+                    workflow_text,
+                    msg=f"{workflow_name} deve referenciar {token} no filtro de #print axioms",
+                )
+
+            match = axiom_checker_re.search(workflow_text)
+            self.assertIsNotNone(
+                match,
+                msg=f"{workflow_name} deve validar AXIOMS_OUT com validador Python fail-closed",
+            )
+            assert match is not None
+            checker_script = textwrap.dedent(match.group(1))
+
+            ok_res = subprocess.run(
+                [sys.executable, "-c", checker_script],
+                env={**os.environ, "AXIOMS_OUT": valid_axioms_output},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                ok_res.returncode,
+                0,
+                msg=f"{workflow_name} rejeitou axiomas padrão válidos: {ok_res.stderr}",
+            )
+
+            for case_name, sample in rejected_samples.items():
+                bad_res = subprocess.run(
+                    [sys.executable, "-c", checker_script],
+                    env={**os.environ, "AXIOMS_OUT": sample},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    bad_res.returncode,
+                    0,
+                    msg=f"{workflow_name} não rejeitou caso inválido '{case_name}'",
+                )
+
+        check_re = re.compile(r"^\s*#check\b", re.MULTILINE)
+        lean_dir = ROOT / "formal" / "lean-llm-agi"
+        offending_checks: list[str] = []
+        for lean_file in sorted(lean_dir.glob("*.lean")):
+            content = lean_file.read_text(encoding="utf-8")
+            if check_re.search(content):
+                offending_checks.append(lean_file.name)
+        self.assertEqual(
+            offending_checks,
+            [],
+            msg=f"Diretivas #check proibidas encontradas em formal/lean-llm-agi: {offending_checks}",
+        )
 
 
 if __name__ == "__main__":
