@@ -27,11 +27,12 @@ pub use billing::{
     build_stripe_usage_payload, commercial_plans, default_plan_catalog, hmac_sha256,
     is_entitled_status, is_valid_plan_tier, sign_stripe_webhook_payload,
     validate_stripe_hosted_url, verify_stripe_webhook_signature, BillingLedger, CommercialPlan,
-    LedgerMeterEvent, SettledInvoice, StripeBillingConfig, StripeBillingWebhookEvent,
-    StripeCheckoutConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
-    StripeWebhookInvoiceData, StripeWebhookKind, TenantBillingAccount, WebhookApplyOutcome,
-    ALLOWED_PLAN_TIERS, BILLING_ACCOUNT_SCHEMA, CLOUD_INVOICE_SCHEMA, DEFAULT_STRIPE_API_BASE_URL,
-    STRIPE_METER_EVENT_SCHEMA,
+    LedgerMeterEvent, ParsedStripeSignatureHeader, SettledInvoice, StripeBillingConfig,
+    StripeBillingWebhookEvent, StripeCheckoutConfig, StripeUsageEventData, StripeUsagePayload,
+    StripeWebhookEvent, StripeWebhookInvoiceData, StripeWebhookKind, TenantBillingAccount,
+    WebhookApplyOutcome, ALLOWED_PLAN_TIERS, BILLING_ACCOUNT_SCHEMA, CLOUD_INVOICE_SCHEMA,
+    DEFAULT_STRIPE_API_BASE_URL, MAX_STRIPE_SIGNATURE_HEADER_BYTES,
+    MAX_STRIPE_SIGNATURE_V1_ENTRIES, STRIPE_METER_EVENT_SCHEMA,
 };
 pub use broker::{
     BillingEventBroker, BrokerError, BrokerMessage, BrokerOutagePolicy, EntitlementCache,

@@ -12,7 +12,8 @@
 use arkhe_platform::{
     sign_oidc_jwt, sign_stripe_webhook_payload, BillingLedger, JwkEd25519, LedgerMeterEvent,
     OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
-    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount,
+    MAX_STRIPE_SIGNATURE_HEADER_BYTES, OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
     CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
@@ -2217,4 +2218,104 @@ async fn poisoned_billing_ledger_returns_http_503_and_worker_fails_closed_withou
     assert_eq!(report.flushed, 0);
     assert_eq!(report.failed, 1);
     assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn stripe_webhook_http_rejects_overflow_timestamps_duplicate_t_and_oversized_header() {
+    let webhook_secret = "whsec_hardening_http_test";
+    let (stripe_billing, stripe_checkout) = make_commercial_configs(webhook_secret);
+    let ledger = Arc::new(BillingLedger::new());
+    let mock_stripe = Arc::new(MockStripeClient::new(0));
+
+    let state = AppState {
+        cloud: CloudState {
+            stripe_billing: Some(stripe_billing),
+            stripe_checkout: Some(stripe_checkout),
+            stripe_client: Some(mock_stripe),
+            billing_ledger: Some(ledger.clone()),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let metrics = state.cloud.metrics.clone();
+    let addr = spawn_server(state).await;
+
+    let payload = serde_json::to_string(&json!({
+        "id": "evt_hardening_http_001",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "customer": "cus_hardening_acme",
+                "subscription": "sub_hardening_001",
+                "metadata": {
+                    "tenant_id": "acme-hardening",
+                    "plan_tier": "pro"
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let now = now_unix();
+    let valid_sig = sign_stripe_webhook_payload(webhook_secret, now, payload.as_bytes());
+    let min_sig = sign_stripe_webhook_payload(webhook_secret, i64::MIN, payload.as_bytes());
+    let wrap_ts = now.wrapping_sub(i64::MIN);
+    let wrap_sig = sign_stripe_webhook_payload(webhook_secret, wrap_ts, payload.as_bytes());
+    let dup_t_sig = format!("t={},{}", now - 1_000, valid_sig);
+    let oversized_sig = format!(
+        "{valid_sig},v0={}",
+        "a".repeat(MAX_STRIPE_SIGNATURE_HEADER_BYTES)
+    );
+
+    for (label, sig) in [
+        ("timestamp i64::MIN", min_sig),
+        ("timestamp now.wrapping_sub(i64::MIN)", wrap_sig),
+        ("campo t= duplicado", dup_t_sig),
+        ("cabeçalho acima do teto de bytes", oversized_sig),
+    ] {
+        let (status, body) = http_request(
+            &addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[
+                ("Content-Type", "application/json"),
+                ("Stripe-Signature", &sig),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "caso '{label}' deve retornar HTTP 401 (sem panic ou bypass), obteve status={status}, body={body}"
+        );
+        assert!(
+            ledger.get_account("acme-hardening").unwrap().is_none(),
+            "caso '{label}' não pode ativar a conta no ledger"
+        );
+    }
+
+    assert_eq!(
+        metrics.webhook_rejected.load(Ordering::Relaxed),
+        4,
+        "todos os 4 casos malformados devem incrementar webhook_rejected"
+    );
+
+    // Controle positivo: cabeçalho válido ativa o tenant normalmente.
+    let (status, body) = http_request(
+        &addr,
+        "POST",
+        "/v1/billing/webhooks/stripe",
+        &[
+            ("Content-Type", "application/json"),
+            ("Stripe-Signature", &valid_sig),
+        ],
+        &payload,
+    )
+    .await;
+    assert_eq!(status, 200, "webhook válido deve retornar 200, body={body}");
+    let acct = ledger
+        .get_account("acme-hardening")
+        .unwrap()
+        .expect("webhook válido deve ativar tenant");
+    assert_eq!(acct.status, "active");
 }
