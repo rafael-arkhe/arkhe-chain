@@ -718,8 +718,10 @@ pub(crate) fn verify_evidence_claim_bindings(
 }
 
 /// Garante que todas as chaves da tag Nostr `constraint_outcomes` estejam na forma canônica
-/// Unicode NFC (política fail-closed AACA F0.1; colisões NFC já são rejeitadas durante o
-/// parsing estrito em `from_strict_json_slice`).
+/// Unicode NFC (política fail-closed AACA F0.1).
+///
+/// Colisões Unicode NFC entre chaves distintas já são rejeitadas antecipadamente
+/// por `arkhe_core::from_strict_json_slice`.
 fn validate_nostr_constraint_outcomes_nfc(
     outcomes: &BTreeMap<String, VerificationOutcome>,
 ) -> Result<(), String> {

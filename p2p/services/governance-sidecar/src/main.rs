@@ -74,8 +74,10 @@ fn default_lease_ttl() -> u64 {
 }
 
 /// Valida que todas as chaves de um mapa de identidades estejam na forma canônica
-/// Unicode NFC (política fail-closed AACA F0.1; colisões NFC já são rejeitadas
-/// durante o parsing estrito em `from_strict_json_slice`).
+/// Unicode NFC (política fail-closed AACA F0.1).
+///
+/// Colisões Unicode NFC entre chaves distintas já são rejeitadas antecipadamente
+/// por `arkhe_core::from_strict_json_slice`.
 ///
 /// Complexidade: tempo linear `O(L_k)` no comprimento total das chaves e espaço `O(1)`.
 fn validate_nfc_key_map<V>(map: &HashMap<String, V>, field_name: &str) -> Result<(), String> {

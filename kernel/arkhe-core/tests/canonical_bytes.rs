@@ -131,17 +131,23 @@ fn strict_json_rejects_duplicate_keys_nfc_collisions_trailing_and_unknown_fields
         Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
     );
 
-    let nfd_then_nfc = "{\"cafe\u{0301}\":1,\"caf\u{00e9}\":2}";
+    let reversed_nfc_collision = "{\"cafe\u{0301}\":1,\"caf\u{00e9}\":2}";
     assert_eq!(
-        from_strict_json_slice::<serde_json::Value>(nfd_then_nfc.as_bytes()),
+        from_strict_json_slice::<serde_json::Value>(reversed_nfc_collision.as_bytes()),
         Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
     );
 
-    // Chave idêntica repetida (mesmo não-NFC) deve continuar reportando DuplicateKey.
-    let exact_nfd_dup = br#"{"cafe\u0301":1,"cafe\u0301":2}"#;
+    let nested_nfc_collision = "{\"outer\":{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}";
     assert_eq!(
-        from_strict_json_slice::<serde_json::Value>(exact_nfd_dup),
-        Err(StrictJsonError::DuplicateKey("cafe\u{0301}".to_string()))
+        from_strict_json_slice::<serde_json::Value>(nested_nfc_collision.as_bytes()),
+        Err(StrictJsonError::NfcKeyCollision("caf\u{00e9}".to_string()))
+    );
+
+    // Chave idêntica repetida (mesmo fora de NFC) continua reportando DuplicateKey.
+    let literal_nfd_dup = "{\"cafe\u{0301}\":1,\"cafe\u{0301}\":2}";
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(literal_nfd_dup.as_bytes()),
+        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
     );
 
     for non_finite in [

@@ -369,7 +369,8 @@ impl CanonicalEncode for WorkerExecutionRecord {
 }
 
 /// Erro retornado por [`from_strict_json_slice`] quando o JSON contém chaves
-/// duplicadas (literais, por escape Unicode ou colisão NFC) ou sintaxe/esquema inválidos.
+/// duplicadas (literais ou por escape Unicode), colisões Unicode NFC ou
+/// sintaxe/esquema inválidos.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StrictJsonError {
     #[error("chave JSON duplicada rejeitada em modo estrito: {0}")]
@@ -502,16 +503,13 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
         let mut seen: HashMap<String, String> = HashMap::new();
         while let Some(key) = map.next_key::<String>()? {
             let norm_key: String = key.nfc().collect();
-            if let Some(prev_key) = seen.get(&norm_key) {
-                let err = if prev_key == &key {
-                    StrictJsonError::DuplicateKey(key)
-                } else {
-                    StrictJsonError::NfcKeyCollision(norm_key)
-                };
-                *self.key_error = Some(err);
-                return Err(serde::de::Error::custom(
-                    "chave JSON duplicada ou colisão Unicode NFC",
-                ));
+            if let Some(existing_raw) = seen.get(&norm_key) {
+                if existing_raw == &key {
+                    *self.key_error = Some(StrictJsonError::DuplicateKey(norm_key));
+                    return Err(serde::de::Error::custom("chave JSON duplicada"));
+                }
+                *self.key_error = Some(StrictJsonError::NfcKeyCollision(norm_key));
+                return Err(serde::de::Error::custom("colisão Unicode NFC"));
             }
             seen.insert(norm_key, key);
             map.next_value_seed(StrictJsonKeyChecker {

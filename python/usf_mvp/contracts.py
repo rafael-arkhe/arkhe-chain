@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
@@ -282,6 +283,31 @@ def canonical_digest(obj: Any) -> str:
     else:
         raw = canonical_json_bytes(obj)
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+_STRICT_SHA256_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
+_STRICT_UNIFORM_SHA256_DIGEST_RE = re.compile(r"\Asha256:([0-9a-f])\1{63}\Z", re.ASCII)
+_STRICT_LOWER_HEX_RE = re.compile(r"\A[0-9a-f]+\Z", re.ASCII)
+
+
+def is_strict_sha256_digest(value: Any, *, reject_uniform: bool = True) -> bool:
+    """Valida estritamente ``sha256:<64-hex-minúsculo>`` sem newline final ou dígito não-ASCII."""
+    if not isinstance(value, str):
+        return False
+    if _STRICT_SHA256_DIGEST_RE.fullmatch(value) is None:
+        return False
+    if reject_uniform and _STRICT_UNIFORM_SHA256_DIGEST_RE.fullmatch(value) is not None:
+        return False
+    return True
+
+
+def is_strict_lower_hex(value: Any, *, length: int | None = None) -> bool:
+    """Valida estritamente hexadecimal ASCII minúsculo não vazio (e tamanho exato opcional)."""
+    if not isinstance(value, str):
+        return False
+    if length is not None and len(value) != length:
+        return False
+    return _STRICT_LOWER_HEX_RE.fullmatch(value) is not None
 
 
 @dataclass(frozen=True)

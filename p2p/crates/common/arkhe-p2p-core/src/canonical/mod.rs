@@ -605,10 +605,10 @@ mod tests {
         );
 
         // Chave idêntica repetida (mesmo fora de NFC) continua sendo DuplicateJsonKey.
-        let exact_nfd_dup = br#"{"cafe\u0301":1,"cafe\u0301":2}"#;
+        let literal_nfd_dup = "{\"cafe\u{0301}\":1,\"cafe\u{0301}\":2}";
         assert_eq!(
-            from_strict_json_slice::<serde_json::Value>(exact_nfd_dup),
-            Err(CanonicalError::DuplicateJsonKey("cafe\u{0301}".to_string()))
+            from_strict_json_slice::<serde_json::Value>(literal_nfd_dup.as_bytes()),
+            Err(CanonicalError::DuplicateJsonKey("caf\u{00e9}".to_string()))
         );
     }
 }
