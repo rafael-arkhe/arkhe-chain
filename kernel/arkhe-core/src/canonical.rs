@@ -4,7 +4,7 @@
 use crate::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use unicode_normalization::UnicodeNormalization;
 
@@ -384,18 +384,18 @@ pub enum StrictJsonError {
 /// recursivamente (incluindo escapes Unicode e colisões NFC) e bytes residuais,
 /// em paridade semântica com `arkhe_p2p_core::from_strict_json_slice`.
 pub fn from_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StrictJsonError> {
-    let mut duplicate_key: Option<String> = None;
+    let mut key_error: Option<StrictJsonError> = None;
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
 
     let scan_result = serde::de::DeserializeSeed::deserialize(
         StrictJsonKeyChecker {
-            duplicate_key: &mut duplicate_key,
+            key_error: &mut key_error,
         },
         &mut deserializer,
     );
 
-    if let Some(key) = duplicate_key {
-        return Err(StrictJsonError::DuplicateKey(key));
+    if let Some(err) = key_error {
+        return Err(err);
     }
     scan_result.map_err(|err| StrictJsonError::InvalidJson(err.to_string()))?;
     deserializer
@@ -406,7 +406,7 @@ pub fn from_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, St
 }
 
 struct StrictJsonKeyChecker<'a> {
-    duplicate_key: &'a mut Option<String>,
+    key_error: &'a mut Option<StrictJsonError>,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonKeyChecker<'_> {
@@ -488,7 +488,7 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         while seq
             .next_element_seed(StrictJsonKeyChecker {
-                duplicate_key: self.duplicate_key,
+                key_error: self.key_error,
             })?
             .is_some()
         {}
@@ -499,15 +499,23 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     where
         A: serde::de::MapAccess<'de>,
     {
-        let mut seen = HashSet::new();
+        let mut seen: HashMap<String, String> = HashMap::new();
         while let Some(key) = map.next_key::<String>()? {
             let norm_key: String = key.nfc().collect();
-            if !seen.insert(norm_key.clone()) {
-                *self.duplicate_key = Some(norm_key);
-                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            if let Some(prev_key) = seen.get(&norm_key) {
+                let err = if prev_key == &key {
+                    StrictJsonError::DuplicateKey(key)
+                } else {
+                    StrictJsonError::NfcKeyCollision(norm_key)
+                };
+                *self.key_error = Some(err);
+                return Err(serde::de::Error::custom(
+                    "chave JSON duplicada ou colisão Unicode NFC",
+                ));
             }
+            seen.insert(norm_key, key);
             map.next_value_seed(StrictJsonKeyChecker {
-                duplicate_key: self.duplicate_key,
+                key_error: self.key_error,
             })?;
         }
         Ok(())
