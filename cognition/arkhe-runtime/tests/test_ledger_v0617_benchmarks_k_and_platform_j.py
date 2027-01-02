@@ -717,6 +717,62 @@ def test_cli_fs_type_override_cannot_forge_g9_promotable_or_signed_attestation(
         assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in probe_neg.blocking_reasons
 
 
+def test_detect_native_filesystem_type_darwin_uses_df_posix_and_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No macOS (``darwin``), usa ``df -P`` + ``mount`` (nunca ``df -T``, que é filtro no BSD)."""
+    import subprocess
+
+    seen_cmds: list[list[str]] = []
+    mount_table = (
+        "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n"
+        "devfs on /dev (devfs, local, nobrowse)\n"
+        "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)\n"
+        "//runner@nas/My Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by runner)\n"
+    )
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        check: bool = False,
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del check, capture_output, text, timeout
+        seen_cmds.append(list(cmd))
+        assert "-T" not in cmd, "BSD df -T filtra por tipo e não imprime coluna de filesystem"
+        if cmd[:2] == ["df", "-P"]:
+            if "smb_case" in cmd[2]:
+                stdout = (
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    "//runner@nas/My Share 10000 5000 5000 50% /Volumes/My Share\n"
+                )
+            else:
+                stdout = (
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    "/dev/disk3s5 965595304 123456789 800000000 14% /System/Volumes/Data\n"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd == ["mount"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=mount_table, stderr="")
+        raise AssertionError(f"Comando inesperado: {cmd!r}")
+
+    monkeypatch.setattr(bp_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(bp_mod.subprocess, "run", _fake_run)
+
+    apfs_dir = tmp_path / "apfs_case"
+    apfs_dir.mkdir()
+    assert detect_native_filesystem_type(str(apfs_dir)) == "apfs"
+
+    smb_dir = tmp_path / "smb_case"
+    smb_dir.mkdir()
+    assert detect_native_filesystem_type(str(smb_dir)) == "smbfs"
+    assert any(cmd[:2] == ["df", "-P"] for cmd in seen_cmds)
+    assert ["mount"] in seen_cmds
+
+
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:
     """Garante ausência total de ``assert`` em ``homologation.py`` e ``benchmarks_and_platform_j.py``."""
     for mod in (hom_mod, bp_mod):
