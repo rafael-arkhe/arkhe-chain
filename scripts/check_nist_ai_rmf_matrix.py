@@ -303,7 +303,20 @@ def _validate_repo_relative_path(
         )
         return
 
-    path_str = raw_path.strip()
+    if raw_path != raw_path.strip() or any(ch in raw_path for ch in ("\n", "\r")):
+        violations.append(
+            MatrixViolation(
+                code=ERR_MATRIX_SCHEMA_VIOLATION,
+                path=field_path,
+                message=(
+                    "Caminho de artefato local não pode conter espaços nas extremidades "
+                    f"ou quebras de linha ('\\n'/'\\r'): {raw_path!r}."
+                ),
+            )
+        )
+        return
+
+    path_str = raw_path
     if "\\" in path_str or path_str.startswith("/") or ":" in path_str.split("/", 1)[0]:
         violations.append(
             MatrixViolation(
