@@ -29,29 +29,38 @@ import (
 //   - Mantém PARSERS_NOT_AUTHORIZED = true e IMPLEMENTATION_NOT_AUTHORIZED = true.
 
 const (
-	polyglotCborPackageID              = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
-	polyglotCborDraftStatus            = "FIXTURE_PACKAGE_DRAFT"
-	polyglotCborSSOTRepo               = "rafael-arkhe/arkhe-os"
-	polyglotCborSSOTRef                = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
-	polyglotCborMaxProfileDepth        = 32
-	polyglotCborMaxSyntaxDepth         = 64
-	polyglotCborMaxTimestampMS         = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
-	polyglotFrameMagic                 = "ARKHEIPC"
-	polyglotFrameDomain                = "ARKHE:POLYGLOT:FRAME:V1\x00"
-	polyglotFrameHeaderLen             = 84
-	polyglotFrameDigestLen             = 32
-	polyglotFrameMaxPayloadLen         = 16_777_216
-	polyglotMaxExtensions              = 32
-	polyglotMaxCausalParents           = 256
-	polyglotGolden289BHex              = "aa63736571182a646d657461a3016861726b68652d6f73026d706f6c79676c6f742d76302e3103850017181819010020646e6f7465784761726b68652d706f6c79676c6f742d63626f722d6331346e2d312d676f6c64656e2d78787878787878787878787878787878787878787878787878787878787878787878787878656964313238500194b1a0000170008000000000000001667375627365746f414f532d43424f522d4331344e2d316770726f66696c657141524b48452d43424f522d4331344e2d3167756e69636f64656631382e302e30696469676573743235365820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9696e65675f636865636b27696e66635f70726f62656a636166c3a92dd788d789"
-	polyglotGolden289BSHA256           = "01cb27e2171a5be1854115207f007889d608f2cdf5a1dd5cb63d623fe4a80aab"
-	polyglotGoldenAOSIntOnly289BHex    = "ad0001017141524b48452d43424f522d4331344e2d31026f414f532d43424f522d4331344e2d31036631382e302e3004782352454a4543545f4e4f4e5f4e46435f4e455645525f4155544f5f4e4f524d414c495a4505500194b1a0000170008000000000000001065820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9075820256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a081b0000019b6c8df000098365636166c3a96661c3a7c3a36f6d7665726966696361c3a7c3a36f0aa3017541524b48452d414f532d415554482d3030312d763102f503f520781b4144522d41524b48452d504f4c59474c4f542d4331344e2d3030312770454432353531395f505552455f414144"
-	polyglotGoldenAOSIntOnly289BSHA256 = "644ca4e8f0b91efa53e2f14f89a414f4e327eef6707f6b775fb04526aea53015"
-	polyglotGoldenIPC153BHex           = "41524b4845495043000100000000005400000000000000250194b1a0000170008000000000000101000000010194b1a00001700080000000000002010194b1a00001700080000000000000010000000000000001a40101026770696e673132330365636166c3a9045000112233445566778899aabbccddeeffc92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
-	polyglotGoldenIPC153BSHA256        = "5c937afd22227f75a39dcb9b112626e526e2a203eb1faa303f62e48b120754c2"
-	polyglotGoldenIPC153BDigest        = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
-	polyglotUCD18NormBaseVersion       = "15.0.0"
-	polyglotUCD18ScalarTableSHA256     = "5760e05e245a7f8e776477895af94f3db2c668f1c74f2ddae9b070158debf558"
+	polyglotCborPackageID          = "ARKHE-POLYGLOT-CBOR-CONFORMANCE-CORPUS-v0.1"
+	polyglotCborDraftStatus        = "FIXTURE_PACKAGE_DRAFT"
+	polyglotCborSSOTRepo           = "rafael-arkhe/arkhe-os"
+	polyglotCborSSOTRef            = "rafael-arkhe/arkhe-os@4ab6eee11fc2bece1c83c6a1d3c98ac86a611252"
+	polyglotCborMaxProfileDepth    = 32
+	polyglotCborMaxSyntaxDepth     = 64
+	polyglotCborMaxTimestampMS     = uint64(4_102_444_800_000) // 2100-01-01T00:00:00Z
+	polyglotFrameMagic             = "ARKHEIPC"
+	polyglotFrameDomain            = "ARKHE:POLYGLOT:FRAME:V1\x00"
+	polyglotFrameHeaderLen         = 84
+	polyglotFrameDigestLen         = 32
+	polyglotFrameMaxPayloadLen     = 16_777_216
+	polyglotMaxExtensions          = 32
+	polyglotMaxCausalParents       = 256
+	polyglotGolden289BHex          = "aa63736571182a646d657461a3016861726b68652d6f73026d706f6c79676c6f742d76302e3103850017181819010020646e6f7465784761726b68652d706f6c79676c6f742d63626f722d6331346e2d312d676f6c64656e2d78787878787878787878787878787878787878787878787878787878787878787878787878656964313238500194b1a0000170008000000000000001667375627365746f414f532d43424f522d4331344e2d316770726f66696c657141524b48452d43424f522d4331344e2d3167756e69636f64656631382e302e30696469676573743235365820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9696e65675f636865636b27696e66635f70726f62656a636166c3a92dd788d789"
+	polyglotGolden289BSHA256       = "01cb27e2171a5be1854115207f007889d608f2cdf5a1dd5cb63d623fe4a80aab"
+	polyglotGoldenIPC153BHex       = "41524b4845495043000100000000005400000000000000250194b1a0000170008000000000000101000000010194b1a00001700080000000000002010194b1a00001700080000000000000010000000000000001a40101026770696e673132330365636166c3a9045000112233445566778899aabbccddeeffc92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
+	polyglotGoldenIPC153BSHA256    = "5c937afd22227f75a39dcb9b112626e526e2a203eb1faa303f62e48b120754c2"
+	polyglotGoldenIPC153BDigest    = "c92514043186bf5629da2b5a47aa7688afe5b2768772eefbde81bf68276471ea"
+	polyglotUCD18NormBaseVersion   = "15.0.0"
+	polyglotUCD18ScalarTableSHA256 = "5760e05e245a7f8e776477895af94f3db2c668f1c74f2ddae9b070158debf558"
+)
+
+// Fixture sintético local de compatibilidade int_only (289B, SHA-256 644ca4e8...):
+// NÃO é um golden vector oficial do SSOT (GV-ARKHE-CBOR-C14N-1-289B-001 foi
+// consolidado exclusivamente em 01cb27e2... em rafael-arkhe/arkhe-os#981 /
+// arkhe-os@4ab6eee). Mantido apenas para regressão local de round-trip canônico
+// no subperfil estrito AOS-CBOR-C14N-1 (chaves inteiras) e no superconjunto
+// ARKHE-CBOR-C14N-1.
+const (
+	localSyntheticAOSIntOnly289BHex    = "ad0001017141524b48452d43424f522d4331344e2d31026f414f532d43424f522d4331344e2d31036631382e302e3004782352454a4543545f4e4f4e5f4e46435f4e455645525f4155544f5f4e4f524d414c495a4505500194b1a0000170008000000000000001065820110134b26873862fa06f6996bf3e7d6bd57211825128ff80b046c24b451ffea9075820256f2b8b2afe6ff326b3b443f5cdafdbcd544a81273b2213b8dd09fd1b924a5a081b0000019b6c8df000098365636166c3a96661c3a7c3a36f6d7665726966696361c3a7c3a36f0aa3017541524b48452d414f532d415554482d3030312d763102f503f520781b4144522d41524b48452d504f4c59474c4f542d4331344e2d3030312770454432353531395f505552455f414144"
+	localSyntheticAOSIntOnly289BSHA256 = "644ca4e8f0b91efa53e2f14f89a414f4e327eef6707f6b775fb04526aea53015"
 )
 
 type cborProfile uint8
@@ -1389,34 +1398,38 @@ func TestArkhePolyglotCborCorpusConformance(t *testing.T) {
 			t.Fatalf("GOLDEN-289B deveria falhar com ERR_CBOR_NON_INTEGER_MAP_KEY em AOS-CBOR-C14N-1, obtido %v", err)
 		}
 
-		// Golden vector 289B int_only (GV-ARKHE-CBOR-C14N-1-289B-001, 644ca4e8...):
+		// Fixture sintético local de compatibilidade int_only (289B, 644ca4e8...):
+		// não reivindica o ID oficial GV-ARKHE-CBOR-C14N-1-289B-001 (consolidado em 01cb27e2...);
 		// deve validar com round-trip canônico em cborProfileAOS e no superconjunto cborProfileArkhe.
-		g289AOSRaw, err := hex.DecodeString(polyglotGoldenAOSIntOnly289BHex)
+		if localSyntheticAOSIntOnly289BSHA256 == polyglotGolden289BSHA256 {
+			t.Fatalf("fixture sintético local int_only 289B não pode colidir com o golden vector oficial 01cb27e2")
+		}
+		synth289AOSRaw, err := hex.DecodeString(localSyntheticAOSIntOnly289BHex)
 		if err != nil {
-			t.Fatalf("hex inválido em GV-ARKHE-CBOR-C14N-1-289B-001: %v", err)
+			t.Fatalf("hex inválido no fixture sintético local int_only 289B: %v", err)
 		}
-		if len(g289AOSRaw) != 289 {
-			t.Fatalf("tamanho esperado=289 em GV-ARKHE-CBOR-C14N-1-289B-001, obtido=%d", len(g289AOSRaw))
+		if len(synth289AOSRaw) != 289 {
+			t.Fatalf("tamanho esperado=289 no fixture sintético local int_only 289B, obtido=%d", len(synth289AOSRaw))
 		}
-		g289AOSSum := sha256.Sum256(g289AOSRaw)
-		if hex.EncodeToString(g289AOSSum[:]) != polyglotGoldenAOSIntOnly289BSHA256 {
-			t.Fatalf("SHA-256 divergente em GV-ARKHE-CBOR-C14N-1-289B-001")
+		synth289AOSSum := sha256.Sum256(synth289AOSRaw)
+		if hex.EncodeToString(synth289AOSSum[:]) != localSyntheticAOSIntOnly289BSHA256 {
+			t.Fatalf("SHA-256 divergente no fixture sintético local int_only 289B")
 		}
-		decoded289AOS, err := decodeDeterministicCBOR(g289AOSRaw, cborProfileAOS)
+		decodedSynth289AOS, err := decodeDeterministicCBOR(synth289AOSRaw, cborProfileAOS)
 		if err != nil {
-			t.Fatalf("GV-ARKHE-CBOR-C14N-1-289B-001 falhou em AOS-CBOR-C14N-1: %v", err)
+			t.Fatalf("fixture sintético local int_only 289B falhou em AOS-CBOR-C14N-1: %v", err)
 		}
-		reenc289AOS, err := encodeDeterministicCBOR(decoded289AOS, cborProfileAOS, 0)
-		if err != nil || !bytes.Equal(reenc289AOS, g289AOSRaw) {
-			t.Fatalf("Encode_Go(x) diverge em GV-ARKHE-CBOR-C14N-1-289B-001 (AOS-CBOR-C14N-1): %v", err)
+		reencSynth289AOS, err := encodeDeterministicCBOR(decodedSynth289AOS, cborProfileAOS, 0)
+		if err != nil || !bytes.Equal(reencSynth289AOS, synth289AOSRaw) {
+			t.Fatalf("Encode_Go(x) diverge no fixture sintético local int_only 289B (AOS-CBOR-C14N-1): %v", err)
 		}
-		decoded289Arkhe, err := decodeDeterministicCBOR(g289AOSRaw, cborProfileArkhe)
+		decodedSynth289Arkhe, err := decodeDeterministicCBOR(synth289AOSRaw, cborProfileArkhe)
 		if err != nil {
-			t.Fatalf("GV-ARKHE-CBOR-C14N-1-289B-001 falhou no superconjunto ARKHE-CBOR-C14N-1: %v", err)
+			t.Fatalf("fixture sintético local int_only 289B falhou no superconjunto ARKHE-CBOR-C14N-1: %v", err)
 		}
-		reenc289Arkhe, err := encodeDeterministicCBOR(decoded289Arkhe, cborProfileArkhe, 0)
-		if err != nil || !bytes.Equal(reenc289Arkhe, g289AOSRaw) {
-			t.Fatalf("Encode_Go(x) diverge em GV-ARKHE-CBOR-C14N-1-289B-001 (ARKHE-CBOR-C14N-1): %v", err)
+		reencSynth289Arkhe, err := encodeDeterministicCBOR(decodedSynth289Arkhe, cborProfileArkhe, 0)
+		if err != nil || !bytes.Equal(reencSynth289Arkhe, synth289AOSRaw) {
+			t.Fatalf("Encode_Go(x) diverge no fixture sintético local int_only 289B (ARKHE-CBOR-C14N-1): %v", err)
 		}
 
 		gIPCRaw, err := hex.DecodeString(polyglotGoldenIPC153BHex)
