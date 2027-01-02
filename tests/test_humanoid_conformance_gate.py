@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import importlib.util
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1750,6 +1752,9 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             REPO_ROOT / "scripts" / "conformance_attestation.py",
             REPO_ROOT / "scripts" / "consolidate_humanoid_conformance.py",
             REPO_ROOT / "scripts" / "fetch_oidc_attestations.py",
+            REPO_ROOT / "scripts" / "generate_humanoid_conformance_audits.py",
+            REPO_ROOT / "scripts" / "generate_live_humanoid_reports.py",
+            REPO_ROOT / "scripts" / "sim_mujoco_hil.py",
         )
         violations: list[str] = []
 
@@ -1781,6 +1786,12 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     else enclosing_fn
                 )
+                if isinstance(node, ast.Assert):
+                    violations.append(
+                        f"{script_path.name}:{node.lineno}: instrução assert proibida "
+                        f"em {current_fn or '<module>'} (removida sob python3 -O; "
+                        "use exceção explícita)"
+                    )
                 if isinstance(node, ast.Call):
                     func = node.func
                     json_kind: str | None = None
@@ -1844,8 +1855,137 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "Violações de JSON estrito AACA/F0.1 detectadas via AST:\n" + "\n".join(violations),
+            "Violações de JSON estrito AACA/F0.1 ou assert em runtime detectadas via AST:\n"
+            + "\n".join(violations),
         )
+
+    def _load_generate_live_humanoid_reports_module(self) -> types.ModuleType:
+        if _HAS_ARKHE_RUNTIME_GATE:
+            import generate_live_humanoid_reports as live_reports  # noqa: PLC0415
+
+            return live_reports
+
+        module_path = REPO_ROOT / "scripts" / "generate_live_humanoid_reports.py"
+        spec = importlib.util.spec_from_file_location(
+            "_isolated_generate_live_humanoid_reports",
+            module_path,
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        fake_runtime = types.ModuleType("arkhe_runtime")
+        fake_gate = types.ModuleType("arkhe_runtime.gate")
+        fake_gate.REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
+        fake_gate.MetacognitiveGate = object
+        fake_gate.SelfImprovementProposal = object
+        fake_gate.compute_weights_hash = lambda _weights: "0" * 64
+        with mock.patch.dict(
+            sys.modules,
+            {"arkhe_runtime": fake_runtime, "arkhe_runtime.gate": fake_gate},
+        ):
+            spec.loader.exec_module(module)
+        return module
+
+    def test_generate_live_humanoid_reports_rejects_duplicate_keys_and_non_finite_aae_report(
+        self,
+    ) -> None:
+        live_reports = self._load_generate_live_humanoid_reports_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            invalid_cases = [
+                (
+                    "duplicate_keys",
+                    '{"invariants": [], "overall_status": "PASS", "overall_status": "FAIL"}',
+                ),
+                (
+                    "nan_constant",
+                    '{"invariants": [{"id": "AAE-1", "latency_us": NaN}]}',
+                ),
+                (
+                    "infinity_constant",
+                    '{"invariants": [{"id": "AAE-1", "latency_us": Infinity}]}',
+                ),
+                (
+                    "float_overflow",
+                    '{"invariants": [{"id": "AAE-1", "latency_us": 1e309}]}',
+                ),
+            ]
+            for label, raw_json in invalid_cases:
+                with self.subTest(case=label):
+                    src = tmp_dir / f"aae_bad_{label}.json"
+                    dst = tmp_dir / f"aae_out_{label}.json"
+                    src.write_text(raw_json, encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        live_reports._copy_external_aae_report(src, dst)
+                    self.assertIn("FAIL_CLOSED", str(ctx.exception))
+                    self.assertFalse(dst.exists())
+
+            valid_src = tmp_dir / "aae_valid.json"
+            valid_dst = tmp_dir / "aae_valid_out.json"
+            valid_src.write_text(
+                '{"invariants": [{"id": "AAE-1", "status": "PASS"}]}',
+                encoding="utf-8",
+            )
+            live_reports._copy_external_aae_report(valid_src, valid_dst)
+            copied = att.loads_strict_json(valid_dst.read_text(encoding="utf-8"))
+            self.assertEqual(copied["invariants"][0]["verification_mode"], "REAL_PIPELINE")
+
+    def test_generate_humanoid_conformance_audits_rejects_non_finite_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for label, bad_float in (("nan", float("nan")), ("inf", float("inf"))):
+                with self.subTest(surface="main_dumps", case=label):
+                    out_dir = tmp_dir / f"out_{label}"
+                    bad_report = {
+                        "overall_status": "PASS",
+                        "metrics": {"p99_us": bad_float},
+                    }
+                    with (
+                        mock.patch.object(audit_gen, "resolve_git_head_sha", return_value="a" * 40),
+                        mock.patch.object(
+                            audit_gen, "utc_now_iso", return_value="2026-12-13T16:00:00Z"
+                        ),
+                        mock.patch.object(
+                            audit_gen, "generate_aae_report", return_value=bad_report
+                        ),
+                    ):
+                        with self.assertRaises(ValueError):
+                            audit_gen.main(["--output-dir", str(out_dir), "--components", "aae"])
+                    self.assertFalse((out_dir / "aae_conformance_report.json").exists())
+
+            for label, raw_json in (
+                (
+                    "duplicate_keys",
+                    '{"overall_status": "PASS", "overall_status": "FAIL"}',
+                ),
+                (
+                    "nan_constant",
+                    '{"overall_status": "PASS", "latency_ms": NaN}',
+                ),
+            ):
+                with self.subTest(surface="perception_loads", case=label):
+                    out_dir = tmp_dir / f"perception_{label}"
+
+                    def _fake_run_cmd(
+                        cmd: list[str],
+                        *_args: object,
+                        _payload: str = raw_json,
+                        **_kwargs: object,
+                    ) -> tuple[bool, str]:
+                        output_dir_idx = cmd.index("--output-dir") + 1
+                        report_path = (
+                            Path(cmd[output_dir_idx]) / "perception_conformance_report.json"
+                        )
+                        report_path.write_text(_payload, encoding="utf-8")
+                        return True, "ok"
+
+                    with (
+                        mock.patch.object(audit_gen.shutil, "which", return_value="/usr/bin/cargo"),
+                        mock.patch.object(audit_gen, "_run_cmd", side_effect=_fake_run_cmd),
+                    ):
+                        with self.assertRaises(ValueError) as ctx:
+                            audit_gen.generate_perception_report("a" * 40, out_dir)
+                    self.assertIn("FAIL_CLOSED", str(ctx.exception))
 
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):

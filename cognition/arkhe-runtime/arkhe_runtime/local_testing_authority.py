@@ -514,7 +514,8 @@ class LocalAuthorityAdapter:
         )
 
 
-assert isinstance(LocalAuthorityAdapter(), AuthorityProvider)
+if not isinstance(LocalAuthorityAdapter(), AuthorityProvider):
+    raise TypeError("LocalAuthorityAdapter deve satisfazer o protocolo AuthorityProvider")
 
 
 class LocalReceiptIssuer:

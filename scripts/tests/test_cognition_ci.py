@@ -16,6 +16,7 @@ import cognition_ci as ci
 COGNITION_SCRIPTS_FOR_STRICT_JSON_AST_GUARD: tuple[str, ...] = (
     "scripts/cognition_ci.py",
     "scripts/cognition_conformance.py",
+    "scripts/cognitive_pilot.py",
 )
 
 
@@ -274,6 +275,16 @@ class CognitionEvidenceTests(unittest.TestCase):
         )
         self.assertIn("work/arc-agi-3", conformance_text)
         self.assertIn("test_feedback_ablation.py", conformance_text)
+        self.assertIn("unittest", conformance_text)
+        self.assertIn("discover", conformance_text)
+
+    def test_cognition_conformance_runs_cognitive_pilot_suite(self):
+        conformance_text = (ci.ROOT / "scripts/cognition_conformance.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"-O"', conformance_text)
+        self.assertIn('"tests"', conformance_text)
+        self.assertIn("test_cognitive_pilot.py", conformance_text)
         self.assertIn("unittest", conformance_text)
         self.assertIn("discover", conformance_text)
 

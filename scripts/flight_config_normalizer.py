@@ -563,6 +563,8 @@ def normalize_diff_all(
     features_enabled: set[str] = set()
     features_disabled: set[str] = set()
     motor_protocol: str | None = None
+    bf_serialrx_provider: str | None = None
+    inav_serialrx_provider: str | None = None
     battery: dict[str, Any] = {}
 
     for line_no, line in enumerate(raw_text.splitlines(), start=1):
@@ -593,8 +595,14 @@ def normalize_diff_all(
             receiver["aux_channel_order"] = aux_channel_order
         elif directive == "set":
             key, value = _parse_set_directive(stripped, line_no)
-            if key in {"serialrx_provider", "rx_serial_provider"}:
-                receiver["protocol"] = value.upper()
+            if key == "serialrx_provider":
+                normalized_provider = value.upper()
+                bf_serialrx_provider = normalized_provider
+                inav_serialrx_provider = normalized_provider
+            elif key == "rx_serial_provider":
+                # Alias exclusivo do iNav; Betaflight exige estritamente `serialrx_provider`
+                # em paridade 1:1 com `arkhe-fpv-gate` (`BF_SERIALRX_PROVIDER`).
+                inav_serialrx_provider = value.upper()
             elif key == "motor_pwm_protocol":
                 motor_protocol = value.upper()
             elif key == "failsafe_procedure":
@@ -631,6 +639,12 @@ def normalize_diff_all(
         raise FlightConfigNormalizationError(
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
         )
+
+    resolved_protocol = (
+        bf_serialrx_provider if firmware["family"] == "Betaflight" else inav_serialrx_provider
+    )
+    if resolved_protocol is not None:
+        receiver["protocol"] = resolved_protocol
 
     if "RX_SERIAL" in features_disabled:
         raise FlightConfigNormalizationError(
@@ -857,6 +871,13 @@ def _validate_crossfield_invariants(fc_payload: Any, prefix: str = "") -> list[s
             for idx, entry in enumerate(additional):
                 if not isinstance(entry, dict):
                     continue
+                mode_name = entry.get("mode_name")
+                if isinstance(mode_name, str) and mode_name.strip().upper() == "ARM":
+                    violations.append(
+                        f"{prefix}modes.additional_modes.{idx}.mode_name: "
+                        "modo ARM duplicado em additional_modes é proibido "
+                        "(ARM deve ser declarado exclusivamente em modes.arm)"
+                    )
                 start = entry.get("range_start")
                 end = entry.get("range_end")
                 if isinstance(start, float):

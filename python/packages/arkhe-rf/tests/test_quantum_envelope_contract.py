@@ -949,3 +949,81 @@ def test_optional_qiskit_imports_use_importorskip() -> None:
         "Imports diretos de qiskit/qiskit_aer quebram o perfil leve `arkhe-rf-tests`; "
         f"use `pytest.importorskip(...)`: {direct_imports}"
     )
+
+
+# ----------------- paridade F0.1 / RFC 3339 ASCII / surrogates ------------
+
+
+def test_rejects_nfc_colliding_keys_in_payload_f01() -> None:
+    """Paridade F0.1 Python↔Rust: colisão de chaves JSON após normalização NFC falha fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+    )
+
+    env = _valid_envelope()
+    env["payload"] = {"caf\u00e9": 1, "cafe\u0301": 2}
+    _resign(env)
+    raw_json = json.dumps(env, ensure_ascii=False)
+
+    with pytest.raises(QuantumEnvelopeError, match="NFC"):
+        parse_quantum_envelope_json(raw_json, schema_path=SCHEMA_PATH)
+
+
+def test_rejects_non_ascii_unicode_digits_in_rfc3339_timestamps(tmp_path: Path) -> None:
+    """Paridade Python↔Rust e JSON Schema: dígitos Unicode não-ASCII em RFC 3339 falham fechado."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    arabic_indic_ts = "٢٠٢٧-٠١-٠٢T١٢:٠٠:٠٠Z"
+    schema_validator = jsonschema.Draft202012Validator(_load_schema())
+    absent_schema = tmp_path / "absent-schema.json"
+
+    # 1. calibration_timestamp com dígitos arábicos-índicos
+    bad_cal = _valid_envelope(
+        execution_regime="local_aer_noisy",
+        provider="qiskit_aer_simulator",
+        noise_model_applied=True,
+        calibration_timestamp=arabic_indic_ts,
+    )
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(bad_cal)
+    with pytest.raises(QuantumEnvelopeError, match="calibration_timestamp"):
+        validate_quantum_execution_envelope(bad_cal, schema_path=absent_schema)
+    with pytest.raises(QuantumEnvelopeError, match="calibration_timestamp"):
+        parse_quantum_envelope_json(json.dumps(bad_cal, ensure_ascii=False), schema_path=SCHEMA_PATH)
+
+    # 2. provenance_signature.signed_at com dígitos arábicos-índicos
+    bad_signed = _valid_envelope()
+    bad_signed["provenance_signature"]["signed_at"] = arabic_indic_ts
+    with pytest.raises(jsonschema.ValidationError):
+        schema_validator.validate(bad_signed)
+    with pytest.raises(QuantumEnvelopeError, match="signed_at"):
+        validate_quantum_execution_envelope(bad_signed, schema_path=absent_schema)
+    with pytest.raises(QuantumEnvelopeError, match="signed_at"):
+        parse_quantum_envelope_json(json.dumps(bad_signed, ensure_ascii=False), schema_path=SCHEMA_PATH)
+
+
+def test_rejects_lone_surrogate_with_typed_quantum_envelope_error() -> None:
+    """Paridade Python↔Rust: lone surrogate `\\ud800` levanta QuantumEnvelopeError, nunca UnicodeEncodeError."""
+    from arkhe_rf.quantum_envelope import (
+        QuantumEnvelopeError,
+        parse_quantum_envelope_json,
+        validate_quantum_execution_envelope,
+    )
+
+    base = _valid_envelope()
+    base["payload"] = {"marker": "__SURROGATE_PLACEHOLDER__"}
+    _resign(base)
+    raw_with_surrogate = json.dumps(base).replace("__SURROGATE_PLACEHOLDER__", "\\ud800")
+
+    with pytest.raises(QuantumEnvelopeError, match="surrogate"):
+        parse_quantum_envelope_json(raw_with_surrogate, schema_path=SCHEMA_PATH)
+
+    direct_env = _valid_envelope()
+    direct_env["payload"] = {"marker": "\ud800"}
+    with pytest.raises(QuantumEnvelopeError, match="surrogate"):
+        validate_quantum_execution_envelope(direct_env, schema_path=SCHEMA_PATH)
