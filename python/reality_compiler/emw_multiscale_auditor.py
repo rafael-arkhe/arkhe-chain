@@ -90,6 +90,8 @@ class TestMatrixType(str, Enum):
     estruturais qualificados em ambiente operacional.
     """
 
+    __test__ = False
+
     UNSPECIFIED_SIMULATION = "unspecified_simulation"
     PARAFFIN_LAB_COMPOSITE = "paraffin_lab_composite"
     EPOXY_LAB_COUPON = "epoxy_lab_coupon"
@@ -405,6 +407,13 @@ _SIMULATION_COMMENT_TOKENS: tuple[str, ...] = (
     "synthetic",
 )
 
+_PARAFFIN_BENCH_COMMENT_TOKENS: tuple[str, ...] = (
+    "paraffin",
+    "parafina",
+    "fcn@cas",
+    "wax",
+)
+
 
 def _parse_finite_float(raw: str, context: str) -> float:
     try:
@@ -434,6 +443,17 @@ def _detect_simulation_hint(comments: Sequence[str]) -> bool:
     joined = " ".join(comments).lower()
     for token in _SIMULATION_COMMENT_TOKENS:
         if re.search(rf"\b{re.escape(token)}\b", joined):
+            return True
+    return False
+
+
+def _detect_paraffin_bench_hint(comments: Sequence[str]) -> bool:
+    joined = " ".join(comments).lower()
+    for token in _PARAFFIN_BENCH_COMMENT_TOKENS:
+        if "@" in token:
+            if token in joined:
+                return True
+        elif re.search(rf"\b{re.escape(token)}\b", joined):
             return True
     return False
 
@@ -585,6 +605,7 @@ def parse_touchstone_s2p(
         "format": data_format,
         "reference_impedance_ohm": ref_impedance_ohm,
         "simulation_hint_in_comments": _detect_simulation_hint(comments),
+        "paraffin_bench_hint_in_comments": _detect_paraffin_bench_hint(comments),
         "comment_count": len(comments),
     }
     return tuple(rows), metadata
@@ -756,6 +777,7 @@ def parse_cst_fem_csv(
         "delimiter": delimiter,
         "columns": list(norm_headers),
         "has_s21_column": has_s21,
+        "paraffin_bench_hint_in_comments": _detect_paraffin_bench_hint(comments),
         "comment_count": len(comments),
     }
     return tuple(rows), metadata
@@ -1101,12 +1123,62 @@ class EmwMultiscaleAuditor:
             violations.append(rozanov_msg)
 
         is_synthetic = origin in SYNTHETIC_ORIGINS
+        paraffin_hint = bool(parser_metadata.get("paraffin_bench_hint_in_comments"))
+        emw_i05_violations: list[str] = []
+
+        # EMW-I05: VNA em parafina de bancada != revestimento estrutural qualificado em ambiente operacional
+        if spec.claim_operational_qualification:
+            if is_synthetic:
+                emw_i05_violations.append(
+                    "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): origem sintética/simulação "
+                    f"({origin.value!r}) não pode ser promovida a qualificação operacional."
+                )
+            if not spec.is_structurally_qualified_matrix:
+                emw_i05_violations.append(
+                    "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): matriz de ensaio "
+                    f"{spec.test_matrix_type.value!r} (amostra de bancada/parafina ou simulação) "
+                    "bloqueia promoção a revestimento estrutural qualificado."
+                )
+            if paraffin_hint:
+                emw_i05_violations.append(
+                    "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): metadados/comentários do "
+                    "arquivo indicam amostra de bancada em parafina (ex.: FCN@CAs), bloqueando "
+                    "promoção a qualificação operacional."
+                )
+            if not spec.environmental_qualification.is_fully_qualified:
+                missing_env = ", ".join(spec.environmental_qualification.missing_qualifications)
+                emw_i05_violations.append(
+                    "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação ambiental/"
+                    f"industrial incompleta; requisitos ausentes: {missing_env}."
+                )
+            if not passive or (spec.pec_backed and not rozanov.compliant):
+                emw_i05_violations.append(
+                    "EMW-I05 (OPERATIONAL_QUALIFICATION_BLOCKED): qualificação operacional "
+                    "bloqueada por violação física de passividade ou limite de Rozanov."
+                )
+
+            if emw_i05_violations:
+                if fail_closed:
+                    raise OperationalQualificationError(" ".join(emw_i05_violations))
+                violations.extend(emw_i05_violations)
+
+        operational_qualification_authorized = bool(
+            spec.claim_operational_qualification
+            and not emw_i05_violations
+            and not is_synthetic
+            and passive
+            and (not spec.pec_backed or rozanov.compliant)
+            and spec.is_structurally_qualified_matrix
+            and spec.environmental_qualification.is_fully_qualified
+            and not paraffin_hint
+        )
+
         epistemic_category = (
             EpistemicCategory.MODEL if is_synthetic else EpistemicCategory.OBSERVATION
         )
         epistemic_maturity = (
             EpistemicMaturity.VERIFIED_IN_SCOPE
-            if (passive and rozanov.compliant)
+            if (passive and rozanov.compliant and not emw_i05_violations)
             else EpistemicMaturity.FALSIFIED
         )
 
@@ -1151,6 +1223,24 @@ class EmwMultiscaleAuditor:
                 "utilization_ratio": rozanov.utilization_ratio,
                 "compliant": rozanov.compliant,
                 "pec_backed": rozanov.pec_backed,
+            },
+            "epistemic_governance": {
+                "invariant_id": "EMW-I05",
+                "test_matrix_type": spec.test_matrix_type.value,
+                "claim_operational_qualification": spec.claim_operational_qualification,
+                "operational_qualification_authorized": operational_qualification_authorized,
+                "environmental_qualification": {
+                    "thermal_cycling_qualified": (
+                        spec.environmental_qualification.thermal_cycling_qualified
+                    ),
+                    "humidity_qualified": spec.environmental_qualification.humidity_qualified,
+                    "oxidation_resistance_qualified": (
+                        spec.environmental_qualification.oxidation_resistance_qualified
+                    ),
+                    "industrial_tolerance_qualified": (
+                        spec.environmental_qualification.industrial_tolerance_qualified
+                    ),
+                },
             },
             "violations": list(violations),
         }
@@ -1229,6 +1319,8 @@ class EmwMultiscaleAuditor:
             reality_ir_node=node,
             reality_ir_graph=graph,
             envelope_digest_sha256=graph.canonical_digest_sha256,
+            test_matrix_type=spec.test_matrix_type,
+            operational_qualification_authorized=operational_qualification_authorized,
         )
 
 
