@@ -54,7 +54,7 @@ from release_governance_contract import (  # noqa: E402
 )
 
 REMEDIATION_COMMAND = "python3 scripts/unified_release_packaging.py --generate --check"
-_TOML_SECTION_HEADER_RE = re.compile(r"^\s*\[+([^\[\]]+)\]+\s*(?:#.*)?$")
+_TOML_SECTION_HEADER_RE = re.compile(r"\A\s*\[+([^\[\]]+)\]+\s*(?:#.*)?\Z")
 _MISMATCH_PATH_RE = re.compile(
     rf"\[{re.escape(ERR_RELEASE_MANIFEST_SHA256_MISMATCH)}\]\s+"
     r"Divergência de integridade em\s+([^\s:(]+)"
@@ -73,7 +73,7 @@ def classify_cargo_toml_drift_sections(diff_text: str) -> tuple[str, tuple[str, 
             continue
         prefix = raw_line[0]
         content = raw_line[1:] if prefix in (" ", "+", "-") else raw_line
-        header_match = _TOML_SECTION_HEADER_RE.match(content)
+        header_match = _TOML_SECTION_HEADER_RE.fullmatch(content)
         if header_match is not None:
             current_section = header_match.group(1).strip()
             if prefix in ("+", "-") and current_section not in changed_sections:
@@ -684,20 +684,20 @@ def _smoke_desktop_linux(root: Path) -> ReleaseSmokeStatus:
 
 
 _DOCKERFILE_FROM_RE = re.compile(
-    r"^FROM\s+(?:--\S+\s+)*([^\s#]+)(?:\s+AS\s+\S+)?\s*(?:#.*)?$",
+    r"\AFROM\s+(?:--\S+\s+)*([^\s#]+)(?:\s+AS\s+\S+)?\s*(?:#.*)?\Z",
     re.IGNORECASE,
 )
 _DOCKERFILE_USER_RE = re.compile(r"^USER\s+([^\s#]+)", re.IGNORECASE)
 _DOCKERFILE_HEALTHCHECK_NONE_RE = re.compile(
-    r"^HEALTHCHECK\s+NONE(?:\s|$)",
+    r"\AHEALTHCHECK\s+NONE(?:\s|\Z)",
     re.IGNORECASE,
 )
 _DOCKERFILE_HEALTHCHECK_EXEC_RE = re.compile(
-    r"^HEALTHCHECK(?:\s+--[a-z-]+=[0-9a-zA-Z]+)*\s+CMD\s*(\[.*\])\s*$",
+    r"\AHEALTHCHECK(?:\s+--[a-z-]+=[0-9a-zA-Z]+)*\s+CMD\s*(\[.*\])\s*\Z",
     re.IGNORECASE,
 )
 _DOCKERFILE_FORBIDDEN_FINAL_STAGE_TOOLS_RE = re.compile(
-    r"(?:^|[\s;&|])(apt-get|bash|curl)(?:[\s;&|]|$)",
+    r"(?:\A|[\s;&|])(apt-get|bash|curl)(?:[\s;&|]|\Z)",
     re.IGNORECASE,
 )
 _DISTROLESS_RUNTIME_DOCKERFILES: dict[str, str] = {

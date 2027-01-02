@@ -459,8 +459,8 @@ GUARD_REGISTRY_REF_RE = re.compile(r"^\s*registry_ref\s*:\s*[\"']?(?P<ref>[^\s\"
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
-MCP_SERVER_CRATE_RE = re.compile(r"(?:^|[-_])mcp(?:$|[-_])", re.IGNORECASE)
-VERIFIER_CRATE_RE = re.compile(r"(?:^|[-_])(?:verify|verifier)(?:$|[-_])", re.IGNORECASE)
+MCP_SERVER_CRATE_RE = re.compile(r"(?:\A|[-_])mcp(?:\Z|[-_])", re.IGNORECASE)
+VERIFIER_CRATE_RE = re.compile(r"(?:\A|[-_])(?:verify|verifier)(?:\Z|[-_])", re.IGNORECASE)
 # Wire-format lowercase serde DTO in p2p/services/governance-sidecar inside arkhe-chain
 # (not an external crate; preserved for Python agi_core IPC compatibility).
 LEGACY_WIRE_VERIFICATION_OUTCOME_PATHS = {
@@ -476,7 +476,7 @@ def detect_repo_name(repo_root: Path) -> str:
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
-        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?\Z", url)
         if match:
             return match.group(1)
     except Exception:
@@ -1178,7 +1178,7 @@ def is_canonical_git_submodule(repo_root: Path, rel_path: str, expected_repo: st
         url_val = parser.get(section, "url", fallback="").strip()
         if path_val != rel_path:
             continue
-        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url_val)
+        match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?\Z", url_val)
         if match and match.group(1) == expected_repo:
             matched = True
             break
@@ -2217,7 +2217,7 @@ def validate_git_dependency_ancestry(
                 git_url = dep_spec.get("git")
                 if not isinstance(git_url, str) or not git_url.strip():
                     continue
-                match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?/?$", git_url.strip())
+                match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?/?\Z", git_url.strip())
                 if not match:
                     continue
                 target_repo = match.group(1)
@@ -2489,7 +2489,7 @@ def validate_reserved_crates_on_disk_and_main(
 def _normalize_git_repo_key(git_url: str) -> str:
     """Normaliza uma URL Git para `owner/repo` (quando GitHub) ou URL sem `.git`."""
     cleaned = git_url.strip().rstrip("/")
-    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", cleaned)
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?\Z", cleaned)
     if match:
         return match.group(1)
     return cleaned[:-4] if cleaned.endswith(".git") else cleaned
@@ -2539,7 +2539,7 @@ def validate_canonical_cargo_git_urls(
                 if not isinstance(git_url, str) or not git_url.strip():
                     continue
                 cleaned = git_url.strip().rstrip("/")
-                if re.search(r"github\.com[:/]rafael-arkhe/[^/\s?#]+\.git$", cleaned):
+                if re.search(r"github\.com[:/]rafael-arkhe/[^/\s?#]+\.git\Z", cleaned):
                     errors.append(
                         f"{repo_name}:{rel_path} [{section_name}]: dependência git {dep_name!r} "
                         f"usa sufixo '.git' proibido em URL canônica rafael-arkhe/* ({git_url.strip()!r}); "
