@@ -33,6 +33,7 @@ from usf_mvp.contracts import (
     USF_POLICY_ENGINE_ID,
     ErrorCode,
     UsfError,
+    is_strict_sha256_digest,
     strict_json_loads,
     verify_usf_schema_registry_digests,
 )
@@ -109,7 +110,6 @@ AGI_VERIFIABLE_DOMAIN_NAMES: dict[str, str] = {
     "P": "Soberania Federada e Deliberação Plural",
     "O": "Operação, Reprodução Independente e Freeze Gate",
 }
-_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -1468,9 +1468,7 @@ def evaluate_freeze_gate_o06(
             reasons.append("verifier_id e producer_id devem ser não vazios")
         elif verifier_clean == producer_clean:
             reasons.append("violação V-02: verifier_id não pode ser igual a producer_id")
-        if not isinstance(ev.evidence_digest, str) or not _SHA256_DIGEST_RE.match(
-            ev.evidence_digest
-        ):
+        if not is_strict_sha256_digest(ev.evidence_digest):
             reasons.append("evidence_digest deve obedecer ao formato sha256:<64-hex>")
 
         if reasons:
