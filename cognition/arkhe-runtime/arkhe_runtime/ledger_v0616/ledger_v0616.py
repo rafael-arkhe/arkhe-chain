@@ -508,10 +508,10 @@ def _scan_archived_segment_candidates(persist_path: str) -> list[tuple[int, str]
     base = os.path.basename(persist_path)
     if not os.path.isdir(parent):
         return []
-    pattern = re.compile(rf"^{re.escape(base)}\.seg\.(\d{{6}})\.jsonl$")
+    pattern = re.compile(rf"\A{re.escape(base)}\.seg\.(\d{{6}})\.jsonl\Z")
     found: list[tuple[int, str]] = []
     for name in os.listdir(parent):
-        match = pattern.match(name)
+        match = pattern.fullmatch(name)
         if match is not None:
             seg_id = int(match.group(1))
             seg_path = os.path.join(parent, name)

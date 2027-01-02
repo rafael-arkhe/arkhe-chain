@@ -857,6 +857,7 @@ def main(argv: list[str] | None = None) -> int:
         total_files,
         total_allowlisted,
     ) = check_repo(root, allowlist_path)
+    unsafe_regex_dollar_matches = find_unsafe_regex_dollar_match(root, list_tracked_files(root))
 
     if (
         not zero_offending
@@ -867,6 +868,7 @@ def main(argv: list[str] | None = None) -> int:
         and not unsafe_pickle_calls
         and not missing_go_sums
         and not polyglot_inventory_drift
+        and not unsafe_regex_dollar_matches
     ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
@@ -961,6 +963,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {rel}: {reason}")
         if len(polyglot_inventory_drift) > 20:
             print(f"  ... and {len(polyglot_inventory_drift) - 20} more.")
+
+    if unsafe_regex_dollar_matches:
+        print(
+            f"repo hygiene FAILED: found {len(unsafe_regex_dollar_matches)} unsafe "
+            "regex `$` + `.match()` violation(s) in ledger/verification scope:"
+        )
+        for rel, lineno, rule in unsafe_regex_dollar_matches[:20]:
+            print(
+                f"::error file={rel},line={lineno}::FAIL_CLOSED: [{rule}] "
+                "re.compile(r\"^...$\") with .match() accepts trailing '\\n'; "
+                "use \\A...\\Z and .fullmatch()."
+            )
+            print(f"  - {rel}:{lineno}: {rule}")
+        if len(unsafe_regex_dollar_matches) > 20:
+            print(f"  ... and {len(unsafe_regex_dollar_matches) - 20} more.")
 
     return 1
 

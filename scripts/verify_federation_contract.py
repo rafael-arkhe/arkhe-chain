@@ -91,8 +91,8 @@ REQUIRED_OOD_HARNESS_RECORD_FIELDS: tuple[str, ...] = (
     "execution_digest",
 )
 DEFAULT_MIN_CANONICAL_PROTO_SHA = "99f5102a51da721f136adef7b4166fd79172885d"
-HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,40}\Z")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
@@ -473,7 +473,7 @@ class HarnessContractParity:
 
         expected_code_hash = self.canonical_harness_code_hash()
         code_hash = doc.get("harness_code_hash")
-        if not isinstance(code_hash, str) or not SHA256_HEX_RE.match(code_hash):
+        if not isinstance(code_hash, str) or not SHA256_HEX_RE.fullmatch(code_hash):
             errors.append(
                 f"[{label}] harness_code_hash deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
                 f"(obtido {code_hash!r})"
@@ -485,7 +485,7 @@ class HarnessContractParity:
             )
 
         contract_digest = doc.get("contract_digest")
-        if not isinstance(contract_digest, str) or not SHA256_HEX_RE.match(contract_digest):
+        if not isinstance(contract_digest, str) or not SHA256_HEX_RE.fullmatch(contract_digest):
             errors.append(
                 f"[{label}] contract_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres "
                 f"(obtido {contract_digest!r})"
@@ -814,7 +814,7 @@ def resolve_canonical_proto_sha(
 
     if proc.returncode == 0:
         candidate = proc.stdout.strip().lower()
-        if HEX_SHA_RE.match(candidate):
+        if HEX_SHA_RE.fullmatch(candidate):
             return candidate
     return fallback_sha.lower()
 
@@ -833,18 +833,18 @@ class FederationProtoPinPolicy:
     strict_manifest_pins: bool = True
 
     def __post_init__(self) -> None:
-        if not HEX_SHA_RE.match(self.min_canonical_sha):
+        if not HEX_SHA_RE.fullmatch(self.min_canonical_sha):
             raise ValueError(
                 f"invalid min_canonical_sha in FederationProtoPinPolicy: {self.min_canonical_sha!r}"
             )
-        if self.min_proto_contract_sha is not None and not HEX_SHA_RE.match(
+        if self.min_proto_contract_sha is not None and not HEX_SHA_RE.fullmatch(
             self.min_proto_contract_sha
         ):
             raise ValueError(
                 "invalid min_proto_contract_sha in FederationProtoPinPolicy: "
                 f"{self.min_proto_contract_sha!r}"
             )
-        if self.min_manifest_sha is not None and not HEX_SHA_RE.match(self.min_manifest_sha):
+        if self.min_manifest_sha is not None and not HEX_SHA_RE.fullmatch(self.min_manifest_sha):
             raise ValueError(
                 f"invalid min_manifest_sha in FederationProtoPinPolicy: {self.min_manifest_sha!r}"
             )
@@ -1067,20 +1067,20 @@ class ProtoSchema:
     services: dict[str, dict[str, ProtoRpc]]
 
 
-_PROTO_PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;\s*$")
+_PROTO_PACKAGE_RE = re.compile(r"\A\s*package\s+([A-Za-z0-9_.]+)\s*;\s*\Z")
 _PROTO_BLOCK_HEADER_RE = re.compile(
-    r"^(message|enum|service|oneof)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$"
+    r"\A(message|enum|service|oneof)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\Z"
 )
-_PROTO_ENUM_VALUE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;$")
+_PROTO_ENUM_VALUE_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;\Z")
 _PROTO_MAP_FIELD_RE = re.compile(
-    r"^(map\s*<\s*[^,>]+\s*,\s*[^>]+\s*>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+    r"\A(map\s*<\s*[^,>]+\s*,\s*[^>]+\s*>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;\Z"
 )
 _PROTO_FIELD_RE = re.compile(
-    r"^(?:(repeated|optional|required)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+    r"\A(?:(repeated|optional|required)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;\Z"
 )
 _PROTO_RPC_RE = re.compile(
-    r"^rpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*"
-    r"returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(?:;|\{.*)$"
+    r"\Arpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*"
+    r"returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(?:;|\{.*)\Z"
 )
 
 
@@ -1137,12 +1137,12 @@ def parse_proto_schema(content: str) -> ProtoSchema:
             continue
 
         if not scope_stack:
-            pkg_match = _PROTO_PACKAGE_RE.match(line)
+            pkg_match = _PROTO_PACKAGE_RE.fullmatch(line)
             if pkg_match:
                 package = pkg_match.group(1)
                 continue
 
-        block_match = _PROTO_BLOCK_HEADER_RE.match(line)
+        block_match = _PROTO_BLOCK_HEADER_RE.fullmatch(line)
         if block_match:
             kind, name = block_match.group(1), block_match.group(2)
             if kind == "message":
@@ -1169,7 +1169,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if current_kind == "enum":
             if line.startswith(("option ", "reserved ")):
                 continue
-            enum_match = _PROTO_ENUM_VALUE_RE.match(line)
+            enum_match = _PROTO_ENUM_VALUE_RE.fullmatch(line)
             if enum_match:
                 variant_name, number_str = enum_match.group(1), enum_match.group(2)
                 enums[current_name][int(number_str)] = variant_name
@@ -1178,7 +1178,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if current_kind == "service":
             if line.startswith("option "):
                 continue
-            rpc_match = _PROTO_RPC_RE.match(line)
+            rpc_match = _PROTO_RPC_RE.fullmatch(line)
             if rpc_match:
                 rpc_name = rpc_match.group(1)
                 services[current_name][rpc_name] = ProtoRpc(
@@ -1194,7 +1194,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
         if msg_name is not None:
             if line.startswith(("option ", "reserved ", "extensions ")):
                 continue
-            map_match = _PROTO_MAP_FIELD_RE.match(line)
+            map_match = _PROTO_MAP_FIELD_RE.fullmatch(line)
             if map_match:
                 raw_type = re.sub(r"\s+", "", map_match.group(1))
                 field_name = map_match.group(2)
@@ -1206,7 +1206,7 @@ def parse_proto_schema(content: str) -> ProtoSchema:
                     number=number,
                 )
                 continue
-            field_match = _PROTO_FIELD_RE.match(line)
+            field_match = _PROTO_FIELD_RE.fullmatch(line)
             if field_match:
                 label = field_match.group(1) or ""
                 field_type = field_match.group(2)
@@ -1649,7 +1649,7 @@ def _git_rev_parse_commit(repo_dir: Path, rev: str) -> str | None:
     if proc.returncode != 0:
         return None
     resolved = proc.stdout.strip().lower()
-    return resolved if HEX_SHA_RE.match(resolved) else None
+    return resolved if HEX_SHA_RE.fullmatch(resolved) else None
 
 
 def _git_is_ancestor(repo_dir: Path, ancestor_sha: str, descendant_sha: str) -> bool:
@@ -1905,7 +1905,7 @@ def validate_federation_proto_pins(
                 )
 
             raw_rev = resolved_spec.get("rev")
-            if not isinstance(raw_rev, str) or not HEX_SHA_RE.match(raw_rev.strip()):
+            if not isinstance(raw_rev, str) or not HEX_SHA_RE.fullmatch(raw_rev.strip()):
                 errors.append(
                     f"arkhe-federation-proto must pin an explicit git commit SHA in {spec_origin}: {resolved_spec!r}"
                 )

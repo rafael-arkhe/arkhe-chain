@@ -22,8 +22,8 @@ from .crypto_and_locks_v0616 import is_hex64, is_nonneg_int, sha256_json
 ADVERSARIAL_CATALOG_SCHEMA = "aaca-adversarial-catalog-v0.6.17"
 ADVERSARIAL_CATALOG_TOTAL_CASES = 115
 
-_TEST_ID_RE = re.compile(r"^T-(00[1-9]|0[1-9][0-9]|10[0-9]|11[0-5])$")
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_TEST_ID_RE = re.compile(r"\AT-(00[1-9]|0[1-9][0-9]|10[0-9]|11[0-5])\Z")
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 ADVERSARIAL_CATALOG_IDS: tuple[str, ...] = tuple(
     f"T-{idx:03d}" for idx in range(1, ADVERSARIAL_CATALOG_TOTAL_CASES + 1)
@@ -106,7 +106,7 @@ def _is_finite_nonneg_number(value: object) -> TypeGuard[int | float]:
 def _validate_optional_commit_sha(commit_sha: object) -> str | None:
     if commit_sha is None:
         return None
-    if not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.match(commit_sha):
+    if not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.fullmatch(commit_sha):
         raise IntegrityError(f"INVALID_ADVERSARIAL_COMMIT_SHA ({commit_sha!r})")
     return commit_sha
 
@@ -167,7 +167,7 @@ class AdversarialTestState(str, Enum):
 
 
 def _validate_test_id(test_id: object) -> str:
-    if not isinstance(test_id, str) or not _TEST_ID_RE.match(test_id):
+    if not isinstance(test_id, str) or not _TEST_ID_RE.fullmatch(test_id):
         raise IntegrityError(f"INVALID_ADVERSARIAL_TEST_ID ({test_id!r})")
     return test_id
 
