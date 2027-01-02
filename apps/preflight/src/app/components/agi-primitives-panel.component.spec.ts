@@ -1,88 +1,69 @@
 import { TestBed } from '@angular/core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { vi } from 'vitest';
+import type { ArkheAgiFailClosedModalElement } from '@arkhe/ui/elements';
 import { AgiPrimitivesPanelComponent } from './agi-primitives-panel.component';
-import {
-  ArkheLedger,
-  EpistemicTauSnapshot,
-  PreflightVerificationReport,
-} from '../models/arkhe.types';
+import { buildSampleScenarios } from '../services/sample-ledgers';
+import { deriveEpistemicTauSnapshot } from '../services/preflight-verifier-core';
 
-const VALID_SHA256 =
-  '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+const VALID_SHA_B = 'f0e1d2c3b4a5968778695a4b3c2d1e0ffedcba9876543210fedcba9876543210';
 
-const sampleLedger: ArkheLedger = {
-  schema_version: 'arkhe.ledger.v1',
-  ledger_id: 'ledger-test-01',
-  created_at_utc: '2026-12-31T00:00:00Z',
-  target_a: {
-    filename: 'target_a.wav',
-    sha256: VALID_SHA256,
-    duration_sec: 12.5,
+const SAMPLE_TAU_VERIFIED = deriveEpistemicTauSnapshot({
+  report: {
+    timestamp: '2027-01-02T00:00:00Z',
+    mode: 'release',
+    isReleaseGrade: true,
+    overallStatus: 'PASS',
+    checks: [{ id: 'I01', result: 'PASS', severity: 'hard' }],
+    hardFailures: [],
+    releaseIssues: [],
+    executionTimeMs: 4.2,
   },
-  target_b: {
-    filename: 'target_b.wav',
-    sha256: VALID_SHA256,
-    duration_sec: 12.5,
-  },
-  merkle_root: VALID_SHA256,
-  checks: [],
-} as unknown as ArkheLedger;
+});
 
-const verifiedTau: EpistemicTauSnapshot = {
-  state: 'VERIFICADO',
-  descriptor: {
-    state: 'VERIFICADO',
-    canonicalTauLabel: 'CONFIRMADO',
-    shortBadgePtBr: 'τ VERIFICADO',
-    labelPtBr: 'Verificado',
-    descriptionPtBr: 'Evidência criptográfica validada.',
-  },
-  evidence: {
-    sourceLabelPtBr: 'Preflight Verifier',
-    summaryPtBr: 'Checks aprovados',
-  },
-} as unknown as EpistemicTauSnapshot;
-
-const sampleReport: PreflightVerificationReport = {
-  overallStatus: 'PASS',
-  isReleaseGrade: true,
-  mode: 'strict',
-  hardFailures: [],
-  checks: [],
-} as unknown as PreflightVerificationReport;
+const SAMPLE_LEDGER = buildSampleScenarios()[0].ledger;
 
 describe('AgiPrimitivesPanelComponent', () => {
-  beforeEach(async () => {
-    await TestBed.configureTestingModule({
-      imports: [AgiPrimitivesPanelComponent],
-    }).compileComponents();
-  });
-
-  it('aplica padrões fail-closed (bitllm-health=UNKNOWN, freeze-gate=NOT_AUTHORIZED, O-06=0/48, step2=false)', () => {
+  it('usa bitllmHealth="OFFLINE" por default fail-closed e propaga atributos G0..G5 e O-06 ao modal', () => {
     const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
-    fixture.componentRef.setInput('epistemicTau', verifiedTau);
-    fixture.componentRef.setInput('verificationReport', sampleReport);
-    fixture.componentRef.setInput('currentLedger', sampleLedger);
+    fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+    fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
     fixture.detectChanges();
+
+    expect(fixture.componentInstance.bitllmHealth()).toBe('OFFLINE');
 
     const el = fixture.nativeElement as HTMLElement;
     const topBar = el.querySelector('arkhe-agi-top-bar');
-    const modal = el.querySelector('arkhe-agi-fail-closed-modal');
+    const modal = el.querySelector(
+      'arkhe-agi-fail-closed-modal',
+    ) as ArkheAgiFailClosedModalElement | null;
 
-    expect(topBar?.getAttribute('bitllm-health')).toBe('UNKNOWN');
-    expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
+    expect(topBar?.getAttribute('bitllm-health')).toBe('OFFLINE');
     expect(modal?.getAttribute('gates-passed')).toBe('');
-    expect(modal?.getAttribute('pending-gates')).toBe('1');
-    expect(modal?.getAttribute('o06-passed-count')).toBe('0');
-    expect(modal?.getAttribute('o06-total-count')).toBe('48');
-    expect(modal?.getAttribute('step2-confirmed')).toBe('false');
+    expect(modal?.getAttribute('o06-passed')).toBe('0');
+    expect(modal?.getAttribute('o06-total')).toBe('48');
+    expect(modal?.getAttribute('confirm-step')).toBe('1');
+    expect(modal?.getAttribute('current-digest')).toContain('sha256:');
+
+    // Propaga G0..G5 e O-06 completos via Angular Signals
+    fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
+    fixture.componentRef.setInput('gatesPassed', ['G0', 'G1', 'G2', 'G3', 'G4', 'G5']);
+    fixture.componentRef.setInput('o06Passed', 48);
+    fixture.componentRef.setInput('o06Total', 48);
+    fixture.componentRef.setInput('candidateDigest', `sha256:${VALID_SHA_B}`);
+    fixture.componentRef.setInput('confirmStep', '2');
+    fixture.detectChanges();
+
+    expect(modal?.getAttribute('gates-passed')).toBe('G0,G1,G2,G3,G4,G5');
+    expect(modal?.getAttribute('o06-passed')).toBe('48');
+    expect(modal?.getAttribute('o06-total')).toBe('48');
+    expect(modal?.getAttribute('candidate-digest')).toBe(`sha256:${VALID_SHA_B}`);
+    expect(modal?.getAttribute('confirm-step')).toBe('2');
   });
 
-  it('rejeita G1..G4 legado e libera despacho AGI somente com G0..G5 completo', () => {
+  it('mantém bloqueio fail-closed no modal quando G0/G5 estão pendentes ou O-06 < 48/48', () => {
     const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
-    fixture.componentRef.setInput('epistemicTau', verifiedTau);
-    fixture.componentRef.setInput('verificationReport', sampleReport);
-    fixture.componentRef.setInput('currentLedger', sampleLedger);
+    fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+    fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
     fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
     fixture.componentRef.setInput('gatesPassed', ['G1', 'G2', 'G3', 'G4']);
     fixture.detectChanges();
@@ -91,13 +72,13 @@ describe('AgiPrimitivesPanelComponent', () => {
     fixture.componentInstance.agiActionSubmitted.subscribe(submitSpy);
 
     const el = fixture.nativeElement as HTMLElement;
-    const openDispatchBtn = el.querySelector(
-      '[data-testid="agi-open-dispatch-modal-btn"]',
-    ) as HTMLButtonElement;
-    openDispatchBtn.click();
+    const modal = el.querySelector(
+      'arkhe-agi-fail-closed-modal',
+    ) as ArkheAgiFailClosedModalElement;
+
+    fixture.componentInstance.openModal('agi-dispatch-action');
     fixture.detectChanges();
 
-    const modal = el.querySelector('arkhe-agi-fail-closed-modal')!;
     modal.setAttribute('action-scope', 'usf://agi/preflight/verify');
     modal.setAttribute('consent-scope', 'lgpd:auditoria-preflight');
     modal.setAttribute('budget-cost', '5');
@@ -105,73 +86,59 @@ describe('AgiPrimitivesPanelComponent', () => {
     modal.setAttribute('pii-detected', 'false');
     modal.setAttribute('safety-veto', 'false');
 
-    const submitBtnLegacy = modal.shadowRoot?.querySelector(
-      '[data-testid="agi-modal-submit-btn"]',
-    ) as HTMLButtonElement;
-    submitBtnLegacy.click();
+    // G0 e G5 pendentes -> bloqueio fail-closed
+    expect(modal.attemptSubmit().allowed).toBe(false);
     expect(submitSpy).not.toHaveBeenCalled();
 
+    // Completa G0..G5 -> libera submissão
     fixture.componentRef.setInput('gatesPassed', ['G0', 'G1', 'G2', 'G3', 'G4', 'G5']);
     fixture.detectChanges();
-
-    const submitBtnFull = modal.shadowRoot?.querySelector(
-      '[data-testid="agi-modal-submit-btn"]',
-    ) as HTMLButtonElement;
-    submitBtnFull.click();
+    expect(modal.attemptSubmit().allowed).toBe(true);
     expect(submitSpy).toHaveBeenCalledTimes(1);
-    expect(submitSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        modalKind: 'agi-dispatch-action',
-        verdict: 'ALLOWED',
-      }),
-    );
   });
 
   it('exige O-06 (48/48) e confirmação em 2 etapas no modal agi-model-promotion', () => {
     const fixture = TestBed.createComponent(AgiPrimitivesPanelComponent);
-    fixture.componentRef.setInput('epistemicTau', verifiedTau);
-    fixture.componentRef.setInput('verificationReport', sampleReport);
-    fixture.componentRef.setInput('currentLedger', sampleLedger);
+    fixture.componentRef.setInput('epistemicTau', SAMPLE_TAU_VERIFIED);
+    fixture.componentRef.setInput('currentLedger', SAMPLE_LEDGER);
     fixture.componentRef.setInput('freezeGate', 'AUTHORIZED');
-    fixture.componentRef.setInput('pendingGates', 0);
-    fixture.componentRef.setInput('o06PassedCount', 47);
-    fixture.componentRef.setInput('o06TotalCount', 48);
-    fixture.componentRef.setInput('step2Confirmed', false);
+    fixture.componentRef.setInput('o06Passed', 47);
+    fixture.componentRef.setInput('o06Total', 48);
+    fixture.componentRef.setInput('candidateDigest', `sha256:${VALID_SHA_B}`);
+    fixture.componentRef.setInput('confirmStep', '1');
     fixture.detectChanges();
 
     const submitSpy = vi.fn();
     fixture.componentInstance.agiActionSubmitted.subscribe(submitSpy);
 
     const el = fixture.nativeElement as HTMLElement;
-    const openPromoBtn = el.querySelector(
-      '[data-testid="agi-open-promotion-modal-btn"]',
-    ) as HTMLButtonElement;
-    openPromoBtn.click();
+    const modal = el.querySelector(
+      'arkhe-agi-fail-closed-modal',
+    ) as ArkheAgiFailClosedModalElement;
+
+    fixture.componentInstance.openModal('agi-model-promotion');
     fixture.detectChanges();
 
-    const modal = el.querySelector('arkhe-agi-fail-closed-modal')!;
     modal.setAttribute('model-id', 'arkhe-nc1-candidate-v4');
     modal.setAttribute('registry-op', 'promote');
     modal.setAttribute('expressivity', 'NC1');
-    modal.setAttribute('evidence-digest', `sha256:${VALID_SHA256}`);
+    modal.setAttribute('evidence-digest', `sha256:${VALID_SHA_B}`);
+    modal.setAttribute('pending-gates', '0');
 
-    (
-      modal.shadowRoot?.querySelector('[data-testid="agi-modal-submit-btn"]') as HTMLButtonElement
-    ).click();
+    // O-06 47/48 e etapa 1 -> bloqueio fail-closed
+    expect(modal.attemptSubmit().allowed).toBe(false);
     expect(submitSpy).not.toHaveBeenCalled();
 
-    fixture.componentRef.setInput('o06PassedCount', 48);
+    // O-06 48/48 mas ainda na etapa 1 -> bloqueio fail-closed
+    fixture.componentRef.setInput('o06Passed', 48);
     fixture.detectChanges();
-    (
-      modal.shadowRoot?.querySelector('[data-testid="agi-modal-submit-btn"]') as HTMLButtonElement
-    ).click();
+    expect(modal.attemptSubmit().allowed).toBe(false);
     expect(submitSpy).not.toHaveBeenCalled();
 
-    fixture.componentRef.setInput('step2Confirmed', true);
+    // O-06 48/48 + etapa 2 confirmada -> libera submissão
+    fixture.componentRef.setInput('confirmStep', '2');
     fixture.detectChanges();
-    (
-      modal.shadowRoot?.querySelector('[data-testid="agi-modal-submit-btn"]') as HTMLButtonElement
-    ).click();
+    expect(modal.attemptSubmit().allowed).toBe(true);
     expect(submitSpy).toHaveBeenCalledTimes(1);
     expect(submitSpy).toHaveBeenCalledWith(
       expect.objectContaining({

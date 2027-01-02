@@ -60,6 +60,17 @@ pub enum WatermarkError {
         safe_reclaim_seq: u64,
     },
     /// Tentativa de descarte de tombstone acima da barreira de horizonte segura
+    /// `min(older_level_seq, active_snapshot_min_seq, replication_ack_seq, acir_anchor_seq)`
+    /// (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`).
+    UnsafeTombstoneCompaction {
+        tombstone_seq: u64,
+        older_level_seq: u64,
+        active_snapshot_min_seq: u64,
+        replication_ack_seq: u64,
+        acir_anchor_seq: u64,
+        safe_horizon_seq: u64,
+    },
+    /// Tentativa de descarte de tombstone acima da barreira de horizonte segura
     /// (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`), prevenindo ressurreição
     /// de chave deletada durante compactação parcial entre níveis.
     UnsafeTombstoneReclaim {
@@ -102,6 +113,17 @@ impl fmt::Display for WatermarkError {
                 f,
                 "FAIL_CLOSED: {ERR_UNSAFE_RECLAIM_SEQ}: truncamento WAL solicitado ({requested_seq}) excede barreira segura min(checkpoint_seq={checkpoint_seq}, replication_ack_seq={replication_ack_seq}) = {safe_reclaim_seq}"
             ),
+            Self::UnsafeTombstoneCompaction {
+                tombstone_seq,
+                older_level_seq,
+                active_snapshot_min_seq,
+                replication_ack_seq,
+                acir_anchor_seq,
+                safe_horizon_seq,
+            } => write!(
+                f,
+                "FAIL_CLOSED: {ERR_UNSAFE_RECLAIM_SEQ}: descarte de tombstone ({tombstone_seq}) excede barreira de horizonte segura min(older_level_seq={older_level_seq}, active_snapshot_min_seq={active_snapshot_min_seq}, replication_ack_seq={replication_ack_seq}, acir_anchor_seq={acir_anchor_seq}) = {safe_horizon_seq}"
+            ),
             Self::UnsafeTombstoneReclaim {
                 tombstone,
                 safe_horizon,
@@ -127,6 +149,17 @@ pub enum ReclaimDecision {
     EligibleForReclaim,
     /// Posição lógica ainda protegida (`candidate > watermark`).
     Retain,
+}
+
+/// Decisão determinística de compactação de tombstone sob a barreira de horizonte segura
+/// (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TombstoneCompactionDecision {
+    /// Tombstone coberto pela barreira de horizonte (`tombstone_seq <= safe_horizon_seq`):
+    /// descarte seguro sem risco de ressurreição em níveis antigos ou snapshots ativos.
+    DropTombstone { safe_horizon_seq: u64 },
+    /// Tombstone ainda acima da barreira de horizonte: retenção obrigatória.
+    RetainTombstone { safe_horizon_seq: u64 },
 }
 
 /// Marca d'água segura de reclaim/vacuum baseada exclusivamente em `(protocol_epoch, commit_seq)`.
@@ -279,6 +312,34 @@ impl SafeReclaimWatermark {
             });
         }
         Ok(barrier)
+    }
+
+    /// Valida de forma fail-closed se o descarte de um tombstone em `tombstone_seq`
+    /// durante compactação LSM respeita a barreira de horizonte segura
+    /// `min(older_level_seq, active_snapshot_min_seq, replication_ack_seq, acir_anchor_seq)`
+    /// (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`).
+    pub fn validate_tombstone_compaction_horizon(
+        tombstone_seq: u64,
+        older_level_seq: u64,
+        active_snapshot_min_seq: u64,
+        replication_ack_seq: u64,
+        acir_anchor_seq: u64,
+    ) -> Result<TombstoneCompactionDecision, WatermarkError> {
+        let safe_horizon_seq = older_level_seq
+            .min(active_snapshot_min_seq)
+            .min(replication_ack_seq)
+            .min(acir_anchor_seq);
+        if tombstone_seq > safe_horizon_seq {
+            return Err(WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq,
+                older_level_seq,
+                active_snapshot_min_seq,
+                replication_ack_seq,
+                acir_anchor_seq,
+                safe_horizon_seq,
+            });
+        }
+        Ok(TombstoneCompactionDecision::DropTombstone { safe_horizon_seq })
     }
 
     /// Valida de forma fail-closed (`DB-T16` / `DB-ASI-I02` / `DB-ASI-I15` / `TM-DB-14`) se um
@@ -696,6 +757,160 @@ mod tests {
         assert_eq!(safe_seq, 25);
         wal_segments.retain(|&seq| seq > safe_seq);
         assert_eq!(wal_segments, vec![40, 41, 80, 100]);
+    }
+
+    #[test]
+    fn tombstone_compaction_horizon_prevents_key_resurrection_across_levels() {
+        use std::collections::BTreeMap;
+
+        // Simula dois níveis LSM: nível base (L1) com chave gravada em seq=10 e nível superior (L0)
+        // contendo tombstone da mesma chave em tombstone_seq=25.
+        let mut base_level_l1: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+        base_level_l1.insert("k-governed", (10, "valor-deletado"));
+        let mut upper_level_l0_tombstones: BTreeMap<&str, u64> = BTreeMap::new();
+        upper_level_l0_tombstones.insert("k-governed", 25);
+
+        fn read_effective<'a>(
+            l0_tombstones: &BTreeMap<&str, u64>,
+            l1: &BTreeMap<&str, (u64, &'a str)>,
+            key: &str,
+        ) -> Option<&'a str> {
+            let base = l1.get(key)?;
+            if let Some(&ts_seq) = l0_tombstones.get(key) {
+                if ts_seq >= base.0 {
+                    return None;
+                }
+            }
+            Some(base.1)
+        }
+
+        assert_eq!(
+            read_effective(&upper_level_l0_tombstones, &base_level_l1, "k-governed"),
+            None
+        );
+
+        // 1. Compactação parcial antes do nível base (older_level_seq = 10 < tombstone_seq = 25)
+        // DEVE falhar fechado com ERR_UNSAFE_RECLAIM_SEQ e preservar o tombstone, impedindo ressurreição.
+        let err_older_level =
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(25, 10, 50, 50, 50)
+                .expect_err("descarte de tombstone acima de older_level_seq deve falhar fechado");
+        assert_eq!(
+            err_older_level,
+            WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq: 25,
+                older_level_seq: 10,
+                active_snapshot_min_seq: 50,
+                replication_ack_seq: 50,
+                acir_anchor_seq: 50,
+                safe_horizon_seq: 10,
+            }
+        );
+        let err_msg = err_older_level.to_string();
+        assert!(
+            err_msg.contains("FAIL_CLOSED") && err_msg.contains(ERR_UNSAFE_RECLAIM_SEQ),
+            "erro deve conter FAIL_CLOSED e {ERR_UNSAFE_RECLAIM_SEQ}, recebido: {err_msg}"
+        );
+        // Tombstone permanece em L0 => chave deletada não ressurge.
+        assert_eq!(
+            read_effective(&upper_level_l0_tombstones, &base_level_l1, "k-governed"),
+            None
+        );
+
+        // 2. Cada uma das demais fronteiras (active_snapshot_min_seq, replication_ack_seq, acir_anchor_seq)
+        // também bloqueia o descarte de forma independente.
+        let err_snapshot =
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(25, 40, 20, 50, 50)
+                .expect_err("snapshot ativo menor que tombstone_seq deve bloquear descarte");
+        assert_eq!(
+            err_snapshot,
+            WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq: 25,
+                older_level_seq: 40,
+                active_snapshot_min_seq: 20,
+                replication_ack_seq: 50,
+                acir_anchor_seq: 50,
+                safe_horizon_seq: 20,
+            }
+        );
+        assert!(err_snapshot.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ));
+
+        let err_repl =
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(25, 40, 40, 18, 50)
+                .expect_err("replication_ack_seq menor que tombstone_seq deve bloquear descarte");
+        assert_eq!(
+            err_repl,
+            WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq: 25,
+                older_level_seq: 40,
+                active_snapshot_min_seq: 40,
+                replication_ack_seq: 18,
+                acir_anchor_seq: 50,
+                safe_horizon_seq: 18,
+            }
+        );
+        assert!(err_repl.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ));
+
+        let err_acir =
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(25, 40, 40, 40, 15)
+                .expect_err("acir_anchor_seq menor que tombstone_seq deve bloquear descarte");
+        assert_eq!(
+            err_acir,
+            WatermarkError::UnsafeTombstoneCompaction {
+                tombstone_seq: 25,
+                older_level_seq: 40,
+                active_snapshot_min_seq: 40,
+                replication_ack_seq: 40,
+                acir_anchor_seq: 15,
+                safe_horizon_seq: 15,
+            }
+        );
+        assert!(err_acir.to_string().contains(ERR_UNSAFE_RECLAIM_SEQ));
+
+        // 3. Fronteiras extremas (zero e u64::MAX) sem overflow.
+        assert!(matches!(
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(1, 0, 50, 50, 50),
+            Err(WatermarkError::UnsafeTombstoneCompaction {
+                safe_horizon_seq: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(0, 0, 50, 50, 50),
+            Ok(TombstoneCompactionDecision::DropTombstone {
+                safe_horizon_seq: 0,
+            })
+        );
+        assert!(matches!(
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX - 1
+            ),
+            Err(WatermarkError::UnsafeTombstoneCompaction {
+                safe_horizon_seq,
+                ..
+            }) if safe_horizon_seq == u64::MAX - 1
+        ));
+
+        // 4. Controle positivo: após compactação do nível base além do tombstone (sem chave antiga em L1)
+        // e avanço de todos os horizontes para >= 25, o descarte do tombstone é autorizado sem ressurreição.
+        base_level_l1.remove("k-governed");
+        let decision =
+            SafeReclaimWatermark::validate_tombstone_compaction_horizon(25, 30, 25, 40, 35)
+                .expect("descarte de tombstone na fronteira segura deve ser autorizado");
+        assert_eq!(
+            decision,
+            TombstoneCompactionDecision::DropTombstone {
+                safe_horizon_seq: 25,
+            }
+        );
+        upper_level_l0_tombstones.remove("k-governed");
+        assert_eq!(
+            read_effective(&upper_level_l0_tombstones, &base_level_l1, "k-governed"),
+            None
+        );
     }
 
     #[test]

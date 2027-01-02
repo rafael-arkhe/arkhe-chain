@@ -160,6 +160,20 @@ class TestConsciousnessEngine:
         assert ce.check_collapse(s) is False
         assert ce.moments == 0
 
+    def test_epistemic_lock_not_demonstrated(self):
+        ce = ConsciousnessEngine(or_threshold=0.85)
+        for target in (ConsciousnessEngine, ce):
+            assert target.QNB_EPISTEMIC_STATUS == "SYNTHETIC_TOY_MODEL"
+            assert target.QNB_COGNITIVE_FUNCTION == "NOT_DEMONSTRATED"
+            with pytest.raises(AttributeError):
+                target.QNB_EPISTEMIC_STATUS = "VALIDATED"  # type: ignore[misc]
+            with pytest.raises(AttributeError):
+                target.QNB_COGNITIVE_FUNCTION = "DEMONSTRATED"  # type: ignore[misc]
+            with pytest.raises(AttributeError):
+                delattr(target, "QNB_EPISTEMIC_STATUS")
+            with pytest.raises(AttributeError):
+                delattr(target, "QNB_COGNITIVE_FUNCTION")
+
 
 # ============================================================================ #
 # MUON OPTIMIZER                                                                #

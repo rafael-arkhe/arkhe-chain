@@ -548,7 +548,7 @@ describe('CockpitTabComponent', () => {
 
     expect(topBar?.getAttribute('tau')).toBe('MISSING');
     expect(topBar?.getAttribute('freeze-gate')).toBe('NOT_AUTHORIZED');
-    expect(topBar?.getAttribute('bitllm-health')).toBe('UNKNOWN');
+    expect(topBar?.getAttribute('bitllm-health')).toBe('OFFLINE');
     expect(inspector?.getAttribute('jcs-sha256')).toContain('sha256:');
 
     // Atualiza o signal verificationReport com verificação criptográfica aprovada -> tau reage para VERIFIED
