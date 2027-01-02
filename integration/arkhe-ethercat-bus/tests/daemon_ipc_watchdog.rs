@@ -1653,3 +1653,147 @@ fn ipc_daemon_enforces_max_concurrent_clients_and_reaps_idle_connections_fail_cl
 
     daemon.shutdown();
 }
+
+#[test]
+fn hardware_daemon_fails_closed_without_injected_mcu_audit_signer() {
+    use arkhe_ethercat_bus::McuAuditSignerError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("prod_no_signer.sock");
+    let signing_key = SigningKey::from_bytes(&[88u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::hardware(
+        sock,
+        "eth0".into(),
+        "eth1".into(),
+        "eth2".into(),
+        "eth3".into(),
+        verifying_key,
+    );
+    cfg.realtime = false;
+
+    let err = match EtherCatDaemonHandle::spawn(cfg) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!(
+                "modo hardware sem McuAuditSigner injetado deve falhar fechado sem chave hardcoded"
+            );
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            DaemonError::McuAuditSigner(McuAuditSignerError::BackendUnavailable)
+        ),
+        "esperado DaemonError::McuAuditSigner(BackendUnavailable), obtido {err:?}"
+    );
+}
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn hardened_unix_listener_rejects_symlink_non_socket_and_unauthorized_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let signing_key = SigningKey::from_bytes(&[89u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    // 1. Rejeita arquivo regular existente no caminho do socket sem removê-lo.
+    let regular_file = dir.path().join("not_a_socket.sock");
+    std::fs::write(&regular_file, b"sentinel").unwrap();
+    let err_regular = match EtherCatDaemonHandle::spawn(DaemonConfig::simulation(
+        regular_file.clone(),
+        verifying_key,
+    )) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("HardenedUnixListener deve rejeitar arquivo regular não-socket");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err_regular, DaemonError::SocketBind { .. }),
+        "esperado DaemonError::SocketBind para arquivo regular, obtido {err_regular:?}"
+    );
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"sentinel",
+        "arquivo regular não-socket não pode ser removido em falha de bind"
+    );
+
+    // 2. Rejeita symlink no caminho do socket sem seguir nem remover o alvo.
+    let symlink_target = dir.path().join("target_file");
+    std::fs::write(&symlink_target, b"keep-me").unwrap();
+    let symlink_sock = dir.path().join("symlink.sock");
+    std::os::unix::fs::symlink(&symlink_target, &symlink_sock).unwrap();
+    let err_symlink = match EtherCatDaemonHandle::spawn(DaemonConfig::simulation(
+        symlink_sock.clone(),
+        verifying_key,
+    )) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("HardenedUnixListener deve rejeitar symlink no caminho do socket");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err_symlink, DaemonError::SocketBind { .. }),
+        "esperado DaemonError::SocketBind para symlink, obtido {err_symlink:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&symlink_sock)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink rejeitado não pode ser removido"
+    );
+    assert_eq!(std::fs::read(&symlink_target).unwrap(), b"keep-me");
+
+    // 3. Diretório pai recém-criado recebe permissão 0o700, socket recebe 0o600 e
+    //    SO_PEERCRED rejeita UID não autorizado pré-spawn.
+    let nested_dir = dir.path().join("restricted_dir");
+    let nested_sock = nested_dir.join("ethercat.sock");
+    let my_uid = unsafe { libc::geteuid() };
+    let other_uid = if my_uid == u32::MAX {
+        my_uid - 1
+    } else {
+        my_uid + 1
+    };
+    let mut cfg = DaemonConfig::simulation(nested_sock.clone(), verifying_key);
+    cfg.expected_peer_uid = Some(other_uid);
+    let daemon = EtherCatDaemonHandle::spawn(cfg).expect("daemon deve vincular em diretório 0o700");
+
+    let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "diretório pai do socket deve ter 0o700");
+    let sock_mode = std::fs::metadata(&nested_sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600, "socket Unix deve ter 0o600");
+
+    let mut unauth = UnixStream::connect(&nested_sock).unwrap();
+    unauth
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let _ = unauth.write_all(b"{\"op\":\"get_snapshot\"}\n");
+    let _ = unauth.flush();
+    let mut reader = BufReader::new(unauth);
+    let mut line = String::new();
+    let rejected = match reader.read_line(&mut line) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+    };
+    assert!(
+        rejected,
+        "UID não autorizado deve ser encerrado fail-closed pelo HardenedUnixListener (line={line:?})"
+    );
+
+    daemon.shutdown();
+}
