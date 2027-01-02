@@ -24,6 +24,7 @@ from check_adr_epistemic import (  # noqa: E402
     evaluate_adr_epistemic,
     extract_sealed_adr_addendum,
     has_institutional_strategic_scope,
+    is_placeholder_clause_body,
     missing_geopolitical_axes,
     validate_adr_template,
 )
@@ -129,6 +130,67 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
         result = evaluate_adr_epistemic("docs/adr/ADR-032-secao-vazia.md", body)
         self.assertFalse(result.is_complete)
         self.assertIn("Responsável pela Revisão", result.empty_clauses)
+
+    def test_placeholder_and_low_entropy_clause_bodies_are_rejected(self) -> None:
+        """Corpos com marcadores de placeholder ou baixa entropia devem falhar fechado."""
+        placeholder_samples = (
+            "TODO: preencher depois",
+            "TBD - a definir",
+            "N/A (sem dados)",
+            "placeholder text",
+            "..........",
+            "==========",
+            "aaaaaaaaaaaa",
+            "FIXME: completar antes do merge",
+            "WIP: rascunho temporário",
+            "pendente de aprovação",
+            "preencher após revisão",
+            "- **Equipe responsável:** TBD",
+        )
+        for sample in placeholder_samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(
+                    is_placeholder_clause_body(sample),
+                    msg=f"esperado placeholder rejeitado para {sample!r}",
+                )
+                body = _complete_epistemic_adr().replace(
+                    "- **Equipe responsável:** Arquitetura Core & Governança Documental (cadência semestral).\n",
+                    f"{sample}\n",
+                )
+                result = evaluate_adr_epistemic("docs/adr/ADR-032-placeholder.md", body)
+                self.assertFalse(
+                    result.is_complete,
+                    msg=f"esperado is_complete=False para {sample!r}",
+                )
+                self.assertIn(
+                    "Responsável pela Revisão",
+                    result.empty_clauses,
+                    msg=f"esperado registro em empty_clauses para {sample!r}",
+                )
+
+    def test_legitimate_pt_br_clause_body_is_preserved(self) -> None:
+        """Textos legítimos em pt-BR (ex.: 'Na arquitetura...') não devem sofrer falso positivo."""
+        legitimate_samples = (
+            "Na arquitetura do Arkhe, esta decisão garante rastreabilidade determinística.",
+            "Na arquitetura do Arkhe...",
+            "Todo ADR editável é versionado em Markdown UTF-8 no diretório canônico.",
+        )
+        for sample in legitimate_samples:
+            with self.subTest(sample=sample):
+                self.assertFalse(
+                    is_placeholder_clause_body(sample),
+                    msg=f"falso positivo em texto legítimo pt-BR: {sample!r}",
+                )
+                body = _complete_epistemic_adr().replace(
+                    "- **Equipe responsável:** Arquitetura Core & Governança Documental (cadência semestral).\n",
+                    f"{sample}\n",
+                )
+                result = evaluate_adr_epistemic("docs/adr/ADR-032-ptbr-valido.md", body)
+                self.assertTrue(
+                    result.is_complete,
+                    msg=f"esperado is_complete=True para {sample!r}: {result}",
+                )
+                self.assertEqual(result.empty_clauses, ())
 
     def test_ratchet_blocks_stub_count_increase_and_modified_legacy_adr(self) -> None:
         """O ratchet impede aumento de stubs e exige 100% em ADR legado modificado."""

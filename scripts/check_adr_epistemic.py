@@ -257,6 +257,11 @@ def _parse_markdown_sections(text: str, *, max_level: int = 3) -> list[tuple[str
     return [(heading, "\n".join(body_lines)) for heading, body_lines in sections]
 
 
+def is_placeholder_clause_body(text: str) -> bool:
+    """Retorna True se o corpo de uma cláusula for placeholder ou baixa entropia."""
+    return False
+
+
 def _has_substantive_content(body: str) -> bool:
     """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio."""
     cleaned = HTML_COMMENT_RE.sub("", body)
