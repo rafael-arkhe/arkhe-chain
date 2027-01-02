@@ -80,6 +80,7 @@ const ZERO_DEFAULT_RATCHET_METRICS = new Set([
   'prose_exceeds_code',
   'facade_surfaces',
   'unverified_claims',
+  'inline_style_layout_typo',
 ]);
 const BANNED_DEFAULT_ACCENT_HEX = new Set([
   '#7c3aed', '#6d28d9', '#5b21b6', '#8b5cf6', '#a78bfa', '#a855f7', '#4f46e5', '#6366f1',
@@ -93,21 +94,28 @@ const INLINE_STYLE_COLOR_PROPS = new Set([
   'fill',
   'stroke',
 ]);
-const INLINE_STYLE_LAYOUT_TYPO_PROPS = new Set([
-  'fontSize',
+const INLINE_STYLE_SPACING_PROPS = new Set([
   'padding',
   'paddingTop',
-  'paddingRight',
   'paddingBottom',
   'paddingLeft',
+  'paddingRight',
+  'paddingBlock',
+  'paddingInline',
   'margin',
   'marginTop',
-  'marginRight',
   'marginBottom',
   'marginLeft',
+  'marginRight',
+  'marginBlock',
+  'marginInline',
   'gap',
   'rowGap',
   'columnGap',
+]);
+const INLINE_STYLE_LAYOUT_TYPO_PROPS = new Set([
+  'fontSize',
+  ...INLINE_STYLE_SPACING_PROPS,
 ]);
 const INLINE_STYLE_AUDITED_PROPS = new Set([
   ...INLINE_STYLE_COLOR_PROPS,
@@ -324,7 +332,7 @@ function extractInlineStyleEntries(text, allowedProps = INLINE_STYLE_COLOR_PROPS
         .trim();
       if (!seg) return;
       const propMatch = /^(?:['"])?([A-Za-z][A-Za-z0-9]*)(?:['"])?\s*:\s*([\s\S]+)$/.exec(seg);
-      if (propMatch && allowedProps.has(propMatch[1])) {
+      if (propMatch && (!allowedProps || allowedProps.has(propMatch[1]))) {
         entries.push({ prop: propMatch[1], value: propMatch[2] });
       }
     };
@@ -381,6 +389,66 @@ function extractInlineStyleEntries(text, allowedProps = INLINE_STYLE_COLOR_PROPS
     pushSegment(body.length);
   }
   return entries;
+}
+
+function inspectInlineStyleLayoutTypoValue(prop, rawValue) {
+  const cleaned = stripJsComments(rawValue).trim();
+  if (!cleaned || cleaned.includes('${')) return null;
+
+  if (prop === 'fontSize') {
+    const numMatch = /^(\d+(?:\.\d+)?)$/.exec(cleaned);
+    if (numMatch) {
+      const px = Number(numMatch[1]);
+      if (px > 0 && px < MIN_UI_FONT_PX - 1e-6) {
+        return { kind: 'micro_text', detail: `${prop}: ${cleaned}` };
+      }
+      return null;
+    }
+    const strMatch = /^(['"`])\s*(\d+(?:\.\d+)?)\s*(px|rem)\s*\1$/i.exec(cleaned);
+    if (strMatch) {
+      const unit = strMatch[3].toLowerCase();
+      const px = unit === 'rem' ? Number(strMatch[2]) * 16 : Number(strMatch[2]);
+      if (px > 0 && px < MIN_UI_FONT_PX - 1e-6) {
+        return { kind: 'micro_text', detail: `${prop}: ${cleaned}` };
+      }
+    }
+    return null;
+  }
+
+  if (INLINE_STYLE_SPACING_PROPS.has(prop)) {
+    const numMatch = /^[-+]?(\d+(?:\.\d+)?)$/.exec(cleaned);
+    if (numMatch) {
+      const px = Number(numMatch[1]);
+      if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+        return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+      }
+      return null;
+    }
+    const strMatch = /^(['"`])([\s\S]*)\1$/.exec(cleaned);
+    if (strMatch) {
+      const inner = strMatch[2]
+        .replace(/\b(?:var|calc|clamp|min|max)\([^)]*\)/gi, ' ')
+        .trim();
+      for (const tok of inner.split(/\s+/).filter(Boolean)) {
+        const remMatch = /^[-+]?(\d+(?:\.\d+)?)rem$/i.exec(tok);
+        if (remMatch) {
+          const px = Number(remMatch[1]) * 16;
+          if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+            return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+          }
+          continue;
+        }
+        const pxMatch = /^[-+]?(\d+(?:\.\d+)?)px$/i.exec(tok);
+        if (pxMatch) {
+          const px = Number(pxMatch[1]);
+          if (px > 0 && Math.round(px * 1000) % 4000 !== 0) {
+            return { kind: 'off_scale_spacing', detail: `${prop}: ${cleaned}` };
+          }
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function unwrapInlineLiteral(rawValue) {
@@ -503,6 +571,7 @@ function auditTarget(targetSpec, shared) {
   let dimTextHits = 0;
   let gradientTextHits = 0;
   let offScaleSpacing = 0;
+  let inlineStyleLayoutTypoHits = 0;
   const radiusByFile = {};
   let transitionAllHits = 0;
   let layoutAnimHits = 0;
@@ -602,16 +671,23 @@ function auditTarget(targetSpec, shared) {
             notes.push(`D1 ${r}: uncontracted hex ${hex} in inline style (${prop})`);
           }
         }
-      } else if (prop === 'fontSize') {
-        if (isInlineMicroFontSize(value)) {
-          microTextHits++;
-          notes.push(`D2 ${r}: SLOP-I4 inline fontSize < ${MIN_UI_FONT_PX}px (${value.trim()})`);
-        }
       } else if (INLINE_STYLE_LAYOUT_TYPO_PROPS.has(prop)) {
-        const offScaleHits = countInlineOffScaleSpacingTokens(value);
-        if (offScaleHits > 0) {
-          offScaleSpacing += offScaleHits;
-          notes.push(`D4 ${r}: SLOP-I7/I13 off-scale inline ${prop} (${value.trim()})`);
+        const issue = inspectInlineStyleLayoutTypoValue(prop, value);
+        if (issue) {
+          inlineStyleLayoutTypoHits++;
+          notes.push(`D2/D4 ${r}: inline style ${issue.kind} (${issue.detail})`);
+        }
+        if (prop === 'fontSize') {
+          if (isInlineMicroFontSize(value)) {
+            microTextHits++;
+            notes.push(`D2 ${r}: SLOP-I4 inline fontSize < ${MIN_UI_FONT_PX}px (${value.trim()})`);
+          }
+        } else {
+          const offScaleHits = countInlineOffScaleSpacingTokens(value);
+          if (offScaleHits > 0) {
+            offScaleSpacing += offScaleHits;
+            notes.push(`D4 ${r}: SLOP-I7/I13 off-scale inline ${prop} (${value.trim()})`);
+          }
         }
       }
     }
@@ -913,6 +989,7 @@ function auditTarget(targetSpec, shared) {
     gradient_text: gradientTextHits,
     radius_scales_max: maxRadiusFound,
     off_scale_spacing: offScaleSpacing,
+    inline_style_layout_typo: inlineStyleLayoutTypoHits,
     transition_all: transitionAllHits,
     layout_animations: layoutAnimHits,
     banned_animations: bannedAnimationsHits,
@@ -1076,7 +1153,7 @@ function auditTarget(targetSpec, shared) {
     `    tokens: { contracted_hex_count: ${allowedHex.size}, dtcg_banned_palette_inventory: ${current.dtcg_banned_palette_inventory}, dtcg_banned_semantic_refs: ${current.dtcg_banned_semantic_refs}, app_banned_palette_hits: ${current.app_banned_palette_hits}, hardcoded: ${current.hardcoded}, distinct_uncontracted_hex: ${current.distinct_uncontracted_hex} }`,
     `    typography: { micro_text: ${current.micro_text}, tailwind_micro_text: ${current.tailwind_micro_text}, dim_text: ${current.dim_text}, gradient_text: ${current.gradient_text}, type_scale_ok: ${current.micro_text === 0} }`,
     `    color: { dtcg_default_palette: ${current.dtcg_banned_semantic_refs > 0}, app_default_palette: ${current.app_banned_palette_hits > 0}, contrast_failures: 0 }`,
-    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur}, backdrop_blur_md: ${current.backdrop_blur_md}, cosmetic_cosplay: ${current.cosmetic_cosplay} }`,
+    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, inline_style_layout_typo: ${current.inline_style_layout_typo}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur}, backdrop_blur_md: ${current.backdrop_blur_md}, cosmetic_cosplay: ${current.cosmetic_cosplay} }`,
     `    motion: { transition_all: ${current.transition_all}, layout_animations: ${current.layout_animations}, reduced_motion_ok: ${reducedMotionOk}, banned_animations: ${current.banned_animations} }`,
     `    a11y: { p0_violations: ${current.interactive_divs + current.focus_removed}, interactive_divs: ${current.interactive_divs}, focus_removed: ${current.focus_removed} }`,
     `    ownership: { dtcg_registry_present: true, dtcg_inventory_hex: ${JSON.stringify(dtcgInventory)}, dtcg_semantic_refs: ${JSON.stringify(dtcgSemanticRefs)}, prose_exceeds_code: ${current.prose_exceeds_code}, unverified_claims: ${current.unverified_claims} }`,

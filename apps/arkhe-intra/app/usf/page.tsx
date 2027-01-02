@@ -705,12 +705,7 @@ function UsfUnifiedStudioContent() {
                   <div className="usf-kpi">
                     <small>Integridade RFC 8785 (JCS)</small>
                     <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        flexWrap: 'wrap',
-                      }}
+                      className="usf-digest-row"
                       title={verifiedTelemetry.snapshot.jcs_sha256}
                     >
                       <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
@@ -727,10 +722,9 @@ function UsfUnifiedStudioContent() {
                 </div>
 
                 <div
-                  className="usf-filters"
+                  className="usf-filters usf-mt-3"
                   role="group"
                   aria-label="Alternar visualização da telemetria viva"
-                  style={{ marginTop: 12 }}
                 >
                   <button
                     type="button"
@@ -751,7 +745,7 @@ function UsfUnifiedStudioContent() {
                 </div>
 
                 {telemetryViewMode === 'ac' ? (
-                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                  <div className="usf-table-wrap usf-mt-3">
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -782,12 +776,7 @@ function UsfUnifiedStudioContent() {
                             </td>
                             <td className="usf-mono">
                               <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                  flexWrap: 'wrap',
-                                }}
+                                className="usf-digest-row"
                                 title={gate.evidence_digest}
                               >
                                 <Digest value={gate.evidence_digest} compact />
@@ -807,7 +796,7 @@ function UsfUnifiedStudioContent() {
                     </table>
                   </div>
                 ) : (
-                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                  <div className="usf-table-wrap usf-mt-3">
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -1326,7 +1315,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="dims">
-                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
+                  <div className="usf-table-wrap usf-mt-4">
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -1359,7 +1348,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="trace">
-                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
+                  <div className="usf-table-wrap usf-mt-4">
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -1459,7 +1448,7 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </Tabs.List>
 
-                <div className="usf-split" style={{ marginTop: 16 }}>
+                <div className="usf-split usf-mt-4">
                   <div>
                     <Tabs.Content value="hierarchy">
                       <div className="usf-table-wrap">
@@ -1909,7 +1898,7 @@ function UsfUnifiedStudioContent() {
                   </Tabs.Trigger>
                 </Tabs.List>
 
-                <div className="usf-split" style={{ marginTop: 16 }}>
+                <div className="usf-split usf-mt-4">
                   <div className="usf-table-wrap">
                     <Tabs.Content value="artifacts">
                       <table className="usf-table">
@@ -2062,7 +2051,7 @@ function UsfUnifiedStudioContent() {
                       <dd className="usf-mono">{inspectedArtifact.executionId}</dd>
                     </div>
                   </dl>
-                  <ol className="usf-step-list" style={{ marginTop: 12 }}>
+                  <ol className="usf-step-list usf-mt-3">
                     {[
                       '1. INTENT_DURABLE',
                       '2. EFFECT_STARTED',
@@ -2196,7 +2185,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="fs">
-                  <div className="usf-form-stack" style={{ marginTop: 16 }}>
+                  <div className="usf-form-stack usf-mt-4">
                   <div className="usf-filters" role="group" aria-label="Filtrar testes FS por categoria">
                     {FS_CAT_FILTERS.map(([cat, label]) => (
                       <button
@@ -2266,7 +2255,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="neg">
-                  <div className="usf-form-stack" style={{ marginTop: 16 }}>
+                  <div className="usf-form-stack usf-mt-4">
                   <div className="usf-toolbar">
                     <div className="usf-filters" role="group" aria-label="Filtrar vetores NEG por grupo">
                       {NEG_BUCKET_FILTERS.map(([bucket, label]) => (
@@ -2388,7 +2377,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="profiles">
-                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
+                  <div className="usf-table-wrap usf-mt-4">
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2673,7 +2662,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="principals">
-                  <div className="usf-split" style={{ marginTop: 16 }}>
+                  <div className="usf-split usf-mt-4">
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2713,7 +2702,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="roots">
-                  <div className="development-grid" style={{ marginTop: 16 }}>
+                  <div className="development-grid usf-mt-4">
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2760,7 +2749,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="tests">
-                  <div className="usf-table-wrap" style={{ marginTop: 16 }}>
+                  <div className="usf-table-wrap usf-mt-4">
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2868,7 +2857,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.List>
 
                 <Tabs.Content value="envelope">
-                  <div className="usf-split" style={{ marginTop: 16 }}>
+                  <div className="usf-split usf-mt-4">
                   <div className="usf-form-stack">
                     <div className="usf-toolbar">
                       <label htmlFor="usf-rpc-preset">
@@ -2948,7 +2937,7 @@ function UsfUnifiedStudioContent() {
                         );
                       })}
                     </ol>
-                    <div className="usf-filters" style={{ marginTop: 12 }}>
+                    <div className="usf-filters usf-mt-3">
                       <button
                         type="button"
                         className="button"
@@ -2979,7 +2968,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="transfer">
-                  <div className="development-grid" style={{ marginTop: 16 }}>
+                  <div className="development-grid usf-mt-4">
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -3024,7 +3013,7 @@ function UsfUnifiedStudioContent() {
                 </Tabs.Content>
 
                 <Tabs.Content value="limits">
-                  <div className="development-grid" style={{ marginTop: 16 }}>
+                  <div className="development-grid usf-mt-4">
                   <div
                     className="usf-table-wrap"
                     tabIndex={0}
