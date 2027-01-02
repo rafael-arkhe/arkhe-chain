@@ -84,6 +84,7 @@ pub fn well_formed(e: &Entitlement) -> bool {
         && id(&e.instance_id)
         && e.expires_at.is_none_or(|x| x > e.issued_at)
         && e.key_id.len() == 64
+        && crate::decode_strict_lower_hex(&e.key_id).is_ok()
 }
 
 /// Verifies `raw` against `trusted` Ed25519 issuer keys at unix time `now` (modo transicional pré-2028).

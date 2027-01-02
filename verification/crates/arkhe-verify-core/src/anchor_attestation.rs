@@ -13,8 +13,11 @@ pub const ANCHOR_ATTESTATION_DOMAIN: &[u8] = b"AKG:ANCHOR:ATTESTATION:v1\0";
 pub const ANCHOR_TIMESTAMP_IMPRINT_DOMAIN: &[u8] = b"AKG:ANCHOR:TS:v1\0";
 /// Domínio canônico para resumo da prova de carimbo de tempo dentro do envelope.
 pub const ANCHOR_TIMESTAMP_PROOF_DOMAIN: &[u8] = b"AKG:ANCHOR:TSPROOF:v1\0";
-/// Domínio canônico para o resumo final persistível de uma `AnchorAttestation`.
+/// Domínio canônico legado (v1) para o resumo de uma `AnchorAttestation`.
 pub const ANCHOR_ATTESTATION_DIGEST_DOMAIN: &[u8] = b"AKG:ANCHOR:DIGEST:v1\0";
+/// Domínio canônico (v2) para o resumo final persistível de uma `AnchorAttestation`
+/// computado sobre os bytes decodificados ordenados `([u8; 32], [u8; 64])`.
+pub const ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN: &[u8] = b"AKG:ANCHOR:DIGEST:v2\0";
 /// Versão canônica do envelope `AnchorAttestation`.
 pub const ANCHOR_ATTESTATION_VERSION: u32 = 1;
 
@@ -283,23 +286,47 @@ impl AnchorAttestation {
         message_with_domain(ANCHOR_ATTESTATION_DOMAIN, &self.signing_digest())
     }
 
-    /// Resumo determinístico BLAKE3 de 32 bytes de todo o envelope para persistência em snapshot.
+    /// Resumo determinístico BLAKE3 de 32 bytes de todo o envelope para persistência em snapshot,
+    /// computado sobre os bytes canônicos decodificados ordenados `([u8; 32], [u8; 64])` sob
+    /// [`ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN`] e a versão explícita do envelope.
     pub fn attestation_digest(&self) -> [u8; 32] {
         let signing = self.signing_digest();
-        let mut sorted: Vec<(&str, &str)> = self
-            .witness_signatures
-            .iter()
-            .map(|w| (w.public_key_hex.as_str(), w.signature_hex.as_str()))
-            .collect();
-        sorted.sort_unstable();
+        let mut canonical_witnesses: Vec<([u8; 32], [u8; 64])> =
+            Vec::with_capacity(self.witness_signatures.len());
+        let mut raw_fallback: Vec<(&str, &str)> = Vec::new();
+        for w in &self.witness_signatures {
+            let decoded_pk: Option<[u8; 32]> = hex::decode(&w.public_key_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            let decoded_sig: Option<[u8; 64]> = hex::decode(&w.signature_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            if let (Some(pk), Some(sig)) = (decoded_pk, decoded_sig) {
+                canonical_witnesses.push((pk, sig));
+            } else {
+                raw_fallback.push((w.public_key_hex.as_str(), w.signature_hex.as_str()));
+            }
+        }
+        canonical_witnesses.sort_unstable();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(ANCHOR_ATTESTATION_DIGEST_DOMAIN);
+        hasher.update(ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN);
+        hasher.update(&self.version.to_be_bytes());
         hasher.update(&signing);
-        for (pk, sig) in sorted {
-            hasher.update(pk.as_bytes());
-            hasher.update(b":");
-            hasher.update(sig.as_bytes());
-            hasher.update(b"\0");
+        hasher.update(&(canonical_witnesses.len() as u64).to_be_bytes());
+        for (pk, sig) in canonical_witnesses {
+            hasher.update(&pk);
+            hasher.update(&sig);
+        }
+        if !raw_fallback.is_empty() {
+            raw_fallback.sort_unstable();
+            hasher.update(&[0xff]);
+            hasher.update(&(raw_fallback.len() as u64).to_be_bytes());
+            for (pk, sig) in raw_fallback {
+                hasher.update(&(pk.len() as u64).to_be_bytes());
+                hasher.update(pk.as_bytes());
+                hasher.update(&(sig.len() as u64).to_be_bytes());
+                hasher.update(sig.as_bytes());
+            }
         }
         *hasher.finalize().as_bytes()
     }
@@ -334,13 +361,13 @@ impl AnchorAttestation {
                         "RFC 3161 message_imprint_hex mismatch".into(),
                     ));
                 }
-                let token_der = hex::decode(token_der_hex).map_err(|_| {
+                let token_der = crate::decode_strict_lower_hex(token_der_hex).map_err(|_| {
                     AnchorAttestationError::TimestampProof("invalid RFC 3161 CMS DER hex".into())
                 })?;
                 let mut pinned_roots =
                     Vec::with_capacity(policy.pinned_tsa_root_certs_der_hex.len());
                 for root_hex in &policy.pinned_tsa_root_certs_der_hex {
-                    let der = hex::decode(root_hex).map_err(|_| {
+                    let der = crate::decode_strict_lower_hex(root_hex).map_err(|_| {
                         AnchorAttestationError::TimestampProof(
                             "invalid pinned TSA root cert DER hex".into(),
                         )
@@ -560,70 +587,154 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_canonical_hex_in_witnesses_and_digest_fields() {
-        let (base_att, policy, _) = sample_attestation_and_policy();
-        let canonical_digest = base_att
-            .verify(&policy)
-            .expect("atestação canônica deve verificar")
-            .attestation_digest;
+    fn rejects_malleable_hex_in_fields_timestamp_and_witnesses() {
+        let (base_att, base_policy, [w1, w2, _]) = sample_attestation_and_policy();
 
-        // Maiúsculas em public_key_hex ou signature_hex causariam maleabilidade em attestation_digest.
-        let mut upper_pk = base_att.clone();
-        upper_pk.witness_signatures[0].public_key_hex =
-            upper_pk.witness_signatures[0].public_key_hex.to_uppercase();
-        assert_ne!(upper_pk.attestation_digest(), canonical_digest);
-        assert!(matches!(
-            upper_pk.verify(&policy),
-            Err(AnchorAttestationError::WitnessQuorum("signature"))
-        ));
-
-        let mut upper_sig = base_att.clone();
-        upper_sig.witness_signatures[0].signature_hex =
-            upper_sig.witness_signatures[0].signature_hex.to_uppercase();
-        assert_ne!(upper_sig.attestation_digest(), canonical_digest);
-        assert!(matches!(
-            upper_sig.verify(&policy),
-            Err(AnchorAttestationError::WitnessQuorum("signature"))
-        ));
-
-        // Prefixo 0x e whitespace em public_key_hex / signature_hex.
-        let mut prefixed_pk = base_att.clone();
-        prefixed_pk.witness_signatures[0].public_key_hex =
-            format!("0x{}", prefixed_pk.witness_signatures[0].public_key_hex);
-        assert!(matches!(
-            prefixed_pk.verify(&policy),
-            Err(AnchorAttestationError::WitnessQuorum("signature"))
-        ));
-
-        let mut ws_sig = base_att.clone();
-        ws_sig.witness_signatures[0].signature_hex =
-            format!(" {} ", ws_sig.witness_signatures[0].signature_hex);
-        assert!(matches!(
-            ws_sig.verify(&policy),
-            Err(AnchorAttestationError::WitnessQuorum("signature"))
-        ));
-
-        // Maiúsculas, prefixo 0x e whitespace em state_root_or_proof_digest e payload_digest.
+        // 1. Maiúsculas, prefixo 0x e whitespace em state_root_or_proof_digest e payload_digest.
         for bad_digest in [
-            "CC".repeat(32),
-            format!("0x{}", "cc".repeat(32)),
-            format!(" {} ", "cc".repeat(32)),
+            base_att.state_root_or_proof_digest.to_uppercase(),
+            format!("0x{}", base_att.state_root_or_proof_digest),
+            format!(" {} ", base_att.state_root_or_proof_digest),
         ] {
-            let mut bad_state_root = base_att.clone();
-            bad_state_root.state_root_or_proof_digest = bad_digest.clone();
+            let mut bad_root = base_att.clone();
+            bad_root.state_root_or_proof_digest = bad_digest;
             assert!(matches!(
-                bad_state_root.verify(&policy),
+                bad_root.verify(&base_policy),
                 Err(AnchorAttestationError::InvalidField(
                     "state_root_or_proof_digest"
                 ))
             ));
+        }
 
+        for bad_digest in [
+            base_att.payload_digest.to_uppercase(),
+            format!("0x{}", base_att.payload_digest),
+            format!(" {} ", base_att.payload_digest),
+        ] {
             let mut bad_payload = base_att.clone();
             bad_payload.payload_digest = bad_digest;
             assert!(matches!(
-                bad_payload.verify(&policy),
+                bad_payload.verify(&base_policy),
                 Err(AnchorAttestationError::InvalidField("payload_digest"))
             ));
         }
+
+        // 2. Maiúsculas em token_der_hex e pinned_tsa_root_certs_der_hex (RFC 3161).
+        let mut upper_token = base_att.clone();
+        if let AnchorTimestampProof::Rfc3161Cms {
+            ref mut token_der_hex,
+            ..
+        } = upper_token.timestamp_proof
+        {
+            *token_der_hex = token_der_hex.to_uppercase();
+        }
+        assert!(matches!(
+            upper_token.verify(&base_policy),
+            Err(AnchorAttestationError::TimestampProof(_))
+        ));
+
+        let mut upper_root_policy = base_policy.clone();
+        upper_root_policy.pinned_tsa_root_certs_der_hex[0] =
+            upper_root_policy.pinned_tsa_root_certs_der_hex[0].to_uppercase();
+        assert!(matches!(
+            base_att.verify(&upper_root_policy),
+            Err(AnchorAttestationError::TimestampProof(_))
+        ));
+
+        // 3. Maiúsculas, prefixo 0x e espaços em witness public_key_hex e signature_hex.
+        let mut upper_witness_pk = base_att.clone();
+        upper_witness_pk.witness_signatures[0].public_key_hex = upper_witness_pk.witness_signatures
+            [0]
+        .public_key_hex
+        .to_uppercase();
+        assert!(matches!(
+            upper_witness_pk.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut prefixed_witness_pk = base_att.clone();
+        prefixed_witness_pk.witness_signatures[0].public_key_hex = format!(
+            "0x{}",
+            prefixed_witness_pk.witness_signatures[0].public_key_hex
+        );
+        assert!(matches!(
+            prefixed_witness_pk.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut upper_witness_sig = base_att.clone();
+        upper_witness_sig.witness_signatures[0].signature_hex = upper_witness_sig
+            .witness_signatures[0]
+            .signature_hex
+            .to_uppercase();
+        assert!(matches!(
+            upper_witness_sig.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        let mut ws_witness_sig = base_att.clone();
+        ws_witness_sig.witness_signatures[0].signature_hex =
+            format!(" {} ", ws_witness_sig.witness_signatures[0].signature_hex);
+        assert!(matches!(
+            ws_witness_sig.verify(&base_policy),
+            Err(AnchorAttestationError::WitnessQuorum("signature"))
+        ));
+
+        // 4. Maiúsculas/0x em provas Rekor.
+        let mut rekor_policy = base_policy;
+        rekor_policy.allow_rekor = true;
+        let mut rekor_att = base_att;
+        rekor_att.timestamp_proof = AnchorTimestampProof::Rekor {
+            log_id: "rekor.sigstore.dev".into(),
+            log_index: 99,
+            integrated_time: 1_760_000_001,
+            inclusion_proof_digest_hex: "AA".repeat(32),
+            bundle_digest_hex: "22".repeat(32),
+        };
+        let msg = rekor_att.witness_signing_message();
+        rekor_att.witness_signatures = vec![
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w1.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w1.sign(&msg).to_bytes()),
+            },
+            AnchorWitnessSignature {
+                public_key_hex: hex::encode(w2.verifying_key().to_bytes()),
+                signature_hex: hex::encode(w2.sign(&msg).to_bytes()),
+            },
+        ];
+        assert!(matches!(
+            rekor_att.verify(&rekor_policy),
+            Err(AnchorAttestationError::InvalidField(
+                "inclusion_proof_digest_hex"
+            ))
+        ));
+    }
+
+    #[test]
+    fn attestation_digest_is_invariant_over_canonical_decoded_witness_bytes() {
+        let (att_lower, policy, _) = sample_attestation_and_policy();
+        let canonical_digest = att_lower.attestation_digest();
+
+        // Reordenação das testemunhas preserva o resumo canônico.
+        let mut att_reordered = att_lower.clone();
+        att_reordered.witness_signatures.reverse();
+        assert_eq!(att_reordered.attestation_digest(), canonical_digest);
+
+        // Representação hex em maiúsculas decodifica para os mesmos ([u8; 32], [u8; 64]),
+        // logo o resumo canônico deve ser idêntico (enquanto verify() rejeita fail-closed).
+        let mut att_upper = att_lower.clone();
+        for w in &mut att_upper.witness_signatures {
+            w.public_key_hex = w.public_key_hex.to_uppercase();
+            w.signature_hex = w.signature_hex.to_uppercase();
+        }
+        assert_eq!(
+            att_upper.attestation_digest(),
+            canonical_digest,
+            "attestation_digest deve operar sobre os bytes decodificados canônicos ([u8; 32], [u8; 64])"
+        );
+        assert!(
+            att_upper.verify(&policy).is_err(),
+            "verify() ainda deve rejeitar hex em maiúsculas fail-closed"
+        );
     }
 }

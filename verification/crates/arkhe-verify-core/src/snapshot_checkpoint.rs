@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_whitespace_and_uppercase_signature_hex() {
+    fn rejects_malleable_signature_hex_whitespace_uppercase_and_prefix() {
         let sk = SigningKey::from_bytes(&[0x44u8; 32]);
         let trust = SnapshotCheckpointTrust::single_key("snap-k1", sk.verifying_key().to_bytes());
         let root = [0xABu8; 32];
@@ -247,6 +247,7 @@ mod tests {
 
         for bad_sig in [
             format!(" {} ", cp.signature_hex),
+            format!(" {}\n", cp.signature_hex),
             format!("\n{}\t", cp.signature_hex),
             cp.signature_hex.to_uppercase(),
             format!("0x{}", cp.signature_hex),
@@ -255,7 +256,7 @@ mod tests {
             mutated.signature_hex = bad_sig;
             let err = mutated
                 .verify("tenant-a", &root, Some(4), &trust)
-                .expect_err("signature_hex não canônico deve ser rejeitado");
+                .expect_err("signature_hex não canônico deve falhar fechado");
             assert_eq!(err, "invalid snapshot checkpoint signature hex");
         }
     }
