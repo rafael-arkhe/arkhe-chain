@@ -10,6 +10,7 @@ use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNod
 use omninode_service::kya_handshake::{KyaHandshakeEnvConfig, PeerAdmissionVerifier};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::p4_distributed::KuboLotusP4Backend;
+use omninode_service::pqc_transport::PqcTransportPolicy;
 use omninode_service::privacy_overlay::{
     ensure_domain_b_runtime, spawn_overlay_watchdog, OverlayError, OverlayProbe, PrivacyMode,
     PrivacyOverlayPolicy, SidecarOverlayProbe, DEFAULT_OVERLAY_WATCHDOG_SECS,
@@ -19,6 +20,7 @@ use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
 use omninode_service::storage::{ChunkStorage, P4DistributedConfig, P4StorageMode};
+use omninode_service::transport_route::TransportAntiDowngradePolicy;
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -561,6 +563,20 @@ async fn main() {
         }
     };
 
+    let pqc_policy = match PqcTransportPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de política PQC inválida na inicialização (fail-closed)"
+            );
+            eprintln!("Erro de configuração PQC no OmniNode (fail-closed): {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
     let server = if let Some(verifier) = kya_env_config.build_verifier() {
         let kya_policy = verifier.policy();
@@ -602,7 +618,8 @@ async fn main() {
         )
         .with_insecure_no_kya_handshake()
     }
-    .with_webtransport_addr(webtransport_addr);
+    .with_webtransport_addr(webtransport_addr)
+    .with_transport_policy(TransportAntiDowngradePolicy::strict().with_pqc_policy(pqc_policy));
     let server = if let Some(backend) = distributed_p4_backend {
         tracing::info!(
             service = "omninode",
@@ -883,6 +900,7 @@ async fn main() {
         peer_id = %server.peer_id(),
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
+        pqc_strict = pqc_policy.is_pqc_strict(),
         p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
         p4_ipfs_kubo_configured = server.has_distributed_p4_backend(),
         p4_filecoin_lotus_configured = server.is_filecoin_lotus_configured(),
