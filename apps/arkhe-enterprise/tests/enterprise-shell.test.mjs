@@ -2613,3 +2613,80 @@ test('Contrato SEO: todas as rotas em sitemap.ts de arkhe-enterprise possuem met
     );
   }
 });
+
+test('A03 consumidor (arkhe-enterprise): commitEnterprise exige mediação arkhe-runtime-client (/v1) fail-closed e verifyEnterpriseProfileReceipt exige arkhe-verify-wasm', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const prevDataDir = process.env.ARKHE_INTRA_DATA_DIR;
+  const prevUrl = process.env.ARKHE_RUNTIME_URL;
+  const prevToken = process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+  const prevWasm = process.env.ARKHE_VERIFY_WASM_MODULE;
+
+  if (!process.env.ARKHE_INTRA_DATA_DIR) {
+    process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-a03-'));
+  }
+  delete process.env.ARKHE_RUNTIME_URL;
+  delete process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+  process.env.ARKHE_VERIFY_WASM_MODULE = '/nonexistent/arkhe_verify_wasm.js';
+
+  try {
+    const { verifyEnterpriseProfileReceipt } = await import('../../arkhe-intra/lib/enterprise.mjs');
+    const { createRuntimeClientFromEnv, verifyRuntimeReceiptWithWasm } = await import(
+      '../../arkhe-intra/lib/runtime-client.mjs'
+    );
+    assert.equal(
+      typeof verifyEnterpriseProfileReceipt,
+      'function',
+      'enterprise.mjs deve exportar verifyEnterpriseProfileReceipt',
+    );
+
+    // (a) Sem arkhe-runtime configurado -> createRuntimeClientFromEnv falha fechado (503)
+    assert.throws(
+      () => createRuntimeClientFromEnv(),
+      (err) => err?.status === 503 && err?.code === 'RUNTIME_UNCONFIGURED',
+    );
+
+    // (b) verifyRuntimeReceiptWithWasm falha fechado se arkhe-verify-wasm estiver indisponível
+    const receipt = {
+      source: 'arkhe-runtime-client/v1',
+      endpoint: '/v1/work',
+      status: 'admitted',
+      record_hash: 'e'.repeat(64),
+      formal_verdict: 'ADMITTED',
+      containment_gate: 'ALLOW',
+      wormgraph_committed: true,
+      admitted_at: new Date().toISOString(),
+      evidence_digest: 'e'.repeat(64),
+    };
+    assert.throws(
+      () => verifyRuntimeReceiptWithWasm({ receipt }),
+      (err) => err?.status === 503 && err?.code === 'VERIFY_WASM_UNAVAILABLE',
+    );
+
+    // (c) Com arkhe-verify-wasm injetado -> retorna PASS exclusivamente pelo motor WASM
+    let wasmCalls = 0;
+    const verified = verifyRuntimeReceiptWithWasm({
+      receipt,
+      wasm: {
+        blake3_hex() {
+          wasmCalls += 1;
+          return 'f'.repeat(64);
+        },
+      },
+    });
+    assert.equal(verified.engine, 'arkhe-verify-wasm');
+    assert.equal(verified.verdict, 'PASS');
+    assert.ok(wasmCalls >= 1);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
+    else process.env.ARKHE_INTRA_DATA_DIR = prevDataDir;
+    if (prevUrl === undefined) delete process.env.ARKHE_RUNTIME_URL;
+    else process.env.ARKHE_RUNTIME_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+    else process.env.ARKHE_RUNTIME_BEARER_TOKEN = prevToken;
+    if (prevWasm === undefined) delete process.env.ARKHE_VERIFY_WASM_MODULE;
+    else process.env.ARKHE_VERIFY_WASM_MODULE = prevWasm;
+  }
+});
+

@@ -3984,3 +3984,101 @@ test('test_govtech_blob_export_discriminated_result_and_checked_consumers', (t) 
     'GovtechApp deve conectar onExportError em GovPilotScreen',
   );
 });
+
+test('A03 consumidor (arkhe-govtech): govAction exige mediação arkhe-runtime-client (/v1) fail-closed e govVerifyReceipt exige arkhe-verify-wasm', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createHash } = await import('node:crypto');
+  const prevDataDir = process.env.ARKHE_INTRA_DATA_DIR;
+  const prevUrl = process.env.ARKHE_RUNTIME_URL;
+  const prevToken = process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+  const prevWasm = process.env.ARKHE_VERIFY_WASM_MODULE;
+
+  if (!process.env.ARKHE_INTRA_DATA_DIR) {
+    process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-govtech-a03-'));
+  }
+  delete process.env.ARKHE_RUNTIME_URL;
+  delete process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+  process.env.ARKHE_VERIFY_WASM_MODULE = '/nonexistent/arkhe_verify_wasm.js';
+
+  try {
+    const { govCreate, govAction, govVerifyReceipt } = await import('../../arkhe-intra/lib/govtech.mjs');
+    assert.equal(typeof govVerifyReceipt, 'function', 'govtech.mjs deve exportar govVerifyReceipt');
+    const author = { id: 'gov-author-a03', role: 'author' };
+    const created = govCreate(author, {
+      title: 'Processo A03 GovTech',
+      reference: 'A03-2027/001',
+      agency: 'inovacao',
+      kind: 'despesa',
+      body: 'Transição protegida do GovTech mediada pelo arkhe-runtime.',
+      sourceDigest: createHash('sha256').update('a03-gov-source').digest('hex'),
+      items: [{ label: 'Item A03', amount: 15000 }],
+    });
+
+    // (a) Sem arkhe-runtime configurado -> falha fechado (503)
+    await assert.rejects(
+      async () => govAction(author, created.id, { revision: created.revision, action: 'submit' }),
+      (err) => err?.status === 503 && err?.code === 'RUNTIME_UNCONFIGURED',
+    );
+
+    // (b) Com arkhe-runtime admitindo via /v1/work -> persiste runtimeReceipt e verifica via arkhe-verify-wasm
+    const calls = [];
+    const recordHash = 'c'.repeat(64);
+    const admittingClient = {
+      async submitProtectedTransition(req) {
+        calls.push(req);
+        return {
+          source: 'arkhe-runtime-client/v1',
+          endpoint: '/v1/work',
+          status: 'admitted',
+          record_hash: recordHash,
+          formal_verdict: 'ADMITTED',
+          containment_gate: 'ALLOW',
+          wormgraph_committed: true,
+          admitted_at: new Date().toISOString(),
+          evidence_digest: recordHash,
+        };
+      },
+    };
+    const submitted = await govAction(
+      author,
+      created.id,
+      { revision: created.revision, action: 'submit' },
+      { runtimeClient: admittingClient },
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].app, 'arkhe-govtech');
+    assert.equal(submitted.status, 'review');
+    assert.equal(submitted.runtimeReceipt.record_hash, recordHash);
+
+    // (c) Verificação de recibo falha fechado sem arkhe-verify-wasm
+    await assert.rejects(
+      async () => govVerifyReceipt(author, created.id),
+      (err) => err?.status === 503 && err?.code === 'VERIFY_WASM_UNAVAILABLE',
+    );
+
+    // (d) Verificação com arkhe-verify-wasm retorna PASS com engine canônico
+    let wasmCalls = 0;
+    const mockWasm = {
+      blake3_hex() {
+        wasmCalls += 1;
+        return 'd'.repeat(64);
+      },
+    };
+    const verified = govVerifyReceipt(author, created.id, { verifyWasm: mockWasm });
+    assert.equal(verified.engine, 'arkhe-verify-wasm');
+    assert.equal(verified.verdict, 'PASS');
+    assert.ok(wasmCalls >= 1);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
+    else process.env.ARKHE_INTRA_DATA_DIR = prevDataDir;
+    if (prevUrl === undefined) delete process.env.ARKHE_RUNTIME_URL;
+    else process.env.ARKHE_RUNTIME_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.ARKHE_RUNTIME_BEARER_TOKEN;
+    else process.env.ARKHE_RUNTIME_BEARER_TOKEN = prevToken;
+    if (prevWasm === undefined) delete process.env.ARKHE_VERIFY_WASM_MODULE;
+    else process.env.ARKHE_VERIFY_WASM_MODULE = prevWasm;
+  }
+});
+

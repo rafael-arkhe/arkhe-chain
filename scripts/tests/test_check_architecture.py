@@ -1951,5 +1951,71 @@ def test_rejects_direct_serde_json_in_prod_and_allows_cfg_test():
     ).test_rejects_direct_serde_json_in_prod_and_allows_cfg_test()
 
 
+class AppsRuntimeMediationBoundaryTests(unittest.TestCase):
+    """Guardrail A03: bloqueia assinatura/aprovação local desconectada e exige arkhe-runtime-client (/v1) + arkhe-verify-wasm em apps/*."""
+
+    def test_real_repo_passes_apps_runtime_mediation_boundary(self):
+        from check_architecture import check_apps_runtime_mediation_boundary
+
+        self.assertEqual(check_apps_runtime_mediation_boundary(ROOT), [])
+
+    def test_rejects_reintroduced_local_signing_and_missing_runtime_mediation(self):
+        from check_architecture import check_apps_runtime_mediation_boundary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            intra_lib = tmp_root / "apps" / "arkhe-intra" / "lib"
+            intra_lib.mkdir(parents=True)
+            (intra_lib / "runtime-client.mjs").write_text(
+                "export const RUNTIME_API_WORK_PATH = '/v1/work';\n"
+                "export function loadVerifyWasm() { return require('arkhe_verify_wasm.js'); }\n",
+                encoding="utf-8",
+            )
+            for fname in (
+                "documents.mjs",
+                "govtech.mjs",
+                "enterprise.mjs",
+                "enterprise-representation.mjs",
+            ):
+                (intra_lib / fname).write_text(
+                    "import { createRuntimeClientFromEnv, verifyRuntimeReceiptWithWasm } from './runtime-client.mjs';\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(check_apps_runtime_mediation_boundary(tmp_root), [])
+
+            # Reintrodução de verifySignature local em documents.mjs deve falhar fechado
+            (intra_lib / "documents.mjs").write_text(
+                "import { verifySignature } from './crypto.mjs';\n"
+                "import { createRuntimeClientFromEnv, verifyRuntimeReceiptWithWasm } from './runtime-client.mjs';\n"
+                "export function bad(p, s, k) { return verifySignature(p, s, k); }\n",
+                encoding="utf-8",
+            )
+            errs = check_apps_runtime_mediation_boundary(tmp_root)
+            self.assertTrue(
+                any("documents.mjs" in e and "verifySignature" in e for e in errs),
+                f"Esperado bloqueio de verifySignature em documents.mjs, obtido: {errs}",
+            )
+
+            # Reintrodução de fallback JS blake3Hex em runtime-client.mjs deve falhar fechado
+            (intra_lib / "documents.mjs").write_text(
+                "import { createRuntimeClientFromEnv, verifyRuntimeReceiptWithWasm } from './runtime-client.mjs';\n",
+                encoding="utf-8",
+            )
+            (intra_lib / "runtime-client.mjs").write_text(
+                "export const RUNTIME_API_WORK_PATH = '/v1/work';\n"
+                "import { blake3Hex } from './pix-gateway-client.mjs';\n",
+                encoding="utf-8",
+            )
+            errs = check_apps_runtime_mediation_boundary(tmp_root)
+            self.assertTrue(
+                any("runtime-client.mjs" in e for e in errs),
+                f"Esperado bloqueio de fallback JS em runtime-client.mjs, obtido: {errs}",
+            )
+
+    def test_main_invokes_apps_runtime_mediation_boundary(self):
+        src = (ROOT / "scripts" / "check_architecture.py").read_text(encoding="utf-8")
+        self.assertIn("check_apps_runtime_mediation_boundary(ROOT)", src)
+
+
 if __name__ == "__main__":
     unittest.main()
