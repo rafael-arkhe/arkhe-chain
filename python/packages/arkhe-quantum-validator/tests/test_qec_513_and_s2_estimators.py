@@ -139,21 +139,30 @@ def test_circuit_513_stabilizers_eigenvalues_and_envelope(
     assert env_one["payload"]["all_stabilizers_pass"] is True
     assert env_zero["circuit_hash"] != env_one["circuit_hash"]
 
-    # Validação QG-2 / QNT-08: timing_breakdown e codesign_budget obrigatórios no [[5,1,3]].
+    expected_timing_components = (
+        "T_preparação",
+        "T_codificação",
+        "T_execução",
+        "T_mitigação",
+        "T_pós-processamento",
+    )
     for env in (env_zero, env_one):
-        tb = env["payload"]["timing_breakdown"]
-        assert tb["t_total_ms"] >= 0.0
-        assert tb["t_encoding_ms"] >= 0.0
-        assert tb["t_execution_ms"] >= 0.0
-        cb = env["payload"]["codesign_budget"]
-        assert cb["physical_qubits"] == 5
-        assert cb["logical_qubits"] == 1
-        assert cb["code_distance"] == 3
-        assert cb["logical_cycle_time_us"] is None
-        assert cb["decoder_latency_us"] is None
-        assert cb["physical_error_rate"] == 0.0
-        assert cb["erasure_rate"] == 0.0
-        assert cb["realtime_decode_feasible"] is False
+        assert env["authority_eligible"] is False
+        timing = env["payload"]["timing_breakdown"]
+        assert set(timing.keys()) == {*expected_timing_components, "T_total"}
+        assert all(isinstance(timing[k], float) and timing[k] >= 0.0 for k in timing)
+        assert timing["T_mitigação"] == 0.0
+        assert timing["T_execução"] > 0.0
+        assert abs(timing["T_total"] - sum(timing[k] for k in expected_timing_components)) <= 1e-6
+
+        budget = env["payload"]["codesign_budget"]
+        assert budget["physical_qubits"] == 5
+        assert budget["logical_qubits"] == 1
+        assert budget["code_distance"] == 3
+        assert budget["decoder_latency_budget_us"] > 0.0
+        assert budget["decoder_latency_budget_us"] <= budget["logical_cycle_budget_us"]
+        assert budget["erasure_model"] == "none"
+        assert budget["erasure_conversion_fraction"] == 0.0
 
 
 def test_estimator_s2_brydges_elben_deterministic_with_seed_and_envelope() -> None:

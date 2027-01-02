@@ -63,9 +63,8 @@ def _execute_aer_and_build_envelope(
     signed_at: str | None,
     signer_id: str,
     payload_builder: Callable[[dict[str, int]], Mapping[str, Any]],
-    t_preparation_ms: float = 0.0,
-    t_encoding_ms: float = 0.0,
-    physical_error_rate: float = 0.0,
+    t_preparation_s: float = 0.0,
+    t_encoding_s: float = 0.0,
 ) -> tuple[dict[str, int], dict[str, Any], str]:
     """Executa circuito transpilado no AerSimulator e emite envelope validado fail-closed."""
     if not isinstance(execution_regime, str) or execution_regime not in VALID_EXECUTION_REGIMES:
@@ -157,21 +156,20 @@ def _execute_aer_and_build_envelope(
     payload_dict.setdefault(
         "timing_breakdown",
         build_timing_breakdown(
-            t_preparation_ms=t_preparation_ms,
-            t_encoding_ms=t_encoding_ms,
-            t_execution_ms=(t_post0 - t_exec0) * 1000.0,
-            t_mitigation_ms=0.0,
-            t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+            t_preparation_s=t_preparation_s,
+            t_encoding_s=t_encoding_s,
+            t_execution_s=max(0.0, t_post0 - t_exec0),
+            t_mitigation_s=0.0,
+            t_postprocessing_s=max(0.0, t_post1 - t_post0),
         ),
     )
+    num_qubits = max(1, int(qc_t.num_qubits))
     payload_dict.setdefault(
         "codesign_budget",
         build_codesign_budget(
-            physical_qubits=max(1, int(qc_t.num_qubits)),
-            logical_qubits=0,
+            physical_qubits=num_qubits,
+            logical_qubits=num_qubits,
             code_distance=1,
-            physical_error_rate=physical_error_rate,
-            erasure_rate=0.0,
         ),
     )
 
@@ -445,7 +443,7 @@ class QuantumResilienceValidatorV3:
             signed_at=signed_at,
             signer_id=_VALIDATOR_SIGNER_ID,
             payload_builder=_build_payload,
-            t_preparation_ms=(t_prep1 - t_prep0) * 1000.0,
+            t_preparation_s=max(0.0, t_prep1 - t_prep0),
         )
         fidelity = counts.get(resolved_target, 0) / shots
         is_resilient = fidelity > 0.9

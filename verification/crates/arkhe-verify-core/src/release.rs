@@ -149,7 +149,7 @@ pub fn verify(
     }
     authenticate(envelope, &trust.attestor_key, ATTESTATION_DOMAIN)?;
     let statement: Statement =
-        serde_json::from_str(&envelope.payload).map_err(|e| e.to_string())?;
+        crate::from_json_str_strict(&envelope.payload).map_err(|e| e.to_string())?;
     let source = &statement.source;
     if !source.repository.starts_with("rad:") || !source.reviewer.starts_with("did:key:") {
         return Err("missing Radicle source identity".into());
@@ -179,7 +179,8 @@ pub fn verify(
     let statement_sha256 = digest(envelope.payload.as_bytes());
     if let Some(signed) = approval {
         authenticate(signed, &trust.approver_key, APPROVAL_DOMAIN)?;
-        let a: Approval = serde_json::from_str(&signed.payload).map_err(|e| e.to_string())?;
+        let a: Approval =
+            crate::from_json_str_strict(&signed.payload).map_err(|e| e.to_string())?;
         if a.profile != PROFILE
             || a.tenant != trust.tenant
             || a.decision != "admit"

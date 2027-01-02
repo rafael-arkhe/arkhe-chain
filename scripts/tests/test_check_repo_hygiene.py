@@ -319,6 +319,42 @@ class RepoHygieneGuardTests(unittest.TestCase):
             )
             self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
+    def test_regex_dollar_match_ast_guard_rejects_vulnerable_snippet(self) -> None:
+        vulnerable = (
+            'import re\n'
+            'SAFE_ID_RE = re.compile(r"^[a-z]+$")\n'
+            'def check(val: str) -> bool:\n'
+            '    return bool(SAFE_ID_RE.match(val))\n'
+        )
+        safe = (
+            'import re\n'
+            'SAFE_ID_RE = re.compile(r"\\A[a-z]+\\Z", re.ASCII)\n'
+            'ML_RE = re.compile(r"^[a-z]+$", re.MULTILINE)\n'
+            'def check(val: str) -> bool:\n'
+            '    return SAFE_ID_RE.fullmatch(val) is not None and bool(ML_RE.match(val))\n'
+        )
+        self.assertTrue(
+            crh.is_regex_dollar_guard_target(
+                "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py"
+            )
+        )
+        self.assertTrue(crh.is_regex_dollar_guard_target("scripts/verify_example.py"))
+        self.assertTrue(crh.is_regex_dollar_guard_target("orch_m1_m4_recovery_v0617.py"))
+        self.assertFalse(crh.is_regex_dollar_guard_target("scripts/other_helper.py"))
+
+        hits = crh.find_unsafe_regex_dollar_match_in_source(
+            vulnerable, filename="scripts/verify_example.py"
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][0], 4)
+        self.assertIn(crh.RULE_REGEX_DOLLAR_MATCH, hits[0][1])
+        self.assertEqual(
+            crh.find_unsafe_regex_dollar_match_in_source(
+                safe, filename="scripts/verify_example.py"
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

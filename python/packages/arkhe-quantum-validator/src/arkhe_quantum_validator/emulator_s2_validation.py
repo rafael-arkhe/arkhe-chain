@@ -373,22 +373,21 @@ def build_emulator_execution_envelope(
         dict(timing_breakdown)
         if timing_breakdown is not None
         else build_timing_breakdown(
-            t_preparation_ms=0.0,
-            t_encoding_ms=0.0,
-            t_execution_ms=0.0,
-            t_mitigation_ms=0.0,
-            t_postprocessing_ms=0.0,
+            t_preparation_s=0.0,
+            t_encoding_s=0.0,
+            t_execution_s=0.0,
+            t_mitigation_s=0.0,
+            t_postprocessing_s=0.0,
         )
     )
     codesign_budget = build_codesign_budget(
         physical_qubits=N_QUBITS,
         logical_qubits=1,
         code_distance=3,
-        logical_cycle_time_us=None,
-        decoder_latency_us=None,
-        physical_error_rate=float(p_depol),
-        erasure_rate=0.0,
-        realtime_decode_feasible=False,
+        logical_cycle_budget_us=10.0,
+        decoder_latency_budget_us=2.0,
+        erasure_model="none",
+        erasure_conversion_fraction=0.0,
     )
 
     envelope: dict[str, Any] = {
@@ -514,11 +513,11 @@ def run_emulator_s2_validation(
     }
     t_post1 = time.perf_counter()
     timing_breakdown = build_timing_breakdown(
-        t_preparation_ms=0.0,
-        t_encoding_ms=(t_exec0 - t_enc0) * 1000.0,
-        t_execution_ms=(t_post0 - t_exec0) * 1000.0,
-        t_mitigation_ms=0.0,
-        t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+        t_preparation_s=0.0,
+        t_encoding_s=max(0.0, t_exec0 - t_enc0),
+        t_execution_s=max(0.0, t_post0 - t_exec0),
+        t_mitigation_s=0.0,
+        t_postprocessing_s=max(0.0, t_post1 - t_post0),
     )
     provenance = build_emulator_execution_envelope(
         report=report,

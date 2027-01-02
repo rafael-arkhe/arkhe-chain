@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
 DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v2/baseline.json"
 DEFAULT_RUNTIME_ANTI_MIMICRY_DATASET = ROOT / "cognition/benchmarks/v2/runtime_anti_mimicry.jsonl"
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN = "acal_runtime_anti_mimicry"
 ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION = "acal-runtime-anti-mimicry/v1"
@@ -614,7 +614,7 @@ def verify_runtime_anti_mimicry_report(
         errors.append("runtime summary missing explicit non-AGI / causal claim boundary disclaimer")
 
     suite_digest = str(summary.get("suite_digest", ""))
-    if not HEX64_RE.match(suite_digest):
+    if not HEX64_RE.fullmatch(suite_digest):
         errors.append(f"invalid runtime suite_digest format: {suite_digest!r}")
 
     seen_ids: set[str] = set()
@@ -625,7 +625,7 @@ def verify_runtime_anti_mimicry_report(
         seen_ids.add(cid)
         for field in ("output_digest", "worker_record_digest"):
             val = str(case.get(field, ""))
-            if not HEX64_RE.match(val):
+            if not HEX64_RE.fullmatch(val):
                 errors.append(f"runtime case {cid}: invalid {field}: {val!r}")
 
     if int(summary.get("total_cases", 0)) != len(cases):
@@ -697,7 +697,7 @@ def verify_against_baseline(
         errors.append("summary missing explicit non-AGI / causal claim boundary disclaimer")
 
     suite_digest = str(summary.get("suite_digest", ""))
-    if not HEX64_RE.match(suite_digest):
+    if not HEX64_RE.fullmatch(suite_digest):
         errors.append(f"invalid suite_digest format: {suite_digest!r}")
     elif (
         baseline.get("expected_suite_digest") and suite_digest != baseline["expected_suite_digest"]
@@ -717,7 +717,7 @@ def verify_against_baseline(
         seen_ids.add(cid)
         for field in ("output_digest", "worker_record_digest"):
             val = str(case.get(field, ""))
-            if not HEX64_RE.match(val):
+            if not HEX64_RE.fullmatch(val):
                 errors.append(f"case {cid}: invalid {field}: {val!r}")
         if not case.get("capability_tier"):
             errors.append(f"case {cid}: missing capability_tier")

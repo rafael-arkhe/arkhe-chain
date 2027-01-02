@@ -210,18 +210,16 @@ class QuantumSVMPipeline:
                 "n_qubits": self.embed_dim,
             },
             timing_breakdown=build_timing_breakdown(
-                t_preparation_ms=(t_exec0 - t_prep0) * 1000.0,
-                t_encoding_ms=0.0,
-                t_execution_ms=(t_post0 - t_exec0) * 1000.0,
-                t_mitigation_ms=0.0,
-                t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
             ),
             codesign_budget=build_codesign_budget(
                 physical_qubits=self.embed_dim,
-                logical_qubits=0,
+                logical_qubits=self.embed_dim,
                 code_distance=1,
-                physical_error_rate=0.0,
-                erasure_rate=0.0,
             ),
         )
         result["execution_regime"] = signed_envelope["execution_regime"]
@@ -351,18 +349,16 @@ class VQClassifier:
                 "fitted": bool(self.fitted_),
             },
             timing_breakdown=build_timing_breakdown(
-                t_preparation_ms=(t_exec0 - t_prep0) * 1000.0,
-                t_encoding_ms=0.0,
-                t_execution_ms=(t_post0 - t_exec0) * 1000.0,
-                t_mitigation_ms=0.0,
-                t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+                t_preparation_s=max(0.0, t_exec0 - t_prep0),
+                t_encoding_s=0.0,
+                t_execution_s=max(0.0, t_post0 - t_exec0),
+                t_mitigation_s=0.0,
+                t_postprocessing_s=max(0.0, t_post1 - t_post0),
             ),
             codesign_budget=build_codesign_budget(
                 physical_qubits=self.n_qubits,
-                logical_qubits=0,
+                logical_qubits=self.n_qubits,
                 code_distance=1,
-                physical_error_rate=0.0,
-                erasure_rate=0.0,
             ),
         )
         result["execution_regime"] = signed_envelope["execution_regime"]

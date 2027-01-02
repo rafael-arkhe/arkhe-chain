@@ -156,7 +156,7 @@ def run_grover(
         signed_at=signed_at,
         signer_id=_GROVER_SIGNER_ID,
         payload_builder=_build_payload,
-        t_preparation_ms=(t_prep1 - t_prep0) * 1000.0,
+        t_preparation_s=max(0.0, t_prep1 - t_prep0),
     )
     marked_count = counts.get(marked, 0)
     fidelity = marked_count / shots

@@ -401,18 +401,16 @@ def estimate_s2_with_envelope(
 
     physical_qubits = max(1, int(getattr(circuit, "num_qubits", len(qubits_A))))
     timing_breakdown = build_timing_breakdown(
-        t_preparation_ms=0.0,
-        t_encoding_ms=0.0,
-        t_execution_ms=(t_post0 - t_exec0) * 1000.0,
-        t_mitigation_ms=0.0,
-        t_postprocessing_ms=(t_post1 - t_post0) * 1000.0,
+        t_preparation_s=0.0,
+        t_encoding_s=0.0,
+        t_execution_s=max(0.0, t_post0 - t_exec0),
+        t_mitigation_s=0.0,
+        t_postprocessing_s=max(0.0, t_post1 - t_post0),
     )
     codesign_budget = build_codesign_budget(
         physical_qubits=physical_qubits,
-        logical_qubits=0,
+        logical_qubits=physical_qubits,
         code_distance=1,
-        physical_error_rate=0.0,
-        erasure_rate=0.0,
     )
 
     envelope: dict[str, Any] = {

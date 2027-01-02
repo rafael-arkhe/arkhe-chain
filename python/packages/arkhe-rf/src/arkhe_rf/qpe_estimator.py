@@ -253,17 +253,15 @@ def run_qpe(
     phase = float(unitary_phase) % 1.0
     qc = _build_qpe_circuit(phase, n_est_int)
     t_prep1 = time.perf_counter()
-    t_prep_ms = (t_prep1 - t_prep0) * 1000.0
+    t_prep_s = max(0.0, t_prep1 - t_prep0)
     physical_qubits = int(qc.num_qubits)
 
     noise_metadata: Literal["none", "classical_postprocess"] | dict[str, float] = "none"
     if regime == "ideal_statevector":
         codesign_budget = build_codesign_budget(
             physical_qubits=physical_qubits,
-            logical_qubits=0,
+            logical_qubits=physical_qubits,
             code_distance=1,
-            physical_error_rate=0.0,
-            erasure_rate=0.0,
         )
         adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
         raw_counts, signed_envelope = adapter.run(
@@ -290,13 +288,12 @@ def run_qpe(
         simulator = AerSimulator(noise_model=noise_model, seed_simulator=seed_int)
         transpiled = transpile(qc, simulator, optimization_level=0)
         t_enc1 = time.perf_counter()
-        t_prep_ms += (t_enc1 - t_enc0) * 1000.0
+        t_prep_s += max(0.0, t_enc1 - t_enc0)
+        transpiled_qubits = max(1, int(transpiled.num_qubits))
         codesign_budget = build_codesign_budget(
-            physical_qubits=int(transpiled.num_qubits),
-            logical_qubits=0,
+            physical_qubits=transpiled_qubits,
+            logical_qubits=transpiled_qubits,
             code_distance=1,
-            physical_error_rate=max(p1, p2, ro),
-            erasure_rate=0.0,
         )
         aer_adapter = AerSimulatorAdapter(
             noise_model=noise_model,
@@ -338,11 +335,11 @@ def run_qpe(
     # Atualiza timing_breakdown incluindo preparação do circuito e pós-processamento QPE.
     adapter_timing = signed_envelope["payload"]["timing_breakdown"]
     updated_timing = build_timing_breakdown(
-        t_preparation_ms=t_prep_ms + float(adapter_timing["t_preparation_ms"]),
-        t_encoding_ms=float(adapter_timing["t_encoding_ms"]),
-        t_execution_ms=float(adapter_timing["t_execution_ms"]),
-        t_mitigation_ms=float(adapter_timing["t_mitigation_ms"]),
-        t_postprocessing_ms=float(adapter_timing["t_postprocessing_ms"]) + (t_post1 - t_post0) * 1000.0,
+        t_preparation_s=t_prep_s + float(adapter_timing["T_preparação"]),
+        t_encoding_s=float(adapter_timing["T_codificação"]),
+        t_execution_s=float(adapter_timing["T_execução"]),
+        t_mitigation_s=float(adapter_timing["T_mitigação"]),
+        t_postprocessing_s=float(adapter_timing["T_pós-processamento"]) + max(0.0, t_post1 - t_post0),
     )
     updated_payload = dict(signed_envelope["payload"])
     updated_payload["timing_breakdown"] = updated_timing
@@ -440,11 +437,11 @@ def run_qpe_with_plasma_noise(
         base_payload["plasma_phase_noise"] = float(noise["phase_noise"])
         prev_timing = base_payload["timing_breakdown"]
         base_payload["timing_breakdown"] = build_timing_breakdown(
-            t_preparation_ms=float(prev_timing["t_preparation_ms"]),
-            t_encoding_ms=float(prev_timing["t_encoding_ms"]),
-            t_execution_ms=float(prev_timing["t_execution_ms"]),
-            t_mitigation_ms=float(prev_timing["t_mitigation_ms"]),
-            t_postprocessing_ms=float(prev_timing["t_postprocessing_ms"]) + (t_plasma1 - t_plasma0) * 1000.0,
+            t_preparation_s=float(prev_timing["T_preparação"]),
+            t_encoding_s=float(prev_timing["T_codificação"]),
+            t_execution_s=float(prev_timing["T_execução"]),
+            t_mitigation_s=float(prev_timing["T_mitigação"]),
+            t_postprocessing_s=float(prev_timing["T_pós-processamento"]) + max(0.0, t_plasma1 - t_plasma0),
         )
 
         cal_ts = base_env.get("calibration_timestamp") or datetime.now(timezone.utc).strftime(

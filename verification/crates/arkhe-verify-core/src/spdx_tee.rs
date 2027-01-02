@@ -114,7 +114,7 @@ fn decode_receipt_collateral(receipt: &TeeSpdxReceipt) -> Result<CachedCollatera
     if bundled.collateral_json.len() > MAX_COLLATERAL_JSON_BYTES {
         return Err("TEE collateral JSON exceeds size limit");
     }
-    let collateral: QuoteCollateralV3 = serde_json::from_str(&bundled.collateral_json)
+    let collateral: QuoteCollateralV3 = crate::from_json_str_strict(&bundled.collateral_json)
         .map_err(|_| "malformed QuoteCollateralV3 JSON in TEE receipt")?;
     let source = match &bundled.pccs_url {
         Some(url) if !url.trim().is_empty() => CollateralSource::Pccs { url: url.clone() },
