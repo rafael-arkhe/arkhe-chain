@@ -25,7 +25,7 @@ _STRICT_LOWER_HEX_RE = re.compile(r"\A[0-9a-f]*\Z", re.ASCII)
 
 def _require(condition: bool, message: str) -> None:
     if not condition:
-        raise AssertionError(message)
+        raise ValueError(message)
 
 
 def decode_strict_hex(
@@ -41,6 +41,10 @@ def decode_strict_hex(
             f"got {len(value)} chars"
         )
     return bytes.fromhex(value)
+
+
+def _parse_strict_hex(raw: str, *, expected_bytes: int | None = None) -> bytes:
+    return decode_strict_hex(raw, expected_bytes=expected_bytes, label="hex")
 
 
 def _ensure_nfc(value: object, path: str = "$") -> None:
@@ -429,7 +433,7 @@ def main():
         try:
             audit(f, profile)
         except Exception as exc:
-            raise AssertionError(path.name + ": " + str(exc)) from exc
+            raise ValueError(path.name + ": " + str(exc)) from exc
     print(
         f"PASS: {len(fixtures)} schemas/materials; signatures, native-shape MMR proofs, bindings, snapshots and payloads audited."
     )

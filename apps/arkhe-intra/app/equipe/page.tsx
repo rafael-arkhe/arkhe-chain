@@ -997,7 +997,7 @@ function EquipeContent() {
         </form>
 
         {batchErrors.length > 0 ? (
-          <div style={{ marginTop: 14 }}>
+          <div style={{ marginTop: 16 }}>
             <Notice error>
               {batchErrors.map((item, i) => (
                 <div key={i}>

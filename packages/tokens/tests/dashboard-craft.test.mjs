@@ -2749,3 +2749,77 @@ test('slop-gate.mjs bloqueia travessão (—) em texto JSX/string de UI, mas ign
     rmSync(stringUiCopyDir, { recursive: true, force: true });
   }
 });
+
+test('slop-gate.mjs --strict falha fechado para style={{ fontSize: 12, gap: 6 }} em .tsx e aprova escala normalizada', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  const badFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-typo-bad-'));
+  try {
+    writeFileSync(
+      join(badFixtureDir, 'CompactCard.tsx'),
+      [
+        'export function CompactCard({ label }: { label: string }) {',
+        '  return <div style={{ fontSize: 12, gap: 6 }}>{label}</div>;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictBad = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combinedBad = `${strictBad.stdout}\n${strictBad.stderr}`;
+    assert.notEqual(
+      strictBad.status,
+      0,
+      `slop-gate --strict deve falhar fechado diante de style={{ fontSize: 12, gap: 6 }} em .tsx; stdout=${strictBad.stdout} stderr=${strictBad.stderr}`,
+    );
+    assert.match(strictBad.stdout, /micro_text:\s*1\b/, 'slop-gate deve contabilizar micro_text: 1 para fontSize: 12 inline em .tsx');
+    assert.match(strictBad.stdout, /off_scale_spacing:\s*1\b/, 'slop-gate deve contabilizar off_scale_spacing: 1 para gap: 6 inline em .tsx');
+    assert.match(
+      combinedBad,
+      /G2:REJECTED_READABILITY/,
+      'fontSize: 12 inline em .tsx deve acionar G2:REJECTED_READABILITY em --strict',
+    );
+    assert.match(
+      combinedBad,
+      /G3:REJECTED_STRUCTURE_SLOP/,
+      'gap: 6 inline em .tsx deve acionar G3:REJECTED_STRUCTURE_SLOP em --strict',
+    );
+  } finally {
+    rmSync(badFixtureDir, { recursive: true, force: true });
+  }
+
+  const goodFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-tsx-inline-typo-good-'));
+  try {
+    writeFileSync(
+      join(goodFixtureDir, 'CompactCard.tsx'),
+      [
+        'export function CompactCard({ label }: { label: string }) {',
+        "  return <div style={{ fontSize: 13, gap: 8, padding: '8px 12px', margin: 0 }}>{label}</div>;",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(
+      strictGood.status,
+      0,
+      `slop-gate --strict deve aprovar componente .tsx com fontSize >= 13 e espaçamento múltiplo de 4px; stdout=${strictGood.stdout} stderr=${strictGood.stderr}`,
+    );
+    assert.match(strictGood.stdout, /micro_text:\s*0\b/, 'componente .tsx normalizado deve manter micro_text: 0');
+    assert.match(strictGood.stdout, /off_scale_spacing:\s*0\b/, 'componente .tsx normalizado deve manter off_scale_spacing: 0');
+  } finally {
+    rmSync(goodFixtureDir, { recursive: true, force: true });
+  }
+});

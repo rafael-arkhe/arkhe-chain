@@ -96,7 +96,7 @@ def main():
     text_by_hash = {}
     for rel, sha in report["fixture_hashes"].items():
         decode_strict_hex(sha, expected_bytes=32, label=f"fixture sha256 ({rel})")
-        path = ROOT / rel
+        path = ROOT / rel.replace("\\", "/")
         _require(path.resolve().is_relative_to(ROOT.resolve()), f"path escapes ROOT: {rel}")
         _require(hashlib.sha256(path.read_bytes()).hexdigest() == sha, f"fixture hash: {rel}")
         f = _read_strict_json(path)

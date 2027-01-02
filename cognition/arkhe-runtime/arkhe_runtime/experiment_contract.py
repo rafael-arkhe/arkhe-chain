@@ -837,7 +837,7 @@ def sign_cognitive_prereg_contract(
     reg_ts = _require_strict_non_neg_int(registered_at, "registered_at")
 
     _require_cryptography("sign_cognitive_prereg_contract")
-    priv_hex = _require_hex(signer_private_key_hex.strip().lower(), 64, "prereg_signer_private_key")
+    priv_hex = _require_hex(signer_private_key_hex, 64, "prereg_signer_private_key")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
 
@@ -4266,7 +4266,7 @@ def sign_measurement(
     assert_independent_evaluator(manifest.executor, resolved_evaluator)
 
     _require_cryptography("sign_measurement")
-    priv_hex = _require_hex(evaluator_private_key_hex.strip().lower(), 64, "evaluator_private_key")
+    priv_hex = _require_hex(evaluator_private_key_hex, 64, "evaluator_private_key")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
 
