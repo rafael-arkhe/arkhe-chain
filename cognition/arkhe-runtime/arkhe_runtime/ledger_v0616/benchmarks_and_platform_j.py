@@ -800,7 +800,9 @@ def run_benchmarks_k1_k24(
 # ---------------------------------------------------------------------------
 
 
-_DF_POSIX_LINE_RE = re.compile(r"^(?P<device>.+?)\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(?P<mount>.+)$")
+_DF_POSIX_LINE_RE = re.compile(
+    r"\A(?P<device>.+?)\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(?P<mount>.+)\Z"
+)
 
 
 def _parse_darwin_mount_table(mount_stdout: str) -> list[tuple[str, str, str]]:
@@ -854,7 +856,7 @@ def _detect_darwin_filesystem_type(abs_path: str) -> str | None:
         )
         df_lines = [ln.strip() for ln in df_proc.stdout.splitlines() if ln.strip()]
         if df_proc.returncode == 0 and len(df_lines) >= 2:
-            match = _DF_POSIX_LINE_RE.match(df_lines[-1])
+            match = _DF_POSIX_LINE_RE.fullmatch(df_lines[-1])
             if match is not None:
                 df_device = match.group("device").strip()
                 df_mount = match.group("mount").strip()
