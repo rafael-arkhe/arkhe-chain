@@ -799,9 +799,7 @@ def require_strict_non_zero_sha256(
             f"estrito de 64 caracteres (sem espaços, maiúsculas ou prefixo '0x'); recebido {value!r}."
         )
     if value == _ZERO_SHA256_HEX:
-        raise exc_cls(
-            f"FAIL_CLOSED: campo {field_name!r} rejeita digest SHA-256 nulo (all-zeros)."
-        )
+        raise exc_cls(f"FAIL_CLOSED: campo {field_name!r} rejeita digest SHA-256 nulo (all-zeros).")
     return value
 
 
