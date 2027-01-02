@@ -300,13 +300,80 @@ class RepoHygieneGuardTests(unittest.TestCase):
     def test_polyglot_lang_001_015_inventory_blocks_uninventoried_kt_and_stale_allowlist(
         self,
     ) -> None:
+        expected_ssot: dict[str, str] = {
+            "LANG-001": "Go",
+            "LANG-002": "Rust",
+            "LANG-003": "Python",
+            "LANG-004": "Lean 4",
+            "LANG-005": "C",
+            "LANG-006": "C++",
+            "LANG-007": "TypeScript",
+            "LANG-008": "SQL",
+            "LANG-009": "SystemVerilog",
+            "LANG-010": "Solidity",
+            "LANG-011": "Assembly",
+            "LANG-012": "Nix",
+            "LANG-013": "HCL",
+            "LANG-014": "Bash",
+            "LANG-015": "CUDA C++",
+        }
+        actual_ssot = {
+            lang_id: lang_name
+            for lang_id, (lang_name, _) in crh.CANONICAL_LANGUAGE_INVENTORY.items()
+        }
         self.assertEqual(len(crh.CANONICAL_LANGUAGE_INVENTORY), 15)
+        self.assertEqual(actual_ssot, expected_ssot)
+        self.assertNotIn(".kts", crh.CANONICAL_LANGUAGE_EXTENSIONS)
+        self.assertNotIn(".kts", crh.AUXILIARY_NON_BASELINE_EXTENSIONS)
+        self.assertTrue(
+            crh.CANONICAL_LANGUAGE_EXTENSIONS.isdisjoint(crh.AUXILIARY_NON_BASELINE_EXTENSIONS)
+        )
         self.assertTrue(
             crh.CANONICAL_LANGUAGE_EXTENSIONS.isdisjoint(crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
         )
-        self.assertNotIn(".kts", crh.CANONICAL_LANGUAGE_INVENTORY["LANG-015"][1])
-        for ext in (".kts", ".r", ".R", ".mli", ".lhs", ".hrl"):
-            self.assertIn(ext, crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
+        self.assertTrue(
+            crh.AUXILIARY_NON_BASELINE_EXTENSIONS.isdisjoint(
+                crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS
+            )
+        )
+
+        excluded_extensions = (
+            ".jl",
+            ".r",
+            ".R",
+            ".rmd",
+            ".java",
+            ".kt",
+            ".kts",
+            ".hs",
+            ".lhs",
+            ".erl",
+            ".hrl",
+            ".ex",
+            ".exs",
+            ".ml",
+            ".mli",
+            ".scala",
+            ".sc",
+        )
+        for ext in excluded_extensions:
+            with self.subTest(extension=ext):
+                self.assertIn(ext, crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
+                case_tag = "upper" if ext.isupper() else "lower"
+                rel = f"drift/sample_{ext.lstrip('.').lower()}_{case_tag}{ext}"
+                violations = crh.find_polyglot_inventory_drift([rel])
+                self.assertEqual(len(violations), 1, f"expected fail-closed violation for {ext}")
+                self.assertEqual(violations[0][0], rel)
+                self.assertIn("FAIL_CLOSED", violations[0][1])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            excluded_fixtures = {
+                f"drift/excluded_{idx}{ext}": "// excluded language fixture\n"
+                for idx, ext in enumerate(excluded_extensions)
+            }
+            _init_temp_git_repo(repo, excluded_fixtures)
+            self.assertEqual(crh.main(["--root", str(repo)]), 1)
 
         for rel, content in (
             ("mobile/App.kt", "package mobile\n"),
