@@ -410,6 +410,21 @@ class TargetSandboxQualificationGateTests(unittest.TestCase):
         self.assertFalse(valid.qualification.permissive_fallback_allowed)
         self.assertTrue(valid.qualification.enforce_fail_closed)
 
+    def test_barrier_digest_with_trailing_newline_fails_closed(self) -> None:
+        """Digest SHA-256 com quebra de linha final (`\\n` ou `\\r\\n`) deve falhar fechado."""
+        for suffix in ("\n", "\r\n"):
+            with self.subTest(suffix=repr(suffix)):
+                res = rg.validate_target_sandbox_qualification(
+                    {
+                        rg.SANDBOX_QUALIFICATION_ENVELOPE_KEY: _valid_landlock_qualification(
+                            barrier_qualification_sha256=VALID_SHA256 + suffix
+                        )
+                    }
+                )
+                self.assertIs(res.ok, False)
+                self.assertIsNone(res.qualification)
+                self.assertIn(rg.ERR_SANDBOX_BARRIER_DIGEST_INVALID, res.error_codes)
+
 
 class EphemeralCodeInterpreterSandboxTests(unittest.TestCase):
     """Testes consumidores do executor REPL Python/SQL efêmero em `packaging/sandbox/`."""
