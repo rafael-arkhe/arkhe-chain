@@ -13,8 +13,11 @@ pub const ANCHOR_ATTESTATION_DOMAIN: &[u8] = b"AKG:ANCHOR:ATTESTATION:v1\0";
 pub const ANCHOR_TIMESTAMP_IMPRINT_DOMAIN: &[u8] = b"AKG:ANCHOR:TS:v1\0";
 /// Domínio canônico para resumo da prova de carimbo de tempo dentro do envelope.
 pub const ANCHOR_TIMESTAMP_PROOF_DOMAIN: &[u8] = b"AKG:ANCHOR:TSPROOF:v1\0";
-/// Domínio canônico para o resumo final persistível de uma `AnchorAttestation`.
+/// Domínio canônico legado (v1) para o resumo de uma `AnchorAttestation`.
 pub const ANCHOR_ATTESTATION_DIGEST_DOMAIN: &[u8] = b"AKG:ANCHOR:DIGEST:v1\0";
+/// Domínio canônico (v2) para o resumo final persistível de uma `AnchorAttestation`
+/// computado sobre os bytes decodificados ordenados `([u8; 32], [u8; 64])`.
+pub const ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN: &[u8] = b"AKG:ANCHOR:DIGEST:v2\0";
 /// Versão canônica do envelope `AnchorAttestation`.
 pub const ANCHOR_ATTESTATION_VERSION: u32 = 1;
 
@@ -197,11 +200,11 @@ struct AnchorSigningPreimage<'a> {
 }
 
 fn decode_hex_32(input: &str, field: &'static str) -> Result<[u8; 32], AnchorAttestationError> {
-    let trimmed = input.strip_prefix("0x").unwrap_or(input);
-    if trimmed.len() != 64 {
+    if input.len() != 64 {
         return Err(AnchorAttestationError::InvalidField(field));
     }
-    let bytes = hex::decode(trimmed).map_err(|_| AnchorAttestationError::InvalidField(field))?;
+    let bytes = crate::decode_strict_lower_hex(input)
+        .map_err(|_| AnchorAttestationError::InvalidField(field))?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| AnchorAttestationError::InvalidField(field))?;
@@ -283,23 +286,47 @@ impl AnchorAttestation {
         message_with_domain(ANCHOR_ATTESTATION_DOMAIN, &self.signing_digest())
     }
 
-    /// Resumo determinístico BLAKE3 de 32 bytes de todo o envelope para persistência em snapshot.
+    /// Resumo determinístico BLAKE3 de 32 bytes de todo o envelope para persistência em snapshot,
+    /// computado sobre os bytes canônicos decodificados ordenados `([u8; 32], [u8; 64])` sob
+    /// [`ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN`] e a versão explícita do envelope.
     pub fn attestation_digest(&self) -> [u8; 32] {
         let signing = self.signing_digest();
-        let mut sorted: Vec<(&str, &str)> = self
-            .witness_signatures
-            .iter()
-            .map(|w| (w.public_key_hex.as_str(), w.signature_hex.as_str()))
-            .collect();
-        sorted.sort_unstable();
+        let mut canonical_witnesses: Vec<([u8; 32], [u8; 64])> =
+            Vec::with_capacity(self.witness_signatures.len());
+        let mut raw_fallback: Vec<(&str, &str)> = Vec::new();
+        for w in &self.witness_signatures {
+            let decoded_pk: Option<[u8; 32]> = hex::decode(&w.public_key_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            let decoded_sig: Option<[u8; 64]> = hex::decode(&w.signature_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            if let (Some(pk), Some(sig)) = (decoded_pk, decoded_sig) {
+                canonical_witnesses.push((pk, sig));
+            } else {
+                raw_fallback.push((w.public_key_hex.as_str(), w.signature_hex.as_str()));
+            }
+        }
+        canonical_witnesses.sort_unstable();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(ANCHOR_ATTESTATION_DIGEST_DOMAIN);
+        hasher.update(ANCHOR_ATTESTATION_DIGEST_V2_DOMAIN);
+        hasher.update(&self.version.to_be_bytes());
         hasher.update(&signing);
-        for (pk, sig) in sorted {
-            hasher.update(pk.as_bytes());
-            hasher.update(b":");
-            hasher.update(sig.as_bytes());
-            hasher.update(b"\0");
+        hasher.update(&(canonical_witnesses.len() as u64).to_be_bytes());
+        for (pk, sig) in canonical_witnesses {
+            hasher.update(&pk);
+            hasher.update(&sig);
+        }
+        if !raw_fallback.is_empty() {
+            raw_fallback.sort_unstable();
+            hasher.update(&[0xff]);
+            hasher.update(&(raw_fallback.len() as u64).to_be_bytes());
+            for (pk, sig) in raw_fallback {
+                hasher.update(&(pk.len() as u64).to_be_bytes());
+                hasher.update(pk.as_bytes());
+                hasher.update(&(sig.len() as u64).to_be_bytes());
+                hasher.update(sig.as_bytes());
+            }
         }
         *hasher.finalize().as_bytes()
     }
@@ -334,13 +361,13 @@ impl AnchorAttestation {
                         "RFC 3161 message_imprint_hex mismatch".into(),
                     ));
                 }
-                let token_der = hex::decode(token_der_hex).map_err(|_| {
+                let token_der = crate::decode_strict_lower_hex(token_der_hex).map_err(|_| {
                     AnchorAttestationError::TimestampProof("invalid RFC 3161 CMS DER hex".into())
                 })?;
                 let mut pinned_roots =
                     Vec::with_capacity(policy.pinned_tsa_root_certs_der_hex.len());
                 for root_hex in &policy.pinned_tsa_root_certs_der_hex {
-                    let der = hex::decode(root_hex).map_err(|_| {
+                    let der = crate::decode_strict_lower_hex(root_hex).map_err(|_| {
                         AnchorAttestationError::TimestampProof(
                             "invalid pinned TSA root cert DER hex".into(),
                         )
@@ -381,12 +408,12 @@ impl AnchorAttestation {
         let signing_digest = self.signing_digest();
         let mut delegates = Vec::with_capacity(self.witness_signatures.len());
         for witness in &self.witness_signatures {
-            let pk_bytes = hex::decode(&witness.public_key_hex)
+            let pk_bytes = crate::decode_strict_lower_hex(&witness.public_key_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let public_key: [u8; 32] = pk_bytes
                 .try_into()
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
-            let sig_bytes = hex::decode(&witness.signature_hex)
+            let sig_bytes = crate::decode_strict_lower_hex(&witness.signature_hex)
                 .map_err(|_| AnchorAttestationError::WitnessQuorum("signature"))?;
             let signature: [u8; 64] = sig_bytes
                 .try_into()

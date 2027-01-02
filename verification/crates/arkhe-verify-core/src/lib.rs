@@ -282,6 +282,26 @@ pub fn from_json_str_strict<T: serde::de::DeserializeOwned>(
     from_json_slice_strict(s.as_bytes())
 }
 
+/// Decodifica hexadecimal estrito em minúsculas (`[0-9a-f]`, comprimento par,
+/// sem prefixo `0x`, sem espaços ou maiúsculas) para eliminar maleabilidade de
+/// codificação em assinaturas, chaves, certificados e resumos verificados offline.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier",
+    feature = "f02-verifier"
+))]
+pub fn decode_strict_lower_hex(input: &str) -> Result<Vec<u8>, &'static str> {
+    if !input.len().is_multiple_of(2)
+        || !input
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid strict lowercase hex");
+    }
+    hex::decode(input).map_err(|_| "invalid strict lowercase hex")
+}
+
 #[cfg(all(
     test,
     any(
@@ -472,6 +492,21 @@ mod strict_json_tests {
             "Chamadas de produção a serde_json::from_slice/from_str violam AACA-F0.1 (use crate::from_json_*_strict):\n{}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn decode_strict_lower_hex_rejects_malleable_encodings() {
+        assert_eq!(decode_strict_lower_hex(""), Ok(Vec::new()));
+        assert_eq!(
+            decode_strict_lower_hex("0123456789abcdef"),
+            Ok(vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])
+        );
+        assert!(decode_strict_lower_hex("0123456789ABCDEF").is_err());
+        assert!(decode_strict_lower_hex("0xdeadbeef").is_err());
+        assert!(decode_strict_lower_hex(" deadbeef").is_err());
+        assert!(decode_strict_lower_hex("deadbeef\n").is_err());
+        assert!(decode_strict_lower_hex("abc").is_err());
+        assert!(decode_strict_lower_hex("zzzz").is_err());
     }
 }
 
