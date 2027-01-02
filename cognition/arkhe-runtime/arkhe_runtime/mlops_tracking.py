@@ -263,7 +263,7 @@ def _require_non_zero_hex(
             f"Campo '{field_name}' deve ser string hexadecimal.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if len(cleaned) not in allowed_lengths:
@@ -2345,8 +2345,8 @@ REQUIRED_MLFLOW_TAG_KEYS: tuple[str, ...] = (
     "arkhe.eval_gate_status",
 )
 
-_HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
-_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+_HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
 class MlopsConfigError(ValueError):
@@ -2360,7 +2360,7 @@ class MlflowTrackingError(RuntimeError):
 def _validate_hex_digest(value: str, *, length: int, field_name: str) -> str:
     if not isinstance(value, str):
         raise MlopsConfigError(f"Campo '{field_name}' deve ser string hexadecimal.")
-    cleaned = value.strip().lower()
+    cleaned = value.lower()
     pattern = _HEX_64_RE if length == 64 else _HEX_40_RE
     if not pattern.fullmatch(cleaned):
         raise MlopsConfigError(
@@ -2433,7 +2433,30 @@ def load_dvc_remote_config(dvc_config_path: str | Path) -> DvcRemoteConfig:
     raw_endpoint_url = section.get("endpointurl", "")
     region = section.get("region", "us-east-1").strip() or "us-east-1"
 
-    if not url.startswith("s3://") or len(url) <= len("s3://"):
+    if not url or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in url):
+        raise MlopsConfigError(
+            f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
+        )
+    try:
+        parsed_url = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise MlopsConfigError(
+            f"Remote DVC '{remote_name}' possui URL S3 malformada {url!r}: {exc}"
+        ) from exc
+    if (
+        parsed_url.scheme != "s3"
+        or not parsed_url.netloc
+        or not parsed_url.hostname
+        or parsed_url.netloc in {".", ".."}
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or "@" in parsed_url.netloc
+        or ":" in parsed_url.netloc
+        or parsed_url.query
+        or parsed_url.fragment
+        or "?" in url
+        or "#" in url
+    ):
         raise MlopsConfigError(
             f"Remote DVC '{remote_name}' deve apontar para uma URL S3 válida (s3://...); recebido {url!r}."
         )
@@ -2513,9 +2536,39 @@ class MlflowTagSchema:
         )
         if not isinstance(self.dvc_remote, str) or not self.dvc_remote.strip():
             raise MlopsConfigError("Campo 'dvc_remote' é obrigatório no schema de tags MLflow.")
-        if not isinstance(self.dvc_bucket_url, str) or not self.dvc_bucket_url.startswith("s3://"):
+        if (
+            not isinstance(self.dvc_bucket_url, str)
+            or not self.dvc_bucket_url
+            or any(
+                ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace()
+                for ch in self.dvc_bucket_url
+            )
+        ):
             raise MlopsConfigError(
-                "Campo 'dvc_bucket_url' deve iniciar com 's3://' no schema de tags MLflow."
+                "Campo 'dvc_bucket_url' deve ser uma URL S3 válida (s3://...) no schema de tags MLflow."
+            )
+        try:
+            parsed_bucket_url = urllib.parse.urlsplit(self.dvc_bucket_url)
+        except ValueError as exc:
+            raise MlopsConfigError(
+                f"Campo 'dvc_bucket_url' possui URL S3 malformada {self.dvc_bucket_url!r}: {exc}"
+            ) from exc
+        if (
+            parsed_bucket_url.scheme != "s3"
+            or not parsed_bucket_url.netloc
+            or not parsed_bucket_url.hostname
+            or parsed_bucket_url.netloc in {".", ".."}
+            or parsed_bucket_url.username is not None
+            or parsed_bucket_url.password is not None
+            or "@" in parsed_bucket_url.netloc
+            or ":" in parsed_bucket_url.netloc
+            or parsed_bucket_url.query
+            or parsed_bucket_url.fragment
+            or "?" in self.dvc_bucket_url
+            or "#" in self.dvc_bucket_url
+        ):
+            raise MlopsConfigError(
+                "Campo 'dvc_bucket_url' deve ser uma URL S3 válida (s3://...) no schema de tags MLflow."
             )
         if self.eval_gate_status not in ALLOWED_EVAL_GATE_STATUSES:
             raise MlopsConfigError(
